@@ -79,6 +79,7 @@ final class MongoValidationTaskCodec {
     private static Document revise(Document previous,ValidationTaskStore.Snapshot current,UUID commandId,Document definition) {
         var next = new Document(previous).append("revision",current.revision()+1).append("lastMutationId",commandId.toString())
                 .append("definition",definition);
+        next.remove(MongoValidationAdmissionStore.ALERT_REFUSAL_ORDER);
         if (Integer.valueOf(2).equals(previous.get("formatVersion"))) {
             var modes = new Document(previous.get("modes", Document.class));
             modes.put("full", new Document(modes.get("full", Document.class)).append("scheduledAdmission", watermark(new ValidationTaskStore.ScheduledAdmission(current.revision() + 1, null, null, null))));
@@ -111,7 +112,10 @@ final class MongoValidationTaskCodec {
 
     static ValidationTaskStore.Snapshot snapshot(Document row, String cluster) {
         try {
-            fields(row, "_id", "formatVersion", "taskGeneration", "revision", "closed", "modes", "definition", "lastMutationId", "schedulingRevision", "schedulingCommandId");
+            var definitionRow = new Document(row);
+            MongoValidationAdmissionStore.refusalOrders(row);
+            definitionRow.remove(MongoValidationAdmissionStore.ALERT_REFUSAL_ORDER);
+            fields(definitionRow, "_id", "formatVersion", "taskGeneration", "revision", "closed", "modes", "definition", "lastMutationId", "schedulingRevision", "schedulingCommandId");
             if (!Integer.valueOf(1).equals(row.get("formatVersion")) && !Integer.valueOf(2).equals(row.get("formatVersion"))) throw unreadable(); var identity = row.get("_id", Document.class); fields(identity, "clusterId", "pipelineId", "taskId");
             if (!cluster.equals(identity.get("clusterId"))) throw unreadable();
             var task = new ValidationReportAdmission.Task(cluster, identity.getString("pipelineId"), identity.getString("taskId"), uuid(row, "taskGeneration"));

@@ -261,7 +261,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
                     io.tapstate.core.lifecycle.ExecutionFailureRecorder.EXECUTION_IDENTITY_ARGUMENT);
             long jobId = context.jobId();
             long executionId = context.executionId();
-            onChangeStreamReady = at -> changeStream.ready(identity, jobId, executionId, at);
+            onChangeStreamReady = at -> changeStream.ready(identity, jobId, executionId, src, at);
         }
         if (observer instanceof SourceInitialLoadObserver receipt) {
             try {

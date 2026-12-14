@@ -190,13 +190,20 @@ class DefaultKeyMoveRecoveryIT {
                                 && (!profileTarget || targetWrites(targetDatabase, database, application) > 0),
                         () -> control.pipelineStatus(PIPELINE).toString());
                 var originalId = rows.find(new Document("ID", 1)).first().get("_id");
-                // A delete is attempted only after both durable floors cover this move. Hold it
-                // before execution and fail it even if the server outlives the client process.
                 String fault = confirmed ? "failCommand" : HOLD;
-                var rule = confirmed
-                        ? new Document("failCommands", List.of("delete")).append("namespace", windows.getNamespace().getFullName())
-                                .append("blockConnection", true).append("blockTimeMS", 10000).append("errorCode", 13)
-                        : new Document("ns", database + "." + TABLE).append("commands", List.of("update"));
+                Document rule;
+                if (confirmed) {
+                    // The CONFIG delete follows both durable floors. Fail it even if the server outlives the client.
+                    rule = new Document("failCommands", List.of("delete"))
+                            .append("namespace", windows.getNamespace().getFullName())
+                            .append("blockConnection", true).append("blockTimeMS", 10000).append("errorCode", 13);
+                } else if (explicit) {
+                    // The Atlas move commits both writes together. Hold its reply after the transaction
+                    // commits on the per-test target, so another client can observe the full move.
+                    rule = new Document("commands", List.of("commitTransaction"));
+                } else {
+                    rule = new Document("ns", database + "." + TABLE).append("commands", List.of("update"));
+                }
                 var hold = admin.runCommand(new Document("configureFailPoint", fault).append("mode", "alwaysOn")
                         .append("data", rule));
                 long entered = hold.get("count", Number.class).longValue();
@@ -210,7 +217,9 @@ class DefaultKeyMoveRecoveryIT {
                             () -> rows.countDocuments(new Document("ID", 2).append("VAL", 21)) == 1
                                     && rows.countDocuments(new Document("ID", 1)) == 0,
                             () -> rows.find().into(new ArrayList<>()).toString());
-                    var moved = rows.find(new Document("_id", originalId)).first();
+                    var moved = explicit
+                            ? rows.find(new Document("ID", 2)).first()
+                            : rows.find(new Document("_id", originalId)).first();
                     assertThat(moved).containsEntry("ID", 2L);
                     if (explicit) assertThat(moved).containsEntry("ROW_ID", handover ? 303L : 101L);
                     if (crash.nested()) assertThat(moved.getList("items", Document.class)).singleElement()

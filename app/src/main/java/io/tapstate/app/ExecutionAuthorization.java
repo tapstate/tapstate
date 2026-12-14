@@ -361,6 +361,22 @@ final class ExecutionAuthorization implements AutoCloseable {
         return entry.claim();
     }
 
+    /** Reacquires a retired reader proof before the writer opens a durable transaction. */
+    void prepareWriterProof(ExecutionFence fence) {
+        if (businessScope == null) return;
+        var key = ReadKey.of(fence);
+        var proof = scopedProofs.get(key);
+        if (proof != null) {
+            synchronized (proof) {
+                if (scopedProofs.get(key) == proof) {
+                    proof.lastUsed = System.nanoTime();
+                    return;
+                }
+            }
+        }
+        require(fence);
+    }
+
     /** Checks the current local proof for the original fence, without store IO. */
     Runnable localProofGuard(ExecutionFence fence) {
         Runnable require = () -> requireWriterProof(fence);

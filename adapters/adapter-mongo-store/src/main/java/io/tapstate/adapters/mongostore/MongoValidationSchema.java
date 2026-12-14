@@ -91,6 +91,8 @@ final class MongoValidationSchema {
             result.put("formatVersion", 2); result.put("scheduledAdmission", previous.get("scheduledAdmission"));
         }
         if (previous.containsKey(QUERY_INDEX_VERSION)) result.put(QUERY_INDEX_VERSION, queryIndexVersion(previous));
+        if (previous.containsKey(MongoValidationSuccessHandoffPreparation.FIELD))
+            result.put(MongoValidationSuccessHandoffPreparation.FIELD, previous.get(MongoValidationSuccessHandoffPreparation.FIELD));
         return validateMarker(result);
     }
     static Document scheduledMarker(String operation, String phase, Document cursor, long initialized) {
@@ -125,7 +127,13 @@ final class MongoValidationSchema {
     static Document validateMarker(Document value) {
         boolean covered = value != null && Integer.valueOf(2).equals(value.get("formatVersion"));
         var fields = new HashSet<>(Set.of("formatVersion", "operationId", "phase", "initializedPipelines", "scope"));
-        if (covered) fields.add("scheduledAdmission");
+        if (covered) {
+            fields.add("scheduledAdmission");
+            if (value.containsKey(MongoValidationSuccessHandoffPreparation.FIELD)) {
+                MongoValidationSuccessHandoffPreparation.validateMarker(value);
+                fields.add(MongoValidationSuccessHandoffPreparation.FIELD);
+            }
+        }
         if (value != null && value.containsKey(QUERY_INDEX_VERSION)) fields.add(QUERY_INDEX_VERSION);
         if (value == null || !value.keySet().equals(fields)
                 || !covered && !Integer.valueOf(1).equals(value.get("formatVersion")) || !(value.get("operationId") instanceof String operation)
@@ -168,11 +176,20 @@ final class MongoValidationSchema {
         } catch (NullPointerException | ClassCastException | IllegalArgumentException invalid) { throw unreadable("scope"); }
     }
 
-    static Document requireVersionTwo(Document schema, String phase) {
-        if (schema == null || !Integer.valueOf(VERSION).equals(schema.get("installedVersion"))) throw unreadable("version");
+    static Document cacheMarker(Document schema) {
+        if (schema == null || !"READY".equals(schema.get("phase"))
+                || !(Integer.valueOf(VERSION).equals(schema.get("installedVersion"))
+                || MongoCacheClusterRecoveryPreparation.published(schema))) throw unreadable("version");
         if (!(schema.get("validation") instanceof Document value)) throw unreadable("marker");
         var marker = validateMarker(value);
         if (!Integer.valueOf(1).equals(marker.get("formatVersion"))) throw unreadable("cache-marker-format");
+        if (MongoCacheClusterRecoveryPreparation.published(schema))
+            MongoCacheClusterRecoveryPreparation.requireMarker(schema, scope(marker), "READY");
+        return marker;
+    }
+
+    static Document requireCacheMarker(Document schema, String phase) {
+        var marker = cacheMarker(schema);
         if (!phase.equals(marker.get("phase"))) throw refused(); return marker;
     }
 
@@ -229,6 +246,7 @@ final class MongoValidationSchema {
     static Document requireConfiguration(Document schema, String phase) {
         var marker = configurationMarker(schema);
         if (!phase.equals(marker.get("phase"))) throw refused();
+        if ("READY".equals(phase)) MongoValidationSuccessHandoffPreparation.requireAvailable(marker);
         return marker;
     }
 
@@ -262,7 +280,7 @@ final class MongoValidationSchema {
         }
         if (absenceProof != null) absenceProof.clear();
         if (configuration && !configurationDeclaresValidation(schema)) throw unreadable("version");
-        var marker = configuration ? readyConfiguration(schema) : requireVersionTwo(schema, "READY");
+        var marker = configuration ? readyConfiguration(schema) : requireCacheMarker(schema, "READY");
         if (configuration && Integer.valueOf(2).equals(marker.get("formatVersion")) && !"READY".equals(marker.get("scheduledAdmission", Document.class).get("phase"))) throw refused();
         var identity = (configuration ? SystemCollections.CONFIG_CLUSTER_IDENTITY : SystemCollections.CACHE_IDENTITY)
                 .on(database).find(new Document("_id", "cluster")).first();

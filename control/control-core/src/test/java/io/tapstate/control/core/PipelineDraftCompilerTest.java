@@ -7,6 +7,7 @@ import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.SourceRef;
@@ -213,6 +214,22 @@ class PipelineDraftCompilerTest {
                 List.of(new io.tapstate.core.model.SyncElement(
                         "atlas_customer_orders", "atlas", io.tapstate.core.model.WriteMode.UPSERT,
                         new RenameSpec(Map.of("orders", "customer_orders"), null, null, null), null)), null, null));
+    }
+
+    @Test
+    void compilesAnExplicitWizardSnapshotOnlySelectionWithoutChangingTheDefault() {
+        var template = wizardDraft();
+        assertThat(compiler.compile(template).settings()).isNull();
+
+        var wizard = template.wizard();
+        var snapshot = new PipelineDraft(template.pipelineId(), template.schemaVersion(),
+                template.revision(), template.mode(), template.name(), template.description(), null,
+                new PipelineDraft.Wizard(wizard.root(), wizard.related(), wizard.transforms(), wizard.output(),
+                        wizard.sourceNodeConfigs(), ReadMode.SNAPSHOT_ONLY),
+                template.baseArtifactHash(), template.publishedDraftRevision(), template.publishedArtifactHash(),
+                template.createdAt(), template.updatedAt(), template.updatedBy());
+
+        assertThat(compiler.compile(snapshot).settings().readMode()).isEqualTo(ReadMode.SNAPSHOT_ONLY);
     }
 
     @Test
@@ -1158,18 +1175,35 @@ class PipelineDraftCompilerTest {
         var sync = ((ServeBlock.Inline) stored.serve()).sync().getFirst();
         assertThat(sync.matchFieldsForTable("orders_out")).contains(List.of("tenant", "order_no"));
         assertThat(sync.matchFieldsForTable("archive_out")).contains(List.of("ref", "tenant"));
+        assertThat(sync.createsMatchIndex()).isFalse();
     }
 
     @Test
-    void wizardCandidateAndPublicationKeepTheSameOrderedTargetFields() {
+    void wizardCandidateAndPublicationKeepTheSameOrderedTargetFieldsAndCreateMatchIndex() {
         var template = wizardDraft();
         var output = new PipelineDraft.Output("atlas", Map.of("sourceId", "atlas", "table", "archive",
-                "match_fields", List.of("tenant", "ref")));
+                "match_fields", List.of("tenant", "ref"), "create_match_index", true));
         var wizard = withWizard(template, template.wizard().root(), List.of(), List.of(), output);
         var candidate = compiler.compileCandidate(wizard);
         var published = compiler.compile(wizard);
         assertThat(((ServeBlock.Inline) candidate.serve()).sync()).isEqualTo(((ServeBlock.Inline) published.serve()).sync());
-        assertThat(((ServeBlock.Inline) published.serve()).sync().getFirst().matchFields()).containsExactly("tenant", "ref");
+        var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+        assertThat(sync.matchFields()).containsExactly("tenant", "ref");
+        assertThat(sync.createsMatchIndex()).isTrue();
+
+        // CamelCase createMatchIndex takes precedence over stale snake_case alias and omits when false.
+        var camelOverrides = withWizard(template, template.wizard().root(), List.of(), List.of(),
+                new PipelineDraft.Output("atlas", Map.of("sourceId", "atlas", "table", "archive",
+                        "createMatchIndex", false, "create_match_index", true)));
+        assertThat(((ServeBlock.Inline) compiler.compile(camelOverrides).serve()).sync().getFirst().createsMatchIndex())
+                .isFalse();
+
+        // createMatchIndex: true is rejected in append mode.
+        var appendWithIndex = withWizard(template, template.wizard().root(), List.of(), List.of(),
+                new PipelineDraft.Output("atlas", Map.of("sourceId", "atlas", "table", "archive",
+                        "writeMode", "append", "createMatchIndex", true)));
+        assertThatThrownBy(() -> compiler.compile(appendWithIndex))
+                .isInstanceOf(io.tapstate.core.dsl.DslException.class);
     }
 
     @Test

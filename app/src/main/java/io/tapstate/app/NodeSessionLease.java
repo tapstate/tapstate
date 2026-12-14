@@ -47,6 +47,7 @@ final class NodeSessionLease implements AutoCloseable {
     private final Runnable lost;
     private final ScheduledExecutorService renewer;
     private long attempt;
+    private volatile boolean stoppingAfterLoss;
 
     private final AtomicReference<Runnable> stopMember = new AtomicReference<>(() -> { });
 
@@ -283,7 +284,10 @@ final class NodeSessionLease implements AutoCloseable {
         if (current.compareAndSet(prior, null)) stopAfterLoss(reason, cause);
     }
 
+    boolean stoppingAfterLoss() { return stoppingAfterLoss; }
+
     private void stopAfterLoss(String reason, RuntimeException cause) {
+        stoppingAfterLoss = true;
         if (cause == null) {
             LOG.error("Node session lost: {}. Shutting down the Hazelcast member.", reason);
         } else {

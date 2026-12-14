@@ -1265,9 +1265,9 @@ class DraftModelSaveRefreshIT {
                 version: tapstate/v1
                 kind: serve
                 id: shared_delivery
-                sync: [{id: documents, source: outputdb, match_fields: [id]}]
+                sync: [{id: documents, source: outputdb, match_fields: [missing_id]}]
                 """;
-        var original = parser.parse(serve.replace(", match_fields: [id]", ""));
+        var original = parser.parse(serve.replace(", match_fields: [missing_id]", ""));
         store.artifacts().save(original);
         int firstReads = -1;
         for (var table : List.of("orders", "returns")) {
@@ -1297,7 +1297,7 @@ class DraftModelSaveRefreshIT {
         assertThat(commands(refused, "find", "source_schemas")).isEqualTo(2);
         assertThat(writeCommands(refused)).isZero();
         assertThat(store.artifacts().get("shared_delivery")).contains(original);
-        var valid = serve.replace("[id]", "[_id]");
+        var valid = serve.replace("[missing_id]", "[_id]");
         var applied = OpAuthenticationRequestCostIT.request(http, base, "POST", path, token,
                 Map.of("drafts", List.of(target, Map.of("content", valid))));
         assertThat(applied.status()).as("%s", applied.body()).isEqualTo(200);
@@ -1335,7 +1335,7 @@ class DraftModelSaveRefreshIT {
         assertThat(writeCommands(refused)).isZero();
         assertThat(refused.body().get("code")).isEqualTo("TS0010009");
         assertThat(refused.body().get("params")).isEqualTo(Map.of("path", "documents.orders.match_fields",
-                "value", "_id", "expected", "a required non-null scalar output field with a known type"));
+                "value", "_id", "expected", "a top-level non-container output field"));
         assertThat(store.artifacts().get("public_fields")).contains(original);
         assertThat(commands(refused, "find", "source_schemas")).isEqualTo(2);
         var valid = definition.replace("type: map", "type: filter").replace("fields: {id: false}", "expr: 'true'");

@@ -1,10 +1,6 @@
 package io.tapstate.app;
 
-import io.tapstate.hostedmcp.HostedMcpSourceProfile;
-import io.tapstate.hostedmcp.HostedMcpSourceProfiles;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
@@ -13,6 +9,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 public final class HostedMcpProperties {
 
     private boolean enabled;
+    // Retained for backward-compatible property binding only; hosted MCP accepts direct Source configs.
     private Map<String, SourceProfile> sourceProfiles = new LinkedHashMap<>();
 
     public boolean isEnabled() {
@@ -31,27 +28,12 @@ public final class HostedMcpProperties {
         this.sourceProfiles = sourceProfiles == null ? new LinkedHashMap<>() : new LinkedHashMap<>(sourceProfiles);
     }
 
-    HostedMcpSourceProfiles toSourceProfiles() {
-        if (sourceProfiles.isEmpty()) {
-            return HostedMcpSourceProfiles.empty();
-        }
-        List<HostedMcpSourceProfile> resolved = new ArrayList<>(sourceProfiles.size());
-        sourceProfiles.forEach((id, profile) -> {
-            if (profile == null) {
-                throw new IllegalArgumentException("Hosted MCP source profile must not be null: " + id);
-            }
-            resolved.add(new HostedMcpSourceProfile(
-                    id, profile.getConnector(), profile.getConfig(), profile.getDescription()));
-        });
-        return HostedMcpSourceProfiles.of(resolved);
-    }
-
     @Override
     public String toString() {
         return "HostedMcpProperties[enabled=" + enabled + ", sourceProfileIds=" + sourceProfiles.keySet() + "]";
     }
 
-    /** Operator-provisioned connection settings for one snapshot Source profile. */
+    /** Legacy property container retained solely so obsolete deployment settings do not break startup. */
     public static final class SourceProfile {
         private String connector;
         private Map<String, Object> config = new LinkedHashMap<>();

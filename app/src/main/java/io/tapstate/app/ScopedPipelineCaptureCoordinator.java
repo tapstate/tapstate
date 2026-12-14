@@ -71,6 +71,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private Function<String,Optional<SourceBindingSnapshot>> sharedStartupSourceIdentities = id -> sourceIdentities.apply(id);
     @FunctionalInterface interface Operations {SourceOperationObserver open(SourceBindingSnapshot identity,String domain,Runnable guard,Runnable local);}
     private Operations operations=(identity,domain,guard,local)->SourceOperationObserver.NONE;
+    private boolean boundedPdkDeliveries;
+
+    ScopedPipelineCaptureCoordinator withBoundedPdkDeliveries(boolean enabled) {
+        boundedPdkDeliveries = enabled;
+        return this;
+    }
     ScopedPipelineCaptureCoordinator withSourceOperations(Function<String,Optional<SourceBindingSnapshot>> identities,
             Operations observers){
         this.sourceIdentities=Objects.requireNonNull(identities);this.operations=Objects.requireNonNull(observers);return this;
@@ -86,7 +92,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             java.util.function.Consumer<io.tapstate.core.common.FailureFact> openingFailure){
         CapturePort port=ports.open(notes,config,guard,snapshot,stream);
         if (port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk) {
-            pdk.withOpeningFailure(openingFailure).withReadRetries(retryPolicies);
+            pdk.withOpeningFailure(openingFailure).withReadRetries(retryPolicies).withBoundedDeliveries(boundedPdkDeliveries);
             if (identity != null) pdk.withOperationObserver(operations.open(identity,domain,guard,local));
         }
         return port;
@@ -493,6 +499,31 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 }
                 return held.sources.values().stream().filter(source -> source.run!=null).map(source -> source.run.health().failureFact()).flatMap(Optional::stream).findFirst();
             }
+        }
+        @Override public Set<String> recoveryStreams(String pipeline) {
+            requireId(pipeline);
+            var held = session();
+            if (held.bounded) return Set.of();
+            var streams = new java.util.HashSet<String>();
+            for (var source : held.sources.values()) {
+                for (String table : source.selected.tables()) streams.add(held.label(source.id, table));
+            }
+            return Set.copyOf(streams);
+        }
+        @Override public boolean recoverySourcesAccepted(String pipeline) {
+            requireId(pipeline);
+            var held = session();
+            if (held.bounded) return false;
+            requireSession(held);
+            return held.sources.values().stream().allMatch(source -> {
+                if (!source.shared) return source.run != null && source.run.health().receivedSourcePosition();
+                if (source.owner != null) {
+                    var physical = source.owner.physical;
+                    return physical != null && physical.tail != null && physical.tail.health().receivedSourcePosition();
+                }
+                var remote = source.foreign;
+                return remote != null && source.srs.chains().hasAcceptedPosition(source.prepared.chainId(), remote);
+            });
         }
         @Override public boolean loadDelivered(String pipeline) {
             requireId(pipeline); var held=current();
@@ -2198,7 +2229,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         java.util.function.Function<io.tapstate.runtime.srs.SrsCaptureWriter, CapturePort> open = writer -> {
             CapturePort port=ports.open(opening,config,physical.guard,null,actual -> writer.prepare(actual,opening.preparedModelComparison(config,stores.notes(),connectors,physical.guard)));
             if(port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk){
-                pdk.withOpeningFailure(captured::set).withReadRetries(retryPolicies)
+                pdk.withOpeningFailure(captured::set).withReadRetries(retryPolicies).withBoundedDeliveries(boundedPdkDeliveries)
                         .withStreamRecovery(failure -> {
                             if (owner.physical == physical && physical.live.get()) owner.retry.interrupted(failure);
                         }, () -> {
@@ -2360,8 +2391,19 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
+    private boolean awaitingStartupOpener(Owner owner) {
+        if (owner.opener != null || owner.ended.get()) return false;
+        for (var original : owner.sessions) {
+            var session = sessions.get(original);
+            if (session != null && session.starting && !session.ended.get() && session.failure.get() == null) return true;
+        }
+        return false;
+    }
+
     private void scheduleMaintenance(Owner owner) {
         if (ownerOperations.isShutdown() || owner.stopping) return;
+        // A multi-source start can release the monitor while closing an earlier source's mismatched tail.
+        if (awaitingStartupOpener(owner)) return;
         var physical = owner.physical;
         var current = owner.controlStores;
         if (owner.ended.get() || owner.drainingReports() || owner.retry.waiting() || current == null
@@ -2724,7 +2766,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private static StartFrom readStart(PipelineResource pipeline) {
         var settings=pipeline.settings();return StartFrom.parse(settings==null || settings.startFrom()==null?"latest":settings.startFrom());
     }
-    private static CaptureStart sourceStart(PipelineResource pipeline) {
+    static CaptureStart sourceStart(PipelineResource pipeline) {
         var start=readStart(pipeline);
         return switch(start) {
             case StartFrom.Earliest ignored -> CaptureStart.earliest();

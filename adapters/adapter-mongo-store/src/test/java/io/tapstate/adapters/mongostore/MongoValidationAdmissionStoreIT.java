@@ -44,6 +44,58 @@ class MongoValidationAdmissionStoreIT {
         }
     }
 
+    @Test void anOriginalFailedReportKeepsItsFloorAcrossLaterFullAdmissionAndAnotherClient() {
+        try (var f = new Fixture()) {
+            f.prepareAlertOrdering();
+            var old = f.start(ValidationMode.FULL, 1, "old");
+            assertThat(f.first.reserve(old)).isEqualTo(Reservation.RESERVED);
+            assertThat(f.first.open(old)).isEqualTo(Birth.CREATED);
+            assertThat(f.first.close(old)).isEqualTo(Closure.CLOSED);
+            assertThat(f.first.stableAlertFailureFloor(old)).contains(2L);
+
+            var next = f.start(ValidationMode.FULL, 2, "new");
+            assertThat(f.second.reserve(next)).isEqualTo(Reservation.RESERVED);
+            assertThat(f.second.fullRecoveryFloor(f.task, null)).contains(3L);
+            assertThat(f.second.stableAlertFailureFloor(old)).contains(2L);
+
+            f.reports().deleteOne(new Document("_id", MongoValidationAdmissionStore.reportId(old.run())));
+            assertThat(f.second.stableAlertFailureFloor(old)).isEmpty();
+        }
+    }
+
+    @Test void sameSequenceIncrementalRefusalReplayKeepsItsOwnEarlierFullFloor() {
+        try (var f = new Fixture()) {
+            f.prepareAlertOrdering();
+            var old = f.start(ValidationMode.INCREMENTAL, 1, "refused");
+            assertThat(f.first.stableAlertFailureFloor(old)).contains(1L);
+            assertThat(f.reports().countDocuments()).isZero();
+            assertThat(f.second.reserve(f.start(ValidationMode.FULL, 1, "full"))).isEqualTo(Reservation.RESERVED);
+            assertThat(f.second.stableAlertFailureFloor(old)).contains(1L);
+
+            var fresh = f.start(ValidationMode.INCREMENTAL, 1, "independent");
+            assertThat(f.second.stableAlertFailureFloor(fresh)).contains(2L);
+            assertThat(f.second.reserve(fresh)).isEqualTo(Reservation.RESERVED);
+            assertThat(f.first.stableAlertFailureFloor(old)).isEmpty();
+            assertThat(MongoValidationAdmissionStore.refusalOrders(f.tasks().find().first())).doesNotContainKey("incremental");
+        }
+    }
+
+    @Test void anExpiredIncrementalReportCannotBeReplayedAsANewRefusalWithItsClosedPermission() {
+        try (var f = new Fixture()) {
+            f.prepareAlertOrdering();
+            var old = f.start(ValidationMode.INCREMENTAL, 1, "expired");
+            assertThat(f.first.reserve(old)).isEqualTo(Reservation.RESERVED);
+            assertThat(f.first.open(old)).isEqualTo(Birth.CREATED);
+            assertThat(f.first.close(old)).isEqualTo(Closure.CLOSED);
+            assertThat(f.first.stableAlertFailureFloor(old)).contains(1L);
+            assertThat(f.second.reserve(f.start(ValidationMode.FULL, 1, "later-full"))).isEqualTo(Reservation.RESERVED);
+            f.reports().deleteOne(new Document("_id", MongoValidationAdmissionStore.reportId(old.run())));
+
+            assertThat(f.second.stableAlertFailureFloor(old)).isEmpty();
+            assertThat(MongoValidationAdmissionStore.refusalOrders(f.tasks().find().first())).isEmpty();
+        }
+    }
+
     @Test void cancellationBeforeBirthRevokesDelayedCreateAndCannotAffectTheSuccessor() {
         try (var f = new Fixture()) {
             var old = f.start(ValidationMode.FULL, 1, "old");
@@ -271,6 +323,20 @@ class MongoValidationAdmissionStoreIT {
             }
             seed();
         }
+        void prepareAlertOrdering() {
+            tasks().updateOne(new Document("_id", MongoValidationAdmissionStore.taskId(task)),
+                    new Document("$set", new Document("closed", false).append("formatVersion", 2)
+                            .append("modes.full", MongoValidationTaskCodec.initialMode(true, 1L))));
+            var scope = new io.tapstate.spi.store.CacheBusinessScope("cluster", 1, "cache");
+            var validation = MongoValidationSchema.configurationMarker("installation", "READY", 0, scope)
+                    .append("successHandoff", new Document("formatVersion", 1).append("operationId",
+                            UUID.randomUUID().toString()).append("phase", "READY"));
+            SystemCollections.SCHEMA_MIGRATIONS.on(database).insertOne(new Document("_id", "config")
+                    .append("installedVersion", 3).append("validation", validation));
+            SystemCollections.CONFIGURATION_VERSION.on(database).insertOne(new Document("_id", "configuration")
+                    .append("revision", 1L).append("alertWriteFence", 0L));
+        }
+
         void seed() {
             tasks().insertOne(new Document("_id", MongoValidationAdmissionStore.taskId(task)).append("formatVersion", 1)
                     .append("taskGeneration", task.generation().toString()).append("revision", 1L)

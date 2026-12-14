@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.control.core.PipelineObservationQueryService.SnapshotObservation;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.lifecycle.*;
@@ -10,6 +11,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.function.Consumer;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 /** A fixed admitted cache owner; ordinary queries never acquire permission for unscoped runtime writes. */
@@ -162,6 +164,48 @@ final class ThreeLayerStorePort implements StorePort {
                 this::metadataStores, true);
     }
 
+    boolean cdcStartAdmissionEnabled() {
+        active();
+        return configuration.startAdmissionEnabled();
+    }
+
+    io.tapstate.spi.store.RequiredNoteStore startPlanningNotes() {
+        active();
+        return configuration.requiredNotes().guardedBy(this::active);
+    }
+
+    Optional<DirectChannelProgress> startPlanningDirect(DirectChannelPreparation original) {
+        active();
+        return startHasNoPreparedReader(original.context().scope()) ? Optional.empty()
+                : Optional.of(bound.cache().directChannels(business(), this::active).load(original.context()));
+    }
+
+    Optional<io.tapstate.adapters.pdk.ConnectorNoteScopes> startPlanningDirectNotes(
+            PipelineIntentScope scope, SourceCaptureResolution selection, String artifactHash) {
+        var binding = captureBinding(scope, selection);
+        if (binding == null || binding.chainId() != null || !binding.sha256().equals(artifactHash)
+                || !selection.config().connectorId().equals(binding.connectorId())) return Optional.empty();
+        var notes = startPlanningNotes();
+        var global = notes.open(startGlobalNotes(scope));
+        return Optional.of(io.tapstate.adapters.pdk.ConnectorNoteScopes.forBoundRun(notes,
+                io.tapstate.adapters.pdk.ConnectorStateNamespace.of(
+                        new io.tapstate.core.model.PipelineNode(scope.pipelineId(), selection.sourceId()),
+                        io.tapstate.core.model.PipelineNode.Purpose.CAPTURE),
+                binding.notes(), global, this::active));
+    }
+
+    static io.tapstate.spi.store.RequiredNoteOwner startGlobalNotes(PipelineIntentScope scope) {
+        return new io.tapstate.spi.store.RequiredNoteOwner(scope.bindingVersion(), "pdk.global-state",
+                io.tapstate.spi.store.RequiredNoteOwner.Kind.GLOBAL, scope.clusterId(), 0);
+    }
+
+    boolean startHasNoPreparedReader(PipelineIntentScope scope) {
+        active();
+        var facts = configuration.preparations().read(scope.pipelineId()).orElseThrow(ThreeLayerStorePort::refused);
+        return facts.scope() == null && facts.stateGeneration() == scope.stateGeneration()
+                && facts.phase() == PipelinePreparation.Phase.UNASSIGNED;
+    }
+
     SrsStores startPlanningSrs() {
         active();
         return bound.cache().startPlanningSrs(business(), this::active);
@@ -205,6 +249,27 @@ final class ThreeLayerStorePort implements StorePort {
         return sharedDescriptor(scope(pipeline.id()), source, canonical,
                 id -> configuration.capturePreparations().read(business(), id), this::metadataStores)
                 .map(CapturePreparation::captureId);
+    }
+
+    boolean startReadsSameCapture(PipelineIntentScope scope, SourceCaptureResolution selected,
+            SourceCaptureResolution canonical, String artifactHash) {
+        active();
+        var binding = captureBinding(scope, selected);
+        if (binding != null) {
+            return artifactHash.equals(binding.sha256()) && selected.config().connectorId().equals(binding.connectorId())
+                    && selected.chainId().value().equals(binding.chainId());
+        }
+        String canonicalChain = canonical.chainId().value();
+        var capture = io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(canonicalChain);
+        var preparation = configuration.startPlanningCapture(scope, business(), capture);
+        if (preparation.isEmpty() || !canonicalChain.equals(preparation.orElseThrow().canonicalChainId())
+                || !selected.chainId().value().equals(preparation.orElseThrow().chainId())) return false;
+        var notes = startPlanningNotes();
+        var owner = new io.tapstate.spi.store.RequiredNoteOwner(scope.bindingVersion(), "pdk.chain." + canonicalChain,
+                io.tapstate.spi.store.RequiredNoteOwner.Kind.CHAIN, canonicalChain, 0);
+        return notes.originIfPresent(notes.open(owner)).filter(origin ->
+                io.tapstate.adapters.pdk.ConnectorNoteOrigin.matches(origin, selected.config().connectorId(),
+                        artifactHash, selected.config().settings(), selected.config().nodeConfig())).isPresent();
     }
 
     private ConnectorRunBindings.Binding captureBinding(PipelineIntentScope scope, SourceCaptureResolution canonical) {
@@ -630,6 +695,9 @@ final class ThreeLayerStorePort implements StorePort {
             active(); return configuration.intents().load(pipeline).filter(value -> !value.deleted()).map(PipelineIntentSnapshot::desired);
         }
         @Override public List<String> pipelineIds() { active(); return configuration.intents().pipelineIds(); }
+        @Override public List<PipelineIntentStore.ScanCandidate> topologyIntents() {
+            active(); return configuration.intents().guardedBy(ThreeLayerStorePort.this::active).scanCandidates();
+        }
         @Override public void delete(String pipeline) { throw refused(); }
     }
     @Override public StateStore state() {
@@ -731,7 +799,7 @@ final class ThreeLayerStorePort implements StorePort {
                 var observed = entry.getValue();
                 result.put(id, new PipelineCatalogState(observed.observation(), current.desired(), current.intentFailure(),
                         observed.runningObservationUnavailable(), observed.checkpoint(),
-                        current.preparation().scope(), current.completedStopClear()));
+                        current.preparation().scope(), current.completedStopClear(), null, current.startAdmissionFailure()));
             }
         }
     }
@@ -741,7 +809,8 @@ final class ThreeLayerStorePort implements StorePort {
         var scopes = new ArrayList<PipelineIntentScope>();
         for (var entry : headers.entrySet()) {
             var header = entry.getValue();
-            if (includeIntents && header.recovering()) continue;
+            if (header.mapping().phase() != PipelineStateMapping.Phase.ACTIVE
+                    || (includeIntents && header.recovering())) continue;
             if (header.preparation().phase() == PipelinePreparation.Phase.COMPLETE) {
                 var scope = activeScope(entry.getKey(), header.mapping());
                 if (scope.equals(header.preparation().scope())) scopes.add(scope);
@@ -754,13 +823,19 @@ final class ThreeLayerStorePort implements StorePort {
             Map<String, MongoConfigurationDomain.PipelineDisplayHeader> headers, boolean includeIntents,
             Map<String, PipelineCatalogState> result) {
         headers.forEach((id, header) -> {
+            if (header.mapping().phase() == PipelineStateMapping.Phase.RETIRING) {
+                result.put(id, new PipelineCatalogState(Optional.empty(), header.desired(),
+                        header.intentFailure(), false, io.tapstate.core.lifecycle.PipelineState.STOPPED, null,
+                        false, null, true));
+                return;
+            }
             if (includeIntents && header.recovering()) return;
             if (header.preparation().phase() != PipelinePreparation.Phase.COMPLETE) {
                 result.put(id, new PipelineCatalogState(startFailure(id, header), header.desired(),
                         header.intentFailure(), false, io.tapstate.core.lifecycle.PipelineState.NEW, null,
                         header.completedStopClear(), header.unprovenStopClear()
                                 ? new io.tapstate.core.lifecycle.ObservationFailure(IoError.PIPELINE_CLEAR_UNPROVEN.code(),
-                                        Map.of(PIPELINE_PARAM, id)) : null));
+                                        Map.of(PIPELINE_PARAM, id)) : null, header.startAdmissionFailure()));
             }
         });
     }
@@ -779,39 +854,71 @@ final class ThreeLayerStorePort implements StorePort {
             }
             @Override public Optional<Observation> read(String pipeline) {
                 if (control != null) return readObservation(pipeline, scope(pipeline));
-                active();
-                var retained = configuration.pipelineStates().read(pipeline);
-                active();
-                if (retained.isPresent() && !pipeline.equals(retained.orElseThrow().pipelineId())) throw refused();
-                if (retained.isEmpty() || retained.orElseThrow().phase() == PipelineStateMapping.Phase.RETIRED) {
-                    // A retained deletion fence is not an observable run. Only CONFIG absence can
-                    // classify this as unknown; a live definition with a missing mapping stays fenced.
-                    boolean absent = configuration.artifacts().get(pipeline)
-                            .filter(io.tapstate.core.model.PipelineResource.class::isInstance).isEmpty();
-                    active();
-                    if (absent) return Optional.empty();
-                    throw refused();
-                }
-                var mapping = retained.orElseThrow();
-                if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING
-                        || mapping.phase() == PipelineStateMapping.Phase.RETIRING) return Optional.empty();
-                var original = activeScope(pipeline, mapping);
-                try {
-                    var observation = readObservation(pipeline, original);
-                    // A display read never carries an old observation across a state transition.
-                    return mapping.equals(currentMapping(pipeline)) ? observation : Optional.empty();
-                } catch (TapstateException failure) {
-                    boolean retiredScope = failure.code() == IoError.WORKLOAD_CLAIM_FENCED
-                            || failure.code() == IoError.CACHE_BUSINESS_FENCED;
-                    if (!retiredScope || mapping.equals(currentMapping(pipeline))) throw failure;
-                    return Optional.empty();
-                }
+                return readPublishedObservation(pipeline, (scope, observation) -> observation);
             }
             @Override public void save(Observation observation) { throw refused(); }
             @Override public void delete(String pipeline) { throw refused(); }
         };
     }
+
+    Optional<SnapshotObservation> readSnapshot(String pipeline, boolean currentOnly) {
+        return readPublishedObservation(pipeline, (scope, observation) -> {
+            if (!currentOnly && observation.initialLoad() == null) return new SnapshotObservation(observation, true);
+            try {
+                // Sample the committed intent after CACHE. An accepted clearing Start can precede
+                // the scope change, and the scope's progress belongs to the preceding run until then.
+                var intent = configuration.loadSnapshotIntent(pipeline);
+                if (intent.isPresent() && !scope.equals(intent.orElseThrow().scope())) throw refused();
+                boolean clearingStart = intent.filter(value -> !value.deleted())
+                        .map(PipelineIntentSnapshot::desired)
+                        .filter(desired -> desired.targetState() == PipelineState.RUNNING
+                                && desired.purgeState() && desired.reassemble())
+                        .isPresent();
+                return new SnapshotObservation(observation, !clearingStart);
+            } catch (TapstateException unavailable) {
+                if (currentOnly) throw unavailable;
+                // The compatible table map does not need the intent. Its execution-owned load does.
+                return new SnapshotObservation(observation, false);
+            }
+        });
+    }
+
+    private <T> Optional<T> readPublishedObservation(
+            String pipeline, BiFunction<PipelineIntentScope, Observation, T> project) {
+        active();
+        var retained = configuration.pipelineStates().read(pipeline);
+        active();
+        if (retained.isPresent() && !pipeline.equals(retained.orElseThrow().pipelineId())) throw refused();
+        if (retained.isEmpty() || retained.orElseThrow().phase() == PipelineStateMapping.Phase.RETIRED) {
+            // A retained deletion fence is not an observable run. Only CONFIG absence can
+            // classify this as unknown; a live definition with a missing mapping stays fenced.
+            boolean absent = configuration.artifacts().get(pipeline)
+                    .filter(io.tapstate.core.model.PipelineResource.class::isInstance).isEmpty();
+            active();
+            if (absent) return Optional.empty();
+            throw refused();
+        }
+        var mapping = retained.orElseThrow();
+        if (mapping.phase() == PipelineStateMapping.Phase.REBUILDING
+                || mapping.phase() == PipelineStateMapping.Phase.RETIRING) return Optional.empty();
+        var original = activeScope(pipeline, mapping);
+        try {
+            var reading = readObservation(pipeline, original).map(observation -> project.apply(original, observation));
+            // A display read never carries an old observation across a state transition.
+            return mapping.equals(currentMapping(pipeline)) ? reading : Optional.empty();
+        } catch (TapstateException failure) {
+            boolean retiredScope = failure.code() == IoError.WORKLOAD_CLAIM_FENCED
+                    || failure.code() == IoError.CACHE_BUSINESS_FENCED;
+            if (!retiredScope || mapping.equals(currentMapping(pipeline))) throw failure;
+            return Optional.empty();
+        }
+    }
     private static Optional<Observation> startFailure(String pipeline, MongoConfigurationDomain.PipelineDisplayHeader header) {
+        var refusal = header.startAdmissionFailure();
+        if (refusal != null) {
+            return Optional.of(new Observation(pipeline, PipelineState.FAILED, Map.of(), Map.of(), Map.of(),
+                    refusal, null, List.of()));
+        }
         return header.startFailure().map(code -> new Observation(pipeline, PipelineState.FAILED, Map.of(), Map.of(), Map.of(),
                 new io.tapstate.core.lifecycle.ObservationFailure(code.code(),
                         code == io.tapstate.spi.store.IoError.PIPELINE_STATE_REBUILD_REQUIRED ? Map.of(PIPELINE_PARAM, pipeline) : header.startFailureParams()),

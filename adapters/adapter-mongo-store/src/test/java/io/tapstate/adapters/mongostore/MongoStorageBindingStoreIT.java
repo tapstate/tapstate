@@ -14,9 +14,11 @@ import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.spi.store.ClusterHistoryResetInventory;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.RequiredNoteOwner;
 import io.tapstate.spi.store.StorageBinding;
+import io.tapstate.spi.store.StorageRecoveryCommands;
 import io.tapstate.spi.store.StorageSetupScope;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
@@ -30,6 +32,7 @@ import org.testcontainers.utility.DockerImageName;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -78,6 +81,45 @@ class MongoStorageBindingStoreIT {
             SystemCollections.SOURCES.on(f.database).deleteOne(new Document("_id", "views"));
             assertThat(f.domain.artifacts().get("views")).isEmpty();
             assertThatThrownBy(() -> f.domain.storageStatusRead(true)).satisfies(MongoStorageBindingStoreIT::unreadable);
+        });
+    }
+
+    @Test
+    void originalCloudActivationIsFencedOnceHistoryResetIsConfirmed() {
+        withPrepared(f -> {
+            var original = f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.CLOUD, CACHE,
+                    source("atlas-store", "master")).preparation();
+            f.domain.bindings().complete(SCOPE);
+            var inventory = new ClusterHistoryResetInventory(Map.of("cache", List.of("cache_identity")),
+                    Set.of("cluster_recovery_queue"), "a".repeat(64));
+            var manifest = new StorageRecoveryCommands.Manifest(
+                    new StorageRecoveryCommands.Selection(StorageRecoveryCommands.Extent.CLUSTER_HISTORY_RESET, Set.of()),
+                    Set.of(), Map.of(), "b".repeat(64), f.revision(), null, inventory);
+            var recoveries = f.domain.recoveryCommands();
+            var planned = recoveries.plan(original.authScope(), manifest, null, null);
+            assertThat(f.domain.storageStatusRead(false).recovery()).contains(planned);
+            f.domain.requireOriginalInitialPreparation(original);
+
+            var confirmed = recoveries.confirm(planned);
+            assertThat(f.domain.storageStatusRead(false).recovery()).contains(confirmed);
+            assertThatThrownBy(() -> f.domain.requireOriginalInitialPreparation(original)).satisfies(MongoStorageBindingStoreIT::refused);
+        });
+    }
+
+    @Test
+    void unadmittedCloudStatusStillSeesAnOrdinaryRecoveryPlan() {
+        withPrepared(f -> {
+            var original = f.domain.bindings().commitWithFirstCache(SCOPE, StorageBinding.Mode.CLOUD, CACHE,
+                    source("atlas-store", "master")).preparation();
+            f.domain.bindings().complete(SCOPE);
+            var manifest = new StorageRecoveryCommands.Manifest(
+                    new StorageRecoveryCommands.Selection(StorageRecoveryCommands.Extent.CLUSTER, Set.of()),
+                    Set.of(), Map.of(), "a".repeat(64), f.revision());
+            var recoveries = f.domain.recoveryCommands();
+            var confirmed = recoveries.confirm(recoveries.plan(original.authScope(), manifest, null, null));
+
+            assertThat(f.domain.storageStatusRead(false).recovery()).contains(confirmed);
+            assertThatThrownBy(() -> f.domain.requireOriginalInitialPreparation(original)).satisfies(MongoStorageBindingStoreIT::refused);
         });
     }
 

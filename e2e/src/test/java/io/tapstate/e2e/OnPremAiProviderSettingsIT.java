@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpServer;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.AiProviderClient;
 import io.tapstate.control.core.AiProviderSettings;
 import io.tapstate.control.core.OpenAiCompatibleClient;
@@ -327,6 +328,19 @@ class OnPremAiProviderSettingsIT {
                 var reviewResult = (Map<?, ?>) JsonReader.parse(review);
                 assertThat(reviewResult.get("valid")).isEqualTo(true);
 
+                String draftEndpoint = "/api/pipelines/orders/draft";
+                var beforeValidation = control.pipelineDraft("orders").orElseThrow();
+                var invalidCandidate = new LinkedHashMap<String, Object>();
+                candidate.forEach((key, value) -> invalidCandidate.put((String) key, value));
+                invalidCandidate.put("destinationOnFullLoad", "private-policy-value");
+                assertRejectedField(control, draftEndpoint, invalidCandidate, "destinationOnFullLoad", "unsupported-policy",
+                        "destinationOnFullLoad must be append, clear, or fail.");
+                invalidCandidate.remove("destinationOnFullLoad");
+                invalidCandidate.put("destinationMatchFields", "private-field-value");
+                assertRejectedField(control, draftEndpoint, invalidCandidate, "destinationMatchFields", "expected-array",
+                        "destinationMatchFields must be an array.");
+                assertThat(control.pipelineDraft("orders")).contains(beforeValidation);
+
                 var clearedCandidate = new LinkedHashMap<String, Object>();
                 candidate.forEach((k, v) -> clearedCandidate.put((String) k, v));
                 clearedCandidate.put("destinationMatchFields", List.of());
@@ -340,6 +354,20 @@ class OnPremAiProviderSettingsIT {
                         .doesNotContain("match_fields");
             }
         } finally { upstream.stop(0); }
+    }
+
+    private static void assertRejectedField(ControlPlane control, String endpoint, Map<?, ?> candidate,
+            String path, String reasonId, String reason) {
+        String body = control.sourceRequest("POST", endpoint + ":assistant-validate",
+                Map.of("revision", 1, "candidateWizard", candidate), null, 200).body();
+        var result = (Map<?, ?>) JsonReader.parse(body);
+        assertThat(result.get("valid")).isEqualTo(false);
+        assertThat(result.containsKey("candidateWizard")).isFalse();
+        assertThat(((Map<?, ?>) result.get("validation")).get("diagnostics")).isEqualTo(List.of(
+                Map.of("code", ControlError.AI_INVALID_PROPOSAL.code(), "params", Map.of()),
+                Map.of("code", ControlError.MALFORMED_REQUEST.code(), "params", Map.of("reason", reason),
+                        "path", path, "reasonId", reasonId)));
+        assertThat(body).doesNotContain("private-policy-value", "private-field-value");
     }
 
     private static void seedOrdersAndItemsSources(MongoConfigurationDomain configuration, MongoCacheDomain cache) {

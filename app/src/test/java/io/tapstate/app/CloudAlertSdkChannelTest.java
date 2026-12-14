@@ -94,6 +94,54 @@ class CloudAlertSdkChannelTest {
         byte[] bytes = response.getBytes(StandardCharsets.UTF_8); exchange.getResponseHeaders().set("Content-Type", "application/json");
         exchange.sendResponseHeaders(status, bytes.length); exchange.getResponseBody().write(bytes);
     }
+    @Test void exactValidationSuccessUsesTheVerifiedEventEndpointAndOriginalKey() throws Exception {
+        var destination=binding();
+        var key=new DeliveryKey(new DeliveryKey.NotificationRound(destination.scope(),"original-run","original-command",
+                "route-1","route-inc",DeliveryKey.Kind.EVENT,1),"cloud-sdk",destination.receiverIncarnation(),destination.targetId());
+        var fields=new AlertIntent.BusinessFields("validation.succeeded",Map.of("pipelineId","orders","taskId","daily-check","runId","run-1"));
+        var completedAt=Instant.parse("2026-12-05T00:00:00Z");
+        var bytes=CloudAlertEventWire.encodeValidationSuccess(origin,destination,key,completedAt,fields);
+        try(var channel=channel(Duration.ofSeconds(2))) {
+            var result=channel.send(new NotificationChannel.Request(destination,NotificationChannel.Purpose.BUSINESS,
+                    "delivery-success","attempt-success",Instant.now().plusSeconds(3),"application/json",bytes));
+            assertThat(result.outcome()).isEqualTo(DeliveryEvidence.Outcome.ACCEPTED);
+            assertThat(result.receipt().remoteId()).isEqualTo(EVENT);
+        }
+        assertThat(calls).hasValue(1);assertThat(body.get().path("type").asText()).isEqualTo("cluster.validation.succeeded");
+        assertThat(body.get().path("severity").asText()).isEqualTo("INFO");
+        assertThat(java.time.OffsetDateTime.parse(body.get().path("occurredAt").asText()).toInstant()).isEqualTo(completedAt);
+        assertThat(body.get().path("dedupeKey").asText()).isEqualTo(CloudAlertEventWire.dedupe(origin,destination,key));
+        assertThat(body.get().path("payload").path("taskId").asText()).isEqualTo("daily-check");
+    }
+
+    @Test void arbitraryProductEventsCannotUseTheValidationEventAdmission() throws Exception {
+        var destination=binding();
+        var key=new DeliveryKey(new DeliveryKey.NotificationRound(destination.scope(),"original-run","original-command",
+                "route-1","route-inc",DeliveryKey.Kind.EVENT,1),"cloud-sdk",destination.receiverIncarnation(),destination.targetId());
+        var fields=new AlertIntent.BusinessFields("validation.succeeded",Map.of("pipelineId","orders","taskId","daily-check","runId","run-1"));
+        var original=CloudAlertEventWire.encodeValidationSuccess(origin,destination,key,Instant.EPOCH,fields);
+        for(String invalid:List.of("cluster.product.validation.succeeded","cluster.validation.other")) {
+            var tree=(ObjectNode)JSON.readTree(original);tree.put("type",invalid);
+            try(var channel=channel(Duration.ofSeconds(2))){
+                assertThatThrownBy(()->channel.send(new NotificationChannel.Request(destination,NotificationChannel.Purpose.BUSINESS,
+                        "delivery-success","attempt-success",Instant.now().plusSeconds(3),"application/json",JSON.writeValueAsBytes(tree))))
+                        .isInstanceOf(TapstateException.class);
+            }
+        }
+        for(var mutation:List.<java.util.function.Consumer<ObjectNode>>of(
+                event->event.put("severity","CRITICAL"),
+                event->((ObjectNode)event.path("payload")).put("technical","unapproved-stack-sentinel"),
+                event->((ObjectNode)event.path("payload")).remove("runId"))) {
+            var tree=(ObjectNode)JSON.readTree(original);mutation.accept(tree);
+            try(var channel=channel(Duration.ofSeconds(2))){
+                assertThatThrownBy(()->channel.send(new NotificationChannel.Request(destination,NotificationChannel.Purpose.BUSINESS,
+                        "delivery-success","attempt-success",Instant.now().plusSeconds(3),"application/json",JSON.writeValueAsBytes(tree))))
+                        .isInstanceOf(TapstateException.class);
+            }
+        }
+        assertThat(calls).hasValue(0);
+    }
+
     @Test void fixedWireEnvelopeMatchesGoldenAndReceiptIsAdditive() throws Exception {
         var d=binding();
         byte[] encoded=CloudAlertEventWire.encode(URI.create("https://control.example"),d,key(d,DeliveryKey.Kind.FAULT,1),

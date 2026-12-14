@@ -89,6 +89,188 @@ class StoreBackedDagSourceScopedModelTest {
     }
 
     @Test
+    void retainedSwitchRefusesNonUniqueMatchSelectionWhileUnchangedAndFreshGenerationsSucceed() {
+        var f = fixture(false);
+        var parser = new io.tapstate.core.dsl.DslParser();
+        var template = """
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [{id: src, srs: true}]
+                serve:
+                  from: orders
+                  sync:
+                    - {id: first, source: dest, on_full_load: clear%s}
+                """;
+        var id = new SourceField("id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        var customerId = new SourceField("customer_id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        var model = new SourceModel(List.of(new SourceTable("orders", List.of(id, customerId),
+                List.of("id"), List.of())));
+        f.store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1, model));
+        var source = StoredArtifacts.requireSource(f.store.artifacts(), "src");
+        var snapshot = SourceModelSnapshot.capture("p", List.of(source), f.store.schemas());
+        // Generation > 1 with on_full_load: clear routes through the retained switch planner.
+        var scope = new PipelineIntentScope("cluster-a", 1, "cache-a", "p", 2);
+        var physical = TargetModelResolver.resolveAll(source, model).get("orders");
+
+        var inferredPipeline = (PipelineResource) parser.parse(template.formatted(""));
+        var uniqueIdPipeline = (PipelineResource) parser.parse(template.formatted(", match_fields: [id]"));
+        var nonUniquePipeline = (PipelineResource) parser.parse(template.formatted(", match_fields: [customer_id]"));
+
+        // 1. Inferred -> unique succeeds, whereas inferred -> non-unique is refused with SYNC_MATCH_CHANGE_UNVERIFIED.
+        f.store.artifacts().save(inferredPipeline);
+        var inferredReceipt = new SinkPreparationStore.Input(
+                new SinkPreparationStore.Key(scope, io.tapstate.core.model.PipelineNode.Purpose.SYNC, "first", "orders"),
+                io.tapstate.adapters.pdk.PdkSinkPreparations.modelHash(
+                        new io.tapstate.spi.sink.TargetTable("orders", physical.fields(), physical.indexes())),
+                io.tapstate.core.model.OnFullLoad.CLEAR, true);
+        var uniquePlan = f.source.stoppedSyncPlan(scope, snapshot, List.of(inferredReceipt), uniqueIdPipeline);
+        assertThat(uniquePlan.preparations()).singleElement()
+                .satisfies(input -> assertThat(input.matchFields()).containsExactly("id"));
+        assertThatThrownBy(() -> f.source.stoppedSyncPlan(scope, snapshot, List.of(inferredReceipt), nonUniquePipeline))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                    assertThat(failure.args())
+                            .containsEntry("pipeline", "p")
+                            .containsEntry("node", "first")
+                            .containsEntry("table", "orders");
+                });
+
+        // 2. Proven unique -> non-unique is refused with SYNC_MATCH_CHANGE_UNVERIFIED, while unique -> inferred succeeds.
+        f.store.artifacts().save(uniqueIdPipeline);
+        var uniqueReceipt = uniquePlan.preparations().getFirst();
+        var uniqueToInferred = f.source.stoppedSyncPlan(scope, snapshot, List.of(uniqueReceipt), inferredPipeline);
+        assertThat(uniqueToInferred.preparations()).singleElement()
+                .satisfies(input -> assertThat(input.matchFields()).isEmpty());
+        assertThatThrownBy(() -> f.source.stoppedSyncPlan(scope, snapshot, List.of(uniqueReceipt), nonUniquePipeline))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
+
+        // 3. Non-unique -> proven unique or inferred is refused with SYNC_MATCH_CHANGE_UNVERIFIED.
+        f.store.artifacts().save(nonUniquePipeline);
+        String nonUniqueHash = CanonicalHash.ofText(io.tapstate.core.common.JsonWriter.write(
+                List.of("match-non-unique-v1", "first", "orders", List.of("customer_id"))));
+        var nonUniqueTarget = new io.tapstate.spi.sink.TargetTable("orders", physical.fields(), physical.indexes(),
+                null, List.of("customer_id"), nonUniqueHash, false, false);
+        var nonUniqueReceipt = new SinkPreparationStore.Input(
+                new SinkPreparationStore.Key(scope, io.tapstate.core.model.PipelineNode.Purpose.SYNC, "first", "orders"),
+                io.tapstate.adapters.pdk.PdkSinkPreparations.modelHash(nonUniqueTarget),
+                io.tapstate.core.model.OnFullLoad.CLEAR, true, List.of("customer_id"), nonUniqueHash);
+        for (var candidate : List.of(uniqueIdPipeline, inferredPipeline)) {
+            assertThatThrownBy(() -> f.source.stoppedSyncPlan(scope, snapshot, List.of(nonUniqueReceipt), candidate))
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
+        }
+
+        // 4. Unchanged non-unique stop/start keeps the original receipt without triggering a switch,
+        // and a fresh generation with no retained receipts plans the non-unique pipeline cleanly.
+        NativePipelineRecovery.requireOriginalMatchFields(nonUniquePipeline, List.of(nonUniqueReceipt));
+        var freshRoster = prepareNativeRoster(f, nonUniquePipeline, mock(RequiredNoteStore.class));
+        assertThat(freshRoster.sourceModels()).isPresent();
+        assertThat(f.views.targetRosters.getLast()).singleElement()
+                .satisfies(input -> {
+                    assertThat(input.matchFields()).containsExactly("customer_id");
+                    assertThat(input.matchOriginHash()).isEqualTo(nonUniqueHash);
+                });
+
+        // 5. Stopped Nest candidate also refuses switching to a non-unique match selection.
+        var nestText = """
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [{id: src, srs: true}, {id: customers_src, srs: true}]
+                transforms:
+                  - id: nested
+                    type: nest
+                    from: {o: orders, c: customers}
+                    root:
+                      from: o
+                      key: [id]
+                      embed:
+                        - from: c
+                          on: {id: customer_id}
+                          as: object
+                          path: customer
+                serve:
+                  from: nested
+                  sync:
+                    - {id: first, source: dest%s}
+                """;
+        var nestInferred = (PipelineResource) parser.parse(nestText.formatted(""));
+        f.store.artifacts().save(nestInferred);
+        f.views.targetRosters.clear();
+        f.views.current.set(ORIGINAL);
+        var nestModels = prepareNativeRoster(f, nestInferred, mock(RequiredNoteStore.class)).sourceModels().orElseThrow();
+        var nestReceipts = f.views.targetRosters.getFirst();
+        var positions = mock(StoppedWriterCoverage.class);
+        var point = new io.tapstate.core.event.ChainPosition(new io.tapstate.core.event.SourceOrder(1, 8), "cut");
+        when(positions.confirmed("src", "orders")).thenReturn(point);
+        when(positions.confirmed("customers_src", "customers")).thenReturn(point);
+        var nestOriginal = f.source.stoppedNestOutputs(SCOPE, nestInferred, nestModels, nestReceipts, "default", positions);
+        var nestNonUnique = (PipelineResource) parser.parse(nestText.formatted(", match_fields: [customer_id]"));
+        assertThatThrownBy(() -> f.source.stoppedNestCandidate(nestOriginal, nestModels, nestNonUnique))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
+    }
+
+    @Test
+    void stoppedSyncTargetVerificationRefusesNonUniqueCandidateEvenWithPhysicalUniqueIndex() {
+        var fields = List.of(
+                new io.tapstate.spi.sink.TargetField("id", "BIGINT", true, io.tapstate.core.common.TapstateType.INT64),
+                new io.tapstate.spi.sink.TargetField("order_no", "VARCHAR", false, io.tapstate.core.common.TapstateType.STRING),
+                new io.tapstate.spi.sink.TargetField("customer_id", "BIGINT", false, io.tapstate.core.common.TapstateType.INT64));
+        var previous = new StoppedKeyPairs.Identity("first", "orders", List.of("order_no"), List.of());
+        var nonUniqueTarget = new io.tapstate.spi.sink.TargetTable("orders", fields, List.of(), null,
+                List.of("customer_id"), "hash", false, false);
+        var nonUniqueDestination = new StoppedSyncTargets.Destination(previous, nonUniqueTarget);
+
+        // Refuses non-unique candidates before opening a connector or inspecting indexes.
+        assertThatThrownBy(() -> nonUniqueDestination.requireIndexes("p", null, null, () -> {}, null))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                    assertThat(failure.args())
+                            .containsEntry("pipeline", "p")
+                            .containsEntry("node", "first")
+                            .containsEntry("table", "orders");
+                });
+
+        // Refuses both when no unique index exists on customer_id and when a physical unique index does exist.
+        var withoutCustomerUnique = new io.tapstate.spi.sink.TargetKeyConstraints(
+                List.of(List.of("id"), List.of("order_no")), true, false,
+                Map.of("id", io.tapstate.core.common.TapstateType.INT64,
+                        "order_no", io.tapstate.core.common.TapstateType.STRING,
+                        "customer_id", io.tapstate.core.common.TapstateType.INT64), true);
+        var withCustomerUnique = new io.tapstate.spi.sink.TargetKeyConstraints(
+                List.of(List.of("id"), List.of("order_no"), List.of("customer_id")), true, false,
+                Map.of("id", io.tapstate.core.common.TapstateType.INT64,
+                        "order_no", io.tapstate.core.common.TapstateType.STRING,
+                        "customer_id", io.tapstate.core.common.TapstateType.INT64), true);
+        for (var facts : List.of(withoutCustomerUnique, withCustomerUnique)) {
+            assertThatThrownBy(() -> nonUniqueDestination.verifyUniqueIndexes("p", facts))
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
+        }
+
+        // Proven-unique and inferred candidates still verify against physical unique indexes via COORDINATED_UNIQUE.
+        var uniqueTarget = new io.tapstate.spi.sink.TargetTable("orders", fields, List.of(), null,
+                List.of("id"), "hash", true, false);
+        var uniqueDestination = new StoppedSyncTargets.Destination(previous, uniqueTarget);
+        uniqueDestination.verifyUniqueIndexes("p", withoutCustomerUnique);
+
+        var inferredTarget = new io.tapstate.spi.sink.TargetTable("orders", fields, List.of());
+        var inferredDestination = new StoppedSyncTargets.Destination(previous, inferredTarget);
+        inferredDestination.verifyUniqueIndexes("p", withoutCustomerUnique);
+
+        var missingIdUnique = new io.tapstate.spi.sink.TargetKeyConstraints(
+                List.of(List.of("order_no")), true, false,
+                Map.of("id", io.tapstate.core.common.TapstateType.INT64,
+                        "order_no", io.tapstate.core.common.TapstateType.STRING), true);
+        assertThatThrownBy(() -> uniqueDestination.verifyUniqueIndexes("p", missingIdUnique))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(io.tapstate.runtime.engine.EngineError.TARGET_KEY_ORDER_UNKNOWN));
+    }
+
+    @Test
     void publicationUsesCapturedModelsAndLeavesOnlyTheMissingBranchUnresolved() {
         var f = fixture(false);
         var pending = new SourceResource("pending", null, "mysql", Map.of("host", "h"),
@@ -193,6 +375,29 @@ class StoreBackedDagSourceScopedModelTest {
         assertThat(prepared.sinkConnectors().values()).containsExactlyElementsOf(selected.get());
         assertThat(prepared.artifactSnapshot().orElseThrow().get("dest")).get()
                 .isInstanceOfSatisfying(SourceResource.class, target -> assertThat(target.connector()).isEqualTo("mongodb"));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aScopedJoinPlansCapacityBeforeAllocatingExecutionOrWritingModels(boolean captureBoundKnown) {
+        var f = fixture(true);
+        var pass = f.pass(() -> {});
+        var bound = captureBoundKnown ? java.util.OptionalLong.of(1000) : java.util.OptionalLong.empty();
+        var source = f.source.withCapacitySizing(new DagCapacityInspection.Sizing(4, 16, 32, bound));
+
+        var planned = source.prepareStart(pass, "default").plan();
+
+        if (captureBoundKnown) {
+            assertThat(planned.capacityDemand()).hasValueSatisfying(demand -> {
+                assertThat(demand.processors()).isGreaterThan(0);
+                assertThat(demand.connectorInstances()).isGreaterThan(0);
+                assertThat(demand.edgeQueueRecords()).isGreaterThan(0);
+            });
+        } else {
+            assertThat(planned.capacityDemand()).isEmpty();
+        }
+        assertThat(pass.claim()).isEqualTo(advance(0));
+        assertThat(f.views.writes).isEmpty();
     }
 
     @Test void aReplacedDefinitionCannotDispatchConnectorReadiness() {
@@ -665,12 +870,23 @@ class StoreBackedDagSourceScopedModelTest {
     }
 
     private static DagSource.StartPreparation prepareNativeRoster(Fixture f, PipelineResource pipeline, RequiredNoteStore notes) {
+        return prepareNativeRoster(f, pipeline, notes, List.of());
+    }
+
+    private static DagSource.StartPreparation prepareNativeRoster(Fixture f, PipelineResource pipeline, RequiredNoteStore notes,
+            List<SinkPreparationStore.Input> retained) {
         org.mockito.Mockito.when(notes.guardedBy(org.mockito.ArgumentMatchers.any())).thenReturn(notes);
         org.mockito.Mockito.when(notes.open(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> new RequiredNoteScope(call.getArgument(0),5));
         org.mockito.Mockito.when(notes.openPipelineScopes(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any())).thenCallRealMethod();
         org.mockito.Mockito.when(notes.prepareOrigin(org.mockito.ArgumentMatchers.any(),org.mockito.ArgumentMatchers.any())).thenAnswer(call -> call.getArgument(1));
         var ref=new io.tapstate.adapters.pdk.ConnectorRef(List.of(),"synthetic.NotLoaded","2.0.8",null,null,"a".repeat(64),false);
-        var source=new StoreBackedDagSource(f.store,new StoreBackedDagSource.PdkSinkWriterBinder(notes,id -> ref));
+        var source = retained.isEmpty()
+                ? new StoreBackedDagSource(f.store, new StoreBackedDagSource.PdkSinkWriterBinder(notes, id -> ref))
+                : StoreBackedDagSource.scopedRoot(f.store, NestSettings.defaults(), StoreReachability.assumingReachable(),
+                        SourcePlacement.anyMember(), false, () -> List.of(ORIGINAL.owner().nodeId()), ParallelismBudget.DEFAULTS,
+                        notes, id -> ref, f.store.artifacts(), ignored -> false, (fence, epochs) -> SinkAckFactory.NONE,
+                        (pass, snapshot, models) -> new StoreBackedDagSource.CapturedStartGuard.Inspection(Map.of(), models, retained));
+        f.views.current.set(ORIGINAL);
         var pass=new PipelineConvergencePass(new PipelineIntentSnapshot(SCOPE,1,new DesiredState("p",PipelineState.RUNNING,CanonicalHash.of(pipeline))),ORIGINAL,f.views,() -> {});
         var prepared=source.prepareStart(pass,"default");f.views.current.set(advance(1));pass.advanced(advance(1));bindCapturedSources(prepared,pass);
         prepared.plan().build(new ExecutionFence(SCOPE,advance(1)));
@@ -697,8 +913,10 @@ class StoreBackedDagSourceScopedModelTest {
                           on: {id: customer_ref}
                           as: object
                           path: customer
+                  - {id: mapped, from: doc, type: map, fields: {renamed_ref: $customer_ref}}
+                  - {id: visible, from: mapped, type: filter, expr: "after.id >= 0"}
                 serve:
-                  from: doc
+                  from: visible
                   sync:
                     - {id: first, source: dest}
                     - {id: peer, source: dest, rename: {prefix: copy_}}
@@ -731,9 +949,82 @@ class StoreBackedDagSourceScopedModelTest {
         assertThat(next.inferred()).isFalse();
         assertThat(next.tables().get("first").preparation().matchFields()).containsExactly("id");
         assertThat(next.outputs()).extracting(output -> output.table()).containsExactlyInAnyOrder("orders", "copy_orders");
+        var chosen = next.tables().values().stream().map(StoreBackedDagSource.StoppedNestTable::preparation).toList();
+        assertThat(chosen).extracting(SinkPreparationStore.Input::modelHash)
+                .containsExactlyInAnyOrderElementsOf(receipts.stream().map(SinkPreparationStore.Input::modelHash).toList());
+        f.store.artifacts().save(selected);
+        var chosenPlan = f.source.stoppedNestOutputs(SCOPE, selected, models, chosen, "default", positions);
+        var reverted = f.source.stoppedNestCandidate(chosenPlan, models, pipeline);
+        assertThat(reverted.inferred()).isTrue();
+        assertThat(reverted.tables().values()).extracting(StoreBackedDagSource.StoppedNestTable::preparation)
+                .containsExactlyInAnyOrderElementsOf(receipts);
+
+        var explicitHashes = new java.util.HashMap<String, String>();
+        f.source.writeTargets(selected, (coordinate, stream, target) -> explicitHashes.put(coordinate.element(),
+                io.tapstate.adapters.pdk.PdkSinkPreparations.modelHash(target)));
+        var explicitReceipts = chosen.stream().map(input -> new SinkPreparationStore.Input(input.key(),
+                explicitHashes.get(input.key().nodeId()), input.policy(), input.fullLoad(), input.matchFields(),
+                input.matchOriginHash())).toList();
+        assertThat(explicitReceipts).extracting(SinkPreparationStore.Input::modelHash)
+                .doesNotContainAnyElementsOf(receipts.stream().map(SinkPreparationStore.Input::modelHash).toList());
+        var explicitPlan = f.source.stoppedNestOutputs(SCOPE, selected, models, explicitReceipts, "default", positions);
+        var removal = f.source.stoppedNestCandidate(explicitPlan, models, pipeline);
+        var removed = removal.tables().values().stream().map(StoreBackedDagSource.StoppedNestTable::preparation).toList();
+        assertThat(removed).allSatisfy(input -> assertThat(input.matchFields()).isEmpty());
+        assertThat(removed).extracting(SinkPreparationStore.Input::modelHash)
+                .containsExactlyInAnyOrderElementsOf(explicitReceipts.stream().map(SinkPreparationStore.Input::modelHash).toList());
+        f.store.artifacts().save(pipeline);
+        prepareNativeRoster(f, pipeline, mock(RequiredNoteStore.class), removed);
+        assertThat(f.views.targetRosters.getLast()).containsExactlyInAnyOrderElementsOf(removed);
+
         var duplicate = List.of(receipts.getFirst(), receipts.getFirst());
         assertThatThrownBy(() -> f.source.stoppedNestOutputs(SCOPE, pipeline, models, duplicate, "default", positions))
                 .isInstanceOf(TapstateException.class);
+    }
+
+    @Test void stoppedInferredNestRefusesARebuiltKeyDifferentFromTheOriginalWriterKey() {
+        var f = fixture(false);
+        var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [{id: src, srs: true}, {id: customers_src, srs: true}]
+                transforms:
+                  - id: doc
+                    type: nest
+                    from: {o: orders, c: customers}
+                    root:
+                      from: o
+                      key: [id]
+                      embed:
+                        - {from: c, on: {customer_id: customer_ref}, as: flat}
+                  - {id: aliases, from: doc, type: map, fields: {id_a: $id, id_b: $id}}
+                  - {id: replaced, from: aliases, type: map, fields: {id_b: $child_ref}}
+                serve:
+                  from: replaced
+                  sync: [{id: first, source: dest}]
+                """);
+        f.store.artifacts().save(pipeline);
+        var id = new SourceField("id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        var ref = new SourceField("customer_ref", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        var customer = new SourceField("customer_id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        var child = new SourceField("child_ref", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        f.store.schemas().save(new DiscoveredSourceModel("src", "mysql", 1,
+                new SourceModel(List.of(new SourceTable("orders", List.of(id, ref), List.of("id"), List.of())))));
+        f.store.schemas().save(new DiscoveredSourceModel("customers_src", "mysql", 1,
+                new SourceModel(List.of(new SourceTable("customers", List.of(customer, child), List.of("customer_id"), List.of())))));
+        var models = prepareNativeRoster(f, pipeline, mock(RequiredNoteStore.class)).sourceModels().orElseThrow();
+        var receipts = f.views.targetRosters.getFirst();
+        var writeKeys = new java.util.ArrayList<List<String>>();
+        f.source.writeTargets(pipeline, (coordinate, stream, model) -> writeKeys.add(model.writeKey()));
+        assertThat(writeKeys).containsExactly(List.of("id_b"));
+        var positions = mock(StoppedWriterCoverage.class);
+        var point = new io.tapstate.core.event.ChainPosition(new io.tapstate.core.event.SourceOrder(1, 8), "cut");
+        when(positions.confirmed("src", "orders")).thenReturn(point);
+        when(positions.confirmed("customers_src", "customers")).thenReturn(point);
+        assertThatThrownBy(() -> f.source.stoppedNestOutputs(SCOPE, pipeline, models, receipts, "default", positions))
+                .isInstanceOfSatisfying(TapstateException.class, error ->
+                        assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.SYNC_MATCH_CHANGE_UNVERIFIED));
     }
 
     @Test void actualNativeDagFreezesAllTerminalModelsOnceUnderTheOriginalPass() {
@@ -809,6 +1100,7 @@ class StoreBackedDagSourceScopedModelTest {
         @Override public SinkPreparationStore sinkPreparations(PipelineIntentScope scope,WorkloadClaimFence original,Runnable active) {
             return new SinkPreparationStore() {
                 public void prepareTargets(List<Input> targets){active.run();scopes.add(scope);writes.add(original);if(!scope.equals(SCOPE)||!original.equals(current.get()))throw fenced();targetRosters.add(List.copyOf(targets));}
+                @Override public void prepareTargets(List<Input> targets, List<Prepared> models, List<MatchLayout> layout){prepareTargets(targets);}
                 public Snapshot load(Input input){throw new AssertionError("model planning opens no target");}
                 public Attempt begin(Input input){throw new AssertionError("model planning opens no target");}
                 public Snapshot complete(Attempt attempt,Result result){throw new AssertionError("model planning opens no target");}

@@ -3,11 +3,10 @@ package io.tapstate.mcp;
 import io.modelcontextprotocol.server.McpServerFeatures.SyncToolSpecification;
 import io.modelcontextprotocol.spec.McpSchema;
 import io.tapstate.control.core.ControlApiSchema;
-import io.tapstate.control.core.ControlOperations;
-import io.tapstate.control.core.Frontend;
 import io.tapstate.control.core.Operation;
-import io.tapstate.control.core.Scope;
 import io.tapstate.core.common.JsonWriter;
+import io.tapstate.mcpcore.McpOperationCatalog;
+import io.tapstate.mcpcore.McpResult;
 
 import java.util.List;
 
@@ -18,14 +17,11 @@ final class McpToolCatalog {
     }
 
     static List<Operation> operations(boolean allowWrite) {
-        return ControlOperations.registry().exposedOn(Frontend.MCP).stream()
-                .filter(operation -> operation.scope() == Scope.READ
-                        || allowWrite && operation.scope() == Scope.WRITE)
-                .toList();
+        return McpOperationCatalog.stdioOperations(allowWrite);
     }
 
     static String toolName(Operation operation) {
-        return operation.id().replace('.', '_').replace('-', '_');
+        return McpOperationCatalog.toolName(operation);
     }
 
     static List<SyncToolSpecification> specifications(

@@ -255,6 +255,10 @@ public enum SystemCollections {
             new IndexSpec(List.of("observedAt"), false, MongoRateHistoryStore.DEFAULT_RETENTION.toSeconds()),
             new IndexSpec(List.of("pipelineId", "observedAt", "_id"), false)),
     CACHE_CLUSTER_MEMBERSHIP("cluster_membership", Database.CACHE, MongoCacheClusterMembershipStore.class, Strategy.OWNED_ELSEWHERE, 1),
+    CACHE_CLUSTER_EXECUTION_PROFILES("cluster_execution_profiles", Database.CACHE, MongoCacheClusterHistory.class, Strategy.MIGRATED, 2),
+    CACHE_CLUSTER_NODE_REGISTRY("cluster_node_registry", Database.CACHE, MongoCacheClusterHistory.class, Strategy.MIGRATED, 2),
+    CACHE_CLUSTER_CAPACITY_OCCUPANCY("cluster_capacity_occupancy", Database.CACHE, MongoCacheClusterHistory.class, Strategy.MIGRATED, 2),
+    CACHE_CLUSTER_RECOVERY_QUEUE("cluster_recovery_queue", Database.CACHE, MongoCacheClusterHistory.class, Strategy.MIGRATED, 2),
     CACHE_NEST_STATE("nest_state", Database.CACHE, MongoCacheOperatorStateStore.class, Strategy.MIGRATED, 1,
             new IndexSpec(List.of("_id.placement"), false, "operator_placement"),
             new IndexSpec(List.of("_id.placement", "_id.key"), false, null, "nest_pending_releases", "{\"pendingRelease\":true}")),
@@ -315,7 +319,12 @@ public enum SystemCollections {
     ALERT_NODE_LIFECYCLES("alert_node_lifecycles", Database.CONFIG, MongoAlertNodeLifecycleStore.class, Strategy.MIGRATED, 1,
             new IndexSpec(List.of("authorityId","clusterId","phase","nodeId","bootId"), false, "alert_query_node_lifecycle")),
     CONFIG_AI_PROVIDER_SETTINGS("ai_provider_settings", Database.CONFIG, MongoConfigurationAiProviderSettingsStore.class, Strategy.MIGRATED, 2),
-    CONFIG_RETRY_SETTINGS("retry_settings", Database.CONFIG, MongoRetrySettingsStore.class, Strategy.MIGRATED, 1);
+    CONFIG_RETRY_SETTINGS("retry_settings", Database.CONFIG, MongoRetrySettingsStore.class, Strategy.MIGRATED, 1),
+    SRS_CDC_CAPABILITIES("srs_cdc_capabilities", Database.CACHE, MongoSrsCdcCapabilities.class, Strategy.OWNED_ELSEWHERE, 1,
+            new IndexSpec(List.of("_id.cacheIncarnation", "_id.ring", "through"), false, "srs_capability_range")),
+    VALIDATION_SUCCESS_HANDOFFS("validation_success_handoffs", Database.CONFIG,
+            MongoValidationSuccessHandoffStore.class, Strategy.MIGRATED, 2,
+            new IndexSpec(List.of("phase", "_id"), false, MongoValidationSuccessHandoffStore.SCAN_INDEX));
 
     /** What happens to a collection's documents as the product's shape moves on. */
     public enum Strategy {

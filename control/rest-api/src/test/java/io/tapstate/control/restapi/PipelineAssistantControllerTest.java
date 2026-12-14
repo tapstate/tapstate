@@ -1084,6 +1084,11 @@ class PipelineAssistantControllerTest {
         assertThat(rejected).containsEntry("valid", false);
         assertThat(String.valueOf(rejected.get("validation"))).contains("TS0500012");
 
+        proposal.put("destinationOnFullLoad", "do-not-echo-this-policy");
+        assertRejectedField(controller.validate("orders", 1, proposal), "destinationOnFullLoad",
+                "unsupported-policy", "destinationOnFullLoad must be append, clear, or fail.");
+        assertThat(store.get("orders")).contains(base);
+
         proposal.put("destinationOnFullLoad", "clear");
         Map<String, Object> accepted = controller.validate("orders", 1, proposal);
         assertThat(accepted).containsEntry("valid", true);
@@ -1198,10 +1203,29 @@ class PipelineAssistantControllerTest {
                 Map.entry("transforms", List.of()), Map.entry("children", List.of()))));
         assertThat(controller.validate("orders", 1, flattenProposal)).containsEntry("valid", true);
 
+        Map<String, Object> invalidFields = new java.util.LinkedHashMap<>(proposal);
+        invalidFields.put("destinationMatchFields", "do-not-echo-this-input");
+        assertRejectedField(controller.validate("orders", 1, invalidFields), "destinationMatchFields",
+                "expected-array", "destinationMatchFields must be an array.");
+        invalidFields.remove("destinationMatchFields");
+        invalidFields.put("destinationMatchFieldsByTable", Map.of("do-not-echo-table", List.of()));
+        assertRejectedField(controller.validate("orders", 1, invalidFields), "destinationMatchFieldsByTable",
+                "empty-array", "destinationMatchFieldsByTable must contain a nonempty match field array per table.");
+        assertThat(store.get("orders")).contains(base);
+
         Map<String, Object> invalidMode = new java.util.LinkedHashMap<>(proposal);
         invalidMode.put("destinationWriteMode", "append");
         invalidMode.put("destinationMatchFields", List.of("tenant_id", "order_no"));
         assertThat(controller.validate("orders", 1, invalidMode)).containsEntry("valid", false);
+    }
+
+    private static void assertRejectedField(Map<String, Object> result, String path, String reasonId, String reason) {
+        assertThat(result).containsEntry("valid", false).doesNotContainKey("candidateWizard");
+        assertThat(AssistantWizardJson.object(result.get("validation"))).containsEntry("diagnostics", List.of(
+                Map.of("code", ControlError.AI_INVALID_PROPOSAL.code(), "params", Map.of()),
+                Map.of("code", ControlError.MALFORMED_REQUEST.code(), "params", Map.of("reason", reason),
+                        "path", path, "reasonId", reasonId)));
+        assertThat(result.toString()).doesNotContain("do-not-echo");
     }
 
     @Test void preservesRollupRelationWithLegacyArrayKeyAndTrackKeyChangesAcrossUnrelatedFilterEdit() {

@@ -61,6 +61,7 @@ final class WorkloadClaimDocuments {
     }
     static WorkloadClaimFence readCapture(Document stored) { return read(stored, WorkloadClaimType.CAPTURE); }
     static WorkloadClaimFence readPipeline(Document stored) { return read(stored, WorkloadClaimType.PIPELINE_ACTUATION); }
+    static WorkloadClaimFence readRecovery(Document stored) { return read(stored, WorkloadClaimType.CLUSTER_RECOVERY); }
     private static WorkloadClaimFence read(Document stored, WorkloadClaimType type) {
         try {
             if (!(stored.get("claimGeneration") instanceof Long claim) || !(stored.get("executionGeneration") instanceof Long execution)

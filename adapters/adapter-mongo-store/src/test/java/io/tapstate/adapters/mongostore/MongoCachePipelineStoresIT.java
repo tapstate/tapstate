@@ -502,6 +502,8 @@ class MongoCachePipelineStoresIT {
                 var pending = observations.read("orders").orElseThrow();
                 assertThat(pending.failure()).isEqualTo(cause);
                 assertThat(pending.observedAt()).isNull();
+                var pendingBatch = f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true);
+                assertThat(pendingBatch.get("orders").observation()).contains(pending);
             } finally {
                 admin.runCommand(stop);
             }
@@ -512,8 +514,7 @@ class MongoCachePipelineStoresIT {
             assertThat(combined.observedAt()).isEqualTo(codeFree.observedAt());
             assertThat(combined.metrics()).isEqualTo(codeFree.metrics());
             var batch = f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true);
-            assertThat(batch.get("orders").observation().orElseThrow().failure())
-                    .isEqualTo(new ObservationFailure(cause.code(), cause.params()));
+            assertThat(batch.get("orders").observation()).contains(combined);
         });
     }
 

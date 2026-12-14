@@ -62,7 +62,15 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
     private final Runnable active;
     private final HazelcastInstance member;
     private final Engine engine;
-    private final ChangeStreamReadyObserver cdcObserver = this::cdcReady;
+    private final ChangeStreamReadyObserver cdcObserver = new ChangeStreamReadyObserver() {
+        @Override public boolean ready(Object identity, long job, long execution, Instant at) {
+            return cdcReady(identity, job, execution, null, at);
+        }
+
+        @Override public boolean ready(Object identity, long job, long execution, String stream, Instant at) {
+            return cdcReady(identity, job, execution, stream, at);
+        }
+    };
     private final ScheduledThreadPoolExecutor writer = new ScheduledThreadPoolExecutor(1,
             Thread.ofPlatform().daemon().name("tapstate-run-progress").factory());
     private final Semaphore slots = new Semaphore(256);
@@ -240,18 +248,28 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
         }
     }
 
-    private boolean cdcReady(Object identity, long jobId, long executionId, Instant at) {
+    private DurableClusterRebuildAdmission recovery;
+
+    NativePipelineRunProgressPublisher withRecovery(DurableClusterRebuildAdmission value) {
+        recovery = value;
+        return this;
+    }
+
+    private boolean cdcReady(Object identity, long jobId, long executionId, String stream, Instant at) {
         if (!(identity instanceof ExecutionFence original) || original.scope() == null || executionId == 0) return true;
         var claim = new WorkloadClaimFence(new WorkloadClaimKey(original.scope().clusterId(),
                 WorkloadClaimType.PIPELINE_ACTUATION, original.pipelineId()), new WorkloadOwner(original.ownerNodeId(), original.ownerBootId()),
                 original.claimGeneration(), original.executionGeneration(), original.topologyRevision());
-        var key = new EventKey(original.scope(), claim, PipelineRunStage.CDC_READY);
+        Object fact = recovery == null || stream == null ? PipelineRunStage.CDC_READY : List.of(PipelineRunStage.CDC_READY, executionId, stream);
+        var key = new EventKey(original.scope(), claim, fact);
         synchronized (recorded) { if (recorded.containsKey(key)) return true; }
         offer(key, true, 6, () -> {
             var live = engine.captureRun(original.pipelineId()).orElse(null);
             if (live == null || live.jobId() != jobId || !original.equals(live.operatorManifest().executionIdentity())) return false;
             var intent = intents.loadForActuation(original.pipelineId()).filter(i -> i.scope().equals(original.scope())).orElse(null);
             if (intent == null || intent.desired().targetState() == PipelineState.STOPPED) return false;
+            if (recovery != null && stream != null && (live.status() != com.hazelcast.jet.core.JobStatus.RUNNING
+                    || !recovery.queue().sourceReady(intent, claim, jobId, executionId, stream))) return false;
             return update(intent, claim, 0, Execution.REQUIRE_BOUND,
                     progress -> progress.reach(PipelineRunStage.CDC_READY, at));
         });

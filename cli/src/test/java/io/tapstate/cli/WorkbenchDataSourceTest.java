@@ -274,7 +274,7 @@ class WorkbenchDataSourceTest {
                 new RemoteArtifact("orders", "pipeline", null, false))));
         Harness harness = harness(null, null, client);
         harness.repl().session().connect(List.of(FIRST), FIRST, "9.1");
-        harness.repl().session().authenticate("top-secret-token", "alice", null, List.of(FIRST));
+        harness.repl().session().authenticate("top-secret-token", "alice", null, List.of(FIRST), "urn:tapstate:cluster:test-cluster");
 
         WorkbenchSnapshot snapshot = harness.repl().workbenchDataSource()
                 .load(4, 9, new RefreshRequest.CancellationToken());
@@ -302,7 +302,7 @@ class WorkbenchDataSourceTest {
         client.outcomes.add(new ListOutcome.Listed(List.of()));
         Harness harness = harness(null, null, client);
         harness.repl().session().connect(List.of(unsafe), unsafe, "9.1");
-        harness.repl().session().authenticate("access-secret", "alice", null, List.of(unsafe));
+        harness.repl().session().authenticate("access-secret", "alice", null, List.of(unsafe), "urn:tapstate:cluster:test-cluster");
 
         WorkbenchSnapshot snapshot = load(harness.repl());
 
@@ -337,13 +337,14 @@ class WorkbenchDataSourceTest {
     @Test
     void unreachableListingRetriesAtMostOnceAfterSilentBoundedFailover() throws Exception {
         RecordingClient client = new RecordingClient();
+        client.discoveryOutcome = discovered();
         client.outcomesByEndpoint.put(FIRST, new ListOutcome.Unreachable());
         client.outcomesByEndpoint.put(SECOND, new ListOutcome.Listed(List.of()));
         client.healthy.add(FIRST);
         client.healthy.add(SECOND);
         Harness harness = harness(null, null, client);
         harness.repl().session().connect(List.of(FIRST, SECOND), FIRST, "9.1");
-        harness.repl().session().authenticate("token", "alice", null, List.of(FIRST, SECOND));
+        harness.repl().session().authenticate("token", "alice", null, List.of(FIRST, SECOND), "urn:tapstate:cluster:test-cluster");
 
         WorkbenchSnapshot snapshot = load(harness.repl());
 
@@ -360,6 +361,7 @@ class WorkbenchDataSourceTest {
     @Test
     void unreachableAfterFailoverIsOfflineAndNeverRetriesAgain() throws Exception {
         RecordingClient client = new RecordingClient();
+        client.discoveryOutcome = discovered();
         client.outcomes.add(new ListOutcome.Unreachable());
         client.outcomes.add(new ListOutcome.Unreachable());
         client.healthy.add(SECOND);
@@ -528,7 +530,7 @@ class WorkbenchDataSourceTest {
         };
         Harness harness = harness(null, null, client);
         harness.repl().session().connect(List.of(SECOND), FIRST, "9.1");
-        harness.repl().session().authenticate("token", "alice", null, List.of(SECOND));
+        harness.repl().session().authenticate("token", "alice", null, List.of(SECOND), "urn:tapstate:cluster:test-cluster");
         RefreshRequest.CancellationToken token = new RefreshRequest.CancellationToken();
         AtomicReference<Throwable> failure = new AtomicReference<>();
         Thread worker = loadInThread(harness.repl(), token, failure);
@@ -588,7 +590,7 @@ class WorkbenchDataSourceTest {
 
     private static void authenticate(Repl repl, String credential, List<URI> members) {
         repl.session().connect(members, members.getFirst(), "9.1");
-        repl.session().authenticate(credential, "alice", null, members);
+        repl.session().authenticate(credential, "alice", null, members, "urn:tapstate:cluster:test-cluster");
     }
 
     private record Harness(Repl repl, RecordingClient client, StringWriter out, StringWriter err) {

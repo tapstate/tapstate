@@ -106,6 +106,13 @@
       <artifactId>junit-jupiter</artifactId>
       <scope>test</scope>
     </dependency>
+    <!-- The offline catalog exporter distinguishes explicit annotation members from defaults. -->
+    <dependency>
+      <groupId>org.ow2.asm</groupId>
+      <artifactId>asm</artifactId>
+      <version>9.8</version>
+      <scope>test</scope>
+    </dependency>
     <!-- Conversion tests exercise the PDK's own default codec and JSON providers. -->
     <dependency>
       <groupId>io.tapdata</groupId>

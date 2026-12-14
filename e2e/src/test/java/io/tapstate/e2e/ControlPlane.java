@@ -545,7 +545,8 @@ final class ControlPlane {
         }
         List<String> nodeIds = new ArrayList<>();
         for (Object member : members) {
-            if (member instanceof Map<?, ?> one && one.get("nodeId") instanceof String nodeId) {
+            if (member instanceof Map<?, ?> one && one.get("nodeId") instanceof String nodeId
+                    && !"LOST".equals(one.get("state")) && !"INCOMPATIBLE".equals(one.get("state"))) {
                 nodeIds.add(nodeId);
             }
         }
@@ -1700,11 +1701,13 @@ final class ControlPlane {
      * <p>Empty when the pipeline has published no observation yet, on the same terms as {@link #metricsNamed}:
      * not yet is a reading, and a specification asserting a fact waits for it.
      */
-    @SuppressWarnings("unchecked")
     List<Map<String, Object>> metricFacts(String pipelineId) {
         HttpResponse<String> response = send(authedGet("/api/pipelines/" + pipelineId + "/metrics"));
-        int status = response.statusCode();
-        String body = response.body();
+        return interpretMetricFacts(response.statusCode(), response.body(), pipelineId);
+    }
+
+    @SuppressWarnings("unchecked")
+    static List<Map<String, Object>> interpretMetricFacts(int status, String body, String pipelineId) {
         if (status == 404 && MonitorError.NO_OBSERVATION.code().equals(codeOf(body))) {
             return List.of();
         }

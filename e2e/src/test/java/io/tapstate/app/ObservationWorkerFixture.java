@@ -45,6 +45,11 @@ public final class ObservationWorkerFixture {
         }, sample);
     }
 
+    public static void offerInitialLoadSample(List<ConfigurableApplicationContext> contexts, PipelineIntentScope scope,
+            WorkloadClaimFence claim, RateSample sample) {
+        onlyWorker(contexts, ProcessObservationWriter.class).offerInitialLoadHistory(scope, claim, () -> {}, sample);
+    }
+
     public static void awaitStopIdle(List<ConfigurableApplicationContext> contexts, String pipeline) {
         var lifecycle = onlyWorker(contexts, PipelineConvergences.class);
         Await.until("the Stop worker to finish for " + pipeline, Duration.ofSeconds(15),

@@ -3,7 +3,9 @@ package io.tapstate.app;
 import com.hazelcast.jet.core.DAG;
 import com.hazelcast.jet.core.JobStatus;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.lifecycle.LifecycleError;
 import io.tapstate.core.lifecycle.PipelineRunProgress;
 import io.tapstate.core.lifecycle.PipelineRunStage;
 import io.tapstate.core.lifecycle.PipelineState;
@@ -14,8 +16,12 @@ import io.tapstate.runtime.engine.ExecutionShape;
 import io.tapstate.runtime.engine.OperatorRunManifest;
 import io.tapstate.runtime.engine.nest.NestSettings;
 import io.tapstate.runtime.scheduler.LifecycleActuator;
+import io.tapstate.runtime.scheduler.RebuildAdmission;
 import io.tapstate.spi.store.*;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -117,6 +123,678 @@ class ScopedEngineLifecycleActuatorTest {
     }
     private static WorkloadClaimFence claim(long execution) {
         return new WorkloadClaimFence(new WorkloadClaimKey("cluster",WorkloadClaimType.PIPELINE_ACTUATION,"p"),OWNER,3,execution,7);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ClusterRecoveryStore.State.class, names = {"WAITING_PERMIT", "RETRY_BACKOFF",
+            "PERMITTED", "STARTING", "OUTCOME_UNKNOWN", "REBUILD_FAILED", "CANCELLED"})
+    void ordinaryStartDoesNotBypassTheCurrentDurableRecoveryItem(ClusterRecoveryStore.State state) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var original = held.get();
+        when(queue.read(SCOPE)).thenReturn(Optional.of(new ClusterRecoveryStore.Item(
+                ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART, state, pass.intent().intentRevision(),
+                original.executionGeneration(), 0, 1, 1, null)));
+
+        actuatorWithRecovery(pass, queue).start("p");
+
+        assertThat(held.get()).isEqualTo(original);
+        verifyNoInteractions(dags);
+        verify(previous, never()).cancel();
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+    }
+
+    @Test void anExplicitNewIntentCanStartAfterAPreviousRecoveryFailed() {
+        var queue = mock(ClusterRecoveryStore.class);
+        var original = held.get();
+        when(queue.read(SCOPE)).thenReturn(Optional.of(new ClusterRecoveryStore.Item(
+                ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART, ClusterRecoveryStore.State.REBUILD_FAILED,
+                pass.intent().intentRevision(), original.executionGeneration(), 0, 1, 1, null)));
+        var intent = new PipelineIntentSnapshot(SCOPE, pass.intent().intentRevision() + 1, pass.intent().desired());
+        var next = new PipelineConvergencePass(intent, original, views, () -> {});
+        when(dags.prepareStart(next, "cache")).thenReturn(preparation);
+
+        actuatorWithRecovery(next, queue).start("p");
+
+        assertThat(held.get()).isEqualTo(claim(2));
+        verify(queue).cancelObsolete(intent, original);
+        verify(engine).submitRun(eq("p"), any(DAG.class), anyMap(), any(), any());
+    }
+
+    @Test void coldOrphanUsesTheOriginalQueueBeforeClassifyingMemberLoss() {
+        var queue = mock(ClusterRecoveryStore.class);
+        var item = new ClusterRecoveryStore.Item(ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART,
+                ClusterRecoveryStore.State.WAITING_PERMIT, pass.intent().intentRevision(), pass.claim().executionGeneration(),
+                0, 1, 0, null);
+        when(queue.discover(pass.intent(), pass.claim(), ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART))
+                .thenReturn(Optional.of(item));
+        var admission = new DurableClusterRebuildAdmission(queue, new ClusterProperties(), null, null, null,
+                ownership, engine, Duration.ZERO);
+
+        assertThat(admission.forPass(pass).orphan("p", new CheckpointDoc("p", "RUNNING", 1, Instant.EPOCH)))
+                .isEqualTo(RebuildAdmission.Orphan.REBUILD);
+        assertThat(pass.recovery()).isEqualTo(item);
+        verify(queue, never()).discover(pass.intent(), pass.claim(), ClusterRecoveryStore.Cause.MEMBER_LOSS);
+        verify(ownership, never()).recordFailure(any(), any(), anyLong(), anyLong());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ClusterRecoveryStore.State.class, names = {"STARTING", "OUTCOME_UNKNOWN", "REBUILD_FAILED"})
+    void aConsumedColdStartupDoesNotRequestASecondPermit(ClusterRecoveryStore.State state) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var item = new ClusterRecoveryStore.Item(ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART, state,
+                pass.intent().intentRevision(), pass.claim().executionGeneration(), 2, 1, 1, null);
+        when(queue.read(SCOPE)).thenReturn(Optional.of(item));
+        var admission = new DurableClusterRebuildAdmission(queue, new ClusterProperties(), null, null, null,
+                ownership, engine, Duration.ZERO);
+
+        assertThat(admission.forPass(pass).orphan("p", new CheckpointDoc("p", "RUNNING", 1, Instant.EPOCH)))
+                .isEqualTo(RebuildAdmission.Orphan.WAIT);
+        assertThat(pass.recovery()).isNull();
+        verify(queue, never()).discover(any(), any(), any());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"A_MEMBER_LEFT, false, true", "ITS_OWN_FAILURE, true, false", "START_REFUSED, true, false",
+            "NOBODY_LEFT, true, true", "NOBODY_LEFT, false, false", "INHERITED, false, false"})
+    void onlyProvedMemberLossOffersAutomaticRecovery(PipelineActuationOwnership.Departure departure,
+            boolean membershipRefusal, boolean admitted) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var settings = new ClusterProperties();
+        var admission = new DurableClusterRebuildAdmission(queue, settings, null, null, null,
+                ownership, engine, Duration.ZERO);
+        when(ownership.departure("p", settings.getWorkloadClaimTtl().toNanos() * 3)).thenReturn(departure);
+        var failure = membershipRefusal
+                ? new TapstateException(EngineError.MEMBERSHIP_CHANGED_BEFORE_START,
+                        Map.of("pipeline", "p", "planned", "node,peer", "actual", "node"), null)
+                : new TapstateException(EngineError.JOB_FAILED, Map.of("pipeline", "p", "cause", "fixture connector failure"), null);
+        when(engine.failureOf("p")).thenReturn(Optional.of(failure));
+        var item = new ClusterRecoveryStore.Item(ClusterRecoveryStore.Cause.MEMBER_LOSS,
+                ClusterRecoveryStore.State.WAITING_PERMIT, pass.intent().intentRevision(), pass.claim().executionGeneration(),
+                0, 1, 0, null);
+        when(queue.discover(pass.intent(), pass.claim(), ClusterRecoveryStore.Cause.MEMBER_LOSS))
+                .thenReturn(Optional.of(item));
+
+        assertThat(admission.forPass(pass).admits("p")).isEqualTo(admitted);
+        verify(queue, times(admitted ? 1 : 0)).discover(pass.intent(), pass.claim(), ClusterRecoveryStore.Cause.MEMBER_LOSS);
+        assertThat(pass.recovery()).isEqualTo(admitted ? item : null);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, false, false, true", "true, false, true, false",
+            "true, true, true, true", "false, true, false, false"})
+    void anInheritedFailureNeedsMembershipEvidenceFromItsOwnExecution(boolean currentContext,
+            boolean recordedMemberLoss, boolean peerVisible, boolean admitted) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var membership = mock(ClusterMembershipGate.class);
+        when(membership.visibleNodeIds()).thenReturn(peerVisible ? Set.of(OWNER.nodeId(), "peer") : Set.of(OWNER.nodeId()));
+        var settings = new ClusterProperties();
+        var admission = new DurableClusterRebuildAdmission(queue, settings, membership, null, null,
+                ownership, engine, Duration.ZERO);
+        when(ownership.departure("p", settings.getWorkloadClaimTtl().toNanos() * 3))
+                .thenReturn(PipelineActuationOwnership.Departure.INHERITED);
+        var inherited = new WorkloadClaim(pass.claim().key(), OWNER, 2, 1, 7, Instant.MAX,
+                currentContext ? 1 : 0, 1, Set.of(OWNER.nodeId(), "peer"), 1, recordedMemberLoss);
+        var attempt = new PipelineConvergencePass(pass.intent(), inherited, views, () -> {}, ignored -> {});
+        var item = new ClusterRecoveryStore.Item(ClusterRecoveryStore.Cause.MEMBER_LOSS,
+                ClusterRecoveryStore.State.WAITING_PERMIT, pass.intent().intentRevision(), 1, 0, 1, 0, null);
+        when(queue.discover(pass.intent(), attempt.claim(), ClusterRecoveryStore.Cause.MEMBER_LOSS))
+                .thenReturn(Optional.of(item));
+
+        assertThat(admission.forPass(attempt).admits("p")).isEqualTo(admitted);
+        verify(queue, times(admitted ? 1 : 0)).discover(pass.intent(), attempt.claim(), ClusterRecoveryStore.Cause.MEMBER_LOSS);
+    }
+
+    @ParameterizedTest
+    @CsvSource(value = {
+            "RUNNING, false, true, 4, 5, RUNNING, true",
+            "STOPPED, false, true, 4, 5, RUNNING, false",
+            "RUNNING, true, true, 4, 5, RUNNING, false",
+            "RUNNING, false, false, 4, 5, RUNNING, false",
+            "RUNNING, false, true, absent, 5, RUNNING, false",
+            "RUNNING, false, true, 4, 0, RUNNING, false",
+            "RUNNING, false, true, 4, 6, RUNNING, false",
+            "RUNNING, false, true, 4, 5, STOPPED, false"
+    }, nullValues = "absent")
+    void onlyAnAlreadyAcceptedStampedStartCanUseTheOriginalRunningCheckpoint(PipelineState desired,
+            boolean clear, boolean rebuild, Long stamp, long epoch, String actual, boolean allowed) {
+        var stamped = new DesiredState("p", desired, "hash", clear, null, rebuild, stamp);
+        var accepted = new PipelineIntentSnapshot(SCOPE, pass.intent().intentRevision(), stamped);
+        var candidate = new PipelineConvergencePass(accepted, pass.claim(), views, () -> {});
+        var checkpoint = new CheckpointDoc("p", actual, epoch, Instant.EPOCH);
+
+        assertThat(DurableClusterRebuildAdmission.acceptedStampedStart(candidate, checkpoint)).isEqualTo(allowed);
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aStampedStartCannotReissueTheAcceptedIntentWhenItsJobIsGone(boolean hasReceipt) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var desired = new DesiredState("p", PipelineState.RUNNING, "hash", false, null, true, 4L);
+        var accepted = new PipelineIntentSnapshot(SCOPE, pass.intent().intentRevision() + 1, desired);
+        var current = new PipelineConvergencePass(accepted, pass.claim(), views, () -> {});
+        var states = mock(StateStore.class);
+        when(views.pipelineStates(SCOPE)).thenReturn(states);
+        when(states.read("p")).thenReturn(Optional.of(new CheckpointDoc("p", "RUNNING", 5, Instant.EPOCH)));
+        var receipt = new ClusterCapacityStore.Submitted(accepted.intentRevision(), desired, pass.claim(),
+                1, 120, List.of(), true, true);
+        when(capacity.submitted(SCOPE, pass.claim())).thenReturn(hasReceipt ? Optional.of(receipt) : Optional.empty());
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        var actor = actuatorWithRecovery(current, queue, capacity, ignored -> false);
+
+        if (hasReceipt) {
+            actor.start("p");
+        } else {
+            assertThatThrownBy(() -> actor.start("p")).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> {
+                        assertThat(failure.code()).isEqualTo(LifecycleError.START_BLOCKED);
+                        assertThat(failure.args()).containsEntry("subject", "submitted-execution-unproven");
+                    });
+        }
+
+        assertThat(held.get()).isEqualTo(pass.claim());
+        verifyNoInteractions(dags);
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"120, 1, true", "121, 1, false", "120, 2, false"})
+    void aStampedStartLeavesTheJobAloneWhenItsReceiptIsIneligible(long recordedJob, long recordedExecution, boolean sameSubmission) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var desired = new DesiredState("p", PipelineState.RUNNING, "hash", false, null, true, 4L);
+        var accepted = new PipelineIntentSnapshot(SCOPE, pass.intent().intentRevision() + 1, desired);
+        var current = new PipelineConvergencePass(accepted, pass.claim(), views, () -> {});
+        when(previous.jobId()).thenReturn(120L);
+        var receipt = new ClusterCapacityStore.Submitted(accepted.intentRevision(),
+                sameSubmission ? desired : pass.intent().desired(), claim(recordedExecution), 1, recordedJob,
+                List.of(), false, false);
+        when(capacity.submitted(SCOPE, pass.claim())).thenReturn(Optional.of(receipt));
+        var actor = actuatorWithRecovery(current, queue, capacity, ignored -> false);
+        var checkpoint = new CheckpointDoc("p", "RUNNING", 5, Instant.EPOCH);
+
+        if (sameSubmission) {
+            assertThat(actor.continueStampedStart(checkpoint)).isFalse();
+        } else {
+            assertThatThrownBy(() -> actor.continueStampedStart(checkpoint))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.args()).containsEntry("subject", "submitted-execution-unproven"));
+        }
+
+        verify(previous, never()).cancel();
+        verifyNoInteractions(dags);
+        assertThat(held.get()).isEqualTo(pass.claim());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aStartupFailureSettlesOnlyTheIssuedSuccessor(boolean issuedSuccessor) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var execution = claim(2);
+        var successorPass = new PipelineConvergencePass(pass.intent(), execution, views, () -> {});
+        var item = new ClusterRecoveryStore.Item(ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART,
+                ClusterRecoveryStore.State.STARTING, pass.intent().intentRevision(), 1, issuedSuccessor ? 2 : 3,
+                1, 1, null);
+        when(queue.read(SCOPE)).thenReturn(Optional.of(item));
+        var settings = new ClusterProperties();
+        var admission = new DurableClusterRebuildAdmission(queue, settings, null, null, null,
+                ownership, engine, Duration.ZERO);
+        admission.awaitingStartup(successorPass);
+        var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("internal", "fixture detail"), null);
+
+        admission.forPass(successorPass).recordFailure("p", failure);
+
+        verify(queue, times(issuedSuccessor ? 1 : 0)).result(pass.intent(), execution, false,
+                IoError.STORE_UNAVAILABLE.code(), Map.of(), settings.getWorkloadClaimTtl());
+        assertThat(admission.awaitingProof(successorPass)).isFalse();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, false", "true, true"})
+    void aColdStartNeedsItsCurrentPermitAndKeepsAJobAfterAnUncertainReceipt(boolean permitReady, boolean receiptLost) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var demand = new ClusterCapacity(3, 2, 1, 1, 32, 64);
+        var original = pass.claim();
+        pass.recovering(new ClusterRecoveryStore.Item(ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART,
+                ClusterRecoveryStore.State.PERMITTED, pass.intent().intentRevision(), original.executionGeneration(),
+                0, 1, 0, null));
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        when(dags.prepareStart(pass, "cache")).thenReturn(withDemand(preparation, demand));
+        when(queue.ready(pass.intent(), original, List.of("node"), Optional.of(demand))).thenReturn(permitReady);
+        when(fixedCapture.recoveryStreams("p")).thenReturn(Set.of("source-a"));
+        when(submitted.jobId()).thenReturn(120L);
+        if (receiptLost) {
+            doThrow(new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null))
+                    .when(capacity).recordSubmitted(pass.intent(), claim(2), 120);
+        }
+
+        var actor = actuatorWithRecovery(pass, queue, capacity, ignored -> true);
+        actor.start("p");
+
+        if (permitReady) {
+            var order = inOrder(queue, engine, capacity);
+            order.verify(queue).expectSources(pass.intent(), claim(2), Set.of("source-a"));
+            order.verify(engine).submitRun(eq("p"), any(DAG.class), anyMap(), any(), any());
+            order.verify(capacity).recordSubmitted(pass.intent(), claim(2), 120);
+            assertThat(held.get()).isEqualTo(claim(2));
+            verifyRecoveryWaitsForTheOriginalSources(actor, queue, capacity);
+        } else {
+            verify(fixedCapture, never()).startCapture(anyString(), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+            verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+            assertThat(held.get()).isEqualTo(original);
+        }
+    }
+
+    private void verifyRecoveryWaitsForTheOriginalSources(ScopedEngineLifecycleActuator actor,
+            ClusterRecoveryStore queue, ClusterCapacityStore capacity) {
+        var backoff = new ClusterProperties().getWorkloadClaimTtl();
+        when(submitted.status()).thenReturn(JobStatus.SUSPENDED);
+        assertThat(actor.recoveredJobRunning("p")).isFalse();
+        verify(capacity, never()).recordRunning(SCOPE, claim(2), 120);
+
+        when(submitted.status()).thenReturn(JobStatus.RUNNING);
+        assertThat(actor.recoveredJobRunning("p")).isTrue();
+        when(fixedCapture.recoverySourcesAccepted("p")).thenReturn(true);
+        var failedSource = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+        when(fixedCapture.captureFailure("p")).thenReturn(Optional.of(failedSource));
+        assertThat(actor.recoveredJobRunning("p")).isTrue();
+        verify(queue, never()).result(pass.intent(), claim(2), true, null, backoff);
+
+        when(fixedCapture.captureFailure("p")).thenReturn(Optional.empty());
+        when(queue.result(pass.intent(), claim(2), true, null, backoff)).thenReturn(true);
+        assertThat(actor.recoveredJobRunning("p")).isTrue();
+        assertThat(actor.recoveredJobRunning("p")).isTrue();
+        verify(queue).result(pass.intent(), claim(2), true, null, backoff);
+        verify(capacity).recordRunning(SCOPE, claim(2), 120);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = IoError.class, names = {"DOCUMENT_UNREADABLE", "STORE_UNAVAILABLE", "WORKLOAD_CLAIM_FENCED"})
+    void aColdStartRecordsOnlyAKnownPreSubmissionFailure(IoError reason) {
+        var queue = mock(ClusterRecoveryStore.class);
+        var capacity = mock(ClusterCapacityStore.class);
+        var demand = new ClusterCapacity(3, 2, 1, 1, 32, 64);
+        var original = pass.claim();
+        pass.recovering(new ClusterRecoveryStore.Item(ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART,
+                ClusterRecoveryStore.State.PERMITTED, pass.intent().intentRevision(), original.executionGeneration(),
+                0, 1, 0, null));
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        when(dags.prepareStart(pass, "cache")).thenReturn(withDemand(preparation, demand));
+        when(queue.ready(pass.intent(), original, List.of("node"), Optional.of(demand))).thenReturn(true);
+        var failure = new TapstateException(reason, Map.of(), null);
+        doThrow(failure).when(fixedCapture).startCapture(eq("p"), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+        var actor = actuatorWithRecovery(pass, queue, capacity, ignored -> true);
+
+        assertThatThrownBy(() -> actor.start("p")).isSameAs(failure);
+
+        assertThat(pass.claim()).isEqualTo(claim(2));
+        verify(queue, times(reason == IoError.DOCUMENT_UNREADABLE ? 1 : 0))
+                .result(pass.intent(), claim(2), false, reason.code(), new ClusterProperties().getWorkloadClaimTtl());
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+    }
+
+    private static DagSource.StartPreparation withDemand(DagSource.StartPreparation plan, ClusterCapacity demand) {
+        return new DagSource.StartPreparation(plan.capacity(), plan.stateLocations(), plan.artifactSnapshot(), () -> {
+            var topology = (DagSource.PlannedTopology) plan.planner().plan();
+            return new DagSource.PlannedTopology(topology.members(), topology.builder(), Optional.of(demand), topology.publishModels());
+        }, plan.sinkConnectors(), plan.sourceModels(), plan.operatorPlan(), plan.connectorHashes(), plan.connectorNodes());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"native-view-unproven, false", "resume-authorization-pending, false", "processors, true"})
+    void aRefusedCapacityReservationDoesNotAllocateExecutionOrOpenCapture(String dimension, boolean terminal) {
+        var capacity = mock(ClusterCapacityStore.class);
+        var demand = new ClusterCapacity(3, 2, 1, 1, 32, 64);
+        var original = pass.claim();
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        when(dags.prepareStart(pass, "cache")).thenReturn(withDemand(preparation, demand));
+        when(capacity.reserve(pass.intent(), original, 2, List.of("node"), demand))
+                .thenReturn(Optional.of(new ClusterCapacityStore.Refusal("p", "node", dimension)));
+        var actor = actuatorWithRecovery(pass, mock(ClusterRecoveryStore.class), capacity, ignored -> true);
+
+        if (terminal) {
+            assertThatThrownBy(() -> actor.start("p")).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.args()).containsEntry("subject", dimension));
+        } else {
+            actor.start("p");
+        }
+
+        assertThat(held.get()).isEqualTo(original);
+        verify(ownership, never()).beginExecution(eq(SCOPE), any());
+        verify(ownership, times(terminal ? 1 : 0)).startRefusedBeforeItsRun(SCOPE, original);
+        verify(fixedCapture, never()).startCapture(anyString(), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void allocationFailureReleasesOnlyTheReservationThatPrecededIt(boolean releaseFails) {
+        var capacity = mock(ClusterCapacityStore.class);
+        var demand = new ClusterCapacity(3, 2, 1, 1, 32, 64);
+        var original = pass.claim();
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        when(dags.prepareStart(pass, "cache")).thenReturn(withDemand(preparation, demand));
+        var failure = new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+        var cleanup = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+        doThrow(failure).when(ownership).beginExecution(SCOPE, original);
+        if (releaseFails) doThrow(cleanup).when(capacity).release(SCOPE, original, 2);
+        var actor = actuatorWithRecovery(pass, mock(ClusterRecoveryStore.class), capacity, ignored -> true);
+
+        assertThatThrownBy(() -> actor.start("p")).isSameAs(failure);
+
+        verify(capacity).reserve(pass.intent(), original, 2, List.of("node"), demand);
+        verify(capacity).release(SCOPE, original, 2);
+        assertThat(failure.getSuppressed()).hasSize(releaseFails ? 1 : 0);
+        if (releaseFails) assertThat(failure.getSuppressed()).containsExactly(cleanup);
+        assertThat(held.get()).isEqualTo(original);
+        verify(fixedCapture, never()).startCapture(anyString(), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+    }
+
+    @Test void distributionReacquiresTheCoordinatorWhenCommittedTopologyChanges() {
+        var queue = mock(ClusterRecoveryStore.class);
+        var membership = mock(ClusterMembershipGate.class);
+        var claims = mock(ClusterWorkloadClaims.class);
+        var node = mock(NodeSessionLease.class);
+        var settings = new ClusterProperties();
+        var admission = new DurableClusterRebuildAdmission(queue, settings, membership, claims, node,
+                ownership, engine, Duration.ZERO);
+        var local = new WorkloadClaim(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, OWNER.nodeId()),
+                OWNER, 1, 0, 0, Instant.MAX);
+        when(node.active()).thenReturn(true);
+        when(node.currentFence()).thenReturn(Optional.of(WorkloadClaimFence.from(local)));
+        admission.distribute();
+        verifyNoInteractions(claims, queue);
+
+        var key = new WorkloadClaimKey("cluster", WorkloadClaimType.CLUSTER_RECOVERY, "cluster");
+        var first = new WorkloadClaim(key, OWNER, 1, 0, 1, Instant.MAX);
+        var second = new WorkloadClaim(key, OWNER, 2, 0, 2, Instant.MAX);
+        var members = Set.of(OWNER.nodeId(), "peer");
+        when(membership.businessEligible()).thenReturn(true);
+        when(membership.visibleNodeIds()).thenReturn(members);
+        when(membership.committed()).thenReturn(new ClusterMembership("cluster", 1, members),
+                new ClusterMembership("cluster", 2, members));
+        when(claims.acquire(key, OWNER, 1, settings.getWorkloadClaimTtl()))
+                .thenReturn(Optional.of(WorkloadClaimAttempt.acquired(first)));
+        when(claims.acquire(key, OWNER, 2, settings.getWorkloadClaimTtl()))
+                .thenReturn(Optional.of(WorkloadClaimAttempt.acquired(second)));
+
+        admission.distribute();
+        admission.distribute();
+
+        var ordered = inOrder(claims, queue);
+        ordered.verify(queue).coordinate(WorkloadClaimFence.from(first), members, 1, settings.getWorkloadClaimTtl());
+        ordered.verify(claims).release(first);
+        ordered.verify(queue).coordinate(WorkloadClaimFence.from(second), members, 1, settings.getWorkloadClaimTtl());
+    }
+
+    private ScopedEngineLifecycleActuator actuatorWithRecovery(PipelineConvergencePass command, ClusterRecoveryStore queue) {
+        return actuatorWithRecovery(command, queue, null, ignored -> false);
+    }
+
+    private ScopedEngineLifecycleActuator actuatorWithRecovery(PipelineConvergencePass command, ClusterRecoveryStore queue,
+            ClusterCapacityStore capacity, java.util.function.Predicate<List<ClusterMembershipStore.NativeMember>> sameCohort) {
+        when(ownership.alignStartClaim(SCOPE, command.claim())).thenReturn(Optional.of(command.claim()));
+        var nativeAdmission = new DurableClusterRebuildAdmission(
+                queue, new ClusterProperties(), null, null, null, ownership, engine, Duration.ZERO);
+        var ordinary = ports();
+        var withAdmission = new ScopedEngineLifecycleActuator.Ports(
+                ordinary.operators(), ordinary.releaseHot(), ordinary.rebuild(), ordinary.plans(),
+                ordinary.capturePreparationLease(), ordinary.connectorExecutions(), capacity, nativeAdmission, sameCohort);
+        return new ScopedEngineLifecycleActuator(command, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), withAdmission, submissions);
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aResumeUsesTheOldJobOnlyForItsExactNativeCohort(boolean sameCohort) {
+        var capacity = mock(ClusterCapacityStore.class);
+        var original = held.get();
+        var members = List.of(new ClusterMembershipStore.NativeMember("node", "boot", "native-uuid", "host:5711"));
+        when(previous.jobId()).thenReturn(17L);
+        when(previous.suspendedNativeExecution()).thenReturn(java.util.OptionalLong.of(89));
+        when(capacity.submitted(SCOPE, original)).thenReturn(Optional.of(new ClusterCapacityStore.Submitted(
+                1, pass.intent().desired(), original, 1, 17, members, false, false)));
+        when(capacity.view()).thenReturn(Optional.of(new ClusterCapacityStore.View(
+                1, "hash", Map.of(), ClusterCapacity.ZERO, Map.of(), null)));
+        var actor = actuatorWithRecovery(pass, mock(ClusterRecoveryStore.class), capacity, ignored -> sameCohort);
+        var paused = new io.tapstate.core.lifecycle.CheckpointDoc("p", "PAUSED", 9, Instant.EPOCH);
+
+        var accepted = actor.prepareResume(paused).orElseThrow();
+
+        assertThat(accepted.acceptedEpoch()).isEqualTo(10);
+        assertThat(accepted.nativeExecution()).isEqualTo(89);
+        assertThat(accepted.rebuild()).isEqualTo(!sameCohort);
+        verify(previous, never()).resume();
+        if (!sameCohort) {
+            when(previous.status()).thenReturn(JobStatus.SUSPENDED);
+            assertThat(actor.continueResume(accepted)).isEqualTo(LifecycleActuator.ResumeProgress.WAITING);
+            verifyNoInteractions(dags);
+            verify(capacity, never()).reserve(any(PipelineIntentSnapshot.class), any(), anyLong(), anyList(), any());
+            verify(ownership).relinquishResumeOrigin(SCOPE, original);
+            return;
+        }
+
+        when(previous.status()).thenReturn(JobStatus.SUSPENDED);
+        assertThat(actor.continueResume(accepted)).isEqualTo(LifecycleActuator.ResumeProgress.WAITING);
+        verify(previous).resume();
+        when(previous.status()).thenReturn(JobStatus.RUNNING);
+        when(fixedCapture.recoveryStreams("p")).thenReturn(Set.of("orders"));
+        assertThat(actor.continueResume(accepted)).isEqualTo(LifecycleActuator.ResumeProgress.WAITING);
+        when(previous.initializedAfter(89, true, Set.of("host:5711"))).thenReturn(true);
+        assertThat(actor.continueResume(accepted)).isEqualTo(LifecycleActuator.ResumeProgress.WAITING);
+        when(fixedCapture.recoverySourcesAccepted("p")).thenReturn(true);
+        assertThat(actor.continueResume(accepted)).isEqualTo(LifecycleActuator.ResumeProgress.PROVED);
+        verify(previous, times(1)).resume();
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"job, submitted-execution-unproven", "receipt, submitted-execution-unproven",
+            "job-id, submitted-execution-unproven", "execution, submitted-execution-unproven",
+            "suspension, paused-execution-unproven"})
+    void aResumeRequiresTheOriginalPausedJobAndItsOwnSubmission(String missingEvidence, String subject) {
+        var capacity = mock(ClusterCapacityStore.class);
+        var current = pass.claim();
+        var members = List.of(new ClusterMembershipStore.NativeMember("node", "boot", "native-uuid", "host:5711"));
+        when(previous.jobId()).thenReturn(17L);
+        if (missingEvidence.equals("job")) when(engine.captureRun("p")).thenReturn(Optional.empty());
+        var recorded = new ClusterCapacityStore.Submitted(1, pass.intent().desired(),
+                missingEvidence.equals("execution") ? claim(2) : current, 1,
+                missingEvidence.equals("job-id") ? 18 : 17, members, false, false);
+        when(capacity.submitted(SCOPE, current))
+                .thenReturn(missingEvidence.equals("receipt") ? Optional.empty() : Optional.of(recorded));
+        var actor = actuatorWithRecovery(pass, mock(ClusterRecoveryStore.class), capacity, ignored -> true);
+        var paused = new CheckpointDoc("p", "PAUSED", 9, Instant.EPOCH);
+
+        assertThatThrownBy(() -> actor.prepareResume(paused)).isInstanceOfSatisfying(TapstateException.class,
+                failure -> {
+                    assertThat(failure.code()).isEqualTo(LifecycleError.START_BLOCKED);
+                    assertThat(failure.args()).containsEntry("subject", subject);
+                });
+        verify(previous, never()).resume();
+        verifyNoInteractions(dags);
+        assertThat(held.get()).isEqualTo(current);
+    }
+
+    @Test void aManualResumeAfterAFullRestartCanUseTheRetiredExecution() {
+        var capacity = mock(ClusterCapacityStore.class);
+        var queue = mock(ClusterRecoveryStore.class);
+        var current = pass.claim();
+        var intent = new PipelineIntentSnapshot(SCOPE, pass.intent().intentRevision() + 2, pass.intent().desired());
+        var resume = new PipelineConvergencePass(intent, current, views, () -> {});
+        var cold = ClusterRecoveryStore.Cause.FULL_CLUSTER_RESTART;
+        var item = new ClusterRecoveryStore.Item(cold, ClusterRecoveryStore.State.WAITING_PERMIT,
+                intent.intentRevision(), current.executionGeneration(), 0, 2, 0, null);
+        var demand = new ClusterCapacity(3, 2, 1, 1, 32, 64);
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        when(queue.read(SCOPE)).thenReturn(Optional.of(new ClusterRecoveryStore.Item(cold,
+                ClusterRecoveryStore.State.WAITING_PERMIT, pass.intent().intentRevision(),
+                current.executionGeneration(), 0, 1, 0, null)));
+        when(queue.discover(intent, current, cold)).thenReturn(Optional.of(item));
+        when(dags.prepareStart(resume, "cache")).thenReturn(withDemand(preparation, demand));
+        var actor = actuatorWithRecovery(resume, queue, capacity, ignored -> false);
+        var paused = new CheckpointDoc("p", "PAUSED", 9, Instant.EPOCH);
+
+        assertThat(actor.prepareResume(paused)).isEmpty();
+        assertThat(resume.recovery()).isEqualTo(item);
+        verify(queue, never()).ready(any(), any(), anyList(), any());
+        actor.resume("p");
+
+        var ordered = inOrder(capacity, queue);
+        ordered.verify(queue).cancelObsolete(intent, current);
+        ordered.verify(queue).discover(intent, current, cold);
+        ordered.verify(capacity).release(SCOPE, current, current.executionGeneration());
+        ordered.verify(queue).ready(intent, current, List.of("node"), Optional.of(demand));
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+        assertThat(held.get()).isEqualTo(current);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0, 0, WAITING", "2, 0, YIELD", "1, 2, YIELD"})
+    void resumeContinuationCannotStartAgainstAnUnprovenProfileOrSuccessor(long generation, long successor,
+            LifecycleActuator.ResumeProgress expected) {
+        var capacity = mock(ClusterCapacityStore.class);
+        var members = List.of(new ClusterMembershipStore.NativeMember("node", "boot", "native-uuid", "host:5711"));
+        var accepted = new PendingPipelineResume(10, pass.intent().intentRevision(), pass.intent().desired(),
+                pass.claim(), "hash", 1, 17, 89, members, true, successor);
+        if (generation != 0) {
+            when(capacity.view()).thenReturn(Optional.of(new ClusterCapacityStore.View(
+                    generation, "hash", Map.of(), ClusterCapacity.ZERO, Map.of(), null)));
+        }
+        var actor = actuatorWithRecovery(pass, mock(ClusterRecoveryStore.class), capacity, ignored -> true);
+
+        assertThat(actor.continueResume(accepted)).isEqualTo(expected);
+        verify(previous, never()).resume();
+        verifyNoInteractions(dags);
+        assertThat(held.get()).isEqualTo(pass.claim());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, 17, false", "true, 18, false", "true, 17, true"})
+    void aNewResumeOwnerRecompilesOnlyAfterTheExactPausedJobLosesAuthority(boolean retired, long recordedJob,
+            boolean maySubmit) {
+        var capacity = mock(ClusterCapacityStore.class);
+        var original = pass.claim();
+        var newOwner = new WorkloadOwner("replacement", "replacement-boot");
+        var takeover = new WorkloadClaimFence(original.key(), newOwner, original.claimGeneration() + 1,
+                original.executionGeneration(), original.topologyRevision());
+        var successor = new WorkloadClaimFence(original.key(), newOwner, takeover.claimGeneration(),
+                original.executionGeneration() + 1, original.topologyRevision());
+        held.set(takeover);
+        var current = new PipelineConvergencePass(pass.intent(), takeover, views, () -> {});
+        var members = List.of(new ClusterMembershipStore.NativeMember("old-node", "boot", "native-uuid", "host:5711"));
+        var accepted = new PendingPipelineResume(10, pass.intent().intentRevision(), pass.intent().desired(),
+                original, "hash", 1, 17, 89, members, true, 0);
+        var recorded = new ClusterCapacityStore.Submitted(accepted.intentRevision(), accepted.intent(), original,
+                1, recordedJob, members, true, retired);
+        var demand = new ClusterCapacity(3, 2, 1, 1, 32, 64);
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        when(capacity.view()).thenReturn(Optional.of(new ClusterCapacityStore.View(
+                1, "hash", Map.of(), ClusterCapacity.ZERO, Map.of(), null)));
+        when(capacity.submitted(SCOPE, takeover)).thenReturn(Optional.of(recorded));
+        when(capacity.issueResumeSubmission(SCOPE, successor, accepted.withSuccessor(2))).thenReturn(true);
+        when(dags.prepareStart(current, "cache")).thenReturn(withDemand(preparation, demand));
+        when(ownership.beginExecution(SCOPE, takeover, accepted.intentRevision())).thenAnswer(ignored -> {
+            held.set(successor);
+            return new PipelineActuationOwnership.Execution(true, new ExecutionFence(SCOPE, successor),
+                    successor.topologyRevision(), successor);
+        });
+        doAnswer(call -> { call.<Runnable>getArgument(4).run(); return null; }).when(views)
+                .prepareOperatorDatabase(eq(SCOPE), anyString(), eq(successor), anyString(), any());
+        when(submitted.jobId()).thenReturn(120L);
+        var actor = actuatorWithRecovery(current, mock(ClusterRecoveryStore.class), capacity, ignored -> false);
+
+        assertThat(actor.continueResume(accepted)).isEqualTo(LifecycleActuator.ResumeProgress.WAITING);
+
+        verify(ownership, times(maySubmit ? 1 : 0)).beginExecution(SCOPE, takeover, accepted.intentRevision());
+        verify(engine, times(maySubmit ? 1 : 0)).submitRun(eq("p"), any(DAG.class), anyMap(), any(), any());
+        verify(capacity, times(maySubmit ? 1 : 0)).recordSubmitted(current.intent(), successor, 120);
+        assertThat(current.claim()).isEqualTo(maySubmit ? successor : takeover);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, false, false, false, YIELD", "false, false, false, false, WAITING",
+            "false, true, false, false, WAITING", "false, true, true, false, WAITING", "false, true, true, true, WAITING"})
+    void onlyAnUnissuedResumeSuccessorCanSubmitOnItsExistingExecution(boolean recorded, boolean unissued,
+            boolean authorized, boolean issued, LifecycleActuator.ResumeProgress expected) {
+        var capacity = mock(ClusterCapacityStore.class);
+        var original = pass.claim();
+        var successor = claim(2);
+        held.set(successor);
+        var current = new PipelineConvergencePass(pass.intent(), successor, views, () -> {});
+        var members = List.of(new ClusterMembershipStore.NativeMember("node", "boot", "native-uuid", "host:5711"));
+        var accepted = new PendingPipelineResume(10, pass.intent().intentRevision(), pass.intent().desired(),
+                original, "hash", 1, 17, 89, members, true, 2);
+        var receipt = new ClusterCapacityStore.Submitted(accepted.intentRevision(), accepted.intent(), successor,
+                1, 120, members, false, false);
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+        when(capacity.view()).thenReturn(Optional.of(new ClusterCapacityStore.View(
+                1, "hash", Map.of(), ClusterCapacity.ZERO, Map.of(), null)));
+        when(capacity.submitted(SCOPE, successor)).thenReturn(recorded ? Optional.of(receipt) : Optional.empty());
+        when(capacity.resumeSuccessorUnissued(SCOPE, successor, accepted)).thenReturn(unissued);
+        when(capacity.prepareResumeSuccessor(SCOPE, successor, accepted, List.of("node"))).thenReturn(authorized);
+        when(capacity.issueResumeSubmission(SCOPE, successor, accepted)).thenReturn(issued);
+        when(dags.prepareStart(current, "cache")).thenReturn(withDemand(preparation, new ClusterCapacity(3, 2, 1, 1, 32, 64)));
+        when(submitted.jobId()).thenReturn(120L);
+        var actor = actuatorWithRecovery(current, mock(ClusterRecoveryStore.class), capacity, ignored -> true);
+
+        assertThat(actor.continueResume(accepted)).isEqualTo(expected);
+
+        verify(ownership, never()).beginExecution(eq(SCOPE), any());
+        verify(ownership, never()).beginExecution(eq(SCOPE), any(), anyLong());
+        verify(engine, times(issued ? 1 : 0)).submitRun(eq("p"), any(DAG.class), anyMap(), any(), any());
+        verify(capacity, times(issued ? 1 : 0)).recordSubmitted(current.intent(), successor, 120);
+        assertThat(current.claim()).isEqualTo(successor);
+    }
+
+    @Test void aVisibleResumeSuccessorRepairsItsMissingSubmissionReceiptWithoutResubmitting() {
+        var capacity = mock(ClusterCapacityStore.class);
+        var queue = mock(ClusterRecoveryStore.class);
+        var original = held.get();
+        var successor = claim(2);
+        held.set(successor);
+        when(previous.operatorManifest()).thenReturn(manifest(2));
+        when(previous.jobId()).thenReturn(17L);
+        var current = new PipelineConvergencePass(pass.intent(), successor, views, () -> {});
+        var members = List.of(new ClusterMembershipStore.NativeMember("node", "boot", "native-uuid", "host:5711"));
+        var accepted = new PendingPipelineResume(10, pass.intent().intentRevision(), pass.intent().desired(),
+                original, "hash", 1, 16, 89, members, true, 2);
+        when(capacity.view()).thenReturn(Optional.of(new ClusterCapacityStore.View(
+                1, "hash", Map.of(), ClusterCapacity.ZERO, Map.of(), null)));
+        when(capacity.submitted(SCOPE, successor)).thenReturn(Optional.empty());
+
+        var actor = actuatorWithRecovery(current, queue, capacity, ignored -> true);
+        assertThat(actor.continueResume(accepted)).isEqualTo(LifecycleActuator.ResumeProgress.WAITING);
+
+        verify(capacity).recordSubmitted(current.intent(), successor, 17);
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+    }
+
+    @Test void aNewHolderRecognizesTheIssuedSuccessorsConcreteJobWithoutTakingItsIdentity() {
+        var capacity = mock(ClusterCapacityStore.class);
+        var old = claim(1);
+        var submittedBy = claim(2);
+        var current = new WorkloadClaimFence(submittedBy.key(), new WorkloadOwner("next", "next-boot"),
+                submittedBy.claimGeneration() + 1, submittedBy.executionGeneration(), submittedBy.topologyRevision());
+        held.set(current);
+        when(previous.operatorManifest()).thenReturn(manifest(2));
+        when(previous.jobId()).thenReturn(17L);
+        var nextPass = new PipelineConvergencePass(pass.intent(), current, views, () -> {});
+        var members = List.of(new ClusterMembershipStore.NativeMember("node", "boot", "native-uuid", "host:5711"));
+        var accepted = new PendingPipelineResume(10, pass.intent().intentRevision(), pass.intent().desired(),
+                old, "hash", 1, 16, 89, members, true, 2);
+        when(capacity.view()).thenReturn(Optional.of(new ClusterCapacityStore.View(
+                1, "hash", Map.of(), ClusterCapacity.ZERO, Map.of(), null)));
+        when(capacity.submitted(SCOPE, current)).thenReturn(Optional.empty());
+        when(capacity.repairResumeSubmission(SCOPE, current, accepted, submittedBy, 17)).thenReturn(true);
+
+        var actor = actuatorWithRecovery(nextPass, mock(ClusterRecoveryStore.class), capacity, ignored -> true);
+
+        assertThat(actor.continueResume(accepted)).isEqualTo(LifecycleActuator.ResumeProgress.YIELD);
+        verify(capacity).repairResumeSubmission(SCOPE, current, accepted, submittedBy, 17);
+        verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(), any());
+        verify(capacity, never()).recordSubmitted(any(PipelineIntentSnapshot.class), eq(current), anyLong());
     }
     private static OperatorRunManifest manifest(long execution) { return new OperatorRunManifest("p",new ExecutionFence(SCOPE,claim(execution)),List.of()); }
     private static TapstateException fenced() { return new TapstateException(IoError.WORKLOAD_CLAIM_FENCED,Map.of(),null); }
@@ -620,17 +1298,22 @@ class ScopedEngineLifecycleActuatorTest {
         var predecessor = new WorkloadClaimFence(claim(1).key(), new WorkloadOwner("other-node", "other-boot"), 2, 1, 7);
         var original = new ExecutionFence(SCOPE, predecessor);
         var remote = mock(ScopedEngineLifecycleActuator.OriginalCaptureStop.class);
+        var capacity = mock(ClusterCapacityStore.class);
         var local = ports();
         var actor = stopActuator(new ScopedEngineLifecycleActuator.Ports(local.operators(), local.releaseHot(),
-                local.rebuild(), local.plans(), local.capturePreparationLease(), local.connectorExecutions(), remote));
+                local.rebuild(), local.plans(), local.capturePreparationLease(), local.connectorExecutions(),
+                capacity, local.recovery(), local.sameCohort(), remote));
         actor.bindStopSubject("p", new StopReservation.Subject(null, SCOPE, predecessor));
         var pending = new TapstateException(io.tapstate.runtime.srs.CaptureError.STILL_ENDING, Map.of("pipeline", "p"), null);
         doThrow(pending).doNothing().when(remote).close(eq(SCOPE), eq(original), eq(claim(1)), any());
 
         assertThat(actor.closeForStop("p", false)).isFalse();
         assertThat(forgottenPlans).isEmpty();
+        verifyNoInteractions(capacity);
         assertThat(actor.closeForStop("p", false)).isTrue();
-        verify(remote, times(2)).close(eq(SCOPE), eq(original), eq(claim(1)), any());
+        var order = inOrder(remote, capacity);
+        order.verify(remote, times(2)).close(eq(SCOPE), eq(original), eq(claim(1)), any());
+        order.verify(capacity).release(SCOPE, claim(1), original.executionGeneration());
         assertThat(forgottenPlans).containsExactly(original);
     }
 
@@ -779,6 +1462,34 @@ class ScopedEngineLifecycleActuatorTest {
                 failure -> assertThat(failure.code()).isEqualTo(EngineError.JOB_STILL_ENDING));
         assertThat(actor.closeForStop("p", false)).isFalse();
         verify(fixedCapture,never()).stopCapture(anyString(),anyBoolean()); assertThat(released).isEmpty();
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aTrackedStopReleasesOnlyAfterItsOriginalCaptureFinishesClosing(boolean closed) {
+        var stopping = new PipelineIntentSnapshot(SCOPE, pass.intent().intentRevision() + 1,
+                new DesiredState("p", PipelineState.STOPPED, "hash"));
+        var current = new PipelineConvergencePass(stopping, pass.claim(), views, () -> {});
+        when(previous.awaitTerminal()).thenReturn(true);
+        var refusal = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+        java.util.concurrent.CompletableFuture<Void> completion = closed
+                ? java.util.concurrent.CompletableFuture.completedFuture(null)
+                : java.util.concurrent.CompletableFuture.failedFuture(refusal);
+        var pending = new io.tapstate.spi.capture.SnapshotSession.PendingClose(
+                io.tapstate.runtime.srs.CaptureError.STILL_ENDING, Map.of("capture", "fixture"), null, completion);
+        doThrow(pending).doNothing().when(fixedCapture).stopCapture("p", false);
+        var actor = new ScopedEngineLifecycleActuator(current, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), ports(), submissions);
+
+        if (closed) {
+            actor.stop("p", false);
+            verify(fixedCapture, times(2)).stopCapture("p", false);
+            assertThat(released).containsExactly(manifest(1));
+        } else {
+            assertThatThrownBy(() -> actor.stop("p", false)).isSameAs(refusal);
+            verify(fixedCapture).stopCapture("p", false);
+            assertThat(released).isEmpty();
+        }
     }
     @Test void explicitPurgeUsesTheOriginalRebuildCommandAndCannotStartAgainOnItsOldScope() {
         var actor = actuator();

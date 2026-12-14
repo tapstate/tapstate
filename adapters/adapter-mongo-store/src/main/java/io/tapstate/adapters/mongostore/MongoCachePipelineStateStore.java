@@ -277,15 +277,21 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
 
     @Override public CasOutcome transitionMetrics(String pipelineId, long expectedEpoch, String nextStateJson,
             Instant touchTime, ResumeMetrics.Transition transition) {
-        return transition(pipelineId, expectedEpoch, nextStateJson, touchTime, transition, null);
+        return transition(pipelineId, expectedEpoch, nextStateJson, touchTime, transition, null, null);
+    }
+
+    @Override public CasOutcome acceptResume(String pipelineId, long epoch, Instant at, ResumeMetrics.Transition metrics,
+            io.tapstate.spi.store.PendingPipelineResume resume) {
+        return transition(pipelineId, epoch, StateJson.of(PipelineState.RUNNING), at, metrics, null, resume);
     }
 
     @Override public CasOutcome fail(String pipelineId, long expectedEpoch, Instant touchTime, ObservationFailure failure) {
-        return transition(pipelineId, expectedEpoch, StateJson.of(PipelineState.FAILED), touchTime, null, failure);
+        return transition(pipelineId, expectedEpoch, StateJson.of(PipelineState.FAILED), touchTime, null, failure, null);
     }
 
     private CasOutcome transition(String pipelineId, long expectedEpoch, String nextStateJson,
-            Instant touchTime, ResumeMetrics.Transition transition, ObservationFailure failure) {
+            Instant touchTime, ResumeMetrics.Transition transition, ObservationFailure failure,
+            io.tapstate.spi.store.PendingPipelineResume resume) {
         access.requirePipeline(pipelineId); Objects.requireNonNull(nextStateJson, "stateJson"); Objects.requireNonNull(touchTime, "touchTime");
         if (expectedEpoch < 0) throw new IllegalArgumentException("expected epoch must be nonnegative");
         return access.checkpointWithPreparedState((session, current) -> {
@@ -293,6 +299,14 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
             long epoch = current.getLong("epoch");
             if (epoch != expectedEpoch || MongoStopReservation.read(current) != null) return new CasOutcome.Fenced(epoch);
             var values = new Document("stateJson", nextStateJson).append("touchMillis", touchTime.toEpochMilli());
+            if (resume != null) {
+                if (resume.acceptedEpoch() != epoch + 1 || !resume.original().equals(access.originalClaim())
+                        || !StateJson.of(PipelineState.PAUSED).equals(current.get("stateJson"))
+                        || !pipelineId.equals(resume.intent().pipelineId())) throw MongoCachePipelineAccess.fenced();
+                values.append(MongoPendingPipelineResume.FIELD, MongoPendingPipelineResume.encode(resume));
+            } else if (current.get(MongoPendingPipelineResume.FIELD) != null) {
+                values.append(MongoPendingPipelineResume.FIELD, null);
+            }
             if (failure != null) {
                 values.append(MongoTerminalFailure.FIELD, MongoTerminalFailure.encode(epoch + 1, access.originalClaim(), failure));
             } else if (current.get(MongoTerminalFailure.FIELD) != null) {
@@ -315,6 +329,18 @@ final class MongoCachePipelineStateStore implements StateStore, StateStore.Metri
         });
     }
 
+    @Override public boolean acknowledgeResume(String pipelineId, io.tapstate.spi.store.PendingPipelineResume resume) {
+        access.requirePipeline(pipelineId);
+        return access.checkpointTransaction(session -> {
+            var current = access.state(session, true);
+            if (!resume.equals(MongoPendingPipelineResume.read(current))) return false;
+            long execution = resume.successor() == 0 ? resume.original().executionGeneration() : resume.successor();
+            if (access.originalClaim().executionGeneration() != execution) throw MongoCachePipelineAccess.fenced();
+            access.proveClaim(session, true);
+            access.updateState(session, current, new Document(MongoPendingPipelineResume.FIELD, null), false);
+            return true;
+        });
+    }
     @Override public CasOutcome recordLeaseRecovery(String pipelineId, CheckpointDoc expected,
             CheckpointDoc.LeaseRecovery recovery, Instant at) {
         access.requirePipeline(pipelineId);

@@ -33,6 +33,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     private static final String TOOL_CALLS = "tool_calls";
     private static final String JSON_TYPE = "type";
     private static final String JSON_STRING = "string";
+    private static final String JSON_BOOLEAN = "boolean";
     private static final String JSON_OBJECT = "object";
     private static final String JSON_DESCRIPTION = "description";
     private static final String JSON_FUNCTION = "function";
@@ -116,7 +117,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         Map<String, Object> probe = new java.util.LinkedHashMap<>(body);
         probe.put("messages", List.of(Map.of("role", "user", "content", "Call connection_check with ok set to true.")));
         probe.put("tools", List.of(Map.of("type", "function", "function", Map.of("name", "connection_check",
-                "parameters", Map.of("type", "object", "properties", Map.of("ok", Map.of("type", "boolean")), "required", List.of("ok"))))));
+                "parameters", Map.of("type", JSON_OBJECT, "properties", Map.of("ok", Map.of("type", JSON_BOOLEAN)), "required", List.of("ok"))))));
         probe.put("tool_choice", Map.of("type", "function", "function", Map.of("name", "connection_check")));
         Map<String, Object> checked = checkProbe(settings, probe);
         List<?> calls;
@@ -345,7 +346,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                     + "For a union transform, config.union.from is an array of additional source-qualified table references such as sourceId.table. Use only tables in the supplied schema inventory and do not repeat an input already present in currentWizard. "
                     + "For a root-table row filter, add a filter step to root.transforms with a valid expression using the named field and value. "
                     + "For an aggregate transform on a configured destination, preserve destinationOnFullLoad when already clear or fail; never set destinationOnFullLoad to clear without the user's explicit choice; if the destination is configured without clear or fail and the user did not specify a full-load policy, ask whether to clear or fail on full load before proposing. "
-                    + "Omit destinationMatchFields and destinationMatchFieldsByTable to preserve the existing target match fields and per-table overrides; set them only for upsert mode when explicitly requested or when the default primary key does not apply. Unlike YAML DSL (where removing keys restores inference and empty lists/maps are invalid), in candidateWizard clearing back to inferred default matching requires setting destinationMatchFields to an empty array (clears default match_fields only) and, whenever per-table overrides exist, also setting destinationMatchFieldsByTable to an empty object. "
+                    + "Omit destinationMatchFields and destinationMatchFieldsByTable to preserve the existing target match fields and per-table overrides; set them only for upsert mode when explicitly requested or when the default primary key does not apply. Any top-level non-container scalar output field may be chosen (proven unique keys delete the old key and upsert the new key on key change; non-unique scalar fields upsert by the after image without touching old keys). Unlike YAML DSL (where removing keys restores inference and empty lists/maps are invalid), in candidateWizard clearing back to inferred default matching requires setting destinationMatchFields to an empty array (clears default match_fields only) and, whenever per-table overrides exist, also setting destinationMatchFieldsByTable to an empty object. Omit destinationCreateMatchIndex to preserve the current index-creation switch, or set true/false in upsert mode to control optional target match-index creation (default false). "
                     + "Use only the supplied PostgreSQL and MySQL source/table/field inventory. Never invent a missing field, value, table, or destination. "
                     + "If a necessary detail is missing, ask only for that detail instead of proposing a guess. "
                     + "Do not answer a concrete edit request with instructions for editing manually.";
@@ -390,7 +391,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         Map<String, Object> mapConfig = schemaObject(Map.of(
                 "fields", schemaArray(mapRule),
                 "softDelete", Map.of(JSON_TYPE, JSON_STRING, JSON_DESCRIPTION, "Optional soft-delete marker column."),
-                "passthroughUnlisted", Map.of(JSON_TYPE, "boolean", JSON_DESCRIPTION, "Set true to preserve source fields without an explicit mapping rule.")),
+                "passthroughUnlisted", Map.of(JSON_TYPE, JSON_BOOLEAN, JSON_DESCRIPTION, "Set true to preserve source fields without an explicit mapping rule.")),
                 List.of("fields", "passthroughUnlisted"));
         Map<String, Object> unionConfig = schemaObject(Map.of(
                 "from", schemaArray(Map.of(JSON_TYPE, JSON_STRING,
@@ -400,7 +401,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                 "id", string,
                 "name", string,
                 "type", Map.of(JSON_TYPE, JSON_STRING, "enum", List.of("filter", "map", "unwind", "js", "union", "aggregate")),
-                "enabled", Map.of("type", "boolean"),
+                "enabled", Map.of("type", JSON_BOOLEAN),
                 "config", schemaObject(Map.of(
                         "map", mapConfig,
                         "filter", schemaObject(Map.of("expr", string), List.of("expr")),
@@ -432,11 +433,14 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         wizardProperties.put("destinationTable", string);
         wizardProperties.put("destinationWriteMode", string);
         wizardProperties.put("destinationMatchFields", schemaArray(string,
-                "Optional ordered target match fields for upsert mode. Omit to preserve the existing selection; set an empty array only to clear default match_fields (also set destinationMatchFieldsByTable to an empty object to clear per-table overrides and fully restore inferred defaults); otherwise name a proven unique ordered key only when explicitly requested or when the default primary key does not apply."));
+                "Optional ordered target match fields for upsert mode. Omit to preserve the existing selection; set an empty array only to clear default match_fields (also set destinationMatchFieldsByTable to an empty object to clear per-table overrides and fully restore inferred defaults); otherwise name ordered top-level non-container scalar output fields (proven unique keys split key changes into delete+upsert; non-unique fields upsert by after)."));
         wizardProperties.put("destinationMatchFieldsByTable", Map.of(
                 JSON_TYPE, JSON_OBJECT,
                 "additionalProperties", schemaArray(string),
                 JSON_DESCRIPTION, "Optional per-table ordered target match fields for upsert mode, keyed by final destination table name. Omit to preserve existing table overrides; set an empty object only to clear all table overrides."));
+        wizardProperties.put("destinationCreateMatchIndex", Map.of(
+                JSON_TYPE, JSON_BOOLEAN,
+                JSON_DESCRIPTION, "Optional upsert-mode switch (default false). When true, target preparation creates a matching index on the effective write key (unique when proven unique, non-unique otherwise) if the connector supports index creation. Omit to preserve the existing setting."));
         wizardProperties.put("destinationOnFullLoad", Map.of(JSON_TYPE, JSON_STRING,
                 "enum", List.of("append", "clear", "fail"),
                 JSON_DESCRIPTION, "Optional destination full-load policy. Omit to preserve the existing policy; never set clear unless explicitly requested by the user."));

@@ -15,6 +15,10 @@ on:
         description: Optional independent nightly partition
         type: string
         default: ''
+      max-parallel:
+        description: Maximum concurrent reactor runner jobs
+        type: number
+        default: 256
       full-ci-already-verified:
         description: Release has verified the required full main CI on this pre-fast commit
         type: boolean
@@ -77,6 +81,7 @@ jobs:
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
+      max-parallel: ${{ inputs.max-parallel }}
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4

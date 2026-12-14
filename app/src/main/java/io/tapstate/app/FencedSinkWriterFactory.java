@@ -132,6 +132,16 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
         }
 
         @Override
+        public boolean supportsSelectedKeyVerification() {
+            return targets.supportsSelectedKeyVerification();
+        }
+
+        @Override
+        public boolean defersCreation(String stream) {
+            return targets.defersCreation(stream);
+        }
+
+        @Override
         public java.util.Map<String, io.tapstate.spi.sink.TargetKeyConstraints> prepareTargetConstraints(
                 HazelcastInstance coordinator) {
             return prepareTargetConstraints(coordinator, java.util.Map.of());

@@ -223,6 +223,50 @@ class AssistantWizardJsonTest {
         }
     }
 
+    @Test void roundTripsValidatesAndClearsDestinationCreateMatchIndex() {
+        Map<String, Object> root = Map.of("id", "root", "sourceId", "orders", "table", "orders",
+                "key", List.of("id"), "preTransforms", List.of());
+        Map<String, Object> indexedWizard = Map.of(
+                "root", root,
+                "related", List.of(),
+                "transforms", List.of(),
+                "output", Map.of("kind", "atlas", "config", Map.of(
+                        "sourceId", "target", "table", "view", "inputTable", "orders",
+                        "writeMode", "upsert", "create_match_index", true)));
+        Map<String, Object> indexedView = AssistantWizardJson.view(indexedWizard);
+        assertThat(indexedView).containsEntry("destinationCreateMatchIndex", true);
+        assertThatCode(() -> AssistantWizardJson.validateViewShape(indexedView)).doesNotThrowAnyException();
+        Map<String, Object> wiredEnabled = AssistantWizardJson.object(
+                AssistantWizardJson.object(AssistantWizardJson.wire(indexedView, indexedWizard).get("output")).get("config"));
+        assertThat(wiredEnabled).containsEntry("createMatchIndex", true).doesNotContainKey("create_match_index");
+
+        Map<String, Object> disabledView = new LinkedHashMap<>(indexedView);
+        disabledView.put("destinationCreateMatchIndex", false);
+        Map<String, Object> disabledWire = AssistantWizardJson.wire(disabledView, indexedWizard);
+        Map<String, Object> wiredDisabled = AssistantWizardJson.object(
+                AssistantWizardJson.object(disabledWire.get("output")).get("config"));
+        assertThat(wiredDisabled).doesNotContainKeys("createMatchIndex", "create_match_index");
+
+        // candidateView preserves disabled flag so resubmitting candidateWizard does not restore original true.
+        Map<String, Object> disabledCandidate = AssistantWizardJson.candidateView(disabledWire);
+        assertThat(disabledCandidate).containsEntry("destinationCreateMatchIndex", false);
+        Map<String, Object> resubmittedConfig = AssistantWizardJson.object(
+                AssistantWizardJson.object(AssistantWizardJson.wire(disabledCandidate, indexedWizard).get("output")).get("config"));
+        assertThat(resubmittedConfig).doesNotContainKeys("createMatchIndex", "create_match_index");
+
+        // Omitting destinationCreateMatchIndex in an incoming proposal still preserves original true.
+        Map<String, Object> omittedView = new LinkedHashMap<>(indexedView);
+        omittedView.remove("destinationCreateMatchIndex");
+        Map<String, Object> preservedWire = AssistantWizardJson.wire(omittedView, indexedWizard);
+        assertThat(AssistantWizardJson.view(preservedWire)).containsEntry("destinationCreateMatchIndex", true);
+
+        Map<String, Object> badCreateIndex = new LinkedHashMap<>(indexedView);
+        badCreateIndex.put("destinationCreateMatchIndex", "yes");
+        assertThatThrownBy(() -> AssistantWizardJson.validateViewShape(badCreateIndex))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("destinationCreateMatchIndex");
+    }
+
     @Test void acceptsRelationsWithCanonicalPrimaryKeyAndNoLegacyArrayKey() {
         Map<String, Object> canonicalRelation = new LinkedHashMap<>(Map.ofEntries(
                 Map.entry("id", "items"), Map.entry("source", "src"), Map.entry("table", "order_items"),

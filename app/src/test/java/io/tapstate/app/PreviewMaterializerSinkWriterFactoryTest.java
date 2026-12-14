@@ -129,14 +129,14 @@ class PreviewMaterializerSinkWriterFactoryTest {
         var badTable = (PipelineResource) parser.parse(prefix + overrides.replace("archive_orders", "orders"));
         assertThatThrownBy(() -> DraftPreviewModels.capture(store, source, null, badTable, "target", request, () -> {}))
                 .hasMessageContaining("orders").hasMessageContaining("target");
-        for (String invalid : List.of("[number]", "[number, tenant]")) {
-            var incomplete = (PipelineResource) parser.parse(prefix + overrides.replace("[tenant, number]", invalid));
-            assertThatThrownBy(() -> DraftPreviewModels.capture(store, source, null, incomplete, "target", request, () -> {}))
-                    .hasMessageContaining("complete ordered key");
+        for (String nonUnique : List.of("[number]", "[number, tenant]")) {
+            var relaxed = (PipelineResource) parser.parse(prefix + overrides.replace("[tenant, number]", nonUnique));
+            var captured = DraftPreviewModels.capture(store, source, null, relaxed, "target", request, () -> {});
+            assertThat(captured.keys()).containsEntry("returns", List.of("id"));
         }
         Mockito.verify(snapshots, Mockito.times(7)).get("flow", saved.keySet());
 
-        // Even two individually valid order keys can collide when their streams land together.
+        // Two streams landing on the same physical table remain allowed as non-unique match keys.
         var second = new PlannedOutput(new DraftModelStore.Output("target", "archive_orders", "other"),
                 "b".repeat(64), null, () -> { throw new AssertionError("unexpected derivation"); });
         var first = plans.getFirst();
@@ -147,8 +147,10 @@ class PreviewMaterializerSinkWriterFactoryTest {
         Mockito.when(snapshots.get("flow", merged.keySet())).thenReturn(merged);
         Mockito.when(source.draftModelOutputs(Mockito.eq("target"), Mockito.any(), Mockito.isNull(), Mockito.isNull()))
                 .thenReturn(List.of(first, second));
-        assertThatThrownBy(() -> DraftPreviewModels.capture(store, source, null, config, "target", request, () -> {}))
-                .hasMessageContaining("cross-stream-uniqueness-unproven");
+        var multiStream = DraftPreviewModels.capture(store, source, null, config, "target", request, () -> {});
+        assertThat(multiStream.keys())
+                .containsEntry("orders", List.of("tenant", "number"))
+                .containsEntry("other", List.of("tenant", "number"));
         Mockito.verify(snapshots).get("flow", merged.keySet());
         Mockito.verifyNoMoreInteractions(snapshots);
     }

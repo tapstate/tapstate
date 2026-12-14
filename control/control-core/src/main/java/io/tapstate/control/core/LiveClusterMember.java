@@ -13,5 +13,9 @@ package io.tapstate.control.core;
  * an empty string, and a reader that prints one for the other reports a node with no name.
  */
 public record LiveClusterMember(
-        String nodeId, String memberUuid, String bootId, String hzAddress, String controlUrl) {
+        String nodeId, String memberUuid, String bootId, String hzAddress, String controlUrl,
+        String profileGeneration, String profileHash) {
+    public LiveClusterMember(String nodeId, String memberUuid, String bootId, String hzAddress, String controlUrl) {
+        this(nodeId, memberUuid, bootId, hzAddress, controlUrl, null, null);
+    }
 }

@@ -281,7 +281,15 @@ class LifecycleVerbsOnRealChainE2ETest {
         ObservationPublisher publisher = new RuntimeConvergenceConfiguration()
                 .observationPublisher(store, engine, coordinator);
         driver = new ConvergenceDriver(converger, store.desired(), publisher);
-        readFaces = new PipelineObservationQueryService(new ArtifactQueryService(store.artifacts()), store.observations());
+        readFaces = new PipelineObservationQueryService(new ArtifactQueryService(store.artifacts()), store.observations(),
+                io.tapstate.core.lifecycle.ExecutionPlans.NONE, List::of,
+                io.tapstate.control.core.PipelineStatusDiagnostics.NONE, Clock.systemUTC(),
+                (id, currentOnly) -> store.observations().read(id).map(observation -> {
+                    var checkpoint = store.state().read(id).orElseThrow();
+                    boolean clearing = store.desired().read(id).filter(intent -> intent.targetState() == RUNNING
+                            && intent.purgeState() && intent.rebuildOwedAt(checkpoint)).isPresent();
+                    return new PipelineObservationQueryService.SnapshotObservation(observation, !clearing);
+                }));
     }
 
     private InMemoryStorePort seedPipelineAndSchema() {

@@ -236,7 +236,71 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
                 return store.acquireExisting(key, owner, topologyRevision, ttl);
             });
         }
+        if (key.type() == WorkloadClaimType.NODE_SESSION) return transaction((session, budget) -> {
+            var identity = new MongoCacheBusinessIdentity(database, scope);
+            identity.admitUpsertingClaim(session);
+            requireUnprofiled(session);
+            return raw.inStrictSession(session).acquire(key, owner, topologyRevision, ttl);
+        }, null, false);
         return acquireInPreparedNamespace(store -> store.acquire(key, owner, topologyRevision, ttl));
+    }
+
+    @Override public Optional<io.tapstate.spi.store.ClusterExecutionProfile.Admission> acquireClusterNode(WorkloadClaimKey key,
+            WorkloadOwner owner, io.tapstate.spi.store.ClusterExecutionProfile candidate, Duration ttl) {
+        requireKey(key);
+        if (key.type() != WorkloadClaimType.NODE_SESSION || !key.resourceId().equals(owner.nodeId())) throw claimFenced();
+        return transaction((session, budget) -> {
+            var identity = new MongoCacheBusinessIdentity(database, scope);
+            identity.requireAdmissionState(session);
+            String preparation = profilePreparation(session);
+            if (preparation == null) throw claimFenced();
+            var history = new MongoCacheClusterHistory(database);
+            var original = history.profile(session, scope, preparation);
+            var registry = history.registry(session, scope, preparation);
+            long generation = original.getLong("profileGeneration");
+            boolean advance = history.canAdvanceProfile(session, original, scope);
+            if (!advance && (generation == 0 || !candidate.hash().equals(original.get("profileHash")))) {
+                if (generation > 0) {
+                    var now = SystemCollections.CACHE_CLUSTER_EXECUTION_PROFILES.on(database).aggregate(session, List.of(
+                            new Document("$match", new Document("_id", scope.clusterId())),
+                            new Document("$project", new Document("at", "$$NOW")))).first();
+                    history.recordProfileRejection(session, original, owner, candidate, now.getDate("at"));
+                }
+                return Optional.empty();
+            }
+            if (advance && generation == Long.MAX_VALUE) throw claimFenced();
+            var scoped = raw.inStrictSession(session);
+            var previous = scoped.read(key);
+            if (!advance && previous.isPresent() && previous.orElseThrow().leased())
+                history.requireNode(session, scope, preparation, generation, previous.orElseThrow().claim());
+            identity.admitUpsertingClaim(session);
+            var attempt = scoped.acquire(key, owner, 0, ttl);
+            if (!attempt.acquired()) return Optional.of(new io.tapstate.spi.store.ClusterExecutionProfile.Admission(
+                    attempt, generation, original.getString("profileHash")));
+            if (advance) {
+                if (generation > 0) MongoCacheClusterMembershipStore.resetForProfileChange(session, database, scope);
+                generation++;
+            }
+            history.reserveNode(session, scope, preparation, original, registry, attempt.claim(), candidate, generation);
+            return Optional.of(new io.tapstate.spi.store.ClusterExecutionProfile.Admission(attempt, generation, candidate.hash()));
+        }, null, false);
+    }
+
+    private String profilePreparation(ClientSession session) {
+        var schema = SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database).find(session, new Document("_id", "business")).first();
+        return MongoCacheClusterRecoveryPreparation.published(schema) ? schema.getString("operationId") : null;
+    }
+
+    private void touchProfileNode(ClientSession session, WorkloadClaim claim) {
+        if (claim.key().type() != WorkloadClaimType.NODE_SESSION) return;
+        String preparation = profilePreparation(session);
+        if (preparation != null) new MongoCacheClusterHistory(database).touchNode(session, scope, preparation, claim);
+    }
+
+    private void requireUnprofiled(ClientSession session) {
+        String original = profilePreparation(session);
+        if (original != null && new MongoCacheClusterHistory(database).profile(session, scope, original).getLong("profileGeneration") != 0)
+            throw claimFenced();
     }
 
     private WorkloadClaimAttempt acquireInPreparedNamespace(Function<MongoWorkloadClaimStore, WorkloadClaimAttempt> acquire) {
@@ -276,7 +340,12 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
         requireScope(original);
         var key = pipelineKey(original);
         return MongoCachePipelineStateStore.writeTransaction(client, original.pipelineId(), () -> transaction(true, original, (store, session) -> {
+            var previous = store.read(key);
             var acquired = store.acquireExisting(key, owner, topologyRevision, ttl);
+            if (acquired.acquired()) {
+                previous.filter(reading -> reading.claim().claimGeneration() < acquired.claim().claimGeneration())
+                        .ifPresent(reading -> noteAuthorizationEnd(session, original, reading.claim()));
+            }
             revokePriorNestWriter(session, original, acquired);
             return acquired;
         }));
@@ -288,6 +357,7 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
                 || !key.resourceId().equals(owner.nodeId())) throw claimFenced();
         return transaction((session, budget) -> {
             new MongoCacheBusinessIdentity(database, scope).admitUpsertingClaim(session);
+            requireUnprofiled(session);
             var acquired = raw.inStrictSession(session).acquireProcessNode(key, owner, proofWindow);
             if (acquired.acquired()) {
                 MongoSrsAppendFences.revokeScope(session, database, key.clusterId());
@@ -442,6 +512,7 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
                         if (retained != null) validateState(session, retained);
                     } else validateMutationScope(session, store, expected);
                     new MongoCacheBusinessIdentity(database, scope).requireAdmissionState(session);
+                    renewed.ifPresent(value -> touchProfileNode(session, value.claim()));
                 }
                 return renewed.map(MongoWorkloadClaimStore.Renewal::claim);
             } catch (MongoException failure) {
@@ -479,8 +550,14 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
             if (knownRetiredPipeline(session, expected.key())) return false;
             var capture = expected.key().type() == WorkloadClaimType.CAPTURE ? captureClaim(session, expected.key()) : null;
             var retained = expected.key().type() == WorkloadClaimType.CAPTURE ? null : storedScope(session, expected.key());
+            var previous = retained != null && expected.executionGeneration() > 0
+                    ? store.read(expected.key()).filter(reading ->
+                            WorkloadClaimFence.from(expected).equals(WorkloadClaimFence.from(reading.claim())))
+                    : Optional.<WorkloadClaimReading>empty();
             boolean released = store.release(expected);
+            if (released) touchProfileNode(session, expected);
             if (released && retained != null) {
+                previous.ifPresent(reading -> noteAuthorizationEnd(session, retained, reading.claim()));
                 fenceProgress(session, retained);
                 MongoLocalNestWrites.revoke(session, database, retained);
             }
@@ -500,6 +577,16 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
         if (released && expected.key().type() == WorkloadClaimType.CAPTURE)
             operations.srsAppendFences.closed(WorkloadClaimFence.from(expected));
         return released;
+    }
+
+    private void noteAuthorizationEnd(ClientSession session, PipelineIntentScope original, WorkloadClaim previous) {
+        if (previous.executionGeneration() == 0 || ProcessNodeSession.isProcessIdentity(previous)) return;
+        var row = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)
+                .find(session, new Document("_id", MongoWorkloadClaimStore.id(previous.key()))).first();
+        if (row == null || !(row.get("pipelinePreparation") instanceof Document prepared)
+                || !"PREPARED".equals(prepared.get("phase"))) return;
+        new MongoCacheClusterCapacityStore(client, database, scope, requireActive)
+                .noteAuthorizationEnd(session, original, previous, prepared.getString("preparationId"));
     }
     private boolean knownRetiredPipeline(ClientSession session, WorkloadClaimKey key) {
         if (key.type() != WorkloadClaimType.PIPELINE_ACTUATION) return false;
@@ -543,8 +630,9 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
                         var access = new MongoCachePipelineAccess(client, database, retained, null, requireActive);
                         var row = access.state(session, true);
                         if (MongoStopReservation.read(row) != null) throw claimFenced();
-                        access.updateState(session, row, MongoResumeMetrics.advance(row, WorkloadClaimFence.from(expected),
-                                WorkloadClaimFence.from(advanced.orElseThrow()), revision), false);
+                        access.updateState(session, row, resumeAfterAdvance(session, retained, row,
+                                expected, advanced.orElseThrow(), revision), false);
+                        recordRecoveryAdvance(session, retained, expected, advanced.orElseThrow(), nodeIds);
                         MongoLocalNestWrites.revoke(session, database, retained);
                     }
                     return advanced;
@@ -556,8 +644,9 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
                 var state = access.stateRow(session);
                 access.requirePreparedClaim(advanced.row());
                 if (MongoStopReservation.read(state) != null) throw claimFenced();
-                access.updateState(session, state, MongoResumeMetrics.advance(state, WorkloadClaimFence.from(expected),
-                        WorkloadClaimFence.from(advanced.claim()), revision), false);
+                access.updateState(session, state, resumeAfterAdvance(session, retained, state,
+                        expected, advanced.claim(), revision), false);
+                recordRecoveryAdvance(session, retained, expected, advanced.claim(), nodeIds);
                 MongoLocalNestWrites.revoke(session, database, retained);
                 return Optional.of(advanced.claim());
             }, true));
@@ -570,6 +659,29 @@ final class MongoCacheWorkloadClaimStore implements io.tapstate.spi.store.Deadli
             return advanced;
         });
     }
+
+    private Document resumeAfterAdvance(ClientSession session, PipelineIntentScope retained, Document row,
+            WorkloadClaim before, WorkloadClaim after, long revision) {
+        var original = WorkloadClaimFence.from(before);
+        var successor = WorkloadClaimFence.from(after);
+        var writes = MongoResumeMetrics.advance(row, original, successor, revision);
+        var pending = MongoPendingPipelineResume.read(row);
+        if (revision != 0 && pending != null) {
+            MongoPendingPipelineResume.advanced(row, writes, original, successor, revision);
+            new MongoCacheClusterCapacityStore(client, database, scope, requireActive)
+                    .bindResumeAllocation(session, retained, successor, pending);
+        }
+        return writes;
+    }
+    private void recordRecoveryAdvance(ClientSession session, PipelineIntentScope retained, WorkloadClaim before, WorkloadClaim after,
+            Set<String> nodeIds) {
+        if (profilePreparation(session) == null) return;
+        var row = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)
+                .find(session, new Document("_id", MongoWorkloadClaimStore.id(after.key()))).first();
+        new MongoCacheClusterRecoveryStore(client, database, scope, requireActive)
+                .advanced(session, retained, row, WorkloadClaimFence.from(before), WorkloadClaimFence.from(after), nodeIds);
+    }
+
     @Override public Optional<WorkloadClaim> recordExecutionFailure(WorkloadClaim expected, boolean afterMemberLoss) {
         requireKey(Objects.requireNonNull(expected, "expected").key());
         return transaction(false, (store, session) -> {

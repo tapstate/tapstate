@@ -12,6 +12,10 @@ import java.util.Set;
 
 /** Reads the complete target catalog without relying on the portable index projection. */
 final class PdkSinkKeyConstraints {
+    private static final String PARAM_CONNECTOR = "connector";
+    private static final String PARAM_TABLE = "table";
+    private static final String PARAM_DETAIL = "detail";
+
     private PdkSinkKeyConstraints() { }
 
     /**
@@ -34,8 +38,8 @@ final class PdkSinkKeyConstraints {
                     case INT64 -> List.of("int", "long");
                     case STRING -> List.of("string");
                     case null, default -> throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                            Map.of("connector", connector.connectorId(), "table", target.name(),
-                                    "detail", "unsupported match_fields type for field " + field.name()), null);
+                            Map.of(PARAM_CONNECTOR, connector.connectorId(), PARAM_TABLE, target.name(),
+                                    PARAM_DETAIL, "unsupported match_fields type for field " + field.name()), null);
                 };
                 valid.add(Map.of("$in", List.of(Map.of("$type", "$" + field.name()), allowed)));
             }
@@ -46,8 +50,8 @@ final class PdkSinkKeyConstraints {
                     Map.of("collection", target.name(), "pipeline", pipeline));
             if (rows.size() != 1 || !(rows.getFirst().get("invalid") instanceof List<?> invalid) || !invalid.isEmpty()) {
                 throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                        Map.of("connector", connector.connectorId(), "table", target.name(),
-                                "detail", "cannot verify stored BSON types for match_fields " + target.matchFields()), null);
+                        Map.of(PARAM_CONNECTOR, connector.connectorId(), PARAM_TABLE, target.name(),
+                                PARAM_DETAIL, "cannot verify stored BSON types for match_fields " + target.matchFields()), null);
             }
         }
     }
@@ -59,6 +63,17 @@ final class PdkSinkKeyConstraints {
         return checkExisting(connector, targets, checks, preparations, previouslyVerified, null);
     }
 
+    /** Rejects MongoDB match-field names containing dots, leading $, or NUL for both unique and non-unique keys. */
+    static void validateMatchFieldNames(String connectorId, TargetTable target) {
+        if (target != null && target.matchFields() != null
+                && PdkTargetIdentityPlanner.hasFlexibleColumns(connectorId)
+                && !target.matchFields().stream().allMatch(MongoIdentityKeys::validFieldName)) {
+            throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                    Map.of(PARAM_CONNECTOR, connectorId, PARAM_TABLE, target.name(),
+                            PARAM_DETAIL, "match_fields must name top-level MongoDB fields without dots, leading $ or NUL"), null);
+        }
+    }
+
     /** Check all selected existing collections before preparation can clear or index any collection. */
     static Set<String> checkExisting(PdkConnector connector, Map<String, TargetTable> targets,
             Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks,
@@ -68,19 +83,22 @@ final class PdkSinkKeyConstraints {
         for (String stream : checks.keySet()) {
             var target = targets.get(stream);
             String table = target.name();
-            if (target.matchFields() != null && PdkTargetIdentityPlanner.hasFlexibleColumns(connector.connectorId())
-                    && !target.matchFields().stream().allMatch(MongoIdentityKeys::validFieldName)) {
-                throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                        Map.of("connector", connector.connectorId(), "table", table,
-                                "detail", "match_fields must name top-level MongoDB fields without dots, leading $ or NUL"), null);
-            }
+            validateMatchFieldNames(connector.connectorId(), target);
             if (table.startsWith("system.")) throw new IllegalArgumentException("reserved target collection " + table);
             missing.add(table);
         }
         var names = connector.functions().getGetTableNamesFunction();
-        if (names == null) throw new IllegalStateException("target collection metadata is unavailable");
-        connector.requireActive();
-        names.tableNames(connector.context(), 1000, missing::removeAll);
+        if (names != null) {
+            connector.requireActive();
+            names.tableNames(connector.context(), 1000, missing::removeAll);
+        } else if (PdkTargetIdentityPlanner.hasFlexibleColumns(connector.connectorId())) {
+            throw new IllegalStateException("target collection metadata is unavailable");
+        } else {
+            List<io.tapdata.entity.schema.TapTable> discovered = new ArrayList<>();
+            connector.requireActive();
+            connector.connector().discoverSchema(connector.context(), List.copyOf(missing), 1, discovered::addAll);
+            discovered.forEach(table -> missing.remove(table.getId()));
+        }
         // Creating an index can implicitly recreate a dropped collection without its historical rows.
         // Check the entire missing set before issuing any preparation writes. Deferred targets are
         // not created during VERIFY, so they are only lost on FINISH if they already hold a READY receipt.
@@ -100,8 +118,8 @@ final class PdkSinkKeyConstraints {
         }
         if (!lost.isEmpty()) {
             throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                    Map.of("connector", connector.connectorId(), "table", lost.iterator().next(),
-                            "detail", "previously prepared target collection is missing"), null);
+                    Map.of(PARAM_CONNECTOR, connector.connectorId(), PARAM_TABLE, lost.iterator().next(),
+                            PARAM_DETAIL, "previously prepared target collection is missing"), null);
         }
         checkCatalogs(connector, targets, checks, table -> !missing.contains(table), fallback);
         return Set.copyOf(missing);
@@ -125,8 +143,8 @@ final class PdkSinkKeyConstraints {
                         .anyMatch(key -> key.size() == columns.size() && Set.copyOf(key).equals(selected));
         if (!proven) {
             throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                    Map.of("connector", connector.connectorId(), "table", target.name(),
-                            "detail", "cannot verify target unique index for match_fields " + columns), null);
+                    Map.of(PARAM_CONNECTOR, connector.connectorId(), PARAM_TABLE, target.name(),
+                            PARAM_DETAIL, "cannot verify target unique index for match_fields " + columns), null);
         }
     }
 
@@ -139,19 +157,55 @@ final class PdkSinkKeyConstraints {
     static void checkCatalogs(PdkConnector connector, Map<String, TargetTable> targets,
             Map<String, java.util.function.Consumer<TargetKeyConstraints>> checks,
             java.util.function.Predicate<String> include, MongoCatalogFallback fallback) throws Throwable {
-        var catalogs = new java.util.HashMap<String, List<Map<Object, Object>>>();
+        var cache = new java.util.HashMap<String, Object>();
         for (var entry : checks.entrySet()) {
             var target = targets.get(entry.getKey());
             if (!include.test(target.name())) continue;
-            var rows = catalogs.get(target.name());
+            entry.getValue().accept(inspect(connector, target, cache, fallback));
+        }
+        connector.requireActive();
+    }
+
+    @SuppressWarnings("unchecked")
+    static TargetKeyConstraints inspect(PdkConnector connector, TargetTable target,
+            Map<String, Object> cache, MongoCatalogFallback fallback) throws Throwable {
+        String connectorId = connector.connectorId();
+        if (PdkTargetIdentityPlanner.hasFlexibleColumns(connectorId)) {
+            var rows = (List<Map<Object, Object>>) cache.get(target.name());
             if (rows == null) {
                 connector.requireActive();
                 rows = readCatalog(connector, target.name(), fallback);
-                catalogs.put(target.name(), rows);
+                cache.put(target.name(), rows);
             }
-            entry.getValue().accept(mongo(rows, target));
+            return mongo(rows, target);
         }
-        connector.requireActive();
+        if (PdkIdentityIndexes.supports(connectorId)) {
+            var evidence = (PdkIdentityIndexes.Evidence) cache.get(target.name());
+            if (evidence == null) {
+                connector.requireActive();
+                evidence = PdkIdentityIndexes.read(connector, target.name());
+                cache.put(target.name(), evidence);
+            }
+            return relational(evidence, target);
+        }
+        return TargetKeyConstraints.unknown();
+    }
+
+    static TargetKeyConstraints relational(PdkIdentityIndexes.Evidence evidence, TargetTable target) {
+        List<String> selected = target.matchFields();
+        if (evidence == null || evidence.keys().isEmpty() || selected == null) {
+            return TargetKeyConstraints.unknown();
+        }
+        var fields = new java.util.HashMap<String, TapstateType>();
+        for (var field : target.fields()) {
+            if (selected.contains(field.name())) {
+                if (field.inferredType() != TapstateType.INT64 && field.inferredType() != TapstateType.STRING) {
+                    return TargetKeyConstraints.unknown();
+                }
+                fields.put(field.name(), field.inferredType());
+            }
+        }
+        return new TargetKeyConstraints(evidence.keys(), true, false, fields, true);
     }
 
     static List<Map<Object, Object>> readCatalog(PdkConnector connector, String table) throws Throwable {

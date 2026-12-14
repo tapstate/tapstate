@@ -61,6 +61,13 @@ class FixedPressureTest(unittest.TestCase):
         self.assertEqual("passed", pressure.assess(row["pressure_windows"][0], load, limit)["status"])
         entry = dict(load, scale="formal", case={"workload_spec": {"fixed_pressure": {},
                          "scenario": {"parameters": {}}}})
+        traced = dict(row, source_pacing_trace=[])
+        evidence, = pressure.checks(traced, entry, {pressure.key(row, row, "single"): limit}, "fixture")
+        self.assertEqual(100, evidence["achieved_per_second"])
+        self.assertFalse(evidence["reference_matched"])
+        traced_report = {**report, "results": [dict(sample, source_pacing_trace=[]) for sample in report["results"]]}
+        with self.assertRaisesRegex(ValueError, "diagnostic and cannot calibrate"):
+            pressure.propose(traced_report)
         followup = deepcopy(report)
         followup["manifest_sha256"] = "follow-up"
         for extended in followup["results"]:

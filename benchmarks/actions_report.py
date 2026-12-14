@@ -19,10 +19,6 @@ import verdict
 
 
 CACHE_SETUP_STEPS = {"Restore the selected Maven cache", "Verify the selected Maven cache"}
-DOCUMENT_CONTENT_FIELDS = (
-    "nest_live_initial_roots", "nest_live_verified_final_roots",
-    "join_live_initial_facts", "join_live_verified_final_facts",
-)
 
 
 def missing_batch_reason(folder, job):
@@ -72,6 +68,8 @@ def collect(inputs, artifacts, attempt, job_results, *, jobs=(), artifact_index=
         errors.extend(manifest["unallocated"])
     measurements = []
     accepted_artifacts = {}
+    batch_folders = {}
+    batch_raw_paths = {}
     batch_evidence = {}
     blocked_cache_batches = set()
     jobs_by_name = {job["name"]: job for job in jobs}
@@ -89,10 +87,14 @@ def collect(inputs, artifacts, attempt, job_results, *, jobs=(), artifact_index=
     if manifest and not manifest["unallocated"] and not seed_failure:
         for batch in manifest["batches"]:
             index = batch["index"]
-            artifact_name = f"performance-batch-{attempt['attempt']}-{index}"
-            folder = artifacts / artifact_name
+            raw_name = f"performance-batch-{attempt['attempt']}-{index}"
+            compact = artifacts / f"performance-report-batch-{attempt['attempt']}-{index}"
+            folder = compact if compact.is_dir() else artifacts / raw_name
+            artifact_name = raw_name if raw_name in (artifact_index or {}) else folder.name
+            batch_folders[index] = folder
             batch_evidence[str(index)] = batch_details(folder, artifact_name, artifact_index or {})
-            payload = object_or_empty(folder / "run" / "summary.json")
+            report_input = folder / "run" / "report-summary.json"
+            payload = object_or_empty(report_input if report_input.is_file() else folder / "run" / "summary.json")
             if not payload:
                 job = jobs_by_name.get(f"measure ({index})", {})
                 failed_steps = job.get("failed_steps", [])
@@ -112,8 +114,13 @@ def collect(inputs, artifacts, attempt, job_results, *, jobs=(), artifact_index=
                 errors.append({"batch": index, "reason": "batch summary binding mismatch"})
                 continue
             measurements.append(payload)
+            raw_paths = payload.get("raw_result_paths")
+            batch_raw_paths[index] = raw_paths if isinstance(raw_paths, list) else []
             accepted_artifacts[str(index)] = artifact_name
     reference, baseline_status = read_baseline(inputs, run, manifest)
+    if run.get("cdc_pacing_trace"):
+        reference = None
+        baseline_status = {**baseline_status, "status": "unavailable", "reason": "diagnostic-run"}
     if manifest and not manifest["unallocated"] and not seed_failure:
         batch_conditions = {
             int(index): {key: evidence[key] for key in ("cpu", "runner_image", "mongo_images", "cpu_count", "architecture", "memory_mib", "java") if key in evidence}
@@ -164,17 +171,17 @@ def collect(inputs, artifacts, attempt, job_results, *, jobs=(), artifact_index=
         artifact = batch_evidence.get(str(batch))
         if artifact and str(batch) in accepted_artifacts and row.get("run_id"):
             raw_path = f"run/{row['case_id']}/{row['repeat']}/result.json"
+            folder = batch_folders[batch]
+            points_to_raw = artifact["name"] != folder.name
+            if (folder / raw_path).is_file() or (points_to_raw and raw_path in batch_raw_paths[batch]):
+                path = raw_path
+            elif not points_to_raw and (folder / "run" / "report-summary.json").is_file():
+                path = "run/report-summary.json"
+            else:
+                path = "run/summary.json"
             row["evidence"] = {"artifact": artifact["name"], "artifact_id": artifact.get("id"),
-                               "result_path": raw_path if (artifacts / artifact["name"] / raw_path).is_file()
-                               else "run/summary.json"}
-        for arm in report.arms_for(row).values():
-            # Full documents remain in the linked batch result.
-            documents = {field: arm.pop(field) for field in DOCUMENT_CONTENT_FIELDS if field in arm}
-            if documents:
-                arm["document_evidence"] = {
-                    field: {"count": len(value), "sha256": catalog.digest(value)}
-                    for field, value in documents.items()
-                }
+                               "result_path": path}
+        report.summarize_document_evidence(row)
     if blocked_cache_batches:
         result["case_verdicts"] = verdict.case_verdicts(result["results"], reference)
     result["repeat_counts"] = dict(Counter(row["status"] for row in result["results"]))
@@ -219,6 +226,12 @@ def primary_comparison_gaps(result, *, include_legacy=False):
             if reasons:
                 gaps[case_id] = reasons
     return gaps
+
+
+def completed_primary_comparisons(result):
+    snapshots = result.get("snapshot_coverage", {})
+    cdc = result.get("cdc_coverage", {})
+    return sum(fact["complete"] for fact in (*snapshots.values(), *cdc.values()))
 
 
 def automatic_verdict_count(result):
@@ -380,12 +393,14 @@ def summary(result, repository):
         f"{counts.get('timed-out', 0)} timed out · {counts.get('skipped', 0)} skipped · "
         f"{counts.get('not-run', 0)} not run · {missing} with missing repeat evidence |",
         f"| Execution | {counts.get('completed', 0)} completed · **{failed} failed** |",
-        f"| Comparison | {coverage.get('comparable', 0)} comparable · {coverage.get('incomparable', 0)} incomparable · "
+        *([f"| Primary comparisons complete | {completed_primary_comparisons(result)}/{planned} |"]
+          if snapshots or cdc else []),
+        f"| Individual metric comparisons | {coverage.get('comparable', 0)} comparable · {coverage.get('incomparable', 0)} incomparable · "
         f"{coverage.get('unavailable', 0)} unavailable"
         + (f" · **{suspected} suspected regressions**" if eligible or suspected else "") + " |",
         f"| Automatic primary regression assessment | {eligible}/{planned}"
         + ("" if eligible else " · **Regression assessment unavailable**") + " |",
-        *([f"| Snapshot primary comparisons | {sum(fact['comparable'] for fact in snapshots.values())}/{len(snapshots)} |"]
+        *([f"| Snapshot primary comparisons | {sum(fact['complete'] for fact in snapshots.values())}/{len(snapshots)} |"]
           if snapshots else []),
         *([f"| CDC pressure | {sum(fact['reference_matched'] for fact in cdc.values())}/{len(cdc)} reference matches · "
            f"{sum(fact['complete'] for fact in cdc.values())}/{len(cdc)} complete comparisons · "
@@ -456,7 +471,7 @@ def summary(result, repository):
                   "Snapshot evidence that confirms root documents reports roots/s. "
                   "Backlog completion includes writes for the initial backlog and incoming changes covered "
                   "by the completion interval.", "",
-                  "| Case | Profile | Repeats | Execution | Comparison | Evidence qualification | "
+                  "| Case | Profile | Repeats | Execution | Metric verdict | Evidence qualification | "
                   "Configured OP heap (MiB) | Covered measurements | Avg confirmed target rate |",
                   "|---|---|---:|---|---|---|---:|---|---:|"])
     for case_id in result["selected_ids"]:
@@ -652,8 +667,9 @@ def regressions(result, repository, run_id):
     lines = ["", "## Suspected performance regressions", ""]
     groups = regression_groups(result)
     if not groups:
-        return lines + ["No suspected regressions in comparable cases."
-                        if result["comparison_coverage"].get("comparable") else "No cases eligible for comparison."]
+        return lines + ["No suspected regressions in automatically assessed metrics."
+                        if result["comparison_coverage"].get("comparable")
+                        else "No cases eligible for automatic metric regression assessment."]
     lines.extend(["A case may appear in more than one metric group.", "",
                   "| Metric | Cases | Example change |", "|---|---:|---|"])
     for metric, items in groups:
@@ -757,7 +773,10 @@ def main():
     if not args.defer_summary:
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as step_summary:
             step_summary.write(markdown)
-    return int(bool(result["errors"]) or any(row["status"] != "completed" for row in result["results"])
+    scheduled = result["workflow"].get("timing", {}).get("nightly")
+    comparison_gap = bool(scheduled and primary_comparison_gaps(result))
+    return int(bool(result["errors"]) or comparison_gap
+               or any(row["status"] != "completed" for row in result["results"])
                or any(status != "success" for status in jobs.values()))
 
 

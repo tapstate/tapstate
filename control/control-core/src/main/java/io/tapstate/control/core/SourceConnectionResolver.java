@@ -25,11 +25,15 @@ import java.util.function.Supplier;
 /** Resolves a connection request against persisted Source configuration when one exists. */
 public final class SourceConnectionResolver {
 
+    private static final class BundledCatalogHolder {
+        static final TapstateCatalog INSTANCE = TapstateCatalog.load();
+    }
+
     private final Function<String, Optional<Resource>> artifactLookup;
     private final Supplier<TapstateCatalog> catalog;
 
     public SourceConnectionResolver(ArtifactStore artifacts) {
-        this(artifacts, TapstateCatalog::load);
+        this(artifacts, () -> BundledCatalogHolder.INSTANCE);
     }
 
     public SourceConnectionResolver(ArtifactStore artifacts, Supplier<TapstateCatalog> catalog) {
@@ -44,7 +48,7 @@ public final class SourceConnectionResolver {
 
     /** Creates an explicit resolver for an operation that cannot refer to a persisted Source. */
     public static SourceConnectionResolver forAdHocConnections() {
-        return new SourceConnectionResolver(id -> Optional.empty(), TapstateCatalog::load);
+        return new SourceConnectionResolver(id -> Optional.empty(), () -> BundledCatalogHolder.INSTANCE);
     }
 
     /**
@@ -104,9 +108,32 @@ public final class SourceConnectionResolver {
                         ? io.tapstate.core.model.canonical.CanonicalHash.of(source) : null);
     }
 
+    /** Resolves a persisted Source by id without accepting or exposing raw credentials from callers. */
+    ResolvedSource resolveStoredSource(String sourceId) {
+        Objects.requireNonNull(sourceId, "sourceId");
+        SourceResource source = artifactLookup.apply(sourceId)
+                .filter(SourceResource.class::isInstance)
+                .map(SourceResource.class::cast)
+                .orElseThrow(() -> new TapstateException(SourceError.NOT_FOUND, Map.of("id", sourceId), null));
+        TapstateCatalog catalogSnapshot = catalog.get();
+        List<Path> secretPaths = secretPaths(catalogSnapshot, source.connector());
+        Map<String, Object> resolved = new LinkedHashMap<>(source.config());
+        ConnectionConfig config = new ConnectionConfig(source.id(), source.connector(), resolved);
+        return new ResolvedSource(
+                source,
+                new ResolvedConnection(
+                        config, secretValues(secretPaths, config.settings()), catalogSnapshot, source.id(),
+                        io.tapstate.core.model.canonical.CanonicalHash.of(source)));
+    }
+
     /** Resolves the connection config without exposing the credential snapshot to older callers. */
     public ConnectionConfig resolve(String connectionId, String connectorId, Map<String, Object> settings) {
         return resolveWithSecrets(connectionId, connectorId, settings).config();
+    }
+
+    List<String> secretValuesFor(ConnectionConfig config) {
+        Objects.requireNonNull(config, "config");
+        return secretValues(secretPaths(catalog.get(), config.connectorId()), config.settings());
     }
 
     private static List<Path> secretPaths(TapstateCatalog catalog, String connectorId) {
@@ -154,6 +181,15 @@ public final class SourceConnectionResolver {
 
     private static TapstateException malformed(String reason) {
         return new TapstateException(ControlError.MALFORMED_REQUEST, Map.of("reason", reason), null);
+    }
+
+    /** A persisted Source paired with its resolved runtime connection and secret redaction values. */
+    record ResolvedSource(SourceResource source, ResolvedConnection connection) {
+
+        ResolvedSource {
+            Objects.requireNonNull(source, "source");
+            Objects.requireNonNull(connection, "connection");
+        }
     }
 
     /** The connection config and the credentials needed to redact its diagnostics. */

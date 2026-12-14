@@ -150,6 +150,41 @@ public final class MessageCatalog {
         while (matcher.find()) required.add(matcher.group(1));
     }
 
+    public enum ArtifactHint {
+        BATCH_SOURCE_REFERENCE, STORED_SOURCE_REFERENCE, SOURCE_READ_MODE
+    }
+
+    /** Looks up contextual authoring guidance in the request language. */
+    public String artifactHint(ArtifactHint hint, Locale locale) {
+        return ArtifactHints.TEXT.get(ProductDiagnosticCatalog.language(locale)).get(hint.name());
+    }
+
+    private static final class ArtifactHints {
+        static final Map<String, Map<String, String>> TEXT = load();
+
+        private static Map<String, Map<String, String>> load() {
+            var parsed = JsonReader.parseUnique(read("/messages/artifact-authoring-hints.json"));
+            if (!(parsed instanceof Map<?, ?> languages)) {
+                throw new IllegalStateException("invalid artifact authoring hints");
+            }
+            Map<String, Map<String, String>> result = new LinkedHashMap<>();
+            for (String language : java.util.List.of("en", "zh-CN", "zh-TW")) {
+                if (!(languages.get(language) instanceof Map<?, ?> hints)) {
+                    throw new IllegalStateException("missing artifact authoring hints for " + language);
+                }
+                Map<String, String> translated = new LinkedHashMap<>();
+                for (ArtifactHint hint : ArtifactHint.values()) {
+                    if (!(hints.get(hint.name()) instanceof String text) || text.isBlank()) {
+                        throw new IllegalStateException("missing artifact authoring hint " + hint + " for " + language);
+                    }
+                    translated.put(hint.name(), text);
+                }
+                result.put(language, Map.copyOf(translated));
+            }
+            return Map.copyOf(result);
+        }
+    }
+
     /** Resolves an exact PDK test-item resource key, preserving unknown connector text. */
     public String renderConnectorTestText(String text) {
         if (text == null) {

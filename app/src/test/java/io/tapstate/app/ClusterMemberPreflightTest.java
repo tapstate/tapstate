@@ -3,6 +3,7 @@ package io.tapstate.app;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.ClusterIdentity;
 import io.tapstate.spi.store.ClusterIdentityStore;
+import io.tapstate.spi.store.StorePort;
 import io.tapstate.spi.store.WorkloadClaim;
 import io.tapstate.spi.store.WorkloadClaimAttempt;
 import io.tapstate.spi.store.WorkloadClaimKey;
@@ -10,18 +11,51 @@ import io.tapstate.spi.store.WorkloadClaimReading;
 import io.tapstate.spi.store.WorkloadClaimStore;
 import io.tapstate.spi.store.WorkloadOwner;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 /** Stable identity is reserved before a member exists; a second live boot cannot cross that gate. */
 class ClusterMemberPreflightTest {
+
+    @Test
+    void incompatibleProfilesAreRejectedBeforeTheNativeMemberFactoryCanBindThePort() {
+        var cluster = cluster("cluster-a", "node-a");
+        var identities = new MemoryIdentityStore();
+        identities.createIfAbsent(new ClusterIdentity("cluster-a"));
+        var claims = org.mockito.Mockito.mock(WorkloadClaimStore.class);
+        var storage = org.mockito.Mockito.mock(MemberStorage.class);
+        var beans = new StaticListableBeanFactory();
+        beans.addBean("identity", identities);
+        beans.addBean("claim", ObservedWorkloadClaims.observe(claims, (write, failure) -> {}));
+        beans.addBean("nativeStorage", storage);
+        var configuration = new HazelcastConfiguration();
+        configuration.memberStorage(beans.getBeanProvider(MemberStorage.class));
+        var created = new AtomicBoolean();
+        org.mockito.Mockito.when(claims.acquireClusterNode(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any())).thenReturn(Optional.empty());
+
+        Throwable refused = catchThrowable(() -> configuration.hazelcastMember(clusteredHazelcast(), cluster,
+                control("https://node-a.internal:8080"), null, null, new io.tapstate.runtime.srs.SnapshotBuffer(64), null,
+                io.tapstate.runtime.engine.nest.NestSettings.defaults(), null, null, null,
+                beans.getBeanProvider(ClusterIdentityStore.class), beans.getBeanProvider(WorkloadClaimStore.class),
+                new ClusterMembershipGate(cluster), new BootId("candidate"), beans.getBeanProvider(StorePort.class), config -> {
+                    created.set(true);
+                    throw new AssertionError("incompatible candidate opened its member port");
+                }));
+        assertThat(refused).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(BootError.CLUSTER_PROFILE_INVALID));
+        assertThat(created).isFalse();
+        org.mockito.Mockito.verifyNoInteractions(storage);
+    }
 
     @Test
     void twoBootsWithTheSameStableNodeIdCannotBothPassPreflight() {

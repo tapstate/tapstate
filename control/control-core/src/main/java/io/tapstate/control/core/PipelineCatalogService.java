@@ -142,8 +142,13 @@ public final class PipelineCatalogService {
             PipelineState engineState) {
         boolean hasArtifact = artifact != null;
         var observation = readObservation(id, hasArtifact, stateFacts);
-        var status = statusOf(id, hasArtifact, stateFacts, engineState,
-                observation == null ? null : observations.statusOf(observation));
+        PipelineCatalogItem.Status status;
+        if (stateFacts != null && stateFacts.retiring()) {
+            status = retiringStatus(hasArtifact, readIntent(id, hasArtifact, stateFacts));
+        } else {
+            status = statusOf(id, hasArtifact, stateFacts, engineState,
+                    observation == null ? null : observations.statusOf(observation));
+        }
         String description = draft != null ? draft.description() : descriptionOf(artifact);
         String mode = draft == null ? null : draft.mode().name().toLowerCase(java.util.Locale.ROOT);
         String name = draft != null && draft.name() != null && !draft.name().isBlank() ? draft.name() : id;
@@ -172,8 +177,9 @@ public final class PipelineCatalogService {
                 && (observed == null || observed == PipelineState.NEW || observed == PipelineState.STOPPED);
         PipelineCatalogItem.DisplayState state = recoveryAtRest ? asDisplayState(observed)
                 : displayState(target, effective, intent.failure() == null);
-        var clearFailure = stateFacts == null ? null : stateFacts.stopClearFailure();
-        if (clearFailure != null) state = PipelineCatalogItem.DisplayState.FAILED;
+        var startRefusal = stateFacts == null ? null : stateFacts.startAdmissionFailure();
+        var commandFailure = startRefusal != null || stateFacts == null ? startRefusal : stateFacts.stopClearFailure();
+        if (commandFailure != null) state = PipelineCatalogItem.DisplayState.FAILED;
         else if (stoppedBeforeFirstRun) state = stateFacts.completedStopClear()
                 ? PipelineCatalogItem.DisplayState.STOPPED : PipelineCatalogItem.DisplayState.NEW;
 
@@ -181,9 +187,17 @@ public final class PipelineCatalogService {
                 runtimeState(engineState, observation, stateFacts, checkpoint, effective, state),
                 recoveryAtRest ? PipelineCatalogItem.UiState.RECOVERY_REQUIRED
                         : PipelineCatalogItem.UiState.of(state, hasArtifact),
-                target, observed, clearFailure != null ? clearFailure : observation == null ? null : observation.failure(),
+                target, observed, commandFailure != null ? commandFailure : observation == null ? null : observation.failure(),
                 observation == null ? null : observation.observedAt(),
-                intent.failure(), stopState(intent.desired(), stateFacts, state, recoveryAtRest));
+                intent.failure(), stopState(intent.desired(), stateFacts, state, recoveryAtRest), startRefusal);
+    }
+
+    private static PipelineCatalogItem.Status retiringStatus(boolean hasArtifact, CatalogIntent intent) {
+        PipelineState target = intent.desired() == null ? null : intent.desired().targetState();
+        return new PipelineCatalogItem.Status(
+                PipelineCatalogItem.DisplayState.STOPPED,
+                PipelineCatalogItem.UiState.of(PipelineCatalogItem.DisplayState.STOPPED, hasArtifact),
+                target, null, null, null, intent.failure(), null);
     }
 
     private Observation readObservation(String id, boolean hasArtifact, PipelineCatalogState stateFacts) {

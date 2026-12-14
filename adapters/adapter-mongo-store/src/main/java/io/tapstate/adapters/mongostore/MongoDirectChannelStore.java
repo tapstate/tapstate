@@ -63,13 +63,24 @@ public final class MongoDirectChannelStore implements DirectChannelStore {
                 return before.epoch() == expectedEpoch + 1 ? OptionalLong.of(before.epoch()) : OptionalLong.empty();
             }
             if (old.revision() != expectedRevision || old.epoch() != expectedEpoch) return OptionalLong.empty();
-            if (old.epoch() >= Long.MAX_VALUE - 1 || before != null && old.cursor().sinkAcked() == null) throw unavailable(context);
+            if (old.epoch() >= Long.MAX_VALUE - 1) throw unavailable(context);
+            if (before != null && old.cursor().sinkAcked() == null && !canTakeOverUnpositioned(session, old, pipeline))
+                throw unavailable(context);
             var retained = before != null && before.pendingCount() > 0 ? before : old.retained();
             var current = new DirectCaptureWindow(old.epoch()+1,capture,pipeline,null,0,0,null,null);
             replace(session,old,next(old,current,retained,old.cursor(),null),List.of(),before != null && before.pendingCount() > 0 ? held.current() : held.retained());
             return OptionalLong.of(current.epoch());
         });
     }
+
+    private boolean canTakeOverUnpositioned(ClientSession session, DirectChannelProgress old, WorkloadClaimFence successor) {
+        var original = old.current();
+        if (old.resumeToken() != null || original.recordedThrough() != 0 || old.retained() != null
+                || !old.cursor().sinkAckedByTable().isEmpty()) return false;
+        return new MongoCacheClusterRecoveryStore(client, database, scope, requireActive)
+                .authorizesUnpositionedSuccessor(session, old.context().scope(), original.pipelineFence(), successor);
+    }
+
     @Override public void beginRetainedCaptures(Map<String, DirectChannelProgress> stopped,
             Map<String, WorkloadClaimFence> captures, WorkloadClaimFence pipeline, SinkPreparationStore.MatchFieldChange change) {
         var expected = Map.copyOf(stopped);

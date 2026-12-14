@@ -186,9 +186,17 @@ final class AtlasRuntime implements AutoCloseable {
 
     AutoCloseable observeManagedAuthorization(ServerHandle server, java.util.function.Consumer<String> before,
             java.util.function.BiConsumer<String, Map<String, Object>> after) {
+        return requireInProcess(server).observeManagedAuthorization(before, after);
+    }
+
+    int stopPublishingObservationsAndAwaitWorkers(ServerHandle server) {
+        return requireInProcess(server).stopPublishingObservationsAndAwaitWorkers();
+    }
+
+    private InProcessServer requireInProcess(ServerHandle server) {
         var local = inProcessServers.get(server);
         if (local == null) throw new IllegalArgumentException("an owned in-process server is required");
-        return local.observeManagedAuthorization(before, after);
+        return local;
     }
 
     ControlPlane control(ServerHandle server, boolean firstBoot) {

@@ -17,6 +17,12 @@ public interface WorkloadClaimStore {
     WorkloadClaimAttempt acquire(
             WorkloadClaimKey key, WorkloadOwner owner, long topologyRevision, Duration ttl);
 
+    /** Returns empty when a retained profile forbids this candidate before native member creation. */
+    default Optional<ClusterExecutionProfile.Admission> acquireClusterNode(WorkloadClaimKey key,
+            WorkloadOwner owner, ClusterExecutionProfile profile, Duration ttl) {
+        throw new io.tapstate.core.common.TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+    }
+
     /**
      * Admits a Pipeline claim only under the captured current physical state identity. Implementations
      * without this check refuse; falling back to a bare Pipeline id could revive a retired generation.

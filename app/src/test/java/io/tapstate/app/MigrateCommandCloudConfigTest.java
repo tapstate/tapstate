@@ -127,6 +127,167 @@ class MigrateCommandCloudConfigTest {
         }
     }
 
+    @Test
+    void validationStatusUsesTheOriginalManagedClusterAndReportsEachRetainedPhase() {
+        var operation = java.util.UUID.fromString("b30ed1b3-bc9b-4a52-8dd8-65c014f03b3f");
+        try (var configuration = mockStatic(MongoConfigurationDomain.class)) {
+            configuration.when(() -> MongoConfigurationDomain.inspectValidationSuccessHandoff(
+                    any(MongoConnectionSettings.class), eq("migrate-cluster"))).thenReturn(
+                            new MongoConfigurationDomain.ValidationSuccessHandoffStatus(null, false),
+                            new MongoConfigurationDomain.ValidationSuccessHandoffStatus(operation, false),
+                            new MongoConfigurationDomain.ValidationSuccessHandoffStatus(operation, true));
+
+            var absent = validationCloud("--validation-alerts-status");
+            var preparing = validationCloud("--validation-alerts-status");
+            var ready = validationCloud("--validation-alerts-status");
+
+            assertThat(absent.exitCode()).isZero();
+            assertThat(absent.out()).contains("Validation alerts: NOT PREPARED").doesNotContain("Operation:");
+            assertThat(preparing.exitCode()).isZero();
+            assertThat(preparing.out()).contains("Validation alerts: PREPARING", "Operation: " + operation);
+            assertThat(ready.exitCode()).isZero();
+            assertThat(ready.out()).contains("Validation alerts: READY", "Operation: " + operation);
+            configuration.verify(() -> MongoConfigurationDomain.inspectValidationSuccessHandoff(
+                    any(MongoConnectionSettings.class), eq("migrate-cluster")), org.mockito.Mockito.times(3));
+            configuration.verifyNoMoreInteractions();
+        }
+    }
+
+    @Test
+    void validationPreparationPassesTheOriginalOperationAndManagedInstallation() {
+        var operation = java.util.UUID.fromString("b30ed1b3-bc9b-4a52-8dd8-65c014f03b3f");
+        try (var configuration = mockStatic(MongoConfigurationDomain.class)) {
+            configuration.when(() -> MongoConfigurationDomain.prepareValidationAlerts(
+                    any(MongoConnectionSettings.class), eq("migrate-cluster"), eq("cloud-migrate-cluster"),
+                    eq(io.tapstate.spi.store.StorageBinding.Mode.CLOUD), eq(operation)))
+                    .thenReturn(new MongoConfigurationDomain.ValidationSuccessHandoffStatus(operation, true));
+
+            var result = validationCloud("--prepare-validation-alerts=" + operation);
+
+            assertThat(result.exitCode()).isZero();
+            assertThat(result.out()).contains("Validation alerts: READY", "Operation: " + operation);
+            assertThat(result.err()).isEmpty();
+            configuration.verify(() -> MongoConfigurationDomain.prepareValidationAlerts(
+                    any(MongoConnectionSettings.class), eq("migrate-cluster"), eq("cloud-migrate-cluster"),
+                    eq(io.tapstate.spi.store.StorageBinding.Mode.CLOUD), eq(operation)));
+            configuration.verifyNoMoreInteractions();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"--status", "--list", "--dry-run",
+            "--prepare-config-component-identity", "--enable-first-clearing-stop", "--enable-stop-completion",
+            "--prepare-validation-alerts=b30ed1b3-bc9b-4a52-8dd8-65c014f03b3f"})
+    void validationStatusRejectsCompetingModesBeforeTouchingConfig(String competing) {
+        try (var configuration = mockStatic(MongoConfigurationDomain.class)) {
+            var result = validationCloud("--validation-alerts-status", competing);
+            assertThat(result.exitCode()).isEqualTo(1);
+            assertThat(result.err()).contains("Choose either");
+            configuration.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    void validationPreparationRejectsMalformedNoncanonicalAndRepeatedOperationIds() {
+        try (var configuration = mockStatic(MongoConfigurationDomain.class)) {
+            String valid = "--prepare-validation-alerts=b30ed1b3-bc9b-4a52-8dd8-65c014f03b3f";
+            var malformed = validationCloud("--prepare-validation-alerts");
+            var noncanonical = validationCloud("--prepare-validation-alerts=B30ED1B3-BC9B-4A52-8DD8-65C014F03B3F");
+            var repeated = validationCloud(valid, valid);
+            assertThat(malformed.exitCode()).isEqualTo(1);
+            assertThat(noncanonical.exitCode()).isEqualTo(1);
+            assertThat(repeated.exitCode()).isEqualTo(1);
+            assertThat(noncanonical.err()).doesNotContain("B30ED1B3").contains("Choose either");
+            configuration.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    void localValidationMaintenanceRequiresOriginalInstallationFiles() {
+        try (var configuration = mockStatic(MongoConfigurationDomain.class)) {
+            var result = run("migrate", "--validation-alerts-status");
+            assertThat(result.exitCode()).isEqualTo(1);
+            assertThat(result.out()).doesNotContain("Validation alerts:");
+            assertThat(result.err()).isNotBlank();
+            configuration.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    void onPremPreparationLocksTheOriginalInstallationWhileStatusOnlyInspectsIt() {
+        String uri = "mongodb://fixture.invalid/config";
+        var scope = new io.tapstate.spi.store.StorageSetupScope("installed-cluster", "installed-id", "bootstrap", 1);
+        String originalHash = OnPremInstallation.configurationHash(new io.tapstate.spi.store.StorageBinding.Connection(
+                io.tapstate.spi.store.StorageBinding.Connection.Kind.MONGODB, uri, "config", null));
+        var original = new InstallationFiles.Stage(scope, InstallationFiles.Handoff.CONFIGURED, originalHash, null);
+        var operation = java.util.UUID.fromString("b30ed1b3-bc9b-4a52-8dd8-65c014f03b3f");
+        try (var installations = org.mockito.Mockito.mockConstruction(InstallationFiles.class, (files, context) -> {
+            org.mockito.Mockito.when(files.stage()).thenReturn(original);
+            org.mockito.Mockito.when(files.configurationUri()).thenReturn(java.util.Optional.of(uri));
+            org.mockito.Mockito.when(files.configurationCa()).thenReturn(java.util.Optional.empty());
+            org.mockito.Mockito.when(files.locked(any())).thenAnswer(call ->
+                    call.<java.util.function.Supplier<?>>getArgument(0).get());
+        }); var configuration = mockStatic(MongoConfigurationDomain.class)) {
+            configuration.when(() -> MongoConfigurationDomain.inspectValidationSuccessHandoff(
+                    any(MongoConnectionSettings.class), eq("installed-cluster"))).thenReturn(
+                            new MongoConfigurationDomain.ValidationSuccessHandoffStatus(null, false));
+            configuration.when(() -> MongoConfigurationDomain.prepareValidationAlerts(
+                    any(MongoConnectionSettings.class), eq("installed-cluster"), eq("installed-id"),
+                    eq(io.tapstate.spi.store.StorageBinding.Mode.OP), eq(operation))).thenReturn(
+                            new MongoConfigurationDomain.ValidationSuccessHandoffStatus(operation, true));
+
+            var status = run(localInstall("/unused/fixture"), "migrate", "--validation-alerts-status");
+            var prepared = run(localInstall("/unused/fixture"), "migrate", "--prepare-validation-alerts=" + operation);
+
+            assertThat(status.exitCode()).isZero();
+            assertThat(status.out()).contains("Validation alerts: NOT PREPARED");
+            assertThat(prepared.exitCode()).isZero();
+            assertThat(prepared.out()).contains("Validation alerts: READY", "Operation: " + operation);
+            assertThat(installations.constructed()).hasSize(2);
+            org.mockito.Mockito.verify(installations.constructed().getFirst(), org.mockito.Mockito.never()).locked(any());
+            org.mockito.Mockito.verify(installations.constructed().getLast()).locked(any());
+            configuration.verify(() -> MongoConfigurationDomain.prepareValidationAlerts(
+                    any(MongoConnectionSettings.class), eq("installed-cluster"), eq("installed-id"),
+                    eq(io.tapstate.spi.store.StorageBinding.Mode.OP), eq(operation)));
+        }
+    }
+
+    @Test
+    void onPremValidationMaintenanceRefusesInvalidPathsAndChangedBindingWithoutOpeningConfig() {
+        var scope = new io.tapstate.spi.store.StorageSetupScope("installed-cluster", "installed-id", "bootstrap", 1);
+        var original = new InstallationFiles.Stage(scope, InstallationFiles.Handoff.CONFIGURED, "e".repeat(64), null);
+        try (var installations = org.mockito.Mockito.mockConstruction(InstallationFiles.class, (files, context) -> {
+            org.mockito.Mockito.when(files.stage()).thenReturn(original);
+            org.mockito.Mockito.when(files.configurationUri()).thenReturn(java.util.Optional.of("mongodb://fixture.invalid/config"));
+            org.mockito.Mockito.when(files.configurationCa()).thenReturn(java.util.Optional.empty());
+        }); var configuration = mockStatic(MongoConfigurationDomain.class)) {
+            var invalid = run(localInstall("invalid" + (char) 0), "migrate", "--validation-alerts-status");
+            var moved = run(localInstall("/unused/fixture"), "migrate", "--validation-alerts-status");
+
+            assertThat(invalid.exitCode()).isEqualTo(1);
+            assertThat(moved.exitCode()).isEqualTo(1);
+            assertThat(installations.constructed()).hasSize(1);
+            configuration.verifyNoInteractions();
+        }
+    }
+
+    private static ConfigurableEnvironment localInstall(String path) {
+        var environment = CloudFixtureEnvironment.isolated();
+        environment.getPropertySources().addFirst(new org.springframework.core.env.MapPropertySource(
+                "local-installation", Map.of(OnPremInstallation.DIRECTORY_PROPERTY, path)));
+        return environment;
+    }
+
+    private static Output validationCloud(String... modes) {
+        var args = new java.util.ArrayList<>(java.util.List.of("migrate",
+                "--tapstate.cloud.base-url=https://cloud.example",
+                "--tapstate.cloud.token=sentinel-token",
+                "--tapstate.cloud.atlas-uri=mongodb://user:sentinel-password@atlas.example/metadata",
+                "--tapstate.cloud.cluster-id=migrate-cluster"));
+        args.addAll(java.util.List.of(modes));
+        return run(args.toArray(String[]::new));
+    }
+
     private static Output run(ConfigurableEnvironment environment, String... args) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         ByteArrayOutputStream err = new ByteArrayOutputStream();

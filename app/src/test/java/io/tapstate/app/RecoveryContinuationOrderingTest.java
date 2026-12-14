@@ -4,6 +4,7 @@ import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.control.core.*;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.*;
 import io.tapstate.runtime.engine.Engine;
 import io.tapstate.spi.store.*;
@@ -23,6 +24,115 @@ class RecoveryContinuationOrderingTest {
         return new StorageRoot(mongo, CloudRuntimeSettings.resolve(new CloudProperties()), null, BootId.fresh(),
                 new MetricsHistoryProperties(), new RandomTokenSecrets(), java.time.Clock.systemUTC(), new byte[32]);
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void coldStartupContinuesTheRecordedHistoryResetBeforeInstallingAuthentication(boolean resetFails) {
+        var scope = new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "original-cache", 1);
+        var inventory = new ClusterHistoryResetInventory(Map.of("cache", List.of("cache_identity")),
+                Set.of("cluster_recovery_queue"), "a".repeat(64));
+        var manifest = new StorageRecoveryCommands.Manifest(
+                new StorageRecoveryCommands.Selection(StorageRecoveryCommands.Extent.CLUSTER_HISTORY_RESET, Set.of()),
+                Set.of(), Map.of(), "b".repeat(64), 0, null, inventory);
+        var plan = new StorageRecoveryCommands.Plan(UUID.randomUUID().toString(), null, scope, manifest,
+                "c".repeat(64), 1, StorageRecoveryCommands.Phase.RUNNING);
+        var config = mock(MongoConfigurationDomain.class);
+        when(config.pendingClusterHistoryReset()).thenReturn(Optional.of(plan));
+        var runtime = mock(StorageRuntime.class);
+        var original = mock(StorageRuntime.Bound.class);
+        var replacement = mock(StorageRuntime.Bound.class);
+        when(runtime.configuration()).thenReturn(Optional.of(config));
+        when(runtime.requireConfiguration()).thenReturn(config);
+        when(runtime.loadBound()).thenReturn(Optional.of(original));
+        var refusal = StorageRuntime.unavailable();
+        if (resetFails) when(runtime.continueClusterHistoryReset(plan)).thenThrow(refusal);
+        else when(runtime.continueClusterHistoryReset(plan)).thenReturn(replacement);
+        var authentication = mock(StorageAuthentication.class);
+        var executor = new ManualExecutor();
+        var root = root();
+        ReflectionTestUtils.setField(root, "runtime", runtime);
+        ReflectionTestUtils.setField(root, "authentication", authentication);
+        ReflectionTestUtils.setField(root, "recoveryWorker", executor);
+
+        root.loadExisting(ignored -> { throw new AssertionError("the separate stopped recovery owns business publication"); });
+
+        assertThat(root.phase()).isEqualTo(StorageRoot.Phase.CACHE_UNAVAILABLE);
+        verifyNoInteractions(authentication);
+        executor.runQueued();
+        verify(runtime, never()).startBusiness(any(), any());
+        verify(runtime, never()).startInitialBusiness(any(), any());
+        if (resetFails) {
+            assertThat(root.phase()).isEqualTo(StorageRoot.Phase.CACHE_UNAVAILABLE);
+            assertThat(root.recoveryFailure()).containsSame(refusal);
+            verifyNoInteractions(authentication);
+        } else {
+            var order = inOrder(runtime, authentication);
+            order.verify(runtime).continueClusterHistoryReset(plan);
+            order.verify(authentication).invalidateFormal();
+            order.verify(authentication).install(replacement);
+            assertThat(root.phase()).isEqualTo(StorageRoot.Phase.AUTH_READY);
+        }
+    }
+
+    @Test void aHistoryResetPreviewCannotConfirmAfterItsCacheInventoryChanges() {
+        var scope = new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "original-cache", 1);
+        var original = new CachePreparation("auth", scope);
+        var selection = new StorageRecoveryCommands.Selection(StorageRecoveryCommands.Extent.CLUSTER_HISTORY_RESET, Set.of());
+        var inventory = new ClusterHistoryResetInventory(Map.of("cache", List.of("cache_identity")),
+                Set.of("cluster_recovery_queue"), "a".repeat(64));
+        var manifest = new StorageRecoveryCommands.Manifest(selection, Set.of(), Map.of(), "b".repeat(64), 0, null, inventory);
+        var operation = UUID.randomUUID().toString();
+        var planned = new StorageRecoveryCommands.Plan(operation, null, scope, manifest, "c".repeat(64), 1,
+                StorageRecoveryCommands.Phase.PLANNED);
+        var confirmed = new StorageRecoveryCommands.Plan(operation, null, scope, manifest, planned.planHash(), 1,
+                StorageRecoveryCommands.Phase.CONFIRMED);
+        var config = mock(MongoConfigurationDomain.class);
+        var commands = mock(StorageRecoveryCommands.class);
+        when(config.recoveryCommands()).thenReturn(commands);
+        when(config.audit()).thenReturn(mock(AuditStore.class));
+        when(commands.guardedBy(any())).thenReturn(commands);
+        when(commands.plan(scope, manifest, null, null)).thenReturn(planned);
+        when(commands.find(scope, operation)).thenReturn(Optional.of(planned));
+        when(commands.confirm(planned)).thenReturn(confirmed);
+        var runtime = mock(StorageRuntime.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var cache = mock(MongoCacheDomain.class);
+        when(runtime.requireConfiguration()).thenReturn(config);
+        when(runtime.current()).thenReturn(Optional.of(bound));
+        when(runtime.boundForObservation()).thenReturn(Optional.of(bound));
+        when(bound.preparation()).thenReturn(original);
+        when(bound.cache()).thenReturn(cache);
+        var observed = new AtomicReference<>(manifest);
+        when(config.inspectClusterHistoryReset(eq(original), same(cache), eq(selection), any()))
+                .thenAnswer(ignored -> observed.get());
+        var executor = new ManualExecutor();
+        var root = root();
+        ReflectionTestUtils.setField(root, "runtime", runtime);
+        ReflectionTestUtils.setField(root, "retainedAssembly", (Function<StorageRuntime.Bound, StorageRuntime.Business>) ignored -> null);
+        ReflectionTestUtils.setField(root, "retainedTarget", (java.util.function.Supplier<StorageSetupService.DefaultTarget>) () -> null);
+        ReflectionTestUtils.setField(root, "recoveryWorker", executor);
+        var service = root.recoveryService(java.time.Clock.systemUTC());
+        Runnable active = () -> {};
+        assertThat(service.plan("admin", scope, active, selection, null, null)).isEqualTo(planned);
+        when(config.configurationRevision()).thenReturn(planned.controlRevision());
+        assertThat(service.presentation(planned).current()).isTrue();
+        when(config.configurationRevision()).thenReturn(planned.controlRevision() + 1);
+        assertThat(service.presentation(planned).current()).isFalse();
+        assertThat(service.presentation(confirmed).current()).isFalse();
+
+        var changedInventory = new ClusterHistoryResetInventory(inventory.namespaces(), inventory.missingResources(), "d".repeat(64));
+        observed.set(new StorageRecoveryCommands.Manifest(selection, Set.of(), Map.of(), manifest.dependencyHash(),
+                manifest.configurationRevision(), null, changedInventory));
+        assertThatThrownBy(() -> service.confirm("admin", scope, active, operation, planned.planHash(), 1, true, true))
+                .isInstanceOf(TapstateException.class);
+        verify(commands, never()).confirm(any());
+        assertThat(executor.queued).hasValue(null);
+
+        observed.set(manifest);
+        assertThat(service.confirm("admin", scope, active, operation, planned.planHash(), 1, true, true)).isEqualTo(confirmed);
+        assertThat(executor.queued.get()).isNotNull();
+    }
+
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"CONFIRMED,false,false","RUNNING,false,false","CONFIRMED,true,false","RUNNING,true,false","CONFIRMED,false,true","RUNNING,false,true"})

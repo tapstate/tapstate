@@ -95,6 +95,7 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
         catch(RuntimeException|Error failed){scope.close();throw failed;}
     }
     private final class ResponseScope implements AutoCloseable {
+        private boolean skippedLate;
         private final ValidationMemberResources.Metadata frame=resources.admitMetadata();
         private final Set<ValidationMemberResources.Control> controls=new HashSet<>(),continuations=new HashSet<>();private boolean retiring,returned;
         synchronized void require(){frame.requireRetained(resources);if(retiring)throw invalid("entry.responseClosed");}
@@ -116,6 +117,10 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
             // frame remains charged through its physical body exit and the response's own close.
             original.forEach(ValidationMemberResources.Control::close);release();
         }
+    }
+    static boolean skippedLate(Response response) {
+        return response instanceof RetainedResponse retained && retained.value().outcome() == Outcome.REJECTED
+                && retained.scope.skippedLate;
     }
     private static final class RetainedResponse extends Response {
         private final NativeValidationStartCoordinator.ResponseScope scope;private Status value;
@@ -295,7 +300,7 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                 if(entry.inFlight||entry.reservationAttempted&&entry.owner==null)return entry.observed;
                 entry.inFlight=true;entry.body=body;
             }
-            advance(entry,Verb.START);
+            advance(entry,Verb.START,scope);
             synchronized(entries){return entry.observed;}
         });}catch(TapstateException refused){return scheduledRefusal(original,Outcome.UNKNOWN,refused.code().code());}
     }
@@ -356,10 +361,12 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
         catch(RuntimeException|Error defect){publish(entry,status(entry.original,Outcome.UNKNOWN,null));throw defect;}
         finally{synchronized(entries){if(entry.body==body){entry.inFlight=false;entry.body=null;}}}
     }
-    private void advance(Entry entry,Verb verb){
+    private void advance(Entry entry,Verb verb){advance(entry,verb,null);}
+    private void advance(Entry entry,Verb verb,ResponseScope scheduled){
         try{
             require();entry.body.require();
             if(expired(entry)){
+                if (scheduled != null && entry.owner == null) scheduled.skippedLate = true;
                 publish(entry,entry.owner==null?status(entry.original,Outcome.REJECTED,ValidationError.EXECUTION_CANCELLED.code()):
                         project(entry.original,router.command(ValidationOwnerRouter.Command.of(ValidationOwnerRouter.Action.CANCEL_UNUSED,request(entry.original),entry.owner),entry.receiver)));
                 return;
@@ -397,7 +404,13 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                         reply.claimGeneration(),reply.executionGeneration(),reply.topologyRevision());}
             }
             require();entry.body.require();
-            if(expired(entry)){router.command(ValidationOwnerRouter.Command.of(ValidationOwnerRouter.Action.CANCEL_UNUSED,request(entry.original),entry.owner),entry.receiver);publish(entry,status(entry.original,Outcome.REJECTED,ValidationError.EXECUTION_CANCELLED.code()));return;}
+            if (expired(entry)) {
+                router.command(ValidationOwnerRouter.Command.of(ValidationOwnerRouter.Action.CANCEL_UNUSED,
+                        request(entry.original), entry.owner), entry.receiver);
+                if (scheduled != null) scheduled.skippedLate = true;
+                publish(entry, status(entry.original, Outcome.REJECTED, ValidationError.EXECUTION_CANCELLED.code()));
+                return;
+            }
             boolean stop;synchronized(entries){if(closed)return;stop=entry.stop;}
             var command=ValidationOwnerRouter.Command.of(stop?ValidationOwnerRouter.Action.STOP:verb==Verb.READ?ValidationOwnerRouter.Action.STATUS:ValidationOwnerRouter.Action.ACTIVATE,request(entry.original),entry.owner);
             if(command.action()==ValidationOwnerRouter.Action.ACTIVATE&&entry.latest!=null)command=command.scheduled(entry.latest.minus(NativeValidationScheduler.LATENESS));

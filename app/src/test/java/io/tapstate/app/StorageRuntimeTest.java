@@ -4,8 +4,13 @@ import io.tapstate.adapters.mongostore.MongoCacheDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.*;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -68,6 +73,67 @@ class StorageRuntimeTest {
             new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, "mongodb://cache/tapstate_cache", "tapstate_cache", null));
     private static final CachePreparation PREPARATION = new CachePreparation("original", new CacheAuthScope("cluster", 1,
             StorageBinding.Mode.OP, "8a5bbd9e-e330-4238-a001-98f5f104ef2c", 1));
+
+    @Test void aConfirmedHistoryResetRetiresTheOldOwnerBeforeLoadingTheReplacement() {
+        var config = configuration();
+        var oldCache = mock(MongoCacheDomain.class);
+        var newCache = mock(MongoCacheDomain.class);
+        var plan = historyResetPlan();
+        var target = new CachePreparation(plan.operationId(), new CacheAuthScope("cluster", 1,
+                StorageBinding.Mode.OP, "b5db174f-de4c-493b-9382-ec26611b87e4", 2));
+        var current = new AtomicReference<>(PREPARATION);
+        when(config.bindings().cachePreparation()).thenAnswer(ignored -> Optional.of(current.get()));
+        doAnswer(call -> {
+            call.<Runnable>getArgument(2).run();
+            current.set(target);
+            return null;
+        }).when(config).continueClusterHistoryReset(eq(plan), same(oldCache), any());
+        var openings = new AtomicInteger();
+
+        try (var runtime = new StorageRuntime(config, binding -> openings.getAndIncrement() == 0 ? oldCache : newCache)) {
+            var original = runtime.loadBound().orElseThrow();
+            var replacement = runtime.continueClusterHistoryReset(plan);
+
+            assertThat(replacement.preparation()).isEqualTo(target);
+            assertThat(runtime.current()).contains(replacement);
+            assertThat(runtime.business()).isEmpty();
+            assertThat(openings).hasValue(2);
+            assertThatThrownBy(original::requireActive).isInstanceOf(TapstateException.class);
+            var ordered = inOrder(config, oldCache);
+            ordered.verify(config).continueClusterHistoryReset(eq(plan), same(oldCache), any());
+            ordered.verify(oldCache).close();
+        }
+    }
+
+    @Test void liveBusinessPreventsTheSameProcessFromClearingItsCacheHistory() {
+        var config = configuration();
+        var cache = mock(MongoCacheDomain.class);
+        var business = mock(StorageRuntime.Business.class);
+        when(business.available()).thenReturn(true);
+        var plan = historyResetPlan();
+
+        try (var runtime = new StorageRuntime(config, binding -> cache)) {
+            var owner = runtime.loadBound().orElseThrow();
+            owner.verifyAuthentication();
+            runtime.startBusiness(owner, bound -> business);
+
+            assertThatThrownBy(() -> runtime.continueClusterHistoryReset(plan)).isInstanceOf(TapstateException.class);
+            assertThat(runtime.current()).contains(owner);
+            assertThat(runtime.business()).contains(business);
+            verify(config, never()).continueClusterHistoryReset(any(), any(), any());
+            verify(cache, never()).close();
+        }
+    }
+
+    private static StorageRecoveryCommands.Plan historyResetPlan() {
+        var inventory = new ClusterHistoryResetInventory(Map.of("cache", List.of("cache_identity")),
+                Set.of("cluster_recovery_queue"), "a".repeat(64));
+        var manifest = new StorageRecoveryCommands.Manifest(
+                new StorageRecoveryCommands.Selection(StorageRecoveryCommands.Extent.CLUSTER_HISTORY_RESET, Set.of()),
+                Set.of(), Map.of(), "b".repeat(64), 0, null, inventory);
+        return new StorageRecoveryCommands.Plan(UUID.randomUUID().toString(), null, PREPARATION.authScope(),
+                manifest, "c".repeat(64), 1, StorageRecoveryCommands.Phase.CONFIRMED);
+    }
 
     @Test void noConfigurationOrUnboundConfigurationNeverOpensACacheConnection() {
         var calls = new AtomicInteger();

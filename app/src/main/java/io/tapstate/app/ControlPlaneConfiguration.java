@@ -253,13 +253,14 @@ class ControlPlaneConfiguration {
             ObjectProvider<HazelcastInstance> member,
             ObjectProvider<ClusterMembershipStore> membership,
             ClusterPipelineTopologyService pipelines,
-            ClusterProperties clusterProperties) {
+            ClusterProperties clusterProperties,
+            ObjectProvider<io.tapstate.spi.store.ClusterCapacityStore> capacity) {
         HazelcastInstance engine = member.getIfAvailable();
         return new ClusterTopologyService(
                 engine == null ? LiveClusterMembers.none() : new HazelcastLiveClusterMembers(engine),
                 membership.getIfAvailable(),
                 pipelines,
-                clusterProperties.getId());
+                clusterProperties.getId(), capacity.getIfAvailable());
     }
 
     /**
@@ -275,7 +276,8 @@ class ControlPlaneConfiguration {
             ObjectProvider<HazelcastInstance> member,
             ObjectProvider<WorkloadClaimStore> claims,
             StorePort storePort,
-            ClusterProperties clusterProperties) {
+            ClusterProperties clusterProperties,
+            ObjectProvider<io.tapstate.spi.store.ClusterRecoveryStore> recovery) {
         HazelcastInstance engine = member.getIfAvailable();
         return new ClusterPipelineTopologyService(
                 engine == null ? LivePipelineRuns.none() : new HazelcastLivePipelineRuns(engine),
@@ -283,7 +285,8 @@ class ControlPlaneConfiguration {
                 claims.getIfAvailable(),
                 storePort.desired(),
                 clusterProperties.getId(),
-                executionPlans(engine));
+                executionPlans(engine),
+                clusterProperties.getProfile() == ClusterProperties.Profile.SINGLE ? null : recovery.getIfAvailable());
     }
 
     /**
@@ -824,11 +827,12 @@ class ControlPlaneConfiguration {
             ArtifactStore artifactStore, SchemaStore schemaStore,
             DataBrowserCollectionsProbe collectionsProbe,
             DataBrowserStatsProbe statsProbe, DataBrowserFindProbe findProbe,
-            DataBrowserTailProbe tailProbe) {
+            DataBrowserTailProbe tailProbe, SourceConnectionResolver sourceConnections) {
         // The schema store is read, never written, from here: a listing reports what the last discovery
         // found and never runs one, which would turn a read into an audited write.
         return new DataBrowserService(
-                artifactStore, schemaStore, collectionsProbe, statsProbe, findProbe, tailProbe);
+                artifactStore, schemaStore, collectionsProbe, statsProbe, findProbe, tailProbe,
+                sourceConnections);
     }
 
     @Bean
@@ -890,8 +894,14 @@ class ControlPlaneConfiguration {
             ArtifactQueryService artifactQueryService, StorePort storePort, ObjectProvider<HazelcastInstance> member,
             ObjectProvider<io.tapstate.control.core.PipelineStatusDiagnostics> diagnostics) {
         HazelcastInstance engine = member.getIfAvailable();
-        return new PipelineObservationQueryService(artifactQueryService, storePort.observations(),
-                executionPlans(engine), dataMembers(engine), diagnostics.getIfAvailable(() -> io.tapstate.control.core.PipelineStatusDiagnostics.NONE));
+        var observations = storePort.observations();
+        var statusDiagnostics = diagnostics.getIfAvailable(() -> io.tapstate.control.core.PipelineStatusDiagnostics.NONE);
+        if (storePort instanceof ThreeLayerStorePort scoped) {
+            return new PipelineObservationQueryService(artifactQueryService, observations,
+                    executionPlans(engine), dataMembers(engine), statusDiagnostics, Clock.systemUTC(), scoped::readSnapshot);
+        }
+        return new PipelineObservationQueryService(artifactQueryService, observations,
+                executionPlans(engine), dataMembers(engine), statusDiagnostics);
     }
 
     @Bean
@@ -943,8 +953,8 @@ class ControlPlaneConfiguration {
     }
 
     @Bean
-    PipelineWriteTargets pipelineWriteTargets(StorePort storePort, CloudRuntimeSettings cloud) {
-        return new StoreBackedPipelineWriteTargets(storePort, cloud.cloud());
+    PipelineWriteTargets pipelineWriteTargets(StorePort storePort, CloudRuntimeSettings cloud, ConnectorProvisioner connectors) {
+        return new StoreBackedPipelineWriteTargets(storePort, cloud.cloud(), connectors);
     }
 
     /**
@@ -964,8 +974,12 @@ class ControlPlaneConfiguration {
                 && pipelineWriteTargets instanceof StoreBackedPipelineWriteTargets targets
                 ? new StartPlanner((pipeline, scope) -> targets.capture(nativeStore, chains, pipeline, scope))
                 : new StartPlanner(pipelineChains, meta, pipelineWriteTargets);
-        StartCheckEvaluator evaluator = new StartCheckEvaluator(StartChecks.registered(
-                new StoreBackedTargetIdentities(storePort, connectorProvisioner)),
+        var checks = new java.util.ArrayList<>(StartChecks.registered(
+                new StoreBackedTargetIdentities(storePort, connectorProvisioner)));
+        if (storePort instanceof ThreeLayerStorePort nativeStore && nativeStore.cdcStartAdmissionEnabled()) {
+            checks.add(new io.tapstate.control.core.CdcStartCheck());
+        }
+        StartCheckEvaluator evaluator = new StartCheckEvaluator(checks,
                 planner,
                 new DataBrowserTargetProbe(dataBrowserService),
                 (code, params) -> catalog.render(code, params).message(),
@@ -973,7 +987,27 @@ class ControlPlaneConfiguration {
         // A definition a start's answer changes is written together with the pipeline's draft, so the
         // editor's next publish neither undoes the answer nor is refused for being based on the old one.
         return new PipelineStartService(lifecycle, evaluator,
-                new DraftSyncingDefinitionWriter(applyService, storePort.drafts(), auditGate, clock));
+                new DraftSyncingDefinitionWriter(applyService, storePort.drafts(), auditGate, clock),
+                ControlPlaneConfiguration::logAcceptedCdcWarnings);
+    }
+
+    private static void logAcceptedCdcWarnings(io.tapstate.spi.store.PipelineIntentScope scope,
+            List<io.tapstate.control.core.StartFinding> findings) {
+        var log = org.slf4j.LoggerFactory.getLogger("io.tapstate.app.CdcStartAdmission");
+        var pipelineKey = io.tapstate.core.logging.PipelineAttribution.MDC_KEY;
+        var generationKey = io.tapstate.core.logging.PipelineAttribution.STATE_GENERATION_MDC_KEY;
+        var previousPipeline = org.slf4j.MDC.get(pipelineKey);
+        var previousGeneration = org.slf4j.MDC.get(generationKey);
+        org.slf4j.MDC.put(pipelineKey, scope.pipelineId());
+        org.slf4j.MDC.put(generationKey, Long.toString(scope.stateGeneration()));
+        try {
+            findings.forEach(finding -> log.warn("CDC startup warning {}: {}", finding.code().code(), finding.params()));
+        } finally {
+            if (previousPipeline == null) org.slf4j.MDC.remove(pipelineKey);
+            else org.slf4j.MDC.put(pipelineKey, previousPipeline);
+            if (previousGeneration == null) org.slf4j.MDC.remove(generationKey);
+            else org.slf4j.MDC.put(generationKey, previousGeneration);
+        }
     }
 
     @Bean

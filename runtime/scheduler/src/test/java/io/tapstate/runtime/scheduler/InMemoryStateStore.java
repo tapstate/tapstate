@@ -5,6 +5,10 @@ import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.core.lifecycle.CasOutcome;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.EpochCas;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.spi.store.PendingPipelineResume;
+import io.tapstate.spi.store.ResumeMetrics;
 import io.tapstate.spi.store.StateStore;
 
 import java.time.Instant;
@@ -27,6 +31,7 @@ final class InMemoryStateStore implements StateStore, StateStore.UnscopedStopAdm
 
 
     private final Map<String, CheckpointDoc> docs = new HashMap<>();
+    private final Map<String, PendingPipelineResume> resumes = new HashMap<>();
     private final Map<String, Long> stopAdmissions = new HashMap<>();
     private Runnable beforeSwap = () -> {};
     private int swapAttempts = 0;
@@ -90,6 +95,23 @@ final class InMemoryStateStore implements StateStore, StateStore.UnscopedStopAdm
             stopAdmissions.remove(pipelineId);
         }
         return outcome;
+    }
+
+    @Override public CasOutcome acceptResume(String id, long epoch, Instant at, ResumeMetrics.Transition metrics,
+            PendingPipelineResume resume) {
+        var result = compareAndSwap(id, epoch, StateJson.of(PipelineState.RUNNING), at);
+        if (result instanceof CasOutcome.Applied) resumes.put(id, resume);
+        return result;
+    }
+
+    @Override public Optional<PendingPipelineResume> pendingResume(CheckpointDoc expected) {
+        return Optional.ofNullable(resumes.get(expected.pipelineId()))
+                .filter(resume -> resume.acceptedEpoch() == expected.epoch() && expected.equals(docs.get(expected.pipelineId())));
+    }
+
+    @Override public boolean acknowledgeResume(String id, PendingPipelineResume resume) {
+        var current = docs.get(id);
+        return current != null && current.epoch() == resume.acceptedEpoch() && resumes.remove(id, resume);
     }
 
     @Override public CasOutcome recordLeaseRecovery(String id, CheckpointDoc expected,

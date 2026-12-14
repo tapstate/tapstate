@@ -40,6 +40,7 @@ def workflow_runs(repository, path):
 HEALTH_PATH = ".github/workflows/pipeline-performance-health.yml"
 ARTIFACT_LIMIT = 16 * 1024 * 1024
 REPORT_NAME = "performance-report-1"
+REPORT_MEMBER_LIMIT = 32 * 1024 * 1024
 OBSERVATION_ARTIFACT = "performance-health-observation"
 
 
@@ -75,7 +76,8 @@ def artifact(repository, source, name, filename):
     try:
         with ZipFile(BytesIO(archive)) as zipped:
             files = [entry for entry in zipped.infolist() if entry.filename == filename]
-            if len(files) != 1 or files[0].file_size > ARTIFACT_LIMIT:
+            member_limit = REPORT_MEMBER_LIMIT if (name, filename) == (REPORT_NAME, "report.json") else ARTIFACT_LIMIT
+            if len(files) != 1 or files[0].file_size > member_limit:
                 return {}
             value = json.loads(zipped.read(files[0]))
             return value if isinstance(value, dict) else {}
@@ -487,11 +489,9 @@ def prepare_test(output, repository, run_id, previous_id):
         earlier = test_report(repository, previous_id)
         if actions_health.timestamp(earlier["due_at"]) >= actions_health.timestamp(current["due_at"]):
             raise ValueError("The comparison report must come from an earlier run")
-        previous, _ = notifications.signals(earlier)
-    active, healthy = notifications.signals(current)
+        previous, _ = notifications.signals(earlier, include_legacy_gaps=True)
+    active, healthy = notifications.signals(current, include_legacy_gaps=True)
     notices, _ = notifications.changes(previous, active, healthy)
-    if not notices:
-        raise ValueError("The selected reports yield no notification for this test")
     details = f"https://github.com/{repository}/actions/runs/{run_id}/attempts/1"
     card = notifications.card(current, notices, details)
     output.mkdir(parents=True, exist_ok=True)

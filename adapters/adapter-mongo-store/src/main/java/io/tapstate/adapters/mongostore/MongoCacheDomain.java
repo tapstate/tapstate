@@ -29,6 +29,7 @@ import java.util.Set;
 
 /** Owns the CACHE clients and keeps authentication preparation independent from business-domain assembly. */
 public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineStoreViews, io.tapstate.spi.store.SrsStoreViews, AutoCloseable {
+    public static final int CLUSTER_RECOVERY_BUSINESS_VERSION = MongoCacheClusterRecoveryPreparation.VERSION;
     private static final String ORIGINAL_ARGUMENT = "original";
     private final MongoConnection connection;
     private final com.mongodb.client.MongoClient client;
@@ -169,6 +170,43 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     /** A new preflight must observe exactly the current formal auth-only domain. */
     public void verifyAuthenticationOnly(CacheAuthScope expected) {
         businessActive(); loadAuthScope(expected); requireAuthOnlyRecovery(expected);
+    }
+
+    io.tapstate.spi.store.ClusterHistoryResetInventory inspectClusterHistoryReset(CachePreparation original,
+            List<io.tapstate.spi.store.PipelinePreparation> pipelines, Runnable active) {
+        return historyReset(active).inspect(original, pipelines);
+    }
+
+    long retireClusterHistoryReset(CachePreparation original, String operation,
+            io.tapstate.spi.store.ClusterHistoryResetInventory inventory,
+            List<io.tapstate.spi.store.PipelinePreparation> pipelines, Runnable active) {
+        return historyReset(active).retire(original, operation, inventory, pipelines);
+    }
+
+    long sealClusterHistoryReset(CachePreparation original, String operation,
+            io.tapstate.spi.store.ClusterHistoryResetInventory inventory, Runnable active) {
+        return historyReset(active).seal(original, operation, inventory);
+    }
+
+    CachePreparation replaceClusterHistoryReset(CachePreparation source, CachePreparation target, String operation,
+            io.tapstate.spi.store.ClusterHistoryResetInventory inventory, long sealedRevision, Runnable active) {
+        return historyReset(active).replace(source, target, operation, inventory, sealedRevision);
+    }
+
+    boolean hasHistoryResetReplacement(CachePreparation target, String operation,
+            io.tapstate.spi.store.ClusterHistoryResetInventory inventory, Runnable active) {
+        return historyReset(active).hasReplacement(target, operation, inventory);
+    }
+
+    void prepareClusterHistoryResetBusiness(CachePreparation business, String operation,
+            io.tapstate.spi.store.ClusterHistoryResetInventory inventory, long configurationRevision,
+            String validationOperation, Runnable active) {
+        historyReset(active).prepareBusiness(business, operation, inventory, configurationRevision, validationOperation);
+    }
+
+    private MongoCacheHistoryReset historyReset(Runnable active) {
+        return new MongoCacheHistoryReset(client, database, rateRetention, targetFingerprint, operatorDatabases,
+                () -> { businessActive(); active.run(); });
     }
 
     void prepareConfirmedInitialBusiness(io.tapstate.spi.store.CachePreparation original, Runnable active) {
@@ -312,10 +350,13 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         }
         var business = StoreIo.call(() -> SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(budget.database(database))
                 .find(new Document("_id", "business")).first());
+        if (MongoCacheClusterRecoveryPreparation.published(business)) required.addAll(MongoCacheClusterHistory.TABLES);
         if (business != null && business.get("validation") instanceof Document validation
                 && "READY".equals(validation.getString("phase"))) required.addAll(MongoValidationSchema.CACHE);
+        var selected = java.util.EnumSet.copyOf(required);
+        selected.add(SystemCollections.SRS_CDC_CAPABILITIES);
         var result = new ArrayList<>(MongoStructureInspection.inspect(database,
-                MongoStructureInspection.namespaces(required, required, rateRetention), budget));
+                MongoStructureInspection.namespaces(selected, required, rateRetention), budget));
         var scope = new CacheBusinessScope(auth.clusterId(), auth.bindingVersion(), auth.cacheIncarnation());
         if (operatorDatabases != null && operatorDatabases.scope().equals(scope)) {
             var namespaces = MongoStructureInspection.namespaces(MongoCacheOperatorDatabases.TABLES,
@@ -336,6 +377,13 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             if (structures.currentGeneration() == inspectionGeneration) inspectedCollections.set(Set.copyOf(eligible));
         }
         return List.copyOf(result);
+    }
+
+    /** Prepares optional evidence after this member attaches to the admitted business CACHE. */
+    public void prepareSrsCapabilityStorage(CacheBusinessScope expected, Runnable requireActive) {
+        Runnable active = () -> { businessActive(); requireActive.run(); };
+        active.run();
+        new MongoCacheMetadataStructure(database, rateRetention).prepareSrsCapabilityStorage(client, expected, active);
     }
 
     /** Prepares newly introduced operator structures before admitting a retained business scope. */
@@ -364,6 +412,41 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         loadBusinessScope(expected);
         new MongoCacheMetadataStructure(database, rateRetention).verifyBusiness();
         loadBusinessScope(expected);
+    }
+
+    void prepareClusterRecoveryStorage(CachePreparation original, Runnable active,
+            java.util.function.Function<String, MongoCacheClusterRecoveryPreparation.Page> configuration) {
+        Runnable guard = () -> { businessActive(); active.run(); };
+        new MongoCacheClusterRecoveryPreparation(client, database, original, rateRetention, guard).prepare(configuration);
+    }
+
+    void prepareLegacyClusterRecoveryInputs(CachePreparation original, String validationOperation, Runnable active) {
+        var schema = clusterRecoverySchema();
+        if (schema == null || schema.containsKey(MongoCacheClusterRecoveryPreparation.MARKER)
+                || MongoCacheClusterRecoveryPreparation.published(schema)) return;
+        try {
+            if (validationOperation != null) resumeValidationSchema(original, validationOperation);
+            verifyStoppedBusiness(original);
+            if (validationOperation != null) verifyValidationReady(original, validationOperation);
+            else {
+                if (!Integer.valueOf(1).equals(schema.get("installedVersion")) || schema.containsKey("validation"))
+                    throw MongoCacheClusterRecoveryPreparation.unreadable("validation");
+                StoreIo.run(() -> MongoValidationSchema.requireAbsent(database, MongoValidationSchema.CACHE));
+            }
+            prepareRetainedOperatorStructures(original.businessScope(), active);
+        } catch (TapstateException failure) {
+            if (failure.code() != IoError.CACHE_BUSINESS_FENCED) throw failure;
+            var current = clusterRecoverySchema();
+            if (current == null || !current.containsKey(MongoCacheClusterRecoveryPreparation.MARKER)) throw failure;
+            // Another startup published its operation after our legacy read. Continue only that journal.
+            MongoCacheClusterRecoveryPreparation.requireMarker(current, original.businessScope(),
+                    MongoCacheClusterRecoveryPreparation.published(current) ? "READY" : "PREPARING");
+        }
+    }
+
+    private Document clusterRecoverySchema() {
+        return StoreIo.call(() -> SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database)
+                .find(new Document("_id", "business")).first());
     }
 
     /** Controlled continuation requires the original operation and already retained authentication facts. */
@@ -463,19 +546,59 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     void resumeValidationSchema(io.tapstate.spi.store.CachePreparation original, String operation) {
         businessActive();
         var schema = StoreIo.call(() -> SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database).find(new Document("_id", "business")).first());
-        if (schema != null && Integer.valueOf(2).equals(schema.get("installedVersion"))
-                && schema.get("validation") instanceof Document marker && "PREPARING".equals(marker.get("phase")))
+        if (schema != null && schema.get("validation") instanceof Document marker && "PREPARING".equals(marker.get("phase")))
             prepareValidationSchema(original, operation);
     }
 
     void verifyValidationMaintenance(io.tapstate.spi.store.CachePreparation original, String operation, boolean configurationComplete) {
         businessActive();
-        new MongoCacheMetadataStructure(database, rateRetention).verifyBusiness();
+        var structure = new MongoCacheMetadataStructure(database, rateRetention);
+        var schema = StoreIo.call(() -> SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database)
+                .find(new Document("_id", "business")).first());
+        if (MongoCacheClusterRecoveryPreparation.published(schema)) structure.verifyBusiness();
+        else structure.verifyLegacyBusiness();
         facts(original.authScope()).verifyValidationMaintenance(original.businessScope(), operation, configurationComplete);
     }
 
     void verifyStoppedBusiness(CachePreparation original) {
         facts(original.authScope()).verifyStoppedBusiness(original.businessScope());
+    }
+
+    MongoValidationControlStore.HandoffEvidence validationSuccessHandoffEvidence(CacheBusinessScope scope,
+            io.tapstate.spi.store.ValidationReportAdmission.Start original, MongoReadBudget budget) {
+        businessActive();
+        return budget.transaction(client, session -> {
+            new MongoCacheBusinessIdentity(database, scope).requireAdmissionState(session);
+            var schema = SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database).find(session, new Document("_id", "business")).first();
+            if (!scope.equals(MongoValidationSchema.scope(MongoValidationSchema.requireCacheMarker(schema, "READY"))))
+                throw MongoValidationSchema.refused();
+            var result = MongoValidationControlStore.handoffEvidence(session, database, scope, original, true);
+            businessActive();
+            return result;
+        });
+    }
+
+    boolean releaseValidationHandoffRequirement(CacheBusinessScope scope,
+            io.tapstate.spi.store.ValidationReportAdmission.Start original,java.time.Instant completedAt,MongoReadBudget budget){
+        businessActive();
+        return budget.transaction(client,session->{
+            new MongoCacheBusinessIdentity(database,scope).requireAdmissionState(session);
+            var schema=SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(database).find(session,new Document("_id","business")).first();
+            if(!scope.equals(MongoValidationSchema.scope(MongoValidationSchema.requireCacheMarker(schema,"READY"))))
+                throw MongoValidationSchema.refused();
+            var released=MongoValidationControlStore.releaseHandoffRequirement(session,database,scope,original,completedAt);
+            businessActive();
+            return released;
+        });
+    }
+
+    void verifyValidationSuccessHandoffDrain(CachePreparation original, MongoReadBudget budget) {
+        verifyStoppedBusiness(original);
+        StoreIo.run(() -> {
+            var bounded = budget.database(database);
+            MongoValidationSchema.requireReady(bounded, false);
+            MongoValidationControlStore.requireDrained(bounded, original.businessScope());
+        });
     }
 
     void verifyStoppedValidationMaintenance(io.tapstate.spi.store.CachePreparation original, String originalOperation) {
@@ -509,6 +632,14 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
 
     public io.tapstate.spi.store.ClusterMembershipStore clusterMembership(CacheBusinessScope expected) {
         return new MongoCacheClusterMembershipStore(client, database, expected, null, this::businessActive);
+    }
+
+    public io.tapstate.spi.store.ClusterRecoveryStore clusterRecovery(CacheBusinessScope expected, Runnable requireActive) {
+        return new MongoCacheClusterRecoveryStore(client, database, expected, () -> { businessActive(); requireActive.run(); });
+    }
+
+    public io.tapstate.spi.store.ClusterCapacityStore clusterCapacity(CacheBusinessScope expected) {
+        return new MongoCacheClusterCapacityStore(client, database, expected, this::businessActive);
     }
     public io.tapstate.spi.store.ClusterMembershipStore clusterMembership(CacheBusinessScope expected,
             io.tapstate.spi.store.WorkloadClaimFence originalNode, Runnable requireActive) {
@@ -694,7 +825,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     }
 
     public io.tapstate.spi.store.PipelineCacheRetirements pipelineRetirements(CacheBusinessScope expected,Runnable requireActive) {
-        Objects.requireNonNull(requireActive);return new MongoCachePipelineRetirements(client,database,expected,() -> {businessActive();requireActive.run();});
+        Objects.requireNonNull(requireActive);return new MongoCachePipelineRetirements(client,database,expected,() -> {businessActive();requireActive.run();}, structures);
     }
 
     @Override
@@ -989,9 +1120,27 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
                 var unavailable = includeDisplayState
                         ? MongoCachePipelineObservationStore.unavailableRunning(session, accesses.getFirst(), readings, observations)
                         : java.util.Set.<String>of();
+                var selected = new java.util.HashMap<String, Optional<Observation>>();
+                var pendingDiagnostics = new ArrayList<String>();
                 for (var reading : readings) {
                     var observation = MongoCachePipelineObservationStore.select(
                             reading, observations.get(reading.key()), terminal.get(reading.pipeline()));
+                    selected.put(reading.pipeline(), observation);
+                    if (reading.state().containsKey(MongoTerminalFailure.FIELD)
+                            && observation.filter(MongoCacheDomain::needsTerminalDiagnostic).isPresent()) {
+                        pendingDiagnostics.add(reading.pipeline());
+                    }
+                }
+                // Avoid loading the attachment twice for failures that already have a published diagnostic.
+                var attachments = pendingDiagnostics.isEmpty() ? Map.<Object, Document>of()
+                        : observationRows(session, SystemCollections.CACHE_PIPELINE_STATE, pendingDiagnostics,
+                                new Document(MongoTerminalFailure.FIELD, 1));
+                for (var reading : readings) {
+                    var observation = selected.get(reading.pipeline());
+                    var attachment = attachments.get(reading.pipeline());
+                    if (attachment != null) {
+                        observation = observation.map(value -> withTerminalDiagnostic(value, attachment, reading));
+                    }
                     var recovery = includeDisplayState ? MongoStateStore.leaseRecovery(reading.state()) : null;
                     boolean recovering = recovery != null && reading.actual() == io.tapstate.core.lifecycle.PipelineState.RUNNING
                             && (observation.isEmpty() || reading.claim().getLong("executionGeneration") <= recovery.failedExecution());
@@ -1002,6 +1151,23 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             }
             return java.util.Map.copyOf(result);
         });
+    }
+
+    private static boolean needsTerminalDiagnostic(Observation value) {
+        return value.state() == io.tapstate.core.lifecycle.PipelineState.FAILED
+                && value.failure() != null && value.failure().diagnostic().isEmpty();
+    }
+
+    private static Observation withTerminalDiagnostic(Observation value, Document attachment,
+            MongoCachePipelineObservationStore.Reading reading) {
+        var durable = MongoTerminalFailure.read(attachment, reading.claim(), reading.epoch());
+        var observed = value.failure();
+        if (durable == null || durable.diagnostic().isEmpty()
+                || !durable.code().equals(observed.code()) || !durable.params().equals(observed.params())) {
+            return value;
+        }
+        return new Observation(value.pipelineId(), value.state(), value.metrics(), value.snapshot(), value.positions(),
+                durable, value.observedAt(), value.facts(), value.initialLoad());
     }
 
     private java.util.Map<Object, Document> observationRows(com.mongodb.client.ClientSession session,

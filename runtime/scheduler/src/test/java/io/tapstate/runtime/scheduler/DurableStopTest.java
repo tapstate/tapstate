@@ -167,6 +167,22 @@ class DurableStopTest {
         assertThat(cache.checkpoint).isEqualTo(checkpoint(PipelineState.RUNNING, 6));
     }
 
+    @Test
+    void anOrdinaryClusterResumeKeepsItsAcceptedOriginalBeforeTeardown() {
+        cache.checkpoint = checkpoint(PipelineState.PAUSED, 3);
+        var resumeIntent = intent(PipelineState.RUNNING);
+        var member = new ClusterMembershipStore.NativeMember("node", "boot", "member", "address");
+        runtime.resume = new ResumeMetrics.Transition(ResumeMetrics.Action.REBUILD, 2, 12L, List.of());
+        runtime.pending = new PendingPipelineResume(4, 2, resumeIntent.desired(), CLAIM, "revision", 1,
+                12, 42, List.of(member), true, 0);
+
+        assertThat(converge(resumeIntent).status()).isEqualTo(ConvergeStatus.RECOVERING);
+
+        assertThat(calls).containsExactly("prepareResume", "acceptResume", "continueResume");
+        assertThat(cache.retained).isNull();
+        assertThat(config.acquired).isEmpty();
+    }
+
     @ParameterizedTest
     @EnumSource(value = PipelineState.class, names = {"COMPLETED", "FAILED"})
     void aRebuildingResumeLeavesTheReplacementTerminal(PipelineState terminal) {
@@ -241,10 +257,14 @@ class DurableStopTest {
             @Override public ObservationStore pipelineObservations(PipelineIntentScope scope, WorkloadClaimFence claim,
                     Runnable active) { throw new AssertionError(); }
         }, () -> {});
-        return converger.convergeScoped(intent, state, runtime, id -> {
-            calls.add("admitRebuild");
-            return false;
-        }, id -> {}, () -> true,
+        var rebuilds = new RebuildAdmission() {
+            @Override public boolean durable() { return runtime.pending != null; }
+            @Override public boolean admits(String id) {
+                calls.add("admitRebuild");
+                return false;
+            }
+        };
+        return converger.convergeScoped(intent, state, runtime, rebuilds, id -> {}, () -> true,
                 true, failure -> { throw new AssertionError(failure); }, config);
     }
 
@@ -265,11 +285,21 @@ class DurableStopTest {
         private CheckpointDoc checkpoint = checkpoint(PipelineState.RUNNING, 3);
         private StopReservation retained;
         private ResumeMetrics.Transition continuation;
+        private PendingPipelineResume pending;
         private boolean fenced;
 
         @Override public Optional<CheckpointDoc> read(String id) { return Optional.of(checkpoint); }
         @Override public Optional<ResumeMetrics.Checkpoint> readForMetrics(String id) {
-            return Optional.of(new ResumeMetrics.Checkpoint(checkpoint, null, 0, null, null, retained));
+            return Optional.of(new ResumeMetrics.Checkpoint(checkpoint, null, 0, null, null, pending, retained));
+        }
+        @Override public CasOutcome acceptResume(String id, long epoch, Instant at, ResumeMetrics.Transition metrics,
+                PendingPipelineResume resume) {
+            calls.add("acceptResume");
+            assertThat(epoch).isEqualTo(checkpoint.epoch());
+            assertThat(metrics).isEqualTo(runtime.resume);
+            pending = resume;
+            checkpoint = checkpoint(PipelineState.RUNNING, epoch + 1);
+            return new CasOutcome.Applied(checkpoint);
         }
         @Override public Reading readStop(String id) { return new Reading(checkpoint, retained); }
         @Override public CasOutcome reserveStop(String id, Reading expected, StopReservation next,
@@ -347,6 +377,16 @@ class DurableStopTest {
         private Runnable binding = () -> {};
         private StopReservation.Subject subject;
         private ResumeMetrics.Transition resume;
+        private PendingPipelineResume pending;
+        @Override public Optional<PendingPipelineResume> prepareResume(CheckpointDoc paused) {
+            if (pending != null) calls.add("prepareResume");
+            return Optional.ofNullable(pending);
+        }
+        @Override public ResumeProgress continueResume(PendingPipelineResume accepted) {
+            calls.add("continueResume");
+            assertThat(cache.pending).isEqualTo(accepted);
+            return ResumeProgress.WAITING;
+        }
         @Override public ResumeMetrics.Transition resumeMetricTransition(PipelineState from, PipelineState to) {
             return resume;
         }

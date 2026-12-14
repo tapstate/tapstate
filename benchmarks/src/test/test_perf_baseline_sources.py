@@ -1,12 +1,14 @@
 from copy import deepcopy
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from urllib.error import HTTPError
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -15,6 +17,35 @@ import baseline_candidate
 import catalog
 import report
 import verdict
+
+
+class BaselineFetchTest(unittest.TestCase):
+    def test_transient_failure_retries_without_changing_the_resource(self):
+        url = "https://api.github.com/repos/tapstate/tapstate-performance/commits/main"
+        with patch.dict("os.environ", {"GH_TOKEN": "fixture-token"}), \
+                patch.object(baseline, "sleep"), \
+                patch.object(baseline, "urlopen", side_effect=[TimeoutError(), BytesIO(b"release")]) as open_url:
+            self.assertEqual(b"release", baseline.get_bytes(url))
+        self.assertEqual([url, url], [call.args[0].full_url for call in open_url.call_args_list])
+        self.assertEqual("Bearer fixture-token", open_url.call_args.args[0].get_header("Authorization"))
+
+    def test_quota_reset_delays_the_same_authenticated_request(self):
+        url = "https://api.github.com/repos/tapstate/tapstate/actions/runs/111/attempts/1"
+        limited = HTTPError(url, 403, "API rate limit exceeded for installation",
+                            {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "4600"}, BytesIO())
+        with patch.dict("os.environ", {"GH_TOKEN": "fixture-token"}), \
+                patch.object(baseline, "time", return_value=1000, create=True), \
+                patch.object(baseline, "sleep") as delay, \
+                patch.object(baseline, "urlopen", side_effect=[limited, BytesIO(b"attempt")]) as open_url:
+            self.assertEqual(b"attempt", baseline.get_bytes(url))
+        self.assertEqual([call(60)] * 60 + [call(1)], delay.call_args_list)
+        self.assertEqual("Bearer fixture-token", open_url.call_args.args[0].get_header("Authorization"))
+
+    def test_raw_payload_does_not_receive_the_actions_token(self):
+        with patch.dict("os.environ", {"GH_TOKEN": "fixture-token"}), \
+                patch.object(baseline, "urlopen", return_value=BytesIO(b"payload")) as open_url:
+            self.assertEqual(b"payload", baseline.get_bytes("https://raw.githubusercontent.com/a/b/sha/baseline.json"))
+        self.assertIsNone(open_url.call_args.args[0].get_header("Authorization"))
 
 
 class LocalPublication:
@@ -310,6 +341,13 @@ class BaselineSourcesTest(unittest.TestCase):
         self.assertEqual("within-budget", under["memory_budget_checks"][0]["status"])
         self.assertEqual(410000 * 1024, under["memory_budget_checks"][0]["observed"])
         self.assertNotIn("memory_failures", under)
+
+        traced = {**row, "source_pacing_trace": []}
+        diagnostic = report.reconcile(manifest, [{**summary, "results": [traced]}], accepted,
+                                      batch_conditions={0: runner})["results"][0]
+        self.assertEqual("completed", diagnostic["status"])
+        self.assertEqual({"status": "baseline-unavailable", "reason": "diagnostic-run"}, diagnostic["comparisons"])
+        self.assertNotIn("memory_budget_checks", diagnostic)
         excluded_row = {**row, "paired_source_comparable": False}
         excluded = report.reconcile(manifest, [{**summary, "results": [excluded_row]}], accepted,
                                     batch_conditions={0: runner})["results"][0]
@@ -342,7 +380,13 @@ class BaselineSourcesTest(unittest.TestCase):
                     "architecture": "x86_64", "cpu_count": "4", "memory_mib": "15983",
                     "java": 'openjdk version "21.0.13"'}
         initial = {**observed, "cpu": "Intel", "runner_image": "ubuntu24 build1", "memory_mib": "15701"}
-        row["runner"] = report.runner_identity(row, observed, snapshot=True)
+        runner = report.runner_identity(row, observed, snapshot=True)
+        row["runner"] = report.runner_identity(row, {**observed, "memory_mib": "15982"}, snapshot=True)
+        self.assertEqual(runner["snapshot_tier"], row["runner"]["snapshot_tier"])
+        self.assertEqual(15982, row["runner"]["memory_mib"])
+        newer_runner = report.runner_identity(row, {**observed, "memory_mib": "15988"}, snapshot=True)
+        self.assertEqual(row["runner"]["snapshot_tier"], newer_runner["snapshot_tier"])
+        self.assertEqual(15988, newer_runner["memory_mib"])
         _, _, binding = next(report.source_metrics(row))
         conditions = {key: row.get(key) for key in (*report.CASE_CONDITIONS, "environment_profile")}
         conditions["runner"] = report.runner_identity(row, initial, snapshot=True)

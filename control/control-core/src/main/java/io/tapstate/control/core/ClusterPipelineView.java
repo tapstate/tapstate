@@ -43,7 +43,19 @@ public record ClusterPipelineView(
         Instant measuredAt,
         List<String> measuredFrom,
         List<String> awaitingRebalance,
-        List<ClusterVertexView> vertices) {
+        List<ClusterVertexView> vertices,
+        List<String> participating,
+        ParticipationSource participationSource,
+        Long executionGeneration,
+        ClusterRecoveryView recovery) {
+
+    public enum ParticipationSource { COMPILED_PLAN, HAZELCAST_JOB_METRICS }
+
+    public ClusterPipelineView(String pipelineId, ClusterClaimView controllerClaim, List<ClusterClaimView> captureClaims,
+            Instant measuredAt, List<String> measuredFrom, List<String> awaitingRebalance, List<ClusterVertexView> vertices) {
+        this(pipelineId, controllerClaim, captureClaims, measuredAt, measuredFrom, awaitingRebalance, vertices,
+                List.of(), null, null, null);
+    }
 
     public ClusterPipelineView {
         pipelineId = Objects.requireNonNull(pipelineId, "pipelineId");
@@ -51,5 +63,6 @@ public record ClusterPipelineView(
         measuredFrom = List.copyOf(Objects.requireNonNull(measuredFrom, "measuredFrom"));
         awaitingRebalance = List.copyOf(Objects.requireNonNull(awaitingRebalance, "awaitingRebalance"));
         vertices = List.copyOf(Objects.requireNonNull(vertices, "vertices"));
+        participating = List.copyOf(Objects.requireNonNull(participating, "participating"));
     }
 }

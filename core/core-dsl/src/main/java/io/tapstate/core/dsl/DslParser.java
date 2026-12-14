@@ -145,7 +145,7 @@ public final class DslParser {
     static final Set<String> SOURCE_REF_KEYS = Set.of("id", "srs", "nodeConfig", "as");
     static final Set<String> SYNC_KEYS = Set.of(
             "id", SOURCE_TOKEN, "write_mode", "rename", "ddl", "on_full_load", OPTIONS_FIELD, EXECUTION_FIELD,
-            "match_fields", "match_fields_by_table");
+            "match_fields", "match_fields_by_table", "create_match_index");
     static final Set<String> EXECUTION_KEYS = Set.of("parallelism", "batch");
     static final Set<String> BATCH_KEYS = Set.of("max_records", "max_wait");
     private static final String SOFT_DELETE_TOKEN = "soft_delete";
@@ -989,7 +989,8 @@ public final class DslParser {
                     enumByYaml(OnFullLoad.values(), OnFullLoad::yaml, s, "on_full_load"),
                     execution(s.mapping(EXECUTION_FIELD)),
                     s.stringList("match_fields"),
-                    s.stringListMap("match_fields_by_table")));
+                    s.stringListMap("match_fields_by_table"),
+                    boolValue(s, "create_match_index")));
         }
         return out;
     }

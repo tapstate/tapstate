@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from time import sleep
 from uuid import UUID
 from urllib.parse import urlencode
 
@@ -56,6 +57,12 @@ def publish(repo, name, value, sha):
     except subprocess.TimeoutExpired:
         pass
     saved = record(repo, name)
+    if name.startswith((f'{PERFORMANCE_CLAIMS}/', f'{PERFORMANCE_SETTLED}/', f'{PERFORMANCE_ALERTS}/')):
+        for delay in (1, 3, 6, 10):
+            if saved is not None:
+                break
+            sleep(delay)
+            saved = record(repo, name)
     if saved is None:
         raise ValueError(f'Cannot read back Nightly tag {name}')
     return saved

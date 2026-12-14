@@ -13,6 +13,7 @@ import org.slf4j.LoggerFactory;
  * so the app assembly root can capture that shape in the Jet supplier and build the port member-side.
  */
 public final class StatelessTransforms {
+    public static final int CLUSTER_EXPANSION_LIMIT = io.tapstate.core.model.BatchSpec.MAX_RECORDS_LIMIT;
 
     private static final Logger LOG = LoggerFactory.getLogger(UnwindPort.class);
 
@@ -40,6 +41,10 @@ public final class StatelessTransforms {
         return new UnwindPort(spec, coded -> LOG.warn(coded.getMessage()));
     }
 
+    public static TransformPort boundedUnwind(UnwindSpec spec) {
+        return new UnwindPort(spec, coded -> LOG.warn(coded.getMessage()), CLUSTER_EXPANSION_LIMIT);
+    }
+
     /** Checks the source image before an upstream projection can add fields to it. */
     public static TransformPort requireCompleteBeforeImage(
             TransformPort delegate, String path, List<String> parentKey) {
@@ -64,6 +69,8 @@ public final class StatelessTransforms {
     public static TransformPort js(String script) {
         return new JsPort(script);
     }
+
+    public static TransformPort boundedJs(String script) { return new JsPort(script, CLUSTER_EXPANSION_LIMIT); }
 
     /** The {@code js} port scoped to one cancellable, short-lived preview execution. */
     public static TransformPort previewJs(String script, String executionId) {

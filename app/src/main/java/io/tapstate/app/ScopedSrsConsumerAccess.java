@@ -36,6 +36,7 @@ final class ScopedSrsConsumerAccess {
             for (;;) {
                 ExecutionAuthorization.WriterProofUnavailable unavailable;
                 try {
+                    authorization.prepareWriterProof(fence);
                     writerProof.set(authorization.localProofGuard(fence));
                     operation.accept(writerStore);
                     return;

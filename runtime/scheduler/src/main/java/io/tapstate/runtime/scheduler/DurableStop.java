@@ -38,7 +38,7 @@ final class DurableStop {
     }
 
     /** Returns null when the ordinary convergence path should handle this intent. */
-    ConvergeResult drive(CheckpointDoc checkpoint, boolean rebuild, boolean rebuildOwed,
+    ConvergeResult drive(CheckpointDoc checkpoint, boolean rebuild, boolean rebuildOwed, boolean durableClusterResume,
             BiFunction<CheckpointDoc, TapstateException, ConvergeResult> startRefused) {
         String id = intent.scope().pipelineId();
         var command = intent.desired();
@@ -46,17 +46,20 @@ final class DurableStop {
         var actual = StateJson.parse(checkpoint.stateJson());
         var retained = state.retainedStop(checkpoint);
         boolean stopping = target == PipelineState.STOPPED;
+        boolean acceptsOriginalResume = durableClusterResume && target == PipelineState.RUNNING
+                && actual == PipelineState.PAUSED && !command.purgeState() && command.rebuiltAtStateEpoch() == null;
         ResumeMetrics.Transition continuation = null;
         if (retained == null && target == PipelineState.RUNNING && actual == PipelineState.PAUSED
-                && !rebuild && !command.purgeState()) {
+                && !acceptsOriginalResume && !rebuild && !command.purgeState()) {
             var resume = actuator.resumeMetricTransition(actual, target);
             if (resume != null && resume.action() == ResumeMetrics.Action.REBUILD) continuation = resume;
         }
-        boolean replacing = target == PipelineState.RUNNING && (retained != null || continuation != null
+        // The cluster resume CAS records the original execution before it can be torn down.
+        boolean replacing = target == PipelineState.RUNNING && (retained != null || !acceptsOriginalResume && (continuation != null
                 || actual == PipelineState.PAUSED && actuator.requiresResumeTeardown(id)
                 || rebuild && (rebuildOwed
                         || (actual != PipelineState.RUNNING && actual != PipelineState.COMPLETED
-                                && actual != PipelineState.FAILED)));
+                                && actual != PipelineState.FAILED))));
         // A rebuilding RUNNING intent can still hold a late permit after its replacement settles.
         if (retained == null && !stopping && target != PipelineState.RUNNING) return null;
         var permission = intents.stopCompletionPermit(intent);

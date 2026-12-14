@@ -66,6 +66,7 @@ final class RowScript {
     private final String previewExecutionId;
     private final Value process;
     private final Value filter;
+    private final int maximumOutputs;
     // A JS truthiness coercion, so a filter verdict follows JS rules (0 / '' / null / undefined = false).
     private final Value toBool;
 
@@ -74,10 +75,19 @@ final class RowScript {
     }
 
     RowScript(String source, String previewExecutionId) {
-        this(source,previewExecutionId,null);
+        this(source, previewExecutionId, Integer.MAX_VALUE, null);
+    }
+
+    RowScript(String source, String previewExecutionId, int maximumOutputs) {
+        this(source, previewExecutionId, maximumOutputs, null);
     }
 
     RowScript(String source, String previewExecutionId, ValidationScript.Budget budget) {
+        this(source, previewExecutionId, Integer.MAX_VALUE, budget);
+    }
+
+    private RowScript(String source, String previewExecutionId, int maximumOutputs, ValidationScript.Budget budget) {
+        this.maximumOutputs = maximumOutputs;
         this.budget = budget;
         this.previewExecutionId = previewExecutionId;
         this.context = Context.newBuilder("js").engine(ENGINE).allowHostAccess(HostAccess.EXPLICIT).build();
@@ -113,6 +123,8 @@ final class RowScript {
             }
             Sink sink = new Sink();
             Value returned = process.execute(record, sink);
+            if (returned != null && !returned.isNull() && sink.emitted.size() >= maximumOutputs)
+                throw TransformErrors.rowExpansionLimit(maximumOutputs);
             if (budget != null) budget.charge(64L + 16L * sink.emitted.size());
             List<Envelope> out = new ArrayList<>(sink.emitted.size() + 1);
             // Emitted records were snapshotted at emit time (see Sink.emit), so re-emitting one mutable
@@ -472,6 +484,7 @@ final class RowScript {
         @HostAccess.Export
         public void emit(Value record) {
             if (record != null && !record.isNull()) {
+                if (emitted.size() >= maximumOutputs) throw TransformErrors.rowExpansionLimit(maximumOutputs);
                 if (budget != null) budget.output();
                 emitted.add(fromGuest(record));
             }

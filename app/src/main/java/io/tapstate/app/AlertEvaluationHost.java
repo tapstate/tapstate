@@ -88,7 +88,7 @@ final class AlertEvaluationHost {
                 var after = head(binding, before, replaced, ownership, null, null,input instanceof AlertInput.Operational);
                 if(before.binding().sourceBindingRevision()!=binding.sourceBindingRevision()
                         || !before.snapshot().rule().producerIncarnation().equals(binding.producer()))
-                    after=new AlertStateRecord.Head(after.snapshot(),after.deployment(),after.owner(),after.retiredAt(),after.summariesHandedOff(),after.episode(),after.binding(),null);
+                    after=new AlertStateRecord.Head(after.snapshot(),after.deployment(),after.owner(),after.retiredAt(),after.summariesHandedOff(),after.episode(),after.binding(),null,after.validationFault());
                 var outcome = commit(retained, before, after, replaced, null, binding);
                 if (outcome == AlertStore.Outcome.CONFLICT) continue;
                 points.remove(binding.key());
@@ -100,6 +100,7 @@ final class AlertEvaluationHost {
             MetricPoint point = null;
             AlarmDiagnostics.SafeTrace trace = null;
             OperationalEvidence operation = before == null ? null : before.operationalEvidence();
+            ValidationFaultEvidence validation = before == null ? null : before.validationFault();
             if (input instanceof AlertInput.Discontinuity
                     || input instanceof AlertInput.CacheLatency sample && sample.medianNanos() == null) {
                 update = AlertLifecycle.discontinuity(original, now);
@@ -107,7 +108,15 @@ final class AlertEvaluationHost {
                 AlertSignal.Condition condition;
                 AlarmSeverity severity = definition.effectiveSeverity(catalog);
                 Instant observed = input.observedAt();
-                if (input instanceof AlertInput.Conditions c) {
+                if (input instanceof AlertInput.Validation fact) {
+                    if (!BuiltinAlarmTypes.VALIDATION_FAILED.equals(rule.key().typeId())
+                            || !fact.task().resource().equals(rule.key().resource())) return Result.IGNORED;
+                    var next = fact.apply(validation);
+                    if (next == null || (fact.completed() ? original.status() != AlertSnapshot.Status.FIRING
+                            : next.equals(validation) && !repeatsPendingValidation(original, next, fact))) return Result.IGNORED;
+                    validation=next;
+                    condition=fact.completed()?AlertSignal.Condition.GOOD:AlertSignal.Condition.BAD;
+                } else if (input instanceof AlertInput.Conditions c) {
                     condition = AlertConditionGroup.evaluate(c.operator(), c.values()); trace = c.trace();
                 } else if (input instanceof AlertInput.CacheLatency sample) {
                     if (sample.newPublisher() || before != null && !owner.equals(before.owner().ownerId())) {
@@ -165,11 +174,14 @@ final class AlertEvaluationHost {
                 signal = new AlertSignal(rule.key(), rule.revision(), rule.generation(), rule.producerIncarnation(),
                         sequence, observed, condition, severity);
                 update = AlertLifecycle.evaluate(original, signal, now);
+                if (input instanceof AlertInput.Validation && validation != null) {
+                    update = timestampValidationFault(update, validation.firstOccurredAt());
+                }
             }
             if (update.ignored()) return Result.IGNORED;
             var after = head(binding, before, update, ownership, signal, trace,input instanceof AlertInput.Operational);
             after = new AlertStateRecord.Head(after.snapshot(),after.deployment(),after.owner(),after.retiredAt(),
-                    after.summariesHandedOff(),after.episode(),after.binding(),operation);
+                    after.summariesHandedOff(),withBusinessFields(after.episode(),validation),after.binding(),operation,validation);
             var outcome = commit(retained, before, after, update, signal, binding);
             if (outcome == AlertStore.Outcome.CONFLICT) continue;
             if (input instanceof AlertInput.Discontinuity) points.remove(binding.key());
@@ -183,6 +195,13 @@ final class AlertEvaluationHost {
             return Result.ACCEPTED;
         }
         return Result.CONFLICT;
+    }
+
+    private static boolean repeatsPendingValidation(AlertSnapshot snapshot, ValidationFaultEvidence evidence,
+            AlertInput.Validation input) {
+        return (snapshot.status() == AlertSnapshot.Status.PENDING || snapshot.status() == AlertSnapshot.Status.CLEAR)
+                && evidence.occurrences().contains(input.occurrence())
+                && input.sequence() > evidence.recoveredBy();
     }
 
     /** Only a complete, validated CONFIG snapshot may terminate definitions no longer enabled. */
@@ -278,10 +297,11 @@ final class AlertEvaluationHost {
             if (ownership == null) return Result.BUSY;
             var update = AlertLifecycle.terminate(before.snapshot(), reason, clock.instant());
             var episode = before.episode() == null ? null : new AlertStateRecord.Episode(before.episode().originalBinding(),
-                    update.snapshot().episode(), before.episode().policy(), before.episode().diagnostics(), before.episode().summariesHandedOff());
+                    update.snapshot().episode(), before.episode().policy(), before.episode().diagnostics(), before.episode().summariesHandedOff(),
+                    before.episode().businessFields());
             var after = new AlertStateRecord.Head(update.snapshot(), deployment, ownership,
                     retire ? clock.instant() : before.retiredAt(),
-                    before.summariesHandedOff(), episode, before.binding(),before.operationalEvidence());
+                    before.summariesHandedOff(), episode, before.binding(),before.operationalEvidence(),before.validationFault());
             var changes = transitions(update, episode, policy);
             requireCurrent.run();
             var outcome = persist(new AlertStore.Commit(AlertStore.CommitKind.END,
@@ -343,12 +363,45 @@ final class AlertEvaluationHost {
                 if (captured.isPresent()) diagnostics = AlertStateRecord.Diagnostics.captured(captured.orElseThrow());
             }
             episode = new AlertStateRecord.Episode(original, value, same ? before.episode().policy() : policy,
-                    diagnostics, same && before.episode().summariesHandedOff());
+                    diagnostics, same && before.episode().summariesHandedOff(),same?before.episode().businessFields():null);
         }
         var member = new AlertIntent.Member(update.snapshot().rule(), update.snapshot().episodeSequence(),
                 b.definition().header().identity(), b.sourceBindingRevision());
         return new AlertStateRecord.Head(update.snapshot(), deployment, ownership, before == null ? null : before.retiredAt(),
-                before != null && before.summariesHandedOff(), episode, member,before == null ? null : before.operationalEvidence());
+                before != null && before.summariesHandedOff(), episode, member,before == null ? null : before.operationalEvidence(),before == null ? null : before.validationFault());
+    }
+    private static AlertUpdate timestampValidationFault(AlertUpdate update, Instant originalAt) {
+        var opened = update.transitions().stream().filter(transition -> transition.kind() == AlertUpdate.Kind.FIRING)
+                .findFirst().orElse(null);
+        // Keep future producer timestamps out of the authoritative episode clock.
+        if (opened == null || !originalAt.isBefore(opened.at())) return update;
+        var snapshot = update.snapshot();
+        var value = snapshot.episode();
+        var episode = new AlertSnapshot.Episode(value.number(), originalAt, value.severity(), value.endedAt(),
+                value.recoveredAt(), value.endReason());
+        var stamped = new AlertSnapshot(snapshot.rule(), snapshot.enabled(), snapshot.status(), snapshot.quality(),
+                snapshot.lastSequence(), snapshot.lastObservedAt(), snapshot.pendingSince(), snapshot.recoverySince(),
+                snapshot.episodeSequence(), episode);
+        var transitions = update.transitions().stream().map(transition -> transition == opened
+                ? new AlertUpdate.Transition(opened.kind(), originalAt, opened.episode(), opened.severity()) : transition).toList();
+        return new AlertUpdate(stamped, transitions, update.ignored());
+    }
+
+    private static AlertStateRecord.Episode withBusinessFields(AlertStateRecord.Episode original, ValidationFaultEvidence validation) {
+        if(original==null||original.businessFields()!=null)return original;
+        var key=original.originalBinding().key();
+        var values=new LinkedHashMap<String,String>();
+        if(BuiltinAlarmTypes.VALIDATION_FAILED.equals(key.typeId())&&validation!=null){
+            var task=validation.task();
+            values.put("pipelineId",task.pipelineId());values.put("taskId",task.taskId());values.put("errorCode",task.errorCode());
+            if(validation.firstRunId()!=null)values.put("runId",validation.firstRunId());
+        }else if(BuiltinAlarmTypes.ENGINE_UNAVAILABLE.equals(key.typeId())&&original.diagnostics().history()!=null){
+            var reason=original.diagnostics().history().first().trace().text();
+            if(!Set.of("out-of-memory","node-session-lost","unexpected-stop").contains(reason))return original;
+            values.put("nodeId",key.resource().id());values.put("reason",reason);
+        }else return original;
+        return new AlertStateRecord.Episode(original.originalBinding(),original.value(),original.policy(),original.diagnostics(),
+                original.summariesHandedOff(),new AlertIntent.BusinessFields(key.typeId(),values));
     }
     private AlertStore.Outcome commit(Optional<AlertStore.Stored<AlertStateRecord.Head>> retained,
             AlertStateRecord.Head before, AlertStateRecord.Head after, AlertUpdate update, AlertSignal signal, Binding binding) {

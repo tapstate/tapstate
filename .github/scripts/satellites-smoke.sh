@@ -205,7 +205,8 @@ export PINNED_WEB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 export PINNED_SKILLS_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 export GH_STUB_LOG="$tmp/requests"
 export GITHUB_OUTPUT="$tmp/outputs"
-export OLDER_RELEASE=true
+export REQUIRE_PINNED_SHA=true
+export RELEASE_IS_LATEST=false
 PATH="$stub:$PATH" bash "$script" branch 0.9.2 --list "$paired" >/dev/null
 contains "Web pin records the chosen head" "web_sha=$PINNED_WEB_SHA" "$(cat "$GITHUB_OUTPUT")"
 contains "Skills pin records its chosen tag commit" "skills_sha=$PINNED_SKILLS_SHA" "$(cat "$GITHUB_OUTPUT")"
@@ -215,6 +216,13 @@ excludes "maintenance pins do not ask for default branches" ".default_branch" "$
 PATH="$stub:$PATH" bash "$script" release 0.9.2 --list "$paired" --notes-url https://example.invalid/notes >/dev/null
 contains "Web old release preserves Latest" "--target $PINNED_WEB_SHA --title v0.9.2 --latest=false" "$(cat "$GH_STUB_LOG")"
 contains "Skills old release preserves Latest" "--target $PINNED_SKILLS_SHA --title v0.9.2 --latest=false" "$(cat "$GH_STUB_LOG")"
+: > "$GH_STUB_LOG"
+RELEASE_IS_LATEST=true PATH="$stub:$PATH" bash "$script" release 0.9.2 --list "$paired" --notes-url https://example.invalid/notes >/dev/null
+contains "Web latest maintenance release promotes Latest" "--target $PINNED_WEB_SHA --title v0.9.2 --latest=true" "$(cat "$GH_STUB_LOG")"
+contains "Skills latest maintenance release promotes Latest" "--target $PINNED_SKILLS_SHA --title v0.9.2 --latest=true" "$(cat "$GH_STUB_LOG")"
+refuses "latest maintenance release still requires the selected SHA" \
+    env RELEASE_IS_LATEST=true PINNED_SKILLS_SHA='' PATH="$stub:$PATH" \
+    bash "$script" release 0.9.2 --list "$paired" --notes-url https://example.invalid/notes
 out="$(GH_STUB_EXISTING=true PATH="$stub:$PATH" bash "$script" release 0.9.2 --list "$paired" --notes-url https://example.invalid/notes)"
 contains "a retry accepts the published tag for the same SHA" "tapstate/tapstate-web  v0.9.2 was already released at the selected SHA" "$out"
 refuses "a retry refuses an existing release with a different SHA" \

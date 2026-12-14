@@ -294,15 +294,16 @@ class SourceKeyMovePreflightTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"true,true,false", "true,false,false", "false,true,false", "true,true,true"})
+    @CsvSource({"false,true,true,false", "false,true,false,false", "false,false,true,false", "false,true,true,true",
+            "true,true,true,false", "true,true,false,false", "true,true,true,true"})
     void aMapCanMoveTheSelectedKeyWhileTheSourceKeyStaysUnchanged(
-            boolean explicitKey, boolean moves, boolean missingOldField) throws Exception {
+            boolean parallel, boolean explicitKey, boolean moves, boolean missingOldField) throws Exception {
         var fixture = new Fixture();
         TRANSFORMS.set(0);
         TRANSFORMED_WRITES.clear();
         INTERVALS_AT_WRITE.clear();
         transformedWrite = new CountDownLatch(2);
-        var position = new ChainPosition(new SourceOrder(1, 7), null);
+        var position = new ChainPosition(new SourceOrder(1, 7), "p7");
         var before = missingOldField ? Map.<String, Object>of("id", 1L, "tenant", "A")
                 : Map.<String, Object>of("id", 1L, "tenant", "A", "order_no", 10L);
         var after = Map.<String, Object>of("id", 1L, "tenant", "A", "order_no", moves ? 11L : -10L);
@@ -326,9 +327,13 @@ class SourceKeyMovePreflightTest {
                 };
             };
         }, element -> new ObservingTargetFactory(false), ref -> List.of(((FromRef.Literal) ref).ref()));
-        var shape = new ExecutionShape(2, Map.of(), Map.of(), Map.of("serve.selected", Map.of(
+        String sink = "serve.selected";
+        var width = new NodeParallelism(sink, 2, NodeParallelism.Origin.EXPLICIT,
+                NodeParallelism.Scope.NATIVE, 2, 1, 2, List.of());
+        var shape = new ExecutionShape(2, parallel ? Map.of(sink, width) : Map.of(), Map.of(), Map.of(sink, Map.of(
                 "orders", new SinkTarget("orders", List.of("tenant", "external_id"), explicitKey))));
-        var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, null, null, shape));
+        var job = first.getJet().newJob(PipelineDagBuilder.build(pipeline, bindings, null,
+                new FrontierBinding(Map.of("input", "orders")), shape));
         try {
             if (missingOldField) {
                 assertThatThrownBy(() -> job.getFuture().get(20, TimeUnit.SECONDS))
@@ -336,7 +341,7 @@ class SourceKeyMovePreflightTest {
                 assertThat(TRANSFORMED_WRITES).isEmpty();
                 assertThat(fixture.pending.get()).isNull();
             } else {
-                assertThat(transformedWrite.await(20, TimeUnit.SECONDS)).isTrue();
+                if (!transformedWrite.await(20, TimeUnit.SECONDS)) job.getFuture().get(1, TimeUnit.SECONDS);
                 assertThat(TRANSFORMED_WRITES).hasSize(2).allSatisfy(row -> {
                     assertThat(row.before()).containsEntry("id", 1L).containsEntry("external_id", 10L);
                     assertThat(row.after()).containsEntry("id", 1L).containsEntry("external_id", moves ? 11L : 10L);

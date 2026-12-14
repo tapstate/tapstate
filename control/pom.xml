@@ -30,7 +30,9 @@
     <module>control-client</module>
     <module>control-core</module>
     <module>rest-api</module>
+    <module>mcp-core</module>
     <module>mcp-server</module>
+    <module>mcp-http</module>
     <module>hosted-mcp</module>
   </modules>
 

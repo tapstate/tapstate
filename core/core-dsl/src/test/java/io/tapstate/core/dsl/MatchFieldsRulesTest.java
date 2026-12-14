@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 class MatchFieldsRulesTest {
@@ -69,10 +70,22 @@ class MatchFieldsRulesTest {
     }
 
     @Test
-    void rejectsExplicitMatchFieldsOnAppendWriters() {
+    void rejectsExplicitMatchFieldsAndCreateMatchIndexOnAppendWriters() {
         assertInvalid(element(WriteMode.APPEND, List.of("order_no"), null), "serve.sync[0].write_mode");
         assertInvalid(element(WriteMode.APPEND, null, Map.of("archive_orders", List.of("order_no"))),
                 "serve.sync[0].write_mode");
+        assertInvalid(new SyncElement("out", "warehouse", WriteMode.APPEND, null, null, null, null,
+                null, null, true), "serve.sync[0].write_mode");
+    }
+
+    @Test
+    void allowsCreateMatchIndexFalseOnAppendAndTrueOnUpsert() {
+        assertThatCode(() -> Workspace.of(workspace(new SyncElement("out", "warehouse", WriteMode.APPEND, null, null, null, null,
+                null, null, false)))).doesNotThrowAnyException();
+        assertThatCode(() -> Workspace.of(workspace(new SyncElement("out", "warehouse", WriteMode.UPSERT, null, null, null, null,
+                List.of("order_no"), null, true)))).doesNotThrowAnyException();
+        assertThatCode(() -> Workspace.of(workspace(new SyncElement("out", "warehouse", null, null, null, null, null,
+                null, null, true)))).doesNotThrowAnyException();
     }
 
     @Test
@@ -99,25 +112,47 @@ class MatchFieldsRulesTest {
     }
 
     @Test
-    void validateOutputAcceptsOnlyIntegerOrStringScalarMatchFields() {
+    void validateOutputClassifiesUniqueVsNonUniqueScalarsAndRejectsAbsentOrContainers() {
         var idField = new NodeModelEvidence.Field(io.tapstate.core.common.TapstateType.INT64,
                 NodeModelEvidence.Nullability.NON_NULL, NodeModelEvidence.Presence.REQUIRED, null);
         var codeField = new NodeModelEvidence.Field(io.tapstate.core.common.TapstateType.STRING,
                 NodeModelEvidence.Nullability.NON_NULL, NodeModelEvidence.Presence.REQUIRED, null);
+        var nullableField = new NodeModelEvidence.Field(io.tapstate.core.common.TapstateType.INT64,
+                NodeModelEvidence.Nullability.MAY_BE_NULL, NodeModelEvidence.Presence.CONDITIONAL, null);
+        var unknownJsField = new NodeModelEvidence.Field(io.tapstate.core.common.TapstateType.UNKNOWN,
+                NodeModelEvidence.Nullability.MAY_BE_NULL, NodeModelEvidence.Presence.CONDITIONAL, null);
         var validIdentity = new NodeModelEvidence.Candidate("src", "orders",
                 new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("id", "code"), true),
                 List.of(), List.of(List.of("id"), List.of("code")), null);
-        var validModel = new NodeModelEvidence(Map.of("id", idField, "code", codeField), List.of(validIdentity), null);
-        MatchFieldsRules.validateOutput("serve.sync[0]", "orders", List.of("id", "code"), validModel);
+        var validModel = new NodeModelEvidence(Map.of(
+                "id", idField,
+                "code", codeField,
+                "customer_id", nullableField,
+                "js_extracted", unknownJsField), List.of(validIdentity), null);
 
+        // Proven unique key returns true.
+        assertThat(MatchFieldsRules.validateOutput("serve.sync[0]", "orders", List.of("id", "code"), validModel))
+                .isTrue();
+        // Partial key, reversed key, nullable field, or JS-derived UNKNOWN scalar returns false (accepted non-unique).
+        assertThat(MatchFieldsRules.validateOutput("serve.sync[0]", "orders", List.of("code"), validModel))
+                .isFalse();
+        assertThat(MatchFieldsRules.validateOutput("serve.sync[0]", "orders", List.of("code", "id"), validModel))
+                .isFalse();
+        assertThat(MatchFieldsRules.validateOutput("serve.sync[0]", "orders", List.of("customer_id"), validModel))
+                .isFalse();
+        assertThat(MatchFieldsRules.validateOutput("serve.sync[0]", "orders", List.of("js_extracted"), validModel))
+                .isFalse();
+
+        // Absent fields are rejected.
         Throwable missing = catchThrowable(() ->
                 MatchFieldsRules.validateOutput("serve.sync[0]", "orders", List.of("absent"), validModel));
         assertThat(missing).isInstanceOfSatisfying(DslException.class, error -> {
             assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
-            assertThat(error.args()).containsEntry("expected", "a required non-null scalar output field with a known type");
+            assertThat(error.args()).containsEntry("expected", "a top-level non-container output field");
         });
 
-        for (var unsupported : List.of(
+        // Other scalar types are accepted as non-unique even when carrying a candidate identity.
+        for (var nonUniqueScalar : List.of(
                 io.tapstate.core.common.TapstateType.BOOLEAN,
                 io.tapstate.core.common.TapstateType.DOUBLE,
                 io.tapstate.core.common.TapstateType.DECIMAL,
@@ -125,19 +160,33 @@ class MatchFieldsRulesTest {
                 io.tapstate.core.common.TapstateType.DATE,
                 io.tapstate.core.common.TapstateType.TIME,
                 io.tapstate.core.common.TapstateType.DATETIME,
-                io.tapstate.core.common.TapstateType.YEAR)) {
-            var field = new NodeModelEvidence.Field(unsupported,
+                io.tapstate.core.common.TapstateType.YEAR,
+                io.tapstate.core.common.TapstateType.UNKNOWN)) {
+            var field = new NodeModelEvidence.Field(nonUniqueScalar,
                     NodeModelEvidence.Nullability.NON_NULL, NodeModelEvidence.Presence.REQUIRED, null);
             var candidate = new NodeModelEvidence.Candidate("src", "orders",
                     new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, List.of("k"), true),
                     List.of(), List.of(List.of("k")), null);
             var model = new NodeModelEvidence(Map.of("k", field), List.of(candidate), null);
+            assertThat(MatchFieldsRules.validateOutput("serve.sync[0]", "orders", List.of("k"), model))
+                    .as("scalar type %s classifies as non-unique", nonUniqueScalar)
+                    .isFalse();
+        }
+
+        // Container types (JSON, MAP, ARRAY) are rejected.
+        for (var container : List.of(
+                io.tapstate.core.common.TapstateType.JSON,
+                io.tapstate.core.common.TapstateType.MAP,
+                io.tapstate.core.common.TapstateType.ARRAY)) {
+            var field = new NodeModelEvidence.Field(container,
+                    NodeModelEvidence.Nullability.NON_NULL, NodeModelEvidence.Presence.REQUIRED, null);
+            var model = new NodeModelEvidence(Map.of("doc", field), List.of(), null);
             Throwable thrown = catchThrowable(() ->
-                    MatchFieldsRules.validateOutput("serve.sync[0]", "orders", List.of("k"), model));
-            assertThat(thrown).as("unsupported scalar type %s", unsupported)
+                    MatchFieldsRules.validateOutput("serve.sync[0]", "orders", List.of("doc"), model));
+            assertThat(thrown).as("container type %s must be rejected", container)
                     .isInstanceOfSatisfying(DslException.class, error -> {
                         assertThat(error.code()).isEqualTo(DslError.ILLEGAL_VALUE);
-                        assertThat(error.args()).containsEntry("expected", "a required non-null integer or string output field");
+                        assertThat(error.args()).containsEntry("expected", "a top-level non-container output field");
                     });
         }
     }

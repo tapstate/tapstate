@@ -42,7 +42,7 @@ public interface ValidationReportAdmission {
     private static io.tapstate.core.common.TapstateException invalid(String field) {
         return new io.tapstate.core.common.TapstateException(ValidationError.INVALID_CONTRACT, java.util.Map.of("field", field), null);
     }
-    enum Reservation { RESERVED, DUPLICATE, MODE_BUSY, CLOSED, STALE }
+    enum Reservation { RESERVED, DUPLICATE, MODE_BUSY, CLOSED, STALE, WINDOW_EXPIRED }
     enum Birth { CREATED, DUPLICATE, CLOSED, STALE }
     enum Closure { CLOSED, ALREADY_CLOSED, STALE }
 

@@ -30,5 +30,9 @@
   "TS0450008": {
     "message": "Two elements of one row expanded `{path}` onto the same key {key}, so the target keeps whichever was written last and the other is lost.",
     "solution": "Give the elements something that differs between them - a field of their own named by element_key, or their position in the list via include_array_index - or stop the source producing two elements with one identity."
+  },
+  "TS0450009": {
+    "message": "A transform exceeded its limit of {limit} rows for one expansion.",
+    "solution": "Reduce the number of rows produced from a single input record."
   }
 }
