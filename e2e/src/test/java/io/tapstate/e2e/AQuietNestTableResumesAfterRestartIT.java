@@ -103,6 +103,11 @@ class AQuietNestTableResumesAfterRestartIT {
                 var master = client.getDatabase(storage.masterDatabase());
                 master.runCommand(new Document("profile", 1).append("filter", new Document("ns",
                         storage.masterDatabase() + "." + VIEW).append("op", new Document("$in", List.of("insert", "update")))));
+                // Independent table readers can resume in either order. Observe the accepted changes
+                // in the private state before checking the corresponding writes in the target.
+                String stateNs = SystemCollections.CACHE_NEST_STATE.on(cache).getNamespace().getFullName();
+                cache.runCommand(new Document("profile", 1).append("filter",
+                        new Document("ns", stateNs).append("op", "update")));
                 control.lifecycle(PIPELINE, LifecycleVerb.RESUME);
                 Await.until("two ordered append outputs and their own confirmations", WAIT,
                         () -> documents.consumerOffset(chain, consumer).getList("ringDoneThrough", Document.class)
@@ -114,9 +119,29 @@ class AQuietNestTableResumesAfterRestartIT {
                         .map(doc -> doc.get("command", Document.class)).into(new java.util.ArrayList<>());
                 var changes = observed.stream().map(row -> row.get("u") instanceof Document u ? u : row)
                         .map(row -> row.get("$set") instanceof Document changeset ? changeset : row).toList();
-                assertThat(changes).hasSize(2).allSatisfy(row -> assertThat(row).containsEntry("note", "edited"));
-                assertThat(changes).extracting(row -> row.getList("items", Document.class).getFirst().getLong("qty"))
-                        .containsExactly(1L, 2L);
+                var orders = cache.getCollection("system.profile").find(new Document("ns", stateNs)
+                                .append("command.u._id.placement.scope.pipelineId", PIPELINE)
+                                .append("command.u.state.kind", "root"))
+                        .sort(new Document("$natural", 1))
+                        .map(entry -> entry.get("command", Document.class).get("u", Document.class)
+                                .get("state", Document.class).get("payload", Document.class))
+                        .map(state -> List.of(state.get("rootOrder", Document.class).getLong("sequence"),
+                                state.getList("nodes", Document.class).getFirst().get("order", Document.class).getLong("sequence")))
+                        .into(new java.util.ArrayList<>());
+                long snapshot = io.tapstate.core.event.SourceOrder.SNAPSHOT_SEQ;
+                assertThat(orders).hasSize(2);
+                assertThat(orders.getFirst()).isIn(List.of(0L, snapshot), List.of(snapshot, 0L));
+                assertThat(orders.getLast()).containsExactly(0L, 0L);
+                assertThat(changes).hasSize(2);
+                for (int index = 0; index < 2; index++) {
+                    var version = orders.get(index);
+                    var change = changes.get(index);
+                    assertThat(change).containsEntry("id", 101L)
+                            .containsEntry("note", version.getFirst() == snapshot ? "original" : "edited");
+                    assertThat(change.getList("items", Document.class)).singleElement()
+                            .satisfies(item -> assertThat(item).containsEntry("id", 42L)
+                                    .containsEntry("qty", version.getLast() == snapshot ? 1L : 2L));
+                }
                 assertThat(initial).hasSize(1);
                 assertThat(target.find().first().getList("items", Document.class).getFirst()).containsEntry("qty", 2L);
             }

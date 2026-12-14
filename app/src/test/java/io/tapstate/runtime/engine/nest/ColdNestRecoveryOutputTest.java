@@ -13,6 +13,7 @@ import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
 import io.tapstate.app.RecoveredNestDocuments;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
@@ -20,6 +21,10 @@ import io.tapstate.core.model.NestRoot;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.runtime.engine.EnvelopeSerializer;
 import io.tapstate.runtime.engine.ReplayFloor;
+import io.tapstate.runtime.srs.SrsItem;
+import io.tapstate.runtime.srs.SrsItemSerializer;
+import io.tapstate.runtime.srs.SrsRingReader;
+import io.tapstate.runtime.srs.SrsRingbuffer;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
@@ -66,6 +71,8 @@ class ColdNestRecoveryOutputTest {
         config.getNetworkConfig().setPort(0).setPortAutoIncrement(false);
         config.getSerializationConfig().addSerializerConfig(new SerializerConfig()
                 .setTypeClass(Envelope.class).setImplementation(new EnvelopeSerializer()));
+        config.getSerializationConfig().addSerializerConfig(new SerializerConfig()
+                .setTypeClass(SrsItem.class).setImplementation(new SrsItemSerializer()));
         member = Hazelcast.newHazelcastInstance(config);
     }
 
@@ -79,6 +86,47 @@ class ColdNestRecoveryOutputTest {
         assertThat(emissions).hasSize(2 + splitPairs);
         assertThat(recoveredEmissions(splitPairs, true)).containsExactlyElementsOf(emissions);
         RecoveredNestDocuments.assertRecovered(member, materialize(emissions));
+    }
+
+    @Test void appendPreservesEveryVersionInTheOrderItsTwoInputsArrive() throws Exception {
+        var line = new Embed("items", Map.of("order_id", "id"), EmbedAs.ARRAY, "items", List.of("id"), null, null, null);
+        var tree = new TransformBody.Nest(null, null, new NestRoot("orders", List.of("id"), "append", null, List.of(line)));
+        var topology = NestTopology.compile("flow", "step", tree, name -> new NestTable(name, List.of("id")));
+        var order = Map.<String, Object>of("id", 101, "note", "original");
+        var edited = Map.<String, Object>of("id", 101, "note", "edited");
+        var one = Map.<String, Object>of("id", 42, "order_id", 101, "qty", 1);
+        var two = Map.<String, Object>of("id", 42, "order_id", 101, "qty", 2);
+        var roots = new SrsRingbuffer(member.getRingbuffer("append.orders"));
+        var children = new SrsRingbuffer(member.getRingbuffer("append.items"));
+        assertThat(roots.append(new SrsItem(null, Op.UPDATE, 1, order, edited, 0, null, 1))).isZero();
+        assertThat(children.append(new SrsItem(null, Op.UPDATE, 1, one, two, 0, null, 1))).isZero();
+
+        for (boolean childFirst : List.of(false, true)) {
+            for (boolean bson : List.of(false, true)) {
+                var store = new Bytes<RootAssembly>(bson);
+                var initial = new RootAssembly();
+                initial.applyRoot(order, SourceOrder.snapshotRow(1));
+                initial.applyElement(new ElementRef(List.of("items"), null, List.of(42), null), one,
+                        SourceOrder.snapshotRow(1), Map.of());
+                store.save(List.of(101), initial);
+                var out = new TestOutbox(4);
+                var assembler = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "out");
+                assembler.init(out, new TestProcessorContext());
+                for (boolean isChild : List.of(childFirst, !childFirst)) {
+                    var reader = new SrsRingReader(isChild ? children : roots, 0);
+                    var rows = new ArrayList<Envelope>();
+                    assertThat(reader.fill((event, seq) -> rows.add(Envelope.update(event.ts(), isChild ? "items" : "orders",
+                            event.before(), event.after(), null).withOrder(new SourceOrder(event.epoch(), seq))), 1)).isOne();
+                    feed(assembler, isChild ? 1 : 0, rows.getFirst());
+                }
+                var documents = out.queue(0).stream().map(Envelope.class::cast).map(Envelope::after).toList();
+                var first = childFirst
+                        ? Map.of("id", 101, "note", "original", "items", List.of(two))
+                        : Map.of("id", 101, "note", "edited", "items", List.of(one));
+                assertThat(documents).as("child first %s, BSON %s", childFirst, bson)
+                        .containsExactly(first, Map.of("id", 101, "note", "edited", "items", List.of(two)));
+            }
+        }
     }
 
     @Test void coldResolverRetainsWaitingOrderAndTheExactUnconfirmedRelease() {
