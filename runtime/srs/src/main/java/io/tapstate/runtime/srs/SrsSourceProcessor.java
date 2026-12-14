@@ -208,7 +208,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     }
 
     private void initialize(Context context) {
-        this.timer = StageTimer.forSource(context);
+        this.timer = StageTimer.of(stage(), context).withSourceObservation(context);
         this.arrivals = SourceArrivals.of(context);
         // Take what the capture side has already buffered for this ring before opening the ring reader, so
         // the source emits every snapshot row (op r, no source position) ahead of the first cdc change -- the

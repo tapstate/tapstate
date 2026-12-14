@@ -80,10 +80,10 @@ public final class StageTimer {
     }
 
     /** Bind source-only measurements before the processor publishes its timer to the metrics reader. */
-    public static StageTimer forSource(Processor.Context context) {
-        var timer = of(Stage.SOURCE, context);
-        if (context != null) timer.sourceObservation = NodeFlowObservation.forSource(context);
-        return timer;
+    public StageTimer withSourceObservation(Processor.Context context) {
+        if (stage != Stage.SOURCE) throw new IllegalStateException("Expected a source stage");
+        if (context != null) sourceObservation = NodeFlowObservation.forSource(context);
+        return this;
     }
 
     public long beginSourceRead() {
