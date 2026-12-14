@@ -1,5 +1,7 @@
 package io.tapstate.e2e;
 
+import io.tapstate.testsupport.ConfigurationKeyWriteAudit;
+
 import com.mongodb.ReadConcern;
 import com.mongodb.ReadPreference;
 import com.mongodb.WriteConcern;
@@ -105,13 +107,165 @@ class SourceConfigKeyringClusterIT {
     }
 
     @Test
+    void childAttemptsRemainVisibleAfterRejectionAndRollback() throws Exception {
+        try (var mongo = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))) {
+            mongo.start();
+            String db = "attempt_control";
+            try (var client = MongoClients.create(mongo.getReplicaSetUrl(db))) {
+                var database = client.getDatabase(db);
+                database.getCollection("cluster_keys").insertOne(new Document("_id", "cluster")
+                        .append("keyId", "control").append("sourceWriteFence", 0L));
+                database.getCollection("configuration_version").insertOne(new Document("_id", "configuration")
+                        .append("revision", 1L).append("alertWriteFence", 0L));
+                try (var audit = new ConfigurationKeyWriteAudit(database)) {
+                    var log = java.nio.file.Files.createTempFile("key-attempt-", ".log");
+                    var child = new ProcessBuilder(java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                            ProcessKeyAttempts.BEFORE_BOOT, "-cp", System.getProperty("surefire.test.class.path",
+                            System.getProperty("java.class.path")), WriteControl.class.getName(), mongo.getReplicaSetUrl(db), db)
+                            .redirectErrorStream(true).redirectOutput(log.toFile()).start();
+                    try (var attempts = ProcessKeyAttempts.control(db, child, log)) {
+                        assertThat(child.waitFor(45, TimeUnit.SECONDS)).isTrue();
+                        assertThat(child.exitValue()).isZero();
+                        audit.verify("no-committed-control-writes");
+                    } finally {
+                        if (child.isAlive()) child.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
+                        java.nio.file.Files.deleteIfExists(log);
+                    }
+                }
+            }
+        }
+    }
+
+    public static final class WriteControl {
+        public static void main(String[] args) throws Exception {
+            var settings = com.mongodb.MongoClientSettings.builder().applyConnectionString(new com.mongodb.ConnectionString(args[0]))
+                    .addCommandListener(new com.mongodb.event.CommandListener() {}).build();
+            try (var client = MongoClients.create(settings)) {
+                var keys = client.getDatabase(args[1]).getCollection("cluster_keys");
+                var filter = new Document("_id", "cluster");
+                CompletableFuture.runAsync(() -> {
+                    var meta = client.getDatabase(args[1]).getCollection("system_meta");
+                    var id = new Document("kind", "source-config-keyring-node").append("clusterId", "control").append("nodeId", "a");
+                    var ack = new Document("_id", id);
+                    assertThat(meta.find(new Document("_id", new Document("kind", "unrelated"))).first()).isNull();
+                    // A failed ownership or epoch check can end an ACK before it touches the node row.
+                    var claims = client.getDatabase(args[1] + "_cache").getCollection("workload_claims");
+                    assertThat(claims.findOneAndUpdate(new Document("_id", "missing"),
+                            new Document("$inc", new Document("sourceConfigAckFence", 1L)))).isNull();
+                    assertThat(meta.updateOne(new Document("_id", "source-config-keyring").append("epoch", 1L),
+                            new Document("$inc", new Document("nodeAckFence", 1L))).getMatchedCount()).isZero();
+                    assertThat(meta.find(ack).first()).isNull();
+                    meta.insertOne(new Document(ack).append("bootId", "original"));
+                    assertThatThrownBy(() -> meta.updateOne(ack, new Document("$inc", new Document("bootId", 1L))))
+                            .isInstanceOfSatisfying(com.mongodb.MongoException.class, failure -> assertThat(failure.getCode()).isEqualTo(14));
+                    try (var session = client.startSession()) {
+                        session.startTransaction();
+                        var eligible = new Document("$and", List.of(ack, new Document("bootId", "original")));
+                        assertThat(meta.findOneAndUpdate(session, eligible, List.of(new Document("$set",
+                                new Document("bootId", "rolled-back")))) != null).isTrue();
+                        session.abortTransaction();
+                    }
+                    assertThat(meta.deleteOne(new Document(ack).append("bootId", "original")).getDeletedCount()).isOne();
+                    assertThat(meta.countDocuments()).isZero();
+                    assertThat(client.getDatabase(args[1] + "_cache").getCollection("system_meta").find(ack).first()).isNull();
+                    for (boolean modify : List.of(false, true)) {
+                        var invalid = new Document("$inc", new Document("keyId", 1L));
+                        assertThatThrownBy(() -> {
+                            if (modify) keys.findOneAndUpdate(filter, invalid);
+                            else keys.updateOne(filter, invalid);
+                        }).isInstanceOfSatisfying(com.mongodb.MongoException.class, e -> assertThat(e.getCode()).isEqualTo(14));
+                        try (var session = client.startSession()) {
+                            session.startTransaction();
+                            var increment = new Document("$inc", new Document("sourceWriteFence", 1L));
+                            if (modify) assertThat(keys.findOneAndUpdate(session, filter, increment) != null).isTrue();
+                            else assertThat(keys.updateOne(session, filter, increment).getModifiedCount()).isOne();
+                            session.abortTransaction();
+                        }
+                    }
+                }).get(25, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
+    void committedKeyAuditAllowsAlertTrafficAndStillRejectsAnUnrelatedWrite() {
+        try (var mongo = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))) {
+            mongo.start();
+            try (var client = MongoClients.create(mongo.getReplicaSetUrl("audit_control"))) {
+                var database = client.getDatabase("audit_control");
+                database.getCollection("cluster_keys").insertOne(new Document("_id", "cluster")
+                        .append("keyId", "audit-key").append("material", "unchanged").append("sourceWriteFence", 0L));
+                database.createCollection("alert_instances");
+                database.getCollection("configuration_version").insertOne(new Document("_id", "configuration")
+                        .append("revision", 1L).append("alertWriteFence", 0L));
+                try (var audit = new ConfigurationKeyWriteAudit(database); var session = client.startSession()) {
+                    session.withTransaction(() -> {
+                        database.getCollection("cluster_keys").updateOne(session, new Document("_id", "cluster"),
+                                new Document("$inc", new Document("sourceWriteFence", 1L)));
+                        database.getCollection("configuration_version").updateOne(session, new Document("_id", "configuration"),
+                                new Document("$inc", new Document("alertWriteFence", 1L)));
+                        database.getCollection("alert_instances").insertOne(session, new Document("_id", "permitted"));
+                        return null;
+                    });
+                    audit.verify("permitted-alert-control");
+                }
+                try (var audit = new ConfigurationKeyWriteAudit(database); var session = client.startSession()) {
+                    session.withTransaction(() -> {
+                        database.getCollection("cluster_keys").updateOne(session, new Document("_id", "cluster"),
+                                new Document("$inc", new Document("sourceWriteFence", 1L)));
+                        database.getCollection("configuration_version").updateOne(session, new Document("_id", "configuration"),
+                                new Document("$inc", new Document("alertWriteFence", 1L)));
+                        return null;
+                    });
+                    audit.verify("maintenance-without-row-change");
+                    session.withTransaction(() -> {
+                        database.getCollection("alert_instances").insertOne(session, new Document("_id", "unrelated"));
+                        database.getCollection("cluster_keys").findOneAndUpdate(session, new Document("_id", "cluster"),
+                                new Document("$inc", new Document("sourceWriteFence", 1L)));
+                        return null;
+                    });
+                    assertThatThrownBy(() -> audit.verify("unrelated-write-control"))
+                            .isInstanceOf(AssertionError.class).hasMessageContaining("advances the alert fence");
+                }
+                try (var audit = new ConfigurationKeyWriteAudit(database); var session = client.startSession()) {
+                    for (long delta : new long[] {-1L, 1L}) {
+                        session.withTransaction(() -> {
+                            database.getCollection("cluster_keys").updateOne(session, new Document("_id", "cluster"),
+                                    new Document("$inc", new Document("sourceWriteFence", delta)));
+                            database.getCollection("alert_instances").insertOne(session, new Document("_id", "rewind-" + delta));
+                            return null;
+                        });
+                    }
+                    assertThatThrownBy(() -> audit.verify("rewind-and-restore-control"))
+                            .isInstanceOf(AssertionError.class).hasMessageContaining("exactly one");
+                }
+                try (var audit = new ConfigurationKeyWriteAudit(database)) {
+                    database.getCollection("cluster_keys").updateOne(new Document("_id", "cluster"),
+                            new Document("$set", new Document("unexpectedField", "changed")));
+                    assertThatThrownBy(() -> audit.verify("unknown-field-control"))
+                            .isInstanceOf(AssertionError.class).hasMessageContaining("unknown fields");
+                }
+            }
+        }
+    }
+
+    // A failed disarm or count check must not mask the original renewal failure.
+    private record KeyRuleWindow(MongoDatabase admin, long before, long expected) implements AutoCloseable {
+        @Override public void close() {
+            long after = admin.runCommand(new Document("configureFailPoint", "failCommand")
+                    .append("mode", "off")).get("count", Number.class).longValue();
+            assertThat(after - before).as("configuration-key rule hits during renewal or control").isEqualTo(expected);
+        }
+    }
+
+    @Test
     void cacheRenewalDoesNotWriteTheConfigurationKeyAfterAdmission() {
         try (MongoDBContainer mongo = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
                 .withCommand("--replSet", "docker-rs", "--bind_ip_all", "--setParameter", "enableTestCommands=1")) {
             mongo.start();
             try (PreparedNativeStore storage = PreparedNativeStore.createOn(mongo);
                     MongoClient raw = MongoClients.create(storage.configurationUri());
-                    TwoMemberCluster cluster = TwoMemberCluster.startPrepared(storage, LEASE)) {
+                    TwoMemberCluster cluster = TwoMemberCluster.startObserved(storage, LEASE)) {
                 var configuration = metadataDatabase(raw, storage.configurationDatabase());
                 var cache = metadataDatabase(raw, storage.cacheDatabase());
                 assertThat(cluster.awaitBothMembers()).containsExactlyInAnyOrder(TwoMemberCluster.NODE_A, TwoMemberCluster.NODE_B);
@@ -127,54 +281,51 @@ class SourceConfigKeyringClusterIT {
                 cluster.second().awaitInitialAlertMaintenance();
                 Resource readable = source("survives_key_conflict", "key-conflict-whole-config-sentinel");
                 cluster.first().apply(Map.of("key.tap.yml", WRITER.write(readable)));
-                Document originalKey = nativeKey(configuration);
-                Document owner = nativeLiveClaim(cache, storage.clusterId(), TwoMemberCluster.NODE_A);
-                assertThat(owner).isNotNull();
-                var admin = raw.getDatabase("admin");
-                String application = MongoConnection.processTag(owner.getString("ownerBootId"));
-                Document rule = new Document("failCommands", List.of("update"))
-                        .append("namespace", storage.configurationDatabase() + "." + SystemCollections.CLUSTER_KEYS.collectionName())
-                        .append("appName", application).append("errorCode", 112);
-                long entered = admin.runCommand(new Document("configureFailPoint", "failCommand")
-                        .append("mode", "alwaysOn").append("data", rule)).get("count", Number.class).longValue();
-                try {
-                    Await.until("the original cache lease to renew without a configuration-key write", WAIT, () -> {
+                try (var attempts = ProcessKeyAttempts.watch(configuration.getName(), cache.getName(),
+                        cluster.processCarrying(TwoMemberCluster.NODE_A), cluster.processCarrying(TwoMemberCluster.NODE_B));
+                     var keyAudit = new ConfigurationKeyWriteAudit(configuration)) {
+                    Document originalKey = nativeKey(configuration);
+                    Document owner = nativeLiveClaim(cache, storage.clusterId(), TwoMemberCluster.NODE_A);
+                    assertThat(owner).isNotNull();
+                    var admin = raw.getDatabase("admin");
+                    String application = MongoConnection.processTag(owner.getString("ownerBootId"));
+                    Document rule = new Document("failCommands", List.of("update"))
+                            .append("namespace", storage.configurationDatabase() + "." + SystemCollections.CLUSTER_KEYS.collectionName())
+                            .append("appName", application).append("errorCode", 112);
+                    long entered = admin.runCommand(new Document("configureFailPoint", "failCommand")
+                            .append("mode", "alwaysOn").append("data", rule)).get("count", Number.class).longValue();
+                    try (var ruleWindow = new KeyRuleWindow(admin, entered, 0)) {
+                        Await.until("the original cache lease to renew without a configuration-key write", WAIT, () -> {
+                            var renewed = nativeLiveClaim(cache, storage.clusterId(), TwoMemberCluster.NODE_A);
+                            return renewed != null && renewed.getDate("leaseUntil").after(owner.getDate("leaseUntil"));
+                        }, () -> "the original cache lease has not advanced");
+                        var firstRenewal = nativeLiveClaim(cache, storage.clusterId(), TwoMemberCluster.NODE_A);
+                        Await.until("a complete subsequent renewal under the armed configuration rule", WAIT, () -> {
+                            var next = nativeLiveClaim(cache, storage.clusterId(), TwoMemberCluster.NODE_A);
+                            return next != null && next.getDate("leaseUntil").after(firstRenewal.getDate("leaseUntil"));
+                        }, () -> "the next original cache lease has not advanced");
+                        storage.awaitBusiness(cluster.first());
                         var renewed = nativeLiveClaim(cache, storage.clusterId(), TwoMemberCluster.NODE_A);
-                        return renewed != null && renewed.getDate("leaseUntil").after(owner.getDate("leaseUntil"));
-                    }, () -> "the original cache lease has not advanced");
-                    var firstRenewal = nativeLiveClaim(cache, storage.clusterId(), TwoMemberCluster.NODE_A);
-                    Await.until("a complete subsequent renewal under the armed configuration rule", WAIT, () -> {
-                        var next = nativeLiveClaim(cache, storage.clusterId(), TwoMemberCluster.NODE_A);
-                        return next != null && next.getDate("leaseUntil").after(firstRenewal.getDate("leaseUntil"));
-                    }, () -> "the next original cache lease has not advanced");
-                    storage.awaitBusiness(cluster.first());
-                    var renewed = nativeLiveClaim(cache, storage.clusterId(), TwoMemberCluster.NODE_A);
-                    assertThat(renewed.getString("ownerBootId")).isEqualTo(owner.getString("ownerBootId"));
-                    assertThat(renewed.get("claimGeneration")).isEqualTo(owner.get("claimGeneration"));
-                    assertThat(nativeKey(configuration)).isEqualTo(originalKey);
-                    assertThat(cluster.processCarrying(TwoMemberCluster.NODE_A).isAlive()).isTrue();
-                } finally {
-                    long finished = admin.runCommand(new Document("configureFailPoint", "failCommand")
-                            .append("mode", "off")).get("count", Number.class).longValue();
-                    assertThat(finished - entered).as("ordinary renewal made no configuration-key write").isZero();
+                        assertThat(renewed.getString("ownerBootId")).isEqualTo(owner.getString("ownerBootId"));
+                        assertThat(renewed.get("claimGeneration")).isEqualTo(owner.get("claimGeneration"));
+                        keyAudit.verify("continuous-renewal");
+                        assertThat(cluster.processCarrying(TwoMemberCluster.NODE_A).isAlive()).isTrue();
+                    }
+                    // Positive control: the exact namespace/application rule does reject a real key write.
+                    long probeCount = admin.runCommand(new Document("configureFailPoint", "failCommand")
+                            .append("mode", new Document("times", 1)).append("data", rule)).get("count", Number.class).longValue();
+                    try (var probeWindow = new KeyRuleWindow(admin, probeCount, 1);
+                         var probe = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                            .applyConnectionString(new com.mongodb.ConnectionString(storage.configurationUri()))
+                            .applicationName(application).retryWrites(false).build())) {
+                        assertThatThrownBy(() -> SystemCollections.CLUSTER_KEYS.on(probe.getDatabase(storage.configurationDatabase()))
+                                .updateOne(new Document("_id", "cluster"), new Document("$inc", new Document("sourceWriteFence", 0L))))
+                                .isInstanceOfSatisfying(com.mongodb.MongoException.class, failure -> assertThat(failure.getCode()).isEqualTo(112));
+                    }
+                    keyAudit.verify("continuous-renewal-final");
+                    assertNativeSource(storage, configuration, cluster.second(), readable, originalKey.getString("keyId"));
+                    assertNoNativeAcknowledgements(configuration, cache);
                 }
-                // Positive control: the exact namespace/application rule does reject a real key write.
-                long probeCount = admin.runCommand(new Document("configureFailPoint", "failCommand")
-                        .append("mode", new Document("times", 1)).append("data", rule)).get("count", Number.class).longValue();
-                try (var probe = MongoClients.create(com.mongodb.MongoClientSettings.builder()
-                        .applyConnectionString(new com.mongodb.ConnectionString(storage.configurationUri()))
-                        .applicationName(application).retryWrites(false).build())) {
-                    assertThatThrownBy(() -> SystemCollections.CLUSTER_KEYS.on(probe.getDatabase(storage.configurationDatabase()))
-                            .updateOne(new Document("_id", "cluster"), new Document("$inc", new Document("sourceWriteFence", 0L))))
-                            .isInstanceOfSatisfying(com.mongodb.MongoException.class, failure -> assertThat(failure.getCode()).isEqualTo(112));
-                } finally {
-                    long finished = admin.runCommand(new Document("configureFailPoint", "failCommand")
-                            .append("mode", "off")).get("count", Number.class).longValue();
-                    assertThat(finished - probeCount).isEqualTo(1);
-                }
-                assertThat(nativeKey(configuration)).isEqualTo(originalKey);
-                assertNativeSource(storage, configuration, cluster.second(), readable, originalKey.getString("keyId"));
-                assertNoNativeAcknowledgements(configuration, cache);
             }
         }
     }
