@@ -39,6 +39,7 @@ class NativeValidationReportHistoryIT {
                     owner = ValidationClaims.owner("flow", next);
                 }
                 var run = ended(f, access, owner, f.task, 2, i, spec);
+                assertThat(access.settledManualHistory(node, saved, spec)).isFalse();
                 assertThat(access.settledFullHistory(node, saved, spec)).isFalse();
                 NativeValidationReportHistory.reconcile(access, node, saved, Clock.systemUTC(),
                         unused -> { throw new AssertionError("Premature expiry"); });
@@ -53,6 +54,12 @@ class NativeValidationReportHistoryIT {
                     finally { listener.remove(); }
                     assertThat(commands).contains("find", "commitTransaction").doesNotContain("abortTransaction");
                     counts.add(commands.size());
+                    commands.clear();
+                    listener.set(commands::add);
+                    try { assertThat(access.settledManualHistory(node, saved, spec)).isTrue(); }
+                    finally { listener.remove(); }
+                    assertThat(commands).contains("find", "commitTransaction").doesNotContain("abortTransaction");
+                    assertThat(commands.size()).isLessThan(counts.getLast());
                 }
                 assertThat(access.history().terminal(node, run)).isPresent();
             }
@@ -62,9 +69,48 @@ class NativeValidationReportHistoryIT {
             var filter = new Document("_id.runId", "original-3");
             var change = new Document("$inc", new Document("terminalMetadata.countingGeneration", 1L));
             assertThat(reports.updateOne(filter, change).getModifiedCount()).isOne();
+            assertThat(access.settledManualHistory(node, saved, spec)).isFalse();
             assertThat(access.settledFullHistory(node, saved, spec)).isFalse();
             assertThatThrownBy(() -> NativeValidationReportHistory.reconcile(access, node, saved,
                     Clock.systemUTC(), ignored -> {})).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        }
+    }
+
+    @Test void reducingRetentionRejectsTheOldProofAndReconcilesBothDomains() {
+        try (var f = new NativeValidationOwnerReservationsIT.Fixture()) {
+            var settings = ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000);
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 1, f.comparison, settings, UUID.randomUUID())))
+                    .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var saved = f.tasks.read("flow", "task").orElseThrow();
+            var spec = new ValidationRunSpec(f.comparison, ValidationMode.FULL, ValidationMethod.FULL_COLUMN);
+            var node = WorkloadClaimFence.from(f.node);
+            var request = new ValidationOwnerRouter.Request("flow", "task", f.task.generation(), 2, 1, "FULL",
+                    UUID.randomUUID(), UUID.randomUUID().toString());
+            var owner = f.owners.reserveManualRows(request).owner();
+            var access = f.configuration.loadValidationAccess("flow", f.scope, f.cache, () -> {});
+            var first = ended(f, access, owner, f.task, 2, 1, spec);
+            var claim = access.claims().acquireValidationExecution(ValidationClaims.key("cluster", "flow"),
+                    f.node.owner(), 1, Duration.ofMinutes(5)).orElseThrow();
+            var current = ValidationClaims.owner("flow", claim);
+            var second = ended(f, access, current, f.task, 2, 2, spec);
+            var control = access.control();
+            java.util.function.Consumer<ValidationControlStore.Status> expire =
+                    known -> control.expire(new ValidationControlStore.Expiration(current, known));
+            NativeValidationReportHistory.reconcile(access, node, saved, Clock.systemUTC(), expire);
+            assertThat(access.settledManualHistory(node, saved, spec)).isTrue();
+            var reduced = new ValidationTaskStore.Settings(new ValidationTaskStore.Full(
+                    ValidationMethod.FULL_COLUMN, 1, null, false, 1), settings.incremental());
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 2, f.comparison, reduced, UUID.randomUUID())))
+                    .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            assertThat(access.settledManualHistory(node, saved, spec)).isFalse();
+            var latest = f.tasks.read("flow", "task").orElseThrow();
+            assertThat(access.settledManualHistory(node, latest, spec)).isFalse();
+            NativeValidationReportHistory.reconcile(access, node, latest, Clock.systemUTC(), expire);
+            assertThat(access.history().expired(node, first)).isTrue();
+            assertThat(access.history().terminal(node, second)).isPresent();
+            assertThat(access.reports().history("flow", "task", ValidationMode.FULL, new ValidationReports.Paging(0, 10))
+                    .items()).singleElement().satisfies(kept -> assertThat(kept.reference().runId()).isEqualTo("original-2"));
+            assertThat(access.settledManualHistory(node, latest, spec)).isTrue();
         }
     }
 

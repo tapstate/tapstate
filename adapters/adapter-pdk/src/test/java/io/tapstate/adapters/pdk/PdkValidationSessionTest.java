@@ -266,6 +266,105 @@ import java.util.concurrent.TimeoutException;
         assertThat(probe.queries).hasValue(0); assertThat(probe.stops.get()).isGreaterThanOrEqualTo(1);
     }
 
+    private PdkValidationReads.PreparedScan direct(Probe probe, ExecutorService io) throws Exception {
+        return new PdkValidationReads.PreparedScan(
+                new io.tapstate.spi.store.ConnectionConfig("input", "fixture", probe.settings()),
+                hashedArtifact(), "c".repeat(64), "records", List.of("id"), PdkValidationReads.ModelScope.STRUCTURAL,
+                () -> {}, io, decodeIo, 2, LIMITS);
+    }
+
+    @Test @org.junit.jupiter.api.Timeout(15)
+    void bothScansDiscoverBeforeDemandAndQueryUsingTheirOwnOriginalSession() throws Exception {
+        var source = new Probe("left", "filtered-rows");
+        var target = new Probe("right", "filtered-rows");
+        var keys = List.of(new ValidationKeyBinding.Component(List.of("id"), ValidationKey.Kind.EXACT_NUMBER,
+                java.util.Set.of("exact-number")));
+        try (var io = Executors.newFixedThreadPool(2); var left = direct(source, io); var right = direct(target, io)) {
+            left.discover();
+            right.discover();
+            assertThat(right.metadata().binding()).isEqualTo(left.metadata().binding());
+            left.confirm(keys);
+            right.confirm(keys);
+            assertThat(source.queries).hasValue(0);
+            assertThat(target.queries).hasValue(0);
+            for (var scan : List.of(left, right)) {
+                int count = 0;
+                while (true) {
+                    var item = scan.next();
+                    if (item.isEmpty()) break;
+                    try (var row = item.orElseThrow()) {
+                        assertThat(row.values().fields()).containsKey("id");
+                        count++;
+                    }
+                }
+                assertThat(count).isEqualTo(4);
+                if (scan == left) assertThat(target.queries).hasValue(0);
+            }
+        }
+        for (var probe : List.of(source, target)) {
+            assertThat(probe.inits).hasValue(1);
+            assertThat(probe.discoveries).hasValue(1);
+            assertThat(probe.queries).hasValue(1);
+            assertThat(probe.stops.get()).isPositive();
+        }
+    }
+
+    @Test @org.junit.jupiter.api.Timeout(15)
+    void rejectedPeerKeyLeavesPreparedSourceUnreadAndBothSessionsReleasable() throws Exception {
+        var source = new Probe("left", "normal");
+        var target = new Probe("right", "normal");
+        try (var io = Executors.newFixedThreadPool(2); var left = direct(source, io); var right = direct(target, io)) {
+            left.discover();
+            right.discover();
+            left.metadata();
+            right.metadata();
+            left.confirm(List.of(new ValidationKeyBinding.Component(List.of("id"), ValidationKey.Kind.EXACT_NUMBER,
+                    java.util.Set.of("exact-number"))));
+            assertThatThrownBy(() -> right.confirm(List.of(new ValidationKeyBinding.Component(
+                    List.of("id"), ValidationKey.Kind.TEXT, java.util.Set.of("object-id")))))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED));
+            for (var scan : List.of(left, right)) {
+                scan.close();
+                scan.workersExited().handle((unused, failure) -> true).toCompletableFuture().get(3, TimeUnit.SECONDS);
+                scan.rowsReleased().toCompletableFuture().get(3, TimeUnit.SECONDS);
+                scan.cleanupCompleted().toCompletableFuture().get(3, TimeUnit.SECONDS);
+            }
+        }
+        assertThat(source.queries).hasValue(0);
+        assertThat(target.queries).hasValue(0);
+    }
+
+    @Test @org.junit.jupiter.api.Timeout(15)
+    void closingDuringKeyAdmissionReleasesTheWorkerWithoutDemand() throws Exception {
+        var probe = new Probe("waiting", "normal");
+        try (var io = Executors.newSingleThreadExecutor(); var scan = direct(probe, io)) {
+            scan.discover();
+            scan.metadata();
+            scan.close();
+            scan.workersExited().handle((ignored, failure) -> true).toCompletableFuture().get(3, TimeUnit.SECONDS);
+            scan.rowsReleased().toCompletableFuture().get(3, TimeUnit.SECONDS);
+            scan.cleanupCompleted().toCompletableFuture().get(3, TimeUnit.SECONDS);
+            assertThat(probe.queries).hasValue(0);
+            assertThat(probe.stops.get()).isPositive();
+        }
+    }
+
+    @Test @org.junit.jupiter.api.Timeout(15)
+    void rejectedDiscoveryNeverInitializesOrLeaksAReader() throws Exception {
+        var probe = new Probe("rejected", "normal");
+        try (var io = Executors.newSingleThreadExecutor(); var scan = direct(probe, io)) {
+            io.shutdown();
+            assertThatThrownBy(scan::discover).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(ValidationError.READ_FAILED));
+            scan.close();
+            scan.workersExited().toCompletableFuture().get(3, TimeUnit.SECONDS);
+            scan.rowsReleased().toCompletableFuture().get(3, TimeUnit.SECONDS);
+            scan.cleanupCompleted().toCompletableFuture().get(3, TimeUnit.SECONDS);
+            assertThat(probe.inits).hasValue(0);
+            assertThat(probe.queries).hasValue(0);
+        }
+    }
+
     @Test void aSavedModelMismatchIsRejectedBeforeAnyBusinessQuery() throws Exception {
         var probe = new Probe("changed", "normal");
         var connection = new io.tapstate.spi.store.ConnectionConfig("input", "fixture", probe.settings());

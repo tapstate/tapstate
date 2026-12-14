@@ -184,7 +184,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         }catch(RuntimeException bad){throw unreadable("observation-metadata");}
         return value;
     }
-    boolean matchesSettledFull(Retention command, ValidationRunSpec spec) {
+    boolean matchesSettledFull(Retention command, ValidationRunSpec spec, boolean retainSettled) {
         admission.requirePipeline(command.task().pipelineId());
         var expected = MongoValidationTaskCodec.run(spec);
         return admission.transaction(session -> {
@@ -209,7 +209,18 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                             || number(terminal(row), "countingGeneration") != known.run().countingGeneration()) return false;
                 }
             }
-            return remaining.isEmpty();
+            if (!remaining.isEmpty()) return false;
+            if (retainSettled) {
+                // All originals are closed, exact, and within the current retention bound.
+                // Keep the authoring fence in this snapshot. Any removal needs normal reconciliation.
+                var current = admission.retentionTask(session, command.task());
+                if (current == null || !spec.task().equals(current.comparison())
+                        || current.settings().full().method() != spec.method()
+                        || current.settings().full().historyLimit() != command.keep()
+                        || command.pending().size() > command.keep()) return false;
+                admission.fenceRetention(session);
+            }
+            return true;
         });
     }
 

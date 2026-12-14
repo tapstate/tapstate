@@ -75,7 +75,10 @@ final class PdkValidationSession {
 
     /** Empty projection reads the complete row; a nonempty projection lists literal physical fields. */
     record Scan(String table, List<String> ascendingKeys, List<String> projection, int batchSize,
-                boolean completeModel) implements Request {
+                boolean completeModel, boolean bindAfterDiscovery) implements Request {
+        Scan(String table, List<String> ascendingKeys, List<String> projection, int batchSize, boolean completeModel) {
+            this(table, ascendingKeys, projection, batchSize, completeModel, false);
+        }
         Scan(String table, List<String> ascendingKeys, List<String> projection, int batchSize) {
             this(table, ascendingKeys, projection, batchSize, false);
         }
@@ -314,6 +317,8 @@ final class PdkValidationSession {
                 var codecs = new PdkValidationCodecs(connectorId, codecBinding, opened.codecs(),
                         PdkBsonDecimal.usesBsonModel(artifact.className()));
                 var admittedDecoder = Objects.requireNonNull(admission.prepare(model, codecs), "admitted decoder");
+                if (scan instanceof Scan direct && direct.bindAfterDiscovery()
+                        && !model.getNameFieldMap().keySet().containsAll(scan.ascendingKeys())) throw protocol();
                 decoder = raw -> {
                     ValidationValues.Row decoded = admittedDecoder.decode(raw);
                     if (scan instanceof Lookup lookup) {
@@ -499,7 +504,8 @@ final class PdkValidationSession {
                             Map.of("node", connectorId, "field", field, "rule", "key-field-missing"), null);
             }
         }
-        if (!model.getNameFieldMap().keySet().containsAll(scan.ascendingKeys())
+        // Direct full scans resolve missing key fields against the paired models before query admission.
+        if (!(scan instanceof Scan direct && direct.bindAfterDiscovery()) && !model.getNameFieldMap().keySet().containsAll(scan.ascendingKeys())
                 || !model.getNameFieldMap().keySet().containsAll(scan.matchFields())
                 || !model.getNameFieldMap().keySet().containsAll(scan.projection())) throw protocol();
         if (!scan.projection().isEmpty() && !(scan instanceof Scan request && request.completeModel())) {

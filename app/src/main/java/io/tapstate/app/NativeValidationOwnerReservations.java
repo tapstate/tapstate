@@ -185,7 +185,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 operation = new Reservation(local, request);operation.previous=handoff==null?null:handoff.receipt();operation.blocked=handoff==null?Set.of():handoff.blocked();local.operations.put(key, operation);
                 operation.preparing = true;
                 // The coordinator read the exact task revision. The retained input read below still verifies the method.
-                int frames = manualCount ? 1 : retainedFrames(request);
+                int frames = manualCount ? 1 : manualRows ? 2 : retainedFrames(request);
                 Owner borrowed=null;long borrowedGeneration=0;
                 if(frames==2&&local.owner!=null&&!local.owner.retired.get()&&local.owner.lease.authorized()){
                     var current=local.owner;
@@ -199,7 +199,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 var task = task(request);
                 Runnable active = NativeValidationOwnerReservations.this::requireActive;
                 var definitions = manualCount ? null : configuration.validationTasks(active);
-                if (manualCount) {
+                if (manualCount || manualRows) {
                     var inputs = configuration.boundValidationInputs(task, request.configurationRevision(), active);
                     if (inputs.isEmpty()) return operation.reject();
                     var boundInputs = inputs.orElseThrow();
@@ -216,6 +216,9 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 operation.spec = new ValidationRunSpec(saved.comparison(), ValidationMode.valueOf(request.mode()),
                         request.mode().equals("FULL") ? saved.settings().full().method() : ValidationMethod.FULL_COLUMN);
                 if(needsQuota(operation.spec)!=(operation.quotaMetadata!=null))return operation.reject();
+                if (manualRows && (operation.spec.mode() != ValidationMode.FULL
+                        || operation.spec.method() != ValidationMethod.FULL_COLUMN || operation.spec.task().hasOperatorBindings()))
+                    return operation.reject();
                 var selected = saved.mode(operation.spec.mode());
                 if (selected.permission() != null && selected.permission().start().sequence() == request.startSequence()) return operation.reject();
                 if (selected.nextStartSequence() != request.startSequence()) return operation.reject();
@@ -224,8 +227,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 operation.claimUncertain = true;
                 if (replacementGeneration != null && !access(local).generation().equals(replacementGeneration))
                     throw unauthorized(local.pipeline);
-                boolean directFull = manualRows && operation.spec.mode() == ValidationMode.FULL
-                        && operation.spec.method() == ValidationMethod.FULL_COLUMN && !operation.spec.task().hasOperatorBindings();
+                boolean directFull = manualRows;
                 operation.directFull = directFull;
                 var selectedOwner = ensureOwner(local, manualCount, directFull);
                 operation.claimUncertain = false;
@@ -239,7 +241,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 if (!selectedOwner.obsoleteChecked() && !closeObsolete(local, owner, manualCount))
                     throw invalid("owner.obsoletePermissions");
                 if ((!manualCount || needsQuota(operation.spec))
-                        && !(directFull && local.access.settledFullHistory(node.get(), saved, operation.spec))) {
+                        && !(directFull && local.access.settledManualHistory(node.get(), saved, operation.spec))) {
                     NativeValidationReportHistory.reconcile(local.access,node.get(),saved,java.time.Clock.systemUTC(),
                             known->local.access.control().expire(new ValidationControlStore.Expiration(owner.lease.owner(),known)));
                 }
@@ -731,6 +733,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
             quotaMetadata=null;return frame;
         }
         private boolean directFull;
+        boolean manualDirectFull() { requireReserved(); return directFull; }
         ValidationControlStore startControl() {
             requireReserved();
             return directFull ? access.manualRowsControl() : access.control();

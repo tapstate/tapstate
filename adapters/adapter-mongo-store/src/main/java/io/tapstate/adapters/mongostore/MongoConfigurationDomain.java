@@ -2113,9 +2113,33 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             return current instanceof MongoValidationControlStore store ? store.forManualRows() : current;
         }
 
+        /** Control construction verifies the complete preparation, binding, cache scope and schema.
+         * Sibling handles share that construction proof only. Each operation still enters its own fence. */
+        public CountHandles manualRowsHandles() {
+            var control = manualRowsControl();
+            var client = configuration.connection.client();
+            var database = configuration.connection.database();
+            var authority = new MongoValidationPreparations.Authority(original);
+            return new CountHandles(
+                    new MongoValidationResultStore(client, database, configuration.clusterId, this::requireOpen, authority),
+                    new MongoValidationAdmissionStore(client, database, configuration.clusterId, this::requireOpen, authority),
+                    control);
+        }
+
+        public boolean settledManualHistory(io.tapstate.spi.store.WorkloadClaimFence node,
+                io.tapstate.spi.store.ValidationTaskStore.Snapshot saved, io.tapstate.core.validation.ValidationRunSpec spec) {
+            return !spec.task().hasOperatorBindings() && settledFullHistory(node, saved, spec, true);
+        }
+
         /** Internal single-member startup check. No proof is carried across transactions or requests. */
         public boolean settledFullHistory(io.tapstate.spi.store.WorkloadClaimFence node,
                 io.tapstate.spi.store.ValidationTaskStore.Snapshot saved, io.tapstate.core.validation.ValidationRunSpec spec) {
+            return settledFullHistory(node, saved, spec, false);
+        }
+
+        private boolean settledFullHistory(io.tapstate.spi.store.WorkloadClaimFence node,
+                io.tapstate.spi.store.ValidationTaskStore.Snapshot saved, io.tapstate.core.validation.ValidationRunSpec spec,
+                boolean manual) {
             if (saved.closed() || !pipelineId().equals(saved.task().pipelineId())
                     || spec.mode() != io.tapstate.core.validation.ValidationMode.FULL
                     || spec.method() != io.tapstate.core.validation.ValidationMethod.FULL_COLUMN
@@ -2125,7 +2149,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             var statuses = controls.settledFull(node, saved.task(), spec, keep);
             if (statuses.isEmpty() || !(reports() instanceof MongoValidationResultStore reports)) return false;
             var retention = new io.tapstate.spi.store.ValidationReports.Retention(saved.task(), spec.mode(), keep, statuses.get());
-            if (!reports.matchesSettledFull(retention, spec)) return false;
+            if (!reports.matchesSettledFull(retention, spec, manual)) return false;
+            if (manual) return true;
             var result = reports.retain(retention);
             return !result.blocked() && result.removed() == 0 && result.retained() == statuses.get().size();
         }

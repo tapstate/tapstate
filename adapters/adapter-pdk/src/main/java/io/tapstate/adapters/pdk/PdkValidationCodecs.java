@@ -55,6 +55,10 @@ final class PdkValidationCodecs {
         if (connectorId.isBlank() || binding.isBlank()) throw new IllegalArgumentException("codec identity is required");
     }
 
+    PdkValidationCodecs withBinding(String verified) {
+        return new PdkValidationCodecs(connectorId, verified, registry, bsonDecimals);
+    }
+
     Selected select(String field, Object value, TapType modelType) {
         Objects.requireNonNull(field, "field");
         if (value == null) return new Selected(null, Origin.NULL, binding);

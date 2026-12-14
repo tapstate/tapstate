@@ -118,27 +118,49 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
 
     private ValidationOrderedMerge open(int index,Runnable guard){
         consumers.incrementAndGet();ValidationOrderedGroups source=null,target=null;
+        Prepared left = null, right = null;
         try{
             require();guard.run();var previous=active.getAndSet(null);if(previous!=null)previous.close();awaitClosed(guard);
             if(working.get()==null){
                 var lease=original.resources().budget().reserve(new ValidationLocalBudget.Amount((trees.isEmpty()?(replays.isEmpty() && saved.aggregates.isEmpty()?2L:10L):18L)*1024*1024+sortBytes,0,0,0));
                 if(!working.compareAndSet(null,lease))lease.close();
             }
-            var from=metadata(index,true,guard);var to=metadata(index,false,guard);
             var mapping=declarations.get(index).mapping();
             var selectedKeys = ValidationOperatorProgram.keys(mapping);
+            // Readers with model-dependent page charges or pre-scan counts keep their serial admission.
+            if (original.manualDirectFull() && mapping.operator() == null
+                    && (selectedKeys.deferred() || !portableSort(selectedKeys))
+                    && fixedWindow(mapping.source()) && fixedWindow(mapping.target())) {
+                left = prepare(index, true, guard);
+                right = prepare(index, false, guard);
+            }
+            var from = left == null ? metadata(index,true,guard) : left.metadata();
+            var to = right == null ? metadata(index,false,guard) : right.metadata();
             var keys = selectedKeys.deferred() ? resolveKeys(mapping, from.model(), to.model()) : selectedKeys;
             requireKeyDomains(keys);
             growPaired(Math.addExact(rowReadBytes(artifacts.get(mapping.source().sourceId()),from.model().fields().size()),
                     rowReadBytes(artifacts.get(mapping.target().sourceId()),to.model().fields().size())));
             require();guard.run();current=new Table(index,from,to,keys);
+            if (left != null) {
+                if (portableSort(keys)) {
+                    left.read.close();
+                    right.read.close();
+                    left = right = null;
+                } else {
+                    left.confirm(keys.source());
+                    right.confirm(keys.target());
+                }
+            }
             boolean sortSource = mapping.operator() == null && portableSort(keys) && shouldSortLocally(count(mapping.source(), true, guard));
             boolean sortTarget = mapping.operator() == null && portableSort(keys) && shouldSortLocally(count(mapping.target(), false, guard));
-            source=groups(index,true,guard,sortSource);target=groups(index,false,guard,sortTarget);
+            source=groups(index,true,guard,sortSource,left);
+            target=groups(index,false,guard,sortTarget,right);
             var merge=new ValidationOrderedMerge(source,target);active.set(merge);
             require();guard.run();return merge;
         }catch(RuntimeException|Error failed){
             var diagnosis = rememberRead(failed, ValidationTableFailure.Side.PAIR);
+            if(left!=null && source==null)try{left.read.close();}catch(RuntimeException|Error cleanup){record(cleanup);}
+            if(right!=null && target==null)try{right.read.close();}catch(RuntimeException|Error cleanup){record(cleanup);}
             if(source!=null)try{source.close();}catch(RuntimeException|Error cleanup){record(cleanup);}
             if(target!=null)try{target.close();}catch(RuntimeException|Error cleanup){record(cleanup);}
             throwFailure();
@@ -163,32 +185,96 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
                     original.resources().decodeExecutor(),ROW);
             read.attach(handle::close,handle.workersExited(),handle.rowsReleased(),handle.cleanupCompleted());read.opened();
             require();guard.run();var observed=handle.result();
-            var expected=keySelection.deferred()?null:binding(side);
-            if(expected!=null&&!observed.binding().equals(expected)){
-                // Keep diagnostics bounded to identities/digests; never emit configuration or row values.
-                var resolved=artifact(resource);
-                LOG.log(System.Logger.Level.WARNING,io.tapstate.core.common.JsonWriter.write(Map.ofEntries(
-                        Map.entry("code",ValidationError.INVALID_CONTRACT.code()),Map.entry("event","validation-binding-mismatch"),
-                        Map.entry("mapping",declared.mapping().mappingId()),Map.entry("side",source?"source":"destination"),Map.entry("table",side.table()),
-                        Map.entry("expectedModel",expected.modelVersion()),Map.entry("observedModel",observed.binding().modelVersion()),
-                        Map.entry("expectedCodec",expected.codecBinding()),Map.entry("observedCodec",observed.binding().codecBinding()),
-                        Map.entry("artifact",resolved.contentHash()),Map.entry("configuration",CanonicalHash.of(resource)),
-                        Map.entry("specification",resolved.spec()==null?"absent":CanonicalHash.ofText(resolved.spec())))));
-                throw invalid("savedModelChanged");
-            }
-            if(source)ValidationDirectMappings.requireSourceTable(declared,observed.model());
-            boolean keyOnlyTarget = !full() && !source && !trees.containsKey(declared.mapping().mappingId());
-            for(var field:observed.model().fields()){
-                if (keyOnlyTarget && !fields.contains(field.name())) continue;
-                if(field.type()==io.tapstate.core.common.TapstateType.UNKNOWN)throw unsupported(side.nodeId(),side.table()+"/"+field.name(),"field-model-unknown");
-                if(PdkValidationReads.boundedPostgresPages(artifact(resource))&&(field.type()==io.tapstate.core.common.TapstateType.ARRAY||field.type()==io.tapstate.core.common.TapstateType.MAP))
-                    throw unsupported(side.nodeId(),side.table()+"/"+field.name(),"native-nested-codec-expansion-unproven");
-            }
-            return observed;
+            return verifyMetadata(declared, source, observed);
         }catch(RuntimeException failed){throw tableFailure(failed, side(source));}
         finally{
             if(handle==null)read.unopened();
             try{read.close();}finally{read.opened();}
+        }
+    }
+
+    private PdkValidationReads.Metadata verifyMetadata(ValidationDirectMappings.Declared declared, boolean source,
+            PdkValidationReads.Metadata observed) {
+        var side = source ? declared.mapping().source() : declared.mapping().target();
+        var keySelection = ValidationOperatorProgram.keys(declared.mapping());
+        var fields = (source ? keySelection.sourcePaths() : keySelection.targetPaths()).stream().map(List::getFirst).toList();
+        var resource = resource(side);
+        var expected=keySelection.deferred()?null:binding(side);
+        if(expected!=null&&!observed.binding().equals(expected)){
+            // Keep diagnostics bounded to identities/digests; never emit configuration or row values.
+            var resolved=artifact(resource);
+            LOG.log(System.Logger.Level.WARNING,io.tapstate.core.common.JsonWriter.write(Map.ofEntries(
+                    Map.entry("code",ValidationError.INVALID_CONTRACT.code()),Map.entry("event","validation-binding-mismatch"),
+                    Map.entry("mapping",declared.mapping().mappingId()),Map.entry("side",source?"source":"destination"),Map.entry("table",side.table()),
+                    Map.entry("expectedModel",expected.modelVersion()),Map.entry("observedModel",observed.binding().modelVersion()),
+                    Map.entry("expectedCodec",expected.codecBinding()),Map.entry("observedCodec",observed.binding().codecBinding()),
+                    Map.entry("artifact",resolved.contentHash()),Map.entry("configuration",CanonicalHash.of(resource)),
+                    Map.entry("specification",resolved.spec()==null?"absent":CanonicalHash.ofText(resolved.spec())))));
+            throw invalid("savedModelChanged");
+        }
+        if(source)ValidationDirectMappings.requireSourceTable(declared,observed.model());
+        boolean keyOnlyTarget = !full() && !source && !trees.containsKey(declared.mapping().mappingId());
+        for(var field:observed.model().fields()){
+            if (keyOnlyTarget && !fields.contains(field.name())) continue;
+            if(field.type()==io.tapstate.core.common.TapstateType.UNKNOWN)throw unsupported(side.nodeId(),side.table()+"/"+field.name(),"field-model-unknown");
+            if(PdkValidationReads.boundedPostgresPages(artifact(resource))&&(field.type()==io.tapstate.core.common.TapstateType.ARRAY||field.type()==io.tapstate.core.common.TapstateType.MAP))
+                throw unsupported(side.nodeId(),side.table()+"/"+field.name(),"native-nested-codec-expansion-unproven");
+        }
+        return observed;
+    }
+
+    private boolean fixedWindow(ValidationTaskSpec.Table side) {
+        return rowReadBytes(artifact(resource(side))) == METADATA_BYTES;
+    }
+
+    private final class Prepared {
+        final int index;
+        final boolean source;
+        final Read read;
+        final PdkValidationReads.PreparedScan scan;
+        Prepared(int index, boolean source, Read read, PdkValidationReads.PreparedScan scan) {
+            this.index = index;
+            this.source = source;
+            this.read = read;
+            this.scan = scan;
+        }
+        PdkValidationReads.Metadata metadata() {
+            try { return verifyMetadata(declarations.get(index), source, scan.metadata()); }
+            catch (RuntimeException failed) { throw tableFailure(failed, side(source)); }
+        }
+        void confirm(List<ValidationKeyBinding.Component> keys) {
+            try { scan.confirm(keys); }
+            catch (RuntimeException failed) { throw tableFailure(failed, side(source)); }
+        }
+    }
+
+    private Prepared prepare(int index, boolean source, Runnable guard) {
+        require();
+        guard.run();
+        var mapping = declarations.get(index).mapping();
+        var table = source ? mapping.source() : mapping.target();
+        var selected = ValidationOperatorProgram.keys(mapping);
+        var order = (source ? selected.sourcePaths() : selected.targetPaths()).stream().map(List::getFirst).toList();
+        var resource = resource(table);
+        var read = admit(METADATA_BYTES, side(source));
+        try {
+            var scan = new PdkValidationReads.PreparedScan(connection(table, resource), artifact(resource),
+                    CanonicalHash.of(resource), table.table(), order, selected.deferred()
+                    ? PdkValidationReads.ModelScope.STRUCTURAL : PdkValidationReads.ModelScope.forSavedVersion(table.modelVersion()),
+                    () -> { require(); guard.run(); }, original.resources().queryExecutor(),
+                    original.resources().decodeExecutor(), 2, ROW);
+            read.attach(scan::close, scan.workersExited(), scan.rowsReleased(), scan.cleanupCompleted());
+            require();
+            guard.run();
+            scan.discover();
+            return new Prepared(index, source, read, scan);
+        } catch (RuntimeException | Error failed) {
+            if (read.closer == null) read.unopened();
+            try { read.close(); } catch (RuntimeException | Error cleanup) { record(cleanup); }
+            if (failed instanceof RuntimeException runtime) throw tableFailure(runtime, side(source));
+            throw failed;
+        } finally {
+            read.opened();
         }
     }
 
@@ -213,10 +299,11 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
         return count.isPresent() && count.getAsLong() < LOCAL_SORT_ROW_THRESHOLD;
     }
 
-    private ValidationOrderedGroups groups(int index,boolean source,Runnable guard,boolean sortLocally){
+    private ValidationOrderedGroups groups(int index,boolean source,Runnable guard,boolean sortLocally,Prepared prepared){
         var mapping=declarations.get(index).mapping();var side=source?mapping.source():mapping.target();
         var keys=keyBinding(current.keys(),source);
-        ValidationRowCursor rows=reader(index,source,guard);
+        ValidationRowCursor rows = prepared == null ? reader(index,source,guard)
+                : guarded(prepared.scan, prepared.read, source, guard);
         if(source && saved.aggregates.containsKey(mapping.mappingId())){
             var aggregate=new ValidationAggregateRows(rows,mapping,saved.aggregates.get(mapping.mappingId()),full(),()->{require();guard.run();});
             return new ValidationOrderedGroups(UUID.randomUUID().toString(),aggregate,row->aggregate.key(keys,row),ROW.bytes(),clock);
@@ -252,6 +339,19 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
         },ROW.bytes(),clock);
     }
 
+    private ValidationReadHandle guarded(ValidationReadHandle handle, Read read, boolean source, Runnable guard) {
+        return new ValidationReadHandle(){
+            @Override public Optional<Row> next(){
+                require();guard.run();
+                try { return handle.next(); }
+                catch (RuntimeException failed) { throw tableFailure(failed, side(source)); }
+            }
+            @Override public void close(){read.close();}
+            @Override public CompletionStage<Void> workersExited(){return handle.workersExited();}
+            @Override public CompletionStage<Void> rowsReleased(){return handle.rowsReleased();}
+        };
+    }
+
     private ValidationReadHandle reader(int index,boolean source,Runnable guard){
         require();guard.run();awaitClosed(guard);
         var mapping=declarations.get(index).mapping();var side=source?mapping.source():mapping.target();
@@ -268,16 +368,7 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
             raw=PdkValidationReads.scan(connection,artifact,CanonicalHash.of(resource),side.table(),observed.binding(),keys,full() || source && mapping.operator()!=null || trees.containsKey(mapping.mappingId()),active,query,decode,2,ROW,
                     postgres(artifact)?nativeFields:PdkValidationReads.POSTGRES_NATIVE_FIELDS, mapping.operator() != null);
             var handle=raw;read.attach(handle::close,handle.workersExited(),handle.rowsReleased(),PdkValidationReads.cleanupCompleted(handle));read.opened();require();guard.run();
-            return new ValidationReadHandle(){
-                @Override public Optional<Row> next(){
-                    require();guard.run();
-                    try { return handle.next(); }
-                    catch (RuntimeException failed) { throw tableFailure(failed, side(source)); }
-                }
-                @Override public void close(){read.close();}
-                @Override public CompletionStage<Void> workersExited(){return handle.workersExited();}
-                @Override public CompletionStage<Void> rowsReleased(){return handle.rowsReleased();}
-            };
+            return guarded(handle, read, source, guard);
         }catch(RuntimeException|Error failed){
             if(raw==null)read.unopened();try{read.close();}catch(RuntimeException|Error cleanup){record(cleanup);}
             throwFailure();

@@ -442,6 +442,33 @@ class NativeValidationOwnerReservationsIT {
         }
     }
 
+    @Test void revokedPreparationInvalidatesAllRetainedManualHandles() {
+        try (var f = new Fixture()) {
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 1, f.comparison,
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), UUID.randomUUID())))
+                    .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var start = reserveColumns(f, 1);
+            try (var held = f.owners.take(start)) {
+                var handles = held.access().manualRowsHandles();
+                var run = new ValidationControlStore.Run(start.run(), held.countingGeneration(), start, held.spec());
+                var generations = f.raw.getDatabase(f.configName).getCollection("operator_generations");
+                var id = new Document("_id", "flow");
+                var previous = generations.find(id).first();
+                assertThat(generations.deleteOne(id).getDeletedCount()).isOne();
+                try {
+                    assertThatThrownBy(() -> handles.admissions().reserve(start)).isInstanceOf(TapstateException.class);
+                    assertThatThrownBy(() -> handles.control().join(run)).isInstanceOf(TapstateException.class);
+                    assertThatThrownBy(() -> handles.reports().history("flow", "task", ValidationMode.FULL,
+                            new ValidationReports.Paging(0, 1))).isInstanceOf(TapstateException.class);
+                } finally {
+                    generations.insertOne(previous);
+                }
+                assertThat(f.tasks.read("flow", "task").orElseThrow().full().permission()).isNull();
+                assertThat(handles.control().snapshot(start.run().owner()).active()).isEmpty();
+            }
+        }
+    }
+
     @Test void closingTheOriginalPermissionAfterCacheCommitCannotConfirmRunning() throws Exception {
         try (var f = new Fixture()) {
             assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 1, f.comparison,
@@ -449,8 +476,9 @@ class NativeValidationOwnerReservationsIT {
                     .isEqualTo(ValidationTaskStore.Write.APPLIED);
             var start = reserveColumns(f, 1);
             try (var held = f.owners.take(start)) {
-                var admission = held.access().admissions();
-                var control = held.startControl();
+                var handles = held.access().manualRowsHandles();
+                var admission = handles.admissions();
+                var control = handles.control();
                 var run = new ValidationControlStore.Run(start.run(), held.countingGeneration(), start, held.spec());
                 assertThat(admission.reserve(start)).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
                 assertThat(control.join(run)).isEqualTo(ValidationControlStore.Join.JOINED);

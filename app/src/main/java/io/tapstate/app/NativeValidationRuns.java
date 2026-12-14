@@ -119,8 +119,9 @@ final class NativeValidationRuns implements AutoCloseable {
         Actor(ValidationControlStore.Run original,NativeValidationOwnerReservations.Reservation reservation,ValidationRunLifecycle.Activation activation,java.time.Instant scheduledDue) {
             this.original=original;this.reservation=reservation;allocation=reservation.resources();control=allocation.controlExecutor();
             var access = reservation.access();
-            var countHandles = access.countHandles();
-            reports = countHandles.map(handles -> handles.reports()).orElseGet(access::reports);
+            var handles = reservation.manualDirectFull()
+                    ? java.util.Optional.of(access.manualRowsHandles()) : access.countHandles();
+            reports = handles.map(stores -> stores.reports()).orElseGet(access::reports);
             var secrets=new ArrayList<String>();var sources=new ArrayList<String>();
             for(var resource:reservation.declarations.artifacts().list())if(resource instanceof io.tapstate.core.model.SourceResource source){sources.add(source.id());secretScalars(source.config(),secrets);}
             reportRedactor=redactor.fork(sources);reportRedactor.replace("original-inputs",secrets);
@@ -141,8 +142,8 @@ final class NativeValidationRuns implements AutoCloseable {
                 }
             };
             lifecycle = new ValidationRunLifecycle(original,
-                    countHandles.map(handles -> handles.admissions()).orElseGet(access::admissions),
-                    countHandles.map(handles -> handles.control()).orElseGet(reservation::startControl),
+                    handles.map(stores -> stores.admissions()).orElseGet(access::admissions),
+                    handles.map(stores -> stores.control()).orElseGet(reservation::startControl),
                     factory, this, scheduledDue);
             observed=lifecycle.status();
         }
