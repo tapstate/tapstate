@@ -416,9 +416,15 @@ leaves **Maintenance tag** empty and selects the bump.
   removal of the legacy CI tag trigger.
 - Keep the selected maintenance branch heads steady until Nightly validates
   the pinned inputs. Read the resolved references and SHAs in the Release
-  summary before approving. After all release tags and artifacts are verified, the release
-  maintainer can delete the maintenance branches. The next patch starts from
-  the newly published tags.
+  summary before approving. After verifying the release tags and artifacts,
+  the maintainer can delete the maintenance branches. Use the newly published
+  tag as **Maintenance tag** for the next maintenance patch.
+- To resume same-minor patches from `main` after a maintenance release, include
+  the latest published tag of that minor in `main` during release closeout. Use
+  a reviewed PR and a merge that preserves the tag's ancestry. The version
+  write-back PR updates the pins. Once the tag is an ancestor of `main`, a
+  mainline `patch` counts up from it. For example, bringing `v0.9.2` into
+  `main` lets the next mainline patch use `v0.9.3`.
 
 ## Test placement
 

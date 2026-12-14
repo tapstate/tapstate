@@ -904,15 +904,14 @@ jobs:
 
 
   write-back:
-    # The version this release just took is written into the default branch, so the next release
-    # counts up from it and the one-click demo on main points at something that exists.
+    # The version pins on the default branch point its install and demo paths at the released version.
+    # The next release gets its base from the selected source's tag ancestry.
     #
     # Only when this release is the newest line, and that condition is the whole job. Opening it for
     # a fix to an older line walks the default branch's version *backwards* -- 0.5.1 over 0.6.0 --
     # in a pull request where all six pins agree with each other, every existing check is green
     # (they compare the six against each other, not against what came before), and the person
-    # merging it has no reason to look twice. Afterwards the demo on main installs an old tag and
-    # the next `bump=minor` counts up from the wrong number.
+    # merging it has no reason to look twice. Afterwards the demo on main installs an old tag.
     #
     # Forgetting to merge this is soft: main stays a version behind, pinned to a release that exists
     # and installs. That is why an app token is enough and no admin credential is wanted here -- this
@@ -987,6 +986,15 @@ jobs:
             ### Release note
 
             none -- version pins only, no user-visible change.
+      - name: record the follow-up for a current-minor maintenance release
+        if: inputs.maintenance-tag != ''
+        env:
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          {
+            echo "For the next maintenance patch, dispatch Release with maintenance-tag=$RELEASE_TAG."
+            echo "To resume mainline patches of this minor, merge $RELEASE_TAG into main through a reviewed PR that preserves tag ancestry."
+          } >> "$GITHUB_STEP_SUMMARY"
 
   release-sonar:
     name: Refresh SonarQube main
