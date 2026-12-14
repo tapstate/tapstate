@@ -14,24 +14,74 @@ optional expected product version. The version is resolved once to an exact
 commit when supplied. The main revision is a reporting reference. Deployment
 preparation and installation are independent of the test request.
 
-The controlled executor resolves the logical environment to its registered
-installation. It obtains a verified deployment record and reads the installed
-identity under the resource lease. Use the same admission check on a fresh
-readback after execution when reconciling the business observation.
+## Operate the protected executor
+
+The test and deployment workflows publish independent request artifacts. Run both
+request types through one protected executor with a shared SQLite database on
+local storage. Keep the database, environment registration, connection profiles
+and raw evidence in executor-owned directories with mode `0700`. The workflow
+artifacts contain logical aliases and immutable inputs.
+
+Run the worker from the clean product checkout at the approved driver revision.
+Its protected executor config has `driver_sha` and `environments`. Each
+environment entry names a protected `profile` file and an absolute `observer`
+argument list that reads current installation identity as JSON. Use
+`instance_profiles` to supply a dedicated profile for a scenario instance when
+its prerequisites differ.
 
 ```sh
-python3 -B e2e/product/request.py admit \
-  --plan "$E2E_PLAN" --instance pipeline.full-cdc/op \
-  --deployment "$VERIFIED_DEPLOYMENT" --installed "$CURRENT_INSTALLATION"
+python3 -B e2e/product/worker.py --kind test --run-id "$TEST_RUN_ID" \
+  --store "$E2E_STORE" --config "$E2E_EXECUTOR_CONFIG" --evidence-dir "$E2E_EVIDENCE_DIR"
 ```
 
-The installed identity includes the deployment ID, environment, generation,
-profile, backend and relevant component revisions, immutable platform image
-digest, and readback health. The operator supplies these observations from the
-protected executor. Admission verifies the identity and any expected version or
-deployment ID. Plan previews and admission results carry no business verdict.
-The Actions workflow currently publishes the test-only plan and awaits the
-protected executor integration.
+A deployment request uses `--kind deployment` and a protected
+`--deployment-config` for the selected environment. Supply the registered
+`environment`, `profile`, `nonproduction: true`, and absolute
+`deployment_adapter` argv. The adapter prepares a verified immutable candidate,
+installs it in that environment, and observes the actual deployment twice. The
+adapter receipt binds the exact source and component revisions, connector
+digests, platform image digest, and producer identity. Reuse the known candidate
+when it matches. Prepare or build on the deployment side. The optional
+verification trigger calls the same executor after the exact deployment record
+has been written. A replaced deployment is rejected by the test admission gate.
+
+Use the supplied adapter entry points in the protected deployment registration.
+
+- `op_deployment.py --configuration OP_SPEC` uses a registered isolated
+  Compose project, preinitialized fixture services and exact cached platform
+  digests. The owner registers a receipt and image ID per exact source revision.
+  Its observer identifies the active revision from the actual running container.
+- `cloud_deployment.py --configuration CLOUD_SPEC` delegates digest installation
+  to the registered nonproduction operator. It checks the organization, Cluster,
+  Hosted Atlas binding, generation and component revisions through the
+  independently registered observer.
+
+To use either adapter for test-only observation, configure its absolute argv
+followed by `observe --environment <alias>`. This returns the deployment
+identity to the protected worker. Keep credentials in the operator registration.
+
+Only successful official main-branch workflow attempts are eligible for worker
+intake. The CLI emits a portable result document for the operator's report
+transport. The workflow summary reports the published request and frozen
+selection. The protected host must be registered and the report transport wired
+before this becomes a scheduled product verdict.
+
+The worker persists the first daily plan for its Beijing slot, issues one lease
+per environment, and records each planned instance. Separate environments can
+progress independently. A business result requires matching before and after
+deployment observations and the corresponding journal. The portable report
+identifies actual versions, main alignment, failures, blocks, and missing
+evidence. Use `executor.py report --plan FILE --complete` with the same
+`--store` to read a closed request against its original denominator.
+
+After a lost executor, inspect the protected holder using `executor.py holder`.
+Confirm that the original worker stopped and archive the observed-operation
+receipt before `executor.py recover` with the original environment, token,
+request key and receipt SHA-256. Recovery retains the environment. Use
+`executor.py dispose` with a recorded disposition and verified resource-release
+receipt after the environment owner has resolved or disposed the first failure.
+These commands update ownership records. Resource release and its independent
+readback are performed by the authorized environment operator.
 
 Run the contract checks locally from the repository root:
 
@@ -123,3 +173,22 @@ a pinned start, and independent destination observations.
 5. Keep the original ID and test revision available for outstanding verification.
    Record a replacement or retirement with the responsible maintainer when the
    product promise changes.
+
+## Browser evidence
+
+Install a Selenium client from `requirements-browser.txt` alongside the fixture
+dependencies. Use a protected `webdriver_url` for dedicated headless Chrome with
+CDP and the fixture CA. The browser journey requires the English interface and
+records an actual page save, reload, publish and start. The Cloud profile also
+names a formally provisioned Atlas destination that the current Cluster
+projects. Read its data through the independent fixture observer.
+
+The OP target-protection scenario uses a dedicated profile with a fixed,
+read-only absolute `start_intent_observer` argv. The executor appends the exact
+pipeline ID. Return only `{"pipeline_id":"<id>","present":false}` or the
+corresponding true observation. The supplied `op_start_intent.py` accepts a
+protected `--configuration` with `configuration_observer_uri` and
+`configuration_database`. Use a MongoDB user with read-only access to
+`pipeline_intents`. A successful empty-target control checks that the observer
+sees a durable intent. Keep both BSON sentinels and the empty-target control
+under the same registered lease.

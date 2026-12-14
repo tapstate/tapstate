@@ -149,8 +149,8 @@ jobs:
           report = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'product-e2e-report.json').read_text())
           with pathlib.Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as summary:
               summary.write('## Product E2E test plan preview\n\n')
-              summary.write('No product tests or deployments ran. This workflow is not connected to an internal executor. ')
-              summary.write('Daily execution requires approved environments and verified executor receipts. ')
+              summary.write('The workflow published a test request for protected execution. ')
+              summary.write('Product verdicts require approved environments and verified executor receipts. ')
               summary.write('Planned or blocked instances are not passed tests.\n\n```json\n')
               summary.write(json.dumps(report, indent=2, ensure_ascii=True))
               summary.write('\n```\n')
