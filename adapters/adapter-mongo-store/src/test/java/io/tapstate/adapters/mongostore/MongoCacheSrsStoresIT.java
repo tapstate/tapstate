@@ -293,6 +293,79 @@ class MongoCacheSrsStoresIT {
         });
     }
 
+    @Test void pagedReplicaScanFencesTheWholeSnapshotAndCountsRawBson() {
+        withFixture(f -> {
+            var store = f.domain.srsReplicaControls(f.scope, ACTIVE);
+            var lookup = (SrsReplicaScan) f.domain.srsReplicaLookup(f.scope, ACTIVE);
+            var id = new SrsReplicaId(f.scope, "source", CHAIN, "sales", "", "orders");
+            var point = new SrsTableCheckpoint(new SrsModelKey(CHAIN, "orders", f.scope.cacheIncarnation(), 1, 0), -1);
+            var reserved = store.reserveFirst(id, 1);
+            var building = reserved.startBuild("job", 1, point);
+            assertThat(store.replace(reserved, building)).isTrue();
+            var index = new SrsReplicaScan.Index(new SrsReplicaScan.Table(id, 1, 1, -1), List.of("category"));
+            var physical = f.database.getCollection(reserved.collection());
+            physical.insertMany(java.util.stream.IntStream.range(0, 129)
+                    .mapToObj(i -> new Document("_id", i).append("category", 7).append("body", "x".repeat(1024)))
+                    .toList());
+            assertThat(lookup.prepare(index)).isFalse();
+            var caught = building.finishScan("job", point);
+            assertThat(store.replace(building, caught)).isTrue();
+            var ready = caught.publishReady("job");
+            assertThat(store.replace(caught, ready)).isTrue();
+            assertThat(lookup.prepare(index)).isTrue();
+            assertThat(physical.listIndexes().map(doc -> doc.get("key")).into(new ArrayList<>()))
+                    .contains(new Document("category", 1).append("_id", 1));
+            f.database.runCommand(new Document("profile", 2));
+            var budget = new SrsReplicaScan.Budget(8, 4096);
+            var found = new ArrayList<Integer>();
+            var write = new SrsReplicaControl.Write("delete-last", 0);
+            var pending = ready.beginWrite("job", write);
+            var applied = pending.confirmWrite("job", write);
+            assertThat(lookup.snapshot(Set.of(index), view -> view.scan(index, Map.of("category", 7), budget, page -> {
+                assertThat(page.rows()).hasSizeLessThanOrEqualTo(3);
+                assertThat(page.bsonBytes()).isBetween(1024L, 4096L);
+                if (found.isEmpty()) {
+                    assertThat(store.replace(ready, pending)).isTrue();
+                    assertThat(lookup.snapshot(Set.of(index), ignored -> fail("pending write"))).isFalse();
+                    physical.deleteOne(new Document("_id", 128));
+                    assertThat(store.replace(pending, applied)).isTrue();
+                }
+                page.rows().forEach(row -> found.add((Integer) row.get("_id")));
+            }))).isTrue();
+            assertThat(found).containsExactlyElementsOf(java.util.stream.IntStream.range(0, 129).boxed().toList());
+            f.database.runCommand(new Document("profile", 0));
+            var reads = f.database.getCollection("system.profile").find(new Document("ns", physical.getNamespace().getFullName())
+                    .append("op", new Document("$in", List.of("query", "getmore"))))
+                    .projection(new Document("nreturned", 1)).into(new ArrayList<>());
+            assertThat(reads).isNotEmpty().allSatisfy(read ->
+                    assertThat(((Number) read.get("nreturned")).intValue()).isLessThanOrEqualTo(1));
+            found.clear();
+            assertThat(lookup.snapshot(Set.of(index), view -> {
+                view.scan(index, Map.of("category", 7), new SrsReplicaScan.Budget(2, 4096), page -> {
+                    assertThat(page.rows()).hasSize(2);
+                    page.rows().forEach(row -> found.add((Integer) row.get("_id")));
+                });
+                view.scan(index, Map.of("category", 9), budget, page -> fail("proved empty"));
+            })).isTrue();
+            assertThat(found).hasSize(128).doesNotContain(128);
+            for (var table : List.of(new SrsReplicaScan.Table(id, 2, 1, -1),
+                    new SrsReplicaScan.Table(id, 1, 2, -1), new SrsReplicaScan.Table(id, 1, 1, 1))) {
+                var stale = new SrsReplicaScan.Index(table, index.fields());
+                assertThat(lookup.snapshot(Set.of(stale), ignored -> fail("stale read"))).isFalse();
+            }
+            assertThatThrownBy(() -> lookup.snapshot(Set.of(index), view -> view.scan(index,
+                    Map.of("category", 7), new SrsReplicaScan.Budget(8, 128), page -> fail("oversized row"))))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            e -> assertThat(e.code()).isEqualTo(IoError.DOCUMENT_TOO_LARGE));
+            var next = applied.release("job").startBuild("next", 2, point);
+            assertThat(lookup.snapshot(Set.of(index), view -> {
+                var released = applied.release("job");
+                assertThat(store.replace(applied, released)).isTrue();
+                assertThat(store.replace(released, next)).isTrue();
+            })).isFalse();
+        });
+    }
+
     @Test void replicaLookupUsesOriginalGenerationAndAllIndexedMatches() {
         withFixture(f -> {
             var store = f.domain.srsReplicaControls(f.scope, ACTIVE);
