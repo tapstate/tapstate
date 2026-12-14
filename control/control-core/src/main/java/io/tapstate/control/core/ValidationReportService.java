@@ -29,7 +29,12 @@ public final class ValidationReportService {
     public record Rule(String stepId,String kind,String version,String digest) {}
     public record Operator(ReadStrategy source,ReadStrategy target,List<DerivedComponent> comparisonKey,
             List<Relation> relations,List<Rule> rules) {}
-    public record Mapping(String id,String outputKind,String output,Table source,Table target,Keys keys,Operator operator) {}
+    public record Mapping(String id,String outputKind,String output,Table source,Table target,Keys keys,Operator operator,
+                          Boolean generatedRootIdValueExempt) {
+        public Mapping(String id,String outputKind,String output,Table source,Table target,Keys keys,Operator operator) {
+            this(id,outputKind,output,source,target,keys,operator,null);
+        }
+    }
     public record Boundary(String readId,String contractVersion,String startedAt,String finishedAt) {}
     public record Count(String mapping,String output,String source,String target,String difference,Boundary sourceRead,Boundary targetRead) {}
     public record TableFailure(String mapping,String side,Failure failure) {}
@@ -77,7 +82,7 @@ public final class ValidationReportService {
             else if (!tableFailures.isEmpty()) result="COMPLETE_WITH_FAILURES";
             else result=issues?"COMPLETE_WITH_OBSERVATIONS":"COMPLETE_NO_ISSUES_OBSERVED";
             return new Report(reference(value.reference()),spec.method().name(),Long.toString(comparison.mappingRevision()),comparison.comparisonRulesVersion(),spec.fingerprint(),
-                    comparison.mappings().stream().map(ValidationReportService::mapping).toList(),value.closed(),state(value.terminal()),instant(value.terminalKnownAt()),instant(value.endedAt()),
+                    comparison.mappings().stream().map(m -> mapping(m, visible && value.generatedRootIds().contains(m.mappingId()))).toList(),value.closed(),state(value.terminal()),instant(value.terminalKnownAt()),instant(value.endedAt()),
                     window(value.window()),value.failure()==null?null:present.apply(failure(value.failure())),visible?Long.toString(value.rootCount()):"0",visible?Long.toString(value.retainedBytes()):"0",counts,tableFailures,result,
                     "INITIAL_SYNC_FINISHED_AND_BOTH_SIDES_STABLE",false,"READ_OBSERVATIONS_NO_COMMON_TIME_SNAPSHOT","UNKNOWN",
                     value.stopReason()==null?null:value.stopReason().name());
@@ -105,7 +110,7 @@ public final class ValidationReportService {
         var owner=new Object();var allocation=budget.acquire(owner);
         try{return new Response<>(allocation,owner,query.get());}catch(RuntimeException|Error failed){allocation.close();throw failed;}
     }
-    private static Mapping mapping(ValidationTaskSpec.Mapping value){
+    private static Mapping mapping(ValidationTaskSpec.Mapping value,boolean generatedRootId){
         var keys=value.keys();
         Keys projected=null;
         if (keys!=null) {
@@ -116,7 +121,7 @@ public final class ValidationReportService {
                             keys.target().stream().map(ValidationReportService::component).toList());
         }
         return new Mapping(value.mappingId(),value.outputKind().name(),value.outputId(),table(value.source()),table(value.target()),projected,
-                value.operator()==null?null:operator(value.operator()));
+                value.operator()==null?null:operator(value.operator()),generatedRootId?Boolean.TRUE:null);
     }
     private static Operator operator(ValidationOperatorBinding value){
         var key=value.comparisonKey().stream().map(c->new DerivedComponent(c.origin().name(),c.stepId(),component(c.binding()))).toList();

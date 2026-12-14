@@ -557,9 +557,24 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             return new Snapshot(start,specification,row.getBoolean("closed"),terminal==null?null:ValidationRunState.valueOf(terminal.getString("state")),
                     terminal==null?null:java.time.Instant.parse(terminal.getString("knownAt")),terminalEnd(terminal),window(facts),
                     facts==null||!facts.containsKey("failure")?null:failure(facts.get("failure",Document.class)),rootCount,retained,counts,failures,
-                    terminal!=null&&terminal.containsKey("stopReason")?StopReason.valueOf(terminal.getString("stopReason")):null);
+                    terminal!=null&&terminal.containsKey("stopReason")?StopReason.valueOf(terminal.getString("stopReason")):null,
+                    generatedRootIds(terminal, specification));
         }catch(RuntimeException bad){throw unreadable("report-snapshot");}
     }
+    private static final String GENERATED_ROOT_IDS = "generatedRootIdsV1";
+
+    private static java.util.Set<String> generatedRootIds(Document terminal, ValidationRunSpec spec) {
+        if (terminal == null || !terminal.containsKey(GENERATED_ROOT_IDS)) return java.util.Set.of();
+        var mappings = spec.task().mappings();
+        if (spec.mode() != ValidationMode.FULL || spec.method() != ValidationMethod.FULL_COLUMN
+                || !(terminal.get(GENERATED_ROOT_IDS) instanceof Binary binary) || binary.getType() != 0
+                || binary.length() > (mappings.size() + 7) / 8) throw unreadable("generated-root-ids");
+        var bits = java.util.BitSet.valueOf(binary.getData());
+        if (bits.isEmpty() || bits.length() > mappings.size() || (bits.length() + 7) / 8 != binary.length())
+            throw unreadable("generated-root-ids");
+        return bits.stream().mapToObj(i -> mappings.get(i).mappingId()).collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
     private static java.time.Instant end(Document row,Map<Reference,io.tapstate.spi.store.ValidationControlStore.Status> pending){
         var terminal=terminal(row);if(terminal!=null)return terminalEnd(terminal);
         var known=pending.get(reference(start(row)));return known==null?null:known.endedAt();

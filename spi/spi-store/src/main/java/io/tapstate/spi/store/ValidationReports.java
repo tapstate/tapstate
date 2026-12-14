@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.time.Instant;
 
@@ -36,7 +37,13 @@ public interface ValidationReports {
     record Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
             ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,ValidationReportMetadata.Failure failure,
             long rootCount,long retainedBytes,List<ValidationCountCheck> counts,List<ValidationTableFailure> tableFailures,
-            ValidationControlStore.StopReason stopReason){
+            ValidationControlStore.StopReason stopReason, Set<String> generatedRootIds){
+        public Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
+                ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,
+                ValidationReportMetadata.Failure failure,long rootCount,long retainedBytes,List<ValidationCountCheck> counts,
+                List<ValidationTableFailure> tableFailures,ValidationControlStore.StopReason stopReason){
+            this(admission,specification,closed,terminal,terminalKnownAt,endedAt,window,failure,rootCount,retainedBytes,counts,tableFailures,stopReason,Set.of());
+        }
         public Snapshot(ValidationReportAdmission.Start admission,ValidationRunSpec specification,boolean closed,
                 ValidationRunState terminal,Instant terminalKnownAt,Instant endedAt,ValidationReportMetadata.Window window,
                 ValidationReportMetadata.Failure failure,long rootCount,long retainedBytes,List<ValidationCountCheck> counts,
@@ -50,6 +57,7 @@ public interface ValidationReports {
             this(admission,specification,closed,terminal,terminalKnownAt,endedAt,window,failure,rootCount,retainedBytes,counts,List.of());
         }
         public Snapshot{
+            generatedRootIds = Set.copyOf(generatedRootIds);
             Objects.requireNonNull(admission);Objects.requireNonNull(specification);counts=List.copyOf(counts);tableFailures=List.copyOf(tableFailures);
             if(!admission.run().specHash().equals(specification.fingerprint())||rootCount<0||retainedBytes<0
                     ||terminal!=null&&(!terminal.terminal()||!closed||terminalKnownAt==null)||terminal==null&&terminalKnownAt!=null

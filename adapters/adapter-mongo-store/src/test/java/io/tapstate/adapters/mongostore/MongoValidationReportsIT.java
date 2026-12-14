@@ -35,6 +35,30 @@ class MongoValidationReportsIT {
             assertThat(stored.get("terminalMetadata",Document.class).get("stopReason")).isEqualTo("PROBLEM_LIMIT");
         }
     }
+    @Test void generatedRootIdEvidenceUsesTheOriginalMappingOrderAndNeverGuessesForOldReports() {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var original = open(f, create.task(), "original");
+            var known = retire(original, ValidationRunState.COMPLETED);
+            var reports = original.reservation().access().reports();
+            var ref = reference(original.reservation().start());
+            var mirror = new ValidationReports.TerminalMirror(known, Instant.EPOCH, null, null);
+            assertThat(reports.mirror(mirror)).isEqualTo(ValidationReports.Mirror.APPLIED);
+            assertThat(reports.find(ref).orElseThrow().generatedRootIds()).isEmpty();
+            var rows = SystemCollections.VALIDATION_REPORTS.on(f.configDb);
+            var id = new Document("_id", MongoValidationAdmissionStore.reportId(original.run().identity()));
+            String path = "terminalMetadata.generatedRootIdsV1";
+            rows.updateOne(id, new Document("$set", new Document(path, new org.bson.types.Binary(new byte[] {1}))));
+            assertThat(reports.find(ref).orElseThrow().generatedRootIds())
+                    .containsExactly(create.comparison().mappings().getFirst().mappingId());
+            rows.updateOne(id, new Document("$set", new Document(path, new org.bson.types.Binary(new byte[] {2}))));
+            assertThatThrownBy(() -> reports.find(ref)).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        }
+    }
+
     @Test void typedReportQueriesKeepExactEpochsValuesAndKnownTerminalDiagnostics(){
         try(var f=new MongoValidationTaskStoreIT.Fixture()){
             var proposal=f.create(rowComparison(f));
