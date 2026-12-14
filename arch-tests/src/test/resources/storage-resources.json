@@ -154,6 +154,16 @@
         "Encrypted definitions and keys belong to the same backup; partial or unknown facts remain refused."
       ]
     },
+    "join-state-v2": {
+      "goal": "Resume the original Join epoch without losing a match, reusing a target key or recounting a replayed contribution. A state reset does not erase target rows.",
+      "entry": "Validate scope and versions before startup, takeover and cold reads. Reopen the unfinished fact table at its original handoff, settle inherited effects before normal CDC, then resume each pinned consumer after its durable contiguous position.",
+      "prerequisites": [
+        "Require the original CACHE identity, placement, generation, model and complete control and payload records. Preserve the operator key and distinguish an ordinary miss from missing required state. Recognized legacy Java rows require explicit stopped clear and full rebuild. Unknown versions or malformed state fail closed without deletion.",
+        "For replica reads require the original capture binding, qualified table, key version, replica generation, declared index and applied floor. A changed or incomplete read cannot authorize a negative match. Retain log coverage from each original consumer position.",
+        "Before a current-result write prove target identity, effective saved mode and ordered fields, exclusive write authority and retirement of earlier writes. Reconcile each pending effect, including zero counts and absent facts. Preserve evidence and stop at the last safe position if ownership, coverage or outcome cannot be resolved.",
+        "Reconstruction requires explicit recovery with prior writers isolated, complete source inputs, a compatible prepared target with stale effects removed and a new generation. Never infer authority from missing CACHE data or reset another consumer or the shared replica."
+      ]
+    },
     "runtime-state": {
       "goal": "Continue only from complete original durable state; otherwise require explicitly scoped recovery.",
       "entry": "Original runtime restart, or storage.recovery.plan/confirm for an admitted pending recovery.",
@@ -1625,6 +1635,10 @@
     "config": {
       "atomicDomain": "CONFIG",
       "fencing": "Same CONFIG client/session with resource revision/CAS, original scope and configuration_version where applicable; never a runtime lease mirror."
+    },
+    "join-state-v2": {
+      "atomicDomain": "CACHE",
+      "fencing": "Guard each mutation with original scope, live claim, generation and revision in the same CACHE client/session transaction. Register pending fragments and their inventory before dispatch. Serialize overlapping effects from first target read through commit or proven abort. PDK commits and CONFIG guards are separate. Confirm private state and all target effects before advancing a contiguous checkpoint or CDC ACK. Cleanup verifies durable settlement or handoff and the covered prefix."
     },
     "cache": {
       "atomicDomain": "CACHE",
@@ -4356,98 +4370,102 @@
     },
     {
       "id": "mongo.cache.join_facts",
-      "resourceVersion": 1,
-      "proposalVersion": 1,
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_facts"
       ],
-      "responsibility": "Join fact mirror.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Fact identity and typed fields for matching, projection, reverse maintenance and replay. Keep writer and batch stamps outside the business row.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
-      "recovery": "runtime-state",
-      "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One live fact per placement and retained fact identity. Project only fields required for recomputation after switching to replica reads.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinDriverTest.java"
       ]
     },
     {
       "id": "mongo.cache.join_dimensions",
-      "resourceVersion": 1,
-      "proposalVersion": 1,
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_dimensions"
       ],
-      "responsibility": "Join dimension mirror.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Private dimension match row with its ordered retained identity and typed values. Retire private rows after the replica cutover by scoped reset, never clear shared rows.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
-      "recovery": "runtime-state",
-      "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One row per private dimension lookup key during the private-read stage. No second complete mirror in replica mode.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinStateMapStoreTest.java"
       ]
     },
     {
       "id": "mongo.cache.join_indexes",
-      "resourceVersion": 1,
-      "proposalVersion": 1,
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_indexes"
       ],
-      "responsibility": "Join lookup indexes.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Reverse bucket keyed by alias, predicate branch, normalized non-null equality tuple and page. Keep ordered fact handles and the head page hint. Recheck the current fact on lookup.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
-      "recovery": "runtime-state",
-      "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One reference per participating fact and matchable branch, including misses. Split on 1000 handles or 1 MiB of encoded page data, whichever comes first.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/ReverseIndexTest.java"
       ]
     },
     {
       "id": "mongo.cache.join_writers",
-      "resourceVersion": 1,
-      "proposalVersion": 1,
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_writers"
       ],
-      "responsibility": "Join writer participation.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Last fully indexed batch number per participating fact writer. Preserve the batch stamp relation across restart. This is not a target receipt or a consumer ACK.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
-      "recovery": "runtime-state",
-      "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One high-water mark per referenced writer in an operator generation. Retain while a fact stamp may need it.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinDriverTest.java"
       ]
     },
     {

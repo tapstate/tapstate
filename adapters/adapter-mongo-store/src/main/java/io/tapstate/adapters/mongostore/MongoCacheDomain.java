@@ -1069,6 +1069,20 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return pipelineAccess(scope, null, requireActive).startCheckpoint();
     }
 
+    /** Check retained Join placements before a start request or a controller takeover opens inputs. */
+    public void requireCompatibleJoin(PipelineIntentScope scope, Runnable requireActive) {
+        var access = pipelineAccess(scope, null, requireActive);
+        access.transaction(session -> {
+            var inventory = MongoOperatorInventory.require(session, database, scope);
+            for (var location : inventory.getList("placements", Document.class)) {
+                var placement = MongoOperatorInventory.placement(scope, location);
+                if (MongoJoinStateDocument.kind(placement.resource()) != null)
+                    new MongoCacheOperatorStateStore(access, placement).requireCompatibleJoin(session);
+            }
+            return null;
+        });
+    }
+
     /** Loads the committed effective routes without accessing a source log or a connector. */
     public io.tapstate.spi.store.PipelinePreparationInputs retainedSourceRoutes(io.tapstate.spi.store.PipelineIntentScope scope,
             Runnable requireActive) {

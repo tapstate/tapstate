@@ -58,17 +58,17 @@ class ScopedOperatorMapsTest {
         try (var registry = OperatorMapBindings.bindTo(member,(original,active) -> cold.guarded(original,current,scope,active))) {
             registry.install(first); Map<OperatorPlacement.Resource,MapStore<Object,Object>> old = new EnumMap<>(OperatorPlacement.Resource.class);
             for (var original : first) {
-                Object key = key(original.placement().resource()); member.getMap(original.mapName()).put(key,"before");
+                Object key = key(original.placement().resource()); member.getMap(original.mapName()).put(key,Map.of("id", "before"));
                 old.put(original.placement().resource(),callbacks(member,original));
             }
             int configurations = member.getConfig().getMapConfigs().size(); current.set("attempt-2"); registry.install(next);
             for (int index = 0; index < next.size(); index++) {
                 var original = first.get(index); var replacement = next.get(index); Object key = key(replacement.placement().resource());
-                var hot = member.getMap(replacement.mapName()); assertThat(hot.get(key)).isEqualTo("before"); hot.put(key,"after");
+                var hot = member.getMap(replacement.mapName()); assertThat(hot.get(key)).isEqualTo(Map.of("id", "before")); hot.put(key,Map.of("id", "after"));
                 MapStore<Object,Object> late = old.get(replacement.placement().resource());
-                fenced(() -> late.store(key,"late")); fenced(() -> late.storeAll(Map.of(key,"late")));
+                fenced(() -> late.store(key,Map.of("id", "late"))); fenced(() -> late.storeAll(Map.of(key,Map.of("id", "late"))));
                 fenced(() -> late.delete(key)); fenced(() -> late.deleteAll(List.of(key)));
-                assertThat(hot.get(key)).isEqualTo("after"); hot.evict(key); assertThat(hot.get(key)).isEqualTo("after");
+                assertThat(hot.get(key)).isEqualTo(Map.of("id", "after")); hot.evict(key); assertThat(hot.get(key)).isEqualTo(Map.of("id", "after"));
                 assertThat(registry.release(original)).isFalse();
                 member.getMap(original.mapName()).destroy(); hot.destroy(); assertThat(registry.release(replacement)).isTrue();
                 fenced(() -> registry.install(List.of(replacement)));

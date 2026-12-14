@@ -54,6 +54,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
     private final SystemCollections table;
     private final Document address;
     private final String mapName;
+    private final String joinKind;
     private final long addressBytes;
     private final Validation validation;
     private final AtomicReference<Lease> lease = new AtomicReference<>();
@@ -95,6 +96,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         this.access = Objects.requireNonNull(access, "access"); this.placement = Objects.requireNonNull(placement, "placement");
         if (!access.scope.equals(placement.scope())) throw MongoCachePipelineAccess.fenced();
         target = access.operatorDatabase(placement.database(), placement.resource());
+        joinKind = MongoJoinStateDocument.kind(placement.resource());
         table = table(placement.resource()); mapName = placement.mapName();
         address = new Document("scope", MongoPipelinePreparationFacts.scope(placement.scope()))
                 .append("database", placement.database()).append("resource", placement.resource().name())
@@ -157,13 +159,16 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         for (var entry : states.entrySet()) {
             Document id = id(entry.getKey());
             byte[] captured = Objects.requireNonNull(entry.getValue(), STATE_FIELD).clone();
-            long weight = 2 * (addressBytes + 3L * entry.getKey().length()) + captured.length;
+            var replacement = row(id, captured);
+            long payloadBytes = joinKind == null ? captured.length
+                    : replacement.get(STATE_FIELD, Document.class).get("payload", org.bson.RawBsonDocument.class).getByteLength() + 128L;
+            long weight = 2 * (addressBytes + 3L * entry.getKey().length()) + payloadBytes;
             if (!batch.isEmpty() && (batch.size() == BATCH_KEYS || bytes + weight > BATCH_BYTES)) {
                 writeBatch(batch);
                 batch.clear();
                 bytes = 0;
             }
-            batch.add(new ReplaceOneModel<>(new Document("_id", id), row(id, captured), new ReplaceOptions().upsert(true)));
+            batch.add(new ReplaceOneModel<>(new Document("_id", id), replacement, new ReplaceOptions().upsert(true)));
             bytes += weight;
         }
         writeBatch(batch);
@@ -594,8 +599,38 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         return new OrderedStateStore.Entry(key, orderedState(row));
     }
     private Document id(String key) { return new Document("placement", address).append("key", OperatorStateText.encode(Objects.requireNonNull(key, "key"))); }
-    private Document row(Document id, byte[] value) { return new Document("_id", id).append(FORMAT_VERSION_FIELD, table == SystemCollections.CACHE_NEST_STATE ? 2 : 1).append(STATE_FIELD, new Binary(value)); }
+    private Document row(Document id, byte[] value) {
+        if (joinKind != null) return MongoJoinStateDocument.write(access, id, joinKind, value);
+        return new Document("_id", id).append(FORMAT_VERSION_FIELD, table == SystemCollections.CACHE_NEST_STATE ? 2 : 1)
+                .append(STATE_FIELD, new Binary(value));
+    }
+
+    void requireCompatibleJoin(ClientSession session) {
+        // A generation has one writer format. Probe one indexed header per registered placement.
+        // Each actual load, including a batched one, still validates its full payload.
+        var first = rows().find(session, new Document("_id.placement", address)).hintString("operator_placement")
+                .projection(new Document(FORMAT_VERSION_FIELD, 1).append("state.kind", 1)
+                        .append("state.payloadVersion", 1).append("payloadType", new Document("$type", "$state.payload")))
+                .first();
+        if (first == null) return;
+        if (Integer.valueOf(MongoJoinStateDocument.FORMAT).equals(first.get(FORMAT_VERSION_FIELD))) {
+            if (!(first.get(STATE_FIELD) instanceof Document state) || !joinKind.equals(state.get("kind"))
+                    || !Integer.valueOf(1).equals(state.get("payloadVersion")) || !"object".equals(first.get("payloadType"))) {
+                throw access.unreadable("join-state-version");
+            }
+            return;
+        }
+        var id = first.get("_id", Document.class);
+        var row = rows().find(session, new Document("_id", id)).first();
+        if (row == null) throw access.unreadable("join-state");
+        decode(row, id);
+    }
     private byte[] decode(Document row, Document id) {
+        if (joinKind != null) {
+            if (!id.equals(row.get("_id")) || row.containsKey("pendingRelease") || row.containsKey("releaseKey"))
+                throw access.unreadable("join-state");
+            return MongoJoinStateDocument.read(access, joinKind, row);
+        }
         if (!id.equals(row.get("_id")) || !Integer.valueOf(table == SystemCollections.CACHE_NEST_STATE ? 2 : 1).equals(row.get(FORMAT_VERSION_FIELD))
                 || !(row.get(STATE_FIELD) instanceof Binary binary) || binary.getType() != 0) throw access.unreadable("operator-state");
         if (row.containsKey("pendingRelease") || row.containsKey("releaseKey")) {

@@ -278,5 +278,9 @@
   "TS0480069": {
     "message": "Pipeline {pipeline} source {source} needs {table} sequence {sequence}; the first retained shared sequence is {firstRetained}.",
     "solution": "Restore the direct read mode and resume from its retained checkpoint."
+  },
+  "TS0480070": {
+    "message": "Pipeline {pipeline} cannot resume because its saved Join state uses an older format.",
+    "solution": "Stop the pipeline and verify that previous writes have finished. Prepare a compatible target, clear the pipeline state and run a full load. Clearing state keeps target data."
   }
 }

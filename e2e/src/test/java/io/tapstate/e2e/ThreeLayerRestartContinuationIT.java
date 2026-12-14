@@ -496,7 +496,7 @@ class ThreeLayerRestartContinuationIT {
             var claim = claims.advanceExecution(claims.readPipeline(old).orElseThrow().claim(), 1, java.util.Set.of(owner.nodeId())).orElseThrow();
             var location = new OperatorPlacement(old, cacheDb, OperatorPlacement.Resource.JOIN_FACTS, "join", "fact", "facts");
             var cold = cache.operatorState(location, WorkloadClaimFence.from(claim), active);
-            for (int index = 0; index < 270; index++) cold.save(location.mapName(), "key-" + index, new byte[]{1, 2});
+            for (int index = 0; index < 270; index++) cold.save(location.mapName(), "key-" + index, joinFact(1));
             var successor = new PipelineIntentScope(cluster, business.bindingVersion(), business.cacheIncarnation(), "retired", 2);
             // Request the clearing rebuild after the first generation has been prepared and populated.
             var initialIntent = configuration.intents().load("retired").orElseThrow();
@@ -510,7 +510,7 @@ class ThreeLayerRestartContinuationIT {
             var replacementClaim = WorkloadClaimFence.from(claims.advanceExecution(claims.readPipeline(successor).orElseThrow().claim(),
                     1, java.util.Set.of(owner.nodeId())).orElseThrow());
             var laterLocation = new OperatorPlacement(successor, cacheDb, OperatorPlacement.Resource.JOIN_FACTS, "join", "fact", "facts");
-            cache.operatorState(laterLocation, replacementClaim, active).save(laterLocation.mapName(), "later", new byte[]{9});
+            cache.operatorState(laterLocation, replacementClaim, active).save(laterLocation.mapName(), "later", joinFact(9));
             var deletion = configuration.retirements().begin(new PipelineRetirementRequest("fixture-delete", successor,
                     CanonicalHash.of(pipeline), java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(replacementClaim,
                     cache.pipelineStates(successor).read("retired").orElseThrow().epoch()))));
@@ -616,5 +616,9 @@ class ThreeLayerRestartContinuationIT {
         return new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
                 .withCreateContainerCmdModifier(command -> command.getHostConfig()
                         .withMemory(768L * 1024 * 1024).withNanoCPUs(1_000_000_000L));
+    }
+
+    private static byte[] joinFact(int value) {
+        return ("{\"fields\":[[\"id\"," + value + "]]}").getBytes(java.nio.charset.StandardCharsets.UTF_8);
     }
 }

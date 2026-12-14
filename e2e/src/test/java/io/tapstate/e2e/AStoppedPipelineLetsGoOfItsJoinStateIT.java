@@ -78,8 +78,9 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
 
     private static final String OTHER_PIPELINE = "other_pipeline";
 
-    /** Bytes nobody reads: what is asked of the neighbour's entry is presence, not content. */
-    private static final byte[] HELD = "a-neighbour-mid-run".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] HELD = """
+            {"fields":[["name","a-neighbour-mid-run"]]}
+            """.getBytes(StandardCharsets.UTF_8);
     private static final String KEY = "held-1";
 
     @BeforeAll
@@ -178,6 +179,88 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
             execute(mysql, "UPDATE customers SET name = 'adelaide' WHERE id = 1");
             awaitName(mongo, target, 10, "adelaide",
                     "a dimension change to reach a row published before the stop");
+        }
+    }
+
+    // A declarative restart cannot discard the member's hot maps and examine the retained state.
+    @Test
+    void aColdMemberRecomputesExistingOrdersAfterADimensionUpdate(@org.junit.jupiter.api.io.TempDir java.nio.file.Path plugins)
+            throws Exception {
+        var mysql = SharedMySql.settings("join_cold");
+        seed(mysql);
+        try (var storage = PreparedNativeStore.create(); var mongo = new MongoEndpoints();
+                var reader = MongoClients.create(storage.cacheUri())) {
+            var target = EndpointAddress.uri(storage.masterUri());
+            var database = reader.getDatabase(storage.cacheDatabase());
+            PipelineIntentScope scope;
+            try (var server = Tiers.REAL_PROCESS.launch(storage, plugins)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
+                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                control.apply(Map.of("shop_db.tap.yml", sourceYaml(mysql),
+                        "join_pipeline.tap.yml", pipelineYaml(PIPELINE_ID, TARGET)));
+                control.discoverSchema("shop_db", "mysql", mysql);
+                control.lifecycle(PIPELINE_ID, LifecycleVerb.START);
+                awaitName(mongo, target, 10, "ada", "the original order");
+                awaitName(mongo, target, 11, "bo", "the unaffected order");
+                Await.until("both Join snapshots to land", Duration.ofSeconds(60), () -> {
+                    var tables = control.snapshotTables(PIPELINE_ID);
+                    return tables.size() == 2 && tables.values().stream().allMatch(t -> t.landed());
+                }, () -> control.snapshotTables(PIPELINE_ID).toString());
+                scope = NativePipelineScopes.current(storage, PIPELINE_ID);
+                control.stop(PIPELINE_ID, false);
+                Await.until("the original writer to stop", Duration.ofSeconds(60),
+                        () -> control.state(PIPELINE_ID).filter(io.tapstate.core.lifecycle.PipelineState.STOPPED::equals).isPresent(),
+                        () -> control.failure(PIPELINE_ID).toString());
+            }
+            for (var table : java.util.List.of(SystemCollections.CACHE_JOIN_FACTS, SystemCollections.CACHE_JOIN_DIMENSIONS,
+                    SystemCollections.CACHE_JOIN_INDEXES, SystemCollections.CACHE_JOIN_WRITERS)) {
+                assertThat(held(database, table, scope)).as(table.collectionName()).isPositive();
+                var row = table.on(database).find(new Document("_id.placement.scope", NativePipelineScopes.document(scope))).first();
+                assertThat(row.get("formatVersion")).isEqualTo(3);
+                var state = row.get("state", Document.class);
+                assertThat(state).containsEntry("payloadVersion", 1);
+                assertThat(state.get("payload")).isInstanceOf(Document.class);
+            }
+            try (var server = Tiers.REAL_PROCESS.launch(storage, plugins)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.lifecycle(PIPELINE_ID, LifecycleVerb.START);
+                Await.until("the second process to resume", Duration.ofSeconds(60),
+                        () -> control.state(PIPELINE_ID).filter(io.tapstate.core.lifecycle.PipelineState.RUNNING::equals).isPresent(),
+                        () -> control.failure(PIPELINE_ID).toString());
+                assertThat(NativePipelineScopes.current(storage, PIPELINE_ID)).isEqualTo(scope);
+                execute(mysql, "UPDATE customers SET name = 'adelaide' WHERE id = 1");
+                awaitName(mongo, target, 10, "adelaide", "the restored index to reach the original order");
+                assertThat(nameOf(mongo, target, 11)).isEqualTo("bo");
+                assertThat(control.snapshotRowsRead(PIPELINE_ID)).containsEntry("orders", 0L).containsEntry("customers", 0L);
+                control.stop(PIPELINE_ID, false);
+                Await.until("the resumed writer to stop", Duration.ofSeconds(60),
+                        () -> control.state(PIPELINE_ID).filter(io.tapstate.core.lifecycle.PipelineState.STOPPED::equals).isPresent(),
+                        () -> control.failure(PIPELINE_ID).toString());
+                var facts = SystemCollections.CACHE_JOIN_FACTS.on(database);
+                var filter = new Document("_id.placement.scope", NativePipelineScopes.document(scope));
+                var stream = new java.io.ByteArrayOutputStream();
+                try (var out = new java.io.ObjectOutputStream(stream)) { out.writeObject(Map.of("id", 10)); }
+                var legacy = new Document("formatVersion", 1).append("state", new org.bson.types.Binary(stream.toByteArray()));
+                assertThat(facts.updateMany(filter, new Document("$set", legacy)).getModifiedCount()).isEqualTo(2);
+                var before = NativePipelineScopes.intent(storage, PIPELINE_ID);
+                var checkpoint = SystemCollections.CACHE_PIPELINE_STATE.on(database);
+                var identity = new Document("_id", PIPELINE_ID);
+                var position = checkpoint.find(identity).first();
+                assertThat(position).isNotNull();
+                var refused = control.startExpectingRefusal(PIPELINE_ID);
+                assertThat(refused.status()).isEqualTo(409);
+                assertThat(refused.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_STATE_REBUILD_REQUIRED.code());
+                assertThat(NativePipelineScopes.intent(storage, PIPELINE_ID)).isEqualTo(before);
+                assertThat(checkpoint.find(identity).first()).isEqualTo(position);
+                assertThat(facts.countDocuments(new Document(filter).append("formatVersion", 1))).isEqualTo(2);
+                assertThat(nameOf(mongo, target, 10)).isEqualTo("adelaide");
+                control.stop(PIPELINE_ID, true);
+                NativePipelineScopes.awaitCleared(control, storage, scope, Duration.ofSeconds(60));
+                assertThat(nameOf(mongo, target, 10)).isEqualTo("adelaide");
+            }
         }
     }
 

@@ -157,6 +157,9 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition NEST_REPLACEMENT_CAPACITY =
             DEFINITIONS.define(51, Severity.ERROR, Set.of(PIPELINE, "target", "roots", "maxRoots", BYTES, "maxBytes"));
 
+    public static final ProductErrorDefinition JOIN_STATE_REBUILD_REQUIRED =
+            DEFINITIONS.define(70, Severity.ERROR, Set.of(PIPELINE));
+
     private IoErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

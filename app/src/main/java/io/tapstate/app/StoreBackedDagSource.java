@@ -318,6 +318,8 @@ final class StoreBackedDagSource implements DagSource {
             io.tapstate.spi.store.DerivedSchemaStore records, PipelineConvergencePass pass,
             java.util.function.BiConsumer<Set<String>, Map<String, String>> connectorInputs) {
         PipelineResource authored = PipelineInlining.inline(StoredArtifacts.requirePipeline(snapshot,pipelineId),snapshot);
+        if (pass != null && storePort instanceof ThreeLayerStorePort nativeStore)
+            nativeStore.requireCompatibleJoin(pass.scope(), authored);
         var sources = authored.sourceIds().stream().distinct().map(id -> StoredArtifacts.requireSource(snapshot,id)).toList();
         var schemas = pass != null && storePort instanceof ThreeLayerStorePort nativeStore
                 ? nativeStore.startSchemas() : storePort.schemas();

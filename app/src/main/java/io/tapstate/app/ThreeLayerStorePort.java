@@ -38,6 +38,14 @@ final class ThreeLayerStorePort implements StorePort {
                 bound.cache().srsReplicaControls(scope, this::active), source, target);
     }
 
+    void requireCompatibleJoin(PipelineIntentScope scope, io.tapstate.core.model.PipelineResource pipeline) {
+        if (pipeline.transforms() != null && pipeline.transforms().stream().anyMatch(step ->
+                step instanceof io.tapstate.core.model.Step.Use || step instanceof io.tapstate.core.model.Step.Inline inline
+                        && inline.body() instanceof io.tapstate.core.model.TransformBody.Join)) {
+            bound.cache().requireCompatibleJoin(scope, this::active);
+        }
+    }
+
     SrsReplicaLookup replicaLookup() {
         active();
         return bound.cache().srsReplicaLookup(business(), this::active);
@@ -529,6 +537,7 @@ final class ThreeLayerStorePort implements StorePort {
             var checkpoint = desired.isPresent() && value.preparation().phase() == PipelinePreparation.Phase.COMPLETE
                     ? Optional.of(bound.cache().startCheckpoint(original, ThreeLayerStorePort.this::active)) : Optional.<CheckpointDoc>empty();
             active();
+            if (checkpoint.isPresent()) requireCompatibleJoin(original, value.pipeline());
             return new StartEntry(value.pipeline(), intent, checkpoint);
         }
         @Override public StartIntent readForStart(String pipeline) {
