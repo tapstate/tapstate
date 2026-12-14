@@ -276,7 +276,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 SrsReplicaRows.KeyChange.UNKNOWN, null);
     }
 
-    private static NativeSrsReplicaTable.PhysicalTarget target(SourceTable table, SrsReplicaSettingsStore.RowKey key, String name) {
+    static NativeSrsReplicaTable.PhysicalTarget target(SourceTable table, SrsReplicaSettingsStore.RowKey key, String name) {
         var existing = table.fields().stream().map(SourceField::name).collect(java.util.stream.Collectors.toSet());
         String escape = "_srs_source_id";
         while (existing.contains(escape)) escape += "_";

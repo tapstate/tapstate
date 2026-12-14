@@ -282,5 +282,9 @@
   "TS0480070": {
     "message": "Pipeline {pipeline} cannot resume because its saved Join state uses an older format.",
     "solution": "Stop the pipeline and verify that previous writes have finished. Prepare a compatible target, clear the pipeline state and run a full load. Clearing state keeps target data."
+  },
+  "TS0480071": {
+    "message": "Pipeline {pipeline} cannot verify exclusive access to the Join target or confirm that earlier writes have ended.",
+    "solution": "Verify the physical target and its exclusive allocation. Confirm that earlier transactions have committed or rolled back and that their writers have closed before resuming."
   }
 }

@@ -46,6 +46,14 @@ final class ThreeLayerStorePort implements StorePort {
         }
     }
 
+    Optional<JoinReplicaPreparation> prepareJoinReplica(String step, io.tapstate.core.sql.JoinPlan plan,
+            Map<String, JoinReplicaPreparation.Input> inputs, String destination,
+            io.tapstate.adapters.mongostore.JoinTargetAllocation authority) {
+        active();
+        return JoinReplicaPreparation.prepare(bound.cache(), configuration.srsReplicaSettings(), step, plan,
+                inputs, destination, authority, this::active);
+    }
+
     SrsReplicaLookup replicaLookup() {
         active();
         return bound.cache().srsReplicaLookup(business(), this::active);

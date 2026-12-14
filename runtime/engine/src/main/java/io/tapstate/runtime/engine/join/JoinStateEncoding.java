@@ -18,8 +18,18 @@ import java.util.*;
  * The scoped byte port carries canonical Extended JSON. Placement, kind and on-disk versions
  * belong to the storage adapter. User field names are data, never BSON field names.
  */
-final class JoinStateEncoding {
+public final class JoinStateEncoding {
     private JoinStateEncoding() {}
+
+    public static byte[] encodeRow(Map<String, Object> row) {
+        return encode("join-result", row);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Map<String, Object> decodeRow(byte[] payload) {
+        if (decode("join-result", payload) instanceof Map<?, ?> row) return (Map<String, Object>) row;
+        throw new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "join-result", "field", "row"), null);
+    }
 
     static byte[] encode(String namespace, Object state) {
         try {

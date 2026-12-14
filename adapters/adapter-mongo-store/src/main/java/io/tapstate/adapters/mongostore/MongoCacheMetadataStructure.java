@@ -36,6 +36,9 @@ final class MongoCacheMetadataStructure {
             SystemCollections.CACHE_NEST_WRITE_FENCES)).toList();
     private static final List<SystemCollections> RETAINED_OPERATOR_TABLES = List.of(
             SystemCollections.CACHE_AGGREGATE_STATE, SystemCollections.CACHE_NEST_WRITE_FENCES);
+    static final List<SystemCollections> JOIN_RESULTS = List.of(SystemCollections.CACHE_JOIN_RESULTS,
+            SystemCollections.CACHE_JOIN_PROGRESS, SystemCollections.CACHE_JOIN_REPLAY,
+            SystemCollections.CACHE_JOIN_TARGET_OWNERS);
     static final List<SystemCollections> SRS_LOG_MANAGEMENT_TABLES = List.of(
             SystemCollections.SRS_LOG_DAILY, SystemCollections.SRS_BATCH_CHECKPOINTS);
     private static final SystemCollections.IndexSpec FILE_NAMES = new SystemCollections.IndexSpec(
@@ -69,8 +72,17 @@ final class MongoCacheMetadataStructure {
         var tables = new java.util.ArrayList<>(BUSINESS_TABLES);
         tables.add(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS);
         tables.add(SystemCollections.SRS_REPLICA_CONTROL);
+        tables.addAll(JOIN_RESULTS);
         tables.addAll(SRS_LOG_MANAGEMENT_TABLES);
         prepareInTransaction(session, requireActive, tables);
+    }
+
+    void prepareJoinResults(ClientSession session, Runnable active) {
+        prepareInTransaction(session, active, JOIN_RESULTS);
+    }
+
+    boolean hasJoinResults() {
+        return !collections(names(JOIN_RESULTS)).isEmpty();
     }
 
     boolean hasSrsReplicaControls() {

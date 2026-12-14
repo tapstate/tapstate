@@ -1,0 +1,122 @@
+package io.tapstate.app;
+
+import io.tapstate.adapters.mongostore.JoinTargetAllocation;
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.MongoJoinResultStore;
+import io.tapstate.adapters.pdk.PdkSinkPort;
+import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.spi.sink.SinkConfig;
+import io.tapstate.spi.sink.TargetTable;
+import io.tapstate.spi.sink.WriteMode;
+import io.tapstate.core.common.JsonWriter;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.sql.JoinPlan;
+import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.SrsReplicaId;
+import io.tapstate.spi.store.SrsReplicaScan;
+import io.tapstate.spi.store.SrsReplicaSettingsStore;
+
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.Executor;
+
+/** Resolve only this pipeline's pinned snapshot and its original capture coordinates. */
+record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore results,
+        Map<String, String> anchors, String pipeline, Map<String, Input> inputs) {
+    record Input(PipelineCaptureBindings.LoggedSource binding, SourceResource source, String table, String stream) {}
+
+    record Target(SinkConfig config, TargetTable table, String bindingFingerprint) {
+        String contract() {
+            return CanonicalHash.ofText(JsonWriter.write(List.of(bindingFingerprint, config.connectorId(),
+                    config.writeMode().name(), table.name(), table.fields().stream().map(field -> field.name()).toList(),
+                    table.writeKey())));
+        }
+    }
+
+    static Optional<JoinReplicaPreparation> prepare(MongoCacheDomain cache, SrsReplicaSettingsStore settings,
+            String step, JoinPlan plan, Map<String, Input> inputs, String destination,
+            JoinTargetAllocation authority, Runnable active) {
+        var fact = inputs.get(plan.factSource().name()).binding().run();
+        var stores = cache.runtimeSrs(fact.cacheScope(), active);
+        var controls = cache.srsReplicaControls(fact.cacheScope(), active);
+        var dimensions = new LinkedHashMap<String, JoinReplicaMatches.Dimension>();
+        var anchors = new LinkedHashMap<String, String>();
+        for (var alias : plan.from().sources()) {
+            if (alias.alternativeOf() != null) continue;
+            var input = inputs.get(alias.name());
+            var run = input.binding().run();
+            String table = input.table();
+            if (!run.scope().equals(fact.scope()) || !run.originalClaim().equals(fact.originalClaim())
+                    || !stores.consumers().attached(run, table)) throw unavailable(run.miningChainId());
+            var chain = stores.chains().load(run.miningChainId()).orElseThrow(() -> unavailable(run.miningChainId()));
+            var progress = stores.consumers().snapshotResumeProgress(run.context())
+                    .orElseThrow(() -> unavailable(run.miningChainId()));
+            var snapshot = progress.snapshot();
+            if (snapshot == null || snapshot.snapshotEpoch() != input.binding().snapshotEpoch()
+                    || run.membershipRevision() != progress.membershipRevision()
+                    || !snapshot.models().containsKey(table) || !input.binding().recoveryAfter().containsKey(table))
+                throw unavailable(run.miningChainId());
+            var model = stores.models().require(snapshot.models().get(table));
+            long floor = input.binding().recoveryAfter().get(table);
+            var identity = NativeSrsManagement.identity(input.source(), chain.captureId(), table);
+            long generation = 0;
+            long keyVersion = 0;
+            if (!alias.equals(plan.factSource())) {
+                var configured = settings.get(identity).filter(SrsReplicaSettingsStore.Settings::enabled);
+                if (configured.isEmpty()) return Optional.empty();
+                var key = configured.get().rowKey();
+                NativeSrsReplicaCoordinator.requireImageAdmission(identity, key);
+                var id = new SrsReplicaId(fact.cacheScope(), identity.sourceId(), identity.binding(),
+                        identity.database(), identity.schema(), table);
+                var current = controls.load(id).orElse(null);
+                keyVersion = configured.get().keyVersion();
+                if (current == null || !current.canRead(current.generation(), keyVersion, floor)
+                        || current.pendingWrite() != null) return Optional.empty();
+                generation = current.generation();
+                var rows = NativeSrsReplicaCoordinator.target(model.table(), key, current.collection()).rows();
+                dimensions.put(alias.name(), new JoinReplicaMatches.Dimension(
+                        new SrsReplicaScan.Table(id, generation, keyVersion, floor), rows));
+            }
+            anchors.put(alias.name(), JsonWriter.write(List.of(identity.sourceId(), chain.captureId(), identity.database(),
+                    identity.schema(), table, run.miningChainId(), model.key().captureEpoch(), model.key().modelVersion(),
+                    snapshot.snapshotEpoch(), snapshot.sourcePosition(), floor, generation, keyVersion)));
+        }
+        var lookup = (SrsReplicaScan) cache.srsReplicaLookup(fact.cacheScope(), active);
+        var matches = new JoinReplicaMatches(plan, dimensions, lookup, new SrsReplicaScan.Budget(256, 1024 * 1024));
+        if (!matches.prepare()) return Optional.empty();
+        return Optional.of(new JoinReplicaPreparation(matches, cache.joinResults(fact.scope(), fact.originalClaim(),
+                step, destination, authority, active), Map.copyOf(anchors), fact.scope().pipelineId(), Map.copyOf(inputs)));
+    }
+
+    JoinReplicaFullLoad open(MongoJoinResultStore.Challenge challenge, JoinTargetAllocation.Receipt receipt,
+            Target target, PdkSinkPort sinks, Executor cleanup) {
+        if (target.config().writeMode() != WriteMode.UPSERT || target.bindingFingerprint().isBlank())
+            throw new TapstateException(IoError.JOIN_TARGET_UNPROVEN, Map.of("pipeline", pipeline), null);
+        results.admit(challenge, receipt, target.contract(), anchors);
+        var keys = target.table().writeKey();
+        var writer = sinks.openPreparedJoin(target.config(), target.table(), keys);
+        return new JoinReplicaFullLoad(pipeline, matches, results, keys, writer, cleanup);
+    }
+
+    /**
+     * Publish only the original writer's snapshot bounds. Other targets report independently
+     * through the existing roster. A crash after finishScan can publish the same bounds again.
+     */
+    void acknowledge(long scan, io.tapstate.runtime.engine.SinkAck sink) {
+        var saved = results.checkpoint();
+        if (!saved.complete() || saved.scan() != scan)
+            throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+        for (var input : inputs.values()) {
+            sink.bounded(input.stream(), io.tapstate.core.event.SourceOrder.snapshotRow(input.binding().snapshotEpoch()),
+                    input.binding().run().originalClaim());
+        }
+        sink.flush(true);
+    }
+
+    private static TapstateException unavailable(String chain) {
+        return new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", chain), null);
+    }
+}

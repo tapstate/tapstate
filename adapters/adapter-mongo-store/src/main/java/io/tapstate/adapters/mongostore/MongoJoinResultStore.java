@@ -1,0 +1,491 @@
+package io.tapstate.adapters.mongostore;
+
+import com.mongodb.client.ClientSession;
+import com.mongodb.client.MongoCollection;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.store.IoError;
+import org.bson.Document;
+import org.bson.RawBsonDocument;
+import org.bson.types.Binary;
+
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.function.Function;
+
+import static io.tapstate.adapters.mongostore.SystemCollections.*;
+
+/**
+ * A serialized current-result writer. Each fact replacement is one batch. Only its head fragment
+ * may be in flight. A confirmed fragment hands recovery to its contribution before reusing space.
+ */
+public final class MongoJoinResultStore {
+    private static final int PAGE_BYTES = 1024 * 1024;
+    private static final int WINDOW_ITEMS = 16_384;
+    private static final long WINDOW_BYTES = 64L * PAGE_BYTES;
+    private final MongoCachePipelineAccess access;
+    private final Document run;
+    private final JoinTargetAllocation authority;
+    private final String destination;
+    private final MongoCollection<Document> owners;
+    private final MongoCollection<Document> progress;
+    private final MongoCollection<Document> results;
+    private final MongoCollection<Document> replay;
+    private final String writer = UUID.randomUUID().toString();
+
+    MongoJoinResultStore(MongoCachePipelineAccess access, String step, String destination, JoinTargetAllocation authority) {
+        this.authority = Objects.requireNonNull(authority);
+        this.access = access;
+        this.destination = Objects.requireNonNull(destination);
+        run = new Document("scope", MongoPipelinePreparationFacts.scope(access.scope))
+                .append("step", Objects.requireNonNull(step)).append("destination", destination);
+        owners = CACHE_JOIN_TARGET_OWNERS.on(access.database);
+        progress = CACHE_JOIN_PROGRESS.on(access.database);
+        results = CACHE_JOIN_RESULTS.on(access.database);
+        replay = CACHE_JOIN_REPLAY.on(access.database);
+    }
+
+    /** The target authority must confirm the exact previous dispatch, even after process loss. */
+    public record Challenge(String destination, String writer, String previous, long revision, String pending) {}
+    public record Checkpoint(long prefix, long scan, String fact, boolean complete) {}
+    public record Effect(String operation, String fact, String identity, byte[] row, long desired, boolean keyed) {}
+    public record Change(String fact, String identity, byte[] row, long count, boolean keyed) {
+        public Change {
+            if (count < 0 || keyed && count > 1) throw new IllegalArgumentException("invalid Join contribution");
+        }
+    }
+
+    public byte[] request(Challenge challenge, String contract, String allocation, long expiresAt) {
+        if (!challenge.equals(challenge())) throw refused();
+        return authority.statement(access.scope, run.getString("step"), challenge, contract, allocation, expiresAt);
+    }
+
+    public Challenge challenge() {
+        return access.metadataTransaction(CACHE_JOIN_TARGET_OWNERS, false, session -> challenge(owner(session)));
+    }
+
+    private Challenge challenge(Document old) {
+        return new Challenge(destination, writer, old == null ? null : old.getString("writer"),
+                old == null ? 0L : old.getLong("revision"), old == null ? null : old.getString("pending"));
+    }
+
+    public Checkpoint admit(Challenge expected, JoinTargetAllocation.Receipt receipt,
+            String contract, Map<String, String> anchors) {
+        return write(session -> {
+            var old = owner(session);
+            if (!challenge(old).equals(expected) || writer.equals(expected.previous()) || contract.isBlank() || anchors.isEmpty()
+                    || !authority.verifies(access.scope, run.getString("step"), expected, contract, receipt)) throw refused();
+            String allocation = receipt.allocation();
+            var pin = anchors.entrySet().stream().sorted(Map.Entry.comparingByKey())
+                    .map(e -> new Document("source", e.getKey()).append("position", e.getValue())).toList();
+            var state = progress.find(session, new Document("_id", run)).first();
+            if (old == null) {
+                if (state != null) throw refused();
+                owners.insertOne(session, new Document("_id", destination).append("version", 1).append("run", run)
+                        .append("allocation", allocation).append("writer", writer).append("revision", 1L));
+                state = new Document("_id", run).append("version", 1).append("contract", contract)
+                        .append("anchors", pin).append("prefix", 0L).append("scan", 0L).append("fragment", 0L)
+                        .append("items", 0L).append("bytes", 0L).append("complete", false);
+                progress.insertOne(session, state);
+            } else {
+                if (!allocation.equals(old.get("allocation")) || state == null || !contract.equals(state.get("contract"))
+                        || !pin.equals(state.get("anchors")) || !Objects.equals(old.get("pending"), state.get("pending")))
+                    throw refused();
+                old.put("writer", writer);
+                saveOwner(session, old);
+            }
+            return checkpoint(state);
+        });
+    }
+
+    public Checkpoint checkpoint() {
+        return access.metadataTransaction(CACHE_JOIN_PROGRESS, false, session -> {
+            requireWriter(session);
+            return checkpoint(state(session));
+        });
+    }
+
+    public Checkpoint startScan() {
+        return update((session, state) -> {
+            if (state.getBoolean("complete") || state.containsKey("pending") || state.containsKey("fact")) throw refused();
+            state.put("scan", Math.incrementExact(state.getLong("scan")));
+            return checkpoint(state);
+        });
+    }
+
+    public void beginFact(String fact) {
+        update((session, state) -> {
+            if (state.getBoolean("complete") || state.getLong("scan") == 0 || state.containsKey("fact")) throw refused();
+            state.put("fact", Objects.requireNonNull(fact));
+            state.put("attempt", UUID.randomUUID().toString());
+            return null;
+        });
+    }
+
+    /** Build at most one candidate revision. No target call is allowed until the snapshot closes. */
+    public void stage(Change change) {
+        update((session, state) -> {
+            if (!change.fact().equals(state.get("fact")) || state.containsKey("pending") || change.count() < 1)
+                throw refused();
+            var key = new Document("_id", stagedId(change.fact(), change.identity()));
+            var previous = results.find(session, key).first();
+            var row = new Binary(change.row());
+            if (previous != null) {
+                if (change.keyed() || checked(previous).getBoolean("keyed") || !row.equals(previous.get("row")))
+                    throw refused();
+                results.updateOne(session, key, new Document("$inc", new Document("count", change.count())));
+            } else {
+                var next = key.append("run", run).append("version", 1).append("fact", change.fact())
+                        .append("value", change.identity()).append("active", false).append("keyed", change.keyed())
+                        .append("row", row).append("count", change.count()).append("revision", state.getLong("prefix") + 1);
+                if (new RawBsonDocument(next, access.database.getCodecRegistry().get(Document.class))
+                        .getByteBuffer().remaining() > PAGE_BYTES)
+                    throw new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", access.scope.pipelineId()), null);
+                results.insertOne(session, next);
+            }
+            return null;
+        });
+    }
+
+    private Document stagedId(String fact, String identity) {
+        return new Document("run", run).append("fact", fact).append("value", identity).append("staged", true);
+    }
+
+    public Optional<Change> staged() {
+        return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
+            requireWriter(session);
+            var state = state(session);
+            var row = candidate(session, state);
+            if (row == null) return Optional.empty();
+            return Optional.of(new Change(row.getString("fact"), row.getString("value"),
+                    row.get("row", Binary.class).getData(), row.getLong("count"), row.getBoolean("keyed")));
+        });
+    }
+
+    private Document candidate(ClientSession session, Document state) {
+        if (!state.containsKey("fact")) throw refused();
+        var row = results.find(session, new Document("run", run).append("fact", state.get("fact"))
+                .append("active", false)).first();
+        return row == null ? null : checked(row);
+    }
+
+    /** Discard only unissued candidates. Settled effects remain discoverable on the next scan. */
+    public void restartFact(String fact) {
+        boolean more;
+        do {
+            more = update((session, state) -> {
+                if (!fact.equals(state.get("fact")) || state.containsKey("pending")) throw refused();
+                var pending = new Document("run", run).append("fact", fact).append("active", false);
+                var ids = results.find(session, pending).projection(new Document("_id", 1)).limit(256)
+                        .map(doc -> doc.get("_id")).into(new java.util.ArrayList<>());
+                if (!ids.isEmpty()) results.deleteMany(session, pending.append("_id", new Document("$in", ids)));
+                if (ids.size() < 256) state.put("attempt", UUID.randomUUID().toString());
+                return ids.size() == 256;
+            });
+        } while (more);
+    }
+
+    /** Persist the proposed contribution before permitting any external call. */
+    public Effect dispatch(Change change) {
+        return update((session, state) -> {
+            if (!change.fact().equals(state.get("fact")) || state.containsKey("pending")) throw refused();
+            var group = new Document("run", run).append("value", change.identity()).append("active", true);
+            long desired = change.count();
+            var row = new Binary(change.row());
+            try (var cursor = results.find(session, group).batchSize(1).iterator()) {
+                while (cursor.hasNext()) {
+                    var contribution = checked(cursor.next());
+                    if (change.keyed() != contribution.getBoolean("keyed")) throw refused();
+                    if (!change.keyed() && !row.equals(contribution.get("row"))) throw refused();
+                    if (change.fact().equals(contribution.get("fact"))) continue;
+                    if (change.keyed()) throw refused();
+                    desired = Math.addExact(desired, contribution.getLong("count"));
+                }
+            }
+            var operation = UUID.randomUUID().toString();
+            var intent = new Document("_id", operation).append("version", 1).append("run", run)
+                    .append("writer", writer).append("batch", state.getLong("prefix") + 1)
+                    .append("fragment", state.getLong("fragment") + 1).append("fact", change.fact())
+                    .append("value", change.identity()).append("row", row).append("keyed", change.keyed())
+                    .append("count", change.count()).append("desired", desired).append("target", false)
+                    .append("settled", false);
+            reserve(session, state, intent);
+            replay.insertOne(session, intent);
+            state.put("pending", operation);
+            var owner = requireWriter(session);
+            owner.put("pending", operation);
+            saveOwner(session, owner);
+            return effect(intent);
+        });
+    }
+
+    public Optional<Effect> pending() {
+        return access.metadataTransaction(CACHE_JOIN_PROGRESS, false, session -> {
+            var owner = requireWriter(session);
+            var state = state(session);
+            if (!Objects.equals(owner.get("pending"), state.get("pending"))) throw refused();
+            return Optional.ofNullable(state.getString("pending")).map(id -> effect(intent(session, state, id)));
+        });
+    }
+
+    public record Peer(String identity, byte[] before, long count) {}
+
+    /** Rebuild this operation's comparison group after retirement of any previous handle. */
+    public void clearPeers(String operation) {
+        boolean more;
+        do {
+            more = update((session, state) -> {
+                intent(session, state, operation);
+                var group = new Document("run", run).append("peerOf", operation);
+                var rows = results.find(session, group).projection(new Document("size", 1)).limit(256)
+                        .into(new java.util.ArrayList<>());
+                var ids = rows.stream().map(row -> row.get("_id")).toList();
+                if (!ids.isEmpty()) {
+                    long removed = results.deleteMany(session, group.append("_id", new Document("$in", ids))).getDeletedCount();
+                    if (removed != ids.size()) throw refused();
+                    release(state, removed, rows.stream().mapToLong(row -> row.getLong("size")).sum());
+                }
+                return ids.size() == 256;
+            });
+        } while (more);
+    }
+
+    public void peer(String operation, String identity, byte[] before, boolean verify) {
+        update((session, state) -> {
+            intent(session, state, operation);
+            var key = new Document("_id", new Document("operation", operation).append("peer", identity));
+            var previous = results.find(session, key).first();
+            var bytes = new Binary(before);
+            if (previous == null) {
+                if (verify) throw refused();
+                var peer = key.append("run", run).append("version", 1).append("peerOf", operation)
+                        .append("value", identity).append("row", bytes).append("count", 1L);
+                reserve(session, state, peer);
+                results.insertOne(session, peer);
+            } else {
+                if (!bytes.equals(checked(previous).get("row")) || !run.equals(previous.get("run"))) throw refused();
+                if (verify && previous.getLong("count") == 1) {
+                    results.deleteOne(session, key);
+                    release(state, 1, previous.getLong("size"));
+                } else results.updateOne(session, key, new Document("$inc", new Document("count", verify ? -1L : 1L)));
+            }
+            return null;
+        });
+    }
+
+    public Optional<Peer> nextPeer(String operation, String after) {
+        return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
+            requireWriter(session);
+            intent(session, state(session), operation);
+            var filter = new Document("run", run).append("peerOf", operation);
+            if (after != null) filter.append("value", new Document("$gt", after));
+            var row = results.find(session, filter).sort(new Document("value", 1)).first();
+            return row == null ? Optional.empty() : Optional.of(new Peer(checked(row).getString("value"),
+                    row.get("row", Binary.class).getData(), row.getLong("count")));
+        });
+    }
+
+    public void committed(String operation) {
+        update((session, state) -> {
+            var intent = intent(session, state, operation);
+            if (results.find(session, new Document("run", run).append("peerOf", operation))
+                    .projection(new Document("_id", 1)).first() != null) throw refused();
+            intent.put("target", true);
+            replay.replaceOne(session, new Document("_id", operation), intent);
+            return null;
+        });
+    }
+
+    public void settle(String operation) {
+        update((session, state) -> {
+            var intent = intent(session, state, operation);
+            if (!intent.getBoolean("target")) throw refused();
+            var id = new Document("run", run).append("fact", intent.get("fact")).append("value", intent.get("value"));
+            var key = new Document("_id", id);
+            if (intent.getLong("count") == 0L) results.deleteOne(session, key);
+            else {
+                var contribution = new Document("_id", id).append("version", 1).append("run", run)
+                        .append("fact", intent.get("fact")).append("value", intent.get("value"))
+                        .append("row", intent.get("row")).append("count", intent.get("count"))
+                        .append("keyed", intent.get("keyed")).append("active", true)
+                        .append("revision", intent.get("batch")).append("scan", state.get("scan"))
+                        .append("attempt", state.get("attempt"));
+                results.replaceOne(session, key, contribution, new com.mongodb.client.model.ReplaceOptions().upsert(true));
+            }
+            results.deleteOne(session, new Document("_id", stagedId(intent.getString("fact"), intent.getString("value"))));
+            var owner = requireWriter(session);
+            if (!operation.equals(owner.remove("pending"))) throw refused();
+            saveOwner(session, owner);
+            state.remove("pending");
+            state.put("fragment", intent.getLong("fragment"));
+            intent.put("settled", true);
+            replay.replaceOne(session, new Document("_id", operation), intent);
+            // Keep a single batch receipt until its outer prefix advances. All preceding fragments
+            // have handed their complete retraction basis to the live contribution in this transaction.
+            if (intent.getLong("fragment") > 1) {
+                var prior = replay.findOneAndDelete(session, new Document("run", run).append("batch", intent.get("batch"))
+                        .append("fragment", intent.getLong("fragment") - 1).append("settled", true));
+                release(state, 1, checked(prior).getLong("size"));
+            }
+            return null;
+        });
+    }
+
+    /** Unvisited effects of this fact must be explicitly reconciled to zero before confirmation. */
+    public Optional<Change> stale() {
+        return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
+            requireWriter(session);
+            var state = state(session);
+            if (!state.containsKey("fact")) throw refused();
+            return Optional.ofNullable(stale(session, state)).map(row -> new Change(row.getString("fact"),
+                    row.getString("value"), row.get("row", Binary.class).getData(), 0, row.getBoolean("keyed")));
+        });
+    }
+
+    private Document stale(ClientSession session, Document state) {
+        var row = results.find(session, new Document("run", run).append("fact", state.get("fact"))
+                .append("active", true).append("attempt", new Document("$ne", state.get("attempt")))).first();
+        return row == null ? null : checked(row);
+    }
+
+    public Checkpoint confirmPrivate(String fact) {
+        return update((session, state) -> {
+            if (!fact.equals(state.get("fact")) || state.containsKey("pending") || stale(session, state) != null
+                    || candidate(session, state) != null)
+                throw refused();
+            state.remove("fact");
+            state.remove("attempt");
+            state.put("prefix", state.getLong("prefix") + 1);
+            state.put("fragment", 0L);
+            return checkpoint(state);
+        });
+    }
+
+    public Optional<String> unseen() {
+        return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
+            requireWriter(session);
+            return Optional.ofNullable(unseen(session, state(session))).map(row -> row.getString("fact"));
+        });
+    }
+
+    private Document unseen(ClientSession session, Document state) {
+        var row = results.find(session, new Document("run", run).append("active", true)
+                .append("scan", new Document("$lt", state.get("scan"))))
+                .first();
+        return row == null ? null : checked(row);
+    }
+
+    public Checkpoint finishScan(long scan) {
+        return update((session, state) -> {
+            if (scan < 1 || scan != state.getLong("scan") || state.containsKey("fact")
+                    || state.containsKey("pending") || unseen(session, state) != null) throw refused();
+            state.put("complete", true);
+            return checkpoint(state);
+        });
+    }
+
+    private void reserve(ClientSession session, Document state, Document row) {
+        row.put("size", 0L);
+        long size = new RawBsonDocument(row, access.database.getCodecRegistry().get(Document.class))
+                .getByteBuffer().remaining();
+        if (size > PAGE_BYTES) throw new TapstateException(IoError.DOCUMENT_TOO_LARGE,
+                Map.of("id", access.scope.pipelineId()), null);
+        if (state.getLong("items") >= WINDOW_ITEMS - 256 || state.getLong("bytes") + size > WINDOW_BYTES - PAGE_BYTES)
+            reclaim(session, state, 256);
+        if (state.getLong("items") >= WINDOW_ITEMS || state.getLong("bytes") + size > WINDOW_BYTES) throw refused();
+        row.put("size", size);
+        state.put("items", state.getLong("items") + 1);
+        state.put("bytes", state.getLong("bytes") + size);
+    }
+
+    private static void release(Document state, long items, long bytes) {
+        state.put("items", state.getLong("items") - items);
+        state.put("bytes", state.getLong("bytes") - bytes);
+    }
+
+    public long reclaim() {
+        return update((session, state) -> {
+            reclaim(session, state, 256);
+            return state.getLong("items");
+        });
+    }
+
+    private void reclaim(ClientSession session, Document state, int limit) {
+        var eligible = new Document("run", run).append("settled", true)
+                .append("batch", new Document("$lte", state.getLong("prefix")));
+        var retired = replay.find(session, eligible).projection(new Document("size", 1)).limit(limit)
+                .into(new java.util.ArrayList<>());
+        if (retired.isEmpty()) return;
+        var ids = retired.stream().map(row -> row.get("_id")).toList();
+        long removed = replay.deleteMany(session, eligible.append("_id", new Document("$in", ids))).getDeletedCount();
+        if (removed != ids.size()) throw refused();
+        release(state, removed, retired.stream().mapToLong(row -> row.getLong("size")).sum());
+    }
+
+    private Document intent(ClientSession session, Document state, String operation) {
+        if (!operation.equals(state.get("pending"))) throw refused();
+        var row = checked(replay.find(session, new Document("_id", operation).append("run", run)).first());
+        if (row.getBoolean("settled") || !row.getString("fact").equals(state.get("fact"))
+                || row.getLong("batch") != state.getLong("prefix") + 1
+                || row.getLong("fragment") != state.getLong("fragment") + 1) throw refused();
+        return row;
+    }
+
+    private static Effect effect(Document row) {
+        return new Effect(row.getString("_id"), row.getString("fact"), row.getString("value"),
+                row.get("row", Binary.class).getData(), row.getLong("desired"), row.getBoolean("keyed"));
+    }
+
+    private Checkpoint checkpoint(Document state) {
+        checked(state);
+        return new Checkpoint(state.getLong("prefix"), state.getLong("scan"), state.getString("fact"),
+                state.getBoolean("complete"));
+    }
+
+    private Document owner(ClientSession session) {
+        var owner = owners.find(session, new Document("_id", destination)).first();
+        if (owner != null && !run.equals(checked(owner).get("run"))) throw refused();
+        return owner;
+    }
+
+    private Document requireWriter(ClientSession session) {
+        var owner = owner(session);
+        if (owner == null || !writer.equals(owner.get("writer"))) throw refused();
+        return owner;
+    }
+
+    private void saveOwner(ClientSession session, Document owner) {
+        var previous = owner.getLong("revision");
+        owner.put("revision", previous + 1);
+        if (owners.replaceOne(session, new Document("_id", destination).append("revision", previous), owner)
+                .getMatchedCount() != 1) throw refused();
+    }
+
+    private Document state(ClientSession session) {
+        return checked(progress.find(session, new Document("_id", run)).first());
+    }
+
+    private Document checked(Document row) {
+        if (row == null || !Integer.valueOf(1).equals(row.get("version"))) throw access.unreadable("join-results");
+        return row;
+    }
+
+    private <T> T update(java.util.function.BiFunction<ClientSession, Document, T> action) {
+        return write(session -> {
+            requireWriter(session);
+            var state = state(session);
+            var value = action.apply(session, state);
+            progress.replaceOne(session, new Document("_id", run), state);
+            return value;
+        });
+    }
+
+    private <T> T write(Function<ClientSession, T> action) {
+        return access.metadataTransaction(CACHE_JOIN_PROGRESS, true, action);
+    }
+
+    private TapstateException refused() {
+        return new TapstateException(IoError.JOIN_TARGET_UNPROVEN, Map.of("pipeline", access.scope.pipelineId()), null);
+    }
+}

@@ -336,6 +336,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             inspectionGeneration = structures.currentGeneration();
         }
         var required = java.util.EnumSet.copyOf(MongoCacheMetadataStructure.BUSINESS_TABLES);
+        required.addAll(MongoCacheMetadataStructure.JOIN_RESULTS);
         required.addAll(MongoCacheMetadataStructure.SRS_LOG_MANAGEMENT_TABLES);
         required.add(SystemCollections.CACHE_IDENTITY);
         required.add(SystemCollections.CACHE_SCHEMA_MIGRATIONS);
@@ -393,6 +394,31 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             }
             active.run();
         });
+    }
+
+    public void prepareJoinResults(CacheBusinessScope expected, Runnable requireActive) {
+        Runnable active = () -> { businessActive(); requireActive.run(); };
+        var structure = new MongoCacheMetadataStructure(database, rateRetention);
+        StoreIo.run(() -> {
+            active.run();
+            if (!structure.hasJoinResults()) {
+                try (var session = client.startSession()) {
+                    session.withTransaction(() -> {
+                        new MongoCacheBusinessIdentity(database, expected).admitMetadataWrite(session);
+                        structure.prepareJoinResults(session, active);
+                        return null;
+                    }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.LOCAL)
+                            .writeConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true)).build());
+                }
+            }
+            loadBusinessScope(expected);
+            for (var table : MongoCacheMetadataStructure.JOIN_RESULTS) structure.verifyFacet(table);
+        });
+    }
+
+    public MongoJoinResultStore joinResults(PipelineIntentScope scope, WorkloadClaimFence claim,
+            String step, String destination, JoinTargetAllocation authority, Runnable active) {
+        return new MongoJoinResultStore(pipelineAccess(scope, Objects.requireNonNull(claim), active), step, destination, authority);
     }
 
     /** Explicit preparation for a retained business database before admitting replica work. */

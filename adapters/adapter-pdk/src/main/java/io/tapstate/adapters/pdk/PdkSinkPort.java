@@ -153,6 +153,10 @@ public final class PdkSinkPort implements SinkPort {
     }
 
     private PdkSinkWriter preparedWriter(SinkConfig config, Map<String, TargetTable> targets) {
+        return preparedWriter(config, targets, null);
+    }
+
+    private PdkSinkWriter preparedWriter(SinkConfig config, Map<String, TargetTable> targets, ConnectorRef exclusive) {
         requireInputs(config);requireActive();
         requireDeferredSupport(config, targets);
         if(preparations!=null) {
@@ -161,11 +165,11 @@ public final class PdkSinkPort implements SinkPort {
             var physical=plannedIdentities==null?targets.values():plannedIdentities.values().stream().map(TargetIdentityPlan::target).toList();
             preparations.requireReady(physical.stream().filter(target -> !target.hasDeferredDecimal()).toList());
         }
-        ConnectorRef ref = provisioner.resolve(config.connectorId());
+        ConnectorRef ref = exclusive == null ? provisioner.resolve(config.connectorId()) : exclusive;
         ConfiguredDrive drive = configuredDrive(config, ref, true);
         SharedSinkConnectors.NoteIdentity identity = drive.identity();
         if(preparations==null)PdkTargetPreparation.requirePrepared(config.node(), stateStore, targets.values(), purpose);
-        if (sharing == null || config.node() == null || !ref.shareSafe()) {
+        if (exclusive != null || sharing == null || config.node() == null || !ref.shareSafe()) {
             return open(config, ref, targets, true, drive);
         }
         PdkConnector connector = sharing.acquire(config.node(), purpose, config.connectorId(), ref, identity,
@@ -182,6 +186,36 @@ public final class PdkSinkPort implements SinkPort {
             // However the writer failed to open, it lets go of the hold it took: the last hold stops the connector.
             letGo.run();
             throw t;
+        }
+    }
+
+    /** Opens an isolated handle for a previously admitted physical current-result destination. */
+    public PdkJoinWriter openPreparedJoin(SinkConfig config, TargetTable target, List<String> keys) {
+        requireInputs(config);
+        requireActive();
+        var ref = provisioner.resolve(config.connectorId());
+        if (ref.contentHash() == null
+                || !java.util.Set.of("34def7fca33fdf80f9d7e5561b2a2d9b7a2733fd06da9974359bbb77066ca0e2",
+                        "7fbdbf1ef2965053c9c5e6d28c0c21c3aa2818938ab758b965cc278d61e0c7b4")
+                        .contains(ref.contentHash())) {
+            throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                    Map.of("connector", config.connectorId(), "table", target.name(),
+                            "detail", "unverified Join artifact"), null);
+        }
+        var owner = preparedWriter(config, Map.of(target.name(), target), ref);
+        try {
+            var connector = owner.connector();
+            var table = TargetTapTable.buildForWrite(target);
+            connector.underLoader(() -> {
+                connector.context().getConnectorCapabilities().alternative("dml_insert_policy", "just_insert");
+                connector.fillFieldTypes(table);
+                return null;
+            });
+            return new PdkJoinWriter(connector, table, target.fields().stream().map(field -> field.name()).toList(),
+                    keys, owner::close);
+        } catch (Throwable failure) {
+            owner.close();
+            throw failure instanceof TapstateException coded ? coded : PdkSinkWriter.writeFailed(config.connectorId(), failure);
         }
     }
 

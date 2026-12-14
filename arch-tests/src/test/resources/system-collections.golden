@@ -122,3 +122,7 @@ srs_log_daily | cache | MongoSrsLogStore | migrated | 1 | -
 srs_batch_checkpoints | cache | MongoSrsBatchCheckpointStore | migrated | 1 | captureId+tokenHash
 srs_replica_settings | config | MongoSrsReplicaSettingsStore | migrated | 1 | -
 validation_success_handoffs | config | MongoValidationSuccessHandoffStore | migrated | 2 | phase+_id
+join_results | cache | MongoJoinResultStore | migrated | 1 | run+fact+revision+_id, run+value+active
+join_progress | cache | MongoJoinResultStore | migrated | 1 | _id.scope
+join_replay | cache | MongoJoinResultStore | migrated | 1 | run+batch+fragment (unique), run+fact
+join_target_owners | cache | MongoJoinResultStore | migrated | 1 | run (unique)

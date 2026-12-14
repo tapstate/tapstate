@@ -4469,6 +4469,106 @@
       ]
     },
     {
+      "id": "mongo.cache.join_results",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "join_results"
+      ],
+      "responsibility": "Versioned current contributions by scoped fact incarnation, physical target and match identity. Store the resolved retractable key or exact typed projection, multiplicity and revision. Index by target and value for ordered ownership checks and cross-fact totals. Verify actual values after digest lookup.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "Scales with live fact contributions and old/new revisions under reconciliation. Page reads and replacements by both count and encoded bytes. Reclaim superseded contributions only after confirmed replacement or retraction.",
+      "evidence": [
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinDriverTest.java",
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.join_progress",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "join_progress"
+      ],
+      "responsibility": "Versioned Join settlement frontier per step, generation and snapshot or CDC epoch. Pin per-table capture anchors, target contracts, fragment cursor, pending identities and digests, separate receipts, contiguous prefix and cleanup accounting.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One control per active epoch plus bounded pending descriptors. Cap pending and cleanup debt together at 16384 items or 64 MiB per pipeline generation. Reserve head and cleanup capacity before admitting later work.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.join_replay",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "join_replay"
+      ],
+      "responsibility": "Independently addressable versioned write intent per batch or source position, fragment and target effect. Include original writer, fact incarnation, old/new contributions or keys, projection including zero totals, operation revision and receipts. A rescan cannot erase missing facts.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "Charge encoded pending and retired but undeleted fragments against the progress window. Limit each ordinary fragment to 256 items and 1 MiB. Release staging only after both confirmations and durable cursor handoff. Drain retired records in bounded batches.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCachePipelineRebuildsIT.java",
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.join_target_owners",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "join_target_owners"
+      ],
+      "responsibility": "Exclusive current-result admission receipt keyed by canonical physical destination across tasks and aliases. Bind pipeline generation, step, target proof, writer epoch, outstanding operation and revision. Require independently established destination exclusion and drained earlier writes. CACHE alone cannot fence external transactions.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One receipt per reserved physical target, with one active serialized operation. Retain through stop and recovery. Release only after retirement, settlement and verified writer exit.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java",
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java"
+      ]
+    },
+    {
       "id": "mongo.cache.aggregate_state",
       "resourceVersion": 1,
       "proposalVersion": 2,

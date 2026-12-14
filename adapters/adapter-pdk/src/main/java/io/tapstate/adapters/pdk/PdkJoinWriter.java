@@ -1,0 +1,164 @@
+package io.tapstate.adapters.pdk;
+
+import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
+import io.tapdata.entity.event.dml.TapInsertRecordEvent;
+import io.tapdata.entity.event.dml.TapRecordEvent;
+import io.tapdata.entity.schema.TapTable;
+import io.tapdata.entity.utils.DataMap;
+import io.tapdata.pdk.apis.entity.TapAdvanceFilter;
+import io.tapstate.core.common.TapstateException;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+/** One exclusive prepared handle. Never share its transaction context with another sink lane. */
+public final class PdkJoinWriter implements AutoCloseable {
+    private final PdkConnector connector;
+    private final TapTable table;
+    private final List<String> fields;
+    private final List<String> keys;
+    private final Runnable close;
+    private boolean stopped;
+
+    PdkJoinWriter(PdkConnector connector, TapTable table, List<String> fields, List<String> keys, Runnable close) {
+        this.connector = connector;
+        this.table = table;
+        this.fields = List.copyOf(fields);
+        this.keys = List.copyOf(keys);
+        this.close = close;
+        table.setLogicPrimaries(keys.isEmpty() ? fields : keys);
+        var hooks = connector.functions();
+        if (hooks.getTransactionBeginFunction() == null || hooks.getTransactionCommitFunction() == null
+                || hooks.getTransactionRollbackFunction() == null || hooks.getWriteRecordFunction() == null
+                || hooks.getQueryByAdvanceFilterFunction() == null) throw refused("incomplete transactional lookup");
+    }
+
+    public interface Peers {
+        void record(Map<String, Object> peer, boolean verify);
+        Peer next(String after);
+    }
+
+    public record Peer(String identity, Map<String, Object> image, long count) {}
+
+    /** The dispatch fence is checked inside the serialized interval, including on replay. */
+    public synchronized void reconcile(Map<String, Object> projection, long desired, Peers peers, Runnable fence) {
+        if (stopped || desired < 0 || !keys.isEmpty() && desired > 1 || !projection.keySet().containsAll(fields))
+            throw refused("invalid Join dispatch");
+        try {
+            connector.underLoader(() -> {
+                fence.run();
+                var current = read(projection, peers, false);
+                if (!keys.isEmpty() && current.total > 1)
+                    throw refused("another row occupies the selected key");
+                if (current.exact == desired && (keys.isEmpty() || current.total == desired)) {
+                    if (current.total != current.exact) {
+                        read(projection, peers, true);
+                        if (peers.next(null) != null) throw refused("unconfirmed target peers");
+                    }
+                    return null;
+                }
+                var functions = connector.functions();
+                connector.requireActive();
+                functions.getTransactionBeginFunction().begin(connector.context());
+                try {
+                    // Some connectors remove one occurrence, others remove the entire group.
+                    // Repeating the same deletion before any insert covers both behaviors.
+                    for (long i = 0; i < current.total; i++) {
+                        write(TapDeleteRecordEvent.create().table(table.getId()).before(new LinkedHashMap<>(projection)));
+                    }
+                    for (var peer = peers.next(null); peer != null; peer = peers.next(peer.identity()))
+                        insert(peer.image(), peer.count());
+                    insert(projection, desired);
+                    fence.run();
+                    connector.requireActive();
+                    functions.getTransactionCommitFunction().commit(connector.context());
+                } catch (Throwable failure) {
+                    try { functions.getTransactionRollbackFunction().rollback(connector.context()); }
+                    catch (Throwable rollback) { failure.addSuppressed(rollback); }
+                    throw failure;
+                }
+                var after = read(projection, peers, true);
+                if (after.exact != desired || peers.next(null) != null) throw refused("unconfirmed Join result");
+                return null;
+            });
+        } catch (Throwable failure) {
+            stopped = true;
+            throw failure instanceof TapstateException coded ? coded : PdkSinkWriter.writeFailed(connector.connectorId(), failure);
+        }
+    }
+
+    private static final class Group {
+        long total;
+        long exact;
+    }
+
+    private Group read(Map<String, Object> projection, Peers peers, boolean verify) throws Throwable {
+        var match = DataMap.create();
+        var predicate = keys.isEmpty() ? fields : keys;
+        for (String field : predicate) {
+            Object value = projection.get(field);
+            if (value != null) match.put(field, value);
+            else if (!keys.isEmpty()) throw refused("null target key");
+        }
+        var group = new Group();
+        var filter = TapAdvanceFilter.create().match(match).batchSize(64);
+        connector.requireActive();
+        connector.functions().getQueryByAdvanceFilterFunction().query(connector.context(), filter, table, result -> {
+            if (result.getError() != null) throw refused("incomplete target lookup");
+            for (var stored : result.getResults()) {
+                if (!stored.keySet().containsAll(fields)) throw refused("incomplete target image");
+                if (predicate.stream().anyMatch(field -> projection.get(field) == null && stored.get(field) != null))
+                    continue;
+                group.total++;
+                if (fields.stream().allMatch(field -> same(stored.get(field), projection.get(field)))) group.exact++;
+                else if (keys.isEmpty()) {
+                    var peer = new LinkedHashMap<String, Object>();
+                    for (String field : fields) peer.put(field, stored.get(field));
+                    peers.record(peer, verify);
+                } else if (keys.stream().anyMatch(field -> !same(stored.get(field), projection.get(field)))) {
+                    throw refused("target key equivalence conflict");
+                }
+            }
+        });
+        connector.requireActive();
+        if (!connector.isAlive()) throw refused("target lookup interrupted");
+        return group;
+    }
+
+    private static boolean same(Object left, Object right) {
+        if (left instanceof Number && right instanceof Number)
+            return new BigDecimal(left.toString()).compareTo(new BigDecimal(right.toString())) == 0;
+        return Objects.deepEquals(left, right);
+    }
+
+    private void insert(Map<String, Object> row, long count) throws Throwable {
+        for (long i = 0; i < count; i++) {
+            write(TapInsertRecordEvent.create().table(table.getId()).after(new LinkedHashMap<>(row)));
+        }
+    }
+
+    private void write(TapRecordEvent event) throws Throwable {
+        connector.requireActive();
+        boolean[] acknowledged = {false};
+        connector.functions().getWriteRecordFunction().writeRecord(connector.context(),
+                new ArrayList<>(List.of(event)), table, result -> {
+                    if (result.getErrorMap() != null && !result.getErrorMap().isEmpty()) throw refused("target write failed");
+                    acknowledged[0] = true;
+                });
+        if (!acknowledged[0]) throw refused("missing target write receipt");
+    }
+
+    private TapstateException refused(String detail) {
+        return new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                Map.of("connector", connector.connectorId(), "table", table.getId(), "detail", detail), null);
+    }
+
+    @Override public synchronized void close() {
+        stopped = true;
+        close.run();
+    }
+}
