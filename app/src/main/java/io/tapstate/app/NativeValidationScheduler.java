@@ -15,7 +15,7 @@ import java.util.function.Supplier;
 /** Future FULL occurrences only. Discovery, observation loss and process restart never resume an old run. */
 final class NativeValidationScheduler implements AutoCloseable {
     private static final int MAX_TASKS=128;
-    private static final Duration LATENESS=Duration.ofSeconds(5);
+    static final Duration LATENESS=Duration.ofSeconds(5);
     private record Key(String pipeline,String task){}
     private static final class Entry {
         final ValidationReportAdmission.Task task;final long revision;final ValidationSchedule schedule;Instant next;boolean pending;

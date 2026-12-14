@@ -144,7 +144,7 @@ final class NativeValidationRuns implements AutoCloseable {
             lifecycle = new ValidationRunLifecycle(original,
                     handles.map(stores -> stores.admissions()).orElseGet(access::admissions),
                     handles.map(stores -> stores.control()).orElseGet(reservation::startControl),
-                    factory, this, scheduledDue);
+                    factory, this, scheduledDue, clock);
             observed=lifecycle.status();
         }
         void dispatch() {

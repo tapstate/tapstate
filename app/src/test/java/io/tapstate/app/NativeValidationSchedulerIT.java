@@ -74,7 +74,14 @@ class NativeValidationSchedulerIT {
     @Test @Timeout(120) void delayedOccurrenceCannotRebaseAfterAnInterveningManualRun()throws Exception{verifyTwoMembers(true);}
     @Test @Timeout(120) void independentlySkewedMembersCannotReadmitAnOldCycleAfterManualCompletion()throws Exception{verifyTwoMembers(true,true);}
     private void verifyTwoMembers(boolean delayedPeer)throws Exception{verifyTwoMembers(delayedPeer,false);}
+    @Test @Timeout(120)
+    void scheduledActivationDeliveredAfterTheWindowCannotObtainItsFirstPermission() throws Exception {
+        verifyTwoMembers(true, false, Duration.ofSeconds(6));
+    }
     private void verifyTwoMembers(boolean delayedPeer,boolean skewed)throws Exception{
+        verifyTwoMembers(delayedPeer, skewed, Duration.ZERO);
+    }
+    private void verifyTwoMembers(boolean delayedPeer, boolean skewed, Duration activationDelay) throws Exception {
         try(var f=new NativeValidationOwnerReservationsIT.Fixture(true)){
             var source="schedule_source_"+f.suffix;var target="schedule_target_"+f.suffix;var time=new Time();var peerTime=skewed?new Time():time;HazelcastInstance peer=null;NodeSessionLease peerLease=null;
             try{
@@ -87,7 +94,7 @@ class NativeValidationSchedulerIT {
                 var peerResources=f.process.bind("cluster","peer","boot-peer",4,()->{if(!lease.active())throw new io.tapstate.core.common.TapstateException(ValidationError.OWNER_NOT_AUTHORIZED,Map.of("pipeline","flow"),null);});
                 try(var runs=new NativeValidationRuns(f.owners,f.resources,f.process,f.timers,time,new io.tapstate.core.logging.SecretRedactor());var processors=new ValidationProcessorRegistry(f.member,()->{});
                         var left=new ValidationOwnerRouter(f.member,f.gate,()->WorkloadClaimFence.from(f.node),f.owners::readOwner,f.owners,
-                                new NativeValidationCommands(f.owners,runs,f.member,processors,f.process,new NativeValidationPdkPlans(id->artifact,time)),()->{},Duration.ofSeconds(5));
+                                atDelivery(new NativeValidationCommands(f.owners,runs,f.member,processors,f.process,new NativeValidationPdkPlans(id->artifact,time)), time, activationDelay),()->{},Duration.ofSeconds(5));
                         var right=new ValidationOwnerRouter(peer,gate,()->WorkloadClaimFence.from(node),f.owners::readOwner,request->ValidationOwnerRouter.Result.capacity(),()->{},Duration.ofSeconds(5));
                         var a=new NativeValidationStartCoordinator(f.member,f.configuration,left,f.resources,f.process,()->{},Duration.ofSeconds(12),time);
                         var b=new NativeValidationStartCoordinator(peer,f.configuration,right,peerResources,f.process,()->{},Duration.ofSeconds(12),peerTime)){
@@ -106,6 +113,20 @@ class NativeValidationSchedulerIT {
                         await(()->fact(facts,a,task,1).isPresent()&&fact(facts,b,task,1).isPresent());
                         time.now.set(Instant.parse("2026-10-29T00:01:01Z"));
                         if(skewed)peerTime.now.set(Instant.parse("2026-10-29T00:01:04Z"));
+                        if (!activationDelay.isZero()) {
+                            await(() -> fact(facts, a, task, 1).filter(value ->
+                                    value.state() == ValidationScheduleObservations.State.START_REQUESTED).isPresent()
+                                    && f.resources.snapshot().metadataFrames() == 0);
+                            assertThat(time.instant()).isEqualTo(Instant.parse("2026-10-29T00:01:01Z").plus(activationDelay));
+                            var mode = f.tasks.read("flow", task.taskId()).orElseThrow().full();
+                            assertThat(mode.nextStartSequence()).isOne();
+                            assertThat(mode.permission()).isNull();
+                            assertThat(mode.scheduledAdmission().lastDue()).isNull();
+                            assertThat(f.member.getJet().getJobs()).isEmpty();
+                            assertThat(f.configuration.validationReports(() -> {}).history("flow", task.taskId(),
+                                    ValidationMode.FULL, new ValidationReports.Paging(0, 10)).total()).isZero();
+                            return;
+                        }
                         try{await(()->f.configuration.validationReports(()->{}).history("flow",task.taskId(),ValidationMode.FULL,new ValidationReports.Paging(0,10)).items().stream().anyMatch(row->row.terminal()==ValidationRunState.COMPLETED));}
                         catch(org.awaitility.core.ConditionTimeoutException failed){throw new AssertionError("scheduled original: a="+fact(facts,a,task,1)+"; b="+fact(facts,b,task,1)+"; originalA="+observed(facts,a,task,1)+"; originalB="+observed(facts,b,task,1)+"; mode="+f.tasks.read("flow",task.taskId()).orElseThrow().full()+"; resources="+f.resources.snapshot()+"; reports="+f.configuration.validationReports(()->{}).history("flow",task.taskId(),ValidationMode.FULL,new ValidationReports.Paging(0,10)),failed);}
                         assertThat(f.tasks.read("flow",task.taskId()).orElseThrow().full().nextStartSequence()).isEqualTo(2);
@@ -240,6 +261,14 @@ class NativeValidationSchedulerIT {
     }
     private static Optional<ValidationScheduleObservations.Fact> fact(MemoryValidationSchedules facts,NativeValidationStartCoordinator coordinator,ValidationReportAdmission.Task task,long revision){
         var origin=coordinator.context();return facts.view(new ValidationScheduleObservations.Origin(origin.node(),origin.boot(),origin.member(),origin.incarnation())).read(task,revision);
+    }
+    private static ValidationOwnerRouter.Commands atDelivery(ValidationOwnerRouter.Commands commands, Time clock,
+                                                              Duration delay) {
+        if (delay.isZero()) return commands;
+        return command -> {
+            if (command.scheduledDue() != null) clock.now.set(command.scheduledDue().plus(delay));
+            return commands.execute(command);
+        };
     }
     private static HazelcastInstance peer(HazelcastInstance first){
         var config=new Config().setClusterName(first.getConfig().getClusterName());config.getJetConfig().setEnabled(true).setCooperativeThreadCount(4);

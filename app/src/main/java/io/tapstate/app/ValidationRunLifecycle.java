@@ -63,6 +63,7 @@ final class ValidationRunLifecycle {
     private final ValidationControlStore.Run original;
     private final ValidationReportAdmission admissions;
     private final java.time.Instant scheduledDue;
+    private final java.time.Clock clock;
     private final ValidationControlStore control;
     private final Activation activation;
     private final Local local;
@@ -82,10 +83,11 @@ final class ValidationRunLifecycle {
 
     ValidationRunLifecycle(ValidationControlStore.Run original, ValidationReportAdmission admissions,
             ValidationControlStore control, Activation activation, Local local) {
-        this(original, admissions, control, activation, local, null);
+        this(original, admissions, control, activation, local, null, java.time.Clock.systemUTC());
     }
     ValidationRunLifecycle(ValidationControlStore.Run original, ValidationReportAdmission admissions,
-            ValidationControlStore control, Activation activation, Local local, java.time.Instant scheduledDue) {
+            ValidationControlStore control, Activation activation, Local local, java.time.Instant scheduledDue, java.time.Clock clock) {
+        this.clock = Objects.requireNonNull(clock);
         this.scheduledDue = scheduledDue;
         this.original = Objects.requireNonNull(original); this.admissions = Objects.requireNonNull(admissions);
         this.control = Objects.requireNonNull(control); this.activation = Objects.requireNonNull(activation); this.local = Objects.requireNonNull(local);
@@ -94,7 +96,9 @@ final class ValidationRunLifecycle {
     ValidationControlStore.Run original() { return original; }
 
     private ValidationReportAdmission.Reservation reserveOriginal() {
-        return scheduledDue == null ? admissions.reserve(original.admission()) : admissions.reserveScheduled(original.admission(), scheduledDue, new ValidationScheduleCalculator());
+        if (scheduledDue == null) return admissions.reserve(original.admission());
+        return admissions.reserveScheduled(original.admission(), scheduledDue, new ValidationScheduleCalculator(),
+                () -> !clock.instant().isAfter(scheduledDue.plus(NativeValidationScheduler.LATENESS)));
     }
 
     private ValidationReportAdmission.Reservation reserveForActivation() {

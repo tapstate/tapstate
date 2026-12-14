@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /** Prepared CONFIG resources only. Neither missing tasks nor missing reports are recreated by retry. */
@@ -332,19 +333,22 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         return true;
     }
 
-    @Override public Reservation reserve(Start start) { return reserve(start, null, null); }
-    @Override public Reservation reserveScheduled(Start start, java.time.Instant due, ValidationSchedule.Calculator calculator) { return reserve(start, Objects.requireNonNull(due), Objects.requireNonNull(calculator)); }
+    @Override public Reservation reserve(Start start) { return reserve(start, null, null, null, null); }
+    @Override public Reservation reserveScheduled(Start start, java.time.Instant due, ValidationSchedule.Calculator calculator) {
+        return reserveScheduled(start, due, calculator, () -> true);
+    }
+    @Override public Reservation reserveScheduled(Start start, java.time.Instant due, ValidationSchedule.Calculator calculator,
+            BooleanSupplier withinWindow) {
+        return reserve(start, Objects.requireNonNull(due), Objects.requireNonNull(calculator), null,
+                Objects.requireNonNull(withinWindow));
+    }
     @Override public java.util.Optional<Reservation> reserveAndOpen(Open command) {
         Objects.requireNonNull(command);
-        return java.util.Optional.of(reserve(command.start(), null, null, command.snapshot()));
-    }
-
-    private Reservation reserve(Start start, java.time.Instant due, ValidationSchedule.Calculator calculator) {
-        return reserve(start, due, calculator, null);
+        return java.util.Optional.of(reserve(command.start(), null, null, command.snapshot(), null));
     }
 
     private Reservation reserve(Start start, java.time.Instant due, ValidationSchedule.Calculator calculator,
-            io.tapstate.core.validation.ValidationRunSpec snapshot) {
+            io.tapstate.core.validation.ValidationRunSpec snapshot, BooleanSupplier withinWindow) {
         requireStart(start);
         return transaction(true, () -> {}, session -> {
             var task = task(session, start); if (task == null) return Reservation.STALE;
@@ -382,9 +386,14 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
                             definition.get("comparison", Document.class).get("formatVersion"))
                     && (!MongoValidationTaskCodec.canWrite(database) || start.run().mode() != ValidationMode.FULL)) return Reservation.STALE;
             if (!matchingDefinition(task, start)) return Reservation.STALE;
-            if (validation != null && task.containsKey("definition")) {
+            boolean fenceDefinition = validation != null && task.containsKey("definition");
+            if (fenceDefinition) {
                 var saved = MongoValidationTaskCodec.snapshot(definitionDocument(session, start.task().pipelineId(), start.task().taskId()), clusterId);
                 if (!validation.currentResources(session, saved.comparison())) return Reservation.STALE;
+            }
+            // A retry may observe an already committed permission after the original deadline.
+            if (due != null && !withinWindow.getAsBoolean()) return Reservation.STALE;
+            if (fenceDefinition) {
                 // Source/definition writers share this original CONFIG write. A concurrent edit
                 // forces a retry of these exact pins instead of admitting a stale snapshot.
                 ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(database), client);

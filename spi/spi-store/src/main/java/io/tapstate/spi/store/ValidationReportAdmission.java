@@ -52,6 +52,10 @@ public interface ValidationReportAdmission {
     default java.util.Optional<Reservation> reserveAndOpen(Open command) { return java.util.Optional.empty(); }
     /** Same CONFIG transaction/fence as the launch ticket; legacy coverage never grants scheduling. */
     default Reservation reserveScheduled(Start start, java.time.Instant due, io.tapstate.core.validation.ValidationSchedule.Calculator calculator) { throw invalid("start.scheduledAdmissionUnsupported"); }
+    /** Recheck the original window on each transaction attempt, only for a new permission. */
+    default Reservation reserveScheduled(Start start, java.time.Instant due,
+            io.tapstate.core.validation.ValidationSchedule.Calculator calculator,
+            java.util.function.BooleanSupplier withinWindow) { throw invalid("start.scheduledAdmissionUnsupported"); }
     /** Original OPEN -> BORN plus original report insert in one CONFIG transaction; missing BORN report is loss. */
     Birth open(Start start);
     /** Original immutable comparison snapshot; implementations may not replace it from latest task settings. */
