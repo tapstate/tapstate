@@ -761,6 +761,8 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
             requireReserved();var frame=quotaMetadata;if(frame==null)throw new IllegalStateException("root quota was not admitted with its original declaration");
             quotaMetadata=null;return frame;
         }
+        // Only original mapping identifiers, bounded by the saved task's mapping count.
+        final Set<String> generatedRootIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
         private boolean directFull;
         boolean manualDirectFull() { requireReserved(); return directFull; }
         ValidationControlStore startControl() {

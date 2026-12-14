@@ -1244,7 +1244,9 @@ class NativeValidationPdkCountIT {
             sourceSettings.put("timezone","+00:00");sourceSettings.put("oldVersionTimezone",false);
             if(mysql)sourceSettings.put("addtionalString","useSSL=false&allowPublicKeyRetrieval=true");else sourceSettings.put("schema","public");
             try(var f=new NativeValidationOwnerReservationsIT.Fixture();var runs=new NativeValidationRuns(f.owners,f.resources,f.process,f.timers);
-                var processors=new ValidationProcessorRegistry(f.member,()->{})){
+                var processors=new ValidationProcessorRegistry(f.member,()->{});
+                var evidence = !mysql && method == ValidationMethod.FULL_COLUMN
+                        ? io.tapstate.adapters.mongostore.IsolatedValidationWrites.open(MONGO, f.suffix, f.configuration, f.cache) : null) {
                 String destination="validation_target_"+f.suffix;var target=f.raw.getDatabase(destination);
                 if (range != RangeFixture.NONE) {
                     try {
@@ -1335,6 +1337,16 @@ class NativeValidationPdkCountIT {
                     NativeValidationFullJobIT.await(()->f.resources.snapshot().metadataFrames()==0&&f.resources.snapshot().processReserved().isEmpty());
                     var report=f.raw.getDatabase(f.configName).getCollection("validation_reports").find().first();
                     assertThat(report).containsEntry("closed",true).containsEntry("rootCount",count?0L:method==ValidationMethod.UNIQUE_KEY?7L:13L);
+                    if (method == ValidationMethod.FULL_COLUMN) {
+                        var service = new io.tapstate.control.core.ValidationReportService(f.configuration.validationReports(() -> {}),
+                                new ValidationMetadataBudget());
+                        var reference = new io.tapstate.control.core.ValidationReportService.Reference(
+                                "flow", "task", f.task.generation().toString(), "1", identity.runId());
+                        try (var result = service.report(reference)) {
+                            assertThat(result.value().mappings()).hasSize(2).allSatisfy(mapping ->
+                                    assertThat(mapping.generatedRootIdValueExempt()).isEqualTo(evidence == null ? null : Boolean.TRUE));
+                        }
+                    }
                     if(count){
                     var summaries=report.getList("countSummaries",Document.class);assertThat(summaries).hasSize(2);
                     assertThat(summaries).anySatisfy(row->assertThat(row).containsEntry("mappingId","mapping_orders").containsEntry("sourceCount",3L).containsEntry("targetCount",2L));

@@ -448,7 +448,8 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
                     !replacedId && table.source().model().fields().stream().anyMatch(field->field.name().equals("_id")),
                     java.util.stream.Stream.concat(table.keys().source().stream(),table.keys().target().stream())
                             .anyMatch(component->component.path().getFirst().equals("_id")),
-                    value->value instanceof ValidationValues.Typed typed&&typed.logicalType().equals("object-id")&&typed.value() instanceof String);
+                    value->value instanceof ValidationValues.Typed typed&&typed.logicalType().equals("object-id")&&typed.value() instanceof String,
+                    () -> original.generatedRootIds.add(mapping.mappingId()));
             var tree=trees.get(mapping.mappingId());
             if(tree!=null)return tree.check(observation,ordered,original.spec().method(),clock,()->{require();guard.run();},
                     (relation,key)->relation(relation,key,guard),generated);

@@ -108,20 +108,37 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
     }
     @Override public Mirror mirror(TerminalMirror command){
         Objects.requireNonNull(command);var known=command.known();var expected=known.run().report();requireCluster(expected);
-        var next=new Document("formatVersion",1).append("state",known.state().name()).append("countingGeneration",known.run().countingGeneration())
+        var initial=new Document("formatVersion",1).append("state",known.state().name()).append("countingGeneration",known.run().countingGeneration())
                 .append("knownAt",command.knownAt().toString());
-        if(known.stopReason()!=null)next.put("stopReason",known.stopReason().name());
-        if(known.endedAt()!=null)next.put("endedAt",new Document("seconds",known.endedAt().getEpochSecond()).append("nanos",known.endedAt().getNano()));
-        if(command.window()!=null)next.put("window",window(command.window()));
-        if(command.failure()!=null)next.put("failure",failure(command.failure()));
-        if(encoded(next).length>80*1024)throw MongoValidationObservationCodec.limit();
+        if(known.stopReason()!=null)initial.put("stopReason",known.stopReason().name());
+        if(known.endedAt()!=null)initial.put("endedAt",new Document("seconds",known.endedAt().getEpochSecond()).append("nanos",known.endedAt().getNano()));
+        if(command.window()!=null)initial.put("window",window(command.window()));
+        if(command.failure()!=null)initial.put("failure",failure(command.failure()));
+        if(encoded(initial).length>80*1024)throw MongoValidationObservationCodec.limit();
         return admission.transaction(session->{
+            var next = new Document(initial);
             var report=report(session,expected);if(report==null)return Mirror.CLOSED_OR_EXPIRED;
             if(!known.run().admission().equals(MongoValidationAdmissionStore.decodeIdentity(report.get("admission",Document.class))))
                 throw invalid("report.mirrorBirth");
             if(!Boolean.TRUE.equals(report.getBoolean("closed")))throw invalid("report.mirrorBeforeClosure");
             if(!MongoValidationTaskCodec.run(known.run().snapshot()).equals(report.get("specSnapshot")))throw invalid("report.mirrorSnapshot");
             var previous=terminal(report);
+            // Recovery may only have the terminal status. Never reconstruct the exemption from current models.
+            if (previous != null && previous.containsKey(GENERATED_ROOT_IDS)) {
+                var retained = generatedRootIds(previous, known.run().snapshot());
+                if (!command.generatedRootIds().isEmpty() && !retained.equals(command.generatedRootIds()))
+                    throw invalid("report.conflictingGeneratedRootIds");
+                next.put(GENERATED_ROOT_IDS, previous.get(GENERATED_ROOT_IDS));
+            } else if (previous == null && !command.generatedRootIds().isEmpty() && MongoValidationTaskCodec.canWrite(database)) {
+                var spec = known.run().snapshot();
+                var mappings = spec.task().mappings();
+                var bits = new java.util.BitSet(mappings.size());
+                for (int i = 0; i < mappings.size(); i++)
+                    if (command.generatedRootIds().contains(mappings.get(i).mappingId())) bits.set(i);
+                if (spec.mode() != ValidationMode.FULL || spec.method() != ValidationMethod.FULL_COLUMN
+                        || bits.cardinality() != command.generatedRootIds().size()) throw invalid("report.generatedRootIds");
+                next.put(GENERATED_ROOT_IDS, new Binary(bits.toByteArray()));
+            }
             if(previous!=null){
                 if(!known.state().name().equals(previous.getString("state"))||number(previous,"countingGeneration")!=known.run().countingGeneration())
                     throw invalid("report.conflictingTerminal");

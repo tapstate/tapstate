@@ -79,8 +79,15 @@ public interface ValidationReports {
      * Caller supplies a known original CACHE retirement, never a request DTO or a cross-store commit
      * claim. CONFIG verifies its exact sealed report identity; this cannot reopen publication or birth.
      */
-    record TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,ValidationReportMetadata.Failure failure){
-        public TerminalMirror{Objects.requireNonNull(known);Objects.requireNonNull(knownAt);
+    record TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
+                          ValidationReportMetadata.Failure failure, Set<String> generatedRootIds){
+        public TerminalMirror(ValidationControlStore.Status known,Instant knownAt,ValidationReportMetadata.Window window,
+                              ValidationReportMetadata.Failure failure) {
+            this(known,knownAt,window,failure,Set.of());
+        }
+        public TerminalMirror{
+            generatedRootIds = Set.copyOf(generatedRootIds);
+            Objects.requireNonNull(known);Objects.requireNonNull(knownAt);
             if(!known.retired()||!known.state().terminal()||known.run().admission()==null||known.run().snapshot()==null)
                 throw invalid("report.terminalMirror");}
     }

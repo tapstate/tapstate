@@ -59,6 +59,32 @@ class MongoValidationReportsIT {
         }
     }
 
+    @Test void onlyAnIsolatedFirstMirrorCanWriteGeneratedIdEvidenceAndRecoveryKeepsIt() throws Exception {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var mappings = Set.of(create.comparison().mappings().getFirst().mappingId());
+            for (boolean allowed : List.of(false, true)) {
+                var original = open(f, create.task(), allowed ? "isolated" : "ordinary");
+                var known = retire(original, ValidationRunState.COMPLETED);
+                var reports = original.reservation().access().reports();
+                var ref = reference(original.reservation().start());
+                var mirror = new ValidationReports.TerminalMirror(known, Instant.EPOCH, null, null, mappings);
+                try (var permission = allowed ? f.configuration.permitOperatorValidation(f.cache) : null) {
+                    assertThat(reports.mirror(mirror)).isEqualTo(ValidationReports.Mirror.APPLIED);
+                }
+                assertThat(reports.mirror(new ValidationReports.TerminalMirror(known, Instant.EPOCH, null, null)))
+                        .isEqualTo(ValidationReports.Mirror.DUPLICATE);
+                try (var permission = f.configuration.permitOperatorValidation(f.cache)) {
+                    assertThat(reports.mirror(mirror)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+                }
+                assertThat(reports.find(ref).orElseThrow().generatedRootIds()).isEqualTo(allowed ? mappings : Set.of());
+            }
+        }
+    }
+
     @Test void typedReportQueriesKeepExactEpochsValuesAndKnownTerminalDiagnostics(){
         try(var f=new MongoValidationTaskStoreIT.Fixture()){
             var proposal=f.create(rowComparison(f));
