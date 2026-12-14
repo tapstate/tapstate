@@ -6306,6 +6306,39 @@ final class StoreBackedDagSource implements DagSource {
         void accept(PipelineWriteTargets.WriteTarget coordinate, String stream, TargetTable model);
     }
 
+    static JoinReplicaPreparation.Target joinApplicationTarget(ThreeLayerStorePort port, ReadOnlyArtifactSnapshot snapshot,
+            String id, String step, String node) {
+        var pipeline = PipelineInlining.inline(StoredArtifacts.requirePipeline(snapshot, id), snapshot);
+        var join = inlineStepsById(pipeline).get(step);
+        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null
+                || join == null || !(join.body() instanceof TransformBody.Join)) throw NativeJoinTargetApplications.refused(id);
+        var element = serve.sync().stream().filter(sync -> node.equals(syncNodeId(sync))).findFirst()
+                .orElseThrow(() -> NativeJoinTargetApplications.refused(id));
+        var sources = pipeline.sourceIds().stream().distinct().map(source -> StoredArtifacts.requireSource(snapshot, source)).toList();
+        var models = SourceModelSnapshot.capture(id, sources, port.startSchemas());
+        var dag = new StoreBackedDagSource(port, assembledSinkWriterBinder(), NestSettings.defaults(),
+                StoreReachability.assumingReachable(), SourcePlacement.anyMember(), snapshot, false,
+                () -> List.of(LOCAL_MEMBER), ParallelismBudget.DEFAULTS, unscopedModelRecords(port), models::model);
+        var selected = new ArrayList<TargetTable>();
+        dag.writeTargets(pipeline, (coordinate, stream, table) -> {
+            if (node.equals(coordinate.element()) && step.equals(stream)) selected.add(table);
+        });
+        if (selected.size() != 1) throw NativeJoinTargetApplications.refused(id);
+        return dag.joinTargetBinding(pipeline, element, selected.getFirst());
+    }
+
+    private JoinReplicaPreparation.Target joinTargetBinding(PipelineResource pipeline, SyncElement element, TargetTable table) {
+        String node = syncNodeId(element);
+        var source = StoredArtifacts.requireSource(artifacts(), element.source());
+        var config = new io.tapstate.spi.sink.SinkConfig(source.connector(), source.config(), writeMode(element.writeMode()),
+                ddl(element.ddl()), table, new PipelineNode(pipeline.id(), node), onFullLoad(element.onFullLoad()), true);
+        if (config.writeMode() != WriteMode.UPSERT) throw NativeJoinTargetApplications.refused(pipeline.id());
+        var fingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(CanonicalHash.of(pipeline), node,
+                CanonicalHash.of(source), table.fields().stream().map(field -> List.of(field.name(), field.type())).toList(),
+                table.indexes().stream().map(index -> List.of(index.fields(), index.unique(), index.constrainsEveryRow())).toList())));
+        return new JoinReplicaPreparation.Target(config, table, fingerprint);
+    }
+
     List<PipelineWriteTargets.WriteTarget> writeTargets(PipelineResource definition, TargetModelConsumer models) {
         PipelineResource pipeline = PipelineInlining.inline(definition, artifacts());
         requireDiscovered(pipeline);

@@ -450,7 +450,9 @@ final class MongoCachePipelineAccess {
                 && database.getName().equals(target.getName()) && MongoBindingReadFacts.supported(client);
         Function<ClientSession, T> write = session -> {
             if (unpreparedModels) {
-                if (table != SystemCollections.CACHE_DERIVED_SCHEMAS || !database.getName().equals(target.getName())) throw fenced();
+                if ((table != SystemCollections.CACHE_DERIVED_SCHEMAS
+                        && (table != SystemCollections.CACHE_JOIN_TARGET_OWNERS || authoringModels == null))
+                        || !database.getName().equals(target.getName())) throw fenced();
                 requireUnpreparedModels(session);
                 if (mutation) {
                     if (originalNode == null) throw fenced();

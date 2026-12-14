@@ -416,6 +416,18 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         });
     }
 
+    public MongoJoinResultStore unpreparedJoinApplication(MongoConfigurationDomain.AuthoringModels models,
+            WorkloadClaimFence node, String step, String destination, JoinTargetAllocation authority, Runnable active) {
+        var access = MongoCachePipelineAccess.unpreparedModels(client, database, models, node,
+                () -> { businessActive(); active.run(); }, rateRetention);
+        return new MongoJoinResultStore(access, step, destination, authority);
+    }
+
+    public MongoJoinResultStore.Submission submittedJoinTarget(PipelineIntentScope scope, WorkloadClaimFence claim,
+            String step, String contract, java.security.PublicKey key, Runnable active) {
+        return MongoJoinResultStore.submission(pipelineAccess(scope, Objects.requireNonNull(claim), active), step, contract, key);
+    }
+
     public MongoJoinResultStore joinResults(PipelineIntentScope scope, WorkloadClaimFence claim,
             String step, String destination, JoinTargetAllocation authority, Runnable active) {
         return new MongoJoinResultStore(pipelineAccess(scope, Objects.requireNonNull(claim), active), step, destination, authority);

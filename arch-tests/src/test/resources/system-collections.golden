@@ -125,4 +125,4 @@ validation_success_handoffs | config | MongoValidationSuccessHandoffStore | migr
 join_results | cache | MongoJoinResultStore | migrated | 1 | run+fact+revision+_id, run+value+active
 join_progress | cache | MongoJoinResultStore | migrated | 1 | _id.scope
 join_replay | cache | MongoJoinResultStore | migrated | 1 | run+batch+fragment (unique), run+fact
-join_target_owners | cache | MongoJoinResultStore | migrated | 1 | run (unique)
+join_target_owners | cache | MongoJoinResultStore | migrated | 1 | run (unique), run.scope+run.step+application.contract

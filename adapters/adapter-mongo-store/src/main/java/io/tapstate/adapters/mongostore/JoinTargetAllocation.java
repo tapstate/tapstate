@@ -26,6 +26,8 @@ public final class JoinTargetAllocation {
         this.principal = Objects.requireNonNull(principal);
     }
 
+    String principal() { return principal; }
+
     public record Receipt(String allocation, long expiresAt, byte[] signature) {}
 
     byte[] statement(PipelineIntentScope scope, String step, MongoJoinResultStore.Challenge challenge,

@@ -59,29 +59,87 @@ public final class MongoJoinResultStore {
 
     /** Save the exact offline request without granting the preparing process write authority. */
     public byte[] request(Challenge expected, String contract, String allocation, long expiresAt) {
-        return write(session -> {
+        return prepare(expected, contract, allocation, expiresAt);
+    }
+
+    /** The HTTP caller never chooses a writer or a predecessor. Re-export preserves the exact expiry. */
+    public byte[] prepare(String contract, String allocation, long expiresAt) {
+        return prepare(null, contract, allocation, expiresAt);
+    }
+
+    private byte[] prepare(Challenge expected, String contract, String allocation, long expiresAt) {
+        return access.metadataTransaction(CACHE_JOIN_TARGET_OWNERS, true, session -> {
             var owner = owner(session);
-            if (!expected.equals(challenge(owner)) || expiresAt <= java.time.Instant.now().getEpochSecond()
+            var current = challenge(owner);
+            if ((expected != null && !expected.equals(current)) || expiresAt <= java.time.Instant.now().getEpochSecond()
                     || allocation.isBlank() || contract.isBlank() || writer != null) throw refused();
-            var statement = authority.statement(access.scope, run.getString("step"), expected, contract, allocation, expiresAt);
             var pending = application(owner);
+            var statement = authority.statement(access.scope, run.getString("step"), current, contract, allocation,
+                    pending != null && expected == null ? pending.getLong("until") : expiresAt);
             if (pending != null) {
                 if (!new Binary(statement).equals(pending.get("statement"))) throw refused();
                 return statement;
             }
-            var application = new Document("writer", expected.writer()).append("until", expiresAt)
+            var application = new Document("writer", current.writer()).append("until", expiresAt)
+                    .append("contract", contract).append("principal", authority.principal()).append("allocation", allocation)
                     .append("statement", new Binary(statement));
             if (owner == null) {
                 owners.insertOne(session, new Document("_id", destination).append("version", 1).append("run", run)
                         .append("revision", 0L).append("application", application));
             } else {
                 if (owner.containsKey("allocation") && !allocation.equals(owner.get("allocation"))) throw refused();
-                var key = new Document("_id", destination).append("revision", expected.revision());
+                var key = new Document("_id", destination).append("revision", current.revision());
                 if (owners.updateOne(session, key, new Document("$set", new Document("application", application)))
                         .getMatchedCount() != 1) throw refused();
             }
             return statement;
         });
+    }
+
+    /** A saved signature grants no writer lease. Admission repeats verification in its own transaction. */
+    public void submit(String contract, byte[] signature) {
+        access.metadataTransaction(CACHE_JOIN_TARGET_OWNERS, true, session -> {
+            var owner = owner(session);
+            var pending = application(owner);
+            if (pending == null || signature == null || signature.length != 64) throw refused();
+            var receipt = new JoinTargetAllocation.Receipt(pending.getString("allocation"), pending.getLong("until"), signature);
+            verify(challenge(owner), contract, pending, receipt);
+            var key = new Document("_id", destination).append("revision", owner.getLong("revision"))
+                    .append("application.writer", pending.getString("writer"));
+            if (owners.updateOne(session, key, new Document("$set",
+                    new Document("application.signature", new Binary(signature)))).getMatchedCount() != 1) throw refused();
+            return null;
+        });
+    }
+
+    public record Submission(JoinTargetAllocation authority, Challenge challenge, JoinTargetAllocation.Receipt receipt) {}
+
+    static Submission submission(MongoCachePipelineAccess access, String step, String contract, java.security.PublicKey key) {
+        return access.metadataTransaction(CACHE_JOIN_TARGET_OWNERS, false, session -> {
+            var filter = new Document("run.scope", MongoPipelinePreparationFacts.scope(access.scope))
+                    .append("run.step", step).append("application.contract", contract)
+                    .append("application.until", new Document("$gt", java.time.Instant.now().getEpochSecond()));
+            var rows = CACHE_JOIN_TARGET_OWNERS.on(access.database).find(session, filter).limit(2).into(new java.util.ArrayList<>());
+            if (rows.size() != 1) throw new TapstateException(IoError.JOIN_TARGET_UNPROVEN,
+                    Map.of("pipeline", access.scope.pipelineId()), null);
+            var row = rows.getFirst();
+            var pending = row.get("application", Document.class);
+            if (!(pending.get("principal") instanceof String principal) || !(pending.get("signature") instanceof Binary signature))
+                throw new TapstateException(IoError.JOIN_TARGET_UNPROVEN, Map.of("pipeline", access.scope.pipelineId()), null);
+            var authority = new JoinTargetAllocation(key, principal);
+            var store = new MongoJoinResultStore(access, step, row.getString("_id"), authority);
+            var challenge = store.challenge(store.checked(row));
+            var receipt = new JoinTargetAllocation.Receipt(pending.getString("allocation"), pending.getLong("until"), signature.getData());
+            store.verify(challenge, contract, pending, receipt);
+            return new Submission(authority, challenge, receipt);
+        });
+    }
+
+    private void verify(Challenge expected, String contract, Document pending, JoinTargetAllocation.Receipt receipt) {
+        var step = run.getString("step");
+        if (!authority.verifies(access.scope, step, expected, contract, receipt)) throw refused();
+        var statement = authority.statement(access.scope, step, expected, contract, receipt.allocation(), receipt.expiresAt());
+        if (!new Binary(statement).equals(pending.get("statement"))) throw refused();
     }
 
     public Optional<byte[]> pendingRequest() {
@@ -114,11 +172,8 @@ public final class MongoJoinResultStore {
             var old = owner(session);
             var pending = application(old);
             if (pending == null || writer != null || !challenge(old).equals(expected)
-                    || expected.writer().equals(expected.previous()) || contract.isBlank() || anchors.isEmpty()
-                    || !authority.verifies(access.scope, run.getString("step"), expected, contract, receipt)) throw refused();
-            var statement = authority.statement(access.scope, run.getString("step"), expected, contract,
-                    receipt.allocation(), receipt.expiresAt());
-            if (!new Binary(statement).equals(pending.get("statement"))) throw refused();
+                    || expected.writer().equals(expected.previous()) || contract.isBlank() || anchors.isEmpty()) throw refused();
+            verify(expected, contract, pending, receipt);
             var pin = anchors.entrySet().stream().sorted(Map.Entry.comparingByKey())
                     .map(e -> new Document("source", e.getKey()).append("position", e.getValue())).toList();
             var state = progress.find(session, new Document("_id", run)).first();

@@ -46,14 +46,21 @@ final class ThreeLayerStorePort implements StorePort {
         }
     }
 
-    byte[] requestJoinTarget(String step, String destination,
-            io.tapstate.adapters.mongostore.JoinTargetAllocation authority, JoinReplicaPreparation.Target target,
-            String allocation, long expiresAt) {
+    io.tapstate.adapters.mongostore.MongoJoinResultStore requestJoinTarget(String step, String destination,
+            io.tapstate.adapters.mongostore.JoinTargetAllocation authority) {
         active();
-        if (control == null || control.claim().key().type() != WorkloadClaimType.PIPELINE_ACTUATION) throw refused();
-        var results = bound.cache().joinResults(control.scope(), control.claim(), step, destination, authority, this::active);
-        return results.pendingRequest().orElseGet(() ->
-                results.request(results.challenge(), target.contract(), allocation, expiresAt));
+        if (control == null) throw refused();
+        if (control.models() != null) {
+            // Keep the local authoring guard for model reads. Recheck stopped intent and the
+            // same generation at the storage transaction boundaries, including callback retries.
+            return bound.cache().unpreparedJoinApplication(control.models(), control.claim(), step, destination,
+                    authority, () -> {
+                        active();
+                        if (draftAuthoringScope(control.scope().pipelineId()).filter(control.scope()::equals).isEmpty())
+                            throw refused();
+                    });
+        }
+        return bound.cache().joinResults(control.scope(), control.claim(), step, destination, authority, this::active);
     }
 
     Optional<JoinReplicaPreparation> prepareJoinReplica(String step, io.tapstate.core.sql.JoinPlan plan,

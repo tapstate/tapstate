@@ -15,7 +15,7 @@ final class ReadOnlyArtifactSnapshot implements ArtifactStore {
     private final List<String> canonical;
     private final Map<String, String> byId;
 
-    private ReadOnlyArtifactSnapshot(List<Resource> resources, Optional<String> managedDefault) {
+    ReadOnlyArtifactSnapshot(List<Resource> resources, Optional<String> managedDefault) {
         this.managedDefault = managedDefault;
         var encoded = new java.util.ArrayList<String>();
         Map<String, String> indexed = new LinkedHashMap<>();

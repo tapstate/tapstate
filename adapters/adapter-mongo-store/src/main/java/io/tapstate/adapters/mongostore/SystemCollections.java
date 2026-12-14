@@ -340,7 +340,8 @@ public enum SystemCollections {
             new IndexSpec(List.of("run", "batch", "fragment"), true, "join_fragment"),
             new IndexSpec(List.of("run", "fact"), false, "join_pending")),
     CACHE_JOIN_TARGET_OWNERS("join_target_owners", Database.CACHE, MongoJoinResultStore.class, Strategy.MIGRATED, 1,
-            new IndexSpec(List.of("run"), true, "join_target"));
+            new IndexSpec(List.of("run"), true, "join_target"),
+            new IndexSpec(List.of("run.scope", "run.step", "application.contract"), false, "join_application"));
 
     /** What happens to a collection's documents as the product's shape moves on. */
     public enum Strategy {

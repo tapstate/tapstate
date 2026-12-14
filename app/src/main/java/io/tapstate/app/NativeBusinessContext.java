@@ -893,6 +893,12 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     @EnableScheduling
     @org.springframework.boot.context.properties.EnableConfigurationProperties({MetricsExportProperties.class,AlertRetentionSettings.class})
     static class Wiring {
+        @Bean NativeJoinTargetApplications joinTargetApplications(NativeBusinessContext owner, AuditGate audit,
+                PipelineActuationOwnership ownership, ArtifactStore artifacts) {
+            return new NativeJoinTargetApplications(audit, id -> owner.modelCommand(id, ownership, true), artifacts,
+                    owner.parent.getEnvironment().getProperty("tapstate.join.target-public-key"));
+        }
+
         @Bean StoreBackedDerivedSchemas nativeDerivedSchemas(NativeBusinessContext owner, AuditGate audit,
                 PipelineActuationOwnership ownership) {
             return new StoreBackedDerivedSchemas(owner.port, audit, new StoreBackedDerivedSchemas.Commands() {

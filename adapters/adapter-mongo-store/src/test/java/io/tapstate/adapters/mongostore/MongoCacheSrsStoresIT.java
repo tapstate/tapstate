@@ -323,7 +323,21 @@ class MongoCacheSrsStoresIT {
             assertThatThrownBy(() -> first.admit(initialChallenge, initial, "changed", anchors))
                     .isInstanceOf(TapstateException.class);
             assertThat(first.pendingRequest().orElseThrow()).isEqualTo(request);
-            first.admit(first.challenge(), initial, "contract", anchors);
+            assertThat(preparing.prepare("contract", "lease", initial.expiresAt() + 100)).isEqualTo(request);
+            assertThatThrownBy(() -> preparing.prepare("other", "lease", initial.expiresAt()))
+                    .isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> preparing.submit("contract", new byte[64])).isInstanceOf(TapstateException.class);
+            java.util.function.Supplier<MongoJoinResultStore.Submission> submitted = () -> f.domain.submittedJoinTarget(
+                    scope, pipeline.fence(), "join", "contract", issuer.getPublic(), ACTIVE);
+            assertThatThrownBy(submitted::get).isInstanceOf(TapstateException.class);
+            preparing.submit("contract", initial.signature());
+            assertThatThrownBy(() -> preparing.submit("contract", new byte[64])).isInstanceOf(TapstateException.class);
+            var signed = submitted.get();
+            assertThat(signed.challenge()).isEqualTo(initialChallenge);
+            assertThat(signed.receipt().signature()).isEqualTo(initial.signature());
+            first.admit(signed.challenge(), signed.receipt(), "contract", anchors);
+            assertThatThrownBy(submitted::get).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> preparing.submit("contract", initial.signature())).isInstanceOf(TapstateException.class);
             assertThat(first.pendingRequest()).isEmpty();
             assertThatThrownBy(() -> preparing.admit(initialChallenge, initial, "contract", anchors))
                     .isInstanceOf(TapstateException.class);
