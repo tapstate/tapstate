@@ -32,6 +32,8 @@ record ClusterMemberJvm(long requestedHeapBytes, long maximumHeapBytes, int proc
         String collector = COLLECTORS.stream().filter(flag -> enabled(vm, flag)).findFirst()
                 .orElseThrow(() -> new IllegalStateException("Cannot identify the test JVM's active garbage collector"));
         options.add("-XX:+" + collector);
+        // Parallel GC's effective heap can depend on the initial heap and generation layout.
+        options.add("-Xms" + vm.getVMOption("InitialHeapSize").getValue());
         // Serial GC excludes part of the reserved heap from Runtime.maxMemory().
         long requestedHeap = Long.parseLong(vm.getVMOption("MaxHeapSize").getValue());
         return new ClusterMemberJvm(requestedHeap, runtime.maxMemory(), runtime.availableProcessors(), List.copyOf(options));
