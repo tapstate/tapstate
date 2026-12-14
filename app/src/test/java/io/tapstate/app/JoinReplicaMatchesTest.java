@@ -72,6 +72,24 @@ class JoinReplicaMatchesTest {
         assertThat(matches.peerImage(Map.of("id", fraction))).containsEntry("id", fraction);
     }
 
+    @Test void equalResultsAcrossPagesUseOneCountButStillCheckEveryConfiguredKey() {
+        var plan = SqlFrontEnd.derive("SELECT o.id FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        assertThat(matches.prepare()).isTrue();
+        for (var keys : List.of(List.<String>of(), List.of("id"))) {
+            var store = org.mockito.Mockito.mock(io.tapstate.adapters.mongostore.MongoJoinResultStore.class);
+            var load = new JoinReplicaFullLoad("pipeline", matches, store, keys,
+                    org.mockito.Mockito.mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
+                    new io.tapstate.runtime.engine.join.MapJoinStores());
+            assertThat(load.fact("41", Map.of("id", 41, "code", "C7"))).isTrue();
+            var changes = org.mockito.ArgumentCaptor.forClass(io.tapstate.adapters.mongostore.MongoJoinResultStore.Change.class);
+            org.mockito.Mockito.verify(store, org.mockito.Mockito.atLeastOnce()).stage(changes.capture());
+            assertThat(changes.getAllValues()).extracting(change -> change.count())
+                    .isEqualTo(keys.isEmpty() ? List.of(2L) : List.of(1L, 1L));
+        }
+    }
+
     private static JoinReplicaMatches.Dimension dimension(String table) {
         var id = new SrsReplicaId(new CacheBusinessScope("cluster", 1, "cache"), "source", "chain", "db", "", table);
         return new JoinReplicaMatches.Dimension(new SrsReplicaScan.Table(id, 1, 1, -1),

@@ -67,7 +67,30 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         return replace(instance, image);
     }
 
+    // Only one consecutive run is retained. Repeated values separated by other results
+    // are still combined by the store. A keyed duplicate must reach the collision check.
+    private final class Contributions {
+        private Change run;
+
+        void add(Change next) {
+            if (next.keyed()) {
+                store.stage(next);
+            } else if (run != null && java.util.Arrays.equals(run.row(), next.row())) {
+                run = new Change(run.fact(), run.identity(), run.row(), Math.incrementExact(run.count()), false);
+            } else {
+                flush();
+                run = next;
+            }
+        }
+
+        void flush() {
+            if (run != null) store.stage(run);
+            run = null;
+        }
+    }
+
     private boolean replace(String instance, Map<String, Object> image) {
+        var contributions = new Contributions();
         if (image != null && !matches.enumerate(image, result -> {
             var row = canonical(result.projection());
             var selected = new LinkedHashMap<String, Object>();
@@ -77,11 +100,12 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             }
             byte[] payload = JoinStateEncoding.encodeRow(row);
             String identity = digest(keys.isEmpty() ? payload : JoinStateEncoding.encodeRow(selected));
-            store.stage(new Change(instance, identity, payload, 1, !keys.isEmpty()));
+            contributions.add(new Change(instance, identity, payload, 1, !keys.isEmpty()));
         })) {
             store.restartFact(instance);
             return false;
         }
+        contributions.flush();
         for (var next = store.staged(); next.isPresent(); next = store.staged()) apply(store.dispatch(next.get()));
         for (var old = store.stale(); old.isPresent(); old = store.stale()) apply(store.dispatch(old.get()));
         matches.persist(privateState, instance, image);
