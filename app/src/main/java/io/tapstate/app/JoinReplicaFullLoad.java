@@ -118,7 +118,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private PdkJoinWriter.Peers peers(String operation) {
         return new PdkJoinWriter.Peers() {
             @Override public void record(Map<String, Object> peer, boolean verify) {
-                byte[] bytes = JoinStateEncoding.encodeRow(canonical(peer));
+                byte[] bytes = JoinStateEncoding.encodeRow(canonical(matches.peerImage(peer)));
                 store.peer(operation, digest(bytes), bytes, verify);
             }
 

@@ -62,6 +62,16 @@ class JoinReplicaMatchesTest {
         assertThat(rows).hasSize(2).extracting(r -> r.projection().get("state_name")).containsOnly("both");
     }
 
+    @Test void targetPeerUsesTheProjectedNumericCarrierOnlyWhenLossless() {
+        var plan = SqlFrontEnd.derive("SELECT o.id, c.hub FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        var exact = matches.peerImage(Map.of("id", 7, "hub", 45));
+        assertThat(exact).containsEntry("id", 7L).containsEntry("hub", java.math.BigDecimal.valueOf(45));
+        var fraction = new java.math.BigDecimal("7.5");
+        assertThat(matches.peerImage(Map.of("id", fraction))).containsEntry("id", fraction);
+    }
+
     private static JoinReplicaMatches.Dimension dimension(String table) {
         var id = new SrsReplicaId(new CacheBusinessScope("cluster", 1, "cache"), "source", "chain", "db", "", table);
         return new JoinReplicaMatches.Dimension(new SrsReplicaScan.Table(id, 1, 1, -1),

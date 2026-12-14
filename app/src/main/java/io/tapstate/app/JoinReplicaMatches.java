@@ -121,6 +121,20 @@ final class JoinReplicaMatches {
         else stores.putFact(instance, row);
     }
 
+    // A connector can return a different numeric carrier for the same projected value.
+    // Preserve the exact preimage when the declared SQL type would round or truncate it.
+    Map<String, Object> peerImage(Map<String, Object> stored) {
+        var image = new LinkedHashMap<>(stored);
+        for (var field : plan.outputFields()) {
+            if (stored.get(field.name()) instanceof Number original
+                    && Expressions.coerce(original, field.type()) instanceof Number converted
+                    && new BigDecimal(original.toString()).compareTo(new BigDecimal(converted.toString())) == 0) {
+                image.put(field.name(), converted);
+            }
+        }
+        return image;
+    }
+
     boolean enumerate(Map<String, Object> fact, Consumer<Result> stage) {
         var sources = new LinkedHashMap<String, Map<String, Object>>();
         sources.put(plan.factSource().name(), unwrap(fact));
