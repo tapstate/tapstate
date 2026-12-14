@@ -466,15 +466,15 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             ack = sinkAck.forWriter(writerId(writerOf, totalOne ? 0 : context.globalProcessorIndex()));
         }
         HazelcastInstance instance = context.hazelcastInstance();
-        if (instance != null) {
-            if (writerOf != null) {
-                initializeNodeTiming();
-            }
-            if (instance.getCluster() != null) {
-                String member = instance.getCluster().getLocalMember().getUuid().toString();
-                closeSite = new StopWaitLog.Site(pipelineId, context.jobId() + "/" + context.executionId(), member, "SinkProcessor.close");
-            }
-        }
+        // A hand-driven processor can lack the member or cluster normally supplied by Jet.
+        var memberContext = java.util.Optional.ofNullable(instance);
+        memberContext.ifPresent(member -> {
+            if (writerOf != null) initializeNodeTiming();
+        });
+        memberContext.map(HazelcastInstance::getCluster).ifPresent(cluster -> {
+            String member = cluster.getLocalMember().getUuid().toString();
+            closeSite = new StopWaitLog.Site(pipelineId, context.jobId() + "/" + context.executionId(), member, "SinkProcessor.close");
+        });
         if (laneCoordination && laneAcknowledgments == null) {
             laneAcknowledgments = tickets -> SinkLaneAcks.acknowledge(instance, tickets);
         }

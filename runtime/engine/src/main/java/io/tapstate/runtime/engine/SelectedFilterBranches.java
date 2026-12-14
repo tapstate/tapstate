@@ -188,19 +188,20 @@ final class SelectedFilterBranches {
         private final Map<String, SinkTarget> targets;
         private final List<Stage> stages;
         private final List<TransformPort> ports = new ArrayList<>();
-        private volatile java.util.concurrent.atomic.AtomicReferenceArray<NodeFlowObservation> observations;
+        private final java.util.concurrent.atomic.AtomicReference<NodeFlowObservation[]> observations =
+                new java.util.concurrent.atomic.AtomicReference<>();
 
         private void initializeMetrics(Processor.Context context) {
-            var measured = new java.util.concurrent.atomic.AtomicReferenceArray<NodeFlowObservation>(stages.size());
+            var measured = new NodeFlowObservation[stages.size()];
             for (int index = 0; index < stages.size(); index++) {
                 var stage = stages.get(index);
                 if (stage.measured()) {
-                    measured.set(index, stage.merge()
+                    measured[index] = stage.merge()
                             ? NodeFlowObservation.forMerge(context, stage.node())
-                            : NodeFlowObservation.forTransform(context, stage.node()));
+                            : NodeFlowObservation.forTransform(context, stage.node());
                 }
             }
-            observations = measured;
+            observations.set(measured);
         }
 
         Projection(String sink, List<Stage> stages, Map<String, SinkTarget> targets) {
@@ -279,8 +280,8 @@ final class SelectedFilterBranches {
         }
 
         private NodeFlowObservation observation(int index) {
-            var measured = observations;
-            return measured == null ? null : measured.get(index);
+            var measured = observations.get();
+            return measured == null ? null : measured[index];
         }
 
         private List<Envelope> legacy(Envelope row) {
@@ -308,19 +309,19 @@ final class SelectedFilterBranches {
 
         @Override
         public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
-            var measured = observations;
+            var measured = observations.get();
             if (measured == null) return;
-            for (int index = 0; index < measured.length(); index++) {
-                var observation = measured.get(index);
+            for (int index = 0; index < measured.length; index++) {
+                var observation = measured[index];
                 if (observation != null) observation.collect(descriptor, context);
             }
         }
 
         @Override public void close() {
-            var measured = observations;
+            var measured = observations.get();
             if (measured != null) {
-                for (int index = 0; index < measured.length(); index++) {
-                    var observation = measured.get(index);
+                for (int index = 0; index < measured.length; index++) {
+                    var observation = measured[index];
                     if (observation != null) observation.stop();
                 }
             }

@@ -113,8 +113,9 @@ public final class TransformProcessor extends AbstractProcessor implements Stage
     protected void init(Processor.Context context) {
         this.timer = StageTimer.of(stage(), context);
         SelectedFilterBranches.initializeMetrics(port, context);
-        if (logicalNode != null && context.hazelcastInstance() != null) {
-            minuteTiming.set(new NodeMinuteTimer(System::currentTimeMillis, System::nanoTime));
+        if (logicalNode != null) {
+            java.util.Optional.ofNullable(context.hazelcastInstance()).ifPresent(member ->
+                    minuteTiming.set(new NodeMinuteTimer(System::currentTimeMillis, System::nanoTime)));
         }
         this.pipelineId = context.jobConfig().getName();
         this.failureRegistry = JobFailureRegistry.forProcessor(context.hazelcastInstance(), context);
