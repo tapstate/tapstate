@@ -24,6 +24,28 @@ class ValidationSelectedDeclarationsTest {
         assertThat(mapping.target().table()).isEqualTo("checked_totals");
     }
 
+    @Test void aStaticMapDoesNotChangeTheOrderPolicyOfAnIndependentRenamedTable() {
+        var declaration = """
+                transforms: [{id: priced, type: map, from: input.items, fields: {price: $amount}}]
+                serve: {from: [input.orders, priced], sync: [{id: out, source: target, rename: {prefix: checked_}}]}
+                """;
+        var inputs = inputs(declaration, false);
+        var selected = ValidationSelectedDeclarations.preflight(inputs, List.of(choice("items"), choice("orders")));
+        assertThat(selected.mappings()).extracting(entry -> entry.mapping().target().table()).containsExactly("checked_orders");
+        assertThat(selected.operatorMappings()).extracting(entry -> entry.target().table()).containsExactly("checked_items");
+        assertThat(selected.mapping("mapping_orders").steps()).isEmpty();
+        assertThat(selected.mapping("mapping_items").steps()).containsOnlyKeys("priced");
+        assertThat(selected.mapping("mapping_items").requiredResourceIds()).isEqualTo(inputs.dependencyHashes().keySet());
+
+        // An unselected transformation must not create a new legacy direct definition.
+        var subset = ValidationSelectedDeclarations.preflight(inputs, List.of(choice("orders")));
+        assertThat(subset.mappings()).isEmpty();
+        assertThat(subset.mapping("mapping_orders").routes()).hasSize(2);
+        var collision = inputs(declaration.replace("prefix: checked_", "map: {orders: joined, items: joined}"), false);
+        var shared = ValidationSelectedDeclarations.preflight(collision, List.of(choice("items")));
+        assertThat(shared.mapping("mapping_items").routes()).hasSize(2);
+    }
+
     @Test void physicalBindingsAreDerivedFromTheSelectedSnapshotBeforeAnyTaskOrModelExists(){
         var inputs=inputs("serve: { from: [input.orders, input.items], sync: [{ id: out, source: target, rename: { prefix: checked_ } }] }",false);
         var selected=ValidationSelectedDeclarations.inspect(inputs,List.of(choice("orders"),choice("items")));
@@ -226,7 +248,7 @@ class ValidationSelectedDeclarationsTest {
                 view("type: map, fields: {id: '=after.id + 1'}",""),
                 view("type: map, fields: {other: $id}",""),
                 view("type: map, fields: {note: example}",", write_mode: append"))){
-            assertThat(ValidationOperatorProgram.countViewParents(changed.output("out"),changed.operatorMappings().getFirst())).isFalse();
+            assertThat(ValidationOperatorProgram.countViewParents(changed.mapping(changed.operatorMappings().getFirst().mappingId()),changed.operatorMappings().getFirst())).isFalse();
         }
     }
 
@@ -256,7 +278,7 @@ class ValidationSelectedDeclarationsTest {
 
     @Test void physicalBranchesOfTheSameMemberPathStayDistinct() {
         var selected = mixed("after.sessions.filter(e, e.shard == 's1' && e.id == 7).map(e, e.note)");
-        var output = selected.output("out");
+        var output = selected.mapping(selected.operatorMappings().getFirst().mappingId());
         var draft = selected.operatorMappings().getFirst();
         var declaration = ValidationNestPreflight.declare(output,draft,selected.artifacts());
         assertThat(declaration).isPresent();
@@ -265,7 +287,7 @@ class ValidationSelectedDeclarationsTest {
         assertThat(ValidationOperatorProgram.rules(output,"definition")).extracting(rule -> rule.stepId())
                 .containsExactlyInAnyOrder("points","awards","movements","shards","assembled","picked");
         var unsafe = mixed("after.sessions[0].note");
-        assertThat(ValidationNestPreflight.declare(unsafe.output("out"),unsafe.operatorMappings().getFirst(),
+        assertThat(ValidationNestPreflight.declare(unsafe.mapping(unsafe.operatorMappings().getFirst().mappingId()),unsafe.operatorMappings().getFirst(),
                 unsafe.artifacts())).isEmpty();
     }
 
@@ -302,7 +324,7 @@ class ValidationSelectedDeclarationsTest {
         var pk = new io.tapstate.runtime.probe.ValidationEvaluation.Index(List.of("_id"),true);
         var source = new io.tapstate.runtime.probe.ValidationEvaluation.Input("SOURCE","input","source_db","source_schema",
                 "orders","a".repeat(64),true,true,false,false,true,true,List.of(pk),"ORDERED_SCAN");
-        try (var replay = new ValidationReplay(selected.output("out"),List.of("_id"),"orders",()->{})) {
+        try (var replay = new ValidationReplay(selected.mapping(selected.operatorMappings().getFirst().mappingId()),List.of("_id"),"orders",()->{})) {
             assertThat(replay.replacesParentId()).isTrue();
             var row = io.tapstate.core.validation.ValidationValues.ownRow(
                     Map.of("_id",101L,"active",true,"badges",List.of("blue","gold")),ValidationOperatorProgram.ROW);
@@ -330,7 +352,7 @@ class ValidationSelectedDeclarationsTest {
 
     @Test void anUnboundPresentationFieldDoesNotBlockAssociationKeys() {
         var selected = mixed("after.sessions.filter(e, e.shard == 's1' && e.id == 7).map(e, e.note)");
-        var declaration = ValidationNestPreflight.declare(selected.output("out"),selected.operatorMappings().getFirst(),
+        var declaration = ValidationNestPreflight.declare(selected.mapping(selected.operatorMappings().getFirst().mappingId()),selected.operatorMappings().getFirst(),
                 selected.artifacts()).orElseThrow();
         var models = new LinkedHashMap<String,NativeValidationMetadata.Side>();
         declaration.inputs().forEach((alias, table) -> {

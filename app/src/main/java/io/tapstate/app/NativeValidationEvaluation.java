@@ -73,7 +73,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 mappings.add(new ValidationEvaluation.Mapping(declared.mapping().mappingId(),source,target,readiness,findings));
             }
             for(var mapping:scope.declarations().operatorMappings()){
-                var output=scope.declarations().output(mapping.outputId());
+                var output=scope.declarations().mapping(mapping.mappingId());
                 var findings=new ArrayList<ValidationEvaluation.Finding>();
                 if(!enabled)findings.add(writesDisabled(request.selection().pipelineId()));
                 if(request.inspectMetadata() && compiled==null)findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),

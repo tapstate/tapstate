@@ -44,7 +44,7 @@ final class ValidationOperatorCompiler {
         }
         for (var draft : selected.operatorMappings()) {
             scope.require();
-            var output = selected.output(draft.outputId());
+            var output = selected.mapping(draft.mappingId());
             var inputs = scope.inputs(draft.mappingId());
             if(count && ValidationOperatorProgram.countViewParents(output,draft)){
                 if(inputs.size()!=2)return null;
@@ -134,10 +134,12 @@ final class ValidationOperatorCompiler {
                     ? ValidationOperatorProgram.range(output) : null;
             var rangeSide = range == null ? null : nativeRange(scope, draft.source(), inputs.getFirst(), range.field(),
                     nest == null ? null : nest.root().key());
+            boolean staticMapKeys = !count && linear && output.sync()!=null && !output.steps().isEmpty()
+                    && output.steps().values().stream().allMatch(ValidationSelectedDeclarations::staticMap);
             var source = rangeSide != null ? rangeSide
                     : count && preservesRoots && linear ? rawCount(scope, draft.source(), inputs.getFirst())
                     : side(scope,draft.source(),inputs.getFirst(),count && preservesRoots,
-                    replay || aggregate!=null ? physicalFields : count ? null : confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList());
+                    replay || aggregate!=null ? physicalFields : count ? null : confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList(),false,staticMapKeys);
             var lastWriter = replay ? output.routes().getFirst().steps().reversed().stream()
                     .map(step -> step.body()).filter(body -> !(body instanceof TransformBody.Filter)).findFirst().orElse(null) : null;
             boolean ordinalWrite = !count && replay && output.sync().writeMode()!=WriteMode.APPEND
@@ -151,8 +153,14 @@ final class ValidationOperatorCompiler {
                             && map.fields().values().stream().noneMatch(FieldRule.Computed.class::isInstance));
             var target = count ? rawCount(scope, draft.target(), inputs.getLast())
                     : side(scope, draft.target(), inputs.getLast(), false,
-                            confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList(), ordinalWrite, false);
+                            confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList(), ordinalWrite, staticMapKeys);
             if (source == null || target == null) return null;
+            if (staticMapKeys) {
+                var left = source.binding.physicalKey();
+                var right = target.binding.physicalKey();
+                for (int i = 0; i < left.size(); i++)
+                    if (left.get(i).domain() != right.get(i).domain()) return null;
+            }
             if(replay && source.binding.strategy()!=ORDERED_SCAN)return null;
             var rules = ValidationOperatorProgram.confirmed(ValidationOperatorProgram.rules(output,hashes.get(pipeline),jsonExpansions),
                     confirmed==null?null:confirmed.id());
@@ -193,7 +201,7 @@ final class ValidationOperatorCompiler {
                     var facts=inputs.stream().filter(item->item.sourceId().equals(table.sourceId()) && item.table().equals(table.table())
                             && !item.role().equals("TARGET")).findFirst().orElse(null);
                     if (facts==null || relation.physicalIdentity().isEmpty()) return null;
-                    var child=side(scope,table,facts,false,relation.physicalIdentity(),false,nest!=null && !nest.branches().parts().isEmpty());
+                    var child=side(scope,table,facts,false,relation.physicalIdentity(),false,nest!=null && !nest.branches().parts().isEmpty() && facts.role().equals("DEPENDENCY"));
                     if (child==null) return null;
                     var parent=scope.operatorModel(tables.get(relation.parentAlias()));
                     var parentFields=ValidationKeyMetadata.describe(parent.model().model()).fields();
@@ -315,7 +323,7 @@ final class ValidationOperatorCompiler {
 
     private static Side side(NativeValidationMetadata.Scope scope, ValidationTaskSpec.Table table,
                              ValidationEvaluation.Input input, boolean nativeAllowed, List<String> confirmed,
-                             boolean ordinalWrite, boolean taggedChild) {
+                             boolean ordinalWrite, boolean allowText) {
         if (!Boolean.TRUE.equals(input.present()) || !input.table().equals(table.table())
                 || !input.sourceId().equals(table.sourceId())) return null;
         if (nativeAllowed && input.partitionCount())
@@ -337,7 +345,7 @@ final class ValidationOperatorCompiler {
         for (var name : index.fields()) {
             var field = fields.get(name);
             if (field == null || field.domain() != ValidationKey.Kind.EXACT_NUMBER && !(field.domain()==ValidationKey.Kind.TEXT &&
-                    (taggedChild && input.role().equals("DEPENDENCY") || name.equals("aggregate") && input.role().equals("TARGET") && !scope.aggregates.isEmpty()))
+                    (allowText || name.equals("aggregate") && input.role().equals("TARGET") && !scope.aggregates.isEmpty()))
                     || field.numericPolicy() != ValidationKeyBinding.NumericPolicy.EXACT_ONLY) return null;
             keys.add(field);
         }

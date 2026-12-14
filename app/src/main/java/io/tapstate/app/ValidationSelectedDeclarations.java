@@ -63,8 +63,19 @@ final class ValidationSelectedDeclarations {
         var draft=new ArrayList<ValidationTaskSpec.Mapping>();
         var operators=new ArrayList<ValidationTaskSpec.Mapping>();
         var operatorScopes=new HashSet<List<String>>();
+        var byMapping = new LinkedHashMap<String,ValidationDeclarations.Inspection>();
+        // A direct-only subset cannot encode a transformed sibling in a legacy definition.
+        var selectedOperators = new HashSet<String>();
+        if (allowOperatorScope) for (var choice : choices) {
+            var output = inspections.get(choice.outputId());
+            if (output.routes().stream().anyMatch(route -> !route.steps().isEmpty()
+                    && route.source().equals(choice.sourceId()) && choice.table().equals(route.table())))
+                selectedOperators.add(choice.outputId());
+        }
         for(var choice:choices){
             var inspection=inspections.get(choice.outputId());
+            if (selectedOperators.contains(choice.outputId())) inspection = inspection.independentTable(choice.sourceId(),choice.table());
+            byMapping.put(choice.mappingId(),inspection);
             if(!inspection.upstreamSourceIds().contains(choice.sourceId()))throw invalid("sourceScope");
             var source=StoredArtifacts.requireSource(artifacts,choice.sourceId());
             boolean view=inspection.output().kind()==ValidationDeclarations.OutputKind.VIEW;
@@ -84,13 +95,13 @@ final class ValidationSelectedDeclarations {
                 operators.add(mapping);
             } else draft.add(mapping);
         }
-        var mappings=ValidationDirectMappings.declare(artifacts,draft,mapping->inspections.get(mapping.outputId()));
+        var mappings=ValidationDirectMappings.declare(artifacts,draft,mapping->byMapping.get(mapping.mappingId()));
         for (var mapping : mappings) {
             if (!mapping.selectsSourceTable(mapping.mapping().source().table())) {
                 throw invalid("sourceTableScope");
             }
         }
-        return new ValidationSelectedDeclarations(original,artifacts,mappings,inspections,operators);
+        return new ValidationSelectedDeclarations(original,artifacts,mappings,byMapping,operators);
     }
     static String syncTable(ValidationDeclarations.Inspection output, String physicalTable) {
         var step = singleOperator(output).orElse(null);
@@ -144,7 +155,7 @@ final class ValidationSelectedDeclarations {
         return -1;
     }
 
-    private static boolean staticMap(Step.Inline step) {
+    static boolean staticMap(Step.Inline step) {
         return step.body() instanceof TransformBody.MapProjection map && map.softDelete() == null
                 && map.fields().values().stream().noneMatch(FieldRule.Computed.class::isInstance);
     }
@@ -226,7 +237,7 @@ final class ValidationSelectedDeclarations {
     }
     ValidationTaskStore.DeclarationInputs original(){return original;}
     ArtifactStore artifacts(){return artifacts;}
-    ValidationDeclarations.Inspection output(String id){var value=inspections.get(id);if(value==null)throw invalid("output");return value;}
+    ValidationDeclarations.Inspection mapping(String id){var value=inspections.get(id);if(value==null)throw invalid("mapping");return value;}
     List<ValidationDirectMappings.Declared> mappings(){return mappings;}
     List<ValidationTaskSpec.Mapping> operatorMappings(){return operatorMappings;}
     @Override public String toString(){return "ValidationSelectedDeclarations[mappings="+mappings.size()+"]";}

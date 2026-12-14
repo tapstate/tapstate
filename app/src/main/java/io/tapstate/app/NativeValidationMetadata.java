@@ -74,7 +74,7 @@ final class NativeValidationMetadata {
             var sharedModels=new HashMap<ValidationTaskSpec.Table,Side>();
             for(var declared:scope.selected.mappings()){
                 scope.require();
-                if(method!=ValidationMethod.COUNT)NativeValidationPdkRows.requireStaticScope(scope.selected.output(declared.mapping().outputId()),declared);
+                if(method!=ValidationMethod.COUNT)NativeValidationPdkRows.requireStaticScope(scope.selected.mapping(declared.mapping().mappingId()),declared);
                 if (!inspectMetadata || method == ValidationMethod.COUNT) continue;
                 var projection=projections.get(declared.mapping().mappingId());
                 var source=scope.read(declared.mapping().source(),declared,projection==null?List.of():projection.source());
@@ -207,7 +207,7 @@ final class NativeValidationMetadata {
             // Model discovery can sample rows. Only explicit metadata functions may probe an operator input.
             for(var mapping:selected.operatorMappings()){
                 require();
-                var output=selected.output(mapping.outputId());
+                var output=selected.mapping(mapping.mappingId());
                 if(method==ValidationMethod.COUNT && ValidationOperatorProgram.countViewParents(output,mapping))continue;
                 var nest=ValidationNestPreflight.declare(output,mapping,artifactStore);
                 if(nest.isPresent()){
@@ -262,7 +262,7 @@ final class NativeValidationMetadata {
                 }
             }
             for (var mapping : candidates) {
-                var output = selected.output(mapping.outputId());
+                var output = selected.mapping(mapping.mappingId());
                 if (!writesEnabled() && output.steps().values().stream().anyMatch(step -> step.body() instanceof io.tapstate.core.model.TransformBody.Js)) continue;
                 var tables = new LinkedHashSet<ValidationTaskSpec.Table>();
                 tables.add(physical(mapping.source()));

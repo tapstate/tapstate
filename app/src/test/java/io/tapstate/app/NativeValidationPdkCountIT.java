@@ -1440,27 +1440,134 @@ class NativeValidationPdkCountIT {
             assertThat(binding.source().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.NATIVE_COUNT);
             assertThat(binding.target().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.NATIVE_COUNT);
             var spec = new ValidationRunSpec(comparison, ValidationMode.FULL, ValidationMethod.COUNT);
-            var request = new ValidationOwnerRouter.Request("flow", "task", f.task.generation(), 2, 1, "FULL",
-                    UUID.randomUUID(), UUID.randomUUID().toString());
-            var accepted = f.owners.reserve(request);
-            assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
-            var identity = new ValidationRunIdentity(accepted.owner(), "task", request.run(), ValidationMode.FULL,
-                    spec.fingerprint(), comparison.mappingRevision(), comparison.comparisonRulesVersion());
-            var start = new ValidationReportAdmission.Start(f.task, 2, 1, request.command().toString(), identity);
-            var reservation = f.owners.take(start);
-            var reports = reservation.access().reports();
-            runs.start(start, new NativeValidationFullJob(reservation, processors, f.member, f.process, runs,
-                    new NativeValidationPdkPlans(provisioner, Clock.systemUTC())));
-            var ref = new ValidationReports.Reference("flow", "task", ValidationMode.FULL, identity.runId(), f.task.generation(), 1);
-            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(60)).until(() ->
-                    reports.find(ref).filter(row -> row.closed() && row.terminal() != null).isPresent());
-            var report = reports.find(ref).orElseThrow();
+            var report = runSaved(f, runs, processors, provisioner, spec);
             assertThat(report.terminal()).as("failure: %s", report.failure()).isEqualTo(ValidationRunState.COMPLETED);
             assertThat(report.specification()).isEqualTo(spec);
             assertThat(report.counts()).singleElement().satisfies(pair -> {
                 assertThat(pair.sourceCount()).isEqualTo(2);
                 assertThat(pair.targetCount()).isEqualTo(3);
             });
+        }
+    }
+
+
+    private static ValidationReports.Snapshot runSaved(NativeValidationOwnerReservationsIT.Fixture f,
+            NativeValidationRuns runs, ValidationProcessorRegistry processors, ConnectorProvisioner provisioner,
+            ValidationRunSpec spec) throws Exception {
+        var comparison = spec.task();
+        var request = new ValidationOwnerRouter.Request("flow", "task", f.task.generation(), 2, 1, "FULL",
+                UUID.randomUUID(), UUID.randomUUID().toString());
+        var accepted = f.owners.reserve(request);
+        assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+        var identity = new ValidationRunIdentity(accepted.owner(), "task", request.run(), ValidationMode.FULL,
+                spec.fingerprint(), comparison.mappingRevision(), comparison.comparisonRulesVersion());
+        var start = new ValidationReportAdmission.Start(f.task, 2, 1, request.command().toString(), identity);
+        var reservation = f.owners.take(start);
+        var reports = reservation.access().reports();
+        runs.start(start, new NativeValidationFullJob(reservation, processors, f.member, f.process, runs,
+                new NativeValidationPdkPlans(provisioner, Clock.systemUTC())));
+        var ref = new ValidationReports.Reference("flow", "task", ValidationMode.FULL, identity.runId(), f.task.generation(), 1);
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(60)).until(() ->
+                reports.find(ref).filter(row -> row.closed() && row.terminal() != null).isPresent());
+        return reports.find(ref).orElseThrow();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"UNIQUE_KEY,none", "FULL_COLUMN,none", "UNIQUE_KEY,items", "FULL_COLUMN,checked_items"})
+    @Timeout(90)
+    void textKeysUseIndependentOrdersForRenamedAndMappedTables(ValidationMethod method, String reversed) throws Exception {
+        var artifact = artifact("mongodb");
+        ConnectorProvisioner provisioner = id -> artifact;
+        try (var f = new NativeValidationOwnerReservationsIT.Fixture();
+             var runs = new NativeValidationRuns(f.owners, f.resources, f.process, f.timers);
+             var processors = new ValidationProcessorRegistry(f.member, () -> {})) {
+            var sourceDb = "text_source_" + f.suffix;
+            var targetDb = "text_target_" + f.suffix;
+            var input = new SourceResource("input", null, "mongodb",
+                    Map.of("uri", MONGO.getReplicaSetUrl(sourceDb), "isUri", true), SourceMode.SNAPSHOT,
+                    List.of(TableRef.literal("orders"), TableRef.literal("items")), null, null);
+            var dest = new SourceResource("dest", null, "mongodb",
+                    Map.of("uri", MONGO.getReplicaSetUrl(targetDb), "isUri", true), null, null, null, null);
+            for (var db : List.of(sourceDb, targetDb)) {
+                var database = f.raw.getDatabase(db);
+                boolean source = db.equals(sourceDb);
+                for (var table : List.of("orders", "items")) {
+                    var name = source ? table : "checked_" + table;
+                    // The renamed direct input always needs its existing text-order compatibility path.
+                    boolean english = name.equals("orders") || name.equals(reversed);
+                    if (english) database.createCollection(name, new com.mongodb.client.model.CreateCollectionOptions()
+                            .collation(com.mongodb.client.model.Collation.builder().locale("en").build()));
+                    var rows = database.getCollection(name);
+                    for (String id : List.of("a", "B"))
+                        rows.insertOne(new Document("_id", id).append(name.equals("checked_items") ? "price" : "amount", 12L));
+                    assertThat(rows.find().sort(new Document("_id", 1)).map(row -> row.getString("_id")).into(new ArrayList<>()))
+                            .isEqualTo(english ? List.of("a", "B") : List.of("B", "a"));
+                }
+            }
+            var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: input
+                    transforms:
+                      - {id: priced, type: map, from: input.items, fields: {price: $amount}}
+                    serve: {from: [input.orders, priced], sync: [{id: out, source: dest, rename: {prefix: checked_}}]}
+                    """);
+            var store = f.configuration.artifacts();
+            for (var resource : List.<Resource>of(input, pipeline))
+                assertThat(store.replace(resource.id(), CanonicalHash.of(store.get(resource.id()).orElseThrow()), resource))
+                        .isEqualTo(ArtifactMutation.REPLACED);
+            assertThat(store.create(dest)).isEqualTo(ArtifactMutation.CREATED);
+            var schemas = f.cache.schemas(f.scope, () -> {});
+            for (var resource : List.of(input, dest)) {
+                var discovered = new io.tapstate.adapters.pdk.PdkSchemaDiscoverer(provisioner).discoverWithArtifact(
+                        new ConnectionConfig(resource.id(), resource.connector(), resource.config()));
+                schemas.save(new DiscoveredSourceModel(resource.id(), resource.connector(), System.currentTimeMillis(), discovered.model()),
+                        new SchemaStore.Provenance(CanonicalHash.of(resource), artifact.contentHash()), discovered.validationModels());
+            }
+            try (var permit = io.tapstate.adapters.mongostore.IsolatedValidationWrites.open(MONGO, f.suffix, f.configuration, f.cache)) {
+                var metadata = new NativeValidationMetadata(f.configuration, f.resources, provisioner, Clock.systemUTC(), () -> schemas);
+                f.startup = new NativeValidationStartup(org.mockito.Mockito.mock(io.tapstate.runtime.engine.Engine.class),
+                        org.mockito.Mockito.mock(ValidationPipelineInitials.class), f.configuration, f.cache, f.scope, () -> {}, metadata);
+                var service = new ValidationConfigurationService("cluster", f.tasks, new NativeValidationEvaluation(metadata),
+                        new ValidationScheduleCalculator(), new AuditGate(event -> {}, Clock.systemUTC()), Clock.systemUTC());
+                var choices = new ArrayList<ValidationConfigurationService.Choice>();
+                var confirmations = new LinkedHashMap<String, ValidationConfigurationService.Confirmation>();
+                for (var table : List.of("orders", "items")) {
+                    choices.add(new ValidationConfigurationService.Choice(table, "out", "input", table));
+                    confirmations.put(table, new ValidationConfigurationService.Confirmation(UUID.randomUUID().toString(),
+                            List.of(new ValidationConfigurationService.Pair("_id", "_id"))));
+                }
+                var authored = new ValidationConfigurationService.Input("flow", "task", f.task.generation().toString(), "1",
+                        method.name(), choices, confirmations);
+                String fingerprint;
+                try (var evaluation = service.evaluate(authored)) {
+                    assertThat(evaluation.view().mappings()).extracting(m -> m.readiness()).containsExactly("AVAILABLE", "AVAILABLE");
+                    fingerprint = evaluation.view().fingerprint();
+                }
+                var command = new ValidationConfigurationService.Save(authored, fingerprint, UUID.randomUUID().toString(), 10, null, false);
+                assertThat(service.save("operator", command).outcome()).isEqualTo("APPLIED");
+                var comparison = f.tasks.read("flow", "task").orElseThrow().comparison();
+                assertThat(comparison.mappings().getFirst().operator()).isNull();
+                assertThat(comparison.mappings().getLast().operator().source().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.ORDERED_SCAN);
+                for (var db : List.of(sourceDb, targetDb)) f.raw.getDatabase(db).runCommand(new Document("profile", 2));
+                var report = runSaved(f, runs, processors, provisioner, new ValidationRunSpec(comparison, ValidationMode.FULL, method));
+                if (!reversed.equals("none")) {
+                    assertThat(report.terminal()).isEqualTo(ValidationRunState.FAILED);
+                    assertThat(report.failure().code()).isEqualTo(ValidationError.READ_PROTOCOL_VIOLATION.code());
+                    return;
+                }
+                assertThat(report.terminal()).as("failure: %s", report.failure()).isEqualTo(ValidationRunState.COMPLETED);
+                assertThat(report.rootCount()).isZero();
+                for (var db : List.of(sourceDb, targetDb)) {
+                    var profile = f.raw.getDatabase(db).getCollection("system.profile");
+                    String prefix = db.equals(sourceDb) ? "" : "checked_";
+                    assertThat(profile.countDocuments(new Document("command.count", prefix + "orders"))).isPositive();
+                    assertThat(profile.countDocuments(new Document("command.count", prefix + "items"))).isZero();
+                    assertThat(profile.countDocuments(new Document("command.find", prefix + "items")
+                            .append("command.sort._id", 1))).isPositive();
+                }
+            }
         }
     }
 
