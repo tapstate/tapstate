@@ -26,6 +26,7 @@ import java.util.function.Function;
 /** Bounded provider protocol adapter. Only text and complete tool arguments leave this boundary. */
 public final class OpenAiCompatibleClient implements AiProviderClient {
     private static final int MAX_BYTES = 524288;
+    private static final int MAX_STREAM_BYTES = 2 * 1024 * 1024;
     private static final int MANAGED_REQUEST_MAX_BYTES = 128 * 1024;
     private static final int STREAM_ATTEMPTS = 2;
     private static final int CHECK_RETRY_MAX_TOKENS = 8192;
@@ -53,6 +54,8 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     private final Duration responseTimeout;
     private final ManagedAiProvider.Signer signer;
     private final int requestsPerMinute;
+    private final String managedReasoningEffort;
+    private final int managedMaxCompletionTokens;
     private long requestWindow = System.nanoTime();
     private int attemptsInWindow;
     private final java.util.concurrent.Semaphore managedConcurrency = new java.util.concurrent.Semaphore(4);
@@ -75,8 +78,17 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
 
     OpenAiCompatibleClient(Function<String, URI> requestUriFactory, Duration responseTimeout,
             ManagedAiProvider.Signer signer, int requestsPerMinute) {
+        this(requestUriFactory, responseTimeout, signer, requestsPerMinute,
+                ManagedAiProvider.DEFAULT_REASONING_EFFORT, ManagedAiProvider.DEFAULT_MAX_COMPLETION_TOKENS);
+    }
+
+    OpenAiCompatibleClient(Function<String, URI> requestUriFactory, Duration responseTimeout,
+            ManagedAiProvider.Signer signer, int requestsPerMinute,
+            String managedReasoningEffort, int managedMaxCompletionTokens) {
         this.signer = signer;
         this.requestsPerMinute = requestsPerMinute;
+        this.managedReasoningEffort = java.util.Objects.requireNonNull(managedReasoningEffort);
+        this.managedMaxCompletionTokens = managedMaxCompletionTokens;
         this.requestUriFactory = java.util.Objects.requireNonNull(requestUriFactory);
         this.responseTimeout = java.util.Objects.requireNonNull(responseTimeout);
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
@@ -238,15 +250,20 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         requestBody.put("messages", prompt);
         requestBody.put("stream", true);
         if (signer != null) {
-            requestBody.put("max_completion_tokens", 4096);
-            requestBody.put("reasoning_effort", "low");
+            requestBody.put("max_completion_tokens", managedMaxCompletionTokens);
+            requestBody.put("reasoning_effort", managedReasoningEffort);
             requestBody.put("stream_options", Map.of("include_usage", true));
         } else requestBody.put(MAX_TOKENS, 8192);
         if (responses(settings)) requestBody.put("reasoning", Map.of("summary", "concise"));
         if (proposalEnabled) {
             requestBody.put("tools", List.of(tool));
-            if (isConcreteEditRequest(messages) && !Boolean.TRUE.equals(context.get("inputSelectionPending"))) requestBody.put("tool_choice", Map.of(JSON_TYPE, JSON_FUNCTION,
-                    JSON_FUNCTION, Map.of("name", "propose_pipeline")));
+            if (isConcreteEditRequest(messages)
+                    && (!Boolean.TRUE.equals(context.get("inputSelectionPending"))
+                            || context.containsKey("workingWizard")
+                            || mentionsKnownSourceTable(messages, context))) {
+                requestBody.put("tool_choice", Map.of(JSON_TYPE, JSON_FUNCTION,
+                        JSON_FUNCTION, Map.of("name", "propose_pipeline")));
+            }
         }
         return Map.copyOf(requestBody);
     }
@@ -282,11 +299,13 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                 }
                 case DELTA -> {
                     RedactedText current = summaries.get(part.id());
+                    if (current == null) return;
                     activate(current);
                     current.accept(part.text());
                 }
                 case END -> {
                     RedactedText current = summaries.remove(part.id());
+                    if (current == null) return;
                     current.sealBoundary();
                     if (active == current) active = null;
                     output.reasoning(part);
@@ -337,9 +356,10 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             return guidance + "When the input table is not selected, use the available Source schema inventory to recommend an input table and related tables. "
                     + "If the desired output entity or relationships are ambiguous, list the plausible input tables and ask the user to choose before proposing. Never pick the first table by default. "
                     + "For a concrete request to create or change the pipeline, return a proposal by calling propose_pipeline. "
-                    + "Copy the complete currentWizard and change only the requested fields. Preserve existing IDs, root source, table, keys, relations, transforms, and an unfinished destination unless the user asks to change them. "
+                    + "Copy the complete currentWizard (or workingWizard when present in context, which represents the latest unapplied proposal from this conversation) and change only the requested fields. Preserve existing IDs, root source, table, keys, relations, transforms, and an unfinished destination unless the user asks to change them. "
+                    + "When lastValidationDiagnostics is present in context, fix each reported validation error directly in the next candidateWizard. "
                     + "candidateWizard must use the complete Builder view shape: root, relations, transforms, destinationSourceId, destinationTable, and destinationWriteMode. "
-                    + "Each relation is a nested Builder relation node with id, source, table, type (flatten, sub_array, sub_doc, or existing sub_rollup), primaryKey (the canonical child row key fields; required on every relation, non-empty for new sub_array and sub_doc relations, and may be an empty array for flatten; preserve existing relations' type, primaryKey, and arrayKey untouched unless editing that relation), conditions (one childKey/parentKey pair per join key), transforms, and children. Do not set legacy arrayKey for new relations. "
+                    + "Each relation is a nested Builder relation node with id (globally unique non-blank ID distinct from root and all other relations, with no '.' characters), source, table, type (flatten, sub_array, sub_doc, or existing sub_rollup), targetField (required non-blank output field name for sub_array and sub_doc; omit or leave empty for flatten and sub_rollup; never use DSL path), primaryKey (the canonical child row key fields; required on every relation, non-empty for new sub_array and sub_doc relations, and may be an empty array for flatten; preserve existing relations' type, primaryKey, and arrayKey untouched unless editing that relation), conditions (one childKey/parentKey pair per join key), transforms, and children. Do not set legacy arrayKey for new relations. "
                     + "Use type sub_array for one-to-many relationships; put the complete composite relationship in conditions, pairing every child field with its parent field. Put further related tables in children under their actual parent relation. "
                     + "For a map transform, config.map.fields is an array of {id, outputField, ruleType, value}; use ruleType rename and value $<sourceField> to copy a source field, and set passthroughUnlisted to true to keep every other field. "
                     + "Preserve config.map.softDelete exactly when present, including when fields is empty, unless the user asks to change or remove it. Use no leading or trailing whitespace for a new marker name. Remove the property to clear the soft-delete marker. "
@@ -362,10 +382,26 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     private static boolean isConcreteEditRequest(List<Map<String, String>> messages) {
         if (messages.isEmpty()) return false;
         String request = messages.getLast().getOrDefault("content", "").toLowerCase(java.util.Locale.ROOT);
-        boolean chineseEdit = request.matches("(?s).*(\\x{53ea}\\x{4fdd}\\x{7559}|\\x{4ec5}\\x{4fdd}\\x{7559}|\\x{4fdd}\\x{7559}|\\x{8fc7}\\x{6ee4}|\\x{7b5b}\\x{9009}|\\x{5220}\\x{9664}|\\x{79fb}\\x{9664}|\\x{6dfb}\\x{52a0}|\\x{65b0}\\x{589e}|\\x{4fee}\\x{6539}|\\x{8c03}\\x{6574}|\\x{751f}\\x{6210}|\\x{521b}\\x{5efa}).*?");
-        boolean englishEdit = request.matches("(?s).*(keep|preserve|filter|remove|delete|add|change|modify|rename|create).*?");
-        boolean question = request.matches("(?s).*(\\x{600e}\\x{4e48}|\\x{5982}\\x{4f55}|\\x{4e3a}\\x{4ec0}\\x{4e48}|\\x{662f}\\x{5426}|\\x{80fd}\\x{5426}|\\x{4ec0}\\x{4e48}\\x{662f}|\\x{8bf4}\\x{660e}|\\x{89e3}\\x{91ca}|explain\\b|describe\\b|summarize\\b|how\\s+(do|can|to)|why\\b|what\\s+(is|does)|should\\s+i\\b|do\\s+i\\b).*?");
-        return (chineseEdit || englishEdit) && !question;
+        boolean chineseEdit = request.matches("(?s).*(\\x{53ea}\\x{4fdd}\\x{7559}|\\x{4ec5}\\x{4fdd}\\x{7559}|\\x{4fdd}\\x{7559}|\\x{8fc7}\\x{6ee4}|\\x{7b5b}\\x{9009}|\\x{5220}\\x{9664}|\\x{79fb}\\x{9664}|\\x{6dfb}\\x{52a0}|\\x{65b0}\\x{589e}|\\x{4fee}\\x{6539}|\\x{8c03}\\x{6574}|\\x{751f}\\x{6210}|\\x{521b}\\x{5efa}|\\x{6539}\\x{6210}|\\x{6539}\\x{4e3a}|\\x{6539}\\x{540d}|\\x{91cd}\\x{547d}\\x{540d}|\\x{6362}\\x{6210}|\\x{66ff}\\x{6362}|\\x{53bb}\\x{6389}|\\x{53d6}\\x{6d88}|\\x{5d4c}\\x{5957}|\\x{5173}\\x{8054}|\\x{6620}\\x{5c04}|\\x{914d}\\x{7f6e}|\\x{66f4}\\x{65b0}|\\x{8bbe}\\x{7f6e}|\\x{52a0}\\x{4e0a}|\\x{5408}\\x{5e76}|\\x{5c55}\\x{5f00}|\\x{805a}\\x{5408}|\\x{8f93}\\x{51fa}|\\x{5199}\\x{5165}|\\x{540c}\\x{6b65}).*?");
+        boolean englishEdit = request.matches("(?s).*\\b(keep|preserve|filter|remove|delete|drop|add|change|modify|rename|create|update|set|nest|embed|join|map|replace|configure|generate|build|switch|move|propose)\\b.*?");
+        boolean refusal = request.matches("(?s).*(\\bdo\\s+not\\s+propose\\b|\\bdon't\\s+propose\\b|\\bno\\s+proposal\\b|\\x{4e0d}\\x{8981}\\x{751f}\\x{6210}|\\x{4e0d}\\x{8981}\\x{63d0}\\x{6848}).*?");
+        boolean question = request.matches("(?s).*(\\x{600e}\\x{4e48}|\\x{5982}\\x{4f55}|\\x{4e3a}\\x{4ec0}\\x{4e48}|\\x{662f}\\x{5426}|\\x{80fd}\\x{5426}|\\x{4ec0}\\x{4e48}\\x{662f}|\\x{8bf4}\\x{660e}|\\x{89e3}\\x{91ca}|\\bexplain\\b|\\bdescribe\\b|\\bsummarize\\b|\\bhow\\s+(do|can|to)\\b|\\bwhy\\b|\\bwhat\\s+(is|does)\\b|\\bshould\\s+i\\b|\\bdo\\s+i\\b).*?");
+        return (chineseEdit || englishEdit) && !question && !refusal;
+    }
+
+    private static boolean mentionsKnownSourceTable(List<Map<String, String>> messages, Map<String, Object> context) {
+        if (messages.isEmpty() || !(context.get("sources") instanceof List<?> sources)) return false;
+        String request = messages.getLast().getOrDefault("content", "").toLowerCase(java.util.Locale.ROOT);
+        if (request.isBlank()) return false;
+        for (Object rawSource : sources) {
+            if (!(rawSource instanceof Map<?, ?> source) || !(source.get("tables") instanceof List<?> tables)) continue;
+            for (Object rawTable : tables) {
+                if (!(rawTable instanceof Map<?, ?> table) || !(table.get("name") instanceof String name) || name.isBlank()) continue;
+                String pattern = "(?<![a-z0-9_])" + java.util.regex.Pattern.quote(name.toLowerCase(java.util.Locale.ROOT)) + "(?![a-z0-9_])";
+                if (java.util.regex.Pattern.compile(pattern).matcher(request).find()) return true;
+            }
+        }
+        return false;
     }
 
     private static final String JS_TRANSFORM_GUIDANCE =
@@ -406,7 +442,8 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                         "map", mapConfig,
                         "filter", schemaObject(Map.of("expr", string), List.of("expr")),
                         "unwind", Map.of(JSON_TYPE, JSON_OBJECT),
-                        "js", schemaObject(Map.of("script", Map.of(JSON_TYPE, JSON_STRING, JSON_DESCRIPTION, JS_TRANSFORM_GUIDANCE)), List.of("script")),
+                        "js", schemaObject(Map.of("script", Map.of(JSON_TYPE, JSON_STRING,
+                                JSON_DESCRIPTION, "JavaScript declaring function process(record, ctx); update fields on record.after (e.g. new Date().toISOString()); follow the JS rules in system instructions.")), List.of("script")),
                         "union", unionConfig,
                         "aggregate", Map.of(JSON_TYPE, JSON_OBJECT)), List.of())),
                 List.of("id", "name", "type", "enabled", "config"));
@@ -431,7 +468,9 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         wizardProperties.put(WIZARD_TRANSFORMS, schemaArray(transform));
         wizardProperties.put("destinationSourceId", string);
         wizardProperties.put("destinationTable", string);
-        wizardProperties.put("destinationWriteMode", string);
+        wizardProperties.put("destinationWriteMode", Map.of(JSON_TYPE, JSON_STRING,
+                "enum", List.of("upsert", "append"),
+                JSON_DESCRIPTION, "Target write mode: upsert or append."));
         wizardProperties.put("destinationMatchFields", schemaArray(string,
                 "Optional ordered target match fields for upsert mode. Omit to preserve the existing selection; set an empty array only to clear default match_fields (also set destinationMatchFieldsByTable to an empty object to clear per-table overrides and fully restore inferred defaults); otherwise name ordered top-level non-container scalar output fields (proven unique keys split key changes into delete+upsert; non-unique fields upsert by after)."));
         wizardProperties.put("destinationMatchFieldsByTable", Map.of(
@@ -451,7 +490,8 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     private static Map<String, Object> relationSchema(Map<String, Object> string,
             Map<String, Object> conditionArray, Map<String, Object> transformArray, int depth) {
         Map<String, Object> properties = new java.util.LinkedHashMap<>();
-        properties.put("id", string);
+        properties.put("id", Map.of(JSON_TYPE, JSON_STRING,
+                JSON_DESCRIPTION, "Globally unique non-blank relation ID distinct from root and all other relations; no '.' characters."));
         properties.put(WIZARD_SOURCE, string);
         properties.put(WIZARD_TABLE, string);
         properties.put("type", Map.of(JSON_TYPE, JSON_STRING, "enum", List.of("flatten", "sub_array", "sub_doc", "sub_rollup"),
@@ -460,13 +500,17 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                 "Canonical child row key fields (compiles to embed[].key). Required on every relation; provide the child table's key fields for new sub_array and sub_doc relations, or an empty array for flatten. Preserve existing relations' primaryKey (including [] on flatten, sub_rollup, or legacy arrayKey-only relations) unless editing that relation."));
         properties.put("arrayKey", schemaArray(string,
                 "Deprecated legacy array identity fields. Omit for new relations and use primaryKey instead; preserve existing arrayKey on unchanged relations, or set an empty array to clear it when primaryKey is set."));
-        properties.put("targetField", string);
-        properties.put("key", string);
-        properties.put(WIZARD_PARENT_KEY, string);
+        properties.put("targetField", Map.of(JSON_TYPE, JSON_STRING,
+                JSON_DESCRIPTION, "Required non-blank output field name for sub_array and sub_doc; omit or leave empty for flatten and sub_rollup. Do not use DSL path."));
+        properties.put("key", Map.of(JSON_TYPE, JSON_STRING,
+                JSON_DESCRIPTION, "Deprecated legacy single-key fallback; populate conditions with {childKey, parentKey} pairs instead."));
+        properties.put(WIZARD_PARENT_KEY, Map.of(JSON_TYPE, JSON_STRING,
+                JSON_DESCRIPTION, "Deprecated legacy parent-key fallback; populate conditions with {childKey, parentKey} pairs instead."));
         properties.put("conditions", conditionArray);
         properties.put(WIZARD_TRANSFORMS, transformArray);
-        if (depth >= 2) {
-            properties.put(WIZARD_CHILDREN, schemaArray(Map.of(JSON_TYPE, JSON_OBJECT)));
+        if (depth >= 1) {
+            properties.put(WIZARD_CHILDREN, schemaArray(Map.of(JSON_TYPE, JSON_OBJECT,
+                    JSON_DESCRIPTION, "Further nested relations using the same relation shape.")));
         } else {
             properties.put(WIZARD_CHILDREN, schemaArray(relationSchema(string, conditionArray, transformArray, depth + 1)));
         }
@@ -639,14 +683,14 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             throw failed();
         } catch (IllegalArgumentException | ClassCastException error) { throw invalid(); }
     }
-    private static Optional<Map<String, Object>> readEvents(InputStream input, Consumer<String> text,
+    private static Optional<Map<String, Object>> readEvents(InputStream input, AiProviderClient.Output output,
             boolean proposalEnabled, TokenUsage usage) throws java.io.IOException {
         BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
         StreamState state = new StreamState();
         BoundedLine line;
-        while ((line = boundedLine(reader, MAX_BYTES - state.bytes)) != null) {
+        while ((line = boundedLine(reader, MAX_STREAM_BYTES - state.bytes)) != null) {
             state.bytes += line.bytes();
-            if (state.bytes > MAX_BYTES || Thread.currentThread().isInterrupted()) {
+            if (state.bytes > MAX_STREAM_BYTES || Thread.currentThread().isInterrupted()) {
                 LOG.log(System.Logger.Level.WARNING, "AI provider stream exceeded its limit or was interrupted");
                 throw failed();
             }
@@ -656,13 +700,17 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                 state.done = true;
                 break;
             }
-            readChunk(data, state, text, usage);
+            readChunk(data, state, output, usage);
         }
+        closeReasoning(state, output);
         return streamCandidate(state, proposalEnabled, usage != null);
     }
 
     private static Optional<Map<String, Object>> streamCandidate(StreamState state, boolean proposalEnabled, boolean managed) {
         if (!state.done) throw invalid();
+        if ("length".equals(state.finish)) {
+            throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
+        }
         if (!state.toolCallStarted) {
             if (managed && !completedFinish(state.finish)) throw invalid();
             return Optional.empty();
@@ -676,7 +724,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     private static boolean completedFinish(String reason) {
         return "stop".equals(reason) || TOOL_CALLS.equals(reason);
     }
-    private static void readChunk(String data, StreamState state, Consumer<String> text, TokenUsage usage) {
+    private static void readChunk(String data, StreamState state, AiProviderClient.Output output, TokenUsage usage) {
         Map<String, Object> chunk = object(JsonReader.parse(data));
         if (chunk.containsKey("error")) rejectStreamError(chunk.get("error"));
         if (usage != null && chunk.get("usage") instanceof Map<?, ?> counts) {
@@ -692,11 +740,36 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         Map<String, Object> choice = object(choices.getFirst());
         if (choice.get("finish_reason") instanceof String reason) state.finish = reason;
         Map<String, Object> delta = object(choice.getOrDefault("delta", Map.of()));
-        if (delta.get("content") instanceof String content && !content.isEmpty())
-            emitText(state, text, content, TextChannel.CONTENT);
-        if (delta.get(TOOL_CALLS) instanceof List<?> calls) {
-            for (Object raw : calls) appendToolCall(raw, state, text);
+        String reasoningDelta = reasoningDelta(delta);
+        if (reasoningDelta != null) emitReasoning(state, output, reasoningDelta);
+        if (delta.get("content") instanceof String content && !content.isEmpty()) {
+            closeReasoning(state, output);
+            emitText(state, output, content, TextChannel.CONTENT);
         }
+        if (delta.get(TOOL_CALLS) instanceof List<?> calls) {
+            closeReasoning(state, output);
+            for (Object raw : calls) appendToolCall(raw, state, output);
+        }
+    }
+
+    private static String reasoningDelta(Map<String, Object> delta) {
+        if (delta.get("reasoning_content") instanceof String content && !content.isEmpty()) return content;
+        if (delta.get("reasoning") instanceof String fallback && !fallback.isEmpty()) return fallback;
+        return null;
+    }
+
+    private static void emitReasoning(StreamState state, AiProviderClient.Output output, String delta) {
+        if (!state.reasoningOpen) {
+            state.reasoningOpen = true;
+            output.reasoning(new AiProviderClient.Reasoning(StreamState.REASONING_ID, AiProviderClient.Reasoning.Phase.START, ""));
+        }
+        output.reasoning(new AiProviderClient.Reasoning(StreamState.REASONING_ID, AiProviderClient.Reasoning.Phase.DELTA, delta));
+    }
+
+    private static void closeReasoning(StreamState state, AiProviderClient.Output output) {
+        if (!state.reasoningOpen) return;
+        state.reasoningOpen = false;
+        output.reasoning(new AiProviderClient.Reasoning(StreamState.REASONING_ID, AiProviderClient.Reasoning.Phase.END, ""));
     }
     private static void rejectStreamError(Object error) {
         LOG.log(System.Logger.Level.WARNING, "AI provider stream error payload received");
@@ -743,6 +816,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         if (status < 200 || status >= 300) throw failed();
     }
     private static final class StreamState {
+        private static final String REASONING_ID = "reasoning-0";
         private final StringBuilder arguments = new StringBuilder();
         private final ToolExplanationStream explanation = new ToolExplanationStream();
         private TextChannel textChannel;
@@ -751,6 +825,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         private int bytes;
         private boolean done;
         private boolean toolCallStarted;
+        private boolean reasoningOpen;
     }
     private static final class TokenUsage {
         private long input = -1;
@@ -893,7 +968,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
         int bytes = 0;
         BoundedLine line;
-        while ((line = boundedLine(reader, MAX_BYTES - bytes)) != null) {
+        while ((line = boundedLine(reader, MAX_STREAM_BYTES - bytes)) != null) {
             bytes += line.bytes();
             if (Thread.currentThread().isInterrupted()) throw failed();
             if (!line.value().startsWith("data:")) continue;

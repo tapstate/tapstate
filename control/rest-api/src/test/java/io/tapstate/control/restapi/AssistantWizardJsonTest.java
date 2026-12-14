@@ -485,7 +485,29 @@ class AssistantWizardJsonTest {
     @Test void unsupportedTransformAndExcessiveNestingCannotBecomeCandidate() {
         List<Map<String, Object>> unsupported = List.of(Map.of("id", "bad", "type", "sql", "config", Map.of()));
         assertThatThrownBy(() -> AssistantWizardJson.writeTransforms(unsupported))
-                .isInstanceOf(IllegalArgumentException.class);
+                .isInstanceOfSatisfying(AssistantWizardJson.InvalidField.class, invalid -> {
+                    assertThat(invalid.path()).isEqualTo("transforms[0].type");
+                    assertThat(invalid.reasonId()).isEqualTo("unsupported-transform-type");
+                    assertThat(invalid.safeReason()).contains("unsupported transform kind").doesNotContain("sql");
+                });
+
+        Map<String, Object> missingRoot = new LinkedHashMap<>(view(List.of()));
+        missingRoot.put("root", null);
+        assertThatThrownBy(() -> AssistantWizardJson.validateViewShape(missingRoot))
+                .isInstanceOfSatisfying(AssistantWizardJson.InvalidField.class, invalid -> {
+                    assertThat(invalid.path()).isEqualTo("root");
+                    assertThat(invalid.reasonId()).isEqualTo("expected-object");
+                });
+
+        Map<String, Object> badRelationType = new LinkedHashMap<>(relation("items", List.of()));
+        badRelationType.put("type", "invalid-kind");
+        assertThatThrownBy(() -> AssistantWizardJson.wire(view(List.of(badRelationType)),
+                Map.of("output", Map.of("kind", "atlas", "config", Map.of()))))
+                .isInstanceOfSatisfying(AssistantWizardJson.InvalidField.class, invalid -> {
+                    assertThat(invalid.path()).isEqualTo("relations[0].type");
+                    assertThat(invalid.reasonId()).isEqualTo("invalid-relation-type");
+                    assertThat(invalid.safeReason()).doesNotContain("invalid-kind");
+                });
     }
     @Test void matchesTheCompilerRelationDepthAndCountLimits() {
         Map<String, Object> deepest = relation("relation-128", List.of());

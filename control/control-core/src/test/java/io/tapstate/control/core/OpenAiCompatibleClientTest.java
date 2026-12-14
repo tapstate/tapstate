@@ -106,8 +106,8 @@ class OpenAiCompatibleClientTest {
                     .hasValueSatisfying(value -> assertThat(value.get("root")).isEqualTo(Map.of("table", "orders")));
             assertThat(text).hasToString("Map the order fields.");
             assertThat(requests.get(1).get("messages").toString()).contains("Orders.", "Add a mapping");
-            assertThat(requests.get(1).get("reasoning_effort")).isEqualTo("low");
-            assertThat(requests.get(1).get("max_completion_tokens")).isEqualTo(4096L);
+            assertThat(requests.get(1).get("reasoning_effort")).isEqualTo("medium");
+            assertThat(requests.get(1).get("max_completion_tokens")).isEqualTo(12288L);
             assertThat(requests.get(1).get("tools")).isNotNull();
 
             assertThatThrownBy(() -> client.propose(settings, List.of(second), Map.of(), ignored -> { }))
@@ -211,7 +211,7 @@ class OpenAiCompatibleClientTest {
             java.util.function.Consumer<String> discard = ignored -> {};
             assertThatThrownBy(() -> client.propose(settings, List.of(), context, discard))
                     .isInstanceOfSatisfying(TapstateException.class,
-                            failure -> assertThat(failure.code()).isEqualTo(ControlError.AI_INVALID_PROPOSAL));
+                            failure -> assertThat(failure.code()).isEqualTo(ControlError.AI_PROVIDER_OUTPUT_LIMIT));
             var tooLong = List.of(Map.of("role", "user", "content", "\u4e2d".repeat(48 * 1024)));
             assertThatThrownBy(() -> client.propose(settings, tooLong, context, discard))
                     .isInstanceOfSatisfying(TapstateException.class,
@@ -633,7 +633,7 @@ class OpenAiCompatibleClientTest {
                 .isInstanceOfSatisfying(TapstateException.class,
                         failure -> assertThat(failure.code()).isEqualTo(ControlError.AI_PROVIDER_FAILED)));
 
-        String largeDelta = "a".repeat(300_000);
+        String largeDelta = "a".repeat(1_100_000);
         String oversized = chunk(Map.of("content", largeDelta), null)
                 + chunk(Map.of("content", largeDelta), null) + "data: [DONE]\n\n";
         withServer(200, oversized, settings -> assertThatThrownBy(() ->
@@ -641,7 +641,7 @@ class OpenAiCompatibleClientTest {
                 .isInstanceOfSatisfying(TapstateException.class,
                         failure -> assertThat(failure.code()).isEqualTo(ControlError.AI_PROVIDER_FAILED)));
 
-        String oversizedUtf8Delta = "\u4e2d".repeat(180_000);
+        String oversizedUtf8Delta = "\u4e2d".repeat(720_000);
         String oversizedUtf8 = chunk(Map.of("content", oversizedUtf8Delta), null) + "data: [DONE]\n\n";
         withServer(200, oversizedUtf8, settings -> assertThatThrownBy(() ->
                 localClient().propose(settings, List.of(), Map.of(), ignored -> { }))
@@ -864,6 +864,173 @@ class OpenAiCompatibleClientTest {
                 relation = (Map<String, Object>)
                         ((Map<String, Object>) relationProperties.get("children")).get("items");
             }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test void chatCompletionsStreamsReasoningContentAndFallbackReasoningWithRedaction() throws Exception {
+        String stream = chunk(Map.of("reasoning_content", "Check secret sk-te"), null)
+                + chunk(Map.of("reasoning_content", "st before proposing."), null)
+                + chunk(Map.of("content", "Done."), "stop")
+                + "data: [DONE]\n\n";
+        withServer(200, stream, settings -> {
+            List<AiProviderClient.Reasoning> parts = new ArrayList<>();
+            StringBuilder text = new StringBuilder();
+            AiProviderClient.Output output = new AiProviderClient.Output() {
+                @Override public void accept(String delta) { text.append(delta); }
+                @Override public void reasoning(AiProviderClient.Reasoning part) { parts.add(part); }
+            };
+            assertThat(localClient().propose(settings, List.of(Map.of("role", "user", "content", "Explain")),
+                    Map.of("proposalEnabled", false), output)).isEmpty();
+            assertThat(parts).isNotEmpty();
+            assertThat(parts.getFirst().phase()).isEqualTo(AiProviderClient.Reasoning.Phase.START);
+            assertThat(parts.getLast().phase()).isEqualTo(AiProviderClient.Reasoning.Phase.END);
+            String reasoning = parts.stream()
+                    .filter(p -> p.phase() == AiProviderClient.Reasoning.Phase.DELTA)
+                    .map(AiProviderClient.Reasoning::text)
+                    .collect(java.util.stream.Collectors.joining());
+            assertThat(reasoning).contains("[redacted]").doesNotContain("sk-test");
+            assertThat(text.toString()).isEqualTo("Done.");
+        });
+
+        String fallbackStream = chunk(Map.of("reasoning", "Step one."), null)
+                + chunk(Map.of("tool_calls", List.of(Map.of("index", 0, "function",
+                        Map.of("name", "propose_pipeline", "arguments",
+                                JsonWriter.write(Map.of("explanation", "Updated.",
+                                        "candidateWizard", Map.of("root", Map.of("table", "orders")))))))), "tool_calls")
+                + "data: [DONE]\n\n";
+        withServer(200, fallbackStream, settings -> {
+            List<String> order = new ArrayList<>();
+            AiProviderClient.Output output = new AiProviderClient.Output() {
+                @Override public void accept(String delta) { order.add("text:" + delta); }
+                @Override public void reasoning(AiProviderClient.Reasoning part) {
+                    order.add("reasoning:" + part.phase() + ":" + part.text());
+                }
+            };
+            assertThat(localClient().propose(settings, List.of(Map.of("role", "user", "content", "Update orders")),
+                    Map.of("proposalEnabled", true), output)).isPresent();
+            assertThat(order).containsExactly(
+                    "reasoning:START:",
+                    "reasoning:DELTA:Step one.",
+                    "reasoning:END:",
+                    "text:Updated.");
+        });
+    }
+
+    @Test void chatCompletionsAllowsLargeReasoningSseStreamOver512KiB() throws Exception {
+        StringBuilder sse = new StringBuilder();
+        String token = "a".repeat(20);
+        for (int i = 0; i < 8000; i++) {
+            sse.append(chunk(Map.of("reasoning_content", token), null));
+        }
+        sse.append(chunk(Map.of("content", "Finished."), "stop")).append("data: [DONE]\n\n");
+        assertThat(sse.toString().getBytes(StandardCharsets.UTF_8).length).isGreaterThan(524288);
+        withServer(200, sse.toString(), settings -> {
+            StringBuilder text = new StringBuilder();
+            List<AiProviderClient.Reasoning> parts = new ArrayList<>();
+            AiProviderClient.Output output = new AiProviderClient.Output() {
+                @Override public void accept(String delta) { text.append(delta); }
+                @Override public void reasoning(AiProviderClient.Reasoning part) { parts.add(part); }
+            };
+            assertThat(localClient().propose(settings, List.of(Map.of("role", "user", "content", "Analyze")),
+                    Map.of("proposalEnabled", false), output)).isEmpty();
+            assertThat(text.toString()).isEqualTo("Finished.");
+            assertThat(parts.getFirst().phase()).isEqualTo(AiProviderClient.Reasoning.Phase.START);
+            assertThat(parts.getLast().phase()).isEqualTo(AiProviderClient.Reasoning.Phase.END);
+        });
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test void chineseEditPhrasesAndWorkingWizardOrNamedTableEnableToolChoice() throws Exception {
+        var received = new AtomicReference<Map<String, Object>>();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/chat/completions", exchange -> {
+            received.set((Map<String, Object>) JsonReader.parse(
+                    new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+            byte[] bytes = (chunk(Map.of("content", "OK"), "stop") + "data: [DONE]\n\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (var output = exchange.getResponseBody()) { output.write(bytes); }
+        });
+        server.start();
+        try {
+            var settings = new AiProviderSettings("openai-compatible",
+                    "http://127.0.0.1:" + server.getAddress().getPort(), "test", "sk-test");
+            String chineseTurn = "\u4e0d\u8981\u628a tables_priv \u653e\u5230 db \u4e0b\u9762\u4e86\uff0c"
+                    + "\u6539\u6210\u76f4\u63a5\u628a password_history \u4f5c\u4e3a sub_array "
+                    + "\u5d4c\u5957\u5230 user \u4e0b\u9762\uff0c\u628a processed_at \u6539\u6210 sync_time";
+            Map<String, Object> sourcesInventory = Map.of(
+                    "proposalEnabled", true,
+                    "inputSelectionPending", true,
+                    "sources", List.of(Map.of("sourceId", "mysql", "connector", "mysql",
+                            "tables", List.of(Map.of("name", "user"), Map.of("name", "db"),
+                                    Map.of("name", "password_history")))));
+            localClient().propose(settings, List.of(Map.of("role", "user", "content", chineseTurn)),
+                    sourcesInventory, ignored -> { });
+            assertThat(received.get()).containsKey("tool_choice");
+
+            Map<String, Object> withWorkingWizard = Map.of(
+                    "proposalEnabled", true,
+                    "inputSelectionPending", true,
+                    "workingWizard", Map.of("root", Map.of("source", "mysql", "table", "user")));
+            localClient().propose(settings,
+                    List.of(Map.of("role", "user", "content", "\u628a processed_at \u6539\u6210 sync_time")),
+                    withWorkingWizard, ignored -> { });
+            assertThat(received.get()).containsKey("tool_choice");
+
+            localClient().propose(settings, List.of(Map.of("role", "user", "content", "Create a pipeline")),
+                    sourcesInventory, ignored -> { });
+            assertThat(received.get()).as("vague blank-input prompt must still allow clarification")
+                    .doesNotContainKey("tool_choice");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test void proposalToolSchemaIsCompactAndClarifiesRelationTargetFieldIdAndWriteMode() throws Exception {
+        var captured = new AtomicReference<Map<String, Object>>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/chat/completions", exchange -> {
+            captured.set((Map<String, Object>) JsonReader.parse(
+                    new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+            byte[] response = (chunk(Map.of("content", "OK"), "stop") + "data: [DONE]\n\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, response.length);
+            try (var output = exchange.getResponseBody()) { output.write(response); }
+        });
+        server.start();
+        try {
+            var settings = new AiProviderSettings("openai-compatible",
+                    "http://127.0.0.1:" + server.getAddress().getPort(), "test", "sk-test");
+            localClient().propose(settings, List.of(Map.of("role", "user", "content", "Explain the schema")),
+                    Map.of("proposalEnabled", true), ignored -> { });
+            Map<String, Object> request = captured.get();
+            List<Map<String, Object>> messages = (List<Map<String, Object>>) request.get("messages");
+            String systemPrompt = String.valueOf(messages.getFirst().get("content"));
+            assertThat(systemPrompt).contains("targetField", "workingWizard", "lastValidationDiagnostics");
+
+            List<Map<String, Object>> tools = (List<Map<String, Object>>) request.get("tools");
+            Map<String, Object> function = (Map<String, Object>) tools.getFirst().get("function");
+            Map<String, Object> parameters = (Map<String, Object>) function.get("parameters");
+            Map<String, Object> candidateWizard = (Map<String, Object>)
+                    ((Map<String, Object>) parameters.get("properties")).get("candidateWizard");
+            String wizardSchemaJson = JsonWriter.write(candidateWizard);
+            assertThat(wizardSchemaJson.getBytes(StandardCharsets.UTF_8).length).isLessThan(13 * 1024);
+            assertThat(wizardSchemaJson).doesNotContain("JavaScript receives all events including deletes");
+
+            Map<String, Object> properties = (Map<String, Object>) candidateWizard.get("properties");
+            Map<String, Object> writeMode = (Map<String, Object>) properties.get("destinationWriteMode");
+            assertThat((List<String>) writeMode.get("enum")).containsExactly("upsert", "append");
+
+            Map<String, Object> relation = (Map<String, Object>)
+                    ((Map<String, Object>) properties.get("relations")).get("items");
+            Map<String, Object> relationProps = (Map<String, Object>) relation.get("properties");
+            assertThat(String.valueOf(((Map<String, Object>) relationProps.get("targetField")).get("description")))
+                    .contains("sub_array", "sub_doc", "flatten");
+            assertThat(String.valueOf(((Map<String, Object>) relationProps.get("id")).get("description")))
+                    .containsIgnoringCase("unique");
         } finally {
             server.stop(0);
         }

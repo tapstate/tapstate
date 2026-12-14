@@ -56,18 +56,18 @@ final class AssistantWizardJson {
     private static final String CREATE_MATCH_INDEX_SNAKE = "create_match_index";
     private AssistantWizardJson() { }
     static void validateViewShape(Map<String, Object> view) {
-        requireList(view, "relations");
-        requireList(view, TRANSFORMS);
+        requireList(view, "relations", "relations");
+        requireList(view, TRANSFORMS, TRANSFORMS);
         validateDestinationOnFullLoad(view);
         validateDestinationMatchFields(view);
         validateDestinationMatchFieldsByTable(view);
         validateDestinationCreateMatchIndex(view);
-        Map<String, Object> root = requireObject(view.get("root"));
-        requireList(root, "keys");
-        requireList(root, "columns");
-        validateTransforms(requireList(root, TRANSFORMS));
-        validateRelations(requireList(view, "relations"), 0, new int[1]);
-        validateTransforms(requireList(view, TRANSFORMS));
+        Map<String, Object> root = requireObject(view.get("root"), "root");
+        requireList(root, "keys", "root.keys");
+        requireList(root, "columns", "root.columns");
+        validateTransforms(requireList(root, TRANSFORMS, "root.transforms"), "root.transforms");
+        validateRelations(requireList(view, "relations", "relations"), "relations", 0, new int[1]);
+        validateTransforms(requireList(view, TRANSFORMS, TRANSFORMS), TRANSFORMS);
     }
 
     private static void validateDestinationOnFullLoad(Map<String, Object> view) {
@@ -127,7 +127,14 @@ final class AssistantWizardJson {
         EXPECTED_ARRAY("expected-array", " must be an array."),
         EMPTY_ARRAY("empty-array", " must contain a nonempty match field array per table."),
         INVALID_MATCH_FIELD("invalid-match-field", " must contain unique, nonblank field names."),
-        EXPECTED_BOOLEAN("expected-boolean", " must be a boolean.");
+        EXPECTED_BOOLEAN("expected-boolean", " must be a boolean."),
+        RELATION_DEPTH_EXCEEDED("relation-depth-exceeded", " exceeds the maximum nesting depth."),
+        TOO_MANY_RELATIONS("too-many-relations", " exceeds the maximum relation count."),
+        INVALID_RELATION_TYPE("invalid-relation-type",
+                " has an invalid relation kind; must be flatten, sub_array, sub_doc, or sub_rollup."),
+        UNSUPPORTED_TRANSFORM_TYPE("unsupported-transform-type",
+                " has an unsupported transform kind; must be filter, map, unwind, js, union, or aggregate."),
+        INVALID_MAP_RULE_TYPE("invalid-map-rule-type", " must be delete, rename, compute, or literal.");
 
         private final String id;
         private final String explanation;
@@ -161,42 +168,49 @@ final class AssistantWizardJson {
         }
     }
 
-    private static void validateRelations(List<?> relations, int depth, int[] count) {
+    private static void validateRelations(List<?> relations, String path, int depth, int[] count) {
         if (depth > PipelineDraftCompiler.MAX_WIZARD_RELATION_DEPTH && !relations.isEmpty()) {
-            throw new IllegalArgumentException("relation nesting is too deep");
+            throw new InvalidField(path, FieldRejection.RELATION_DEPTH_EXCEEDED);
         }
         count[0] += relations.size();
-        if (count[0] > PipelineDraftCompiler.MAX_WIZARD_RELATIONS) throw new IllegalArgumentException("too many relations");
-        for (Object raw : relations) {
-            Map<String, Object> relation = requireObject(raw);
-            requireList(relation, PRIMARY_KEY);
-            if (relation.get(ARRAY_KEY) != null) requireList(relation, ARRAY_KEY);
-            if (relation.containsKey(CONDITIONS)) requireList(relation, CONDITIONS);
-            validateTransforms(requireList(relation, TRANSFORMS));
-            validateRelations(requireList(relation, "children"), depth + 1, count);
+        if (count[0] > PipelineDraftCompiler.MAX_WIZARD_RELATIONS) {
+            throw new InvalidField(path, FieldRejection.TOO_MANY_RELATIONS);
+        }
+        for (int index = 0; index < relations.size(); index++) {
+            String itemPath = path + "[" + index + "]";
+            Map<String, Object> relation = requireObject(relations.get(index), itemPath);
+            requireList(relation, PRIMARY_KEY, itemPath + "." + PRIMARY_KEY);
+            if (relation.get(ARRAY_KEY) != null) requireList(relation, ARRAY_KEY, itemPath + "." + ARRAY_KEY);
+            if (relation.containsKey(CONDITIONS)) requireList(relation, CONDITIONS, itemPath + "." + CONDITIONS);
+            validateTransforms(requireList(relation, TRANSFORMS, itemPath + "." + TRANSFORMS),
+                    itemPath + "." + TRANSFORMS);
+            validateRelations(requireList(relation, "children", itemPath + ".children"),
+                    itemPath + ".children", depth + 1, count);
         }
     }
-    private static void validateTransforms(List<?> transforms) {
-        for (Object raw : transforms) {
-            Map<String, Object> transform = requireObject(raw);
+    private static void validateTransforms(List<?> transforms, String path) {
+        for (int index = 0; index < transforms.size(); index++) {
+            String itemPath = path + "[" + index + "]";
+            Map<String, Object> transform = requireObject(transforms.get(index), itemPath);
             if (UNION.equals(transform.get("type"))) {
-                Map<String, Object> config = requireObject(transform.get(CONFIG));
-                requireList(requireObject(config.get(UNION)), "from");
+                Map<String, Object> config = requireObject(transform.get(CONFIG), itemPath + "." + CONFIG);
+                requireList(requireObject(config.get(UNION), itemPath + "." + CONFIG + "." + UNION),
+                        "from", itemPath + "." + CONFIG + "." + UNION + ".from");
                 continue;
             }
             if (!"map".equals(transform.get("type"))) continue;
-            Map<String, Object> config = requireObject(transform.get(CONFIG));
-            Map<String, Object> map = requireObject(config.get("map"));
-            requireList(map, FIELDS);
+            Map<String, Object> config = requireObject(transform.get(CONFIG), itemPath + "." + CONFIG);
+            Map<String, Object> map = requireObject(config.get("map"), itemPath + "." + CONFIG + ".map");
+            requireList(map, FIELDS, itemPath + "." + CONFIG + ".map." + FIELDS);
         }
     }
-    private static List<?> requireList(Map<String, Object> value, String field) {
+    private static List<?> requireList(Map<String, Object> value, String field, String path) {
         Object raw = value.get(field);
-        if (!(raw instanceof List<?> list)) throw new IllegalArgumentException("expected array: " + field);
+        if (!(raw instanceof List<?> list)) throw new InvalidField(path, FieldRejection.EXPECTED_ARRAY);
         return list;
     }
-    @SuppressWarnings("unchecked") private static Map<String, Object> requireObject(Object raw) {
-        if (!(raw instanceof Map<?, ?>)) throw new IllegalArgumentException("expected object");
+    @SuppressWarnings("unchecked") private static Map<String, Object> requireObject(Object raw, String path) {
+        if (!(raw instanceof Map<?, ?>)) throw new InvalidField(path, FieldRejection.EXPECTED_OBJECT);
         return (Map<String, Object>) raw;
     }
     static Map<String, Object> view(Map<String, Object> wire) {
@@ -321,7 +335,7 @@ final class AssistantWizardJson {
         String rootId = rootId(oldRoot);
         List<Map<String, Object>> related = new ArrayList<>();
         HashSet<String> clearedArrayKeyIds = new HashSet<>();
-        writeRelated(list(view.get("relations")), rootId, related, clearedArrayKeyIds, 0);
+        writeRelated(list(view.get("relations")), rootId, "relations", related, clearedArrayKeyIds, 0);
         retainUnmodeledRelationFields(original, related, clearedArrayKeyIds);
         Map<String, Object> oldOutput = object(original.get(OUTPUT));
         Map<String, Object> output = new LinkedHashMap<>(object(oldOutput.get(CONFIG)));
@@ -337,9 +351,9 @@ final class AssistantWizardJson {
         writeDestinationCreateMatchIndex(view, output);
         var nextRoot = Map.<String, Object>of("id", rootId, SOURCE_ID, text(root.get(SOURCE)),
                 TABLE, text(root.get(TABLE)), "key", list(root.get("keys")),
-                PRE_TRANSFORMS, writeTransforms(root.get(TRANSFORMS)));
+                PRE_TRANSFORMS, writeTransforms(root.get(TRANSFORMS), "root.transforms"));
         var candidate = new LinkedHashMap<>(Map.<String, Object>of("root", nextRoot, "related", related,
-                TRANSFORMS, writeTransforms(view.get(TRANSFORMS)),
+                TRANSFORMS, writeTransforms(view.get(TRANSFORMS), TRANSFORMS),
                 OUTPUT, Map.of("kind", oldOutput.getOrDefault("kind", "atlas"), CONFIG, output)));
         if (original.containsKey(SOURCE_NODE_CONFIGS)) {
             candidate.put(SOURCE_NODE_CONFIGS, retainedConfigs(original, nextRoot, related));
@@ -439,18 +453,24 @@ final class AssistantWizardJson {
         return sources;
     }
 
-    private static void writeRelated(List<Object> nodes, String parent, List<Map<String, Object>> rows,
+    private static void writeRelated(List<Object> nodes, String parent, String path, List<Map<String, Object>> rows,
             HashSet<String> clearedArrayKeyIds, int depth) {
         if (depth > PipelineDraftCompiler.MAX_WIZARD_RELATION_DEPTH && !nodes.isEmpty()) {
-            throw new IllegalArgumentException("relation nesting is too deep");
+            throw new InvalidField(path, FieldRejection.RELATION_DEPTH_EXCEEDED);
         }
-        for (Object raw : nodes) writeRelatedNode(object(raw), parent, rows, clearedArrayKeyIds, depth);
+        for (int index = 0; index < nodes.size(); index++) {
+            writeRelatedNode(object(nodes.get(index)), parent, path + "[" + index + "]", rows, clearedArrayKeyIds, depth);
+        }
     }
-    private static void writeRelatedNode(Map<String, Object> node, String parent, List<Map<String, Object>> rows,
-            HashSet<String> clearedArrayKeyIds, int depth) {
-        if (rows.size() >= PipelineDraftCompiler.MAX_WIZARD_RELATIONS) throw new IllegalArgumentException("too many relations");
+    private static void writeRelatedNode(Map<String, Object> node, String parent, String path,
+            List<Map<String, Object>> rows, HashSet<String> clearedArrayKeyIds, int depth) {
+        if (rows.size() >= PipelineDraftCompiler.MAX_WIZARD_RELATIONS) {
+            throw new InvalidField(path, FieldRejection.TOO_MANY_RELATIONS);
+        }
         String type = text(node.get("type"));
-        if (!List.of(FLATTEN, SUB_ARRAY, SUB_DOC, SUB_ROLLUP).contains(type)) throw new IllegalArgumentException("invalid relation kind");
+        if (!List.of(FLATTEN, SUB_ARRAY, SUB_DOC, SUB_ROLLUP).contains(type)) {
+            throw new InvalidField(path + ".type", FieldRejection.INVALID_RELATION_TYPE);
+        }
         String id = candidateId(node.get("id"));
         if (holdsRows(relationShape(type)) && node.get(ARRAY_KEY) != null && list(node.get(ARRAY_KEY)).isEmpty()) {
             clearedArrayKeyIds.add(id);
@@ -461,9 +481,9 @@ final class AssistantWizardJson {
         row.put(SOURCE_ID, text(node.get(SOURCE)));
         row.put(TABLE, text(node.get(TABLE)));
         row.put(RELATION, relation(node, type));
-        row.put(PRE_TRANSFORMS, writeTransforms(node.get(TRANSFORMS)));
+        row.put(PRE_TRANSFORMS, writeTransforms(node.get(TRANSFORMS), path + "." + TRANSFORMS));
         rows.add(row);
-        writeRelated(list(node.get("children")), id, rows, clearedArrayKeyIds, depth + 1);
+        writeRelated(list(node.get("children")), id, path + ".children", rows, clearedArrayKeyIds, depth + 1);
     }
     private static Map<String, Object> relation(Map<String, Object> node, String type) {
         String shape = relationShape(type);
@@ -525,16 +545,24 @@ final class AssistantWizardJson {
         return text.startsWith("$") || text.startsWith("=") ? text : JsonWriter.write(value);
     }
     static List<Map<String, Object>> writeTransforms(Object raw) {
+        return writeTransforms(raw, TRANSFORMS);
+    }
+    static List<Map<String, Object>> writeTransforms(Object raw, String path) {
         List<Map<String, Object>> result = new ArrayList<>();
-        for (Object value : list(raw)) result.add(writeTransform(object(value)));
+        List<Object> items = list(raw);
+        for (int index = 0; index < items.size(); index++) {
+            result.add(writeTransform(object(items.get(index)), path + "[" + index + "]"));
+        }
         return result;
     }
-    private static Map<String, Object> writeTransform(Map<String, Object> step) {
+    private static Map<String, Object> writeTransform(Map<String, Object> step, String path) {
         String type = text(step.get("type"));
-        if (!List.of("filter", "map", "unwind", "js", UNION, "aggregate").contains(type)) throw new IllegalArgumentException("unsupported transform kind");
+        if (!List.of("filter", "map", "unwind", "js", UNION, "aggregate").contains(type)) {
+            throw new InvalidField(path + ".type", FieldRejection.UNSUPPORTED_TRANSFORM_TYPE);
+        }
         Map<String, Object> config = object(object(step.get(CONFIG)).get(type));
         var wire = Map.<String, Object>of("id", candidateId(step.get("id")), "type", type,
-                FIELDS, writeTransformFields(type, config));
+                FIELDS, writeTransformFields(type, config, path));
         return "map".equals(type) ? withSoftDelete(wire, config.get(SOFT_DELETE)) : wire;
     }
     private static Map<String, Object> withSoftDelete(Map<String, Object> value, Object raw) {
@@ -548,30 +576,31 @@ final class AssistantWizardJson {
         String id = text(value);
         return id.isBlank() ? UUID.randomUUID().toString() : id;
     }
-    private static Map<String, Object> writeTransformFields(String type, Map<String, Object> config) {
+    private static Map<String, Object> writeTransformFields(String type, Map<String, Object> config, String path) {
         return switch (type) {
-            case "map" -> writeMapFields(config);
+            case "map" -> writeMapFields(config, path + ".config.map.fields");
             case "filter" -> Map.of("expr", text(config.get("expr")));
             case "js" -> Map.of("script", text(config.get("script")));
             default -> new LinkedHashMap<>(config);
         };
     }
-    private static Map<String, Object> writeMapFields(Map<String, Object> config) {
+    private static Map<String, Object> writeMapFields(Map<String, Object> config, String path) {
         Map<String, Object> fields = new LinkedHashMap<>();
-        for (Object rawRule : list(config.get(FIELDS))) {
-            Map<String, Object> rule = object(rawRule);
-            fields.put(text(rule.get("outputField")), writeMapValue(rule));
+        List<Object> rawRules = list(config.get(FIELDS));
+        for (int index = 0; index < rawRules.size(); index++) {
+            Map<String, Object> rule = object(rawRules.get(index));
+            fields.put(text(rule.get("outputField")), writeMapValue(rule, path + "[" + index + "].ruleType"));
         }
         return fields;
     }
-    private static Object writeMapValue(Map<String, Object> rule) {
+    private static Object writeMapValue(Map<String, Object> rule, String path) {
         String value = text(rule.get("value"));
         return switch (text(rule.get("ruleType"))) {
             case "delete" -> false;
             case "rename" -> value.startsWith("$") ? value : "$" + value;
             case "compute" -> value.startsWith("=") ? value : "=" + value;
             case "literal" -> parseLiteral(value);
-            default -> throw new IllegalArgumentException("invalid map field rule");
+            default -> throw new InvalidField(path, FieldRejection.INVALID_MAP_RULE_TYPE);
         };
     }
     private static Object parseLiteral(String value) {

@@ -363,10 +363,17 @@ class OnPremAiProviderSettingsIT {
         var result = (Map<?, ?>) JsonReader.parse(body);
         assertThat(result.get("valid")).isEqualTo(false);
         assertThat(result.containsKey("candidateWizard")).isFalse();
-        assertThat(((Map<?, ?>) result.get("validation")).get("diagnostics")).isEqualTo(List.of(
-                Map.of("code", ControlError.AI_INVALID_PROPOSAL.code(), "params", Map.of()),
-                Map.of("code", ControlError.MALFORMED_REQUEST.code(), "params", Map.of("reason", reason),
-                        "path", path, "reasonId", reasonId)));
+        var diagnostics = (List<?>) ((Map<?, ?>) result.get("validation")).get("diagnostics");
+        assertThat(diagnostics).hasSize(2);
+        var first = (Map<?, ?>) diagnostics.getFirst();
+        assertThat(first.get("code")).isEqualTo(ControlError.AI_INVALID_PROPOSAL.code());
+        assertThat(first.get("params")).isEqualTo(Map.of());
+        var second = (Map<?, ?>) diagnostics.get(1);
+        assertThat(second.get("code")).isEqualTo(ControlError.MALFORMED_REQUEST.code());
+        assertThat(second.get("params")).isEqualTo(Map.of("reason", reason));
+        assertThat(second.get("path")).isEqualTo(path);
+        assertThat(second.get("reasonId")).isEqualTo(reasonId);
+        assertThat(String.valueOf(second.get("message"))).contains(reason);
         assertThat(body).doesNotContain("private-policy-value", "private-field-value");
     }
 

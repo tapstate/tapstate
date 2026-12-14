@@ -1687,6 +1687,89 @@ class PipelineDraftCompilerTest {
         assertThat(filterStep.from()).isEqualTo(FromClause.list(FromRef.literal("input_orders.orders")));
     }
 
+    @Test
+    void multiRelationNestedAndSiblingWizardsCompileAndFailuresCarrySafeDiagnostics() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Root userRoot = new PipelineDraft.Root("root", "mysql", "user",
+                List.of("Host", "User"),
+                List.of(new PipelineDraft.Transform("f1", "filter", Map.of("expr", "after.Host != ''"))));
+        PipelineDraft.Related dbRel = new PipelineDraft.Related("rel-db", "root", "mysql", "db",
+                new PipelineDraft.Relation(
+                        List.of(new PipelineDraft.FieldPair("Host", "Host"), new PipelineDraft.FieldPair("User", "User")),
+                        PipelineDraft.Shape.ARRAY, "databases", List.of("Host", "Db", "User"), List.of()),
+                List.of());
+        PipelineDraft.Related nestedTablesPriv = new PipelineDraft.Related("rel-tp", "rel-db", "mysql", "tables_priv",
+                new PipelineDraft.Relation(
+                        List.of(new PipelineDraft.FieldPair("Host", "Host"),
+                                new PipelineDraft.FieldPair("User", "User"),
+                                new PipelineDraft.FieldPair("Db", "Db")),
+                        PipelineDraft.Shape.ARRAY, "tables_priv",
+                        List.of("Host", "User", "Db", "Table_name"), List.of()),
+                List.of());
+        PipelineDraft.Related siblingPasswordHistory = new PipelineDraft.Related("rel-ph", "root", "mysql", "password_history",
+                new PipelineDraft.Relation(
+                        List.of(new PipelineDraft.FieldPair("Host", "Host"), new PipelineDraft.FieldPair("User", "User")),
+                        PipelineDraft.Shape.ARRAY, "password_history",
+                        List.of("Host", "User", "Password_timestamp"), List.of()),
+                List.of());
+        PipelineDraft.Transform syncTimeJs = new PipelineDraft.Transform("js1", "js", Map.of("script",
+                "function process(record, ctx) { if (record.op !== 'd' && record.op !== 'ddl' && record.after) { record.after.sync_time = new Date().toISOString(); } return record; }"));
+        PipelineDraft.Output output = new PipelineDraft.Output("atlas",
+                Map.of("sourceId", "atlas-store", "table", "user_permissions", "writeMode", "upsert"));
+
+        PipelineResource nestedCompiled = compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, nestedTablesPriv), List.of(syncTimeJs), output));
+        assertThat(nestedCompiled.transforms()).hasSize(3);
+
+        PipelineResource siblingCompiled = compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, siblingPasswordHistory), List.of(syncTimeJs), output));
+        assertThat(siblingCompiled.transforms()).hasSize(3);
+
+        PipelineDraft.Related missingTargetPath = new PipelineDraft.Related("rel-tp", "rel-db", "mysql", "tables_priv",
+                new PipelineDraft.Relation(
+                        List.of(new PipelineDraft.FieldPair("Host", "Host")),
+                        PipelineDraft.Shape.ARRAY, "", List.of("Host", "User", "Db", "Table_name"), List.of()),
+                List.of());
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, missingTargetPath), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("relations[0].children[0].targetField");
+                    assertThat(failure.reasonId()).isEqualTo("missing-target-field");
+                    assertThat(failure.safeReason()).contains("targetField");
+                });
+
+        PipelineDraft.Related emptyPrimaryKey = new PipelineDraft.Related("rel-ph", "root", "mysql", "password_history",
+                new PipelineDraft.Relation(
+                        List.of(new PipelineDraft.FieldPair("Host", "Host")),
+                        PipelineDraft.Shape.ARRAY, "password_history", List.of(), List.of()),
+                List.of());
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, emptyPrimaryKey), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("relations[1].primaryKey");
+                    assertThat(failure.reasonId()).isEqualTo("missing-array-key");
+                    assertThat(failure.safeReason()).contains("primaryKey");
+                });
+
+        PipelineDraft.Related duplicateId = new PipelineDraft.Related("rel-db", "root", "mysql", "password_history",
+                siblingPasswordHistory.relation(), List.of());
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, duplicateId), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.reasonId()).isEqualTo("duplicate-relation-id");
+                    assertThat(failure.safeReason()).doesNotContain("rel-db");
+                });
+
+        PipelineDraft.Output badMode = new PipelineDraft.Output("atlas",
+                Map.of("sourceId", "atlas-store", "table", "user_permissions", "writeMode", "secret-mode"));
+        assertThatThrownBy(() -> compiler.compile(withWizard(template, userRoot, List.of(), List.of(), badMode)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("destinationWriteMode");
+                    assertThat(failure.reasonId()).isEqualTo("unsupported-write-mode");
+                    assertThat(failure.safeReason()).doesNotContain("secret-mode");
+                });
+    }
+
     private static PipelineDraft.Related withPreTransforms(PipelineDraft.Related related,
             List<PipelineDraft.Transform> transforms) {
         return new PipelineDraft.Related(related.id(), related.parentId(), related.sourceId(), related.table(),
