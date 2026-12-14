@@ -80,6 +80,11 @@ final class TwoMemberCluster implements AutoCloseable {
         return start(storage.configurationUri(), storage.clusterId(), nodeSessionTtl, true, true, Map.of(), storage);
     }
 
+    static TwoMemberCluster startObserved(PreparedNativeStore storage, Duration ttl) {
+        return start(storage.configurationUri(), storage.clusterId(), ttl, true, true, Map.of(), storage,
+                List.of(), List.of(), ProcessKeyAttempts.LIVE);
+    }
+
     static TwoMemberCluster startReleased(PreparedNativeStore storage, Duration nodeSessionTtl, Path release) {
         return start(storage.configurationUri(), storage.clusterId(), nodeSessionTtl, true, true, Map.of(), storage,
                 List.of(), List.of(), List.of(), release);

@@ -8,11 +8,15 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.*;
+import io.tapstate.testsupport.ConfigurationKeyWriteAudit;
 import io.tapstate.testsupport.RequiresDocker;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.bson.Document;
@@ -43,7 +47,8 @@ class NativeBusinessCandidateLifecycleIT {
     void nativeConvergenceCannotReadPipelineIntentsUntilItsCandidateFinishesStartup() {
         var storage=NativeAppStorage.createOnPremWithAdmin(MONGO,"startup_gate","admin","candidate-password");
         var candidate=new java.util.concurrent.atomic.AtomicReference<NativeBusinessContext>();
-        var reads=new AtomicInteger();var prematureReads=new AtomicInteger();var exercised=new AtomicInteger();
+        var manualRead = new ThreadLocal<Boolean>();
+        var prematureReads=new AtomicInteger();var exercised=new AtomicInteger();
         try(var observer=MongoClients.create(storage.configurationUri())) {
             try(var application=new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated())
                     .initializers(parent -> {
@@ -74,7 +79,10 @@ class NativeBusinessCandidateLifecycleIT {
                                 var ports=(ConvergenceDriver.ScopedPorts)ReflectionTestUtils.getField(driver,"scoped");
                                 var intents=org.mockito.Mockito.spy(ports.intents());
                                 org.mockito.Mockito.doAnswer(read -> {
-                                    reads.incrementAndGet();if(!starting.get())prematureReads.incrementAndGet();return read.callRealMethod();
+                                    if (!starting.get()) prematureReads.incrementAndGet();
+                                    Object resultOfRead = read.callRealMethod();
+                                    if (manualRead.get() != null) manualRead.set(true);
+                                    return resultOfRead;
                                 }).when(intents).scanCandidates();
                                 ReflectionTestUtils.setField(driver,"scoped",new ConvergenceDriver.ScopedPorts(intents,ports.stores(),ports.requireActive(),
                                         ports.actuators(),ports.rebuilds(),ports.retainRebuilds()));
@@ -123,12 +131,65 @@ class NativeBusinessCandidateLifecycleIT {
                 } catch (java.io.IOException failure) { throw new java.io.UncheckedIOException(failure); }
                 catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); throw new AssertionError(interrupted); }
 
-                assertThat(candidate.get().available()).isTrue();int before=reads.get();
-                NativeAppStorage.business(application).getBean(ConvergenceDriver.class).reconcile();
-                assertThat(reads.get()).as("the same real store is enumerated once the candidate has finished startup").isGreaterThan(before);
+                assertThat(candidate.get().available()).isTrue();
+                var driver = NativeAppStorage.business(application).getBean(ConvergenceDriver.class);
+                // An in-flight scheduled scan can skip this pass. Only credit a synchronous read in this call.
+                await().alias("manual reconciliation completes a real intent scan after startup")
+                        .atMost(Duration.ofSeconds(10)).until(() -> {
+                            manualRead.set(false);
+                            try {
+                                driver.reconcile();
+                                return manualRead.get();
+                            } finally {
+                                manualRead.remove();
+                            }
+                        });
                 assertThat(prematureReads.get()).isZero();
             } finally {
                 observer.getDatabase(storage.configurationDatabase()).drop();observer.getDatabase(storage.cacheDatabase()).drop();observer.getDatabase(storage.masterDatabase()).drop();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"update", "findAndModify"})
+    void sharedClientDetectsRejectedAndAbortedWrites(String operation) throws Exception {
+        var storage = NativeAppStorage.createOnPremWithAdmin(MONGO, "shared", "fixture-user", "fixture-password");
+        var settings = new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
+        try (var observer = MongoClients.create(storage.configurationUri());
+             var shared = new SharedKeyWrites();
+             var domain = MongoConfigurationDomain.open(settings, storage.clusterId())) {
+            var database = observer.getDatabase(storage.configurationDatabase());
+            var connection = (MongoConnection) ReflectionTestUtils.getField(domain, "connection");
+            var setup = domain.bindings().load().orElseThrow().setup();
+            var scope = new io.tapstate.core.alerting.AlarmKey.Scope(setup.installationId(), storage.clusterId());
+            var owner = new WorkloadOwner(storage.clusterId(), UUID.randomUUID().toString());
+            var key = new AlertNodeLifecycleStore.Key(scope, owner.nodeId(), owner.bootId());
+            var fence = new WorkloadClaimFence(new WorkloadClaimKey(storage.clusterId(), WorkloadClaimType.NODE_SESSION,
+                    owner.nodeId()), owner, 1, 0, 1);
+            var registration = new AlertNodeLifecycleStore.Registration(key, setup, storage.preparation().authScope(),
+                    fence, UUID.randomUUID().toString(), 1);
+            var lifecycle = domain.alertNodeLifecycles(scope, setup, () -> {});
+            try (var workers = Executors.newFixedThreadPool(2);
+                 var audit = new ConfigurationKeyWriteAudit(database);
+                 var attempts = shared.observe(connection)) {
+                var start = new CyclicBarrier(2);
+                var allowed = workers.submit(() -> {
+                    start.await(5, TimeUnit.SECONDS);
+                    return lifecycle.register(registration, java.time.Instant.now(), () -> {});
+                });
+                var rejected = workers.submit(() -> {
+                    start.await(5, TimeUnit.SECONDS);
+                    KeyWriteAttempts.reject(connection, operation);
+                    return null;
+                });
+                rejected.get(10, TimeUnit.SECONDS);
+                assertThat(allowed.get(10, TimeUnit.SECONDS).registration()).isEqualTo(registration);
+                // Keep the rollback out of the competing writer's lock interval.
+                workers.submit(() -> KeyWriteAttempts.abort(connection, operation)).get(10, TimeUnit.SECONDS);
+                audit.verify("shared-client-" + operation);
+                attempts.verifyControl(operation);
+                assertThatThrownBy(attempts::assertNoUnexpectedWrites).isInstanceOf(AssertionError.class).hasMessageContaining(operation);
             }
         }
     }
@@ -156,7 +217,11 @@ class NativeBusinessCandidateLifecycleIT {
                 var configDatabase=observer.getDatabase(configName);
                 int auditedBefore=beginKeyWriteAudit(configDatabase);
                 var admin=observer.getDatabase("admin");
-                try (var application=new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated())
+                // Preserve a primary scenario failure if the final profiler check fails too.
+                try (AuditEnd profile = () -> finishKeyWriteAudit(configDatabase, auditedBefore);
+                     AuditEnd owners = () -> factory.failed.forEach(candidate -> candidate.nativeOwner.close());
+                     var shared = new SharedKeyWrites();
+                     var application=new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated())
                         .initializers(context -> {
                             var definition=new RootBeanDefinition(StorageBusinessFactory.class,() -> (StorageBusinessFactory)bound ->
                                     factory.create(context.getBean(StorageRoot.class),bound,context)); definition.setPrimary(true);
@@ -178,7 +243,7 @@ class NativeBusinessCandidateLifecycleIT {
                     assertThat(root.runtime().business()).isEmpty();
                     assertThat(root.runtime().cleanupRequired()).isEqualTo(unknownCleanup);
                     if (!unknownCleanup) {
-                        verifySuccessorSurvivesEarlierCandidates(root, retained, application, factory, configDatabase, admin);
+                        verifySuccessorSurvivesEarlierCandidates(root, retained, application, factory, configDatabase, shared);
                     }
                     int port=((WebServerApplicationContext)application).getWebServer().getPort();
                     var http=org.springframework.web.client.RestClient.create("http://127.0.0.1:"+port);
@@ -190,20 +255,15 @@ class NativeBusinessCandidateLifecycleIT {
                     assertThat(status).containsEntry("businessPhase",unknownCleanup ? "CLEANUP_REQUIRED" : "READY");
                     assertThat(factory.calls.get()).isEqualTo(unknownCleanup ? 1 : 4);
                     assertThat(fingerprints(observer.getDatabase(configName))).isEqualTo(original);
-                } finally {
-                    factory.failed.forEach(candidate -> candidate.nativeOwner.close());
-                    finishKeyWriteAudit(configDatabase,auditedBefore);
                 }
-                long positive=armKeyWrites(admin,configName);
-                try {
-                    var key=SystemCollections.CLUSTER_KEYS.on(observer.getDatabase(configName)).find().first();
-                    assertThatThrownBy(() -> SystemCollections.CLUSTER_KEYS.on(observer.getDatabase(configName))
-                            .updateOne(new Document(),new Document("$set",new Document("keyId",key.getString("keyId")))))
-                            .isInstanceOfSatisfying(com.mongodb.MongoException.class,failure -> assertThat(failure.getCode()).isEqualTo(13));
-                } finally { assertThat(keyWritesOff(admin)).isEqualTo(positive+1); }
+                KeyWriteFailpoint.verifyRejectedKeyWrites(settings, admin, configName);
                 assertThat(fingerprints(observer.getDatabase(configName))).isEqualTo(original);
             } finally { observer.getDatabase(configName).drop(); observer.getDatabase(cacheName).drop(); observer.getDatabase(masterName).drop(); }
         }
+    }
+
+    private interface AuditEnd extends AutoCloseable {
+        @Override void close();
     }
 
     private static List<Document> keyWriteAudit(MongoDatabase database) {
@@ -259,7 +319,7 @@ class NativeBusinessCandidateLifecycleIT {
     }
 
     private static void verifySuccessorSurvivesEarlierCandidates(StorageRoot root, StorageRuntime.Bound retained,
-            ConfigurableApplicationContext application, Candidates factory, MongoDatabase configDatabase, MongoDatabase admin) {
+            ConfigurableApplicationContext application, Candidates factory, MongoDatabase configDatabase, SharedKeyWrites shared) {
         root.loadExisting(bound -> factory.create(root,bound,application));
         assertThat(factory.calls.get()).isEqualTo(4);
         await().atMost(Duration.ofSeconds(15)).until(root.runtime()::businessStarted);
@@ -270,9 +330,10 @@ class NativeBusinessCandidateLifecycleIT {
         var claims=retained.cache().workloadClaims(retained.preparation().businessScope());
         await().atMost(Duration.ofSeconds(15)).until(() -> successor.alertHealth()
                 .map(health -> health.maintenance().get("lastSuccess")!=null).orElse(false));
-        var admittedKey=SystemCollections.CLUSTER_KEYS.on(configDatabase).find().first();
-        long originalKeyWrites=armKeyWrites(admin,configDatabase.getName());
-        try {
+        // The successor continues evaluating alerts while already stopped owners close again.
+        try (var audit = new ConfigurationKeyWriteAudit(configDatabase);
+             var attempts = new KeyWriteAttempts();
+             var window = shared.observe((MongoConnection) ReflectionTestUtils.getField(root.runtime().requireConfiguration(), "connection"))) {
             var before=claims.read(exact.key()).orElseThrow(); assertThat(before.leased()).isTrue();
             assertThat(WorkloadClaimFence.from(before.claim())).isEqualTo(exact);
             factory.failed.forEach(candidate -> candidate.nativeOwner.close());
@@ -286,19 +347,10 @@ class NativeBusinessCandidateLifecycleIT {
             retained.cache().verifyBusinessReady(retained.preparation().businessScope());
             root.loadExisting(bound -> { throw new AssertionError("a published successor cannot assemble again"); });
             assertThat(factory.calls.get()).isEqualTo(4);
-            assertThat(SystemCollections.CLUSTER_KEYS.on(configDatabase).find().first()).isEqualTo(admittedKey);
-        } finally {
-            assertThat(keyWritesOff(admin)).as("ordinary CACHE renewal and stale-owner cleanup never write CONFIG keys").isEqualTo(originalKeyWrites);
+            attempts.assertNoWrites();
+            audit.verify("stale owner cleanup and retained successor reload");
+            window.assertNoUnexpectedWrites();
         }
-    }
-
-    private static long armKeyWrites(MongoDatabase admin,String database) {
-        return ((Number)admin.runCommand(new Document("configureFailPoint","failCommand").append("mode",new Document("times",1))
-                .append("data",new Document("namespace",database+".cluster_keys").append("failCommands",List.of("update","findAndModify","insert","delete"))
-                        .append("errorCode",13))).get("count")).longValue();
-    }
-    private static long keyWritesOff(MongoDatabase admin) {
-        return ((Number)admin.runCommand(new Document("configureFailPoint","failCommand").append("mode","off")).get("count")).longValue();
     }
 
     private static Map<String,String> fingerprints(MongoDatabase database) {
