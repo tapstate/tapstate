@@ -103,9 +103,9 @@ class PreparedSrsSnapshotIT {
             var caught = building.finishScan("job", point);
             assertThat(controls.replace(building, caught)).isTrue();
             assertThat(controls.replace(caught, caught.publishReady("job"))).isTrue();
-            var prepared = open.get().orElseThrow();
-            var results = prepared.results();
-            var challenge = results.challenge();
+            var preparing = open.get().orElseThrow();
+            var requestStore = preparing.results();
+            var challenge = requestStore.challenge();
             long expires = Instant.now().plusSeconds(120).getEpochSecond();
             var signer = java.security.Signature.getInstance("Ed25519");
             signer.initSign(issuer.getPrivate());
@@ -116,10 +116,19 @@ class PreparedSrsSnapshotIT {
             var destination = new JoinReplicaPreparation.Target(config, table, "binding");
             var sinks = org.mockito.Mockito.mock(io.tapstate.adapters.pdk.PdkSinkPort.class);
             org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, List.of())).thenReturn(target);
-            signer.update(results.request(challenge, destination.contract(), "allocation", expires));
+            var pending = requestStore.request(challenge, destination.contract(), "allocation", expires);
+            signer.update(pending);
+            var prepared = open.get().orElseThrow();
+            var results = prepared.results();
+            assertThat(results.pendingRequest().orElseThrow()).isEqualTo(pending);
+            assertThat(results.challenge()).isEqualTo(challenge);
             var receipt = new io.tapstate.adapters.mongostore.JoinTargetAllocation.Receipt("allocation", expires, signer.sign());
             var cleanup = new ArrayList<Runnable>();
             var load = prepared.open(challenge, receipt, destination, sinks, cleanup::add);
+            assertThat(results.pendingRequest()).isEmpty();
+            assertThatThrownBy(() -> preparing.open(challenge, receipt, destination, sinks, cleanup::add))
+                    .isInstanceOf(TapstateException.class);
+            org.mockito.Mockito.verify(sinks).openPreparedJoin(config, table, List.of());
             long scan = results.startScan().scan();
             var fact = Map.<String, Object>of("code", 7);
             assertThatThrownBy(() -> load.fact("41", fact, () -> { throw new IllegalStateException("interrupt"); }))

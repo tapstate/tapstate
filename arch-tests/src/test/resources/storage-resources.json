@@ -4546,14 +4546,14 @@
     {
       "id": "mongo.cache.join_target_owners",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_target_owners"
       ],
-      "responsibility": "Exclusive current-result admission receipt keyed by canonical physical destination across tasks and aliases. Bind pipeline generation, step, target proof, writer epoch, outstanding operation and revision. Require independently established destination exclusion and drained earlier writes. CACHE alone cannot fence external transactions.",
+      "responsibility": "Exclusive current-result admission receipt keyed by canonical physical destination across tasks and aliases. Bind pipeline generation, step, target proof, writer epoch, outstanding operation and revision. Require independently established destination exclusion and drained earlier writes. Persist a single offline application bound to the previous dispatch, destination and scoped contract before startup. A pending application suspends dispatch. Consume the verified receipt and install its writer atomically with the protected progress record. CACHE alone cannot fence external transactions.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4562,7 +4562,7 @@
       ],
       "recovery": "join-state-v2",
       "consistency": "join-state-v2",
-      "growth": "One receipt per reserved physical target, with one active serialized operation. Retain through stop and recovery. Release only after retirement, settlement and verified writer exit.",
+      "growth": "One receipt and at most one expiring pending application per reserved physical target, with one active serialized operation. Retain through stop and recovery. Release only after retirement, settlement and verified writer exit.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java",
         "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java"

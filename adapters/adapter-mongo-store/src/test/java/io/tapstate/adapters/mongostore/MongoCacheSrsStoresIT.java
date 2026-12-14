@@ -312,9 +312,22 @@ class MongoCacheSrsStoresIT {
                     return new JoinTargetAllocation.Receipt("lease", until, signer.sign());
                 } catch (java.security.GeneralSecurityException failure) { throw new AssertionError(failure); }
             };
+            var preparing = open.get();
+            var initialChallenge = preparing.challenge();
+            var initial = sign.apply(initialChallenge);
+            var request = preparing.request(initialChallenge, "contract", initial.allocation(), initial.expiresAt());
             var first = open.get();
-            var initial = sign.apply(first.challenge());
+            assertThat(first.challenge()).isEqualTo(initialChallenge);
+            assertThat(first.pendingRequest().orElseThrow()).isEqualTo(request);
+            assertThatThrownBy(() -> first.startScan()).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> first.admit(initialChallenge, initial, "changed", anchors))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(first.pendingRequest().orElseThrow()).isEqualTo(request);
             first.admit(first.challenge(), initial, "contract", anchors);
+            assertThat(first.pendingRequest()).isEmpty();
+            assertThatThrownBy(() -> preparing.admit(initialChallenge, initial, "contract", anchors))
+                    .isInstanceOf(TapstateException.class);
+            assertThatThrownBy(preparing::checkpoint).isInstanceOf(TapstateException.class);
             first.startScan();
             byte[] row = {1, 2};
             first.beginFact("42@1");
@@ -335,6 +348,19 @@ class MongoCacheSrsStoresIT {
             assertThatThrownBy(() -> first.peer(other.operation(), "large", new byte[1024 * 1024], false))
                     .isInstanceOfSatisfying(TapstateException.class,
                             error -> assertThat(error.code()).isEqualTo(IoError.DOCUMENT_TOO_LARGE));
+            var secondTarget = progress.find().first();
+            var secondId = secondTarget.get("_id", Document.class).append("destination", "second-target");
+            // Simulate debt left behind by a different physical target in the same Pipeline.
+            for (var occupancy : List.of(new long[]{16_383, 8_000_000}, new long[]{80, 64L * 1024 * 1024 - initialBytes})) {
+                secondTarget.put("items", occupancy[0]);
+                secondTarget.put("bytes", occupancy[1]);
+                progress.insertOne(secondTarget);
+                assertThatThrownBy(() -> first.peer(other.operation(), "neighbor", row, false))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(IoError.JOIN_STAGING_CAPACITY));
+                assertThat(first.nextPeer(other.operation(), null)).isEmpty();
+                progress.deleteOne(new Document("_id", secondId));
+            }
             first.committed(other.operation());
             first.settle(other.operation());
             assertThat(first.confirmPrivate("42@1").prefix()).isOne();
@@ -347,15 +373,20 @@ class MongoCacheSrsStoresIT {
             assertThatThrownBy(() -> first.settle(interrupted.operation())).isInstanceOf(TapstateException.class);
             assertThatThrownBy(() -> first.confirmPrivate("41@1")).isInstanceOf(TapstateException.class);
             assertThat(first.reclaim()).isOne();
+            var nextRequest = open.get();
+            var takeover = nextRequest.challenge();
+            var renewed = sign.apply(takeover);
+            nextRequest.request(takeover, "contract", renewed.allocation(), renewed.expiresAt());
+            assertThatThrownBy(() -> first.committed(interrupted.operation())).isInstanceOf(TapstateException.class);
             var second = open.get();
-            var takeover = second.challenge();
+            assertThat(second.challenge()).isEqualTo(takeover);
             assertThat(takeover.pending()).isEqualTo(interrupted.operation());
             assertThatThrownBy(() -> second.admit(takeover, initial, "contract", anchors))
                     .isInstanceOfSatisfying(TapstateException.class,
                             e -> assertThat(e.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
-            assertThatThrownBy(() -> second.admit(takeover, sign.apply(takeover), "contract", Map.of("orders", "new")))
+            assertThatThrownBy(() -> second.admit(takeover, renewed, "contract", Map.of("orders", "new")))
                     .isInstanceOf(TapstateException.class);
-            var state = second.admit(takeover, sign.apply(takeover), "contract", anchors);
+            var state = second.admit(takeover, renewed, "contract", anchors);
             assertThat(state.prefix()).isOne();
             assertThatThrownBy(() -> first.committed(interrupted.operation())).isInstanceOf(TapstateException.class);
             var replayed = second.pending().orElseThrow();

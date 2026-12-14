@@ -32,7 +32,8 @@ public final class MongoJoinResultStore {
     private final MongoCollection<Document> progress;
     private final MongoCollection<Document> results;
     private final MongoCollection<Document> replay;
-    private final String writer = UUID.randomUUID().toString();
+    private final String proposal = UUID.randomUUID().toString();
+    private volatile String writer;
 
     MongoJoinResultStore(MongoCachePipelineAccess access, String step, String destination, JoinTargetAllocation authority) {
         this.authority = Objects.requireNonNull(authority);
@@ -56,9 +57,44 @@ public final class MongoJoinResultStore {
         }
     }
 
-    public byte[] request(Challenge challenge, String contract, String allocation, long expiresAt) {
-        if (!challenge.equals(challenge())) throw refused();
-        return authority.statement(access.scope, run.getString("step"), challenge, contract, allocation, expiresAt);
+    /** Save the exact offline request without granting the preparing process write authority. */
+    public byte[] request(Challenge expected, String contract, String allocation, long expiresAt) {
+        return write(session -> {
+            var owner = owner(session);
+            if (!expected.equals(challenge(owner)) || expiresAt <= java.time.Instant.now().getEpochSecond()
+                    || allocation.isBlank() || contract.isBlank() || writer != null) throw refused();
+            var statement = authority.statement(access.scope, run.getString("step"), expected, contract, allocation, expiresAt);
+            var pending = application(owner);
+            if (pending != null) {
+                if (!new Binary(statement).equals(pending.get("statement"))) throw refused();
+                return statement;
+            }
+            var application = new Document("writer", expected.writer()).append("until", expiresAt)
+                    .append("statement", new Binary(statement));
+            if (owner == null) {
+                owners.insertOne(session, new Document("_id", destination).append("version", 1).append("run", run)
+                        .append("revision", 0L).append("application", application));
+            } else {
+                if (owner.containsKey("allocation") && !allocation.equals(owner.get("allocation"))) throw refused();
+                var key = new Document("_id", destination).append("revision", expected.revision());
+                if (owners.updateOne(session, key, new Document("$set", new Document("application", application)))
+                        .getMatchedCount() != 1) throw refused();
+            }
+            return statement;
+        });
+    }
+
+    public Optional<byte[]> pendingRequest() {
+        return access.metadataTransaction(CACHE_JOIN_TARGET_OWNERS, false, session ->
+                Optional.ofNullable(application(owner(session))).map(row -> row.get("statement", Binary.class).getData()));
+    }
+
+    private Document application(Document owner) {
+        if (owner == null || !owner.containsKey("application")) return null;
+        if (!(owner.get("application") instanceof Document pending) || !(pending.get("until") instanceof Long until)
+                || !(pending.get("writer") instanceof String) || !(pending.get("statement") instanceof Binary))
+            throw access.unreadable("join-application");
+        return until > java.time.Instant.now().getEpochSecond() ? pending : null;
     }
 
     public Challenge challenge() {
@@ -66,37 +102,47 @@ public final class MongoJoinResultStore {
     }
 
     private Challenge challenge(Document old) {
-        return new Challenge(destination, writer, old == null ? null : old.getString("writer"),
-                old == null ? 0L : old.getLong("revision"), old == null ? null : old.getString("pending"));
+        var pending = application(old);
+        return new Challenge(destination, pending == null ? proposal : pending.getString("writer"),
+                old == null ? null : old.getString("writer"), old == null ? 0L : old.getLong("revision"),
+                old == null ? null : old.getString("pending"));
     }
 
     public Checkpoint admit(Challenge expected, JoinTargetAllocation.Receipt receipt,
             String contract, Map<String, String> anchors) {
-        return write(session -> {
+        var saved = write(session -> {
             var old = owner(session);
-            if (!challenge(old).equals(expected) || writer.equals(expected.previous()) || contract.isBlank() || anchors.isEmpty()
+            var pending = application(old);
+            if (pending == null || writer != null || !challenge(old).equals(expected)
+                    || expected.writer().equals(expected.previous()) || contract.isBlank() || anchors.isEmpty()
                     || !authority.verifies(access.scope, run.getString("step"), expected, contract, receipt)) throw refused();
-            String allocation = receipt.allocation();
+            var statement = authority.statement(access.scope, run.getString("step"), expected, contract,
+                    receipt.allocation(), receipt.expiresAt());
+            if (!new Binary(statement).equals(pending.get("statement"))) throw refused();
             var pin = anchors.entrySet().stream().sorted(Map.Entry.comparingByKey())
                     .map(e -> new Document("source", e.getKey()).append("position", e.getValue())).toList();
             var state = progress.find(session, new Document("_id", run)).first();
-            if (old == null) {
-                if (state != null) throw refused();
-                owners.insertOne(session, new Document("_id", destination).append("version", 1).append("run", run)
-                        .append("allocation", allocation).append("writer", writer).append("revision", 1L));
+            if (expected.previous() == null) {
+                if (state != null || old.containsKey("allocation") || old.containsKey("pending")
+                        || expected.revision() != 0) throw refused();
                 state = new Document("_id", run).append("version", 1).append("contract", contract)
                         .append("anchors", pin).append("prefix", 0L).append("scan", 0L).append("fragment", 0L)
                         .append("items", 0L).append("bytes", 0L).append("complete", false);
                 progress.insertOne(session, state);
-            } else {
-                if (!allocation.equals(old.get("allocation")) || state == null || !contract.equals(state.get("contract"))
-                        || !pin.equals(state.get("anchors")) || !Objects.equals(old.get("pending"), state.get("pending")))
-                    throw refused();
-                old.put("writer", writer);
-                saveOwner(session, old);
+            } else if (!receipt.allocation().equals(old.get("allocation")) || state == null
+                    || !contract.equals(state.get("contract")) || !pin.equals(state.get("anchors"))
+                    || !Objects.equals(old.get("pending"), state.get("pending"))) {
+                throw refused();
             }
+            old.remove("application");
+            old.put("writer", expected.writer());
+            old.put("allocation", receipt.allocation());
+            saveOwner(session, old);
             return checkpoint(state);
         });
+        // Only this successful CAS caller owns the writer. Observing a public challenge never does.
+        writer = expected.writer();
+        return saved;
     }
 
     public Checkpoint checkpoint() {
@@ -391,9 +437,25 @@ public final class MongoJoinResultStore {
                 .getByteBuffer().remaining();
         if (size > PAGE_BYTES) throw new TapstateException(IoError.DOCUMENT_TOO_LARGE,
                 Map.of("id", access.scope.pipelineId()), null);
-        if (state.getLong("items") >= WINDOW_ITEMS - 256 || state.getLong("bytes") + size > WINDOW_BYTES - PAGE_BYTES)
+        // Every mutation also writes the original Pipeline state fence. Concurrent targets
+        // therefore retry on a fresh snapshot before spending the same generation's allowance.
+        long otherItems = 0;
+        long otherBytes = 0;
+        var peers = new Document("_id.scope", run.get("scope")).append("_id", new Document("$ne", run));
+        try (var cursor = progress.find(session, peers).projection(new Document("items", 1)
+                .append("bytes", 1).append("version", 1)).batchSize(64).iterator()) {
+            while (cursor.hasNext()) {
+                var peer = checked(cursor.next());
+                otherItems = Math.addExact(otherItems, peer.getLong("items"));
+                otherBytes = Math.addExact(otherBytes, peer.getLong("bytes"));
+            }
+        }
+        if (state.getLong("items") + otherItems >= WINDOW_ITEMS - 256
+                || state.getLong("bytes") + otherBytes + size > WINDOW_BYTES - PAGE_BYTES)
             reclaim(session, state, 256);
-        if (state.getLong("items") >= WINDOW_ITEMS || state.getLong("bytes") + size > WINDOW_BYTES) throw refused();
+        if (state.getLong("items") + otherItems >= WINDOW_ITEMS
+                || state.getLong("bytes") + otherBytes + size > WINDOW_BYTES)
+            throw new TapstateException(IoError.JOIN_STAGING_CAPACITY, Map.of("pipeline", access.scope.pipelineId()), null);
         row.put("size", size);
         state.put("items", state.getLong("items") + 1);
         state.put("bytes", state.getLong("bytes") + size);
@@ -451,7 +513,8 @@ public final class MongoJoinResultStore {
 
     private Document requireWriter(ClientSession session) {
         var owner = owner(session);
-        if (owner == null || !writer.equals(owner.get("writer"))) throw refused();
+        if (owner == null || writer == null || owner.containsKey("application")
+                || !writer.equals(owner.get("writer"))) throw refused();
         return owner;
     }
 

@@ -163,6 +163,9 @@ public final class IoErrorDefinitions {
     public static final ProductErrorDefinition JOIN_TARGET_UNPROVEN =
             DEFINITIONS.define(71, Severity.ERROR, Set.of(PIPELINE));
 
+    public static final ProductErrorDefinition JOIN_STAGING_CAPACITY =
+            DEFINITIONS.define(72, Severity.ERROR, Set.of(PIPELINE));
+
     private IoErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

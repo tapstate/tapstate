@@ -25,3 +25,10 @@ java tools/join-target/JoinTargetReceipt.java request.json signing-key.pk8 --exc
 The output is a Base64 signature. Return it with the original allocation ID and
 expiration. It grants one admission for the named writer and predecessor revision.
 A new writer or a changed outstanding operation requires a fresh request.
+
+Request the allocation before starting the new writer. Preparing a request freezes
+dispatch by the previous writer and saves the reviewed bytes in the target owner
+record. Reopening that same scope returns the pending request. A failed check leaves
+it intact. Successful admission consumes it atomically with the writer assignment.
+If it expires, prepare and review a fresh request. Expiration never restores the
+previous writer's permission to dispatch.
