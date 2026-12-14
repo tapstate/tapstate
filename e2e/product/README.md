@@ -7,17 +7,31 @@ and change data capture using real MySQL writes and independent MongoDB reads.
 
 ## Request and review a run
 
-The Actions entry freezes the requested product revision and the selected
-instances. Daily requests select both profiles. A manual request can select a
-profile and one or more comma-separated scenario IDs. A test-only request
-requires one profile and the logical ID of a registered deployment. The
-environment operator must check the actual installed version before calling the
-runner. A full request represents artifact preparation, deployment and testing.
+The test workflow plans checks against existing installations. The daily timer
+freezes the two logical environment IDs and the core configuration. For a manual
+test, select an environment, a test configuration, optional scenario IDs and an
+optional expected product version. The version is resolved once to an exact
+commit when supplied. The main revision is a reporting reference. Deployment
+preparation and installation are independent of the test request.
 
-A frozen request or an Actions job success confirms planning only. The report
-lists each selected instance. Treat unavailable artifacts, missing observations
-and assertion failures as separate outcomes. A deployment failure for one
-profile leaves the other profile's receipts intact.
+The controlled executor resolves the logical environment to its registered
+installation. It obtains a verified deployment record and reads the installed
+identity under the resource lease. Use the same admission check on a fresh
+readback after execution when reconciling the business observation.
+
+```sh
+python3 -B e2e/product/request.py admit \
+  --plan "$E2E_PLAN" --instance pipeline.full-cdc/op \
+  --deployment "$VERIFIED_DEPLOYMENT" --installed "$CURRENT_INSTALLATION"
+```
+
+The installed identity includes the deployment ID, environment, generation,
+profile, backend and relevant component revisions, immutable platform image
+digest, and readback health. The operator supplies these observations from the
+protected executor. Admission verifies the identity and any expected version or
+deployment ID. Plan previews and admission results carry no business verdict.
+The Actions workflow currently publishes the test-only plan and awaits the
+protected executor integration.
 
 Run the contract checks locally from the repository root:
 
@@ -64,8 +78,8 @@ authorized environment operator reads back their release. Keep raw logs,
 connection profiles, screenshot evidence and deployment access in that
 protected environment.
 
-`plan.py report` can reconcile allowlisted portable receipts for the exact
-plan. Only supply receipts from an authenticated executor with verified image
+`plan.py report` can reconcile allowlisted portable receipts for the original
+preview plan format. Only supply receipts from an authenticated executor with verified image
 and evidence identity. Authenticate the executor and check the deployment before passing receipts to
 the CLI. The CLI checks the receipt fields and their binding to the plan.
 
