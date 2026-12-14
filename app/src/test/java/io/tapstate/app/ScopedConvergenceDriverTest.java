@@ -1277,7 +1277,7 @@ class ScopedConvergenceDriverTest {
         assertThat(views.observations(FIRST).read("orders").orElseThrow().state()).isEqualTo(PipelineState.RUNNING);
     }
 
-    @Test void aControlCannotEnterWhileAnAdvancedConvergencePassHasNotReturned() {
+    private void useScopedOwnership() {
         var membership = mock(ClusterMembershipGate.class);
         when(membership.businessEligible()).thenReturn(true);
         when(membership.committed()).thenReturn(new io.tapstate.spi.store.ClusterMembership("cluster", 7, Set.of("node")));
@@ -1287,9 +1287,90 @@ class ScopedConvergenceDriverTest {
         when(scopedClaims.readPipeline(any())).thenAnswer(call -> claims.read(KEY));
         when(scopedClaims.advanceExecution(any(), org.mockito.ArgumentMatchers.anyLong(), any()))
                 .thenAnswer(call -> claims.advanceExecution(call.getArgument(0), call.getArgument(1), call.getArgument(2)));
+        when(scopedClaims.release(any())).thenAnswer(call -> claims.release(call.getArgument(0)));
         ownership = PipelineActuationOwnership.scoped(new io.tapstate.spi.store.CacheBusinessScope("cluster", 3, "cache-a"), OWNER,
                 membership, new ClusterWorkloadClaims(scopedClaims, membership), Duration.ofMinutes(1), Duration.ofSeconds(10), System::nanoTime);
         realOwnership = true;
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"queue-full", "capture-failure", "tail-append-failure"})
+    void nodeHistoryFaultsDoNotHoldTheCompletedCheckpointOrLease(String fault) throws Exception {
+        useScopedOwnership();
+        var cache = mock(io.tapstate.adapters.mongostore.MongoCacheDomain.class);
+        var engine = mock(io.tapstate.runtime.engine.Engine.class);
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var unblock = new java.util.concurrent.CountDownLatch(1);
+        var failed = new java.util.concurrent.CountDownLatch(1);
+        var workerReturned = new AtomicBoolean();
+        boolean saturated = fault.equals("queue-full");
+        try (var writer = new ProcessObservationWriter(cache, Duration.ofSeconds(1), engine)) {
+            observationWrites = writer;
+            try (var driver = driver()) {
+                if (saturated) {
+                    var blocker = NodeHistoryLaneTest.fixture("blocked");
+                    writer.offerTerminalNodeHistory(blocker.scope(), blocker.claim(), () -> {
+                        entered.countDown();
+                        try {
+                            unblock.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                        } finally {
+                            workerReturned.set(true);
+                        }
+                    });
+                    assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+                    for (int i = 0; i < 64; i++) {
+                        var queued = NodeHistoryLaneTest.fixture("queued-" + i);
+                        writer.offerTerminalNodeHistory(queued.scope(), queued.claim(), () -> {});
+                    }
+                }
+                driver.reconcile();
+                var claim = WorkloadClaimFence.from(claims.read(KEY).orElseThrow().claim());
+                if (fault.equals("capture-failure")) {
+                    when(engine.captureRun("orders")).thenAnswer(call -> {
+                        failed.countDown();
+                        throw new IllegalStateException("capture unavailable");
+                    });
+                } else if (!saturated) {
+                    var run = mock(io.tapstate.runtime.engine.Engine.Run.class);
+                    when(run.operatorManifest()).thenReturn(new io.tapstate.runtime.engine.OperatorRunManifest(
+                            "orders", new ExecutionFence(FIRST, claim), List.of()));
+                    when(run.nodeMetrics()).thenReturn(Optional.of(NodeHistoryLaneTest.sample()));
+                    when(engine.captureRun("orders")).thenReturn(Optional.of(run));
+                    var store = mock(io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore.class);
+                    when(cache.pipelineNodeMetrics(eq(FIRST), eq(claim), any())).thenReturn(store);
+                    org.mockito.Mockito.doAnswer(call -> {
+                        failed.countDown();
+                        throw new IllegalStateException("tail unavailable");
+                    }).when(store).append(any(), any(), any(), any());
+                }
+                readyToComplete = true;
+                driver.reconcile();
+                if (!saturated) assertThat(failed.await(3, TimeUnit.SECONDS)).isTrue();
+                assertThat(views.state(FIRST).read("orders").orElseThrow().stateJson())
+                        .isEqualTo(StateJson.of(PipelineState.COMPLETED));
+                assertThat(views.observations(FIRST).read("orders").orElseThrow().state())
+                        .isEqualTo(PipelineState.COMPLETED);
+                assertThat(completionTrace).containsExactly("final-observation", "completion-cas", "cleanup");
+                assertThat(claims.read(KEY).orElseThrow().leased()).isTrue();
+                ownership.retain(Set.of());
+                assertThat(claims.read(KEY).orElseThrow().leased()).isFalse();
+                if (saturated) {
+                    assertThat(workerReturned).isFalse();
+                    unblock.countDown();
+                    org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(
+                            () -> verify(engine).captureRun("queued-63"));
+                    verify(engine, never()).captureRun("orders");
+                }
+            } finally {
+                unblock.countDown();
+            }
+        }
+    }
+
+    @Test void aControlCannotEnterWhileAnAdvancedConvergencePassHasNotReturned() {
+        useScopedOwnership();
         onStart = pass -> {
             advance(pass);
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> ownership.control(FIRST)).isInstanceOf(TapstateException.class);

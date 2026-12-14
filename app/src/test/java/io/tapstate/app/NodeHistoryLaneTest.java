@@ -247,7 +247,7 @@ class NodeHistoryLaneTest {
         return run;
     }
 
-    private static Engine.CompletedNodeMetrics sample() {
+    static Engine.CompletedNodeMetrics sample() {
         var execution = new PipelineNodeMetrics.Execution(41, 73);
         var definition = new PipelineNodeMetrics.Definition("revision",
                 List.of(new PipelineNodeMetrics.Node("transform", PipelineNodeMetrics.NodeKind.TRANSFORM)),
@@ -259,7 +259,7 @@ class NodeHistoryLaneTest {
         return new Engine.CompletedNodeMetrics(graph, started.plusSeconds(30), List.of(minute));
     }
 
-    private static Fixture fixture(String pipeline) {
+    static Fixture fixture(String pipeline) {
         var scope = new PipelineIntentScope("cluster", 1, "cache-incarnation", pipeline, 1);
         var claim = new WorkloadClaimFence(
                 new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, pipeline),
@@ -276,5 +276,5 @@ class NodeHistoryLaneTest {
         }
     }
 
-    private record Fixture(PipelineIntentScope scope, WorkloadClaimFence claim, ExecutionFence identity) {}
+    record Fixture(PipelineIntentScope scope, WorkloadClaimFence claim, ExecutionFence identity) {}
 }
