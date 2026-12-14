@@ -109,7 +109,14 @@ class NativePipelineCatalogBudgetIT {
             checkJoinBudget(storage, "export", 2);
             var statement = (String) ((Map<?, ?>) JsonReader.parse(response.body())).get("statement");
             assertThat(statement).contains("orders-only", "dedicated").doesNotContain(target.toString());
-            var repeated = control.sourceResponse("POST", base + "request-join-target", request, null);
+            var owners = SystemCollections.CACHE_JOIN_TARGET_OWNERS.on(client.getDatabase(storage.cacheDatabase()));
+            var saved = owners.find().first().get("run", org.bson.Document.class).get("scope", org.bson.Document.class);
+            var scope = new io.tapstate.spi.store.PipelineIntentScope(saved.getString("clusterId"),
+                    saved.getLong("bindingVersion"), saved.getString("cacheIncarnation"), saved.getString("pipelineId"),
+                    saved.getLong("stateGeneration"));
+            var repeated = server.duringLocalPass(scope,
+                    () -> control.sourceResponse("POST", base + "request-join-target", request, null));
+            assertThat(repeated.statusCode()).as(repeated.body()).isEqualTo(200);
             assertThat(repeated.body()).isEqualTo(response.body());
             checkJoinBudget(storage, "re-export", 1);
             var signing = java.security.Signature.getInstance("Ed25519");
@@ -123,11 +130,11 @@ class NativePipelineCatalogBudgetIT {
             assertThat(refused.statusCode()).as(refused.body()).isEqualTo(409);
             assertThat(refused.body()).contains("TS0480071");
             checkJoinBudget(storage, "reject", 1);
-            var owners = SystemCollections.CACHE_JOIN_TARGET_OWNERS.on(client.getDatabase(storage.cacheDatabase()));
             assertThat(owners.find().first().get("application", org.bson.Document.class)).doesNotContainKey("signature");
             var signature = signing.sign();
             receipt.put("signature", base64.encodeToString(signature));
-            var accepted = control.sourceResponse("POST", base + "submit-join-receipt", receipt, null);
+            var accepted = server.duringLocalPass(scope,
+                    () -> control.sourceResponse("POST", base + "submit-join-receipt", receipt, null));
             assertThat(accepted.statusCode()).as(accepted.body()).isEqualTo(204);
             checkJoinBudget(storage, "submit", 2);
             var stored = owners.find().first();

@@ -638,6 +638,11 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
 
     private StoreBackedDerivedSchemas.Command modelCommand(String pipeline, PipelineActuationOwnership ownership,
             boolean publication) {
+        return modelCommand(pipeline, ownership, publication, null);
+    }
+
+    private StoreBackedDerivedSchemas.Command modelCommand(String pipeline, PipelineActuationOwnership ownership,
+            boolean publication, Duration localPassWait) {
         if (publication) {
             memberStorage.requireNode();
             var captured = port.draftAuthoringScope(pipeline);
@@ -645,7 +650,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 var scope = captured.orElseThrow();
                 var models = configuration.publicationAuthoringModels(scope);
                 var node = context.getBean(NodeSessionLease.class).currentFence().orElseThrow(ThreeLayerStorePort::refused);
-                var command = ownership.unpreparedControl(scope);
+                var command = localPassWait == null ? ownership.unpreparedControl(scope)
+                        : ownership.controlAfterPass(scope, true, localPassWait);
                 Runnable guard = () -> { memberStorage.requireNode(); command.requireActive(); };
                 try { return new StoreBackedDerivedSchemas.Command(port.forUnpreparedControl(models, node, guard), command::close); }
                 catch (RuntimeException | Error failed) { command.close(); throw failed; }
@@ -662,7 +668,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         if (preparation.phase() == PipelinePreparation.Phase.UNASSIGNED) {
             var models = configuration.authoringModels(scope);
             var node = context.getBean(NodeSessionLease.class).currentFence().orElseThrow(ThreeLayerStorePort::refused);
-            var command = ownership.unpreparedControl(scope);
+            var command = localPassWait == null ? ownership.unpreparedControl(scope)
+                        : ownership.controlAfterPass(scope, true, localPassWait);
             Runnable guard = () -> {
                 resting.run(); command.requireActive();
                 if (!scope.equals(port.scope(pipeline)) || configuration.preparations().read(pipeline).orElseThrow(ThreeLayerStorePort::refused).phase()
@@ -672,7 +679,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             catch (RuntimeException | Error failed) { command.close(); throw failed; }
         }
         if (preparation.phase() != PipelinePreparation.Phase.COMPLETE) throw ThreeLayerStorePort.refused();
-        var command = ownership.control(scope);
+        var command = localPassWait == null ? ownership.control(scope)
+                : ownership.controlAfterPass(scope, false, localPassWait);
         var claim = command.claim();
         Runnable guard = () -> {
             resting.run();
@@ -897,7 +905,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     static class Wiring {
         @Bean NativeJoinTargetApplications joinTargetApplications(NativeBusinessContext owner, AuditGate audit,
                 PipelineActuationOwnership ownership, ArtifactStore artifacts) {
-            return new NativeJoinTargetApplications(audit, id -> owner.modelCommand(id, ownership, true), artifacts,
+            return new NativeJoinTargetApplications(audit,
+                    id -> owner.modelCommand(id, ownership, true, Duration.ofSeconds(5)), artifacts,
                     owner.parent.getEnvironment().getProperty("tapstate.join.target-public-key"));
         }
 
