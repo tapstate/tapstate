@@ -423,7 +423,11 @@ class MongoWorkloadGeneratorIT {
             "join.backlog.composite-key.standard, 50, 96, 1058",
             "copy.live.handoff.standard, 100, 96, 742",
             "aggregate.live.basic.standard, 100, 96, 781",
-            "union.backlog.basic.standard, 50, 96, 758"
+            "union.backlog.basic.standard, 50, 96, 758",
+            "join.backlog.basic.standard, 75, 96, 610",
+            "unwind.live.basic.standard, 80, 96, 514",
+            "copy.live.basic.standard, 90, 96, 409",
+            "copy.backlog.fixed-iud.standard, 90, 96, 622"
     })
     void formalCdcSourceWithOneSlowAcknowledgement(String id, int rate, int batchSize, int delayMillis)
             throws Exception {
@@ -481,7 +485,8 @@ class MongoWorkloadGeneratorIT {
                         committed += stream.observed().total();
                     }
                     if (backlog) {
-                        assertEquals(rate / 5, beforeScore.get());
+                        long seedInterval = TimeUnit.SECONDS.toNanos(1) / rate;
+                        assertEquals(Math.ceilDiv(live.warmup().toNanos(), seedInterval), beforeScore.get());
                         committed -= beforeScore.get();
                     }
                     double actual = committed / 10.0;

@@ -30,6 +30,7 @@ import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
 import io.tapstate.spi.store.WorkloadOwner;
 import io.tapstate.testsupport.RequiresDocker;
+import org.bson.BsonDocument;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.MongoDBContainer;
@@ -93,7 +94,7 @@ class MongoCachePipelinePreparationsIT {
 
     @Test void admittedFirstPreparationUsesOneBoundedVacancyReadPerTransaction() {
         withFixture(f -> {
-            var commands = new ArrayList<org.bson.BsonDocument>();
+            var commands = new ArrayList<BsonDocument>();
             var listener = new CommandListener() {
                 @Override public void commandStarted(CommandStartedEvent event) {
                     commands.add(event.getCommand().clone());
@@ -114,7 +115,7 @@ class MongoCachePipelinePreparationsIT {
                 System.out.println("FIRST_PREPARATION_RESERVE " + reservationCommands.stream().map(command -> command.getFirstKey()).toList());
                 System.out.println("FIRST_PREPARATION_SEED " + seedCommands.stream().map(command -> command.getFirstKey()).toList());
                 assertThat(reservationCommands).hasSize(8);
-                assertThat(seedCommands).hasSize(9);
+                assertSeedCommands(seedCommands, 9);
                 for (var batch : List.of(reservationCommands, seedCommands)) {
                     var vacancy = batch.stream().filter(command -> command.containsKey("aggregate")
                             && command.getArray("pipeline").size() > 3).toList();
@@ -395,9 +396,9 @@ class MongoCachePipelinePreparationsIT {
                     SystemCollections.CACHE_SINK_PREPARATIONS)) table.on(f.cacheDatabase).insertOne(new Document("_id", "peer"));
             if (directSibling) for (var table : List.of(SystemCollections.DIRECT_CHANNEL_OFFSETS, SystemCollections.DIRECT_BATCHES))
                 table.on(f.cacheDatabase).insertOne(new Document("_id", "peer"));
-            var commands = new ArrayList<String>();
+            var commands = new ArrayList<BsonDocument>();
             var listener = new CommandListener() {
-                @Override public void commandStarted(CommandStartedEvent event) { commands.add(event.getCommandName()); }
+                @Override public void commandStarted(CommandStartedEvent event) { commands.add(event.getCommand().clone()); }
             };
             try (var observed = cacheClient(listener)) {
                 observed.getDatabase("admin").runCommand(new Document("ping", 1));
@@ -411,10 +412,29 @@ class MongoCachePipelinePreparationsIT {
                 int seed = commands.size();
                 System.out.println("POPULATED_FIRST_PREPARATION direct=" + directSibling + " reserve=" + reserve + " seed=" + seed);
                 assertThat(reserve).isEqualTo(directSibling ? 13 : 11);
-                assertThat(seed).isEqualTo(directSibling ? 14 : 12);
+                assertSeedCommands(commands, directSibling ? 14 : 12);
                 assertThat(f.configuration.preparations().complete(receipt).phase()).isEqualTo(PipelinePreparation.Phase.COMPLETE);
             }
         });
+    }
+
+    private static void assertSeedCommands(List<BsonDocument> commands, int originalBudget) {
+        // The version-one fixture checks for published recovery history without creating it.
+        var reads = commands.stream().filter(command -> command.containsKey("find")
+                && SystemCollections.CACHE_SCHEMA_MIGRATIONS.collectionName().equals(command.getString("find").getValue())).toList();
+        assertThat(reads).hasSize(1);
+        var read = reads.getFirst();
+        assertThat(read.getDocument("filter")).isEqualTo(BsonDocument.parse("{_id: 'business'}"));
+        assertThat(read.getDocument("projection")).isEqualTo(BsonDocument.parse("{installedVersion: 1}"));
+        var stateWrites = commands.stream().filter(command -> command.containsKey("insert")
+                && SystemCollections.CACHE_PIPELINE_STATE.collectionName().equals(command.getString("insert").getValue())).toList();
+        assertThat(stateWrites).hasSize(1);
+        var insert = stateWrites.getFirst();
+        assertThat(insert).containsKeys("lsid", "txnNumber");
+        assertThat(read.get("lsid")).isEqualTo(insert.get("lsid"));
+        assertThat(read.get("txnNumber")).isEqualTo(insert.get("txnNumber"));
+        assertThat(read.getBoolean("autocommit").getValue()).isFalse();
+        assertThat(commands).hasSize(originalBudget + 1);
     }
 
     @Test void actuationReturnsTheOriginalObservationRevisionAndRejectsASupersededFrame() {
