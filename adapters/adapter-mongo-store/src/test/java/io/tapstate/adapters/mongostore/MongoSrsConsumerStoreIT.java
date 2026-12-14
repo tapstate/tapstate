@@ -3804,10 +3804,16 @@ class MongoSrsConsumerStoreIT {
             f.consumers().attach(A,0,Set.of("orders"),f.fenceA()).orElseThrow();
             f.consumers().attach(B,0,Set.of("orders"),f.fenceB()).orElseThrow();
             var bMember = membership(f,B); var bCursor = cursor(f,B);
+            var scopeA = new io.tapstate.spi.store.PipelineIntentScope(SCOPE.clusterId(), SCOPE.bindingVersion(), SCOPE.cacheIncarnation(), A.key().pipelineId(), A.stateGeneration());
+            assertThat(f.consumers().forPipeline(scopeA)).extracting(SrsConsumerMembership::context).containsExactly(A);
+            var foreignScope = new io.tapstate.spi.store.PipelineIntentScope("other-cluster", SCOPE.bindingVersion(), SCOPE.cacheIncarnation(), A.key().pipelineId(), A.stateGeneration());
+            assertThatThrownBy(() -> f.consumers().forPipeline(foreignScope)).satisfies(failure ->
+                    assertThat(((TapstateException) failure).code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED));
             assertThatThrownBy(() -> rebuildPreflight(f)).satisfies(failure ->
                     assertThat(((TapstateException)failure).code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
             f.consumers().detach(A,1,f.fenceA()).orElseThrow(); var chain = root(f);
             rebuildPreflight(f);
+            assertThat(f.consumers().forPipeline(scopeA)).extracting(SrsConsumerMembership::context).containsExactly(A);
             assertThat(membership(f,B)).isEqualTo(bMember); assertThat(cursor(f,B)).isEqualTo(bCursor);
             assertThat(root(f)).isEqualTo(chain).containsEntry("consumerCount",1L);
         });

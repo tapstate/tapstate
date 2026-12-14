@@ -213,7 +213,7 @@ class LifecycleObservationIsolationIT {
         String name = "io.tapstate.app.ScopedEngineLifecycleActuator";
         var type = vm.classesByName(name);
         if (type.size() != 1) throw new AssertionError("Unexpected class identity " + name + ": " + type.size());
-        Location site = type.getFirst().methodsByName("stop", "(Ljava/lang/String;Z)V").getFirst().location();
+        Location site = type.getFirst().methodsByName("closeForStop", "(Ljava/lang/String;Z)Z").getFirst().location();
         var manager = vm.eventRequestManager();
         var request = manager.createBreakpointRequest(site);
         request.setSuspendPolicy(EventRequest.SUSPEND_EVENT_THREAD);
@@ -233,7 +233,7 @@ class LifecycleObservationIsolationIT {
                                 || frameIs(f, DRIVER, "reconcilePipeline")
                                 || frameIs(f, DRIVER, "publishPeriodicObservation"))) continue;
                         var scope = frames.stream().filter(f ->
-                                        frameIs(f, name, "stop") && f.getArgumentValues().size() == 2)
+                                        frameIs(f, name, "closeForStop") && f.getArgumentValues().size() == 2)
                                 .findFirst().orElse(null);
                         if (scope == null) continue;
                         Value arg = scope.getArgumentValues().getFirst();

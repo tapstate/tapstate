@@ -320,6 +320,8 @@ public enum SystemCollections {
             new IndexSpec(List.of("authorityId","clusterId","phase","nodeId","bootId"), false, "alert_query_node_lifecycle")),
     CONFIG_AI_PROVIDER_SETTINGS("ai_provider_settings", Database.CONFIG, MongoConfigurationAiProviderSettingsStore.class, Strategy.MIGRATED, 2),
     CONFIG_RETRY_SETTINGS("retry_settings", Database.CONFIG, MongoRetrySettingsStore.class, Strategy.MIGRATED, 1),
+    SRS_CDC_CAPABILITIES("srs_cdc_capabilities", Database.CACHE, MongoSrsCdcCapabilities.class, Strategy.OWNED_ELSEWHERE, 1,
+            new IndexSpec(List.of("_id.cacheIncarnation", "_id.ring", "through"), false, "srs_capability_range")),
     VALIDATION_SUCCESS_HANDOFFS("validation_success_handoffs", Database.CONFIG,
             MongoValidationSuccessHandoffStore.class, Strategy.MIGRATED, 2,
             new IndexSpec(List.of("phase", "_id"), false, MongoValidationSuccessHandoffStore.SCAN_INDEX));

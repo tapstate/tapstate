@@ -7,6 +7,7 @@ import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.DeliveryReading;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.Observation;
+import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.RateSample;
 import io.tapstate.core.lifecycle.StateJson;
@@ -23,6 +24,7 @@ import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineIntentStore;
 import io.tapstate.spi.store.PipelineStoreViews;
 import io.tapstate.spi.store.StateStore;
+import io.tapstate.spi.store.StartAdmission;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -647,6 +649,44 @@ class ScopedConvergenceDriverTest {
             driver.reconcile();
             assertThat(carrying.get()).isEqualTo(!replaced);
             assertThat(passes).hasSize(replaced ? 0 : 1);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aRefusedExplicitStartNeverStartsPreparationOrTeardown(boolean deferred) {
+        var desired = new DesiredState("orders", PipelineState.RUNNING, "original", false, null, !deferred,
+                deferred ? null : 0L);
+        var snapshot = new PipelineIntentSnapshot(FIRST, 4, desired, null, StartAdmission.WAITING);
+        if (deferred) {
+            intents.snapshot = null;
+            intents.pending = new PipelineIntentStore.PendingStart(snapshot,
+                    mock(io.tapstate.spi.store.PipelinePreparationInputs.class));
+            deferredStart = pending -> { throw new AssertionError("a refused start cannot prepare CACHE"); };
+        } else {
+            intents.snapshot = snapshot;
+            carrying.set(true);
+            views.state(FIRST).compareAndSwap("orders", 0, StateJson.of(PipelineState.RUNNING), T0);
+        }
+        var previous = views.state(FIRST).read("orders");
+        var refusal = new ObservationFailure(IoError.SRS_EVENT_MODEL_UNAVAILABLE.code(), Map.of());
+        try (var driver = driver().withStartAdmissionCheck(ignored -> Optional.of(refusal))) {
+            driver.reconcile();
+            assertThat(intents.refusals).containsExactly(refusal);
+            assertThat(views.state(FIRST).read("orders")).isEqualTo(previous);
+            assertThat(passes).isEmpty();
+            assertThat(carrying.get()).isEqualTo(!deferred);
+        }
+    }
+
+    @Test void aStartThatMayHaveEffectsKeepsItsExistingRecoveryPath() {
+        var desired = new DesiredState("orders", PipelineState.RUNNING, "original");
+        intents.snapshot = new PipelineIntentSnapshot(FIRST, 4, desired, null, StartAdmission.EFFECTS_POSSIBLE);
+        try (var driver = driver().withStartAdmissionCheck(ignored -> {
+            throw new AssertionError("an admitted start must retain its original recovery eligibility");
+        })) {
+            driver.reconcile();
+            assertThat(carrying).isTrue();
         }
     }
 
@@ -1334,6 +1374,11 @@ class ScopedConvergenceDriverTest {
         private List<String> ids = List.of("orders");
         private RuntimeException loadFailure;
         private PendingStart pending;
+        private final List<ObservationFailure> refusals = new ArrayList<>();
+        @Override public boolean refuseStartBeforeEffects(PipelineIntentSnapshot original, ObservationFailure refusal) {
+            refusals.add(refusal);
+            return true;
+        }
         @Override public Optional<PendingStart> pendingStart(String id) { return Optional.ofNullable(pending); }
         private int loads;
         private boolean hints = true;

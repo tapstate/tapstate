@@ -163,7 +163,7 @@ class PdkCapturePortTest {
                     TapstateException ce = (TapstateException) e;
                     assertThat(ce.code()).isEqualTo(ConnectorError.API_LEVEL_INCOMPATIBLE);
                     assertThat(ce.args()).containsEntry("connector", "demo")
-                            .containsEntry("required", 99).containsEntry("provided", 2);
+                            .containsEntry("required", 99).containsEntry("provided", PdkApiLevels.ENGINE_LEVEL);
                 });
     }
 
@@ -736,6 +736,82 @@ class PdkCapturePortTest {
         String shifted = startMarkFrom(jar, CaptureStart.at(Instant.parse("2026-09-01T18:00:00+08:00")));
 
         assertThat(shifted).isEqualTo(utc).isEqualTo("at:1788256800000");
+    }
+
+    @Test
+    void aBoundProbeSeesTheActualReaderOffsetAndCannotMutateTheLiveReader(@TempDir Path dir) throws Exception {
+        String channel = "tapstate.test.cdc-parity." + java.util.UUID.randomUUID();
+        Path jar = Synthetic.cdcCapabilityParitySource(dir, channel);
+        var provisioner = provisioner(jar, "synthetic.CapabilityParitySource", null);
+        String resume;
+        try (var connector = PdkConnector.open("demo", provisioner.resolve("demo"), Map.of())) {
+            var type = connector.connector().getClass().getClassLoader()
+                    .loadClass("synthetic.CapabilityParitySource$Offset");
+            resume = ConnectorOffsetCodec.toToken("demo", type.getConstructor(String.class).newInstance("retained"));
+        }
+        var starts = List.of(CaptureStart.present(), CaptureStart.earliest(), CaptureStart.at(Instant.EPOCH),
+                CaptureStart.resume(new SourcePosition(resume)),
+                new CaptureStart.Resume(new SourcePosition(resume), Instant.ofEpochMilli(123)),
+                new CaptureStart.Resume(new SourcePosition(resume), null, true));
+        var expected = List.of("LATEST:null:present:null", "EARLIEST:null:at:0:null", "TIMESTAMP:0:at:0:0",
+                "RESUME:null:retained:null", "RESUME:null:retained:123", "SNAPSHOT_BOUNDARY:null:retained:null");
+        try (var port = new PdkCapturePort(provisioner)) {
+            for (int i = 0; i < starts.size(); i++) {
+                var delivered = new CountDownLatch(1);
+                var failure = new AtomicReference<Throwable>();
+                var evidence = new AtomicReference<Map<String, Map<Op, io.tapstate.core.event.CdcEventCapability>>>();
+                var listener = new CaptureListener() {
+                    @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) { delivered.countDown(); }
+                    @Override public void onError(Throwable error) { failure.set(error); delivered.countDown(); }
+                };
+                try (var source = port.cdc(config("t1", "t2"), starts.get(i), listener, probe -> evidence.set(probe.get()))) {
+                    assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();
+                    assertThat(failure.get()).isNull();
+                    assertThat(evidence.get()).containsOnlyKeys("t1", "t2");
+                    assertThat(System.getProperty(channel + ".probe"))
+                            .isEqualTo(expected.get(i) + ":1000:[t1, t2]");
+                    String mark = i == 0 ? "present" : i < 3 ? "at:0" : "retained";
+                    assertThat(System.getProperty(channel + ".read")).isEqualTo(mark + ":1000:[t1, t2]");
+                }
+            }
+        } finally {
+            System.clearProperty(channel + ".probe");
+            System.clearProperty(channel + ".read");
+            System.clearProperty(channel + ".resolved");
+        }
+    }
+
+    @Test
+    void readOnlyProbeDistinguishesEarliestTimestampAndResumeInputs(@TempDir Path dir) throws Exception {
+        String channel = "tapstate.test.cdc-probe." + java.util.UUID.randomUUID();
+        Path jar = Synthetic.cdcCapabilityProbeSource(dir, channel);
+        CaptureConfig selected = config("t1", "t2", "t3");
+        try (var port = new PdkCapturePort(provisioner(jar, "synthetic.CapabilityProbe", null))) {
+            var evidence = port.cdcCapabilities(selected, CaptureStart.earliest());
+            assertThat(System.getProperty(channel)).isEqualTo("EARLIEST:null:null:null:1000:[t1, t2, t3]");
+            assertThat(evidence.get("t1")).containsOnlyKeys(Op.UPDATE, Op.DELETE);
+            assertThat(evidence.get("t2")).containsOnlyKeys(Op.DELETE);
+            assertThat(evidence).doesNotContainKey("t3");
+            assertThat(evidence.get("t1").get(Op.UPDATE).before())
+                    .isEqualTo(io.tapstate.core.event.CdcEventCapability.BeforeImage.FULL);
+
+            port.cdcCapabilities(selected, CaptureStart.at(Instant.EPOCH));
+            assertThat(System.getProperty(channel)).isEqualTo("TIMESTAMP:0:null:0:1000:[t1, t2, t3]");
+
+            var token = ConnectorOffsetCodec.toToken("demo", "existing-offset");
+            var resume = new SourcePosition(token);
+            port.cdcCapabilities(selected, CaptureStart.resume(resume));
+            assertThat(System.getProperty(channel)).isEqualTo("RESUME:null:existing-offset:null:1000:[t1, t2, t3]");
+            port.cdcCapabilities(selected, new CaptureStart.Resume(resume, Instant.ofEpochMilli(123)));
+            assertThat(System.getProperty(channel)).isEqualTo("RESUME:null:existing-offset:123:1000:[t1, t2, t3]");
+
+            assertThat(port.cdcCapabilities(config("future-schema"), CaptureStart.present())).isEmpty();
+            assertThatThrownBy(() -> port.cdcCapabilities(config("with-write"), CaptureStart.present()))
+                    .isInstanceOf(UnsupportedOperationException.class);
+            assertThat(port.cdcCapabilities(config(), CaptureStart.present())).isEmpty();
+        } finally {
+            System.clearProperty(channel);
+        }
     }
 
     /** The oldest change a source still holds is asked for as an instant the source resolves, not guessed at. */

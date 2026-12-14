@@ -26,6 +26,11 @@ final class MysqlResumeOffset {
 
     static Object forReader(String connectorId, Object offset, KVMap<Object> state,
             Supplier<JsonParser> parser) {
+        return forReader(connectorId, offset, state, parser, true);
+    }
+
+    static Object forReader(String connectorId, Object offset, KVMap<Object> state,
+            Supplier<JsonParser> parser, boolean allocateIdentity) {
         // No connector class is imported or scanned. Snapshot seams and every other offset retain
         // their original objects; this compatibility rule is specific to the MySQL offset contract.
         if (offset == null || !TYPE.equals(offset.getClass().getName())) {
@@ -49,6 +54,7 @@ final class MysqlResumeOffset {
 
             Object identity = state.get(SERVER_NAME);
             if (identity == null) {
+                if (!allocateIdentity) return null;
                 // A new node must not borrow the other reader's state or logical identity. Publishing
                 // its own name before streamRead lets the connector and this offset agree on one name.
                 String proposed = UUID.randomUUID().toString();

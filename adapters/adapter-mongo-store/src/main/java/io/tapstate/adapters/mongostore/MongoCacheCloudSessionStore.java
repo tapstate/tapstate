@@ -78,24 +78,35 @@ final class MongoCacheCloudSessionStore implements CloudSessionStore {
         });
     }
 
-    /** The committed request transaction is the admission boundary; later revocation affects later admissions. */
+    private static final String MATCH_STAGE = "$match";
+    private static final String LIMIT_STAGE = "$limit";
+    private static final String LOOKUP_STAGE = "$lookup";
+    private static final String PIPELINE_FIELD = "pipeline";
+
+    /** Read-only identity check plus per-session touch; concurrent requests never contend on cache_identity. */
     private Optional<CloudSessionRecord> authenticateRequest(CloudSessionIdentity identity, String jwtId,
             String hash, Instant now, Instant expires) {
         return transaction(session -> {
-            Document admitted = facts.admitRequest(session);
-            if (!local(identity)) return Optional.empty();
+            if (!local(identity)) {
+                facts.requireReady(session);
+                return Optional.empty();
+            }
             String id = key(identity, jwtId);
-            var joined = sessions.aggregate(session, List.of(new Document("$match", new Document("_id", id)),
+            var joined = sessions.aggregate(session, List.of(
+                    new Document(MATCH_STAGE, new Document("_id", id)),
                     new Document("$project", new Document("_id", 0).append("record", "$$ROOT")),
-                    new Document("$lookup", new Document("from", revocations.getNamespace().getCollectionName())
-                            .append("pipeline", List.of(new Document("$match", new Document("_id", id)), new Document("$limit", 1)))
-                            .append("as", "requestRevocation")),
-                    new Document("$lookup", new Document("from", SystemCollections.CACHE_SCHEMA_MIGRATIONS.collectionName())
-                            .append("pipeline", List.of(new Document("$match", new Document("_id", "auth")), new Document("$limit", 1)))
-                            .append("as", "requestSchema")))).first();
-            if (joined == null) return Optional.empty();
+                    lookupOne(revocations.getNamespace().getCollectionName(), id, "requestRevocation", 1),
+                    lookupOne(SystemCollections.CACHE_SCHEMA_MIGRATIONS.collectionName(), "auth", "requestSchema", 2),
+                    lookupOne(SystemCollections.CACHE_IDENTITY.collectionName(), "cluster", "requestIdentity", 2))).first();
+            if (joined == null) {
+                facts.requireReady(session);
+                return Optional.empty();
+            }
+            var identities = joined.getList("requestIdentity", Document.class);
             var schema = joined.getList("requestSchema", Document.class);
-            facts.requireRequestSchema(schema.isEmpty() ? null : schema.getFirst(), admitted);
+            facts.requireRequestReady(
+                    identities.size() == 1 ? identities.getFirst() : null,
+                    schema.size() == 1 ? schema.getFirst() : null);
             var denial = joined.getList("requestRevocation", Document.class);
             if (!denial.isEmpty() && denied(denial.getFirst(), identity, jwtId)) return Optional.empty();
             decode(identity, jwtId, joined.get("record", Document.class));
@@ -104,6 +115,12 @@ final class MongoCacheCloudSessionStore implements CloudSessionStore {
             Document update = new Document("$max", new Document("lastUsedAt", now.toEpochMilli()).append("idleExpiresAt", expires.toEpochMilli()));
             return Optional.ofNullable(sessions.findOneAndUpdate(session, filter, update, AFTER)).map(row -> decode(identity, jwtId, row));
         });
+    }
+
+    private static Document lookupOne(String collection, String id, String alias, int limit) {
+        return new Document(LOOKUP_STAGE, new Document("from", collection)
+                .append(PIPELINE_FIELD, List.of(new Document(MATCH_STAGE, new Document("_id", id)), new Document(LIMIT_STAGE, limit)))
+                .append("as", alias));
     }
 
     @Override public boolean logout(CloudSessionIdentity identity, String jwtId, String hash, Instant now) {
