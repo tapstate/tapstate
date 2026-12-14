@@ -1,5 +1,10 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.transform.ValidationScript;
+import io.tapstate.core.dsl.ValidationDeclarations;
+import io.tapstate.core.model.FieldRule;
+import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.model.WriteMode;
 import io.tapstate.core.validation.*;
 import io.tapstate.runtime.probe.*;
 import java.util.*;
@@ -31,7 +36,8 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                     ?ValidationTaskCompiler.compileDeclaration(scope,confirmations,request.previous(),request.previousMethod()):null;
             boolean enabled=(hasOperators || countUnavailable || request.previous()!=null && request.previous().hasOperatorBindings())
                     && scope.writesEnabled();
-            if(enabled && request.inspectMetadata() && (canCompile || countUnavailable) && (hasOperators || countUnavailable))
+            var rejectedScripts = request.inspectMetadata() ? rejectedScripts(scope) : Set.<String>of();
+            if(rejectedScripts.isEmpty() && enabled && request.inspectMetadata() && (canCompile || countUnavailable) && (hasOperators || countUnavailable))
                 compiled=ValidationOperatorCompiler.compile(scope,confirmations,request.previous(),
                         request.choices().stream().map(ValidationEvaluation.Choice::mappingId).toList());
             if(enabled && !request.inspectMetadata() && request.previous()!=null && request.previous().hasOperatorBindings()
@@ -76,12 +82,25 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 var output=scope.declarations().mapping(mapping.mappingId());
                 var findings=new ArrayList<ValidationEvaluation.Finding>();
                 if(!enabled)findings.add(writesDisabled(request.selection().pipelineId()));
-                var history = request.inspectMetadata() && compiled == null ? ValidationHistoryInput.inspect(output) : null;
-                boolean missingHistory = history != null && history.required(scope, mapping, confirmations.get(mapping.mappingId()));
-                if (missingHistory) findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_HISTORY_INPUT_UNAVAILABLE.code(),
-                        Map.of("node", history.node(), "field", history.field())));
-                else if(request.inspectMetadata() && compiled==null)findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
-                        Map.of("node",output.output().id(),"field","output")));
+                var replayRules = request.inspectMetadata() ? replayRules(output, findings, rejectedScripts, enabled)
+                        : List.<ValidationEvaluation.ReplayRule>of();
+                boolean unavailable = replayRules.stream().anyMatch(rule -> rejectedScripts.contains(rule.node()));
+                if (request.inspectMetadata() && compiled == null) {
+                    var history = ValidationHistoryInput.inspect(output);
+                    var confirmed = confirmations.get(mapping.mappingId());
+                    if (history != null && history.required(scope, mapping, confirmed)) {
+                        findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_HISTORY_INPUT_UNAVAILABLE.code(),
+                                Map.of("node", history.node(), "field", history.field())));
+                        unavailable = true;
+                    }
+                    var lost = droppedWriteKey(scope, output, mapping, confirmed);
+                    if (lost.isPresent()) {
+                        findings.add(lost.orElseThrow());
+                        unavailable = true;
+                    }
+                    if (!unavailable) findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
+                            Map.of("node", output.output().id(), "field", "output")));
+                }
                 var inputs=scope.inputs(mapping.mappingId());
                 var bound=pinned.get(mapping.mappingId());
                 if (bound!=null && !inputs.isEmpty()) {
@@ -107,7 +126,6 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                         requireObservedField(target,pair.target(),findings);
                     }
                 }
-                boolean unavailable = missingHistory;
                 for (var input : inputs) {
                     projected += ValidationInputPlan.bytes(input);
                     var reason = ValidationInputPlan.refusal(request.method(),input);
@@ -118,7 +136,6 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 }
                 var evidence=scope.relations(mapping.mappingId());
                 var relations=evidence==null?List.<ValidationEvaluation.Relation>of():evidence.relations();
-                var replayRules=request.inspectMetadata()?replayRules(output,findings,compiled!=null):List.<ValidationEvaluation.ReplayRule>of();
                 projected+=replayRules.stream().mapToLong(rule->256L+2L*(rule.node().length()+rule.kind().length()+rule.digest().length())).sum();
                 projected+=projectionBytes(source)+projectionBytes(target);
                 if(evidence!=null)projected+=evidence.retainedBytes();
@@ -168,14 +185,51 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
         return true;
     }
 
-    private static List<ValidationEvaluation.ReplayRule> replayRules(io.tapstate.core.dsl.ValidationDeclarations.Inspection output,
-                                                                    List<ValidationEvaluation.Finding> findings,boolean compiled){
+    /** Only an explicit, unchanged write identity can prove a drop is fatal for this mapping. */
+    private static Optional<ValidationEvaluation.Finding> droppedWriteKey(NativeValidationMetadata.Scope scope,
+            ValidationDeclarations.Inspection output, ValidationTaskSpec.Mapping mapping, ValidationTaskCompiler.Confirmation confirmed) {
+        var step = ValidationSelectedDeclarations.singleOperator(output).orElse(null);
+        if (step == null || output.routes().size() != 1 || output.sync().writeMode() == WriteMode.APPEND
+                || !(step.body() instanceof TransformBody.MapProjection map) || !ValidationSelectedDeclarations.staticMap(step))
+            return Optional.empty();
+        var keys = output.sync().matchFieldsForTable(mapping.target().table()).orElse(List.of());
+        var dropped = keys.stream().filter(key -> map.fields().get(key) instanceof FieldRule.Drop).findFirst();
+        if (dropped.isEmpty()) return Optional.empty();
+        if (scope.method() != ValidationMethod.COUNT && (confirmed == null
+                || !keys.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList())
+                || !keys.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList()))) return Optional.empty();
+        var inputs = scope.inputs(mapping.mappingId());
+        if (inputs.size() != 2 || inputs.stream().anyMatch(input -> !Boolean.TRUE.equals(input.present())
+                || input.declaredKeys().stream().noneMatch(index -> index.fields().equals(keys)))) return Optional.empty();
+        for (var table : List.of(mapping.source(), mapping.target())) {
+            var model = scope.operatorModel(table);
+            if (model == null || !model.model().model().primaryKey().equals(keys)) return Optional.empty();
+        }
+        return Optional.of(new ValidationEvaluation.Finding(ValidationError.FULL_OUTPUT_IDENTITY_UNAVAILABLE.code(),
+                Map.of("node", step.id(), "field", dropped.orElseThrow())));
+    }
+
+    private static Set<String> rejectedScripts(NativeValidationMetadata.Scope scope) {
+        var scripts = new HashMap<String, Boolean>();
+        for (var mapping : scope.declarations().operatorMappings()) {
+            var output = scope.declarations().mapping(mapping.mappingId());
+            for (var step : output.steps().values()) {
+                if (step.body() instanceof TransformBody.Js js)
+                    scripts.computeIfAbsent(step.id(), ignored -> ValidationScript.canReplay(js.script()));
+            }
+        }
+        scripts.values().removeIf(Boolean.TRUE::equals);
+        return scripts.keySet();
+    }
+
+    private static List<ValidationEvaluation.ReplayRule> replayRules(ValidationDeclarations.Inspection output,
+            List<ValidationEvaluation.Finding> findings, Set<String> rejectedScripts, boolean enabled) {
         var evidence=new ArrayList<ValidationEvaluation.ReplayRule>();
         output.steps().values().stream().sorted(Comparator.comparing(io.tapstate.core.model.Step.Inline::id)).forEach(step->{
             if(step.body() instanceof io.tapstate.core.model.TransformBody.Js script){
                 evidence.add(new ValidationEvaluation.ReplayRule(step.id(),"JS",
                         io.tapstate.core.model.canonical.CanonicalHash.ofText(script.script())));
-                if(!compiled)findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_REPLAY_UNAVAILABLE.code(),Map.of("node",step.id())));
+                if (!enabled || rejectedScripts.contains(step.id())) findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_REPLAY_UNAVAILABLE.code(),Map.of("node",step.id())));
             }
         });
         return evidence;

@@ -75,6 +75,9 @@ public final class ValidationErrorDefinitions {
     public static final ProductErrorDefinition FULL_HISTORY_INPUT_UNAVAILABLE =
             DEFINITIONS.define(30, Severity.ERROR, Set.of("node", "field"));
 
+    public static final ProductErrorDefinition FULL_OUTPUT_IDENTITY_UNAVAILABLE =
+            DEFINITIONS.define(31, Severity.ERROR, Set.of("node", "field"));
+
     private ValidationErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

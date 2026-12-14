@@ -118,5 +118,9 @@
   "TS0300030": {
     "message": "Node {node} needs the previous value of {field}. Full validation can read only the current row.",
     "solution": "Use a current row field or choose a validation method that does not need the previous value."
+  },
+  "TS0300031": {
+    "message": "Node {node} removes the required write key field {field}. Full validation cannot identify the output records.",
+    "solution": "Keep this field in the output or configure a complete write key, then check again."
   }
 }

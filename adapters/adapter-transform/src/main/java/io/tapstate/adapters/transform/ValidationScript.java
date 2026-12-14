@@ -27,12 +27,18 @@ public final class ValidationScript implements AutoCloseable {
             throw new IllegalArgumentException("invalid replay limits");
         this.bytes = bytes;
         this.outputs = outputs;
+        if (!canReplay(script)) throw TransformErrors.scriptOutputInvalid("script cannot be reproduced from a current row");
+    }
+
+    /** Classify the saved declarations without executing user code or constructing a guest context. */
+    public static boolean canReplay(String script) {
         try {
             var functions = JsModelParser.parse(script);
             verify(functions.process());
             if (functions.filter() != null) verify(functions.filter());
+            return true;
         } catch (JsModelParser.Refused refused) {
-            throw TransformErrors.scriptOutputInvalid("script cannot be reproduced from a current row");
+            return false;
         }
     }
 

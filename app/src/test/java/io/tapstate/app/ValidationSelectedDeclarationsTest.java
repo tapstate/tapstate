@@ -137,6 +137,74 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void confirmedWriteKeyLossAndUnsupportedScriptInputsAreNotIncompleteDiscovery() {
+        var drop = "type: map, fields: {id: false}";
+        var script = "type: js, script: 'function process(r){r.after.stamp=Date.now();return r;}'";
+        for (var method : List.of(ValidationMethod.COUNT, ValidationMethod.UNIQUE_KEY, ValidationMethod.FULL_COLUMN)) {
+            var lost = preflightRule(drop, method, true);
+            assertThat(lost.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
+            assertThat(lost.findings()).containsExactly(new ValidationEvaluation.Finding(
+                    ValidationError.FULL_OUTPUT_IDENTITY_UNAVAILABLE.code(), Map.of("node", "projected", "field", "id")));
+            assertThat(preflightRule(drop, method, false).readiness()).isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+            assertThat(preflightRule("type: map, fields: {amount: false}", method, true).readiness())
+                    .isEqualTo(ValidationEvaluation.Readiness.AVAILABLE);
+            var clock = preflightRule(script, method, true);
+            assertThat(clock.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
+            assertThat(clock.findings()).containsExactly(new ValidationEvaluation.Finding(
+                    ValidationError.FULL_REPLAY_UNAVAILABLE.code(), Map.of("node", "projected")));
+            assertThat(clock.replayRules()).extracting(ValidationEvaluation.ReplayRule::node).containsExactly("projected");
+        }
+    }
+
+    private static ValidationEvaluation.Mapping preflightRule(String rule, ValidationMethod method, boolean currentIndex) {
+        var declaration = inputs("transforms: [{id: projected, from: input.orders, " + rule
+                + "}]\nserve: {from: projected, sync: [{id: out, source: target, match_fields: [id]}]}", false);
+        var choice = choice("orders");
+        var selected = ValidationSelectedDeclarations.preflight(declaration, List.of(choice));
+        var draft = selected.operatorMappings().getFirst();
+        var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        org.mockito.Mockito.when(scope.method()).thenReturn(method);
+        org.mockito.Mockito.when(scope.writesEnabled()).thenReturn(true);
+        var key = new ValidationEvaluation.Index(List.of("id"), true);
+        var source = new ValidationEvaluation.Input("SOURCE", "input", "source_db", "source_schema", "orders",
+                "a".repeat(64), true, true, false, false, true, true, List.of(key), "ORDERED_SCAN");
+        var target = new ValidationEvaluation.Input("TARGET", "target", "target_db", null, "orders",
+                "b".repeat(64), true, true, false, false, true, true, currentIndex ? List.of(key) : List.of(), "ORDERED_SCAN");
+        org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(List.of(source, target));
+        var fields = List.of("id", "amount").stream().map(name -> new io.tapstate.spi.store.SourceField(name,
+                "BIGINT", io.tapstate.core.common.TapstateType.INT64)).toList();
+        var model = new io.tapstate.spi.store.SourceTable("orders", fields, List.of("id"), List.of());
+        var observed = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
+                new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound", "codec"));
+        for (var table : List.of(draft.source(), draft.target())) {
+            org.mockito.Mockito.when(scope.operatorModel(table)).thenReturn(new NativeValidationMetadata.Side(observed, null,
+                    table.equals(draft.source()) ? source.artifactHash() : target.artifactHash()));
+        }
+        var facts = org.mockito.Mockito.mock(io.tapstate.spi.store.SchemaStore.TableObservation.class);
+        org.mockito.Mockito.when(facts.table()).thenReturn(model);
+        org.mockito.Mockito.when(facts.modelVersion()).thenReturn("bound");
+        org.mockito.Mockito.when(scope.modelFor(org.mockito.Mockito.any())).thenReturn(Optional.of(facts));
+        var reader = org.mockito.Mockito.mock(NativeValidationMetadata.class);
+        var deadline = java.time.Instant.now().plusSeconds(5);
+        var projection = method == ValidationMethod.UNIQUE_KEY
+                ? Map.of(choice.mappingId(), new NativeValidationMetadata.Projection(List.of("id"), List.of("id")))
+                : Map.<String,NativeValidationMetadata.Projection>of();
+        org.mockito.Mockito.when(reader.inspect(declaration.selection(),List.of(choice),method,projection,deadline,true)).thenReturn(scope);
+        var confirmations = method == ValidationMethod.COUNT ? Map.<String, ValidationEvaluation.Confirmation>of()
+                : Map.of(choice.mappingId(), new ValidationEvaluation.Confirmation(UUID.randomUUID(), List.of(new ValidationEvaluation.Pair("id", "id"))));
+        var selection = new ValidationEvaluation.Choice(choice.mappingId(), "out", "input", "orders");
+        var request = new ValidationEvaluation.Request(declaration.selection(), List.of(selection), method, confirmations, null, deadline);
+        try (var evaluated = new NativeValidationEvaluation(reader).evaluate(request)) {
+            var response = evaluated.view().mappings().getFirst();
+            if (response.readiness() != ValidationEvaluation.Readiness.AVAILABLE) {
+                assertThat(evaluated.comparison()).isEmpty();
+                assertThat(evaluated.view().fingerprint()).isNull();
+            }
+            return response;
+        }
+    }
+
     @Test void originalIntegerRangesRequireNonNullEvidenceAndPreserveSavedScans() {
         var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
         org.mockito.Mockito.when(scope.method()).thenReturn(io.tapstate.core.validation.ValidationMethod.COUNT);
