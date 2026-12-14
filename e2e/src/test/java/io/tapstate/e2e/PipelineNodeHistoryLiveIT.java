@@ -23,6 +23,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -82,15 +84,26 @@ class PipelineNodeHistoryLiveIT {
                     () -> "target=" + mongo.documents(targetAddress, TABLE));
 
             Instant measurementStart = Instant.now();
-            Instant measurementEnd = measurementStart.plus(LOAD);
+            var orders = source.getDatabase(sourceDatabase).getCollection(TABLE);
+            long started = System.nanoTime();
             long sequence = 0;
             String lastValue = "seeded";
-            while (Instant.now().isBefore(measurementEnd)) {
-                lastValue = "event-" + sequence++;
-                source.getDatabase(sourceDatabase).getCollection(TABLE)
-                        .updateOne(Filters.eq("id", 1L), Updates.set("customer", lastValue));
-                Thread.sleep(UPDATE_INTERVAL.toMillis());
+            // Pace the source independently of sink progress, without catch-up bursts after a slow write.
+            try (var producer = Executors.newSingleThreadScheduledExecutor()) {
+                while (System.nanoTime() - started < LOAD.toNanos()) {
+                    String value = "event-" + sequence;
+                    long delay = sequence++ == 0 ? 0 : UPDATE_INTERVAL.toMillis();
+                    var next = producer.schedule(() -> {
+                        if (System.nanoTime() - started >= LOAD.toNanos()) return false;
+                        assertThat(orders.updateOne(Filters.eq("id", 1L), Updates.set("customer", value))
+                                .getMatchedCount()).isOne();
+                        return true;
+                    }, delay, TimeUnit.MILLISECONDS);
+                    if (!next.get(CONNECTOR_WAIT.toMillis(), TimeUnit.MILLISECONDS)) break;
+                    lastValue = value;
+                }
             }
+            assertThat(lastValue).startsWith("event-");
 
             String expectedLastValue = lastValue;
             Await.until("the final source update to reach the target", CONNECTOR_WAIT,

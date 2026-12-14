@@ -703,7 +703,7 @@ class BenchmarkRunIT {
             // Snapshot completion need not wait for optional history publication.
             while (response.statusCode() == 200 && JSON.readTree(response.body()).path("points").isEmpty()
                     && System.nanoTime() - httpStarted < Duration.ofSeconds(5).toNanos()) {
-                Thread.sleep(150);
+                Await.pauseBeforeNextPoll(Duration.ofMillis(150));
                 long nextRead = System.nanoTime();
                 response = client.send(request, HttpResponse.BodyHandlers.ofString());
                 lastRequestNanos = System.nanoTime() - nextRead;
