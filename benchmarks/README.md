@@ -110,10 +110,12 @@ estimate or case that does not fit is recorded in the allocation and blocks repl
 
 Pipeline Performance provides a separate manual dispatch. Select a branch or tag
 and choose all cases, one primary group, dimension filters, or exact case IDs.
-Scheduled runs select all cases after the first scheduled Nightly Test attempt
-on the default branch completes. Cases tagged `manual-only` require explicit
-IDs and are excluded from the scheduled selection. To run the relational NEST
-fixtures, choose `mode=ids` and supply `nest.snapshot.banking.deep` and
+Scheduled runs start from the first scheduled Nightly attempt on the default
+branch. When `cases/scheduled-pauses.json` lists pauses, the scheduled workflow
+pins the remaining catalog IDs explicitly, including the two relational NEST
+cases. The manual `all` selection skips cases tagged `manual-only`. Use
+`mode=ids` with the scheduled case IDs and versions to replay the same scope.
+To run only the relational pair, supply `nest.snapshot.banking.deep` and
 `nest.live.customer360.sustained`. Their versioned recipes preserve the table
 counts and join topology with deterministic synthetic rows. CDC measures 400
 business mutations per second over 900 seconds, with source markers counted
@@ -143,32 +145,51 @@ individual estimates with the frozen case definitions and load. A selection with
 missing or mismatched recipes or estimates publishes an incomplete allocation
 and leaves every measurement job skipped.
 
-The formal snapshot recipes specify source rows. The relational Banking fixture
+The formal snapshot recipes specify source rows. A MongoDB snapshot can declare
+`op_heap_limit_mib` in its recipe. This value takes precedence over the default
+heap limit, including the one from a memory profile. Both arms of a paired
+case use the same limit. The manifest binds the limit as an execution
+condition, and comparison requires the same effective load, including the
+heap limit. The workload digest continues to identify the data and operation
+recipe used for planning estimates.
+
+The relational Banking fixture
 has 352,704 source rows including 11,328 customer roots. Both wide NEST fanout
 arms have 7,500 roots, with four or sixteen children per root.
 
 Each formal CDC recipe specifies one source rate and one scoring duration.
+Both Copy slow-target arms, JavaScript live, and Nest live use ordered source
+batches of up to 96 changes at that rate. Join steady-state, Map live, and Union
+live use up to 32 changes per input. Union alternates input batches under one rate limiter and
+keeps its configured share per input.
 Formal backlog cases use the warm-up duration to inject while the pipeline is
-stopped, then resume and continue at the configured rate. Their zero
-`backlog_events` selects this timed protocol. Bounded qualification runs can
-still request an exact backlog with `--backlog-events`. Recover the original
-paused 100,000-fact JOIN snapshot recipes at revision
-`6fd7d360a0d326638d42a1a7d99b49ebf9e05ad7`.
+stopped, then resume and continue at the configured rate. Filter and Nest
+backlog use ordered batches of up to 96 changes after resume. Join rekey and
+JavaScript backlog use up to 32. The pacing protocol is a comparison condition for each of
+these workloads. Formal backlog cases select this timed protocol with zero
+`backlog_events`. Bounded qualification runs can request an exact backlog with
+`--backlog-events`. Recover the original paused 100,000-fact JOIN snapshot recipes
+at revision `6fd7d360a0d326638d42a1a7d99b49ebf9e05ad7`.
 
-The Actions report shows the offered and achieved business changes per second
-and the largest per-input lag in source changes awaiting target confirmation.
+The Fixed CDC pressure table in the Actions summary and its downloadable
+Markdown report shows the configured offered source changes per second and the
+actual committed source business changes per second in the listed CDC window.
+The JSON report records those rates as `offered_per_second` and
+`achieved_per_second` in `pressure_checks`. Peak lag is the largest per-input
+count of source changes awaiting target confirmation.
 A source below 98% of the requested rate leaves the pressure measurement incomplete.
-A lag above its reference limit must recover under continued input within the
-reference recovery time. For COPY slow-target, the target limit is released
-one third of the way through the scored injection. The remaining interval
+The report records the longest observed recovery under continued input and
+whether a breach remains open when observation ends. For COPY slow-target,
+the target limit is released one third of the way through the scored injection. The remaining interval
 observes recovery. Each lifecycle cycle has an independent window.
 
 The pressure registry contains the formal thresholds for all 29 CDC cases.
 After the source reaches its tier, each input has its own breach timer. A
-sample still above the limit at or beyond the recovery allowance establishes a
-regression. A new or shorter breach still open at the final sample is
-`pending-observation`: execution can complete, and the arm/window keeps its
-pending verdict. A missing matching calibration is `awaiting-reference`.
+sample still above the limit at or beyond the historical recovery reference
+produces a regression verdict in the report and daily alerts. A repeat that
+ran to completion and passed data checks remains completed. A new or shorter
+breach still open at the final sample is `pending-observation`. A missing
+matching calibration is `awaiting-reference`.
 
 Generate limits with `python3 -B benchmarks/pressure.py reference.json`.
 Append `--followup extended-report.json` for each same-tier recovery run.
@@ -178,6 +199,12 @@ must match the rate, fixture and measurement conditions. They contribute
 recovered intervals and sampling resolution to the recovery allowance while
 preserving the formal workload identity. A terminal spike alone cannot set
 the allowance. Review the cited reports before adopting new limits.
+
+The Coverage by case table shows average confirmed target writes per second
+for snapshot and backlog cases. Each eligible repeat divides its confirmed
+target writes by its measured completion time in seconds, then the report
+averages those rates per arm. The backlog completion interval includes writes
+for the initial backlog and the incoming changes covered by that measurement.
 
 The report artifact `performance-report-<attempt>` includes `report.json` and
 `report.md`. The input and batch artifact names also carry the attempt. Versioned entries in

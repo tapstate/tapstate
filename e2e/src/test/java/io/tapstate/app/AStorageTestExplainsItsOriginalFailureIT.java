@@ -42,7 +42,8 @@ class AStorageTestExplainsItsOriginalFailureIT {
                 .withExposedPorts(27017).withEnv("MONGO_INITDB_ROOT_USERNAME", "root")
                 .withEnv("MONGO_INITDB_ROOT_PASSWORD", PASSWORD)
                 .withCopyToContainer(Transferable.of(Base64.getEncoder().encode(key), 0400), "/data/configdb/member.key")
-                .withCommand("--replSet", "diagnostic-rs", "--keyFile", "/data/configdb/member.key", "--bind_ip_all")
+                .withCommand("--replSet", "diagnostic-rs", "--keyFile", "/data/configdb/member.key", "--bind_ip_all",
+                        "--setParameter", "enableTestCommands=1")
                 .waitingFor(new WaitAllStrategy().withStrategy(Wait.forLogMessage(".*MongoDB init process complete; ready for start up.*", 1))
                         .withStrategy(Wait.forLogMessage("(?i).*waiting for connections.*", 2)).withStrategy(Wait.forListeningPort()))
                 .withStartupTimeout(Duration.ofSeconds(90))) {
@@ -67,6 +68,7 @@ class AStorageTestExplainsItsOriginalFailureIT {
                 var setup = InstallationCommand.authorize(files, new MongoProperties(), Clock.systemUTC());
                 try (var context = new SpringApplicationBuilder(Bootstrap.class).run(
                         "--spring.config.location=optional:classpath:/application.properties",
+                        "--spring.main.web-application-type=servlet",
                         "--tapstate.installation.require-credential=true", "--tapstate.installation.directory=" + files.directory(),
                         "--tapstate.control.auth.jwt-secret=storage-evidence-e2e-signing-key",
                         "--tapstate.connectors.plugins-dir=" + work.resolve("plugins"),
@@ -74,6 +76,7 @@ class AStorageTestExplainsItsOriginalFailureIT {
                         "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2",
                         "--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR")) {
                     String management = files.stage().managementUrl();
+                    assertThat(management).startsWith("http://127.0.0.1:");
                     var client = RestClient.builder().baseUrl(management).defaultHeader("Origin", management)
                             .defaultHeader(OnPremInstallation.CAPABILITY_HEADER, setup.token()).build();
                     Logger logger = (Logger) LoggerFactory.getLogger(StorageSetupService.class);
@@ -109,10 +112,37 @@ class AStorageTestExplainsItsOriginalFailureIT {
                             assertThat(response.toString()).doesNotContain(PASSWORD, REJECTED, "mongodb://");
                             assertThat(admin.getDatabase(DATABASE).listCollectionNames().into(new java.util.ArrayList<>())).isEmpty();
                         }
+                        events.list.clear();
+                        var adminDatabase = admin.getDatabase("admin");
+                        adminDatabase.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "alwaysOn")
+                                .append("data", new Document("failCommands", List.of("abortTransaction")).append("errorCode", 2)));
+                        try {
+                            var inconclusive = client.post().uri("/api/storage/test").body(Map.of(
+                                    "operationId", setup.scope().operationId(), "generation", setup.scope().generation(),
+                                    "candidate", candidate(mongo, uri(mongo, "noindex", PASSWORD, DATABASE)),
+                                    "layer", "CACHE", "acceptCacheProfile", true)).retrieve().body(Map.class);
+                            assertThat(inconclusive).doesNotContainKeys("testStamp", "expiresAt");
+                            assertThat((Map<String, Object>) inconclusive.get("cacheProfile"))
+                                    .containsEntry("status", "ROLLBACK_UNCONFIRMED").containsKey("rollback");
+                            assertThat(events.list).singleElement().satisfies(event -> {
+                                assertThat(event.getFormattedMessage()).contains("operationId=" + setup.scope().operationId(),
+                                        "causeCode=TS0470002", "step=TRANSACTIONAL_PERMISSIONS", "driver_code=13")
+                                        .doesNotContain(PASSWORD, "mongodb://");
+                                assertThat(event.getThrowableProxy()).isNull();
+                            });
+                        } finally {
+                            adminDatabase.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+                        }
                         var passed = client.post().uri("/api/storage/test").body(Map.of("operationId", setup.scope().operationId(),
-                                "generation", setup.scope().generation(), "candidate", candidate(mongo, uri(mongo, "writer", PASSWORD, DATABASE)), "layer", "CACHE"))
+                                "generation", setup.scope().generation(), "candidate", candidate(mongo, uri(mongo, "writer", PASSWORD, DATABASE)),
+                                "layer", "CACHE", "acceptCacheProfile", true))
                                 .retrieve().body(Map.class);
                         assertThat(passed).containsKey("testStamp");
+                        var profile = (Map<String, Object>) passed.get("cacheProfile");
+                        assertThat(profile.get("status")).isIn("PASSED", "SLOW");
+                        assertThat((Map<String, Object>) profile.get("ping")).containsEntry("samples", 5).containsKey("p50Ms");
+                        assertThat((Map<String, Object>) profile.get("write")).containsEntry("bsonBytes", 1024)
+                                .containsEntry("documentCount", 1).containsEntry("sample", "SYNTHETIC_BSON");
                         assertThat(admin.getDatabase(DATABASE).listCollectionNames().into(new java.util.ArrayList<>())).isEmpty();
                         assertThat(files.configurationUri()).isEmpty();
                     } finally { logger.detachAppender(events); events.stop(); logger.setLevel(previous); }

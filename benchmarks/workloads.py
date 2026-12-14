@@ -35,8 +35,15 @@ def resolve(cases, workloads, load_fields):
             "case": reference, "definition_sha256": case["definition_sha256"],
             "version": version, "load": load,
         }
-        entries.append({"case": case, "scale": "formal", "workload_version": version,
-                        "workload_sha256": catalog.digest(workload), **load})
+        entry = {"case": case, "scale": "formal", "workload_version": version,
+                 "workload_sha256": catalog.digest(workload), **load}
+        if "op_heap_limit_mib" in recipe:
+            heap = recipe["op_heap_limit_mib"]
+            if (type(heap) is not int or not 1 <= heap <= 2**31 - 1
+                    or case["phase"] != "snapshot" or case["source"] != "mongodb"):
+                raise ValueError(f"{reference}: OP heap override requires a positive MiB value and a MongoDB snapshot")
+            entry["op_heap_limit_mib"] = heap
+        entries.append(entry)
     return entries, missing
 
 

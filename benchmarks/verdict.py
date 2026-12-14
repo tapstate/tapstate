@@ -8,15 +8,16 @@ FAILED_STATUSES = {"failed", "measurement-incomplete", "invalid", "out-of-memory
 INCOMPARABLE = {"environment-mismatch", "incompatible", "zero-reference-no-absolute-rule"}
 
 
-def case_verdicts(results, baseline):
+def case_verdicts(results, baseline, *, without_completion=()):
     by_case = defaultdict(list)
     for row in results:
         by_case[row["case_id"]].append(row)
     policy = baseline.get("comparison_rules") if baseline else None
-    return {case: summarize(rows, policy) for case, rows in by_case.items()}
+    return {case: summarize(rows, policy, allow_completion=case not in without_completion)
+            for case, rows in by_case.items()}
 
 
-def summarize(rows, policy):
+def summarize(rows, policy, *, allow_completion=True):
     statuses = {row["status"] for row in rows}
     if statuses == {"completed"}:
         execution = "completed"
@@ -42,7 +43,8 @@ def summarize(rows, policy):
     for row in rows:
         for arm, comparisons in row["comparisons"].get("arms", {}).items():
             for metric, sample in comparisons.items():
-                if metric in rules:
+                if (metric in rules and sample.get("automatic_eligible", True)
+                        and (allow_completion or metric != "completion_ms")):
                     observations[arm, metric].append(sample)
     verdicts = []
     for (arm, metric), samples in sorted(observations.items()):

@@ -8,6 +8,14 @@ public interface PipelineDraftStore {
 
     Optional<PipelineDraft> get(String pipelineId);
 
+    /** Metadata-only point lookup; adapters should avoid reading or decrypting graph and Wizard payloads. */
+    default Optional<PipelineDraftSummary> findSummary(String pipelineId) {
+        return get(pipelineId).map(PipelineDraftStore::summary);
+    }
+
+    /** A durable deletion at this revision. An absent draft alone cannot authorize cleanup. */
+    default Optional<Long> deletedRevision(String pipelineId) { return Optional.empty(); }
+
     /**
      * A point observation of the shared draft/artifact ID namespace in this store's scope.
      * Empty means the store does not implement the combined observation, not that the ID is free.
@@ -15,6 +23,24 @@ public interface PipelineDraftStore {
      */
     default Optional<Boolean> idOccupied(String pipelineId) {
         return Optional.empty();
+    }
+
+    /** Subscribe before replaying saved revisions so an edit committed during recovery is also delivered. */
+    default RevisionFeed watchRevisions() {
+        throw new UnsupportedOperationException("draft revision notifications unavailable");
+    }
+
+    /** Source edits, including deletion, can invalidate a saved model before another discovery. */
+    default SchemaStore.PublicationFeed watchSourceDefinitions() {
+        throw new UnsupportedOperationException("source definition notifications unavailable");
+    }
+
+    interface RevisionFeed extends AutoCloseable {
+        /** Revision can be absent for a change that requires rereading the current draft. */
+        record Notice(String pipelineId, Long revision, boolean deleted) {}
+        /** One bounded page. Duplicate notices are possible, including across a restart. */
+        List<Notice> poll();
+        @Override void close();
     }
 
     List<PipelineDraft> list();
@@ -46,6 +72,14 @@ public interface PipelineDraftStore {
     }
 
     PipelineDraftMutation create(PipelineDraft draft);
+
+    record Created(PipelineDraftMutation mutation, PipelineDraft draft) {}
+
+    /** Commits a new draft and returns the stored representation, including any tombstone-incremented revision. */
+    default Created createWithDraft(PipelineDraft draft) {
+        PipelineDraftMutation mutation = create(draft);
+        return new Created(mutation, mutation == PipelineDraftMutation.CREATED ? draft : null);
+    }
 
     PipelineDraftMutation replace(String pipelineId, long expectedRevision, PipelineDraft replacement);
 

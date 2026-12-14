@@ -2,7 +2,19 @@ package io.tapstate.app;
 
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.MongoConfigurationBootstrap;
+import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import io.tapstate.core.alerting.AlarmKey;
+import io.tapstate.core.alerting.AlertChannelPolicy.Deployment;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.spi.store.StorageBinding;
+import io.tapstate.spi.store.StorageSetupScope;
 import io.tapstate.testsupport.RequiresDocker;
+import java.time.Duration;
+import java.util.Map;
+import java.util.UUID;
+import org.bson.Document;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.MongoDBContainer;
@@ -142,6 +154,63 @@ class MigrateCommandIT {
         var replay = run("migrate", flag, uriArgument(database));
         assertThat(replay.exitCode()).as(replay.err()).isZero();
         assertThat(replay.out()).contains("requires no update");
+    }
+
+    @Test
+    void validationAlertMaintenanceUsesTheRetainedCloudInstallation() {
+        String database = "migrate_validation_alerts_config";
+        String cacheDatabase = "migrate_validation_alerts_cache";
+        String cluster = "validation-alerts-cluster";
+        var setup = new StorageSetupScope(cluster, "cloud-" + cluster, "initial", 1);
+        drop(database);
+        drop(cacheDatabase);
+        var settings = new MongoConnectionSettings(uri(database), null, Duration.ofSeconds(10));
+        var cacheTarget = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, uri(cacheDatabase), cacheDatabase, null);
+        var rules = client().getDatabase(database).getCollection("alert_rules");
+        var markers = client().getDatabase(database).getCollection("schema_migrations");
+        var key = new Document("_id", "config");
+        try (var configuration = MongoConfigurationBootstrap.prepareWithAlerts(settings, cluster, setup.installationId(),
+                setup.operationId(), setup.generation(), new AlarmKey.Scope("original-org", cluster), Deployment.CLOUD_MANAGED);
+                var cache = MongoCacheDomain.connect(cacheTarget, Duration.ofSeconds(5), "migrate-validation-alerts")) {
+            var binding = configuration.bindings().commitWithFirstCache(setup, StorageBinding.Mode.CLOUD, cacheTarget,
+                    new SourceResource("atlas-store", null, "mongodb-atlas", Map.of("uri", "mongodb://source.invalid/target"),
+                            null, null, null, null));
+            cache.prepareFirstAuth(binding.firstCreation().orElseThrow());
+            configuration.prepareInitialValidationSchema(binding.preparation(), cache, () -> {});
+            configuration.bindings().complete(setup);
+        }
+        // The old pipeline default can already have been retired and collected.
+        rules.deleteMany(new Document("body.typeId",
+                new Document("$in", List.of("pipeline.failed", "validation.failed", "cluster.engine-unavailable"))));
+        var oldRules = rules.find().into(new ArrayList<>());
+        var original = markers.find(key).first();
+
+        var status = validationAlerts(database, cluster, "--validation-alerts-status");
+        assertThat(status.exitCode).as(status.err).isZero();
+        assertThat(status.out).contains("NOT PREPARED");
+        var invalid = validationAlerts(database, cluster, "--prepare-validation-alerts=not-a-uuid");
+        assertThat(invalid.exitCode).isOne();
+        assertThat(markers.find(key).first()).isEqualTo(original);
+        assertThat(rules.find()).containsExactlyInAnyOrderElementsOf(oldRules);
+
+        String operation = UUID.randomUUID().toString();
+        var prepared = validationAlerts(database, cluster, "--prepare-validation-alerts=" + operation);
+        assertThat(prepared.exitCode).as(prepared.err).isZero();
+        assertThat(prepared.out).contains("READY", operation);
+        assertThat(rules.countDocuments()).isEqualTo(oldRules.size() + 2);
+        assertThat(rules.find(new Document("_id.authorityId", "original-org")).into(new ArrayList<>())).hasSize(oldRules.size() + 2);
+        var ready = markers.find(key).first();
+        var readback = validationAlerts(database, cluster, "--validation-alerts-status");
+        assertThat(readback.out).contains("READY", operation);
+        assertThat(validationAlerts(database, cluster, "--prepare-validation-alerts=" + UUID.randomUUID()).exitCode).isOne();
+        assertThat(markers.find(key).first()).isEqualTo(ready);
+        assertThat(rules.countDocuments()).isEqualTo(oldRules.size() + 2);
+    }
+
+    private static Output validationAlerts(String database, String cluster, String flag) {
+        return run("migrate", flag, "--tapstate.cloud.base-url=https://cloud.example",
+                "--tapstate.cloud.token=isolated-fixture", "--tapstate.cloud.cluster-id=" + cluster,
+                "--tapstate.cloud.atlas-uri=" + uri(database));
     }
 
     // ---- fixtures ----

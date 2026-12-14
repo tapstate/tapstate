@@ -14,14 +14,13 @@ import io.tapstate.spi.sink.TargetKeyConstraints;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
-/** Orders moves before the first row-key fan-out of a direct copy. All CDC for a physical table enters in FIFO order. */
+/** Orders moves before row-key fan-out, with one dispatcher receiving all CDC for a physical table. */
 final class SinkLaneRouter extends AbstractProcessor implements Staged {
     private StageTimer timer = StageTimer.none(Stage.SINK);
     private static final int MAX_HELD = 32;
@@ -37,22 +36,33 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
     }
 
     private final Set<String> spread;
-    private final Map<String, SinkLaneClaims> claims = new HashMap<>();
+    private final Map<String, SinkLaneClaims> claims;
     private final List<SinkLaneClaims.Row> waiting = new ArrayList<>();
     private final List<Pending> active = new ArrayList<>();
+    // Active moves and queued rows both block later claims, including transitive conflicts.
+    private final Set<SinkLaneClaims.Key> blocked = new HashSet<>();
+    private final Set<String> pendingTables = new HashSet<>();
+    private final Set<String> orderedTables = new HashSet<>();
     private final ArrayDeque<Output> outbound = new ArrayDeque<>();
     private final LevelBounds bounds;
     private SinkLaneAcks replies;
+    private PriorSinkWrites ordinary;
+    // A confirmed move drained all preceding owners of its exact unique tuples. Keep only the
+    // most recent proof, and expire it quickly when ordinary traffic resumes.
+    private Set<SinkLaneClaims.Key> confirmedKeys = Set.of();
+    private int ordinarySinceConfirmation;
     private boolean retryBound;
     private boolean boundsChanged;
 
     SinkLaneRouter(String node, Map<String, SinkTarget> targets, Map<String, TargetKeyConstraints> evidence,
             ChainAxes axes, Map<Integer, List<String>> chains) {
+        this(node, targets, evidence, axes, chains, Set.of());
+    }
+
+    SinkLaneRouter(String node, Map<String, SinkTarget> targets, Map<String, TargetKeyConstraints> evidence,
+            ChainAxes axes, Map<Integer, List<String>> chains, Set<String> assembledStreams) {
         spread = SinkRouter.spreadStreamsOf(targets);
-        targets.forEach((stream, target) -> {
-            if (target.keyed()) claims.put(stream, new SinkLaneClaims(node, target,
-                    evidence.getOrDefault(stream, TargetKeyConstraints.unknown())));
-        });
+        claims = SinkLaneClaims.prepare(node, targets, evidence, assembledStreams);
         bounds = axes == null ? null : new LevelBounds(chains, axes, this::lowestHeld);
     }
 
@@ -65,6 +75,7 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
 
     void openReplies(HazelcastInstance member) {
         replies = new SinkLaneAcks(member);
+        ordinary = new PriorSinkWrites(member.getPartitionService());
     }
 
     @Override public void process(int ordinal, Inbox inbox) {
@@ -82,29 +93,47 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
 
     @Override protected boolean tryProcess(int ordinal, Object item) {
         if (!pump()) return false;
+        if (bounds != null && item instanceof SettledPositions) {
+            // The writers can use this position only when the bound reaches it. Keep the bound below
+            // pending moves while allowing later, unrelated rows to reach their writers.
+            return send(SinkRouter.BY_KEY, item);
+        }
         if (!(item instanceof Envelope row) || row.op() == Op.DDL || row.op() == Op.READ) {
             if (!active.isEmpty() || !waiting.isEmpty()) return false;
+            confirmedKeys = Set.of();
             int edge = item instanceof Envelope e && e.op() == Op.READ && spread.contains(e.src())
                     ? SinkRouter.SPREAD : SinkRouter.BY_KEY;
             return send(edge, item);
         }
         var domain = claims.get(row.src());
-        if (domain == null) return send(SinkRouter.BY_KEY, row);
+        if (domain == null) {
+            confirmedKeys = Set.of();
+            return send(SinkRouter.BY_KEY, row);
+        }
         boolean reserve = domain.requiresReservation(row);
         // Key-stable updates remain plain rows on their usual writer edge.
-        if (!reserve && !hasPending(row.src())) return send(SinkRouter.BY_KEY, row);
+        if (!reserve && !pendingTables.contains(domain.table())) {
+            rememberOrdinary(domain, row);
+            return send(SinkRouter.BY_KEY, row);
+        }
         if (active.size() + waiting.size() >= MAX_HELD) return false;
-        waiting.add(domain.describe(row, reserve));
-        pump();
+        var candidate = domain.describe(row, reserve);
+        if (!dispatch(candidate)) waiting.add(candidate);
+        flush();
         return true;
     }
 
-    // Each coordinated stream is the only direct source for its physical target.
-    private boolean hasPending(String stream) {
-        if (active.isEmpty() && waiting.isEmpty()) return false;
-        for (var move : active) if (move.row.event().src().equals(stream)) return true;
-        for (var row : waiting) if (row.event().src().equals(stream)) return true;
-        return false;
+    private void rememberOrdinary(SinkLaneClaims domain, Envelope row) {
+        domain.rememberOrdinary(row, ordinary);
+        if (confirmedKeys.isEmpty()) return;
+        if (++ordinarySinceConfirmation >= MAX_HELD || confirmedKeys.stream().anyMatch(key ->
+                key.table().equals(domain.table()) && (key.mayMatch(row.before()) || key.mayMatch(row.after())))) {
+            confirmedKeys = Set.of();
+        }
+    }
+
+    private boolean reusableMove(SinkLaneClaims.Row row) {
+        return row.event().op() == Op.UPDATE && !row.tableOrdered();
     }
 
     private boolean send(int edge, Object item) {
@@ -124,58 +153,78 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
     private boolean pump() {
         if (retryBound && !bounds.release(this::emitBound)) return false;
         if (!flush()) return false;
-        if (active.isEmpty() && waiting.isEmpty()) return true;
-        Set<SinkLaneClaims.Key> blocked = new HashSet<>();
-        Set<String> pendingStreams = new HashSet<>();
-        Set<String> orderedStreams = new HashSet<>();
+        if (active.isEmpty()) return true;
+        boolean released = false;
         for (var it = active.iterator(); it.hasNext();) {
             var move = it.next();
             if (move.applied != null && replies.take(move.applied)) {
+                confirmedKeys = reusableMove(move.row) ? move.row.keys() : Set.of();
+                ordinarySinceConfirmation = 0;
                 it.remove();
+                released = true;
                 boundsChanged = true;
                 continue;
             }
             if (System.nanoTime() - move.started >= ACK_TIMEOUT) throw SinkLaneAcks.unconfirmed();
-            blocked.addAll(move.row.keys());
-            holdStream(move.row, pendingStreams, orderedStreams);
-            move.fences.removeIf(replies::take);
-            if (move.fences.isEmpty() && move.applied == null) {
+            if (move.applied != null) continue;
+            move.fences.removeIf(ticket -> {
+                if (!replies.take(ticket)) return false;
+                ordinary.confirmed(ticket);
+                return true;
+            });
+            if (move.fences.isEmpty()) {
                 move.applied = replies.reserve();
                 enqueue(new SinkLaneCommand.Move(move.row.destination(), move.row.event(), move.applied));
             }
         }
-        for (var it = waiting.iterator(); it.hasNext();) {
-            var row = it.next();
-            String stream = row.event().src();
-            if (orderedStreams.contains(stream) || (row.tableOrdered() && pendingStreams.contains(stream))
-                    || !Collections.disjoint(blocked, row.keys())) {
-                blocked.addAll(row.keys());
-                holdStream(row, pendingStreams, orderedStreams);
-                continue;
-            }
-            it.remove();
-            if (row.reserved()) {
-                var move = new Pending(row);
-                active.add(move);
-                blocked.addAll(row.keys());
-                holdStream(row, pendingStreams, orderedStreams);
-                for (var lane : row.fences()) {
-                    var ticket = replies.reserve();
-                    move.fences.add(ticket);
-                    enqueue(new SinkLaneCommand.Fence(lane, ticket));
-                }
-            } else {
-                enqueue(row.event());
-                boundsChanged = true;
-            }
-        }
+        // A fence only advances its own move. Other rows stay blocked until that move commits.
+        if (released) reconsiderWaiting();
         return flush();
     }
 
-    private static void holdStream(SinkLaneClaims.Row row, Set<String> pending, Set<String> ordered) {
-        String stream = row.event().src();
-        pending.add(stream);
-        if (row.tableOrdered()) ordered.add(stream);
+    // Only a completed move can release claims. Between completions, check just the new row.
+    private void reconsiderWaiting() {
+        blocked.clear();
+        pendingTables.clear();
+        orderedTables.clear();
+        for (var move : active) hold(move.row);
+        waiting.removeIf(this::dispatch);
+    }
+
+    private boolean dispatch(SinkLaneClaims.Row row) {
+        String table = row.table();
+        if (orderedTables.contains(table) || (row.tableOrdered() && pendingTables.contains(table))
+                || !Collections.disjoint(blocked, row.keys())) {
+            hold(row);
+            return false;
+        }
+        if (!row.reserved()) {
+            rememberOrdinary(claims.get(row.event().src()), row.event());
+            enqueue(row.event());
+            boundsChanged = true;
+            return true;
+        }
+        var move = new Pending(row);
+        active.add(move);
+        hold(row);
+        if (reusableMove(row) && !confirmedKeys.isEmpty() && confirmedKeys.equals(row.keys())) {
+            move.applied = replies.reserve();
+            enqueue(new SinkLaneCommand.Move(row.destination(), row.event(), move.applied));
+            return true;
+        }
+        for (var lane : ordinary.fences(row)) {
+            var ticket = replies.reserve();
+            move.fences.add(ticket);
+            ordinary.sent(lane, ticket);
+            enqueue(new SinkLaneCommand.Fence(lane, ticket));
+        }
+        return true;
+    }
+
+    private void hold(SinkLaneClaims.Row row) {
+        blocked.addAll(row.keys());
+        pendingTables.add(row.table());
+        if (row.tableOrdered()) orderedTables.add(row.table());
     }
 
     private void enqueue(Object item) {

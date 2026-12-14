@@ -383,7 +383,7 @@ class SinkProcessorTest {
         var replies = new ArrayList<SinkLaneAcks.Ticket>();
         var processor = init(new SinkProcessor(
                 receiptWriter(new WriteResult(1, 0)), ack, new ContiguousPrefix(), 1, 1)
-                .withLaneCoordination().withLaneAcknowledgments(replies::add));
+                .withLaneCoordination().withLaneAcknowledgments(replies::addAll));
         var ticket = new SinkLaneAcks.Ticket(UUID.randomUUID(), UUID.randomUUID(), 1);
         var inbox = new TestInbox();
         inbox.addAll(List.of(at("orders", "p1"), new SinkLaneCommand.Fence("orders", ticket)));

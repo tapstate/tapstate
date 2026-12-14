@@ -108,7 +108,8 @@ class OrdinaryResumeMetricsIT {
             control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
             files.seed(sourceAddress, TABLE, SeedRows.generated(3));
             control.apply(Map.of(
-                    "source.tap.yml", Workspaces.cdcSourceYaml(SOURCE, source, List.of(TABLE), Map.of()),
+                    "source.tap.yml", Workspaces.cdcSourceYaml(SOURCE, source, List.of(TABLE),
+                            Map.of("start_after_existing_rows", "true")),
                     "target.tap.yml", Workspaces.targetYaml(TARGET, target,
                             Map.of("write_witness", writes.directory().toString())),
                     "pipeline.tap.yml", Workspaces.pipelineYaml(PIPELINE, SOURCE, TARGET, List.of(TABLE))));
@@ -119,12 +120,19 @@ class OrdinaryResumeMetricsIT {
                             && control.snapshotTables(PIPELINE).get(TABLE).landed(),
                     () -> "snapshot=" + control.snapshotTables(PIPELINE));
             var first = awaitLedger(control, writes, 0, 0, null);
+            var readSeries = outboundSeries("read");
+            var insertSeries = outboundSeries("insert");
+            assertThat(first.series()).as("outbound series before any CDC writes").containsOnlyKeys(readSeries);
+            var snapshot = first.series().get(readSeries);
+            assertThat(snapshot.records()).as("confirmed snapshot writes").isEqualTo(3L);
+
             var member = Hazelcast.getAllHazelcastInstances().stream()
                     .filter(candidate -> !existingMembers.contains(candidate) && candidate.getJet().getJob(PIPELINE) != null)
                     .findFirst().orElseThrow();
             var job = member.getJet().getJob(PIPELINE);
             long generation = control.executionGenerationOf(PIPELINE).orElseThrow();
             var reading = first;
+            Instant insertStart = null;
             for (int round = 1; round <= 2; round++) {
                 long before = writes.rows().size();
                 control.lifecycle(PIPELINE, LifecycleVerb.PAUSE);
@@ -138,7 +146,17 @@ class OrdinaryResumeMetricsIT {
                 reading = awaitLedger(control, writes, before, 0, reading.observedAt());
                 System.out.printf("Ordinary resume round %d: target ledger=%d, observation=%s%n",
                         round, writes.rows().size(), reading);
-                assertThat(reading.starts()).isEqualTo(first.starts());
+                assertThat(reading.series()).containsOnlyKeys(readSeries, insertSeries)
+                        .containsEntry(readSeries, snapshot);
+                var inserts = reading.series().get(insertSeries);
+                assertThat(inserts.records()).as("confirmed CDC inserts after resume %d", round).isEqualTo(round);
+                if (round == 1) {
+                    insertStart = inserts.start();
+                    assertThat(insertStart).as("start of the first CDC insert series").isAfter(snapshot.start());
+                } else {
+                    assertThat(inserts.start()).as("CDC insert series start after the second resume")
+                            .isEqualTo(insertStart);
+                }
                 assertThat(control.executionGenerationOf(PIPELINE)).contains(generation);
             }
 
@@ -150,10 +168,17 @@ class OrdinaryResumeMetricsIT {
                     () -> nativeOutputWindow(job).filter(window -> !window.equals(previous)));
             files.cdc(sourceAddress, TABLE, CdcOp.INSERT, 1);
             var restarted = awaitLedger(control, writes, beforeRestart, beforeRestart, previousReading.observedAt());
-            assertThat(restarted.starts()).isNotEmpty().doesNotContainAnyElementsOf(first.starts());
+            assertThat(restarted.series()).containsOnlyKeys(insertSeries);
+            assertThat(restarted.series().get(insertSeries).records()).isEqualTo(1L);
+            assertThat(restarted.starts()).doesNotContainAnyElementsOf(previousReading.starts());
             assertThat(control.executionGenerationOf(PIPELINE)).contains(generation);
             assertThat(files.count(targetAddress, TABLE)).isEqualTo(6L);
         }
+    }
+
+    private static Map<String, String> outboundSeries(String operation) {
+        return Map.of("direction", "out", "op", operation, "tapstate.pipeline.id", PIPELINE,
+                "tapstate.table.id", TABLE);
     }
 
     private static Optional<String> nativeOutputWindow(Job job) {
@@ -187,15 +212,26 @@ class OrdinaryResumeMetricsIT {
                 .filter(point -> "out".equals(((Map<?, ?>) point.get("attributes")).get("direction")))
                 .toList();
         if (points.isEmpty()) return Optional.empty();
-        long records = points.stream().mapToLong(point -> ((Number) point.get("value")).longValue()).sum();
-        var starts = points.stream().map(point -> Instant.parse((String) point.get("startTime")))
-                .collect(Collectors.toUnmodifiableSet());
+        Map<Map<?, ?>, Counter> series = points.stream().collect(Collectors.toUnmodifiableMap(
+                point -> Map.copyOf((Map<?, ?>) point.get("attributes")),
+                point -> new Counter(((Number) point.get("value")).longValue(),
+                        Instant.parse((String) point.get("startTime")))));
         var observedAt = points.stream().map(point -> Instant.parse((String) point.get("observedAt")))
                 .max(Instant::compareTo).orElseThrow();
-        return Optional.of(new Output(records, starts, observedAt));
+        return Optional.of(new Output(series, observedAt));
     }
 
-    private record Output(long records, Set<Instant> starts, Instant observedAt) {}
+    private record Counter(long records, Instant start) {}
+
+    private record Output(Map<Map<?, ?>, Counter> series, Instant observedAt) {
+        long records() {
+            return series.values().stream().mapToLong(Counter::records).sum();
+        }
+
+        Set<Instant> starts() {
+            return series.values().stream().map(Counter::start).collect(Collectors.toUnmodifiableSet());
+        }
+    }
 
     private static PipelineIntentScope scope(PreparedNativeStore storage) {
         try (var configuration = MongoConfigurationDomain.openExisting(

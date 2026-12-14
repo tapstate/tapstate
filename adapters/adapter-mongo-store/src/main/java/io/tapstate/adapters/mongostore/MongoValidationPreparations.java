@@ -161,7 +161,7 @@ final class MongoValidationPreparations {
         void requireStart(io.tapstate.spi.store.ValidationReportAdmission.Start start, boolean closed) {
             requireStart(start, closed, false);
         }
-        void requireBornStart(io.tapstate.spi.store.ValidationReportAdmission.Start start) { requireStart(start, false, true); }
+        boolean requireBornStart(io.tapstate.spi.store.ValidationReportAdmission.Start start) { return requireStart(start, false, true); }
         boolean currentResources(ClientSession session, io.tapstate.core.validation.ValidationTaskSpec spec) {
             if (!pipelineId().equals(spec.pipelineId())) throw fenced();
             return MongoValidationAdmissionStore.matchingResources(owner().artifacts.versionsInTransaction(session, spec.dependencyHashes().keySet()), spec);
@@ -172,11 +172,19 @@ final class MongoValidationPreparations {
             var owner = owner(); var store = new MongoValidationAdmissionStore(owner.client, owner.database, owner.clusterId, owner.active, this);
             return store.transaction(session -> store.savedDelayInTransaction(session, start, change.schedulingRevision(), change.commandId(), change.firstCheckDelayMillis()));
         }
-        void requireRunSnapshot(io.tapstate.spi.store.ValidationReportAdmission.Start start, io.tapstate.core.validation.ValidationRunSpec snapshot) {
+        boolean requireRunSnapshot(io.tapstate.spi.store.ValidationReportAdmission.Start start, io.tapstate.core.validation.ValidationRunSpec snapshot) {
             if (start == null || !pipelineId().equals(start.task().pipelineId()) || !owner().clusterId.equals(start.task().clusterId())) throw fenced();
             var owner = owner(); var store = new MongoValidationAdmissionStore(owner.client, owner.database, owner.clusterId, owner.active, this);
-            store.transaction(session -> { store.requireRunSnapshotInTransaction(session, start, snapshot); return null; });
+            return store.transaction(session -> store.requireRunSnapshotInTransaction(session, start, snapshot));
         }
+        void settleSuccessHandoff(io.tapstate.spi.store.ValidationReportAdmission.Start original, CacheBusinessScope scope,
+                MongoValidationControlStore.HandoffEvidence evidence) {
+            var owner = owner();
+            var store = new MongoValidationAdmissionStore(owner.client, owner.database, owner.clusterId, owner.active, this);
+            store.transaction(session -> new MongoValidationSuccessHandoffStore(owner.database, owner.clusterId)
+                    .settle(session, original, scope, evidence));
+        }
+
         boolean closedWithoutReport(io.tapstate.spi.store.ValidationReportAdmission.Start start){
             if(start==null||!pipelineId().equals(start.task().pipelineId())||!owner().clusterId.equals(start.task().clusterId()))throw fenced();
             var owner=owner();var store=new MongoValidationAdmissionStore(owner.client,owner.database,owner.clusterId,owner.active,this);
@@ -186,19 +194,16 @@ final class MongoValidationPreparations {
                         .projection(new Document("_id",1)).first()==null;
             });
         }
-        private void requireStart(io.tapstate.spi.store.ValidationReportAdmission.Start start, boolean closed, boolean born) {
+        private boolean requireStart(io.tapstate.spi.store.ValidationReportAdmission.Start start, boolean closed, boolean born) {
             if (start == null || !pipelineId().equals(start.task().pipelineId()) || !owner().clusterId.equals(start.task().clusterId())) throw fenced();
             var owner = owner();
             var store = new MongoValidationAdmissionStore(owner.client, owner.database, owner.clusterId, owner.active, this);
-            if (born && manualCount()) {
-                store.requireCountStartSnapshot(start);
-                return;
-            }
-            store.transaction(session -> {
+            if (born && manualCount()) return store.requireCountStartSnapshot(start);
+            return store.transaction(session -> {
                 if (!closed) requireCountStartOwner(session, start.run().owner());
-                if (born) store.requireBornInTransaction(session, start);
-                else store.requireOriginalInTransaction(session, start, closed);
-                return null;
+                if (born) return store.requireBornInTransaction(session, start);
+                store.requireOriginalInTransaction(session, start, closed);
+                return false;
             });
         }
     }
@@ -208,6 +213,43 @@ final class MongoValidationPreparations {
     MongoValidationPreparations guardedBy(Runnable local) {
         Objects.requireNonNull(local);
         return new MongoValidationPreparations(client, database, clusterId, bindings, artifacts, () -> { active.run(); local.run(); });
+    }
+
+    /** Collapses unissued validation retirement (no subject and no unfinished tasks) into one CONFIG transaction. */
+    boolean tryFastRetireUnissued(io.tapstate.spi.store.PipelineRetirementPreparation original) {
+        MongoPipelineRetirements.requireOriginalActive(original);
+        if (!MongoPipelineRetirements.belongsTo(original, client, database, clusterId)) return false;
+        return StoreIo.call(() -> {
+            active.run();
+            try (var session = client.startSession()) {
+                return session.withTransaction(() -> fastRetireUnissuedInTransaction(session, original), TRANSACTION);
+            }
+        });
+    }
+
+    private boolean fastRetireUnissuedInTransaction(ClientSession session,
+            io.tapstate.spi.store.PipelineRetirementPreparation original) {
+        active.run();
+        var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database)
+                .find(session, new Document("_id", "config")).first();
+        if (!MongoValidationSchema.configurationDeclaresValidation(schema)) {
+            return false;
+        }
+        var row = MongoPipelineRetirements.requireOriginalPendingInTransaction(session, original);
+        String pipeline = original.request().scope().pipelineId();
+        if (pipeline == null || pipeline.isBlank() || pipeline.length() > 512) throw fenced();
+        var marker = MongoValidationSchema.readyConfiguration(schema);
+        if (!clusterId.equals(MongoValidationSchema.scope(marker).clusterId())) throw unreadable();
+        var current = state(row, pipeline);
+        if (current.closingOperationId() == null) throw fenced();
+        boolean hasUnfinished = SystemCollections.VALIDATION_TASKS.on(database)
+                .find(session, unfinishedReports(clusterId, pipeline)).limit(1).first() != null;
+        if (current.phase() == Phase.CLOSED) return !hasUnfinished;
+        if (current.subject() != null || hasUnfinished) return false;
+        var next = current.change(Phase.CLOSED, null, current.closingOperationId(), current.previous());
+        replace(session, row, next);
+        active.run();
+        return true;
     }
 
     Closing forRetirement(io.tapstate.spi.store.PipelineRetirementPreparation original) {
@@ -243,9 +285,14 @@ final class MongoValidationPreparations {
 
     static void beginRetirement(com.mongodb.client.ClientSession session, MongoDatabase database, String cluster,
             io.tapstate.spi.store.PipelineRetirementRequest original, UUID closingOperation) {
+        beginRetirement(session, database, cluster, original, closingOperation, null);
+    }
+
+    static void beginRetirement(com.mongodb.client.ClientSession session, MongoDatabase database, String cluster,
+            io.tapstate.spi.store.PipelineRetirementRequest original, UUID closingOperation, Document existingRow) {
         if (!validationEnabled(session, database, cluster)) return;
         var rows = SystemCollections.OPERATOR_GENERATIONS.on(database);
-        var row = rows.find(session, new Document("_id", original.scope().pipelineId())).first();
+        var row = existingRow != null ? existingRow : rows.find(session, new Document("_id", original.scope().pipelineId())).first();
         if (row == null || !(row.get("validationPreparation") instanceof Document value)) throw unreadable();
         var held = decode(value, cluster, original.scope().pipelineId());
         if (held.phase() == Phase.CLOSED) return;
@@ -257,8 +304,14 @@ final class MongoValidationPreparations {
     }
 
     static void requireRetired(com.mongodb.client.ClientSession session, MongoDatabase database, String cluster, String pipeline) {
+        requireRetired(session, database, cluster, pipeline, null);
+    }
+
+    static void requireRetired(com.mongodb.client.ClientSession session, MongoDatabase database, String cluster, String pipeline,
+            Document existingRow) {
         if (!validationEnabled(session, database, cluster)) return;
-        var row = SystemCollections.OPERATOR_GENERATIONS.on(database).find(session, new Document("_id", pipeline)).first();
+        var row = existingRow != null ? existingRow
+                : SystemCollections.OPERATOR_GENERATIONS.on(database).find(session, new Document("_id", pipeline)).first();
         if (row == null || !(row.get("validationPreparation") instanceof Document value) || decode(value, cluster, pipeline).phase() != Phase.CLOSED) throw fenced();
         if (SystemCollections.VALIDATION_TASKS.on(database).find(session, unfinishedReports(cluster, pipeline)).limit(1).first() != null) throw fenced();
     }

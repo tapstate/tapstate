@@ -1027,6 +1027,30 @@ class PipelineAlertRuntimeTest {
             assertThat(head.episode().value().endReason()).isEqualTo(AlertSnapshot.EndReason.RECOVERED);
         }finally{release.countDown();}
     }
+    @Test void cacheRttReportsWhetherTheSharedQueueAdmittedTheSample() throws Exception {
+        var entered = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        Runnable block = () -> {
+            entered.countDown();
+            try { assertThat(release.await(5, TimeUnit.SECONDS)).isTrue(); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+        };
+        try (var runtime = runtime()) {
+            runtime.tick(); drained(runtime);
+            resource(runtime, "a", T, false, block); resource(runtime, "b", T, false, block);
+            assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+            for (int i = 0; i < 62; i++) resource(runtime, "a", T, false, () -> {});
+            assertThat(runtime.health().queuedInputs()).isEqualTo(64);
+            var cache = new AlarmKey.Resource("cluster-storage", "cache", "binding");
+            var sample = new AlertInput.CacheLatency(T, "node", 5, 12_000_000L, true);
+            assertThat(runtime.cacheRttInput(cache, () -> {}, sample)).isFalse();
+            release.countDown(); drained(runtime);
+            assertThat(runtime.cacheRttInput(cache, () -> {}, sample)).isTrue();
+        } finally {
+            release.countDown();
+        }
+    }
+
     @Test void aRefusedResourceTickCanBeRetriedAfterTheSharedQueueDrains() throws Exception {
         useResourceRule();var entered=new CountDownLatch(2);var release=new CountDownLatch(1);
         Runnable block=()->{entered.countDown();try{assertThat(release.await(5,TimeUnit.SECONDS)).isTrue();}catch(InterruptedException e){Thread.currentThread().interrupt();}};

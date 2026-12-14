@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import io.tapstate.adapters.pdk.ConnectorNoteOrigin;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
+import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.adapters.pdk.LocalConnectorArtifacts;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.PipelineNode;
@@ -119,6 +120,61 @@ final class PipelineConnectorExecutions {
         if (!(connectors instanceof LocalConnectorArtifacts)) return Selection.EMPTY;
         return store(guard).load(scope).map(value -> new Selection(value.effectiveIntentRevision(),
                 value.effective(), List.of())).orElse(Selection.EMPTY);
+    }
+
+    record StoppedArtifacts(Map<String, ConnectorRef> sources, Map<String, ConnectorRef> targets, Runnable requireCurrent) {
+        ConnectorRef source(String binding) {
+            var ref = sources.get(binding);
+            if (ref == null) throw noteScopeUnavailable();
+            return ref;
+        }
+
+        ConnectorRef target(String node) {
+            var ref = targets.get(node);
+            if (ref == null) throw noteScopeUnavailable();
+            return ref;
+        }
+    }
+
+    /** Pin each inspection to the effective run, including different versions of one connector on different nodes. */
+    StoppedArtifacts stopped(ExecutionFence fence, List<Node> nodes, Map<String, String> sharedChains, Runnable guard) {
+        var scope = fence.scope();
+        var selection = effective(scope, guard);
+        var fixed = notes.guardedBy(guard);
+        var sources = new LinkedHashMap<String, ConnectorRef>();
+        var targets = new LinkedHashMap<String, ConnectorRef>();
+        var origins = new LinkedHashMap<RequiredNoteScope, RequiredNoteOrigin>();
+        for (var node : nodes) {
+            var binding = selection.binding(node.id(), node.purpose());
+            boolean capture = node.purpose() == PipelineNode.Purpose.CAPTURE;
+            String chain = capture ? sharedChains.get(node.id()) : null;
+            if ((chain != null) != (node.canonicalSharedChain() != null)
+                    || binding == null && !selection.current().isEmpty()
+                    || binding != null && (!binding.connectorId().equals(node.connectorId())
+                            || !java.util.Objects.equals(chain, binding.chainId()))) throw fenced();
+            var owner = chain == null ? node.privateOwner(scope) : chainOwner(scope, chain);
+            var token = fixed.open(binding == null ? owner : binding.notes().owner());
+            if (binding != null && !token.equals(binding.notes())) throw noteScopeUnavailable();
+            if (chain == null && !ConfiguredSinkRun.privateOwnerMatches(token.owner(), fence,
+                    new PipelineNode(scope.pipelineId(), node.id()), node.purpose())) throw noteScopeUnavailable();
+            if (chain != null && !token.owner().equals(owner)) throw noteScopeUnavailable();
+            var origin = fixed.origin(token);
+            String hash = binding == null ? origin.artifactHash() : binding.sha256();
+            if (!ConnectorNoteOrigin.matches(origin, node.connectorId(), hash, node.settings(), node.nodeConfig())) {
+                throw new TapstateException(IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
+            }
+            // Exact local resolution only. A stopped inspection must not install an artifact or mark it ready.
+            var ref = connectors.resolve(node.connectorId(), hash);
+            if (!hash.equals(ref.contentHash()) || (capture ? sources : targets).put(node.id(), ref) != null) throw fenced();
+            origins.put(token, origin);
+        }
+        return new StoppedArtifacts(Map.copyOf(sources), Map.copyOf(targets), () -> {
+            guard.run();
+            if (!selection.equals(effective(scope, guard))) throw fenced();
+            origins.forEach((token, origin) -> {
+                if (!origin.equals(fixed.origin(token))) throw noteScopeUnavailable();
+            });
+        });
     }
 
     Binding recoveryBinding(PipelineIntentScope scope, Node source, String sourceHash, String pipelineHash, Runnable guard) {

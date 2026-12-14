@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import io.tapstate.adapters.pdk.ConnectorNoteOrigin;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
+import io.tapstate.adapters.mongostore.MongoTargetCatalogProbe;
 import io.tapstate.adapters.pdk.ConnectorNoteScopes;
 import io.tapstate.adapters.pdk.PdkSinkPort;
 import io.tapstate.adapters.pdk.TargetIdentityPlan;
@@ -104,6 +105,7 @@ record ConfiguredSinkRun(ExecutionFence original,PipelineNode node,PipelineNode.
         var claim=new WorkloadClaimFence(new WorkloadClaimKey(original.scope().clusterId(),WorkloadClaimType.PIPELINE_ACTUATION,original.pipelineId()),
                 new WorkloadOwner(original.ownerNodeId(),original.ownerBootId()),original.claimGeneration(),original.executionGeneration(),original.topologyRevision());
         return PdkSinkPort.withRequiredNotes(exact,null,null,purpose,scopes,claim)
+                .withCatalogFallback(MongoTargetCatalogProbe::read)
                 .withOperationObserver(observer).assessTargets(config,targets);
     }
     private static TapstateException unavailable(){return new TapstateException(IoError.NOTE_SCOPE_UNAVAILABLE,Map.of(),null);}

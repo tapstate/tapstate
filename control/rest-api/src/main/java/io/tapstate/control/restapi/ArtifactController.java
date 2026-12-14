@@ -1,5 +1,6 @@
 package io.tapstate.control.restapi;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import io.tapstate.control.core.ApplyResult;
 import io.tapstate.control.core.ApplyService;
 import io.tapstate.control.core.ArtifactDraft;
@@ -8,7 +9,12 @@ import io.tapstate.control.core.ArtifactMutationService;
 import io.tapstate.control.core.ArtifactQueryService;
 import io.tapstate.control.core.ArtifactValidationResult;
 import io.tapstate.control.core.StoredArtifact;
+import io.tapstate.control.core.ArtifactOutcome;
+import io.tapstate.control.core.ValidationDiagnostic;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.DslError;
+import io.tapstate.messages.MessageCatalog;
+import io.tapstate.messages.MessageCatalog.ArtifactHint;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -23,6 +29,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * The artifact verbs projected onto HTTP: apply and delete (write), get and list (read). Each handler is a thin
@@ -36,15 +43,19 @@ class ArtifactController {
     /** An {@code If-Match} carrying exactly one canonical content hash, quoted as an entity tag. */
     private static final String QUOTED_HASH = "\"[0-9a-f]{64}\"";
 
+    private static final Pattern SINK_SOURCE_PATH = Pattern.compile("serve\\.(?:sync|push)\\[[0-9]+\\]\\.source");
+
     private final ApplyService applyService;
     private final ArtifactQueryService queryService;
     private final ArtifactMutationService mutationService;
+    private final MessageCatalog catalog;
 
     ArtifactController(ApplyService applyService, ArtifactQueryService queryService,
-                       ArtifactMutationService mutationService) {
+                       ArtifactMutationService mutationService, MessageCatalog catalog) {
         this.applyService = applyService;
         this.queryService = queryService;
         this.mutationService = mutationService;
+        this.catalog = catalog;
     }
 
     @Verb("artifact.apply")
@@ -53,14 +64,59 @@ class ArtifactController {
         // Refuse a body with no drafts array at the boundary as a coded 400, rather than letting a null trip
         // the service's bare invariant guard (a 500). A missing body is already a framework-level 400 upstream.
         List<ArtifactDraft> drafts = requireDrafts(request);
-        return applyService.apply(AuthenticatedCaller.subject(), drafts);
+        try {
+            return applyService.apply(AuthenticatedCaller.subject(), drafts, request.usesStoredReferences());
+        } catch (TapstateException failure) {
+            if (isMissingSource(failure.code().code(), failure.args())) {
+                throw new SourceReferenceRefusal(failure, request.usesStoredReferences());
+            }
+            throw failure;
+        }
     }
 
     @Verb("artifact.validate")
     @PostMapping("/artifacts:validate")
-    ArtifactValidationResult validate(@RequestBody ApplyRequest request) {
+    ValidationResponse validate(@RequestBody ApplyRequest request) {
         List<ArtifactDraft> drafts = requireDrafts(request);
-        return applyService.validate(drafts);
+        ArtifactValidationResult result = applyService.validate(drafts, request.usesStoredReferences());
+        var locale = ApiExceptionHandler.requestLocale();
+        List<ApiError> diagnostics = result.diagnostics().stream().map(diagnostic -> {
+            ApiError error = ApiError.render(diagnostic.code(), diagnostic.params(), Map.of(), catalog, locale);
+            return isMissingSource(error.code(), error.params())
+                    ? withSourceReferenceHint(error, request.usesStoredReferences(), catalog, locale) : error;
+        }).toList();
+        List<PipelineInputHint> hints = result.sourceReadModeHintIds().stream()
+                .map(id -> new PipelineInputHint(id, catalog.artifactHint(ArtifactHint.SOURCE_READ_MODE, locale)))
+                .toList();
+        return new ValidationResponse(result.valid(), result.outcomes(), diagnostics, result.warnings(), hints);
+    }
+
+    record ValidationResponse(boolean valid, List<ArtifactOutcome> outcomes,
+                              List<ApiError> diagnostics, List<ValidationDiagnostic> warnings,
+                              @JsonInclude(JsonInclude.Include.NON_EMPTY) List<PipelineInputHint> pipelineInputHints) {}
+
+    record PipelineInputHint(String sourceId, String message) {}
+
+    private static boolean isMissingSource(String code, Map<String, Object> params) {
+        return DslError.MISSING_REFERENCE.code().equals(code)
+                && params.get("path") instanceof String path
+                && ("source".equals(path) || SINK_SOURCE_PATH.matcher(path).matches());
+    }
+
+    static ApiError withSourceReferenceHint(ApiError error, boolean resolveStored, MessageCatalog catalog,
+                                            java.util.Locale locale) {
+        ArtifactHint hint = resolveStored ? ArtifactHint.STORED_SOURCE_REFERENCE : ArtifactHint.BATCH_SOURCE_REFERENCE;
+        return new ApiError(error.code(), error.params(), error.message(),
+                catalog.artifactHint(hint, locale), error.diagnostic());
+    }
+
+    static final class SourceReferenceRefusal extends TapstateException {
+        final boolean resolveStored;
+
+        SourceReferenceRefusal(TapstateException failure, boolean resolveStored) {
+            super(failure.code(), failure.args(), failure);
+            this.resolveStored = resolveStored;
+        }
     }
 
     private static List<ArtifactDraft> requireDrafts(ApplyRequest request) {

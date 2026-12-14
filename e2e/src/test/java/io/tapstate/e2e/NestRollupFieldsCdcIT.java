@@ -156,7 +156,6 @@ class NestRollupFieldsCdcIT {
         items.put("as", "array");
         items.put("path", "item_movement");
         items.put("arrayKey", List.of("id"));
-        items.put("trackKeyChanges", true);
         items.put("rollup", rollups);
         Map<String, Object> definition = pipelineOf(pipeline, Map.of("t", "transactions", "i", "items"), "t",
                 List.of(items));

@@ -1,15 +1,22 @@
 package io.tapstate.e2e;
 
+import io.tapstate.core.common.JsonReader;
 import io.tapstate.testsupport.DockerGate;
 
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -43,6 +50,28 @@ class UnofficialConnectorIsRefusedIT {
     @BeforeAll
     static void requireDocker() {
         DockerGate.require();
+    }
+
+    @Test
+    void anUnknownConnectorDetailRefusalNamesThePublicCommand() throws Exception {
+        try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
+                var http = HttpClient.newHttpClient()) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            var request = HttpRequest.newBuilder(server.baseUrl().resolve("/api/connectors/example-missing-connector"))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("Authorization", "Bearer " + control.credential())
+                    .header("Accept-Language", "en")
+                    .GET()
+                    .build();
+
+            var response = http.send(request, HttpResponse.BodyHandlers.ofString());
+
+            assertThat(response.statusCode()).as(response.body()).isEqualTo(404);
+            var error = (Map<?, ?>) JsonReader.parse(response.body());
+            assertThat(error.get("code")).isEqualTo("TS0380001");
+            assertThat(error.get("solution")).asString().contains("`tapstate connectors`");
+        }
     }
 
     @ParameterizedTest

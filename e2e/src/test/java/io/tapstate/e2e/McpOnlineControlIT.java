@@ -16,6 +16,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.UncheckedIOException;
 import java.io.Writer;
@@ -36,10 +37,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 /**
  * The MCP stdio process drafting a Source through the remote control contract.
@@ -65,6 +68,192 @@ class McpOnlineControlIT {
 
     @TempDir
     private Path temporaryDirectory;
+
+    @Test
+    void agentAppliesPipelineUsingTwoSavedPostgresSources() throws Exception {
+        RealConnectorGate.require("postgres");
+        Map<String, Object> accounts = postgresSettings("mcp_accounts");
+        Map<String, Object> balances = postgresSettings("mcp_balances");
+        String pipeline = """
+                version: tapstate/v1
+                kind: pipeline
+                id: customer_pipeline
+                source: [accounts_source, balances_source]
+                settings: { read_mode: snapshot_and_cdc }
+                transforms:
+                  - id: merged
+                    type: union
+                    from: [accounts_source.customers, balances_source.customers]
+                view:
+                  id: customer_view
+                  from: merged
+                  primary_key: id
+                """;
+        Path stderr = temporaryDirectory.resolve("postgres-pipeline.stderr");
+        try (PreparedNativeStore storage = PreparedNativeStore.create();
+                ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+            ControlPlane control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector("postgres", ConnectorJars.bytesFor("postgres"));
+
+            Process process = startMcp(server.baseUrl(), control.mintToken("write"), stderr);
+            try (Writer input = new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8);
+                    BufferedReader output = process.inputReader(StandardCharsets.UTF_8);
+                    McpProcessCleanup cleanup = new McpProcessCleanup(process)) {
+                send(input, """
+                        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                          "protocolVersion":"2025-06-18","capabilities":{},
+                          "clientInfo":{"name":"tapstate-e2e","version":"1"}}}
+                        """);
+                receive(output);
+                send(input, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+
+                Map<?, ?> hint = artifactTool(input, output, 2, "source_draft", Map.of(
+                        "id", "accounts_source", "connector", "postgres", "config", accounts));
+                assertThat(hint.get("pipelineInputHint")).asString().contains("mode", "cdc", "snapshot");
+                assertThat(hint.get("yaml")).asString().doesNotContain("password:");
+
+                var sourceConfigs = Map.of("accounts_source", accounts, "balances_source", balances);
+                Map<String, String> sourceHashes = new LinkedHashMap<>();
+                int id = 3;
+                for (var entry : sourceConfigs.entrySet()) {
+                    Map<?, ?> connection = artifactTool(input, output, id++, "connection_test", Map.of(
+                            "id", entry.getKey(), "connectorId", "postgres", "settings", entry.getValue()));
+                    assertThat(connection.get("outcome")).isEqualTo("PASSED");
+                    Map<?, ?> draft = artifactTool(input, output, id++, "source_draft", Map.of(
+                            "id", entry.getKey(), "connector", "postgres", "config", entry.getValue(),
+                            "mode", "cdc", "tables", List.of(Map.of("type", "literal", "name", "customers"))));
+                    assertThat(draft.get("yaml")).asString().contains("mode: cdc", "customers").doesNotContain("password:");
+                    assertThat(draft.get("pipelineInputHint")).isNull();
+
+                    // Save the Source once, with the original connector settings held by its author.
+                    String yaml = postgresSource(entry.getKey(), entry.getValue(), true);
+                    Map<?, ?> saved = artifactTool(input, output, id++, "artifact_apply", batch(yaml, false));
+                    assertThat((List<?>) saved.get("outcomes")).singleElement().satisfies(value ->
+                            assertThat(((Map<?, ?>) value).get("change")).isEqualTo("CREATED"));
+                    sourceHashes.put(entry.getKey(), control.contentHash(entry.getKey()));
+                }
+
+                Map<?, ?> checked = artifactTool(input, output, id++, "artifact_validate", batch(pipeline, true));
+                assertThat(checked.get("valid")).isEqualTo(true);
+                assertThat((List<?>) checked.get("diagnostics")).isEmpty();
+                Map<?, ?> applied = artifactTool(input, output, id++, "artifact_apply", batch(pipeline, true));
+                assertThat((List<?>) applied.get("outcomes")).singleElement().satisfies(value -> {
+                    assertThat(((Map<?, ?>) value).get("id")).isEqualTo("customer_pipeline");
+                    assertThat(((Map<?, ?>) value).get("change")).isEqualTo("CREATED");
+                });
+                for (var entry : sourceHashes.entrySet()) {
+                    assertThat(control.contentHash(entry.getKey())).isEqualTo(entry.getValue());
+                }
+                assertThat(applied.toString()).doesNotContain("password", "config");
+
+                Map<?, ?> standalone = artifactTool(input, output, id++, "artifact_validate", batch(pipeline, false));
+                assertArtifactDiagnostic(standalone, "TS0010005", "resolveStored", "accounts_source");
+                Map<?, ?> missing = artifactTool(input, output, id++, "artifact_validate",
+                        batch(pipeline.replace("accounts_source", "missing_source"), true));
+                assertArtifactDiagnostic(missing, "TS0010005", "Source ID", "missing_source");
+
+                String connectionOnlySource = postgresSource("connection_only", accounts, false);
+                Map<?, ?> connectionOnly = artifactTool(input, output, id++, "artifact_validate",
+                        batch(connectionOnlySource, false));
+                assertThat(connectionOnly.get("valid")).isEqualTo(true);
+                assertThat((List<?>) connectionOnly.get("pipelineInputHints")).singleElement().satisfies(value -> {
+                    Map<?, ?> inputHint = (Map<?, ?>) value;
+                    assertThat(inputHint.get("sourceId")).isEqualTo("connection_only");
+                    assertThat(inputHint.get("message")).asString().contains("mode", "cdc", "snapshot");
+                });
+                artifactTool(input, output, id++, "artifact_apply", batch(connectionOnlySource, false));
+                Map<?, ?> missingMode = artifactTool(input, output, id, "artifact_validate",
+                        batch(pipeline.replace("accounts_source", "connection_only"), true));
+                assertArtifactDiagnostic(missingMode, "TS0010008", "mode", "connection_only");
+            } finally {
+                if (!process.waitFor(5, TimeUnit.SECONDS)) {
+                    process.destroyForcibly();
+                }
+            }
+        }
+    }
+
+    private static Map<String, Object> postgresSettings(String database) throws Exception {
+        Map<String, Object> settings = SharedPostgres.settings(database);
+        try (var connection = SharedPostgres.connect(settings); var statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE customers (id integer PRIMARY KEY, label text)");
+        }
+        settings.put("user", settings.remove("username"));
+        settings.put("schema", "public");
+        return settings;
+    }
+
+    private static String postgresSource(String id, Map<String, Object> settings, boolean capture) {
+        return """
+                version: tapstate/v1
+                kind: source
+                id: %s
+                connector: postgres
+                config: %s
+                """.formatted(id, JsonWriter.write(settings))
+                + (capture ? "mode: cdc\ntables: [customers]\n" : "");
+    }
+
+    private static Map<String, Object> batch(String yaml, boolean resolveStored) {
+        return Map.of("drafts", List.of(Map.of("content", yaml)), "resolveStored", resolveStored);
+    }
+
+    private static Map<?, ?> artifactTool(Writer input, BufferedReader output, int id, String name,
+                                         Map<String, Object> arguments) throws Exception {
+        send(input, JsonWriter.write(Map.of("jsonrpc", "2.0", "id", id, "method", "tools/call",
+                "params", Map.of("name", name, "arguments", arguments))));
+        Map<?, ?> reply = receive(output);
+        assertThat(reply.get("result")).as("MCP tool %s", name).isInstanceOf(Map.class);
+        Map<?, ?> result = (Map<?, ?>) reply.get("result");
+        assertThat(result.get("isError")).as("MCP tool %s result: %s", name, result).isEqualTo(false);
+        return (Map<?, ?>) result.get("structuredContent");
+    }
+
+    private static void assertArtifactDiagnostic(Map<?, ?> result, String code, String solution, String reference) {
+        assertThat(result.get("valid")).isEqualTo(false);
+        assertThat((List<?>) result.get("diagnostics")).singleElement().satisfies(value -> {
+            Map<?, ?> diagnostic = (Map<?, ?>) value;
+            assertThat(diagnostic.get("code")).isEqualTo(code);
+            assertThat(diagnostic.get("params")).asString().contains(reference);
+            assertThat(diagnostic.get("message")).asString().contains(reference);
+            assertThat(diagnostic.get("solution")).asString().contains(solution);
+        });
+    }
+
+    @Test
+    void aStalledMcpChildIsTerminatedBeforeItsReaderCloses() throws Exception {
+        Process process = new ProcessBuilder(
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                StalledMcpChild.class.getName()).start();
+        try {
+            assertTimeoutPreemptively(Duration.ofSeconds(30), () -> {
+                try (Writer input = process.outputWriter(StandardCharsets.UTF_8);
+                        BufferedReader output = process.inputReader(StandardCharsets.UTF_8);
+                        McpProcessCleanup cleanup = new McpProcessCleanup(process)) {
+                    assertThat(receive(output).get("ready")).isEqualTo(true);
+                    send(input, """
+                            {"jsonrpc":"2.0","id":1,"method":"tools/list"}
+                            """);
+                    assertThatThrownBy(() -> receive(output, Duration.ofMillis(100)))
+                            .isInstanceOf(TimeoutException.class);
+                }
+            }, "MCP cleanup must terminate the child before closing an unanswered read");
+            assertThat(process.isAlive()).isFalse();
+        } finally {
+            process.destroyForcibly();
+            assertThat(process.waitFor(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    public static final class StalledMcpChild {
+        public static void main(String[] arguments) throws IOException {
+            System.out.println("{\"ready\":true}");
+            System.out.flush();
+            System.in.transferTo(OutputStream.nullOutputStream());
+        }
+    }
 
     @Test
     void readinessProbeTimesOutWhenPeerDoesNotRespond() throws Exception {
@@ -115,7 +304,8 @@ class McpOnlineControlIT {
 
             Process process = startMcp(server.baseUrl(), readToken, stderr);
             try (Writer input = new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8);
-                    BufferedReader output = process.inputReader(StandardCharsets.UTF_8)) {
+                    BufferedReader output = process.inputReader(StandardCharsets.UTF_8);
+                    McpProcessCleanup cleanup = new McpProcessCleanup(process)) {
                 send(input, """
                         {"jsonrpc":"2.0","id":1,"method":"initialize","params":{
                           "protocolVersion":"2025-06-18","capabilities":{},
@@ -227,7 +417,8 @@ class McpOnlineControlIT {
 
             Process process = startMcp(server.baseUrl(), control.mintToken("read"), stderr);
             try (Writer input = new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8);
-                    BufferedReader output = process.inputReader(StandardCharsets.UTF_8)) {
+                    BufferedReader output = process.inputReader(StandardCharsets.UTF_8);
+                    McpProcessCleanup cleanup = new McpProcessCleanup(process)) {
                 send(input, """
                         {"jsonrpc":"2.0","id":1,"method":"initialize","params":{
                           "protocolVersion":"2025-06-18","capabilities":{},
@@ -496,7 +687,22 @@ class McpOnlineControlIT {
         input.flush();
     }
 
+    /** Closes before the reader so an unanswered read cannot block process termination. */
+    private record McpProcessCleanup(Process process) implements AutoCloseable {
+        @Override
+        public void close() throws InterruptedException {
+            process.destroyForcibly();
+            assertThat(process.waitFor(5, TimeUnit.SECONDS))
+                    .as("the MCP child terminates before its streams close")
+                    .isTrue();
+        }
+    }
+
     private static Map<?, ?> receive(BufferedReader output) throws Exception {
+        return receive(output, Duration.ofSeconds(10));
+    }
+
+    private static Map<?, ?> receive(BufferedReader output, Duration timeout) throws Exception {
         CompletableFuture<String> line = CompletableFuture.supplyAsync(() -> {
             try {
                 return output.readLine();
@@ -504,7 +710,7 @@ class McpOnlineControlIT {
                 throw new UncheckedIOException(error);
             }
         });
-        String response = line.get(Duration.ofSeconds(10).toMillis(), TimeUnit.MILLISECONDS);
+        String response = line.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
         assertThat(response).isNotBlank();
         return (Map<?, ?>) JsonReader.parse(response);
     }

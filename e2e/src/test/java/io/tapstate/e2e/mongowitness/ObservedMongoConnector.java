@@ -18,6 +18,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardWatchEventKinds;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -41,6 +42,11 @@ public final class ObservedMongoConnector implements TapConnector {
     @Override
     public void registerCapabilities(ConnectorFunctions functions, TapCodecsRegistry codecs) {
         delegate.registerCapabilities(functions, codecs);
+        Path relationalSnapshot = witnessPath("mongo-relational-snapshot-witness-path.txt");
+        if (relationalSnapshot != null) {
+            functions.supportWriteRecord(LatencyWitness.relationalSnapshotTarget(relationalSnapshot, functions.getWriteRecordFunction()));
+            return;
+        }
         Path nestSnapshot = witnessPath("mongo-nest-snapshot-witness-path.txt");
         if (nestSnapshot != null) {
             functions.supportBatchRead(LatencyWitness.snapshotSource(nestSnapshot, functions.getBatchReadFunction()));
@@ -136,7 +142,8 @@ public final class ObservedMongoConnector implements TapConnector {
         if (stream != null) {
             functions.supportStreamRead((context, tables, offset, size, consumer) -> {
                 Path tail = witness.resolveSibling(witness.getFileName() + ".tail");
-                String start = "START " + offset;
+                String start = "START " + (Files.exists(witness.resolveSibling(witness.getFileName() + ".observe-start-second"))
+                        ? sourceStartSecond(offset) : offset);
                 appendTailObservation(tail, start);
                 try {
                     // An opt-in fixture barrier pins cursor selection before source backlog forwarding.
@@ -147,6 +154,22 @@ public final class ObservedMongoConnector implements TapConnector {
                 }
             });
         }
+    }
+
+    private static long sourceStartSecond(Object offset) {
+        if (offset instanceof Map<?, ?> position) {
+            Object cdcOffset = position.get("cdcOffset");
+            if (cdcOffset instanceof Integer second) {
+                return Integer.toUnsignedLong(second);
+            }
+            if (cdcOffset instanceof Map<?, ?> operationTime
+                    && Boolean.TRUE.equals(operationTime.get("mongodb_v4_operation_time"))
+                    && operationTime.get("seconds") instanceof Integer second
+                    && operationTime.get("inc") instanceof Integer) {
+                return Integer.toUnsignedLong(second);
+            }
+        }
+        throw new AssertionError("the real Mongo connector did not receive a timestamp position");
     }
 
     private Path witnessPath(String resource) {

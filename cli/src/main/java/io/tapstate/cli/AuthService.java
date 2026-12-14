@@ -3,6 +3,7 @@ package io.tapstate.cli;
 import io.tapstate.core.common.TapstateException;
 
 import java.net.URI;
+import java.util.List;
 import java.time.Clock;
 import java.util.Map;
 import java.util.Optional;
@@ -77,12 +78,18 @@ final class AuthService {
     }
 
     Optional<ActiveSession> resume(ResolvedContext.Named context) {
+        return resume(context, null);
+    }
+
+    /** An already bound session refreshes on its verified landing, including an advertised member. */
+    Optional<ActiveSession> resume(ResolvedContext.Named context, URI landing) {
         Optional<AuthSessionRecord> cached = cached(context);
         if (cached.isEmpty()) {
             return Optional.empty();
         }
         AuthSessionRecord record = cached.orElseThrow();
-        IssuerBinding.Verified verified = new IssuerBinding(client).verify(context.definition(), record.issuer());
+        List<URI> endpoints = landing == null ? context.definition().seeds() : List.of(landing);
+        IssuerBinding.Verified verified = new IssuerBinding(client).verify(endpoints, record.issuer());
         return Optional.of(new ActiveSession(
                 verified.seed(), sessionState.accessToken(verified.seed(), record), record));
     }

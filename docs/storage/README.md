@@ -83,6 +83,13 @@ After storage setup, choose **MongoDB Atlas** when adding an Atlas data source. 
 checks and capture path handle Atlas-specific service restrictions. Give the ordinary Source
 its own ID; the default application target keeps its system-managed identity.
 
+### Optional shared SRS evidence
+
+A node joining a retained CACHE prepares the optional `srs_cdc_capabilities` collection and its range index in the background.
+The CACHE account needs permission to create collections and indexes for this upgrade. Fresh CACHE initialization prepares both.
+Until preparation succeeds, a reader can continue with unknown capability coverage when its previous grant is absent or safely disabled.
+A later reader can record newly covered intervals. Preparation does not reconstruct evidence for earlier events.
+
 ## Install OP and create its first administrator
 
 Use the same OS account for the installation command and server. Keep the installation directory
@@ -181,10 +188,12 @@ to initialize a replacement database manually.
 
 1. Sign in through the existing Cloud console and open this Cluster. Cloud manages its users;
    there is no local account or first-administrator installation step.
-2. In **Set up cluster storage**, enter the Atlas URI, Durable cache name and Application data
-   name. The URI is hidden by default; use its show/hide button when needed. Test Durable cache
-   and Application data. The platform Configuration check is included automatically with the
-   first database test and needs no separate click. OP still tests all three user-selected layers.
+2. In **Set up cluster storage**, enter the MongoDB connection URI, Durable cache name and
+   Application data name. A `mongodb+srv://` seed uses the Atlas connector and its validation; a
+   `mongodb://` host list uses the standard MongoDB connector. The URI is hidden by default; use
+   its show/hide button when needed. Test Durable cache and Application data. The platform
+   Configuration check is included automatically with the first database test and needs no
+   separate click. OP still tests all three user-selected layers.
    Status icons retain readable labels: green means passed, red means failed, and an expired
    check must run again before saving.
 3. Save once all tests pass. A successful setup retains one default target, `atlas-store`.
@@ -223,8 +232,9 @@ When only connectivity failed and all retained state is intact, restore the orig
 let the runtime verify it. Do not request full recovery just because a connection timed out.
 Missing or damaged Configuration, its keyring, binding or OP account cannot be repaired by
 creating a new key or administrator. Restore a matching Configuration backup and deployment
-materials, then recheck. Partial cache loss or identity conflicts are not treated as an empty
-new cache; retain the evidence and resolve the reported dependency first.
+materials, then recheck. For known loss of Cluster recovery history, use the separate reset
+procedure below. For other damage or identity conflicts, retain the evidence and resolve the
+reported dependency first.
 
 ### Recover a wholly lost durable cache
 
@@ -258,6 +268,32 @@ If a preview becomes stale, **Recheck this scope** and review it again. After an
 inspect the Pipeline error, stop its failed run where required, and use **Continue this operation**
 only when offered for the original operation. If the server requests a previous recovery ID, use
 the recorded predecessor; do not invent an ID or silently redirect an old request to a new scope.
+
+### Reset known Cluster recovery history loss
+
+Use this procedure when the administrator can still sign in and the server can verify that the
+bound CACHE has lost required execution profile, node registry, capacity occupancy, or recovery
+queue history. The reset clears the owned runtime CACHE data for the entire Cluster, so every
+affected Pipeline loses its cached progress. It preserves Configuration, encryption keys,
+accounts, and source and target data. A later full rebuild uses each Pipeline's confirmed target
+handling policy.
+
+1. Stop and isolate every old member, its source and target connections, and all in-flight writes.
+   Keep those members and uncontrolled collection or index changes out of the recovery window.
+2. As an administrator, call `POST /api/storage/recovery/plan` with
+   `{"scope":"CLUSTER_HISTORY_RESET","pipelineIds":[]}`. Review `missingResources` and the complete
+   `affectedPipelineIds` list. If preflight refuses the reset, retain the reported evidence.
+3. Call `POST /api/storage/recovery/confirm` with the exact `operationId`, `planHash` and
+   `controlRevision`, and set both `confirmed` and `oldWritersIsolated` to `true` once isolation is
+   verified. Save the operation ID. The reset invalidates old sessions and binds the original
+   CACHE databases to a new incarnation.
+4. Sign in again with the original account and query the saved operation via
+   `POST /api/storage/recovery/status`. If the original confirmation response was interrupted as
+   the session expired, query that same operation. After it completes, request ordinary `CLUSTER`
+   recovery with the reset ID as `previousOperationId`. Confirm that operation to prepare runtime
+   storage and leave all affected Pipelines stopped.
+5. Use the per-Pipeline full recovery below for each Pipeline you choose to rebuild. Check its
+   actual target result after the rebuild.
 
 ### Rebuild a pending Pipeline
 
@@ -303,13 +339,87 @@ Run the new server binary in maintenance mode with the original installation set
 ```
 
 The command checks retained storage identity and leases. The operator verifies process isolation
-across the deployment. Activation commits CONFIG version 4, which older binaries refuse to open.
+across the deployment. Activation brings CONFIG to at least version 4, which older binaries refuse to open.
 After activation, returning to an older binary requires another full stop and restoration of the
 compatible backup. Check that the restored source positions and target effects agree before running work.
 
 If a first clearing Stop reports that the result could not be confirmed, keep the pipeline's original
 state and save its status and available logs. A deployment administrator can compare the original
 CONFIG intent and preparation with the bound CACHE evidence using the pipeline ID.
+
+### Enable durable Stop completion on an existing installation
+
+Fresh installations use CONFIG version 5. For an existing installation, isolate every old writer
+and take the paired pre-upgrade backup described above. Run the upgraded binary with the original
+installation settings.
+
+```sh
+./bin/tapstate-server migrate --enable-stop-completion
+```
+
+The command verifies the original CONFIG and bound CACHE and checks that CACHE has no active
+business writers. It advances the CONFIG version while preserving the component version and
+first clearing Stop setting. Restart with the upgraded binaries once the command succeeds.
+Older binaries refuse to open CONFIG version 5. Rollback requires another full stop and restoration
+of the paired pre-upgrade backup. Verify restored positions and target effects before restarting work.
+
+### Enable CDC startup checks
+
+After storage setup, enable CDC startup checks and durable recording of rejected Start attempts.
+For an existing installation, stop and isolate all Tapstate writers and take the paired pre-upgrade
+backup described above. Run the upgraded server binary with the same installation settings.
+
+```sh
+./bin/tapstate-server migrate --enable-start-admission
+```
+
+The command verifies the bound CACHE and checks that it has no active business writers. It
+activates CONFIG version 6 while preserving the installation's existing storage features.
+Pending Start intents from earlier versions keep their original recovery behavior. After activation,
+restart only upgraded binaries. To return to an older binary, stop the upgraded processes and
+restore the paired pre-upgrade backup before restarting work.
+
+### Prepare validation alerts on an existing installation
+
+Use the candidate server binary with the original installation settings. On-premises deployments
+use the retained installation directory. Managed deployments use their original Cloud settings.
+The maintenance process needs access to the original CONFIG and CACHE databases.
+
+1. Take a coordinated backup of CONFIG, its keyring, CACHE and deployment materials. Record the
+   versions, binding and cutover time. Pause manual and scheduled FULL starts and wait for active
+   validation runs and outstanding start permissions to settle, including starts without a run yet.
+   Stop and isolate every old producer, replacement member and cleanup process. Disable their
+   automatic restarts for the maintenance window.
+2. Read the current status. Prepare using one operator-assigned UUID and use that same UUID for
+   any retry. A retained PREPARING operation identifies the UUID to resume. The prepare command
+   checks the retained installation, validates CACHE drainage, and adds only missing built-in
+   validation failure and engine-unavailable rules. Existing rule edits, disabled and retired
+   rules, and subscriptions are preserved. Investigate a refusal or ownership conflict before
+   proceeding.
+
+   ```sh
+   ./bin/tapstate-server migrate --validation-alerts-status
+   ./bin/tapstate-server migrate --prepare-validation-alerts="$operation_id"
+   ./bin/tapstate-server migrate --validation-alerts-status
+   ```
+
+3. After READY, start compatible members only. Check the first FULL reservation, original run and
+   completion time, the original delivery ID, and the actual receiver receipt. Verify a run with no
+   matching subscription or with outbound delivery disabled creates no network request. Verify the
+   fault, repeated fault, recovery and subsequent fault produce cumulative counts of one, one,
+   one and two in a fault-only group. Keep operations-group changes with the configuration owner.
+4. Stop rollout if a completed run lacks its original evidence, replay creates a second logical
+   delivery, a recipient crosses its configured scope, or a full handoff budget blocks an otherwise
+   admissible incremental run. Stop also if pending work fails to advance within its normal
+   acceptance or channel deadline. Record pending and oldest handoffs, remaining capacity, refusal
+   and missing-evidence counts, and the original delivery IDs. Pause new FULL runs and keep the
+   compatible members running to settle existing work.
+
+A binary rollback before the first preparation write follows the existing maintenance procedure.
+After any preparation write, rehearse on a copy with the exact rollback binary. The binary must
+read and write the retained format and preserve the rules and subscriptions, and every pending
+handoff and frozen batch must be accounted for. If the binary refuses the marker, keep the
+compatible binary and fix forward. Keep the marker, ledger and post-upgrade data intact.
 
 ## Transfer selected configuration
 

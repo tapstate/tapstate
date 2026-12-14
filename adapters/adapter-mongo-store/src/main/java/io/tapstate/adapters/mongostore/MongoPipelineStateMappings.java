@@ -49,12 +49,16 @@ public final class MongoPipelineStateMappings implements PipelineStateMappings {
         Objects.requireNonNull(pipelineId, "pipelineId");
         Objects.requireNonNull(budget, "budget");
         return budget.transaction(client, session -> {
-            var bounded = budget.database(database);
-            Document pipeline = SystemCollections.PIPELINES.on(bounded).find(session,new Document("_id",pipelineId)).first();
-            Document mapping = SystemCollections.OPERATOR_GENERATIONS.on(bounded).find(session,new Document("_id",pipelineId)).first();
-            if (pipeline == null && mapping == null) return Optional.empty();
-            var state = decode(pipelineId,mapping);
-            if ((state.phase() == PipelineStateMapping.Phase.RETIRED) != (pipeline == null)) throw unreadable(pipelineId);
+            // The transaction carries the budget timeout; per-collection timeoutMS inside a transaction is rejected.
+            Document pipeline = pipelines.find(session, new Document("_id", pipelineId)).first();
+            Document mapping = mappings.find(session, new Document("_id", pipelineId)).first();
+            if (pipeline == null && mapping == null) {
+                return Optional.empty();
+            }
+            var state = decode(pipelineId, mapping);
+            if ((state.phase() == PipelineStateMapping.Phase.RETIRED) != (pipeline == null)) {
+                throw unreadable(pipelineId);
+            }
             return Optional.of(state);
         });
     }
@@ -291,6 +295,11 @@ public final class MongoPipelineStateMappings implements PipelineStateMappings {
     }
 
     static void writeConnectorBindings(ClientSession session, MongoDatabase database, Document mapping, ConnectorRunBindings value) {
+        writeConnectorBindings(session, database, mapping, value, new Document());
+    }
+
+    static void writeConnectorBindings(ClientSession session, MongoDatabase database, Document mapping,
+            ConnectorRunBindings value, Document otherFields) {
         if (mapping.getLong("noteWriteFence") >= Long.MAX_VALUE - 1)
             throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
         var before = mapping.get("connectorBindings");
@@ -298,7 +307,7 @@ public final class MongoPipelineStateMappings implements PipelineStateMappings {
                 .append("phase", "ACTIVE").append("noteWriteFence", mapping.get("noteWriteFence"));
         filter.append("connectorBindings", before == null ? new Document("$exists", false) : before);
         if (SystemCollections.OPERATOR_GENERATIONS.on(database).updateOne(session, filter,
-                new Document("$set", new Document("connectorBindings", connectorBindings(value)))
+                new Document("$set", new Document(otherFields).append("connectorBindings", connectorBindings(value)))
                         .append("$inc", new Document("noteWriteFence", 1L))).getMatchedCount() != 1)
             throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
     }

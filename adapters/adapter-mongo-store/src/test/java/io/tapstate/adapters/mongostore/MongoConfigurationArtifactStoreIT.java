@@ -390,14 +390,16 @@ class MongoConfigurationArtifactStoreIT {
 
     @Test
     void staleDefinitionDependenciesRejectTheWholeMixedConfigurationBatch() {
-        withStore((store, database) -> {
+        withConfigurationStore((store, database) -> {
             Resource original = definition("view", "reusable");
-            store.save(original);
+            Resource input = source("input", "secret");
+            store.saveAll(List.of(original, input));
             Resource changed = PARSER.parse("version: tapstate/v1\nkind: view\nid: reusable\nprimary_key: changed\n");
             store.replace(original.id(), CanonicalHash.of(original), changed);
             var outcome = store.writeAll(List.of(ArtifactWrite.createOnly(source("fresh", "secret"))
-                    .guardedBy(Map.of(original.id(), CanonicalHash.of(original))),
+                    .guardedBy(Map.of(input.id(), CanonicalHash.of(input), original.id(), CanonicalHash.of(original))),
                     ArtifactWrite.createOnly(definition("serve", "new_serve"))));
+            assertThat(outcome.refusedId()).isEqualTo(original.id());
             assertThat(outcome.refusal()).isEqualTo(ArtifactMutation.VERSION_CONFLICT);
             assertThat(store.get("fresh")).isEmpty();
             assertThat(store.get("new_serve")).isEmpty();
@@ -1298,6 +1300,46 @@ class MongoConfigurationArtifactStoreIT {
 
     private static long revision(MongoDatabase database) {
         return SystemCollections.CONFIGURATION_VERSION.on(database).find().first().getLong("revision");
+    }
+
+    @Test
+    void typedBatchReadableInventoryMatchesRequestedIdsCapturesDefaultAndRejectsDamagedRow() {
+        withConfigurationStore((store, database) -> {
+            store.save(source("src-a", "secret-a"));
+            store.save(source("src-b", "secret-b"));
+            store.save(source("src-unrelated", "secret-u"));
+            SystemCollections.SOURCES.on(database).updateOne(
+                    new Document("_id", "src-b"),
+                    new Document("$set", new Document("systemRole", MongoStorageBindingStore.DEFAULT_ROLE)));
+
+            var empty = store.readableInventory("source", java.util.Set.of());
+            assertThat(empty.resources()).isEmpty();
+            assertThat(store.readableInventory("unknown", java.util.Set.of("src-a")).resources()).isEmpty();
+
+            var batch = store.readableInventory("source", java.util.Set.of("src-a", "src-b", "src-missing"));
+            assertThat(batch.resources()).extracting(Resource::id).containsExactlyInAnyOrder("src-a", "src-b");
+            assertThat(batch.exactLookupIds()).containsExactlyInAnyOrder("src-a", "src-b");
+            assertThat(batch.managedDefaultSourceId()).contains("src-b");
+
+            var transforms = SystemCollections.TRANSFORM_DEFINITIONS.on(database);
+            String transformCollection = transforms.getNamespace().getCollectionName();
+            transforms.drop();
+            database.createCollection(transformCollection, new com.mongodb.client.model.CreateCollectionOptions()
+                    .collation(com.mongodb.client.model.Collation.builder().locale("en")
+                            .collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
+            transforms.insertOne(new Document("_id", "SRC-A").append("kind", "transform"));
+            var ambiguous = store.readableInventory("source", java.util.Set.of("src-a", "src-b"));
+            assertThat(ambiguous.resources()).extracting(Resource::id).containsExactlyInAnyOrder("src-a", "src-b");
+            assertThat(ambiguous.exactLookupIds()).doesNotContain("src-a");
+            assertThatThrownBy(() -> store.get("src-a")).isInstanceOfSatisfying(TapstateException.class,
+                    e -> assertThat(e.args()).containsEntry("field", "identity"));
+
+            SystemCollections.SOURCES.on(database).updateOne(
+                    new Document("_id", "src-a"), new Document("$set", new Document("body", "corrupted")));
+            assertThatThrownBy(() -> store.readableInventory("source", java.util.Set.of("src-a", "src-b")))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            e -> assertThat(e.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        });
     }
 
     private static Resource source(String id, String secret) {

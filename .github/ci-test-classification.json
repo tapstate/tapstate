@@ -118,6 +118,12 @@
     },
     {
       "module": "adapters/adapter-mongo-store",
+      "class": "io.tapstate.adapters.mongostore.MongoCacheClusterHistoryIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: Prepared Cluster recovery history must refuse a missing Pipeline root without recreating it."
+    },
+    {
+      "module": "adapters/adapter-mongo-store",
       "class": "io.tapstate.adapters.mongostore.MongoCacheClusterMembershipStoreIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. onlyKnownGenesisIsEmptyAndReadOnlyViewsCannotTurnItIntoACommittedMembership, aMembershipReadExhaustsItsRetryBudgetBeforeTheHttpCallerDeadline"
@@ -139,6 +145,12 @@
       "class": "io.tapstate.adapters.mongostore.MongoCacheDomainIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. requestAuthenticationUsesOneSnapshotAndRejectsChangedGenerationOrSchema, connectivityAndOrdinaryLoadNeverInitializeAnEmptyCache"
+    },
+    {
+      "module": "adapters/adapter-mongo-store",
+      "class": "io.tapstate.adapters.mongostore.MongoCacheHistoryResetIT",
+      "nightly": "basic",
+      "reason": "R-BASIC: Original CACHE writers must lose their authority at the sealed replacement and a substituted physical namespace must refuse retirement."
     },
     {
       "module": "adapters/adapter-mongo-store",
@@ -198,7 +210,7 @@
       "module": "adapters/adapter-mongo-store",
       "class": "io.tapstate.adapters.mongostore.MongoCacheSessionStoresIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aCredentialReadStalledAfterScopeValidationIsBoundedAndRollsBackItsFence, requestAdmissionUsesFourCacheCommandsAndRetainsCredentialsRevocationAndGeneration"
+      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aCredentialReadStalledAfterScopeValidationIsBoundedAndRollsBackItsFence, requestAdmissionUsesThreeCacheCommandsWithoutWritingCacheIdentity"
     },
     {
       "module": "adapters/adapter-mongo-store",
@@ -355,6 +367,12 @@
       "class": "io.tapstate.adapters.mongostore.MongoFirstAdminStoreIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. setupCompletionAndPendingAreAtomicAndIdempotentWhileOrdinaryUserSaveCannotBootstrap, firstAdminAndPermanentCompletionSurviveReopenWithoutCacheAndNoReplayChangesThePassword"
+    },
+    {
+      "module": "adapters/adapter-mongo-store",
+      "class": "io.tapstate.adapters.mongostore.MongoCacheLatencyProbeIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: CACHE latency sampling sends only ping on complete, partial, and deliberately slowed rounds."
     },
     {
       "module": "adapters/adapter-mongo-store",
@@ -1132,6 +1150,18 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.ResolveStoredViewStoreIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L2 artifact publication and MongoDB store coordination. A Pipeline-only draft can reuse the bound Cloud View Store and prove that a same-name sync table in a different database is distinct."
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.DraftModelSaveRefreshIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L3 editable-model behavior spans a native save, background refresh, cache recovery, authenticated query and Jet preview. It asserts refreshed outputs and stable independent branches."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.DurableSinkAcknowledgementFenceIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. theSameExecutionKeepsAcknowledgingAfterItsTopologyRevisionChanges, anAcknowledgementAlreadyInFlightCannotAdvanceAfterItsRunIsSuperseded"
@@ -1141,6 +1171,12 @@
       "class": "io.tapstate.app.FullAssemblyStartupIT",
       "nightly": "basic",
       "reason": "R-BASIC: Reviewed normal Pipeline lifecycle or supporting store/session/configuration guarantee. roleAllBringsUpEverySixRingBeanInOneJvmAndServesHealth, theFullAssemblyLeavesNothingInTheStoreThatNothingDeclares"
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.HostedMcpDraftReadBudgetIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L2 Hosted MCP and configuration adapter coordination; a MongoDB-backed HTTP list reads only a bounded metadata page as the draft catalog grows."
     },
     {
       "module": "app",
@@ -1183,6 +1219,12 @@
       "class": "io.tapstate.app.NativeAlertManagementIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. originalNativeHumanSessionOwnsAlertAuthoringWithoutCallerSelectedScope"
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.ClusterProjectionReadBudgetIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L3/F-DESIGN under 2026-12-03-r1. Authenticated recovery projection and CLI parity across real HTTP endpoints, with bounded Mongo enrichment by returned Pipeline scope."
     },
     {
       "module": "app",
@@ -1318,6 +1360,18 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.NodeEngineAlertSourceIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: F-DESIGN, L2 collaboration. A ready idle node reports the confirmed engine stop under its original identity. CONFIG accepts lease-loss evidence and a ready successor can recover the original fault."
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.NodeEnginePartitionIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: F-COLLAB, L2 collaboration. A real two-to-one partition refuses minority writes without inventing an engine stop, and network healing restores admission."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.NodeSessionLeaseStartupIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aLateAdoptedLiveClaimIsRenewedBeforeItsOriginalProofExpires, aClaimExpiredBeforeAdoptionCannotBeResurrected"
@@ -1387,6 +1441,12 @@
       "class": "io.tapstate.app.RealManagedAtlasStoreStartupIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. cloudBootstrapAndRestartRecoverAtlasStorageAndChangeHistoryRetention"
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.RestartAfterDurableStopIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Controlled retained Stop across a real application restart verifies denial during takeover and execution after exact cleanup."
     },
     {
       "module": "app",
@@ -1543,6 +1603,18 @@
       "class": "io.tapstate.app.AnOnPremSrvViewsConnectionKeepsItsAuthenticationDatabaseIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. the_original_and_derived_connections_both_authenticate_against_admin"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.app.HostedMcpLifecycleAndDeleteIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Extended integration contract for Cloud Hosted MCP workload:write Pipeline lifecycle execution (pipeline_start, pipeline_pause, pipeline_resume, pipeline_stop) and optimistic-concurrency resource deletion (pipeline_draft_delete, pipeline_delete, source_delete), workload:read 403 enforcement, running/reference/version guards, and MongoDB audit attribution. cloudHostedMcpExecutesPipelineLifecycleAndConditionalDeletesUnderWorkloadWriteOnly"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.app.OnPremMcpMongoBudgetIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Extended integration contract for On-Prem HTTP MCP single-auth MongoDB command budget, audit writes, revocation, admin clamping, BrowserGrant mcpHttpEnabled, and kill switch. onPremHttpMcpReusesSingleAuthBudgetAuditsMutationsRevokesImmediatelyAndHonorsKillSwitch"
     },
     {
       "module": "e2e",
@@ -1891,6 +1963,12 @@
       "class": "io.tapstate.e2e.AQuietNestTableResumesAfterRestartIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aQuietTablesFirstChangeReachesTheNestAfterServerRestart"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ARebuiltBoundedRunStaysCompletedIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A bounded run rebuilt by Resume after an SRS edit delivers its row and keeps its completed CACHE checkpoint on the next reconciliation pass."
     },
     {
       "module": "e2e",
@@ -2392,6 +2470,24 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.ColdClusterRecoveryIT",
+      "nightly": "feature",
+      "reason": "F-DESIGN L3: A complete cluster restart resumes retained positions, handles interrupted or unpositioned starts, and preserves stopped pipelines. Expired source positions fail while healthy pipelines continue."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ColdClusterUpgradeIT",
+      "nightly": "feature",
+      "reason": "F-COLLAB L3: The fixed published installation follows the same takeover contract after offline upgrade as after a whole-cluster restart."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ColdRecoveryStartupAuthorityIT",
+      "nightly": "feature",
+      "reason": "F-COLLAB L3: Real member processes never reissue a consumed cold-start authority and retain the sole permit across a coordinator handoff until the original startup is proved."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.ColdViewsConnectorLoadingIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Exercises first use of a cold Atlas connector, checks private dependency loading and verifies live View statistics after an insert."
@@ -2478,7 +2574,13 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.DefaultKeyMoveRecoveryIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aCrashedMoveCannotReplayOverAnExternalReplacementAtItsOldKey"
+      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aCrashedMoveCannotReplayOverAnExternalReplacementAtItsOldKey, anUnacknowledgedBusinessKeyMoveCannotTargetTheReplacementRow"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.CdcStartAdmissionIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Native HTTP admission exercises published PDK capability selection, a backward-compatible CONFIG upgrade, and refusal before runtime side effects."
     },
     {
       "module": "e2e",
@@ -2512,6 +2614,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.DraftModelKeyInferenceIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Draft node-model HTTP contract for derived field provenance, candidate keys, and unavailable-key reasons across Map and Nest transforms. draftNodeModelsTraceRenamedDroppedAndNestedSourceKeysOverHttp"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.DuplicateStableNodeIdsCannotBothJoinIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aSecondProcessClaimingATakenNodeIdIsRefusedAndTheClusterDoesNotGrow"
@@ -2533,6 +2641,12 @@
       "class": "io.tapstate.e2e.EnterpriseTargetPreparationIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. existingRowsHonorClearAppendAndFail, createsMissingTablesWithRecommendedNumericTypesAndOnePrimaryKey"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.ExplicitTargetKeyIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Real connector matching, CDC moves, old-key reuse and rollback of interrupted private, shared and mixed capture switches. anOrderedBusinessKeyMatchesExistingDocumentsThenMovesOnlyItsOwnTenant, projectedBusinessAndPrimaryKeysFollowFilterVisibilityAndSourceDeletes, sharedCaptureCombinesAnOverrideAndADifferentDefaultAcrossRestart"
     },
     {
       "module": "e2e",
@@ -2563,6 +2677,12 @@
       "class": "io.tapstate.e2e.GuidedFirstRunIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. newWritesAWorkspaceOfflineAndUpBindsItAndBringsItToRunning, upAgainConvergesOnAWorkspaceThatIsAlreadyUpAndChangesNothing"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.HostedMcpDraftAuthoringIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L3 Hosted MCP runtime and Cloud storage coordination; byte-bound HTTPS JWKS credentials enforce read/write scopes, author encrypted Pipeline drafts with conditional 304 checks, and publish stopped Pipelines. hostedCredentialsEnforceScopesAuthorSnapshotDraftsAndPublishStoppedPipelines"
     },
     {
       "module": "e2e",
@@ -2610,7 +2730,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.KeylessTableIsRefusedAtApplyIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aKeylessTableIsRefusedForUpsertAndAcceptedForAppend, aTableKeyedOnlyByAUniqueIndexIsRefusedForNow"
+      "reason": "R-FEATURE: Covers implicit upsert keys, explicit selections after real index removal, and the discovery-to-publication contract. droppingOnlyTheSelectedUniqueIndexWithdrawsTheSavedCandidateAndRefusesPublication, aKeylessTableIsRefusedForUpsertAndAcceptedForAppend, aTableKeyedOnlyByAUniqueIndexIsRefusedForNow"
     },
     {
       "module": "e2e",
@@ -2635,6 +2755,12 @@
       "class": "io.tapstate.e2e.McpOnlineControlIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. readinessProbeTimesOutWhenPeerDoesNotRespond, sourceDraftOverStdioCannotReadAnExistingSourceSecretOrWriteAnArtifact"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.MemberLossRebuildsPipelinesOneAtATimeIT",
+      "nightly": "feature",
+      "reason": "F-COLLAB L3: Three native executions resume their distinct durable positions after a member kill, pause below quorum, and continue past a capacity refusal."
     },
     {
       "module": "e2e",
@@ -2755,6 +2881,12 @@
       "class": "io.tapstate.e2e.NativePipelineDeleteBudgetIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. preparedAndUnpreparedFixturesStayWithinTheirRequestThreadCommandBudgets"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.NativeStopCompletionIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A held Jet source close keeps Stop pending and the Mongo checkpoint RUNNING while a separate CDC pipeline keeps delivering. STOPPED is persisted after the held close completes."
     },
     {
       "module": "e2e",
@@ -2910,7 +3042,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.OldBinaryRefusesNewStoreIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aBinaryFromTheReleaseLineWillNotOpenAStoreThisBuildHasMigrated"
+      "reason": "R-FEATURE: Extended integration contract; a published binary refuses CONFIG after a real maintenance activation and can read the restored backup. aBinaryFromTheReleaseLineWillNotOpenAStoreThisBuildHasMigrated"
     },
     {
       "module": "e2e",
@@ -3055,6 +3187,12 @@
       "class": "io.tapstate.e2e.PipelineSourceNodeSettingsIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aNewConnectorVersionCanStartTwoSharedReadersWhileTheOriginalKeepsDelivering, onlyTheNodeWithAnExplicitValueFailsEvenWhenTheSourceHasTheSameValue"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PostgresAddColumnClearingStopIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: An accepted clearing start must restore a Nest pipeline after PostgreSQL column discovery under ongoing writes from two real sources."
     },
     {
       "module": "e2e",
@@ -3236,6 +3374,13 @@
     {
       "module": "e2e",
       "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-filtered-order-matches-its-renamed-key/spec.e2e.yml",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A filtered row enters and leaves a renamed match key before source deletion."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/a-join-naming-a-column-its-table-lacks-fails-with-a-code/spec.e2e.yml",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended combination, boundary or failure contract. - assert: { failure_code: TS0360014 }"
@@ -3316,6 +3461,13 @@
       "example": "examples/a-row-keeps-its-sequence-across-the-crossing/spec.e2e.yml",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended combination, boundary or failure contract. - assert: { doc: { tgt_file.orders: { where: { id: 1 }, expect: { seq: 1 } } } }"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/a-script-emits-two-distinct-rows/spec.e2e.yml",
+      "nightly": "feature",
+      "reason": "R-FEATURE: JavaScript fan-out preserves two distinct row images across successive ctx.emit calls followed by return null."
     },
     {
       "module": "e2e",
@@ -3537,6 +3689,13 @@
     {
       "module": "e2e",
       "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/renamed-tables-choose-their-own-match-fields/spec.e2e.yml",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A renamed table overrides a node default that only exists on the other table."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
       "example": "examples/rows-confirmed-by-a-target-are-counted-where-they-landed/spec.e2e.yml",
       "nightly": "basic",
       "reason": "R-BASIC: Classical Pipeline sync, merge, lifecycle or required diagnostic guarantee. - cdc: { src_file.orders: insert 2 }"
@@ -3589,6 +3748,13 @@
       "example": "examples/two-tables-become-one-document-in-the-managed-store/spec.e2e.yml",
       "nightly": "basic",
       "reason": "R-BASIC: Parent and child tables produce two managed order documents, preserving each customer and the respective item counts of three and one."
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PublishedExamplesIT",
+      "example": "examples/two-targets-follow-a-renamed-nest-key/spec.e2e.yml",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Both Nest destinations follow a renamed key through child deletion, reparenting, repeated root moves and deletion."
     },
     {
       "module": "e2e",
@@ -3960,7 +4126,7 @@
       "module": "e2e",
       "class": "io.tapstate.e2e.UpgradeFromPublishedImageIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aStoreTheReleasedBuildWroteBecomesWhatAFreshInstallOfThisBuildWouldHave"
+      "reason": "R-FEATURE: Extended integration contract; released native upgrade continues delivery, and the real legacy layout is refused without writes. aStoreTheReleasedBuildWroteBecomesWhatAFreshInstallOfThisBuildWouldHave, aRealLegacyStoreIsRefusedWithoutBeingChanged"
     },
     {
       "module": "e2e",

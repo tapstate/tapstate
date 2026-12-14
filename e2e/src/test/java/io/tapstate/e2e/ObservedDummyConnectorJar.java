@@ -20,6 +20,10 @@ final class ObservedDummyConnectorJar {
     private ObservedDummyConnectorJar() {}
 
     static byte[] build(byte[] original, Path witness) throws IOException, URISyntaxException {
+        return build(original, witness, false);
+    }
+
+    static byte[] build(byte[] original, Path witness, boolean countsOnly) throws IOException, URISyntaxException {
         Manifest manifest;
         byte[] spec = null;
         try (JarInputStream in = new JarInputStream(new ByteArrayInputStream(original))) {
@@ -41,6 +45,9 @@ final class ObservedDummyConnectorJar {
              var classes = Files.list(Path.of(resource.toURI()))) {
             for (Path file : classes.filter(Files::isRegularFile).sorted().toList()) {
                 put(out, PACKAGE + file.getFileName(), Files.readAllBytes(file));
+            }
+            if (countsOnly) {
+                put(out, "dummy-counts-only.txt", new byte[0]);
             }
             put(out, "observed-dummy-spec.json", spec);
             put(out, "dummy-witness-path.txt", witness.toAbsolutePath().toString().getBytes(StandardCharsets.UTF_8));

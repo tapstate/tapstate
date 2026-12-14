@@ -1,10 +1,22 @@
 package io.tapstate.app;
 
+import io.tapstate.control.core.AnalyticsRetry;
+
 import io.tapstate.cloud.sdk.ApiException;
 import io.tapstate.cloud.sdk.api.C2ClusterEventsApi;
 import io.tapstate.cloud.sdk.model.ClusterEventRequest;
+import io.tapstate.control.core.ConnectionTestService.RequestedTest;
+import io.tapstate.control.core.PipelineDraftService.FirstPublicationAttempt;
+import io.tapstate.core.common.ConnectorErrorDefinitions;
+import io.tapstate.core.common.ProductErrorModule;
+import io.tapstate.core.common.TapstateErrorCode;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.PipelineNode;
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.spi.store.ConnectionTestResult;
+import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineRunAttempt;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
 import org.apache.hc.client5.http.impl.classic.HttpClients;
 import org.apache.hc.core5.io.CloseMode;
@@ -14,9 +26,12 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
@@ -28,6 +43,8 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /** Internal occurrence keys are used by the control plane's existing event-center unique index. */
 final class CloudProductOutcomes implements AutoCloseable {
@@ -72,34 +89,219 @@ final class CloudProductOutcomes implements AutoCloseable {
     }
 
     void connection(ConnectionTestResult result) {
-        String event = result.outcome() == ConnectionTestResult.Outcome.PASSED
-                ? "data_source_connection_success" : "data_source_connection_failed";
-        String type = switch (result.connectorId().toLowerCase(Locale.ROOT)) {
-            case "mongodb", "mongodb-atlas" -> "mongodb";
-            case "postgres", "postgresql" -> "postgresql";
-            case "mssql", "sqlserver" -> "sqlserver";
-            case "oracle" -> "oracle";
-            case "mysql" -> "mysql";
-            default -> "other";
-        };
-        submit(event, UUID.randomUUID().toString(), Instant.ofEpochMilli(result.testedAt()), Map.of("source_type", type), null);
+        boolean passed = result.outcome() == ConnectionTestResult.Outcome.PASSED;
+        String event = passed ? "data_source_connection_success" : "data_source_connection_failed";
+        var parameters = new LinkedHashMap<>(connectionDimensions(result.connectorId()));
+        if (!passed) {
+            parameters.put("error_code", ConnectorErrorDefinitions.TEST_FAILED.code());
+            parameters.put("failure_stage", "connection_check");
+        }
+        submit(event, UUID.randomUUID().toString(), Instant.ofEpochMilli(result.testedAt()), parameters, null);
     }
 
-    void created() {
-        submit("pipeline_created", UUID.randomUUID().toString(), Instant.now(), Map.of(), null);
+    RequestedTest beginConnectionTest(String connectorId, AnalyticsRetry retry) {
+        if (!transportAllowed) return null;
+        var attempt = new ProductAttempt(retry);
+        var dimensions = connectionDimensions(connectorId);
+        submit("data_source_connection_start", attempt.id, attempt.startedAt, attempt.parameters(dimensions), null);
+        return new RequestedTest() {
+            @Override public void completed(ConnectionTestResult result) {
+                Instant testedAt = Instant.ofEpochMilli(result.testedAt());
+                Instant occurredAt = testedAt.isBefore(attempt.startedAt) ? attempt.startedAt : testedAt;
+                if (result.outcome() == ConnectionTestResult.Outcome.PASSED) {
+                    submit("data_source_connection_success", attempt.id, occurredAt, attempt.parameters(dimensions), null);
+                } else {
+                    failed(ConnectorErrorDefinitions.TEST_FAILED.code(), false, occurredAt);
+                }
+            }
+
+            @Override public void refused(TapstateException failure) {
+                var code = failure.code().code();
+                failed(code, ConnectorErrorDefinitions.TEST_TIMEOUT.code().equals(code)
+                        && !"cancelled".equals(failure.args().get("timeout")), clock.instant());
+            }
+
+            @Override public void failedUnexpectedly() {
+                failed(ConnectorErrorDefinitions.TEST_FAILED.code(), false, clock.instant());
+            }
+
+            private void failed(String code, boolean confirmedTimeout, Instant occurredAt) {
+                var parameters = attempt.parameters(dimensions);
+                if (ProductErrorModule.isRegistered(code)) parameters.put("error_code", code);
+                parameters.put("failure_stage", "connection_check");
+                parameters.put("error_category", confirmedTimeout ? "timeout" : "connection_check");
+                parameters.put("duration_ms", attempt.durationMs());
+                submit("data_source_connection_failed", attempt.id, occurredAt, parameters, null);
+            }
+        };
+    }
+
+    private static Map<String, Object> connectionDimensions(String connectorId) {
+        String connector = connectorType(connectorId);
+        return Map.of("source_type", sourceType(connector), "connector_type", connector);
+    }
+
+    static Map<String, Object> executionSourceDimensions(ConnectorRunBindings bindings) {
+        Set<String> connectors = bindings.effective().stream()
+                .filter(binding -> binding.purpose() == PipelineNode.Purpose.CAPTURE)
+                .map(binding -> connectorType(binding.connectorId()))
+                .collect(Collectors.toUnmodifiableSet());
+        if (connectors.isEmpty()) return Map.of();
+        Set<String> sources = connectors.stream().map(CloudProductOutcomes::sourceType).collect(Collectors.toUnmodifiableSet());
+        return Map.of("source_type", singleOrMixed(sources), "connector_type", singleOrMixed(connectors));
+    }
+
+    static PipelineRunAttempt.Dimensions plannedTaskDimensions(PipelineResource pipeline,
+            Collection<io.tapstate.core.model.SourceResource> selected) {
+        var connectors = selected.stream().map(source -> connectorType(source.connector()))
+                .collect(Collectors.toUnmodifiableSet());
+        var sources = connectors.stream().map(CloudProductOutcomes::sourceType).collect(Collectors.toUnmodifiableSet());
+        return new PipelineRunAttempt.Dimensions(sources.isEmpty() ? null : singleOrMixed(sources),
+                connectors.isEmpty() ? null : singleOrMixed(connectors), pipelineType(pipeline));
+    }
+
+    static Map<String, Object> taskFailureDimensions(String code) {
+        if (code == null || !ProductErrorModule.isRegistered(code)) return Map.of();
+        if (ConnectorErrorDefinitions.READ_TIMEOUT.code().equals(code)) {
+            return Map.of("error_code", code, "error_category", "timeout", "failure_stage", "source_read");
+        }
+        if (ConnectorErrorDefinitions.LOGMINER_PREFLIGHT_TIMEOUT.code().equals(code)) {
+            return Map.of("error_code", code, "error_category", "timeout", "failure_stage", "execution_start");
+        }
+        String stage = "execution";
+        if (ConnectorErrorDefinitions.READ_FAILED.code().equals(code)) {
+            stage = "source_read";
+        } else if (ConnectorErrorDefinitions.WRITE_FAILED.code().equals(code)) {
+            stage = "destination_write";
+        }
+        return Map.of("error_code", code, "failure_stage", stage);
+    }
+
+    private static String singleOrMixed(Set<String> values) {
+        return values.size() == 1 ? values.iterator().next() : "mixed";
+    }
+
+    private static String connectorType(String value) {
+        String connectorId = value.toLowerCase(Locale.ROOT);
+        return switch (connectorId) {
+            case "postgres", "postgresql" -> "postgresql";
+            case "mssql", "sqlserver" -> "sqlserver";
+            case "mongodb", "mongodb-atlas", "oracle", "mysql", "aws-rds-mysql", "mysql-pxc", "db2", "db2i", "dummy" -> connectorId;
+            default -> "other";
+        };
+    }
+
+    private static String sourceType(String connector) {
+        return switch (connector) {
+            case "mongodb-atlas" -> "mongodb";
+            case "aws-rds-mysql", "mysql-pxc" -> "mysql";
+            case "db2i" -> "db2";
+            case "dummy" -> "other";
+            default -> connector;
+        };
+    }
+
+    void created(PipelineResource pipeline) {
+        submit("pipeline_created", UUID.randomUUID().toString(), clock.instant(), Map.of("pipeline_type", pipelineType(pipeline)), null);
+    }
+
+    private static String pipelineType(PipelineResource pipeline) {
+        if (pipeline.view() != null && pipeline.serve() != null) {
+            return "view_and_serve";
+        }
+        if (pipeline.view() != null) return "view";
+        return pipeline.serve() != null ? "serve" : "draft";
+    }
+
+    FirstPublicationAttempt beginPipelineCreation(AnalyticsRetry retry) {
+        return beginPipelineCreation(retry, null);
+    }
+
+    FirstPublicationAttempt beginPipelineCreation(AnalyticsRetry retry, PipelineResource definition) {
+        if (!transportAllowed) return null;
+        var attempt = new ProductAttempt(retry);
+        String type = definition == null ? "draft" : pipelineType(definition);
+        submit("pipeline_create_start", attempt.id, attempt.startedAt, attempt.parameters(Map.of("pipeline_type", type)), null);
+        return new FirstPublicationAttempt() {
+            @Override public void created(PipelineResource definition) {
+                submit("pipeline_created", attempt.id, clock.instant(),
+                        attempt.parameters(Map.of("pipeline_type", pipelineType(definition))), null);
+            }
+
+            @Override public void failed(TapstateErrorCode code, Phase phase, PipelineResource definition) {
+                var parameters = attempt.parameters(Map.of("pipeline_type", definition == null ? "draft" : pipelineType(definition)));
+                if (ProductErrorModule.isRegistered(code.code())) parameters.put("error_code", code.code());
+                parameters.put("failure_stage", phase.name().toLowerCase(Locale.ROOT));
+                parameters.put("error_category", phase == Phase.REQUEST_VALIDATION ? "configuration" : "creation");
+                parameters.put("duration_ms", attempt.durationMs());
+                submit("pipeline_create_failed", attempt.id, clock.instant(), parameters, null);
+            }
+        };
+    }
+
+    private final class ProductAttempt {
+        private final String operationId;
+        private final int retryCount;
+        private final String id = UUID.randomUUID().toString();
+        private final Instant startedAt = clock.instant();
+        private final long startedNanos = System.nanoTime();
+
+        ProductAttempt(AnalyticsRetry retry) {
+            operationId = retry == null ? UUID.randomUUID().toString() : retry.operationId().toString();
+            retryCount = retry == null ? 0 : retry.retryCount();
+        }
+
+        Map<String, Object> parameters(Map<String, Object> dimensions) {
+            var params = new LinkedHashMap<>(dimensions);
+            params.put("operation_id", operationId);
+            params.put("attempt_id", id);
+            params.put("retry_count", retryCount);
+            return params;
+        }
+
+        long durationMs() { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos); }
     }
 
     PipelineOutcomeReceipts pipelineReceipts() {
         return transportAllowed ? new PipelineOutcomeReceipts(this, clock) : null;
     }
 
-    void pipeline(String event, PipelineIntentScope scope, long epoch, Instant at, Consumer<Delivery> receipt) {
+    static Map<String, Object> taskAttempt(PipelineRunAttempt attempt, Map<String, Object> dimensions, Instant failureAt) {
+        if (attempt == null) return dimensions;
+        var params = new LinkedHashMap<String, Object>();
+        var planned = attempt.dimensions();
+        if (planned.sourceType() != null) params.put("source_type", planned.sourceType());
+        if (planned.connectorType() != null) params.put("connector_type", planned.connectorType());
+        if (planned.pipelineType() != null) params.put("pipeline_type", planned.pipelineType());
+        params.putAll(dimensions);
+        params.put("operation_id", attempt.operationId().toString());
+        params.put("attempt_id", attempt.attemptId().toString());
+        params.put("retry_count", attempt.retryCount());
+        if (failureAt != null) {
+            params.put("duration_ms", failureAt.isBefore(attempt.startedAt()) ? 0L
+                    : Duration.between(attempt.startedAt(), failureAt).toMillis());
+        }
+        return Map.copyOf(params);
+    }
+
+    void task(String event, PipelineRunAttempt attempt, Instant at,
+            Supplier<Map<String, Object>> parameters, Consumer<Delivery> receipt) {
+        submit(event, attempt.attemptId().toString(), at, parameters, receipt);
+    }
+
+    void pipeline(String event, PipelineIntentScope scope, long epoch, Instant at,
+            Supplier<Map<String, Object>> parameters, Consumer<Delivery> receipt) {
         String occurrence = scope.cacheIncarnation() + "/" + scope.bindingVersion() + "/" + scope.stateGeneration()
                 + "/" + epoch + "/" + scope.pipelineId();
-        submit(event, occurrence, at, Map.of(), receipt);
+        submit(event, occurrence, at, parameters, receipt);
     }
 
     private void submit(String event, String occurrence, Instant at, Map<String, Object> params, Consumer<Delivery> receipt) {
+        submit(event, occurrence, at, () -> params, receipt);
+    }
+
+    private void submit(String event, String occurrence, Instant at, Supplier<Map<String, Object>> parameters,
+            Consumer<Delivery> receipt) {
         if (!transportAllowed) return;
         String key = UUID.nameUUIDFromBytes((settings.clusterId() + "/" + event + "/" + occurrence)
                 .getBytes(StandardCharsets.UTF_8)).toString();
@@ -108,7 +310,7 @@ final class CloudProductOutcomes implements AutoCloseable {
                 Delivery delivery = Delivery.RETRYABLE;
                 try {
                     var body = new ClusterEventRequest().type("cluster.product." + event)
-                            .severity(ClusterEventRequest.SeverityEnum.INFO).occurredAt(Date.from(at)).dedupeKey(key).payload(params);
+                            .severity(ClusterEventRequest.SeverityEnum.INFO).occurredAt(Date.from(at)).dedupeKey(key).payload(parameters.get());
                     delivery = deliver(body, receipt != null);
                     if (delivery != Delivery.ACCEPTED) noteLoss(unconfirmed, "unconfirmed", event);
                 } finally {

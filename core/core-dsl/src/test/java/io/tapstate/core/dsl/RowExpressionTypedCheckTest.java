@@ -23,6 +23,22 @@ import org.junit.jupiter.api.Test;
 class RowExpressionTypedCheckTest {
 
     @Test
+    void macroVariablesDoNotReadTheEnvelopeBindingsTheyShadow() {
+        var localTime = RowExpressions.rowInputs("after.flags.exists(ts, ts > 0) ? after.id : 0");
+        assertThat(localTime.columns()).containsExactlyInAnyOrder("flags", "id");
+        assertThat(localTime.requiresOriginalEvent()).isFalse();
+
+        var localRow = RowExpressions.rowInputs("after.rows.exists(before, before.amount > 0) ? after.id : 0");
+        assertThat(localRow.columns()).containsExactlyInAnyOrder("rows", "id");
+        assertThat(localRow.requiresOriginalEvent()).isFalse();
+        assertThat(RowExpressions.supportsImageReplay("after.flags.exists(before, before > 0)")).isTrue();
+
+        var actualEventTime = RowExpressions.rowInputs("after.flags.exists(ts, ts > 0) ? ts : 0");
+        assertThat(actualEventTime.columns()).containsExactly("flags");
+        assertThat(actualEventTime.requiresOriginalEvent()).isTrue();
+    }
+
+    @Test
     void orderingRejectsStaticallyNullOperandsButEqualityStillAcceptsThem() {
         for (String expression : List.of("null > 25", "25 < null", "after.amount <= null")) {
             assertThat(RowExpressions.predicateError(expression)).as(expression).isNotNull();

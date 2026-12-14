@@ -5,6 +5,10 @@ import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.core.lifecycle.CasOutcome;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.EpochCas;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.spi.store.PendingPipelineResume;
+import io.tapstate.spi.store.ResumeMetrics;
 import io.tapstate.spi.store.StateStore;
 
 import java.time.Instant;
@@ -19,7 +23,7 @@ import java.util.Optional;
  * hook lets a test slip a competing writer in just before a compare-and-swap, staging the artificial
  * failover that a single node never produces on its own.
  */
-final class InMemoryStateStore implements StateStore {
+final class InMemoryStateStore implements StateStore, StateStore.UnscopedStopAdmissions {
     @Override
     public void delete(String pipelineId) {
         throw new UnsupportedOperationException("removal is not exercised by this double");
@@ -27,6 +31,8 @@ final class InMemoryStateStore implements StateStore {
 
 
     private final Map<String, CheckpointDoc> docs = new HashMap<>();
+    private final Map<String, PendingPipelineResume> resumes = new HashMap<>();
+    private final Map<String, Long> stopAdmissions = new HashMap<>();
     private Runnable beforeSwap = () -> {};
     private int swapAttempts = 0;
     WorkloadClaimFence liveFence;
@@ -34,6 +40,23 @@ final class InMemoryStateStore implements StateStore {
     @Override
     public Optional<CheckpointDoc> read(String pipelineId) {
         return Optional.ofNullable(docs.get(pipelineId));
+    }
+
+    @Override
+    public Optional<Reading> readForStopAdmission(String pipelineId) {
+        return read(pipelineId).map(checkpoint -> new Reading(checkpoint, stopAdmissions.get(pipelineId)));
+    }
+
+    @Override
+    public CasOutcome admitStop(Reading original, Instant at) {
+        var checkpoint = original.checkpoint();
+        String id = checkpoint.pipelineId();
+        var outcome = compareAndSwap(id, checkpoint.epoch(), checkpoint.stateJson(), at);
+        if (outcome instanceof CasOutcome.Applied) {
+            long first = original.firstAdmissionEpoch() == null ? checkpoint.epoch() : original.firstAdmissionEpoch();
+            stopAdmissions.put(id, first);
+        }
+        return outcome;
     }
 
     @Override
@@ -69,8 +92,26 @@ final class InMemoryStateStore implements StateStore {
         CasOutcome outcome = EpochCas.swap(current, expectedEpoch, nextStateJson, touchTime);
         if (outcome instanceof CasOutcome.Applied applied) {
             docs.put(pipelineId, applied.next());
+            stopAdmissions.remove(pipelineId);
         }
         return outcome;
+    }
+
+    @Override public CasOutcome acceptResume(String id, long epoch, Instant at, ResumeMetrics.Transition metrics,
+            PendingPipelineResume resume) {
+        var result = compareAndSwap(id, epoch, StateJson.of(PipelineState.RUNNING), at);
+        if (result instanceof CasOutcome.Applied) resumes.put(id, resume);
+        return result;
+    }
+
+    @Override public Optional<PendingPipelineResume> pendingResume(CheckpointDoc expected) {
+        return Optional.ofNullable(resumes.get(expected.pipelineId()))
+                .filter(resume -> resume.acceptedEpoch() == expected.epoch() && expected.equals(docs.get(expected.pipelineId())));
+    }
+
+    @Override public boolean acknowledgeResume(String id, PendingPipelineResume resume) {
+        var current = docs.get(id);
+        return current != null && current.epoch() == resume.acceptedEpoch() && resumes.remove(id, resume);
     }
 
     @Override public CasOutcome recordLeaseRecovery(String id, CheckpointDoc expected,

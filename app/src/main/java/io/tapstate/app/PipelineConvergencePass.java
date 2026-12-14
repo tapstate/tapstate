@@ -8,6 +8,7 @@ import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineStoreViews;
 import io.tapstate.spi.store.StateStore;
+import io.tapstate.spi.store.SinkPreparationStore;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimType;
 
@@ -31,6 +32,29 @@ final class PipelineConvergencePass {
     private final Runnable requireActive;
     private final io.tapstate.runtime.scheduler.ScopedPipelineStateStore state;
     private final AtomicReference<PipelineCaptureBindings> captures = new AtomicReference<>();
+    private RetainedSwitch retainedSwitch;
+
+    record PreparedNest(StoppedNestStaging stage, SinkPreparationStore.NestReplacement replacement) implements AutoCloseable {
+        @Override public void close() { stage.close(); }
+    }
+
+    record RetainedSwitch(WorkloadClaimFence prior, SinkPreparationStore.MatchFieldChange change,
+            StoppedWriterCoverage stopped, Runnable requireCurrent, KeyMoveRecovery.VerifiedLogs verifyTargets,
+            java.util.function.Supplier<PreparedNest> prepareNest) {}
+
+    void stageRetainedSwitch(RetainedSwitch plan) {
+        if (retainedSwitch != null || !claim().equals(plan.prior())
+                || !intent.desired().revision().equals(plan.change().candidate().pipelineHash())) throw fenced();
+        retainedSwitch = plan;
+    }
+
+    RetainedSwitch takeRetainedSwitch(WorkloadClaimFence prior) {
+        var plan = retainedSwitch;
+        retainedSwitch = null;
+        if (plan != null && (!prior.equals(plan.prior())
+                || claim().executionGeneration() != Math.addExact(prior.executionGeneration(), 1))) throw fenced();
+        return plan;
+    }
 
     private final io.tapstate.spi.store.RateHistoryStore rateHistory = rateHistory(null);
 
@@ -94,7 +118,22 @@ final class PipelineConvergencePass {
         @Override public void delete(String pipelineId) { throw fenced(); }
     };
 
+    private java.util.function.BooleanSupplier currentIntent = () -> true;
+    void verifyIntentWith(java.util.function.BooleanSupplier verify) { currentIntent = verify; }
+    void requireCurrentIntent() {
+        if (!currentIntent.getAsBoolean())
+            throw new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+    }
+
+    private io.tapstate.spi.store.ClusterRecoveryStore.Item recovery;
+    void recovering(io.tapstate.spi.store.ClusterRecoveryStore.Item item) { recovery = item; }
+    io.tapstate.spi.store.ClusterRecoveryStore.Item recovery() { return recovery; }
+
+    private io.tapstate.spi.store.WorkloadClaim priorClaim;
+    Optional<io.tapstate.spi.store.WorkloadClaim> priorClaim() { return Optional.ofNullable(priorClaim); }
+
     private long displacedExecution;
+    private long displacedExecutionClaimGeneration;
     private TapstateException renewalFailure;
 
     void renewalFailed(TapstateException failure) { renewalFailure = Objects.requireNonNull(failure); }
@@ -104,15 +143,23 @@ final class PipelineConvergencePass {
             PipelineStoreViews views, Runnable requireActive,
             java.util.function.Consumer<PipelineConvergencePass> advancedObserver) {
         this(intent, WorkloadClaimFence.from(persisted), views, requireActive, advancedObserver);
+        this.priorClaim = persisted;
         if (persisted.executionGeneration() > 0
                 && persisted.contextExecutionGeneration() == persisted.executionGeneration()
                 && persisted.executionClaimGeneration() > 0
                 && persisted.executionClaimGeneration() < persisted.claimGeneration()) {
             displacedExecution = persisted.executionGeneration();
+            displacedExecutionClaimGeneration = persisted.executionClaimGeneration();
         }
     }
 
     long displacedExecution() { return displacedExecution; }
+
+    boolean displacedCaptureFenceUnknown(ExecutionFence original) {
+        return displacedExecution > 0 && (original == null || scope().equals(original.scope())
+                && original.executionGeneration() == displacedExecution
+                && original.claimGeneration() > displacedExecutionClaimGeneration);
+    }
 
     PipelineConvergencePass(PipelineIntentSnapshot intent, WorkloadClaimFence original,
             PipelineStoreViews views, Runnable requireActive) {
@@ -241,6 +288,19 @@ final class PipelineConvergencePass {
     /** Called before any later start step may throw; no other pass or asynchronous DAG retains this object. */
     void advanced(WorkloadClaimFence actual) {
         advance(actual, false);
+    }
+
+    void rebasedForStart(WorkloadClaimFence next) {
+        var before = claim.get();
+        if (before.equals(next)) return;
+        if (!before.key().equals(next.key()) || !before.owner().equals(next.owner())
+                || before.claimGeneration() != next.claimGeneration()
+                || before.executionGeneration() != next.executionGeneration()
+                || next.topologyRevision() <= before.topologyRevision()
+                || !claim.compareAndSet(before, next)) {
+            throw fenced();
+        }
+        advancedObserver.accept(this);
     }
 
     /** Only a new submission, after the old run retires, may adopt a forward committed topology. */

@@ -76,7 +76,12 @@ class ApiExceptionHandler {
             e = new TapstateException(ControlError.STORAGE_QUOTA_EXCEEDED, Map.of(), null);
         markCloudError(e.code());
         // Sorted so the params render identically regardless of throw-site order (a stable machine contract).
-        ApiError body = diagnosed(ApiError.from(e, catalog, requestLocale()));
+        Locale locale = requestLocale();
+        ApiError body = ApiError.from(e, catalog, locale);
+        if (e instanceof ArtifactController.SourceReferenceRefusal refusal) {
+            body = ArtifactController.withSourceReferenceHint(body, refusal.resolveStored, catalog, locale);
+        }
+        body = diagnosed(body);
         HttpStatus status=statusFor(e.code());
         if(e.code()==io.tapstate.core.validation.ValidationError.VALUE_LIMIT_EXCEEDED
                 &&java.util.Set.of("validation.metadataFrames","validation.processEnvelope","validation.cooperativeHeadroom").contains(e.args().get("limit")))status=HttpStatus.TOO_MANY_REQUESTS;
@@ -195,6 +200,10 @@ class ApiExceptionHandler {
             Map.entry(ControlError.STORAGE_DATABASES_OVERLAP.code(), HttpStatus.BAD_REQUEST),
             Map.entry(ControlError.STORAGE_SCOPE_CONFLICT.code(), HttpStatus.CONFLICT),
             Map.entry(ControlError.STORAGE_TEST_FAILED.code(), HttpStatus.BAD_REQUEST),
+            Map.entry(ControlError.STORAGE_CACHE_PROFILE_REFRESH_REQUIRED.code(), HttpStatus.CONFLICT),
+            Map.entry(ControlError.STORAGE_CACHE_PING_INSUFFICIENT.code(), HttpStatus.BAD_REQUEST),
+            Map.entry(ControlError.STORAGE_CACHE_ROLLBACK_UNCONFIRMED.code(), HttpStatus.SERVICE_UNAVAILABLE),
+            Map.entry(ControlError.STORAGE_CACHE_PROFILE_CONFIRM_REQUIRED.code(), HttpStatus.CONFLICT),
             Map.entry(ControlError.STORAGE_TEST_REQUIRED.code(), HttpStatus.CONFLICT),
             Map.entry(ControlError.STORAGE_UNAVAILABLE.code(), HttpStatus.SERVICE_UNAVAILABLE),
             Map.entry(ControlError.RETRY_SETTINGS_REVISION_CONFLICT.code(), HttpStatus.CONFLICT),
@@ -206,6 +215,7 @@ class ApiExceptionHandler {
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.CONFIGURATION_IMPORT_REFUSED.code(), HttpStatus.CONFLICT),
             Map.entry("io.pipeline-state-rebuild-required", HttpStatus.CONFLICT),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.PIPELINE_STATE_REBUILD_REQUIRED.code(), HttpStatus.CONFLICT),
+            Map.entry(io.tapstate.core.common.IoErrorDefinitions.KEY_MOVE_RECOVERY_UNCERTAIN.code(), HttpStatus.CONFLICT),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.PIPELINE_CLEAR_UNPROVEN.code(), HttpStatus.CONFLICT),
             Map.entry(io.tapstate.core.common.IoErrorDefinitions.CLEARING_PIPELINE_INPUT_CONFLICT.code(), HttpStatus.CONFLICT),
             Map.entry("io.pipeline-table-selection-rebuild-required", HttpStatus.CONFLICT),

@@ -1,0 +1,24 @@
+version: tapstate/v1
+kind: pipeline
+id: emit_two_orders
+source:
+  - { id: src_file, srs: false }
+settings: { read_mode: cdc_only }
+transforms:
+  - id: expand_order
+    type: js
+    from: [orders]
+    script: |
+      function process(record, ctx) {
+        record.after.id = 101;
+        record.after.seq = 11;
+        ctx.emit(record);
+        record.after.id = 102;
+        record.after.seq = 22;
+        ctx.emit(record);
+        return null;
+      }
+serve:
+  from: expand_order
+  sync:
+    - { source: tgt_file, write_mode: append }

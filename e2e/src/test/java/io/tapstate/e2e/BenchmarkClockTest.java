@@ -43,6 +43,15 @@ class BenchmarkClockTest {
         assertTrue(sample(100, 1_110, 101).consistentWith(start));
     }
 
+    @Test
+    void acceptsAStableClockAfterTheAcknowledgementThreadWasDescheduled() {
+        var start = sample(0, 1_000, 0);
+        var observed = sample(200, 1_200, 200);
+        assertTrue(start.admitsAcknowledgement(sample(100, 1_125, 125), observed));
+        assertFalse(start.admitsAcknowledgement(sample(125, 1_125, 100), observed));
+        assertFalse(start.admitsAcknowledgement(sample(100, 1_060, 125), observed));
+    }
+
     private static BenchmarkClock.Sample sample(long beforeMillis, long epochMillis, long afterMillis) {
         return new BenchmarkClock.Sample(TimeUnit.MILLISECONDS.toNanos(beforeMillis), epochMillis,
                 TimeUnit.MILLISECONDS.toNanos(afterMillis));

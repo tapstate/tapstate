@@ -14,6 +14,7 @@ import io.tapstate.spi.store.ArtifactMutation;
 import io.tapstate.spi.store.ArtifactBatchWrite;
 import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.StoredArtifactRecord;
+import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.spi.store.ArtifactWrite;
 import io.tapstate.spi.store.IoError;
 
@@ -26,6 +27,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -125,6 +127,10 @@ final class SecretTrackingArtifactStore implements ArtifactStore {
         return trackedRead(() -> delegate.get(id), Optional::stream);
     }
 
+    @Override public Map<String, Resource> getAll(java.util.Set<String> ids) {
+        return trackedRead(() -> delegate.getAll(ids), rows -> rows.values().stream());
+    }
+
     @Override public Optional<io.tapstate.spi.store.SourceBindingSnapshot> sourceBinding(String id) {
         return trackedRead(() -> delegate.sourceBinding(id), value -> value.stream().map(binding -> binding.source()));
     }
@@ -168,6 +174,14 @@ final class SecretTrackingArtifactStore implements ArtifactStore {
 
     @Override public ReadableInventory readableInventory(String kind, String id) {
         return trackedInventory(() -> Optional.of(delegate.readableInventory(kind, id))).orElseThrow();
+    }
+
+    @Override public ReadableInventory readableInventory(String kind, Set<String> ids) {
+        return trackedInventory(() -> Optional.of(delegate.readableInventory(kind, ids))).orElseThrow();
+    }
+
+    @Override public ReadableInventory readableInventory(String kind, Set<String> ids, boolean verifyUntypedLookup) {
+        return trackedInventory(() -> Optional.of(delegate.readableInventory(kind, ids, verifyUntypedLookup))).orElseThrow();
     }
 
     private Optional<ReadableInventory> trackedInventory(Supplier<Optional<ReadableInventory>> read) {
@@ -302,9 +316,10 @@ final class SecretTrackingArtifactStore implements ArtifactStore {
                 .map(path -> path.value(source.config()))
                 .filter(Objects::nonNull)
                 .forEach(value -> collectScalars(value, secrets));
+        boolean managedDefaultTarget = ViewTargetResolver.STATE_STORE_SOURCE_ID.equals(source.id())
+                || StorageBinding.defaultSourceId(StorageBinding.Mode.CLOUD).equals(source.id());
         boolean trackedMongoUri = "mongodb-atlas".equals(source.connector())
-                || ("mongodb".equals(source.connector())
-                        && ViewTargetResolver.STATE_STORE_SOURCE_ID.equals(source.id()));
+                || ("mongodb".equals(source.connector()) && managedDefaultTarget);
         if (trackedMongoUri && source.config().get("uri") instanceof String uri) {
             secrets.addAll(MongoUriUserInfo.secretValues(uri));
         }

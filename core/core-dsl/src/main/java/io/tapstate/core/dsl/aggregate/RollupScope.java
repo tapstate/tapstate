@@ -1,5 +1,8 @@
 package io.tapstate.core.dsl.aggregate;
 
+import io.tapstate.core.model.Embed;
+import io.tapstate.core.model.EmbedAs;
+
 import java.io.Serializable;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -34,6 +37,38 @@ public record RollupScope(
     /** A scope with only columns, which is what a referenced row is. */
     public static RollupScope ofColumns(Map<String, ValueType> columns, boolean known) {
         return new RollupScope(columns, known, Map.of(), Map.of(), Map.of());
+    }
+
+    /** Collects the visible columns, paths and nested rollup results of one rendered element. */
+    public static final class Element {
+        private final Map<String, ValueType> columns;
+        private final boolean known;
+        private final Map<String, RollupScope> objects = new LinkedHashMap<>();
+        private final Map<String, RollupScope> arrays = new LinkedHashMap<>();
+        private final Map<String, Boolean> gathered = new LinkedHashMap<>();
+
+        public Element(Map<String, ValueType> sourceColumns) {
+            columns = new LinkedHashMap<>(sourceColumns);
+            known = !columns.isEmpty();
+        }
+
+        public void addChild(Embed embed, Map<String, ValueType> types, boolean referenced) {
+            if (embed.as() == EmbedAs.FLAT) {
+                types.forEach(columns::putIfAbsent);
+            } else if (embed.path() != null) {
+                boolean array = embed.as() == EmbedAs.ARRAY;
+                if (referenced) (array ? arrays : objects).put(embed.path(), ofColumns(types, !types.isEmpty()));
+                else gathered.put(embed.path(), array);
+            }
+        }
+
+        public void addResult(String field, ValueType type) {
+            columns.put(field, type);
+        }
+
+        public RollupScope build() {
+            return new RollupScope(columns, known, objects, arrays, gathered);
+        }
     }
 
     /** Whether {@code path} is where one of this element's references renders. */

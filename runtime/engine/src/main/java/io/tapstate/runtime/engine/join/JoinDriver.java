@@ -226,7 +226,7 @@ public final class JoinDriver {
         }
         this.factSource = plan.factSource().name();
         this.factReadColumns = List.copyOf(plan.readColumns().getOrDefault(this.factSource, List.of()));
-        this.dimensions = compile(plan.from(),
+        this.dimensions = compile(plan,
                 Objects.requireNonNull(dimensionRowKeyColumns, "dimensionRowKeyColumns"));
     }
 
@@ -1203,14 +1203,25 @@ public final class JoinDriver {
      * the far one has to travel through the near one to find its fact rows), and a join keyed on
      * anything but the driving source (the same problem written differently).
      */
-    private List<Dimension> compile(JoinTree tree,
+    /** Old bucket and row identity columns required to withdraw a dimension row. */
+    public static Map<String, List<String>> oldDimensionKeys(JoinPlan plan, Map<String, List<String>> rowKeys) {
+        var result = new LinkedHashMap<String, List<String>>();
+        for (var dimension : compile(plan, rowKeys)) {
+            var columns = new LinkedHashSet<>(dimension.dimensionColumns());
+            columns.addAll(dimension.rowKeyColumns());
+            result.put(dimension.source(), List.copyOf(columns));
+        }
+        return Map.copyOf(result);
+    }
+
+    private static List<Dimension> compile(JoinPlan plan,
             Map<String, List<String>> dimensionRowKeyColumns) {
         List<Dimension> collected = new ArrayList<>();
-        collect(tree, dimensionRowKeyColumns, collected);
+        collect(plan, plan.from(), dimensionRowKeyColumns, collected);
         return List.copyOf(collected.reversed());
     }
 
-    private void collect(JoinTree node, Map<String, List<String>> dimensionRowKeyColumns,
+    private static void collect(JoinPlan plan, JoinTree node, Map<String, List<String>> dimensionRowKeyColumns,
             List<Dimension> into) {
         if (node instanceof JoinTree.Source) {
             return;
@@ -1228,7 +1239,7 @@ public final class JoinDriver {
         List<String> factColumns = new ArrayList<>();
         List<String> dimensionColumns = new ArrayList<>();
         for (JoinTree.KeyPair pair : join.on()) {
-            if (!pair.left().source().equals(factSource)) {
+            if (!pair.left().source().equals(plan.factSource().name())) {
                 throw new IllegalArgumentException("this join carrier matches every dimension against "
                         + "the driving source, and '" + right.name() + "' is matched against '"
                         + pair.left().source() + "'");
@@ -1244,7 +1255,7 @@ public final class JoinDriver {
                 List.copyOf(dimensionColumns),
                 List.copyOf(dimensionRowKeyColumns.getOrDefault(right.name(), List.of())),
                 plan.outputColumns(right.name())));
-        collect(join.left(), dimensionRowKeyColumns, into);
+        collect(plan, join.left(), dimensionRowKeyColumns, into);
     }
 
     /**

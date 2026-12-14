@@ -3,6 +3,7 @@ package io.tapstate.spi.store;
 import io.tapstate.core.common.TapstateException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -19,6 +20,24 @@ public interface PipelineCachePreparations {
 
     /** Ordinary startup validates retained sources before inspecting the original target models in one read. */
     default boolean verifySourcesAndCheckSinkModels(PipelineIntentScope scope, PipelinePreparationInputs expected,
+            WorkloadClaimFence original, Runnable requireSinkActive) {
+        return verifySourcesAndInspectSinks(scope, expected, original, requireSinkActive).hasPreparedModels();
+    }
+
+    /** The entire verified roster, including inferred keys and targets without a stored model body. */
+    record RetainedSinks(boolean hasPreparedModels, List<SinkPreparationStore.Input> targets,
+            List<SinkPreparationStore.MatchLayout> layout) {
+        public RetainedSinks(boolean hasPreparedModels, List<SinkPreparationStore.Input> targets) {
+            this(hasPreparedModels, targets, List.of());
+        }
+
+        public RetainedSinks {
+            targets = List.copyOf(targets);
+            layout = List.copyOf(layout);
+        }
+    }
+
+    default RetainedSinks verifySourcesAndInspectSinks(PipelineIntentScope scope, PipelinePreparationInputs expected,
             WorkloadClaimFence original, Runnable requireSinkActive) {
         throw new UnsupportedOperationException("combined startup preparation read is not supported");
     }

@@ -174,7 +174,9 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
 
     static Optional<Observation> select(Reading reading, Document row, Document terminal) {
         var actual = reading.actual();
-        if (actual == PipelineState.RUNNING && !reading.live()) return Optional.empty();
+        var reservation = MongoStopReservation.read(reading.state());
+        boolean closing = reservation != null && !reservation.completed();
+        if (actual == PipelineState.RUNNING && !reading.live() && !closing) return Optional.empty();
         var current = decode(reading.access(), row, reading.key()).filter(value -> value.state() == actual);
         var failure = reading.terminalFailure();
         if (failure != null) {
@@ -190,9 +192,9 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         }
         if (terminal != null) return decode(reading.access(), terminal, terminal.get("_id", Document.class));
         if (current.isPresent()) return current;
+        if (closing) return Optional.of(new Observation(reading.pipeline(), actual,
+                Map.of(), Map.of(), Map.of(), null, null, List.of()));
         return switch (actual) {
-            // STOP first commits the checkpoint, then drains the job and may rebuild CONFIG/CACHE.
-            // Its matching observation witnesses that the stop actually finished.
             case FAILED, COMPLETED -> Optional.of(new Observation(reading.pipeline(), actual,
                     Map.of(), Map.of(), Map.of(), leaseRecoveryFailure(reading, actual), null, List.of()));
             default -> Optional.empty();

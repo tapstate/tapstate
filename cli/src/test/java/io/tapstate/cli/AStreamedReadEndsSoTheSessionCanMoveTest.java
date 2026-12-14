@@ -1,17 +1,27 @@
 package io.tapstate.cli;
 
+import io.tapstate.core.common.BootErrorDefinitions;
+import io.tapstate.core.common.JsonReader;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.Base64;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -349,6 +359,273 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"status", "logs"})
+    void theReplReattachesTheStreamToADiscoveredSameClusterMember(String verb) throws Exception {
+        boolean status = verb.equals("status");
+        String command = status ? "--watch" : "--follow";
+        String firstFrame = status ? statusFrame("RUNNING") : logFrame(1, "first member frame");
+        String secondFrame = status ? statusFrame("PAUSED") : logFrame(2, "second member frame");
+        String firstLine = status ? "pl1  running" : "first member frame";
+        String secondLine = status ? "pl1  paused" : "second member frame";
+        try (var other = new MemberFace("west", null, false);
+                var second = new MemberFace("east", secondFrame, true);
+                var first = new MemberFace("east", firstFrame, true);
+                var transport = new HttpControlPlaneClient();
+                var caller = Executors.newVirtualThreadPerTaskExecutor()) {
+            first.members = List.of(other, second);
+            var repl = new SocketRepl(transport, first);
+            Future<Boolean> stream = caller.submit(() -> repl.repl.dispatch(List.of(verb, "pl1", command)));
+            try {
+                // A socket flush does not prove the client received the frame before the drop.
+                repl.awaitOutput(firstLine);
+                first.dropStream();
+                assertThat(second.sent.await(10, TimeUnit.SECONDS))
+                        .as("stdout: %s; stderr: %s; upgrades: %s -> %s", repl.out, repl.err,
+                                first.upgrades, second.upgrades)
+                        .isTrue();
+                repl.awaitOutput(secondLine);
+                assertThat(repl.err.toString()).contains(CliError.AUTH_ISSUER_MISMATCH.code());
+                assertThat(first.upgrades).hasValue(1);
+                assertThat(second.upgrades).hasValue(1);
+                assertThat(other.discovery).hasValue(1);
+                assertThat(other.upgrades).hasValue(0);
+                assertThat(other.protectedRequests).hasValue(0);
+            } finally {
+                repl.repl.cancelStream();
+                stream.get(5, TimeUnit.SECONDS);
+            }
+            assertThat(repl.repl.session().landingNode()).isEqualTo(second.url());
+            assertThat(repl.repl.lastExitCode()).isZero();
+        }
+    }
+
+    @Test
+    void aClusterReadKeepsJsonOnStdoutWhenTheOnlySeedGoesAway() throws Exception {
+        try (var second = new MemberFace("east", null, false);
+                var first = new MemberFace("east", null, false);
+                var transport = new HttpControlPlaneClient()) {
+            first.members = List.of(second);
+            var repl = new SocketRepl(transport, first);
+            repl.repl.dispatch(List.of("cluster", "members", "-o", "json"), true);
+            assertThat(repl.repl.lastExitCode()).isZero();
+            assertThat(JsonReader.parse(repl.out.toString())).isInstanceOf(Map.class);
+            assertThat(repl.out.toString()).contains("\"clusterId\": \"east\"", second.url().toString());
+
+            int seedRequestsBeforeClose = first.protectedRequests.get();
+            first.close();
+            first.awaitStopped();
+            repl.out.getBuffer().setLength(0);
+            repl.repl.dispatch("cluster status -o json");
+            assertThat(repl.repl.lastExitCode()).isZero();
+            assertThat(JsonReader.parse(repl.out.toString())).isInstanceOf(Map.class);
+            assertThat(repl.out.toString()).contains("\"clusterId\": \"east\"", "FULL_CLUSTER_RESTART");
+            assertThat(repl.repl.session().landingNode())
+                    .as("landing after closing %s, with %s protected requests on the closed seed and %s on the survivor",
+                            first.url(), first.protectedRequests.get() - seedRequestsBeforeClose,
+                            second.protectedRequests.get())
+                    .isEqualTo(second.url());
+            assertThat(first.protectedRequests).hasValue(seedRequestsBeforeClose);
+            assertThat(second.protectedRequests).hasValue(1);
+        }
+    }
+
+    @Test
+    void pipelineStatusAndExplainUseTheSameClusterFactsAsTheClusterRead() throws Exception {
+        try (var seed = new MemberFace("east", null, false); var transport = new HttpControlPlaneClient()) {
+            var repl = new SocketRepl(transport, seed);
+            var cluster = repl.json("cluster", "status", "-o", "json");
+            assertThat(repl.json("cluster", "members", "-o", "json")).isEqualTo(cluster);
+            assertThat(cluster.get("observation")).isEqualTo(Map.of("revision", "frozen-7", "quorumPresent", true,
+                    "qualified", false, "source", "HAZELCAST"));
+            assertThat(cluster.get("lastProfileRejection")).isEqualTo(Map.of("nodeId", "new-node", "bootId", "new-boot",
+                    "candidateProfileHash", "different-profile", "state", "INCOMPATIBLE",
+                    "code", BootErrorDefinitions.CLUSTER_PROFILE_INVALID.code()));
+            var capacity = (Map<?, ?>) cluster.get("capacity");
+            assertThat(capacity.get("lastRefusal")).isEqualTo(Map.of("pipeline", "queued", "member", "member-one",
+                    "dimension", "processors"));
+            var running = ((List<?>) cluster.get("pipelines")).getFirst();
+            var backoff = ((List<?>) cluster.get("pipelines")).getLast();
+            for (String verb : List.of("status", "explain")) {
+                var answer = repl.json(verb, "pl1", "-o", "json");
+                var facts = (Map<?, ?>) answer.get("cluster");
+                assertThat(facts.get("clusterId")).isEqualTo(cluster.get("clusterId"));
+                assertThat(facts.get("topologyRevision")).isEqualTo(cluster.get("topologyRevision"));
+                assertThat(facts.get("pipeline")).isEqualTo(running);
+                assertThat(((Map<?, ?>) answer.get("explanation")).get("state")).isEqualTo("RUNNING");
+                var queued = repl.json(verb, "queued", "-o", "json");
+                assertThat(((Map<?, ?>) queued.get("cluster")).get("pipeline")).isEqualTo(backoff);
+                assertThat(queued.containsKey("explanation")).isFalse();
+            }
+            repl.out.getBuffer().setLength(0);
+            repl.repl.dispatch(List.of("cluster", "status"), true);
+            assertThat(repl.out.toString()).contains("RECOVERING", "FULL_CLUSTER_RESTART", "RETRY_BACKOFF",
+                    "CAPACITY_REFUSED", "queuePosition=1", "attempt=2", "appliedRecords", "qualified=false",
+                    "capacity used", "capacity refusal", "profile rejection", "INCOMPATIBLE");
+            repl.out.getBuffer().setLength(0);
+            repl.repl.dispatch("cluster status -o yaml");
+            assertThat(repl.repl.lastExitCode()).isZero();
+            assertThat(repl.out.toString()).contains("qualified: false", "lastProfileRejection:", "lastRefusal:");
+            repl.out.getBuffer().setLength(0);
+            repl.repl.dispatch(List.of("status", "queued"), true);
+            assertThat(repl.out.toString()).contains("RETRY_BACKOFF", "CAPACITY_REFUSED", "attempt=2");
+        }
+    }
+
+    private static String statusFrame(String state) {
+        return JsonOut.compact(Map.of("pipelineId", "pl1", "state", state));
+    }
+
+    private static String logFrame(long timestamp, String message) {
+        return JsonOut.compact(Map.of("pipelineId", "pl1", "lines",
+                List.of(Map.of("timestampMillis", timestamp, "level", "INFO", "message", message))));
+    }
+
+    private static final class SocketRepl {
+        final Repl repl;
+        final StringWriter out = new StringWriter();
+        final StringWriter err = new StringWriter();
+
+        SocketRepl(HttpControlPlaneClient transport, MemberFace seed) {
+            var commandLine = Cli.newCommandLine();
+            commandLine.setOut(new PrintWriter(out));
+            commandLine.setErr(new PrintWriter(err));
+            repl = new Repl(commandLine, Path.of("."), transport);
+            repl.installMachineToken("fixture-token");
+            assertThat(repl.connectForLaunch(seed.url().toString(), true)).isZero();
+        }
+
+        void awaitOutput(String line) throws InterruptedException {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!out.toString().contains(line) && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertThat(out.toString()).as("stderr: %s", err).contains(line);
+        }
+
+        Map<?, ?> json(String... args) {
+            out.getBuffer().setLength(0);
+            repl.dispatch(List.of(args), true);
+            assertThat(repl.lastExitCode()).as("stderr: %s", err).isZero();
+            return (Map<?, ?>) JsonReader.parse(out.toString());
+        }
+    }
+
+    /** One loopback face serves anonymous discovery, the typed read, and the product client's upgrade. */
+    private static final class MemberFace implements AutoCloseable {
+        private final ClosingWebsocketServer listener;
+        private final String cluster;
+        private final String frame;
+        private final boolean holdStream;
+        private volatile Socket streamConnection;
+        volatile List<MemberFace> members = List.of();
+        final AtomicInteger protectedRequests = new AtomicInteger();
+        final AtomicInteger discovery = new AtomicInteger();
+        final AtomicInteger upgrades = new AtomicInteger();
+        final CountDownLatch sent = new CountDownLatch(1);
+
+        MemberFace(String cluster, String frame, boolean holdStream) throws IOException {
+            this.cluster = cluster;
+            this.frame = frame;
+            this.holdStream = holdStream;
+            listener = ClosingWebsocketServer.serving(this::serve);
+        }
+
+        URI url() {
+            return listener.baseUrl();
+        }
+
+        private void serve(Socket connection) {
+            try {
+                connection.setSoTimeout(8000);
+                String head = ClosingWebsocketServer.readHead(connection.getInputStream());
+                String[] request = head.lines().findFirst().orElse("").split(" ");
+                if (request.length != 3) return;
+                boolean authorized = head.lines().anyMatch("Authorization: Bearer fixture-token"::equalsIgnoreCase);
+                if (authorized) protectedRequests.incrementAndGet();
+                switch (request[1]) {
+                    case "/healthz" -> reply(connection, "200 OK", Map.of());
+                    case "/.well-known/tapstate" -> {
+                        discovery.incrementAndGet();
+                        reply(connection, "200 OK", Map.of("clusterId", cluster, "issuer", "urn:tapstate:cluster:" + cluster,
+                                "apiVersion", "tapstate/v1", "authModes", List.of("password", "machine_token")));
+                    }
+                    case "/api/cluster/members" -> {
+                        if (!authorized) {
+                            reply(connection, "401 Unauthorized", Map.of());
+                            return;
+                        }
+                        reply(connection, "200 OK", Map.of("clusterId", cluster, "topologyRevision", 7,
+                                "recovery", Map.of("status", "RECOVERING", "cause", "FULL_CLUSTER_RESTART"),
+                                "profileGeneration", 2, "profileHash", "committed-profile",
+                                "observation", Map.of("revision", "frozen-7", "quorumPresent", true,
+                                        "qualified", false, "source", "HAZELCAST"),
+                                "lastProfileRejection", Map.of("nodeId", "new-node", "bootId", "new-boot",
+                                        "candidateProfileHash", "different-profile", "state", "INCOMPATIBLE",
+                                        "code", BootErrorDefinitions.CLUSTER_PROFILE_INVALID.code()),
+                                "capacity", Map.of("limits", Map.of("appliedRecords", 1000),
+                                        "used", Map.of("member-one", Map.of("appliedRecords", 100)),
+                                        "lastRefusal", Map.of("pipeline", "queued", "member", "member-one", "dimension", "processors")),
+                                "pipelines", List.of(Map.of("pipelineId", "pl1", "executionGeneration", 3,
+                                                "participating", List.of("member-one")),
+                                        Map.of("pipelineId", "queued", "recovery",
+                                                Map.of("status", "RETRY_BACKOFF", "queuePosition", 1, "attempt", 2,
+                                                        "reason", Map.of("kind", "CAPACITY_REFUSED",
+                                                                "code", "TS0370002")))),
+                                "members", members.stream().map(m -> Map.of("nodeId", m.cluster + "-" + m.url().getPort(),
+                                        "controlUrl", m.url().toString(), "state", "ACTIVE")).toList()));
+                    }
+                    case "/api/pipelines/pl1/explain" -> reply(connection, "200 OK", Map.of(
+                            "pipelineId", "pl1", "state", "RUNNING", "kind", "ACTIVE", "message", "The run is active.",
+                            "freshness", "FRESH", "evidence", List.of(), "cannotSay", List.of(), "next", Map.of(
+                                    "action", "OBSERVE", "message", "Observe its progress.")));
+                    case "/api/pipelines/queued/explain" -> reply(connection, "404 Not Found",
+                            Map.of("code", "TS0400001", "message", "No observation is available."));
+                    case "/api/pipelines/pl1/status/watch", "/api/pipelines/pl1/logs/follow" -> {
+                        upgrades.incrementAndGet();
+                        if (authorized && frame != null) stream(connection, head);
+                    }
+                    default -> reply(connection, "404 Not Found", Map.of());
+                }
+            } catch (IOException closed) {
+                // A dropped or cancelled stream closes its socket.
+            }
+        }
+
+        private void stream(Socket connection, String head) throws IOException {
+            ClosingWebsocketServer.replyToUpgrade(connection, ClosingWebsocketServer.handshakeKey(head));
+            streamConnection = connection;
+            ClosingWebsocketServer.sendFrame(connection, frame);
+            sent.countDown();
+            if (holdStream) {
+                while (connection.getInputStream().read() >= 0) { }
+            }
+        }
+
+        void dropStream() throws IOException {
+            streamConnection.close();
+        }
+
+        private static void reply(Socket connection, String status, Map<String, ?> json) throws IOException {
+            byte[] body = JsonOut.compact(json).getBytes(StandardCharsets.UTF_8);
+            var out = connection.getOutputStream();
+            out.write(("HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: "
+                    + body.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            out.write(body);
+        }
+
+        @Override
+        public void close() throws IOException {
+            listener.close();
+        }
+
+        void awaitStopped() throws InterruptedException {
+            assertThat(listener.accepting.join(Duration.ofSeconds(10)))
+                    .as("the member has stopped accepting and serving requests")
+                    .isTrue();
+        }
+    }
+
     /**
      * Accepts websocket connections, completes the handshake, and closes -- a member that went away
      * mid-stream. It keeps accepting afterwards, so an attach that should not happen is counted rather
@@ -363,6 +640,7 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
         private final boolean pong;
         private final boolean wrongPong;
         private final boolean waitForPeerClose;
+        private final java.util.function.Consumer<Socket> memberFace;
         private volatile boolean refuse;
         private volatile String requestLine;
         private final AtomicInteger pongs = new AtomicInteger();
@@ -379,11 +657,17 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
 
         private ClosingWebsocketServer(ServerSocket socket, String frame, boolean pong, boolean wrongPong,
                 boolean waitForPeerClose) {
+            this(socket, frame, pong, wrongPong, waitForPeerClose, null);
+        }
+
+        private ClosingWebsocketServer(ServerSocket socket, String frame, boolean pong, boolean wrongPong,
+                boolean waitForPeerClose, java.util.function.Consumer<Socket> memberFace) {
             this.socket = socket;
             this.frame = frame;
             this.pong = pong;
             this.wrongPong = wrongPong;
             this.waitForPeerClose = waitForPeerClose;
+            this.memberFace = memberFace;
             this.accepting = new Thread(this::acceptUntilClosed, "closing-websocket-server");
             this.accepting.setDaemon(true);
             this.accepting.start();
@@ -397,6 +681,11 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
 
         static ClosingWebsocketServer start(String frame) throws IOException {
             return new ClosingWebsocketServer(new ServerSocket(0, 16, InetAddress.getLoopbackAddress()), frame);
+        }
+
+        static ClosingWebsocketServer serving(java.util.function.Consumer<Socket> memberFace) throws IOException {
+            return new ClosingWebsocketServer(new ServerSocket(0, 16, InetAddress.getLoopbackAddress()),
+                    null, false, false, false, memberFace);
         }
 
         static ClosingWebsocketServer untilPeerCloses(String frame) throws IOException {
@@ -426,14 +715,13 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
             while (!socket.isClosed()) {
                 try (Socket connection = socket.accept()) {
                     accepted.incrementAndGet();
+                    if (memberFace != null) {
+                        memberFace.accept(connection);
+                        continue;
+                    }
                     shakeHands(connection);
                     if (frame != null) {
-                        byte[] bytes = frame.getBytes(StandardCharsets.UTF_8);
-                        var output = new java.io.DataOutputStream(connection.getOutputStream());
-                        output.writeByte(0x81);
-                        if (bytes.length < 126) output.writeByte(bytes.length);
-                        else { output.writeByte(126); output.writeShort(bytes.length); }
-                        output.write(bytes); output.flush();
+                        sendFrame(connection, frame);
                     }
                     if (waitForPeerClose) {
                         // A flushed frame is not a delivery acknowledgement. Keep this content fixture
@@ -446,6 +734,20 @@ class AStreamedReadEndsSoTheSessionCanMoveTest {
                     return;
                 }
             }
+        }
+
+        private static void sendFrame(Socket connection, String frame) throws IOException {
+            byte[] bytes = frame.getBytes(StandardCharsets.UTF_8);
+            var output = new java.io.DataOutputStream(connection.getOutputStream());
+            output.writeByte(0x81);
+            if (bytes.length < 126) {
+                output.writeByte(bytes.length);
+            } else {
+                output.writeByte(126);
+                output.writeShort(bytes.length);
+            }
+            output.write(bytes);
+            output.flush();
         }
 
         private void answerPings(Socket connection) throws IOException {

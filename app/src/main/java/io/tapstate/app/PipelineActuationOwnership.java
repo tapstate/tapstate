@@ -119,6 +119,21 @@ final class PipelineActuationOwnership {
         private boolean tenureEnded;
         private Control(PipelineIntentScope scope, WorkloadClaimFence claim) { this.scope = scope; this.claim = claim; }
         WorkloadClaimFence claim() { return claim; }
+        /** A stopped job can leave writer leases valid until the claim that ran it ends. */
+        boolean ownsLastExecution() {
+            synchronized (PipelineActuationOwnership.this) {
+                requireHeld();
+                var local = held.get(scope.pipelineId());
+                if (local == null || !scope.equals(local.scope) || local.claim == null
+                        || !WorkloadClaimFence.from(local.claim).equals(claim)) throw ThreeLayerStorePort.refused();
+                var saved = local.claim;
+                if (saved.executionGeneration() == 0 || saved.contextExecutionGeneration() != saved.executionGeneration()
+                        || saved.executionClaimGeneration() <= 0 || saved.executionClaimGeneration() > saved.claimGeneration()) {
+                    throw ThreeLayerStorePort.refused();
+                }
+                return saved.executionClaimGeneration() == saved.claimGeneration();
+            }
+        }
         void requireHeld() {
             synchronized (PipelineActuationOwnership.this) {
                 if (closing || controls.get(scope.pipelineId()) != this || !membership.businessEligible()) throw ThreeLayerStorePort.refused();
@@ -143,6 +158,18 @@ final class PipelineActuationOwnership {
         void endTenure() {
             admittedCall(()->{endTenureOwned();return null;},()->{throw ThreeLayerStorePort.refused();});
         }
+        /** Keep local reconciliation out between retiring the writer and acquiring the inspection claim. */
+        Control replaceWriterTenure() {
+            return admittedCall(() -> {
+                synchronized (PipelineActuationOwnership.this) {
+                    if (tenureEnded || !ownsLastExecution()) throw ThreeLayerStorePort.refused();
+                    endTenureOwned();
+                    controls.remove(scope.pipelineId(), this);
+                    return controlOwned(scope);
+                }
+            }, () -> { throw ThreeLayerStorePort.refused(); });
+        }
+
         private void endTenureOwned() {
             synchronized (PipelineActuationOwnership.this) {
                 requireHeld();
@@ -174,6 +201,10 @@ final class PipelineActuationOwnership {
 
         /** Ends only the settled original tenure. Ambiguous release stays registered for readback. */
         StopRelease relinquishStopped(PipelineIntentScope scope, WorkloadClaimFence expected) {
+            return relinquishSettled(scope, expected, true);
+        }
+
+        private StopRelease relinquishSettled(PipelineIntentScope scope, WorkloadClaimFence expected, boolean singleMember) {
             if (Thread.currentThread() != thread || !pipeline.equals(scope.pipelineId()) || !admission.enter()) return null;
             try {
                 PendingRelease release;
@@ -183,7 +214,7 @@ final class PipelineActuationOwnership {
                             || passes.get(pipeline) != this || controls.containsKey(pipeline) || waitingControls.contains(pipeline)
                             || acquisitions.containsKey(pipeline) || pendingReleases.containsKey(pipeline) || state == null
                             || state.executionAdvancing || !scope.equals(state.scope) || state.claim == null
-                            || state.runMembers != null && !state.runMembers.equals(Set.of(owner.nodeId()))
+                            || singleMember && state.runMembers != null && !state.runMembers.equals(Set.of(owner.nodeId()))
                             || !owner.equals(expected.owner()) || !expected.equals(WorkloadClaimFence.from(state.claim))) return null;
                     // A dispatched worker takes this lease by CAS. Never race an in-flight renewal.
                     var lease = state.scopedLease.get();
@@ -204,6 +235,14 @@ final class PipelineActuationOwnership {
             }
         }
     }
+
+    /** The scoped actuator has already stopped the exact Job and its capture. */
+    boolean relinquishResumeOrigin(PipelineIntentScope scope, WorkloadClaimFence expected) {
+        Pass pass;
+        synchronized (this) { pass = passes.get(scope.pipelineId()); }
+        return pass != null && pass.relinquishSettled(scope, expected, false) != null;
+    }
+
     synchronized Pass enterPass(PipelineIntentScope scope) {
         if (closing || !accepts(scope) || controls.containsKey(scope.pipelineId()) || passes.containsKey(scope.pipelineId())
                 || advancing(scope.pipelineId())
@@ -839,6 +878,25 @@ final class PipelineActuationOwnership {
                 synchronized (this) {
                     reserved.state().executionAdvancing = false;
                 }
+            }
+        } finally {
+            admission.leave();
+        }
+    }
+
+    Optional<WorkloadClaimFence> alignStartClaim(PipelineIntentScope scope, WorkloadClaimFence expected) {
+        var topology = membership.committed();
+        if (topology != null && topology.revision() == expected.topologyRevision()) return Optional.of(expected);
+        if (!admission.enter()) return Optional.empty();
+        try {
+            var reserved = reserveAdvance(scope, expected);
+            if (reserved == null) return Optional.empty();
+            try {
+                var current = reserved.original();
+                if (current.topologyRevision() != reserved.planned().revision()) current = rebaseForAdvance(scope, reserved);
+                return Optional.ofNullable(current).map(WorkloadClaimFence::from);
+            } finally {
+                synchronized (this) { reserved.state().executionAdvancing = false; }
             }
         } finally {
             admission.leave();

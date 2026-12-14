@@ -76,6 +76,11 @@ final class ObservedMongoConnectorJar {
         return build(original, witness, delegate, resource, null);
     }
 
+    static byte[] buildRelationalSnapshotProbe(byte[] original, Path witness, Path delegate)
+            throws IOException, URISyntaxException {
+        return build(original, witness, delegate, "mongo-relational-snapshot-witness-path.txt", null);
+    }
+
     private static byte[] build(byte[] original, Path witness, Path delegate, String resourceName, String wrapperVersion)
             throws IOException, URISyntaxException {
         Manifest manifest;

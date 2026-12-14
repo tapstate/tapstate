@@ -80,6 +80,24 @@ class MongoResumeMetricsTest {
                 .isEqualTo(new ResumeMetrics.Binding(expected, 3, ORIGINAL));
     }
 
+    @Test void replacingAStoppedExecutionKeepsOnlyTheMetricsForItsAcceptedRevision() {
+        var paused = pause(SAVED, SAVED);
+        var resumed = rebuild(paused, JOB);
+        var unavailable = new Document(FIELD, new Document("unavailableRevision", 3L).append("jobId", JOB));
+        for (var current : List.of(resumed, unavailable)) {
+            var sameRevision = new Document("stateJson", "RUNNING");
+            MongoResumeMetrics.keepOnlyRevision(current, sameRevision, 3);
+            assertThat(sameRevision).doesNotContainKey(FIELD);
+
+            var laterRevision = new Document("stateJson", "RUNNING");
+            MongoResumeMetrics.keepOnlyRevision(current, laterRevision, 4);
+            assertThat(laterRevision).containsEntry(FIELD, null);
+        }
+        var stalePause = new Document("stateJson", "RUNNING");
+        MongoResumeMetrics.keepOnlyRevision(paused, stalePause, 3);
+        assertThat(stalePause).containsEntry(FIELD, null);
+    }
+
     @Test void aSecondPauseRequiresProofForACarriedSeries() {
         var resumed = rebuild(pause(SAVED, SAVED), JOB);
         long replacementJob = JOB + 1;

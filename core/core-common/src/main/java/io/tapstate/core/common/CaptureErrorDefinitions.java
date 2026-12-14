@@ -34,6 +34,9 @@ public final class CaptureErrorDefinitions {
     public static final ProductErrorDefinition SNAPSHOT_REPORTS_NO_SEAM =
             DEFINITIONS.define(13, Severity.ERROR, Set.of("chain"));
 
+    public static final ProductErrorDefinition RETAINED_READER_TIMEOUT =
+            DEFINITIONS.define(14, Severity.ERROR, Set.of("pipeline", "source", "seconds"));
+
     private CaptureErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

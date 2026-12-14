@@ -2247,6 +2247,55 @@ class MongoSrsConsumerStoreIT {
     }
 
     @Test
+    void aHeldSnapshotPredecessorCannotMoveTheReplacementRunsDurableRingCursor() {
+        withBusiness(f -> {
+            var tables = Set.of("orders", "items");
+            publishSnapshotModels(f, tables);
+            assertThat(f.chains().openEpoch(CHAIN, 1, f.captureFence())).hasValue(2);
+            var references = new java.util.HashMap<String, SrsModelKey>();
+            for (String table : tables) {
+                var key = new SrsModelKey(CHAIN, table, SCOPE.cacheIncarnation(), 2, 0);
+                models(f).publishInitial(key, ring(table),
+                        new SourceTable(table, List.of(new SourceField("id", "int")), List.of(), List.of()), f.captureFence());
+                references.put(table, key);
+            }
+            var member = f.consumers().attach(A, 0, tables, f.fenceA()).orElseThrow();
+            var roster = Map.of("orders", List.of("fast", "slow"), "items", List.of("other"));
+            assertThat(f.consumers().pinSnapshot(A, member.revision(), 0,
+                    new SrsSnapshotPin(2, "original-seam", references), f.fenceA())).isTrue();
+            assertThat(f.consumers().beginWriterRun(A, member.revision(), "original", roster, f.fenceA())).isTrue();
+            var confirmed = point(2, 3, "confirmed-3");
+            for (String writer : roster.get("orders")) {
+                assertThat(f.consumers().advanceWriter(A, member.revision(), "original", "orders", writer,
+                        confirmed, f.fenceA())).isTrue();
+            }
+            var before = f.consumers().progress(A).orElseThrow();
+            assertThat(before.ringDoneThrough()).containsExactlyEntriesOf(Map.of("orders", 3L));
+            assertThat(before.cursor().snapshotCompletedTables()).containsExactly("orders");
+
+            var claims = new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()));
+            var replacement = WorkloadClaimFence.from(claims.advanceExecution(f.pipelineA(), 1,
+                    Set.of(f.pipelineA().owner().nodeId())).orElseThrow());
+            var current = f.consumers().attach(A, member.revision(), tables, replacement).orElseThrow();
+            assertThat(f.consumers().beginWriterRun(A, current.revision(), "replacement", roster, replacement)).isTrue();
+            var predecessor = point(1, SourceOrder.MAX_FRONTIER_SEQUENCE, null);
+            for (String writer : roster.get("orders")) {
+                assertThat(f.consumers().advanceWriter(A, current.revision(), "replacement", "orders", writer,
+                        predecessor, replacement)).isTrue();
+            }
+
+            try (var client = MongoClients.create(MONGO.getReplicaSetUrl())) {
+                var reopened = new MongoSrsConsumerStore(client, client.getDatabase(f.database().getName()), SCOPE);
+                var progress = reopened.progress(A).orElseThrow();
+                assertThat(progress.writerRun().progress().get("orders"))
+                        .containsExactlyInAnyOrderEntriesOf(Map.of("fast", predecessor, "slow", predecessor));
+                assertThat(progress.cursor()).isEqualTo(before.cursor());
+                assertThat(progress.ringDoneThrough()).containsExactlyEntriesOf(Map.of("orders", 3L));
+            }
+        });
+    }
+
+    @Test
     void reportsInOneOriginalRunAdvanceTheCheckpointFenceOnce() {
         withBusiness(f -> {
             f.consumers().attach(A, 0, Set.of("orders"), f.fenceA()).orElseThrow();
@@ -3755,10 +3804,16 @@ class MongoSrsConsumerStoreIT {
             f.consumers().attach(A,0,Set.of("orders"),f.fenceA()).orElseThrow();
             f.consumers().attach(B,0,Set.of("orders"),f.fenceB()).orElseThrow();
             var bMember = membership(f,B); var bCursor = cursor(f,B);
+            var scopeA = new io.tapstate.spi.store.PipelineIntentScope(SCOPE.clusterId(), SCOPE.bindingVersion(), SCOPE.cacheIncarnation(), A.key().pipelineId(), A.stateGeneration());
+            assertThat(f.consumers().forPipeline(scopeA)).extracting(SrsConsumerMembership::context).containsExactly(A);
+            var foreignScope = new io.tapstate.spi.store.PipelineIntentScope("other-cluster", SCOPE.bindingVersion(), SCOPE.cacheIncarnation(), A.key().pipelineId(), A.stateGeneration());
+            assertThatThrownBy(() -> f.consumers().forPipeline(foreignScope)).satisfies(failure ->
+                    assertThat(((TapstateException) failure).code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED));
             assertThatThrownBy(() -> rebuildPreflight(f)).satisfies(failure ->
                     assertThat(((TapstateException)failure).code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
             f.consumers().detach(A,1,f.fenceA()).orElseThrow(); var chain = root(f);
             rebuildPreflight(f);
+            assertThat(f.consumers().forPipeline(scopeA)).extracting(SrsConsumerMembership::context).containsExactly(A);
             assertThat(membership(f,B)).isEqualTo(bMember); assertThat(cursor(f,B)).isEqualTo(bCursor);
             assertThat(root(f)).isEqualTo(chain).containsEntry("consumerCount",1L);
         });

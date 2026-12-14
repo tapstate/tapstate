@@ -12,6 +12,10 @@ import java.util.Map;
  */
 final class TransformErrors {
 
+    static TapstateException rowExpansionLimit(int limit) {
+        return new TapstateException(TransformError.ROW_EXPANSION_LIMIT, Map.of("limit", limit), null);
+    }
+
     private TransformErrors() {
     }
 

@@ -20,11 +20,11 @@ parent, beside them: an order's item count, a transaction's total, a player's la
     total_qty:  { sum: $qty, default: 0 }
 ```
 
-The order document now carries `items`, `item_count` and `total_qty`. They are computed in the same
-render that writes `items`, so the array and its totals always leave in the same document: no reader
-ever sees one without the other. Every insert, update and delete on the rows they read, a change to a
-row they reference, an element moving to another parent, and a restart all leave them right, because
-they are not kept anywhere: each render recomputes them from the live elements.
+The order document carries `items`, `item_count` and `total_qty` in the same render. Each render
+recomputes the totals from the rows currently held under that parent. When a child moves to another
+parent, [structural key tracking](structural-key-changes.md) removes its contribution from the old
+parent. If tracking is off, the old parent's count, sum, or last value can still include the moved
+child. With `as: rollup`, the result shows the stale total without a child array to explain it.
 
 ## Declaring them
 

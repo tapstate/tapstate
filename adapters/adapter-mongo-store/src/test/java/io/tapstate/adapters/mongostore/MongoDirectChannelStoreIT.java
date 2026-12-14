@@ -299,6 +299,9 @@ class MongoDirectChannelStoreIT {
             f.claims().release(f.capture()); var next = f.claims().acquire(f.capture().key(),new WorkloadOwner("replacement","boot2"),1,TTL).claim();
             var before = f.store().load(CONTEXT);
             assertThatThrownBy(() -> f.store().beginCapture(CONTEXT,before.revision(),1,WorkloadClaimFence.from(next),f.pipelineFence())).satisfies(MongoDirectChannelStoreIT::unavailable);
+            var ordinarySuccessor = f.claims().advanceExecution(f.pipeline(), 1, Set.of(f.pipeline().owner().nodeId())).orElseThrow();
+            assertThatThrownBy(() -> f.store().beginCapture(CONTEXT, before.revision(), 1,
+                    WorkloadClaimFence.from(next), WorkloadClaimFence.from(ordinarySuccessor))).satisfies(MongoDirectChannelStoreIT::unavailable);
             assertThat(f.store().load(CONTEXT)).isEqualTo(before);
         });
     }

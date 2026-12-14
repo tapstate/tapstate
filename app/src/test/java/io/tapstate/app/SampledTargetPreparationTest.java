@@ -25,6 +25,30 @@ class SampledTargetPreparationTest {
                 "sql",new PipelineCaptureBindings.SnapshotOnlySource("sql-chain",Set.of("customers"),1));
         return new StoreBackedDagSource.TargetPreparations(store,new PipelineCaptureBindings(ORIGINAL,Map.of(),Map.of(),snapshots,true,AUTHORING,Set.of("mongo")));
     }
+
+    @Test
+    void declaredSourcesSkipTheSampledModelScan() {
+        var plan = plan(mock(SinkPreparationStore.class));
+        plan.observeOrigins("declared", Set.of("sql"));
+        var targets = spy(new HashMap<String, TargetTable>());
+        assertThat(plan.eligibleStreams(targets)).isEmpty();
+        verifyNoInteractions(targets);
+    }
+
+    @Test
+    void onlyFullySampledPhysicalTablesCanReuseTheirOriginalModel() {
+        var plan = plan(mock(SinkPreparationStore.class));
+        for (var stream : List.of("left", "right", "orders", "otherSink")) {
+            plan.observeOrigins(stream, Set.of("mongo"));
+        }
+        plan.observeOrigins("mixed", Set.of("mongo", "sql"));
+        var customers = table("live_customers", "STRING(100)");
+        var orders = table("live_orders", "STRING(100)");
+        var targets = Map.of("left", customers, "right", customers, "orders", orders, "mixed", orders);
+        assertThat(plan.eligibleStreams(targets)).containsExactlyInAnyOrder("left", "right");
+        assertThat(plan.eligibleStreams(Map.of("otherSink", orders))).containsExactly("otherSink");
+    }
+
     @Test void samplingEvidenceCannotRestoreAnIndependentOrMixedDeclaredTarget() {
         var store=mock(SinkPreparationStore.class);var plan=plan(store);
         plan.observeOrigins("documents",Set.of("mongo"));plan.observeOrigins("declared",Set.of("sql"));plan.observeOrigins("mixed",Set.of("mongo","sql"));

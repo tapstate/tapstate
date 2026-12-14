@@ -63,9 +63,9 @@ record ScopedKeyMoveGuard(ExecutionFence fence, List<String> keys,
         @Override public void beforeBatch(Iterable<Envelope> rows) {
             PipelineKeyMoveWindows.Range changes = null;
             for (var row : rows) {
-                if (!mayMove(row, keys)) continue;
-                if (preflight == null) throw PipelineKeyMoveWindows.unresolved(fence.pipelineId());
-                preflight.validate(row);
+                boolean sourceCandidate = mayMove(row, keys);
+                if (preflight == null && sourceCandidate) throw PipelineKeyMoveWindows.unresolved(fence.pipelineId());
+                if (preflight == null || !preflight.prepare(row, sourceCandidate)) continue;
                 var position = row.position();
                 if (position == null || position.order() == null || position.order().seq() < 0)
                     throw PipelineKeyMoveWindows.unresolved(fence.pipelineId());
@@ -104,7 +104,7 @@ record ScopedKeyMoveGuard(ExecutionFence fence, List<String> keys,
             open = pending.get();
             requireOriginal(open);
             var views = (SrsStoreViews) member.getUserContext().get(SrsStoreViews.USER_CONTEXT_KEY);
-            if (KeyMoveRecovery.retire(windows, open, views, () -> authorization.require(fence))) open = null;
+            if (KeyMoveRecovery.retireLive(windows, open, views, () -> authorization.require(fence))) open = null;
         }
     }
 

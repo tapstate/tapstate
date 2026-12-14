@@ -45,7 +45,7 @@ class CloudConfigurationInitializationDiagnosticsTest {
         try (var domains = mockStatic(MongoConfigurationDomain.class);
              var bootstrap = mockStatic(MongoConfigurationBootstrap.class);
              var initialization = fixture.initialization()) {
-            domains.when(() -> MongoConfigurationDomain.open(fixture.settings(), "cluster"))
+            domains.when(() -> MongoConfigurationDomain.openForBusinessStartup(fixture.settings(), "cluster"))
                     .thenThrow(new TapstateException(StoreError.INITIALIZATION_REFUSED, Map.of(), null));
             if (creationGranted) {
                 bootstrap.when(() -> MongoConfigurationBootstrap.prepareWithAlerts(fixture.settings(), "cluster",
@@ -70,7 +70,7 @@ class CloudConfigurationInitializationDiagnosticsTest {
         var bridge = fixture.bridge();
         try (var domains = mockStatic(MongoConfigurationDomain.class);
              var initialization = fixture.initialization()) {
-            domains.when(() -> MongoConfigurationDomain.open(fixture.settings(), "cluster")).thenReturn(domain);
+            domains.when(() -> MongoConfigurationDomain.openForBusinessStartup(fixture.settings(), "cluster")).thenReturn(domain);
 
             assertThat(initialization.open()).isSameAs(domain);
 
@@ -97,7 +97,7 @@ class CloudConfigurationInitializationDiagnosticsTest {
         doThrow(failure).when(domain).resumeInitialAlertStorage(OPERATION);
         try (var logs = new Logs(); var domains = mockStatic(MongoConfigurationDomain.class);
              var initialization = fixture.initialization()) {
-            domains.when(() -> MongoConfigurationDomain.open(fixture.settings(), "cluster")).thenReturn(domain);
+            domains.when(() -> MongoConfigurationDomain.openForBusinessStartup(fixture.settings(), "cluster")).thenReturn(domain);
 
             if (unbound) {
                 assertThat(catchThrowable(initialization::open)).isSameAs(failure);
@@ -159,7 +159,7 @@ class CloudConfigurationInitializationDiagnosticsTest {
         try (var logs = new Logs(); var domains = mockStatic(MongoConfigurationDomain.class);
                 var bootstrap = mockStatic(MongoConfigurationBootstrap.class);
                 var initialization = new CloudConfigurationInitialization(settings, cloud, bridge, BootId.fresh())) {
-            domains.when(() -> MongoConfigurationDomain.open(settings, "cluster")).thenThrow(later);
+            domains.when(() -> MongoConfigurationDomain.openForBusinessStartup(settings, "cluster")).thenThrow(later);
             bootstrap.when(() -> MongoConfigurationBootstrap.prepareWithAlerts(settings, "cluster", "cloud-cluster", OPERATION, 1,
                     alertScope, io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED)).thenThrow(first);
             bootstrap.when(() -> MongoConfigurationBootstrap.resume(settings, "cluster", "cloud-cluster", OPERATION, 1)).thenThrow(later);
@@ -191,7 +191,7 @@ class CloudConfigurationInitializationDiagnosticsTest {
         doThrow(refusal).when(bridge).claimConfiguration(anyString(), anyString());
         try (var logs = new Logs(); var domains = mockStatic(MongoConfigurationDomain.class);
                 var initialization = new CloudConfigurationInitialization(settings, CloudRuntimeSettings.resolve(properties), bridge, BootId.fresh())) {
-            domains.when(() -> MongoConfigurationDomain.open(settings, "cluster")).thenThrow(refusal);
+            domains.when(() -> MongoConfigurationDomain.openForBusinessStartup(settings, "cluster")).thenThrow(refusal);
             assertThat(catchThrowable(initialization::open)).isSameAs(refusal);
             assertThat(logs.events.list).singleElement().satisfies(event ->
                     assertThat(event.getFormattedMessage()).contains("stage=claim", "TS0480001", "detail=none", "creationGranted=unknown"));

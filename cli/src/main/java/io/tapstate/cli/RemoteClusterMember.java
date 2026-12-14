@@ -12,5 +12,9 @@ package io.tapstate.cli;
  * @param state      what the member is to the cluster, in the server's own words
  */
 record RemoteClusterMember(
-        String nodeId, String memberUuid, String bootId, String hzAddress, String controlUrl, String state) {
+        String nodeId, String memberUuid, String bootId, String hzAddress, String controlUrl, String state,
+        String heartbeatDeadline, Boolean sessionLeased, String source) {
+    RemoteClusterMember(String nodeId, String memberUuid, String bootId, String hzAddress, String controlUrl, String state) {
+        this(nodeId, memberUuid, bootId, hzAddress, controlUrl, state, null, null, null);
+    }
 }

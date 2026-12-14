@@ -29,17 +29,21 @@ final class StorageOperationSchemas {
                 "description", "Caller-supplied unpadded base64url encoding of an independent 32-byte key; never stored or returned.");
         defs.put("StorageStatusRequest", object(List.of(), Map.of()));
         defs.put("StorageTestRequest", object(List.of("operationId", "generation", "candidate", "layer"), Map.of(
-                "operationId", text(), "generation", positive(), "candidate", candidate, "layer", choice("CACHE"))));
+                "operationId", text(), "generation", positive(), "candidate", candidate, "layer", choice("CACHE"),
+                "acceptCacheProfile", Map.of("type", "boolean"))));
         defs.put("StorageSetupCommitRequest", object(List.of("operationId", "generation", "candidate", "testStamps"), Map.of(
-                "operationId", text(), "generation", positive(), "candidate", candidate, "testStamps", stamps)));
+                "operationId", text(), "generation", positive(), "candidate", candidate, "testStamps", stamps,
+                "confirmSlowCache", Map.of("type", "boolean"))));
         defs.put("StorageSetupStatusRequest", operation());
         defs.put("StorageSetupActivateRequest", object(List.of("operationId", "generation", "bindingVersion"),
                 Map.of("operationId", text(), "generation", positive(), "bindingVersion", positive())));
         defs.put("StorageRecoveryPlanRequest", object(List.of("scope", "pipelineIds"), Map.of(
-                "scope", choice("PIPELINE", "CLUSTER"), "pipelineIds", Map.of("type", "array", "items", text(), "maxItems", 64), "operationId", text(), "previousOperationId", text())));
+                "scope", choice("PIPELINE", "CLUSTER", "CLUSTER_HISTORY_RESET"), "pipelineIds", Map.of("type", "array", "items", text(), "maxItems", 64), "operationId", text(), "previousOperationId", text())));
         defs.put("StorageRecoveryConfirmRequest", object(List.of("operationId", "planHash", "controlRevision", "confirmed"), Map.of(
                 "operationId", text(), "planHash", text(), "controlRevision", positive(),
-                "confirmed", Map.of("type", "boolean", "const", true))));
+                "confirmed", Map.of("type", "boolean", "const", true),
+                "oldWritersIsolated", Map.of("type", "boolean", "const", true,
+                        "description", "Required for a Cluster history reset. Confirms isolation of all old members, in-flight writes and uncontrolled DDL."))));
         defs.put("StorageRecoveryStatusRequest", operation());
         defs.put("ConfigurationExportRequest", object(List.of("resourceIds", "usernames", "transferKey"), Map.of(
                 "resourceIds", Map.of("type", "array", "items", text(), "maxItems", 64),
@@ -56,9 +60,31 @@ final class StorageOperationSchemas {
                 "setupPhase", choice("LOCAL_SETUP", "CONFIG_PREPARED", "STORAGE_BOUND", "COMPLETE"), "bindingVersion", Map.of("type", "integer", "minimum", 0), "defaultSourceId", Map.of("anyOf", List.of(text(), Map.of("type", "null")))));
         defs.put("StorageSetupCommitResult", setupStatus); defs.put("StorageSetupStatusResult", setupStatus);
         defs.put("StorageSetupActivateResult", setupStatus);
-        defs.put("StorageTestResult", object(List.of("layer", "testStamp", "expiresAt", "checks"), Map.of(
-                "layer", choice("CACHE"), "testStamp", text(), "expiresAt", text(),
+        var numeric = Map.of("type", "number", "minimum", 0);
+        var bool = Map.of("type", "boolean");
+        var ping = object(List.of("samples", "target", "minimum", "warningMs", "slow"), Map.of(
+                "samples", nonnegative(), "target", positive(), "minimum", positive(), "p50Ms", numeric,
+                "warningMs", numeric, "slow", bool));
+        var write = object(List.of("elapsedMs", "bsonBytes", "documentCount", "sample", "warningMs", "slow"), Map.of(
+                "elapsedMs", numeric, "bsonBytes", positive(), "documentCount", positive(), "sample", choice("SYNTHETIC_BSON"),
+                "warningMs", numeric, "slow", bool));
+        var rollback = object(List.of("database", "probeId", "attempts", "sessionId", "transactionNumber"), Map.of(
+                "database", text(), "probeId", text(), "attempts", nonnegative(), "sessionId", text(),
+                "transactionNumber", nonnegative()));
+        var cacheProfile = object(List.of("status", "sampledAt"), Map.of(
+                "status", choice("PASSED", "SLOW", "INSUFFICIENT_PING", "ROLLBACK_UNCONFIRMED"),
+                "sampledAt", text(), "ping", ping, "write", write, "rollback", rollback));
+        var storageTest = new LinkedHashMap<>(object(List.of("layer", "checks"), Map.of(
+                "layer", choice("CACHE"), "testStamp", text(), "expiresAt", text(), "cacheProfile", cacheProfile,
                 "checks", Map.of("type", "array", "items", text()))));
+        storageTest.put("oneOf", List.of(
+                Map.of("required", List.of("testStamp", "expiresAt"), "properties", Map.of("cacheProfile",
+                        Map.of("properties", Map.of("status", choice("PASSED", "SLOW"))))),
+                Map.of("required", List.of("cacheProfile"), "not", Map.of("anyOf", List.of(
+                        Map.of("required", List.of("testStamp")), Map.of("required", List.of("expiresAt")))),
+                        "properties", Map.of("cacheProfile",
+                                Map.of("properties", Map.of("status", choice("INSUFFICIENT_PING", "ROLLBACK_UNCONFIRMED")))))));
+        defs.put("StorageTestResult", storageTest);
         var health = object(List.of("CONFIG", "CACHE", "MASTER"), Map.of("CONFIG", choice("UNKNOWN", "AVAILABLE", "UNAVAILABLE", "AUTH_READY"),
                 "CACHE", choice("UNKNOWN", "AVAILABLE", "UNAVAILABLE", "AUTH_READY"), "MASTER", choice("UNKNOWN", "AVAILABLE", "UNAVAILABLE", "AUTH_READY")));
         var snapshot = new LinkedHashMap<String,Object>();
@@ -88,7 +114,7 @@ final class StorageOperationSchemas {
         defs.put("StorageStatusResult", object(requiredSnapshot, snapshot));
         var recovery = new LinkedHashMap<String,Object>();
         recovery.put("operationId", text()); recovery.put("previousOperationId", Map.of("anyOf", List.of(text(), Map.of("type", "null"))));
-        recovery.put("phase", choice("PLANNED", "CONFIRMED", "RUNNING", "COMPLETE")); recovery.put("scope", choice("PIPELINE", "CLUSTER"));
+        recovery.put("phase", choice("PLANNED", "CONFIRMED", "RUNNING", "COMPLETE")); recovery.put("scope", choice("PIPELINE", "CLUSTER", "CLUSTER_HISTORY_RESET"));
         recovery.put("pipelineIds", Map.of("type", "array", "items", text())); recovery.put("affectedPipelineIds", Map.of("type", "array", "items", text()));
         recovery.put("definitionHashes", stringMap()); recovery.put("dependencyHash", text()); recovery.put("configurationRevision", nonnegative());
         recovery.put("controlRevision", positive()); recovery.put("planHash", text()); recovery.put("clusterId", text()); recovery.put("bindingVersion", positive());
@@ -96,7 +122,11 @@ final class StorageOperationSchemas {
         recovery.put("preflightCurrent",Map.of("type","boolean"));
         recovery.put("targetPolicies",Map.of("type","array","items",object(List.of("node","source","policy"),Map.of("node",text(),"source",text(),"policy",choice("APPEND","CLEAR","FAIL")))));
         recovery.put("executionErrorCode",Map.of("anyOf",List.of(text(),Map.of("type","null"))));
-        var recoveryResult = object(List.copyOf(recovery.keySet()), recovery);
+        var requiredRecovery = List.copyOf(recovery.keySet());
+        recovery.put("missingResources", Map.of("type", "array", "items", text()));
+        recovery.put("cacheDatabaseCount", positive());
+        recovery.put("historyResetRequires", Map.of("type", "array", "items", text()));
+        var recoveryResult = object(requiredRecovery, recovery);
         defs.put("StorageRecoveryPlanResult", recoveryResult); defs.put("StorageRecoveryConfirmResult", recoveryResult);
         defs.put("StorageRecoveryStatusResult", Map.of("anyOf", List.of(recoveryResult, object(List.of("operationId", "phase"),
                 Map.of("operationId", text(), "phase", choice("UNKNOWN"))))));

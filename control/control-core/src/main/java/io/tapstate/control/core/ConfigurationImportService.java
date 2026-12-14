@@ -149,7 +149,7 @@ public final class ConfigurationImportService {
     private ApplyPlan validate(List<Resource> resources) {
         if (resources.isEmpty()) return new ApplyPlan(List.of());
         try {
-            return validation.get().planPreviewWorkspace(resources.stream()
+            return validation.get().planImportWorkspace(resources.stream()
                     .map(resource -> new ArtifactDraft(null, writer.write(resource))).toList()).plan();
         } catch (io.tapstate.core.dsl.DslException invalid) {
             // Validation may name a supplied config value. Neither decrypted values nor nested causes

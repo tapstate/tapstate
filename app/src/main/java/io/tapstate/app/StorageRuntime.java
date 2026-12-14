@@ -156,6 +156,20 @@ final class StorageRuntime implements AutoCloseable {
         bound = null;business = null;
     }
 
+    Bound continueClusterHistoryReset(io.tapstate.spi.store.StorageRecoveryCommands.Plan plan) {
+        return lifecycle(() -> {
+            var original = bound == null ? loadBoundOwned().orElseThrow(StorageRuntime::unavailable) : bound;
+            Runnable isolated = () -> {
+                requireOriginal(original);
+                if (business != null || creatingBusiness.get() != null || cleanupUnknown) throw unavailable();
+            };
+            isolated.run();
+            requireConfiguration().continueClusterHistoryReset(plan, original.cache, isolated);
+            retireBound();
+            return loadBoundOwned().orElseThrow(StorageRuntime::unavailable);
+        });
+    }
+
     /** The caller passes the original owner, so a late callback cannot activate or close its successor. */
     void startBusiness(Bound original, Function<Bound, ? extends Business> assembly) {
         startRecoveredBusiness(original, assembly, null, () -> {});
@@ -189,7 +203,9 @@ final class StorageRuntime implements AutoCloseable {
         if (cleanupUnknown) throw unavailable();
         verifyCompletedSetup(original);
         verifyRecoveryPublication(original, running);
-        original.requireAuthentication(); original.verifyRetainedBusiness();
+        original.requireAuthentication();
+        configuration.prepareClusterRecoveryStorage(original.preparation, original.cache, () -> requireOriginal(original));
+        original.verifyRetainedBusiness();
         Business candidate = Objects.requireNonNull(Objects.requireNonNull(assembly, "assembly").apply(original), "business assembly");
         creatingBusiness.set(candidate);
         try {

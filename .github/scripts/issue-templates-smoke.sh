@@ -41,5 +41,8 @@ check "blank issues stay off" \
 check "no hand-written contact link duplicates GitHub's own security entry" \
   "$(grep -v '^[[:space:]]*#' "$tpl/config.yml" | grep -q 'contact_links' && echo 1 || echo 0)"
 
+ruby "$here/test-issue-forms.rb"
+check "bug forms allow unknown reproduction while preserving intake" "$?"
+
 printf '\n%s passed, %s failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

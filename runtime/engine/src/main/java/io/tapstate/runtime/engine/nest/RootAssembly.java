@@ -10,6 +10,10 @@ import io.tapstate.core.dsl.aggregate.RollupError;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.runtime.engine.ReplayFloor;
 
+import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.Serial;
 import java.io.Serializable;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -99,6 +103,59 @@ public final class RootAssembly implements Serializable {
      */
     private static final long serialVersionUID = 2L;
 
+    // Null on legacy bytes. Only creation of a new root may initialize a never-emitted history.
+    private transient NestOutputHistory outputHistory;
+
+    // Keep the UID 2 field list for ordinary roots. Only selected targets need extension data.
+    @Serial
+    private void writeObject(ObjectOutputStream out) throws IOException {
+        out.defaultWriteObject();
+        if (outputHistory != null) outputHistory.writeTo(out);
+    }
+
+    @Serial
+    @SuppressWarnings("unchecked")
+    private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+        var fields = in.readFields();
+        rootFields = (Map<String, Object>) fields.get("rootFields", null);
+        rootOrder = (SourceOrder) fields.get("rootOrder", null);
+        rootPresent = fields.get("rootPresent", false);
+        missingObjectReferences = (Set<MissingObjectReference>) fields.get("missingObjectReferences", null);
+        flatFields = (Map<String, Set<String>>) fields.get("flatFields", null);
+        children = (Map<String, Map<List<Object>, ElementNode>>) fields.get("children", null);
+        byIdentity = (Map<List<String>, Map<Object, ElementNode>>) fields.get("byIdentity", null);
+        waiting = (Map<WaitingOn, List<Pending>>) fields.get("waiting", null);
+        fromRoot = (Absorbed) fields.get("fromRoot", null);
+        heldElements = (List<NestElement>) fields.get("heldElements", null);
+        // Earlier selected roots used a regular object field. Its absence on an older root
+        // means no historical proof, including when the stream contains no optional data.
+        if (fields.getObjectStreamClass().getField("outputHistory") != null) {
+            outputHistory = (NestOutputHistory) fields.get("outputHistory", null);
+        } else {
+            int version = in.read();
+            if (version >= 0) outputHistory = NestOutputHistory.readFrom(in, version);
+        }
+    }
+
+    NestOutputHistory outputHistory() {
+        return outputHistory;
+    }
+
+    void outputHistory(NestOutputHistory history) {
+        outputHistory = Objects.requireNonNull(history);
+    }
+
+    /** Encode an isolated stopped candidate, restoring the original even when encoding fails. */
+    byte[] encodeCandidate(NestOutputHistory candidate) {
+        var original = outputHistory;
+        try {
+            outputHistory = candidate;
+            return StateWaveSize.encode(this);
+        } finally {
+            outputHistory = original;
+        }
+    }
+
     private Map<String, Object> rootFields;
 
     private SourceOrder rootOrder;
@@ -129,13 +186,13 @@ public final class RootAssembly implements Serializable {
     private Map<String, Set<String>> flatFields = new LinkedHashMap<>();
 
     /** The embeds directly under the root: field name, then element key. */
-    private final Map<String, Map<List<Object>, ElementNode>> children = new LinkedHashMap<>();
+    private Map<String, Map<List<Object>, ElementNode>> children = new LinkedHashMap<>();
 
     /** Which element each identity value names, per embed — how a child finds the row it hangs under. */
-    private final Map<List<String>, Map<Object, ElementNode>> byIdentity = new LinkedHashMap<>();
+    private Map<List<String>, Map<Object, ElementNode>> byIdentity = new LinkedHashMap<>();
 
     /** Children whose parent row has not arrived yet, by the parent they are waiting for. */
-    private final Map<WaitingOn, List<Pending>> waiting = new LinkedHashMap<>();
+    private Map<WaitingOn, List<Pending>> waiting = new LinkedHashMap<>();
 
     /**
      * What the root row has contributed since the last thing carrying it went out. Kept apart from the
@@ -143,7 +200,7 @@ public final class RootAssembly implements Serializable {
      * both are released by one; the key row of a deleted root carries the root's own change alone, and
      * releasing the elements with it would say they had been shown when a key row holds none of them.
      */
-    private final Absorbed fromRoot = new Absorbed();
+    private Absorbed fromRoot = new Absorbed();
 
     /**
      * Every element change taken in since the last document went out, one entry each rather than merged.
@@ -151,7 +208,7 @@ public final class RootAssembly implements Serializable {
      * what a document going out covers on its chain, and a merged low-water mark cannot say which
      * positions those were.
      */
-    private final List<NestElement> heldElements = new ArrayList<>();
+    private List<NestElement> heldElements = new ArrayList<>();
 
     /** Whether a later root input has already reused or removed this key. */
     boolean rootHasPassed(SourceOrder order) {
@@ -172,6 +229,37 @@ public final class RootAssembly implements Serializable {
      */
     boolean rootSentAt(SourceOrder order) {
         return rootPresent && order.equals(rootOrder) && missingObjectReferences != null;
+    }
+
+    boolean matchesStoredKey(NestVertex vertex, String stateKey) {
+        if (rootOrder == null) return false;
+        // A tombstone no longer has identity fields. Its history must independently prove
+        // that no target is visible, and it cannot supply a new document identity.
+        if (!rootPresent) return rootFields == null;
+        if (rootFields == null) return false;
+        var key = NestKeys.valuesOf(rootFields, vertex.partitionKey(), vertex.mapName());
+        return !key.contains(null) && NestStateKeys.nameOf(key).equals(stateKey);
+    }
+
+    boolean hasUnreleasedOutput() {
+        return holdsAnything() || (rootPresent && missingObjectReferences == null);
+    }
+
+    /** Orders retained in a legacy assembly, including tombstones. Released connector tokens are gone. */
+    void visitStoredOrders(java.util.function.BiConsumer<List<String>, SourceOrder> visitor) {
+        visitor.accept(List.of(), rootOrder);
+        visitStoredOrders(children, List.of(), visitor);
+    }
+
+    private static void visitStoredOrders(Map<String, Map<List<Object>, ElementNode>> children, List<String> parent,
+            java.util.function.BiConsumer<List<String>, SourceOrder> visitor) {
+        children.forEach((field, elements) -> {
+            var path = deeper(parent, field);
+            for (var element : elements.values()) {
+                visitor.accept(path, element.order());
+                visitStoredOrders(element.children(), path, visitor);
+            }
+        });
     }
 
     /** The existing state may have been sent before a restart lost the target acknowledgement. */

@@ -60,6 +60,7 @@ final class AlertEvaluationHost {
         var definition = binding.definition().validated(catalog);
         if (!(input instanceof AlertInput.Discontinuity)
                 && ((definition.metric()!=null)!=(input instanceof AlertInput.Metric)
+                || CacheRtt.TYPE.equals(definition.typeId()) != (input instanceof AlertInput.CacheLatency)
                 || definition.typeId().equals("pipeline.observation-stale")!=(input instanceof AlertInput.Freshness))) {
             throw new TapstateException(AlertError.INVALID_CONFIGURATION,Map.of("field","alertInput","reason","provider-type-mismatch"),null);
         }
@@ -87,7 +88,7 @@ final class AlertEvaluationHost {
                 var after = head(binding, before, replaced, ownership, null, null,input instanceof AlertInput.Operational);
                 if(before.binding().sourceBindingRevision()!=binding.sourceBindingRevision()
                         || !before.snapshot().rule().producerIncarnation().equals(binding.producer()))
-                    after=new AlertStateRecord.Head(after.snapshot(),after.deployment(),after.owner(),after.retiredAt(),after.summariesHandedOff(),after.episode(),after.binding(),null);
+                    after=new AlertStateRecord.Head(after.snapshot(),after.deployment(),after.owner(),after.retiredAt(),after.summariesHandedOff(),after.episode(),after.binding(),null,after.validationFault());
                 var outcome = commit(retained, before, after, replaced, null, binding);
                 if (outcome == AlertStore.Outcome.CONFLICT) continue;
                 points.remove(binding.key());
@@ -99,13 +100,39 @@ final class AlertEvaluationHost {
             MetricPoint point = null;
             AlarmDiagnostics.SafeTrace trace = null;
             OperationalEvidence operation = before == null ? null : before.operationalEvidence();
-            if (input instanceof AlertInput.Discontinuity) {
+            ValidationFaultEvidence validation = before == null ? null : before.validationFault();
+            if (input instanceof AlertInput.Discontinuity
+                    || input instanceof AlertInput.CacheLatency sample && sample.medianNanos() == null) {
                 update = AlertLifecycle.discontinuity(original, now);
             } else {
                 AlertSignal.Condition condition;
+                AlarmSeverity severity = definition.effectiveSeverity(catalog);
                 Instant observed = input.observedAt();
-                if (input instanceof AlertInput.Conditions c) {
+                if (input instanceof AlertInput.Validation fact) {
+                    if (!BuiltinAlarmTypes.VALIDATION_FAILED.equals(rule.key().typeId())
+                            || !fact.task().resource().equals(rule.key().resource())) return Result.IGNORED;
+                    var next = fact.apply(validation);
+                    if (next == null || (fact.completed() ? original.status() != AlertSnapshot.Status.FIRING
+                            : next.equals(validation) && !repeatsPendingValidation(original, next, fact))) return Result.IGNORED;
+                    validation=next;
+                    condition=fact.completed()?AlertSignal.Condition.GOOD:AlertSignal.Condition.BAD;
+                } else if (input instanceof AlertInput.Conditions c) {
                     condition = AlertConditionGroup.evaluate(c.operator(), c.values()); trace = c.trace();
+                } else if (input instanceof AlertInput.CacheLatency sample) {
+                    if (sample.newPublisher() || before != null && !owner.equals(before.owner().ownerId())) {
+                        // The binding remains the same. Only its evidence continuity is reset on handoff.
+                        original = AlertLifecycle.discontinuity(original, now).snapshot();
+                    }
+                    var millis = CacheRttEvidence.milliseconds(sample.medianNanos());
+                    condition = millis.compareTo(definition.parameters().get(CacheRtt.WARNING)) > 0
+                            ? AlertSignal.Condition.BAD : AlertSignal.Condition.GOOD;
+                    boolean major = millis.compareTo(definition.parameters().get(CacheRtt.MAJOR)) > 0;
+                    var previous = original.status() == AlertSnapshot.Status.FIRING
+                            ? CacheRttEvidence.read(before.episode()) : Map.<String, Object>of();
+                    if (definition.severityOverride() == null) {
+                        severity = major ? AlarmSeverity.MAJOR : CacheRttEvidence.autoSeverity(previous);
+                    }
+                    trace = CacheRttEvidence.trace(sample, definition, previous, major);
                 } else if (input instanceof AlertInput.Operational op) {
                     trace = op.trace();
                     if (original.lastObservedAt() != null && !observed.isAfter(original.lastObservedAt())) return Result.IGNORED;
@@ -145,13 +172,16 @@ final class AlertEvaluationHost {
                     condition = reading.signal().condition(); observed = reading.signal().observedAt(); point = reading.point();
                 }
                 signal = new AlertSignal(rule.key(), rule.revision(), rule.generation(), rule.producerIncarnation(),
-                        sequence, observed, condition, definition.effectiveSeverity(catalog));
+                        sequence, observed, condition, severity);
                 update = AlertLifecycle.evaluate(original, signal, now);
+                if (input instanceof AlertInput.Validation && validation != null) {
+                    update = timestampValidationFault(update, validation.firstOccurredAt());
+                }
             }
             if (update.ignored()) return Result.IGNORED;
             var after = head(binding, before, update, ownership, signal, trace,input instanceof AlertInput.Operational);
             after = new AlertStateRecord.Head(after.snapshot(),after.deployment(),after.owner(),after.retiredAt(),
-                    after.summariesHandedOff(),after.episode(),after.binding(),operation);
+                    after.summariesHandedOff(),withBusinessFields(after.episode(),validation),after.binding(),operation,validation);
             var outcome = commit(retained, before, after, update, signal, binding);
             if (outcome == AlertStore.Outcome.CONFLICT) continue;
             if (input instanceof AlertInput.Discontinuity) points.remove(binding.key());
@@ -165,6 +195,13 @@ final class AlertEvaluationHost {
             return Result.ACCEPTED;
         }
         return Result.CONFLICT;
+    }
+
+    private static boolean repeatsPendingValidation(AlertSnapshot snapshot, ValidationFaultEvidence evidence,
+            AlertInput.Validation input) {
+        return (snapshot.status() == AlertSnapshot.Status.PENDING || snapshot.status() == AlertSnapshot.Status.CLEAR)
+                && evidence.occurrences().contains(input.occurrence())
+                && input.sequence() > evidence.recoveredBy();
     }
 
     /** Only a complete, validated CONFIG snapshot may terminate definitions no longer enabled. */
@@ -229,10 +266,12 @@ final class AlertEvaluationHost {
                     && snapshot.lastObservedAt() != null && !snapshot.lastObservedAt().isAfter(now)
                     ? new AlertUpdate(snapshot, List.of(), false) : AlertLifecycle.tick(snapshot, now);
             var episode=timed.snapshot().episode();
+            var configuredSeverity = CacheRtt.TYPE.equals(binding.definition().typeId()) && binding.definition().severityOverride() == null
+                    ? CacheRttEvidence.autoSeverity(CacheRttEvidence.read(before.episode())) : binding.definition().effectiveSeverity(catalog);
             var severity=now.isBefore(binding.definition().header().updatedAt()) || episode!=null&&now.isBefore(episode.firedAt())
                     || timed.snapshot().lastObservedAt()!=null&&timed.snapshot().lastObservedAt().isAfter(now)
                     ?new AlertUpdate(timed.snapshot(),List.of(),false)
-                    :AlertLifecycle.severity(timed.snapshot(),binding.definition().effectiveSeverity(catalog),now);
+                    :AlertLifecycle.severity(timed.snapshot(),configuredSeverity,now);
             var changes=new ArrayList<>(timed.transitions());changes.addAll(severity.transitions());
             var update=new AlertUpdate(severity.snapshot(),changes,false);
             if (update.snapshot().equals(before.snapshot())) return Result.IGNORED;
@@ -258,10 +297,11 @@ final class AlertEvaluationHost {
             if (ownership == null) return Result.BUSY;
             var update = AlertLifecycle.terminate(before.snapshot(), reason, clock.instant());
             var episode = before.episode() == null ? null : new AlertStateRecord.Episode(before.episode().originalBinding(),
-                    update.snapshot().episode(), before.episode().policy(), before.episode().diagnostics(), before.episode().summariesHandedOff());
+                    update.snapshot().episode(), before.episode().policy(), before.episode().diagnostics(), before.episode().summariesHandedOff(),
+                    before.episode().businessFields());
             var after = new AlertStateRecord.Head(update.snapshot(), deployment, ownership,
                     retire ? clock.instant() : before.retiredAt(),
-                    before.summariesHandedOff(), episode, before.binding(),before.operationalEvidence());
+                    before.summariesHandedOff(), episode, before.binding(),before.operationalEvidence(),before.validationFault());
             var changes = transitions(update, episode, policy);
             requireCurrent.run();
             var outcome = persist(new AlertStore.Commit(AlertStore.CommitKind.END,
@@ -285,8 +325,8 @@ final class AlertEvaluationHost {
                 || before.binding().sourceBindingRevision()!=b.sourceBindingRevision())) generation = Math.incrementExact(generation);
         return new AlertRule(b.key(), r.evaluationRevision(), generation, b.producer(),
                 seconds(r, "trigger-for", 0), seconds(r, "resolve-for", 0),
-                structureInspection(r.typeId()) ? Duration.ofMinutes(65) : Duration.ofSeconds(15),
-                structureInspection(r.typeId()) ? Duration.ofMinutes(65) : Duration.ofSeconds(5));
+                CacheRtt.TYPE.equals(r.typeId()) ? CacheRtt.MAX_AGE : structureInspection(r.typeId()) ? Duration.ofMinutes(65) : Duration.ofSeconds(15),
+                CacheRtt.TYPE.equals(r.typeId()) ? CacheRtt.MAX_GAP : structureInspection(r.typeId()) ? Duration.ofMinutes(65) : Duration.ofSeconds(5));
     }
     static boolean structureInspection(String typeId) {
         return typeId.equals("cluster.config-structure-drift") || typeId.equals("cluster.cache-structure-drift");
@@ -313,7 +353,8 @@ final class AlertEvaluationHost {
         if (value != null) {
             boolean same = before != null && before.episode() != null && before.episode().value().number() == value.number();
             var original = same ? before.episode().originalBinding() : update.snapshot().rule();
-            var diagnostics = same ? before.episode().diagnostics() : AlertStateRecord.Diagnostics.empty(operational||b.definition().typeId().equals("pipeline.failed"));
+            var diagnostics = same ? before.episode().diagnostics() : AlertStateRecord.Diagnostics.empty(operational
+                    || b.definition().typeId().equals("pipeline.failed") || CacheRtt.TYPE.equals(b.definition().typeId()));
             if (operational && diagnostics.status() == AlertStateRecord.DiagnosticStatus.NOT_APPLICABLE) {
                 diagnostics = AlertStateRecord.Diagnostics.empty(true);
             }
@@ -322,12 +363,45 @@ final class AlertEvaluationHost {
                 if (captured.isPresent()) diagnostics = AlertStateRecord.Diagnostics.captured(captured.orElseThrow());
             }
             episode = new AlertStateRecord.Episode(original, value, same ? before.episode().policy() : policy,
-                    diagnostics, same && before.episode().summariesHandedOff());
+                    diagnostics, same && before.episode().summariesHandedOff(),same?before.episode().businessFields():null);
         }
         var member = new AlertIntent.Member(update.snapshot().rule(), update.snapshot().episodeSequence(),
                 b.definition().header().identity(), b.sourceBindingRevision());
         return new AlertStateRecord.Head(update.snapshot(), deployment, ownership, before == null ? null : before.retiredAt(),
-                before != null && before.summariesHandedOff(), episode, member,before == null ? null : before.operationalEvidence());
+                before != null && before.summariesHandedOff(), episode, member,before == null ? null : before.operationalEvidence(),before == null ? null : before.validationFault());
+    }
+    private static AlertUpdate timestampValidationFault(AlertUpdate update, Instant originalAt) {
+        var opened = update.transitions().stream().filter(transition -> transition.kind() == AlertUpdate.Kind.FIRING)
+                .findFirst().orElse(null);
+        // Keep future producer timestamps out of the authoritative episode clock.
+        if (opened == null || !originalAt.isBefore(opened.at())) return update;
+        var snapshot = update.snapshot();
+        var value = snapshot.episode();
+        var episode = new AlertSnapshot.Episode(value.number(), originalAt, value.severity(), value.endedAt(),
+                value.recoveredAt(), value.endReason());
+        var stamped = new AlertSnapshot(snapshot.rule(), snapshot.enabled(), snapshot.status(), snapshot.quality(),
+                snapshot.lastSequence(), snapshot.lastObservedAt(), snapshot.pendingSince(), snapshot.recoverySince(),
+                snapshot.episodeSequence(), episode);
+        var transitions = update.transitions().stream().map(transition -> transition == opened
+                ? new AlertUpdate.Transition(opened.kind(), originalAt, opened.episode(), opened.severity()) : transition).toList();
+        return new AlertUpdate(stamped, transitions, update.ignored());
+    }
+
+    private static AlertStateRecord.Episode withBusinessFields(AlertStateRecord.Episode original, ValidationFaultEvidence validation) {
+        if(original==null||original.businessFields()!=null)return original;
+        var key=original.originalBinding().key();
+        var values=new LinkedHashMap<String,String>();
+        if(BuiltinAlarmTypes.VALIDATION_FAILED.equals(key.typeId())&&validation!=null){
+            var task=validation.task();
+            values.put("pipelineId",task.pipelineId());values.put("taskId",task.taskId());values.put("errorCode",task.errorCode());
+            if(validation.firstRunId()!=null)values.put("runId",validation.firstRunId());
+        }else if(BuiltinAlarmTypes.ENGINE_UNAVAILABLE.equals(key.typeId())&&original.diagnostics().history()!=null){
+            var reason=original.diagnostics().history().first().trace().text();
+            if(!Set.of("out-of-memory","node-session-lost","unexpected-stop").contains(reason))return original;
+            values.put("nodeId",key.resource().id());values.put("reason",reason);
+        }else return original;
+        return new AlertStateRecord.Episode(original.originalBinding(),original.value(),original.policy(),original.diagnostics(),
+                original.summariesHandedOff(),new AlertIntent.BusinessFields(key.typeId(),values));
     }
     private AlertStore.Outcome commit(Optional<AlertStore.Stored<AlertStateRecord.Head>> retained,
             AlertStateRecord.Head before, AlertStateRecord.Head after, AlertUpdate update, AlertSignal signal, Binding binding) {

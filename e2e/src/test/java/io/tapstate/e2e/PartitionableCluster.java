@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.IntFunction;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -139,6 +140,21 @@ final class PartitionableCluster implements AutoCloseable {
     private static PartitionableCluster start(String storeUri, String clusterId, List<String> nodeIds,
             boolean preparedInstallation, String admin, String password, List<String> additionalArguments,
             List<String> extraJvmOptions) {
+        return start(storeUri, clusterId, nodeIds, preparedInstallation, admin, password, additionalArguments,
+                extraJvmOptions, server -> {});
+    }
+
+    /** Gives the fault witness control of each suspended JVM before it can join or schedule recovery. */
+    static PartitionableCluster startPreparedWithBreakpoints(PreparedNativeStore storage, List<String> nodeIds,
+            Consumer<RealProcessServer> beforeBoot) {
+        var jdwp = "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0";
+        return start(storage.configurationUri(), storage.clusterId(), nodeIds, true, storage.username(),
+                storage.password(), List.of(), List.of(jdwp), beforeBoot);
+    }
+
+    private static PartitionableCluster start(String storeUri, String clusterId, List<String> nodeIds,
+            boolean preparedInstallation, String admin, String password, List<String> additionalArguments,
+            List<String> extraJvmOptions, Consumer<RealProcessServer> beforeBoot) {
         if (nodeIds.isEmpty() || nodeIds.stream().distinct().count() != nodeIds.size())
             throw new IllegalArgumentException("initial cluster members must have distinct node ids");
         String bindAddress = RoutableAddress.ofThisMachine();
@@ -177,6 +193,7 @@ final class PartitionableCluster implements AutoCloseable {
                         : RealProcessServer.prepare(storeUri, "0.0.0.0", launchArguments.get(nodeId)));
                 RealProcessServer server = preparedLaunches.get(nodeId).launch();
                 servers.put(nodeId, server);
+                beforeBoot.accept(server);
                 server.awaitHealthy();
             }
             if (preparedInstallation) servers.values().forEach(RealProcessServer::awaitReady);

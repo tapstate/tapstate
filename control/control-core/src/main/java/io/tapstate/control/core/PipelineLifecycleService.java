@@ -7,6 +7,7 @@ import io.tapstate.core.lifecycle.LifecycleError;
 import io.tapstate.core.lifecycle.LifecycleMachine;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.DesiredStore;
@@ -209,7 +210,7 @@ public final class PipelineLifecycleService {
         DesiredState next = nextIntent(pipelineId, verb, purgeState, latestArtifact, observed);
         return auditGate.dispatch(OPERATIONS.get(verb),
                 new AuditContext(principal, pipelineId, expectedContentHash, detail),
-                () -> saveIntent(next, expectedContentHash, checked, plan, observed));
+                () -> saveIntent(next, verb, expectedContentHash, checked, plan, observed));
     }
 
     private record ObservedIntent(Optional<DesiredState> prior, Optional<CheckpointDoc> checkpoint,
@@ -333,7 +334,7 @@ public final class PipelineLifecycleService {
 
     private record RunRevision(String revision, String assemblyRevision, boolean reassemble) { }
 
-    private DesiredState saveIntent(DesiredState next, String expectedContentHash, Startable checked, StartPlan plan,
+    private DesiredState saveIntent(DesiredState next, LifecycleVerb verb, String expectedContentHash, Startable checked, StartPlan plan,
             ObservedIntent observed) {
         var preparation = checked == null || plan == null
                 ? Optional.<DesiredStore.StartPreparation>empty() : plan.preparation().get();
@@ -349,14 +350,18 @@ public final class PipelineLifecycleService {
                 .map(StoredResource::contentHash).filter(expectedContentHash::equals).isEmpty()) {
             throw new TapstateException(PipelineError.VERSION_CONFLICT, Map.of("id", next.pipelineId()), null);
         }
-        if (observed.clearing() != null && desired.commitClearingStop(next, observed.clearing())) {
+        boolean stoppedAfterFailure = verb == LifecycleVerb.STOP
+                && observed.checkpoint().filter(checkpoint -> StateJson.parse(checkpoint.stateJson()) == PipelineState.FAILED
+                        && observed.prior().filter(intent -> !intent.rebuildOwedAt(checkpoint)).isPresent()).isPresent();
+        if (observed.clearing() != null && desired.commitClearingStop(next, observed.clearing(), stoppedAfterFailure)) {
             return next;
         }
-        if (observed.retained() != null && desired.commitRetainedTransition(next, observed.retained())) {
+        if (observed.retained() != null && desired.commitRetainedTransition(next, observed.retained(), stoppedAfterFailure)) {
             return next;
         }
         if (checked == null) {
-            desired.save(next);
+            if (verb == LifecycleVerb.START) desired.saveExplicitStart(next);
+            else desired.save(next);
         } else {
             desired.saveStart(next, checked.intent(), preparation);
         }

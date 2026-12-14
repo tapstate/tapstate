@@ -11,7 +11,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.hazelcast.jet.core.test.TestInbox;
 import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
+import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.runtime.engine.ReplayFloor;
@@ -20,6 +22,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The second structural family: the row is re-pointed at another parent. Unlike a change of the key a
@@ -217,6 +221,49 @@ class AnElementThatMovesToAnotherParentLeavesTheOneItCameFromTest {
         assertThat(documentsAmong(emitted, "C2").get(documentsAmong(emitted, "C2").size() - 1))
                 .describedAs("the last thing said about the document that gained it")
                 .containsKey("profile");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void movingTheOnlyVisibleProfileRetractsAndEntersByEachRootsBusinessKey(boolean departureFirst) throws Exception {
+        var topology = NestTopology.compile("p", "doc", TRACKED_LEAF_ON_ROOT, tables());
+        var documents = new HeapNestStore<RootAssembly>();
+        var target = new NestBinding.OutputTarget("dest", "people", "origin", List.of("name"), List.of());
+        var filter = new NestBinding.OutputStage("hasProfile", () -> event ->
+                event.after().get("profile") == null ? List.of() : List.of(event));
+        var assembler = new AssemblerProcessor(topology.assembler(), topology.slots(), documents, "doc",
+                null, null, ReplayFloor.NONE, NestSettings.defaults(), NestClock.SYSTEM, NestSendPolicy.within(0),
+                HeapNestStores.onHeap().forParking(topology.assembler()))
+                .withOutputTargets(List.of(target)).withOutputStages(List.of(filter));
+        var out = new TestOutbox(16);
+        assembler.init(out, new TestProcessorContext());
+        feed(assembler, out, 0, Envelope.insert(1, "customer",
+                row("customer_id", "C1", "name", "Alice"), null).withOrder(at(1)));
+        feed(assembler, out, 0, Envelope.insert(2, "customer",
+                row("customer_id", "C2", "name", "Bob"), null).withOrder(at(2)));
+        var oldProfile = row("customer_id", "C1", "tier", "gold");
+        feed(assembler, out, 1, Envelope.insert(3, "profile", oldProfile, null).withOrder(at(3)));
+
+        var position = new ChainPosition(at(4), "moved");
+        var moved = Envelope.update(4, "profile", oldProfile,
+                row("customer_id", "C2", "tier", "gold"), null).withPosition(position);
+        var departure = departureTwin(topology, List.of("profile"));
+        var emitted = new ArrayList<Object>();
+        feedKeeping(assembler, out, departureFirst ? departure : 1, moved, emitted);
+        feedKeeping(assembler, out, departureFirst ? 1 : departure, moved, emitted);
+
+        assertThat(emitted).hasSize(2);
+        var delete = (Envelope) emitted.get(departureFirst ? 0 : 1);
+        var insert = (Envelope) emitted.get(departureFirst ? 1 : 0);
+        assertThat(delete.op()).isEqualTo(Op.DELETE);
+        assertThat(delete.before()).containsEntry("name", "Alice");
+        assertThat(insert.op()).isEqualTo(Op.INSERT);
+        assertThat(insert.after()).containsEntry("name", "Bob").containsKey("profile");
+        for (var event : List.of(delete, insert)) {
+            assertThat(event.positions()).containsEntry("profile", position);
+        }
+        assertThat(documents.load(List.of("C1")).outputHistory().outputs().get(target).visible()).isFalse();
+        assertThat(documents.load(List.of("C2")).outputHistory().outputs().get(target).visible()).isTrue();
     }
 
     /** Every document that left the vertex naming {@code customerId}, in the order they left. */

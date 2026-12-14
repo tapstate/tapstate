@@ -97,6 +97,44 @@ class ConnectionTestCoalescingTest {
         assertThat(count).hasValue(1);
     }
 
+    @Test void aSharedRejectedTestReportsOneAttemptAndPreservesTheOriginalFailure() throws Exception {
+        var refusal = new TapstateException(ControlError.STORAGE_UNAVAILABLE, Map.of(), null);
+        var f = new Fixture();
+        var starts = new AtomicInteger();
+        var failures = new AtomicInteger();
+        var service = f.service(refusal).onRequestedTest((connector, retry) -> {
+            assertThat(connector).isEqualTo("mongodb");
+            starts.incrementAndGet();
+            return new ConnectionTestService.RequestedTest() {
+                @Override public void completed(ConnectionTestResult result) {
+                    throw new AssertionError("refused probe reported success");
+                }
+
+                @Override public void refused(TapstateException failure) {
+                    assertThat(failure).isSameAs(refusal);
+                    failures.incrementAndGet();
+                }
+            };
+        });
+
+        try (var requests = Executors.newFixedThreadPool(2)) {
+            var internal = requests.submit(() -> service.test("views", "mongodb", SETTINGS, "setup"));
+            try {
+                assertThat(f.entered.await(2, TimeUnit.SECONDS)).isTrue();
+                assertThat(starts).hasValue(0);
+                var external = requests.submit(() -> service.testDataSource("views", "mongodb", SETTINGS, "operator"));
+                awaitJoining(f.follower, external);
+                assertThat(starts).hasValue(1);
+                assertThat(failures).hasValue(0);
+                f.release.countDown();
+                assertThatThrownBy(() -> internal.get(2, TimeUnit.SECONDS)).hasCause(refusal);
+                assertThatThrownBy(() -> external.get(2, TimeUnit.SECONDS)).hasCause(refusal);
+                assertThat(failures).hasValue(1);
+                assertThat(f.probes).hasValue(1);
+            } finally { f.release.countDown(); }
+        }
+    }
+
     @Test void aJoinedRequestReceivesTheOriginalControlledFailureOrProgrammingDefect() throws Exception {
         for (Throwable failure : List.of(new TapstateException(ControlError.STORAGE_UNAVAILABLE, Map.of(), null), new LinkageError("fixture defect"))) {
             var f = new Fixture(); var service = f.service(failure);

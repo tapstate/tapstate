@@ -160,12 +160,29 @@ class RingDependencyRulesTest {
     }
 
     @Test
-    @DisplayName("R5: mcp-server is a presentation sidecar over control-core and control-client")
+    @DisplayName("R5: mcp-core is a framework-free MCP execution kernel over control-core and control-client")
+    void r5_mcpCoreLayering() {
+        classes().that().resideInAPackage("io.tapstate.mcpcore..")
+                .should().onlyDependOnClassesThat().resideInAnyPackage(
+                        "java..",
+                        "io.tapstate.mcpcore..",
+                        "io.tapstate.control.client..",
+                        "io.tapstate.control.core..",
+                        "io.tapstate.core..",
+                        "io.tapstate.messages..")
+                .because("mcp-core is shared across stdio, On-Prem HTTP, and hosted MCP without pulling in "
+                        + "Spring, Servlet, or transport SDK dependencies")
+                .check(tapstateClasses);
+    }
+
+    @Test
+    @DisplayName("R5: mcp-server is a presentation sidecar over mcp-core, control-core, and control-client")
     void r5_mcpServerLayering() {
         classes().that().resideInAPackage("io.tapstate.mcp..")
                 .should().onlyDependOnClassesThat().resideInAnyPackage(
                         "java..",
                         "io.tapstate.mcp..",
+                        "io.tapstate.mcpcore..",
                         "io.tapstate.control.client..",
                         "io.tapstate.control.core..",
                         "io.tapstate.core..",
@@ -173,6 +190,55 @@ class RingDependencyRulesTest {
                         "io.modelcontextprotocol..",
                         "org.springframework..")
                 .because("the local MCP presentation sidecar delegates only through the HTTP control contract")
+                .check(tapstateClasses);
+    }
+
+    @Test
+    @DisplayName("R5: mcp-http is an On-Prem Streamable HTTP MCP adapter isolated from hosted-mcp and rest-api")
+    void r5_mcpHttpLayering() {
+        classes().that().resideInAPackage("io.tapstate.mcphttp..")
+                .should().onlyDependOnClassesThat().resideInAnyPackage(
+                        "java..",
+                        "io.tapstate.mcphttp..",
+                        "io.tapstate.mcpcore..",
+                        "io.tapstate.control.client..",
+                        "io.tapstate.control.core..",
+                        "io.tapstate.core..",
+                        "io.tapstate.messages..",
+                        "io.modelcontextprotocol..",
+                        "org.springframework..",
+                        "jakarta.servlet..",
+                        "tools.jackson..")
+                .because("On-Prem HTTP MCP authenticates machine tokens and dispatches through mcp-core "
+                        + "without depending on hosted-mcp, rest-api, or storage ports")
+                .check(tapstateClasses);
+    }
+
+    @Test
+    @DisplayName("R5: hosted MCP is a presentation adapter over control-core and mcp-core")
+    void r5_hostedMcpLayering() {
+        DescribedPredicate<JavaClass> allowedHostedMcpDependencies =
+                resideInAPackage("java..")
+                        .or(resideInAPackage("io.tapstate.hostedmcp.."))
+                        .or(resideInAPackage("io.tapstate.mcpcore.."))
+                        .or(resideInAPackage("io.tapstate.control.client.."))
+                        .or(resideInAPackage("io.tapstate.control.core.."))
+                        .or(resideInAPackage("io.tapstate.core.."))
+                        .or(resideInAPackage("io.tapstate.messages.."))
+                        .or(resideInAPackage("io.modelcontextprotocol.."))
+                        .or(resideInAPackage("org.springframework.."))
+                        .or(resideInAPackage("jakarta.servlet.."))
+                        .or(resideInAPackage("tools.jackson.."))
+                        // Same framework-free SPI value types admitted for the HTTP draft adapter;
+                        // hosted MCP never calls a storage interface directly.
+                        .or(equivalentTo(PipelineDraft.class))
+                        .or(equivalentTo(PipelineDraftSummary.class))
+                        .or(DescribedPredicate.describe("PipelineDraft wire-model members",
+                                type -> type.getName().startsWith(PipelineDraft.class.getName() + "$")))
+                        .or(equivalentTo(PipelineDraftMutation.class));
+        classes().that().resideInAPackage("io.tapstate.hostedmcp..")
+                .should().onlyDependOnClassesThat(allowedHostedMcpDependencies)
+                .because("hosted MCP verifies its gateway credential and uses the existing control services")
                 .check(tapstateClasses);
     }
 

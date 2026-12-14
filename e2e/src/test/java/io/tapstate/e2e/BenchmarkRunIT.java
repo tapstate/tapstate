@@ -48,8 +48,21 @@ class BenchmarkRunIT {
     private static final String PIPELINE = "perf_copy";
     private static final String RECORDS = "records";
     private static final String HANDOFF = "copy.live.handoff.standard";
+    private static final String SLOW_TARGET = "copy.live.slow-target.large";
     private static final int HANDOFF_WRITE_HOLD_MILLIS = 30_000;
     private static final String DUMMY = "dummy_orders";
+    private static final java.util.Set<String> PACED_BULK_CASES = java.util.Set.of(
+            HANDOFF, SLOW_TARGET, "aggregate.live.basic.standard",
+            "filter.backlog.basic.standard", "filter.live.basic.standard",
+            "join.backlog.composite-key.standard", "join.backlog.rekey.standard", "join.lifecycle.release.standard",
+            "join.live.steady-state.standard", "js.backlog.basic.standard", "js.live.basic.standard",
+            "map.live.basic.standard", "nest.backlog.basic.standard", "nest.live.basic.standard",
+            "union.backlog.basic.standard", "union.live.basic.standard");
+    private static final java.util.Set<String> LARGE_SOURCE_BATCH_CASES = java.util.Set.of(
+            HANDOFF, SLOW_TARGET, "aggregate.live.basic.standard",
+            "filter.backlog.basic.standard", "filter.live.basic.standard", "join.backlog.composite-key.standard",
+            "js.live.basic.standard", "nest.backlog.basic.standard", "nest.live.basic.standard",
+            "union.backlog.basic.standard");
     private static final ObjectMapper JSON = new ObjectMapper();
 
     @Test
@@ -214,13 +227,9 @@ class BenchmarkRunIT {
     private static void runDummy(BsonDocument entry, Path artifact, Path folder, Evidence evidence, boolean diagnostic)
             throws IOException, URISyntaxException {
         Path seeds = Files.createDirectory(folder.resolve(diagnostic ? "witness-input" : "runtime-input"));
-        Path witness = folder.resolve("dummy-content.tsv");
+        Path witness = folder.resolve(diagnostic ? "dummy-content.tsv" : "dummy-acknowledgements.tsv");
         Path jar = seeds.resolve("dummy-connector.jar");
-        if (diagnostic) {
-            Files.write(jar, ObservedDummyConnectorJar.build(Files.readAllBytes(artifact), witness));
-        } else {
-            Files.copy(artifact, jar);
-        }
+        Files.write(jar, ObservedDummyConnectorJar.build(Files.readAllBytes(artifact), witness, !diagnostic));
         int rows = number(entry, "rows");
         long startup = System.nanoTime();
         try (var storage = PreparedNativeStore.create();
@@ -241,6 +250,7 @@ class BenchmarkRunIT {
                 if (!diagnostic) {
                     evidence.phase("startup", startup);
                 }
+                var clock = BenchmarkClock.sample();
                 long measurement = System.nanoTime();
                 control.lifecycle(PIPELINE, LifecycleVerb.START);
                 waitFor(entry, "Dummy snapshot completion",
@@ -251,7 +261,7 @@ class BenchmarkRunIT {
                             "scope", "separate-observer-run"));
                     evidence.phase("content_witness", startup);
                 } else {
-                    evidence.measure(measurement, rows, rows);
+                    recordDummyCompletion(evidence, witness, clock, measurement, rows);
                     evidence.result.put("snapshot_landed", control.initialLoad(PIPELINE).orElseThrow());
                     evidence.result.put("runtime_metrics", control.metrics(PIPELINE));
                     evidence.result.put("op_rss_peak_kib", peaks.peakKiB());
@@ -260,6 +270,41 @@ class BenchmarkRunIT {
                 saveProcess(server, folder.resolve(diagnostic ? "dummy-witness.log" : "op.log"));
             }
         }
+    }
+
+    static void recordDummyCompletion(Evidence evidence, Path witness, BenchmarkClock.Sample start,
+            long measurement, int expectedRows) throws IOException {
+        long confirmed = 0;
+        long lastAcknowledgement = 0;
+        var observed = BenchmarkClock.sample();
+        try (var reader = Files.newBufferedReader(witness)) {
+            for (String line; (line = reader.readLine()) != null;) {
+                String[] fields = line.split("\t", -1);
+                if (fields.length != 4 || fields[0].equals("error")) {
+                    throw new Unverified("Dummy target did not record a qualified batch acknowledgement");
+                }
+                long stamp = Long.parseLong(fields[1]);
+                var acknowledgement = new BenchmarkClock.Sample(Long.parseLong(fields[2]), stamp,
+                        Long.parseLong(fields[3]));
+                if (!start.admitsAcknowledgement(acknowledgement, observed)) {
+                    throw new Unverified("Dummy target acknowledgement clock could not be verified");
+                }
+                confirmed += Long.parseLong(fields[0]);
+                lastAcknowledgement = Math.max(lastAcknowledgement, stamp);
+            }
+        }
+        if (confirmed != expectedRows || lastAcknowledgement <= start.epochMillis()
+                || !observed.consistentWith(start)) {
+            throw new Unverified("Dummy target acknowledged " + confirmed + " of " + expectedRows
+                    + " expected rows or its completion clock could not be verified");
+        }
+        evidence.measure(measurement, expectedRows, confirmed);
+        evidence.result.put("snapshot_probe", Map.of("protocol", "dummy-snapshot-pdk-ack-count-v1",
+                "ack_file", witness.getFileName().toString()));
+        evidence.result.put("snapshot_completion", Map.of("status", "eligible", "clock_resolution_ms", 1,
+                "started_epoch_ms", start.epochMillis(), "final_target_ack_epoch_ms", lastAcknowledgement,
+                "confirmed_target_writes", confirmed, "completion_ms", lastAcknowledgement - start.epochMillis()));
+        evidence.result.put("measurement_status", "eligible");
     }
 
     private static void verifyDummy(Path witness, int count) throws IOException {
@@ -449,23 +494,34 @@ class BenchmarkRunIT {
             var rowCounts = operators == null ? Map.of(RECORDS, number(entry, "rows")) : operators.rows;
             var recipe = WorkloadRecipe.fromCatalog(definition, rowCounts, operators == null ? null : operators.fanout);
             evidence.result.put("effective_input_rows", rowCounts);
-            var generator = new MongoWorkloadGenerator(sourceDb, recipe, text(evidence.request, "run_id"), 32);
+            String caseId = text(definition, "id");
+            boolean pacedBulk = text(entry, "scale").equals("formal") && PACED_BULK_CASES.contains(caseId);
+            int batchSize = pacedBulk && LARGE_SOURCE_BATCH_CASES.contains(caseId) ? 96 : 32;
+            var generator = new MongoWorkloadGenerator(sourceDb, recipe, text(evidence.request, "run_id"), batchSize);
+            if (pacedBulk) generator.enablePacedBulkWrites();
+            if (Boolean.getBoolean("tapstate.benchmarks.cdc-pacing-trace")) {
+                evidence.result.put("source_pacing_trace", generator.pacingTrace());
+            }
             if (baseLengths.isEmpty()) {
                 baseLengths.putAll(generator.calibrateStringLengths());
             }
             var prepared = generator.prepare(baseLengths);
             evidence.result.put("source_data", prepared.preparation());
             var settings = prepared.preparation().source();
-            evidence.result.put("database_conditions", Map.of("mongo_version", settings.mongoVersion(),
+            var databaseConditions = new LinkedHashMap<String, Object>(Map.of("mongo_version", settings.mongoVersion(),
                     "replica_set", settings.replicaSet(), "write_concern", settings.writeConcern(),
                     "pre_images", settings.preImages(), "batch_size", settings.batchSize(),
                     "string_base_lengths", settings.stringBaseLengths()));
+            if (pacedBulk) databaseConditions.put("source_pacing_protocol", MongoWorkloadGenerator.PACED_BULK_PROTOCOL);
+            evidence.result.put("database_conditions", databaseConditions);
             evidence.phase("prepare", preparing);
             var source = sourceDb.getCollection(RECORDS, BsonDocument.class);
             var target = targetDb.getCollection(RECORDS, BsonDocument.class);
             long startup = System.nanoTime();
             evidence.stage = "startup";
-            int heapLimit = memory ? number(memoryProfile, "op_heap_limit_mib") : 768;
+            int defaultHeapLimit = memory ? number(memoryProfile, "op_heap_limit_mib") : 768;
+            int heapLimit = entry.containsKey("op_heap_limit_mib") ? number(entry, "op_heap_limit_mib") : defaultHeapLimit;
+            evidence.result.put("op_heap_limit_mib", heapLimit);
             var jvmOptions = new ArrayList<>(List.of("-Xmx" + heapLimit + "m", "-XX:ActiveProcessorCount=2"));
             if (memory) {
                 jvmOptions.add("-Xlog:gc:file=" + folder.resolve("gc.log") + ":timemillis,uptime,level,tags");
@@ -972,7 +1028,8 @@ class BenchmarkRunIT {
         String mode = lifecycle ? "live-latency" : text(entry.getDocument("case"), "mode");
         evidence.stage = "initial-state";
         evidence.window(mode.equals("snapshot") ? "snapshot" : "load");
-        var initial = operators.expected(source);
+        boolean streamingSnapshot = mode.equals("snapshot") && BenchmarkOperatorOracle.streamsSnapshot(operators.scenario);
+        var initial = streamingSnapshot ? Map.<String, BsonDocument>of() : operators.expected(source);
         if (snapshotProbe != null) snapshotProbe.start();
         var initialClockStart = BenchmarkClock.sample();
         long initialStart = initialClockStart.beforeNanos();
@@ -980,7 +1037,10 @@ class BenchmarkRunIT {
         waitFor(entry, "operator snapshot input and landing", () -> operatorInitialLanded(control, operators, mode));
         if (mode.equals("snapshot")) {
             long input = operators.rows.values().stream().mapToLong(Integer::longValue).sum();
-            evidence.measure(initialStart, input, initial.size());
+            long output = streamingSnapshot
+                    ? BenchmarkOperatorOracle.snapshotOutputCount(operators, prepared.preparation().tables())
+                    : initial.size();
+            evidence.measure(initialStart, input, output);
             evidence.window("readback");
             if (snapshotProbe != null) {
                 var inputs = operators.sources().stream().map(table -> source.getCollection(table, BsonDocument.class)).toList();
@@ -988,7 +1048,12 @@ class BenchmarkRunIT {
                 recordSnapshotCompletion(snapshotProbe, inputs, initial, aggregateGroupCount,
                         initialClockStart, evidence);
             }
-            verifyOperator(operators, target, initial, evidence);
+            if (streamingSnapshot) {
+                verifyOperator(operators, target, output,
+                        () -> BenchmarkOperatorOracle.difference(operators, source, target), evidence);
+            } else {
+                verifyOperator(operators, target, initial, evidence);
+            }
             return;
         }
 
@@ -1515,14 +1580,20 @@ class BenchmarkRunIT {
 
     private static void verifyOperator(BenchmarkOperators operators, MongoDatabase target, Map<String, BsonDocument> expected,
             Evidence evidence) {
+        verifyOperator(operators, target, expected.size(), () -> BenchmarkOperatorOracle.difference(operators, target, expected),
+                evidence);
+    }
+
+    private static void verifyOperator(BenchmarkOperators operators, MongoDatabase target, long expectedRows,
+            Supplier<String> check, Evidence evidence) {
         evidence.stage = "readback";
         long started = System.nanoTime();
-        String difference = BenchmarkOperatorOracle.difference(operators, target, expected);
+        String difference = check.get();
         if (difference != null) {
             throw new AssertionError(difference);
         }
         evidence.phase("readback", started);
-        evidence.result.put("target_readback_rows", expected.size());
+        evidence.result.put("target_readback_rows", expectedRows);
         evidence.result.put("target_collections_expected", operators.targets());
         evidence.result.put("target_collections", target.listCollectionNames().into(new ArrayList<>()));
     }
@@ -1539,6 +1610,7 @@ class BenchmarkRunIT {
         result.put("started_at", report.startedAt() == null ? null : report.startedAt().toString());
         result.put("writes_finished_at", report.writesFinishedAt() == null ? null : report.writesFinishedAt().toString());
         result.put("generator_process_cpu_nanos", report.generatorProcessCpuNanos());
+        result.put("source_request_latency", report.sourceRequestLatency());
         result.put("write_nanos", report.writeNanos());
         result.put("history_nanos", report.historyNanos());
         if (report.requestedEventsPerSecond() != null) {
@@ -1690,14 +1762,18 @@ class BenchmarkRunIT {
     private static BenchmarkNestLiveLatency.CountBoundary reconcileNestCount(BsonDocument entry, ControlPlane control,
             BenchmarkLatencyProbe probe, BenchmarkNestLiveLatency.Counter initial, String phase) {
         var boundary = new BenchmarkNestLiveLatency.CountBoundary[1];
-        waitFor(entry, "timestamped Nest " + phase + " counter at the confirmed root count", () -> {
-            var counter = BenchmarkNestLiveLatency.counter(control, PIPELINE);
-            var trace = probe.nestTraceBoundary();
-            if (trace == null || trace.rows() == 0 || !counter.matches(initial, trace)) return false;
-            boundary[0] = new BenchmarkNestLiveLatency.CountBoundary(counter, trace);
-            return true;
-        });
-        return boundary[0];
+        try {
+            waitFor(entry, "timestamped Nest " + phase + " counter at the confirmed root count", () -> {
+                var counter = BenchmarkNestLiveLatency.counter(control, PIPELINE);
+                var trace = probe.nestTraceBoundary();
+                boundary[0] = new BenchmarkNestLiveLatency.CountBoundary(counter, trace);
+                return trace != null && trace.rows() > 0 && counter.matches(initial, trace);
+            });
+            return boundary[0];
+        } catch (Limit timeout) {
+            throw new Limit(timeout.getMessage() + ". Initial counter " + initial
+                    + ", last observed boundary " + boundary[0]);
+        }
     }
 
     private static Map<String, Object> nestCounterFacts(BenchmarkNestLiveLatency.Counter counter) {

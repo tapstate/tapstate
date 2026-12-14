@@ -99,7 +99,8 @@ public final class MongoHttpDiagnosticsScope implements AutoCloseable {
         var scope = CURRENT.get();
         if (scope == null) return;
         String command = safe(event.getCommandName());
-        var value = event.getCommand().get(event.getCommandName());
+        // getMore carries a numeric cursor ID and names its collection in a separate field.
+        var value = event.getCommand().get("getMore".equals(command) ? "collection" : event.getCommandName());
         String collection = value != null && value.isString() ? safe(value.asString().getValue()) : "-";
         Group group = new Group(safe(event.getDatabaseName()), collection, command);
         if (!scope.groups.containsKey(group) && scope.groups.size() >= MAX_GROUPS) {

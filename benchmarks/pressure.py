@@ -62,13 +62,14 @@ def assess(window, load, limit):
         return dict(result, status="awaiting-reference")
     threshold, recovery = limit["lag_events_per_input"], limit["recovery_ms"]
     result.update(lag_limit=threshold, recovery_limit_ms=recovery, reference=limit["reference"])
-    longest, _, outstanding = excursions(scored, threshold)
+    longest, recovered, outstanding = excursions(scored, threshold)
     status = "passed"
     if longest >= recovery:
         status = "regression"
     elif outstanding:
         status = "pending-observation"
-    return dict(result, status=status, longest_breach_ms=longest)
+    return dict(result, status=status, longest_breach_ms=longest,
+                longest_recovery_ms=recovered or None, recovery_pending=outstanding)
 
 
 def checks(row, entry, limits, environment):
@@ -77,43 +78,105 @@ def checks(row, entry, limits, environment):
     for cycle in range(2, cycles + 1):
         expected.extend([(cycle, "restart"), (cycle, "measurement")])
     result = []
-    for name, arm in row.get("paired_arms", {"single": row}).items():
-        windows = arm.get("pressure_windows", [])
-        if [w.get("phase") for w in windows] != [phase for _, phase in expected]:
-            result.append({"arm": name, "status": "incomplete-window"})
+    arms = row.get("paired_arms", {"single": row})
+    for name, arm in arms.items():
+        if name != "single" and arm.get("status") not in {None, "completed"}:
+            result.append({"arm": name, "status": "incomplete-window", "reference_matched": False})
             continue
-        limit = limits.get(key(row, arm, name))
+        windows = arm.get("pressure_windows", [])
+        limit = None if "source_pacing_trace" in arm else limits.get(key(row, arm, name))
         if limit and limit["conditions"] != conditions(row, arm, environment):
             limit = None
+        if [w.get("phase") for w in windows] != [phase for _, phase in expected]:
+            result.append({"arm": name, "status": "incomplete-window", "reference_matched": limit is not None})
+            continue
         for (cycle, phase), window in zip(expected, windows):
             load = dict(entry, measurement_seconds=entry["warmup_seconds"]) if phase == "restart" else entry
-            result.append({"arm": name, "cycle": cycle, "phase": phase, **assess(window, load, limit)})
+            result.append({"arm": name, "cycle": cycle, "phase": phase, "reference_matched": limit is not None,
+                           **assess(window, load, limit)})
     return result
 
 
+def is_formal(entry):
+    return entry.get("scale") == "formal" and "fixed_pressure" in entry["case"].get("workload_spec", {})
+
+
+def previously_assessed(row):
+    return row.get("last_stage") == "cdc-pressure" and row.get("status") in {"failed", "measurement-incomplete"}
+
+
+def restore_legacy_regression(row, entry):
+    # Older batch summaries stored a pressure regression over a completed repeat.
+    if (is_formal(entry) and row.get("last_stage") == "cdc-pressure"
+            and row.get("status") == "failed" and row.get("reason") == "regression"):
+        row["status"] = "completed"
+        row.pop("reason")
+        row.pop("last_stage")
+        if "stage_before_cleanup" in row:
+            row["last_stage"] = row["stage_before_cleanup"]
+
+
+def has_completed_arm(row):
+    arms = row.get("paired_arms")
+    return isinstance(arms, dict) and any(isinstance(arm, dict) and arm.get("status") == "completed"
+                                         for arm in arms.values())
+
+
 def evaluate(row, entry, limits, environment):
-    if (row.get("status") != "completed" or entry.get("scale") != "formal"
-            or "fixed_pressure" not in entry["case"].get("workload_spec", {})):
+    assess_execution = row.get("status") == "completed" or previously_assessed(row)
+    if not is_formal(entry) or (not assess_execution and not has_completed_arm(row)):
         return
     assessments = checks(row, entry, limits, environment)
     row["pressure_checks"] = assessments
-    failed = next((check for check in assessments if check["status"] == "regression"), None)
     incomplete = next((check for check in assessments
-                       if check["status"] not in {"passed", "awaiting-reference", "pending-observation"}), None)
-    if failed or incomplete:
-        row.update(status="failed" if failed else "measurement-incomplete", last_stage="cdc-pressure",
-                   reason=(failed or incomplete)["status"])
+                       if check["status"] not in {"passed", "awaiting-reference", "pending-observation", "regression"}), None)
+    if assess_execution and incomplete:
+        row.update(status="measurement-incomplete", last_stage="cdc-pressure", reason=incomplete["status"])
+
+
+def case_coverage(results, entries):
+    rows = {}
+    for row in results:
+        rows.setdefault(row["case_id"], []).append(row)
+    qualified = {"passed", "pending-observation", "regression"}
+    coverage = {}
+    for entry in entries:
+        if not is_formal(entry):
+            continue
+        case = entry["case"]
+        assessed = [row.get("pressure_checks", []) for row in rows[case["id"]]]
+        arm_count = 2 if "paired-control" in case.get("tags", []) else 1
+        checks = [check for repeat in assessed for check in repeat]
+        matched = (len(assessed) == entry["repeats"]
+                   and all(len({check["arm"] for check in repeat}) == arm_count for repeat in assessed)
+                   and all(check["reference_matched"] for check in checks))
+        statuses = {check["status"] for check in checks}
+        complete = matched and statuses <= qualified
+        if "regression" in statuses:
+            status = "regression"
+        elif not complete:
+            status = "insufficient-evidence"
+        elif "pending-observation" in statuses:
+            status = "pending-observation"
+        else:
+            status = "passed"
+        coverage[case["id"]] = {"reference_matched": matched, "complete": complete, "status": status,
+                                "automatic_verdict": status in {"passed", "regression"}}
+    return coverage
 
 
 def reference_groups(report, *, followup=False):
     groups = {}
     for row in report["results"]:
+        if followup and (row["status"] != "completed"
+                         or any(check["status"] == "regression" for check in row.get("pressure_checks", []))):
+            continue
         for name, arm in row.get("paired_arms", {"single": row}).items():
+            if "source_pacing_trace" in arm:
+                raise ValueError("A source pacing trace is diagnostic and cannot calibrate CDC pressure references")
             if not arm.get("pressure_windows"):
                 continue
             qualified = [c for c in row.get("pressure_checks", []) if c["arm"] == name]
-            if followup and row["status"] != "completed":
-                continue
             if (len(qualified) != len(arm["pressure_windows"])
                     or any(c["status"] not in {"passed", "awaiting-reference", "pending-observation"} for c in qualified)):
                 raise ValueError(f"Incomplete fixed-pressure reference: {row['case_id']}/{name}")

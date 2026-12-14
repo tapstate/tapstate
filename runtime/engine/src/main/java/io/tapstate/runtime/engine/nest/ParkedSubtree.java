@@ -1,5 +1,6 @@
 package io.tapstate.runtime.engine.nest;
 
+import io.tapstate.core.event.SourceOrder;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -19,7 +20,28 @@ import java.util.Objects;
  * <p>The changes are in the order they must be applied - a parent before its children - so whoever takes
  * them places them straight in rather than parking any of them as waiting for an ancestor.
  */
-public record ParkedSubtree(List<NestElement> changes, int batches) implements Serializable {
+public record ParkedSubtree(List<NestElement> changes, int batches, Transfer transfer) implements Serializable {
+
+    record Move(List<Object> from, List<Object> to, SourceOrder order, RootMoveAcks.Ticket ticket)
+            implements Serializable {
+        Move {
+            from = List.copyOf(from);
+            to = List.copyOf(to);
+            Objects.requireNonNull(order);
+            Objects.requireNonNull(ticket);
+        }
+    }
+
+    record Transfer(Move move, NestOutputHistory history) implements Serializable {
+        Transfer {
+            Objects.requireNonNull(move);
+            Objects.requireNonNull(history);
+        }
+    }
+
+    public ParkedSubtree(List<NestElement> changes, int batches) {
+        this(changes, batches, null);
+    }
 
     public ParkedSubtree {
         Objects.requireNonNull(changes, "changes");
@@ -93,7 +115,7 @@ public record ParkedSubtree(List<NestElement> changes, int batches) implements S
 
     /** Whether this is holding nothing, which is not a thing worth keeping an entry for. */
     public boolean isEmpty() {
-        return changes.isEmpty();
+        return changes.isEmpty() && transfer == null;
     }
 
     /**
@@ -102,6 +124,9 @@ public record ParkedSubtree(List<NestElement> changes, int batches) implements S
      * carried.
      */
     public ParkedSubtree and(ParkedSubtree more) {
+        if (transfer != null || more.transfer != null) {
+            throw new IllegalArgumentException("root transfers require their original handover");
+        }
         List<NestElement> both = new ArrayList<>(changes);
         both.addAll(more.changes());
         return new ParkedSubtree(both);

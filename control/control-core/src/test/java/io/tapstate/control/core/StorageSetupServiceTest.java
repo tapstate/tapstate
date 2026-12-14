@@ -236,6 +236,28 @@ class StorageSetupServiceTest {
         assertThat(f.binding.inserts).isZero();
     }
 
+    @Test void failedRetestRevokesThePreviousProofForTheSameCandidate() {
+        var fixture = new Fixture();
+        var refusing = new java.util.concurrent.atomic.AtomicBoolean();
+        fixture.probe = new StorageConnectionProbe() {
+            @Override public StorageBinding.Connection normalize(StorageBinding.Connection input) { return input; }
+            @Override public void test(StorageBinding.Connection input) {}
+            @Override public CacheTestResult testCache(StorageBinding.Connection input) {
+                return refusing.get() ? CacheTestResult.occupied(null) : CacheTestResult.emptyDatabase();
+            }
+        };
+        var service = fixture.service();
+        var original = fixture.tested(service, CANDIDATE);
+        refusing.set(true);
+        assertThatThrownBy(() -> service.test(SCOPE, () -> {}, CANDIDATE, StorageSetupService.Layer.CACHE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_CACHE_DATABASE_OCCUPIED));
+        refusing.set(false);
+        assertThatThrownBy(() -> service.commit("owner", SCOPE, () -> {}, CANDIDATE, original))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_TEST_REQUIRED));
+    }
+
     @Test void aCacheProofDoesNotDependOnTheUncontactedMasterCandidate() {
         var f = new Fixture(); var service = f.service();
         var stamp = service.test(SCOPE, () -> {}, CANDIDATE, StorageSetupService.Layer.CACHE).testStamp();
@@ -248,9 +270,35 @@ class StorageSetupServiceTest {
     @Test void cloudConfigurationIsServerOwnedAndNeverRequiredFromTheBrowser() {
         var f = new Fixture(); f.mode = StorageBinding.Mode.CLOUD;
         var service = f.service();
-        var cache = new StorageBinding.Connection(StorageBinding.Connection.Kind.ATLAS, "mongodb://user:secret@customer/cache?tls=true", "cache", null);
-        var master = new StorageBinding.Connection(StorageBinding.Connection.Kind.ATLAS, "mongodb://user:secret@customer/master?tls=true", "master", null);
+        var cache = new StorageBinding.Connection(StorageBinding.Connection.Kind.ATLAS, "mongodb+srv://user:secret@customer/cache?tls=true", "cache", null);
+        var master = new StorageBinding.Connection(StorageBinding.Connection.Kind.ATLAS, "mongodb+srv://user:secret@customer/master?tls=true", "master", null);
         assertThatCode(() -> service.test(SCOPE, () -> {}, new StorageSetupService.Candidate(null, cache, master), StorageSetupService.Layer.CACHE))
+                .doesNotThrowAnyException();
+    }
+
+    @Test void aCloudCandidateCanBindAPlainMongodbConnection() {
+        var f = new Fixture(); f.mode = StorageBinding.Mode.CLOUD;
+        var cache = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, "mongodb://user:secret@customer/cache", "cache", null);
+        var master = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, "mongodb://user:secret@customer/master", "master", null);
+        var candidate = new StorageSetupService.Candidate(null, cache, master);
+        var service = f.service();
+        var stamps = f.tested(service, candidate);
+        assertThat(service.commit("owner", SCOPE, () -> {}, candidate, stamps).bindingVersion()).isEqualTo(1);
+        assertThat(f.binding.inserts).isEqualTo(1);
+    }
+
+    @Test void aCloudCandidateKeepsTheDeclaredKindRegardlessOfItsUriScheme() {
+        var f = new Fixture(); f.mode = StorageBinding.Mode.CLOUD;
+        var service = f.service();
+        var srvAsMongodb = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
+                "mongodb+srv://user:secret@customer/cache", "cache", null);
+        assertThatCode(() -> service.test(SCOPE, () -> {},
+                new StorageSetupService.Candidate(null, srvAsMongodb, connection("master")), StorageSetupService.Layer.CACHE))
+                .doesNotThrowAnyException();
+        var plainAsAtlas = new StorageBinding.Connection(StorageBinding.Connection.Kind.ATLAS,
+                "mongodb://user:secret@customer/cache", "cache", null);
+        assertThatCode(() -> service.test(SCOPE, () -> {},
+                new StorageSetupService.Candidate(null, plainAsAtlas, connection("master")), StorageSetupService.Layer.CACHE))
                 .doesNotThrowAnyException();
     }
 

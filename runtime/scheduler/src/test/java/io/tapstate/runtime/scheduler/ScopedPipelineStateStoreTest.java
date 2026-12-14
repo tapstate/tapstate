@@ -6,12 +6,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CasOutcome;
 import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.spi.store.*;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
@@ -55,6 +57,20 @@ class ScopedPipelineStateStoreTest {
         assertThatThrownBy(() -> scoped.compareAndSwap("p",0,StateJson.of(PipelineState.COMPLETED),NOW,claim("boot-b",2)))
                 .isInstanceOfSatisfying(TapstateException.class,error -> assertThat(error.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
         assertThat(opened).isEmpty();
+    }
+
+    @Test void onlyTheWinningFailureWriteNotifiesItsOriginalDiagnostic() {
+        var state = new InMemoryStateStore();
+        state.create("p", StateJson.of(PipelineState.RUNNING), NOW);
+        var scoped = new ScopedPipelineStateStore(SCOPE, () -> ORIGINAL, views(state, new ArrayList<>()), () -> {});
+        var failures = new ArrayList<ObservationFailure>();
+        scoped.observeCheckpoints((checkpoint, failure) -> failures.add(failure), ignored -> {});
+        var original = new ObservationFailure("original", Map.of());
+
+        assertThat(scoped.fail("p", 0, NOW, original)).isInstanceOf(CasOutcome.Applied.class);
+        scoped.fail("p", 0, NOW, new ObservationFailure("late", Map.of()));
+
+        assertThat(failures).containsExactly(original);
     }
 
     private static PipelineStoreViews views(StateStore state,List<WorkloadClaimFence> opened) {

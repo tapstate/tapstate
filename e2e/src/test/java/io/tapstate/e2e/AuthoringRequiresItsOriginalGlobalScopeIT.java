@@ -6,6 +6,7 @@ import io.tapstate.core.common.JsonReader;
 import io.tapstate.testsupport.RequiresDocker;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -21,9 +22,10 @@ class AuthoringRequiresItsOriginalGlobalScopeIT {
 
     @Test
     void missingGlobalScopeKeepsItsDiagnosticAndRollsBackTheWholeHttpBatch(@TempDir Path directory) throws Exception {
+        // Keep background CACHE samples from advancing the separate alert write fence.
         try (var storage = PreparedNativeStore.create();
                 var config = MongoClients.create(storage.configurationUri());
-                var server = InProcessServer.startPrepared(storage)) {
+                var server = InProcessServer.startPrepared(storage, List.of("--tapstate.storage.cache-rtt.enabled=false"))) {
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
             control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
@@ -37,6 +39,11 @@ class AuthoringRequiresItsOriginalGlobalScopeIT {
             var notes = SystemCollections.PDK_NOTE_SCOPES.on(database);
             var global = notes.find(new Document("ownerKind", "GLOBAL")).first();
             assertThat(global).isNotNull();
+            var alertNodes = SystemCollections.ALERT_NODE_LIFECYCLES.on(database);
+            // Capture the CONFIG snapshot after the background observer registers its node.
+            Await.until("the original node alert registration", Duration.ofSeconds(20),
+                    () -> alertNodes.find().limit(1).first() != null,
+                    () -> "the alert node lifecycle collection is empty");
             var revision = SystemCollections.CONFIGURATION_VERSION.on(database).find().first();
             var mappings = SystemCollections.OPERATOR_GENERATIONS.on(database).find().into(new ArrayList<>());
             var scopes = notes.find().into(new ArrayList<>());

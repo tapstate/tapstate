@@ -11,8 +11,11 @@ the row has not merely changed - it has changed **where it belongs**. This page 
 that costs, what you have to switch on for it to work at all, and what happens when you
 leave it off.
 
-Everything here is off by default. A tree that never edits its keys pays nothing for any
-of it and needs nothing from its sources.
+Publishing an upsert Nest sets `trackKeyChanges: true` on array and rollup embeds that omit the switch.
+Set `trackKeyChanges: false` to opt out for an individual embed. Restarting an already published
+pipeline uses the setting in its stored definition. Republish to apply the new default to omitted
+settings. Root, object, and flat tracking still require an explicit opt-in. Append-mode Nests keep
+tracking off and reject explicit tracking.
 
 ## The switch
 
@@ -90,9 +93,9 @@ considers the rest untouched, so nothing will ever send them again.
 
 Nothing is detected, and the two edits differ in how they show:
 
-- **Join key edited** - the element stays in the document it was in. The document and the
-  source disagree about who the row belongs to, and the disagreement is visible: the row is
-  there, under the wrong parent.
+- **Join key edited** - the old parent retains the element. An array can show the row under both
+  parents. With `as: rollup`, the old parent's [rollup fields](rollup-fields.md) still include that row,
+  even though the document displays no child array.
 - **Array key edited** - the element may appear **twice**: once under the value it used to
   show and once under the new one. Nothing removes the first.
 

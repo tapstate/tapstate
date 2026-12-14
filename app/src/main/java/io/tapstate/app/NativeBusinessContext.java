@@ -3,6 +3,8 @@ package io.tapstate.app;
 import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
+import io.tapstate.adapters.pdk.PdkMysqlRetention;
+import io.tapstate.runtime.engine.validation.ValidationLocalBudget;
 import io.tapstate.control.core.*;
 import io.tapstate.control.restapi.OperationRequestMappingHandlerMapping;
 import io.tapstate.control.restapi.RuntimeHttpHandlers;
@@ -46,6 +48,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     private NativeMemberStorage memberStorage;
     private RetiredPipelinePayloadCleanup payloadCleanup;
     private ManagedStorageInspection storageInspection;
+    private NodeEngineAlertSource nodeEngineAlerts;
+    private final java.util.concurrent.atomic.AtomicReference<CacheRttMonitor> cacheRttMonitor = new java.util.concurrent.atomic.AtomicReference<>();
     private final java.util.concurrent.atomic.AtomicReference<PipelineAlertRuntime> alertRuntime = new java.util.concurrent.atomic.AtomicReference<>();
     private final ShutdownAwait shutdown = new ShutdownAwait();
     private ShutdownOwners shutdownOwners;
@@ -74,7 +78,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         var beans = context.getDefaultListableBeanFactory();
         beans.setConversionService(org.springframework.boot.convert.ApplicationConversionService.getSharedInstance());
         beans.registerSingleton("nativeBusinessContext", this);
-        port = new ThreeLayerStorePort(configuration, original, this::prepareStartIntent);
+        port = new ThreeLayerStorePort(configuration, original, this::prepareStartIntent,
+                parent.getBeanProvider(CloudProductOutcomes.class).getIfAvailable() != null);
         beans.registerSingleton("storePort", port);
         beans.registerSingleton("storageBindingStore", configuration.bindings());
         var diagnosticCandidate = parent.getBeanProvider(IsolatedConnectionDiagnostics.class).getIfAvailable();
@@ -134,7 +139,28 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         AnnotationAwareOrderComparator.sort(ordered); handlers = List.copyOf(ordered);
         original.requireBusiness(); active.set(true);
         context.getBean(NativeValidationScheduler.class).start();
+        nodeEngineAlerts = context.getBean(NodeEngineAlertSource.class);
+        nodeEngineAlerts.start();
         startStorageInspection();
+        startCacheRttMonitor();
+    }
+
+    private void startCacheRttMonitor() {
+        var member = context.getBean(HazelcastInstance.class);
+        var membership = context.getBean(ClusterMembershipGate.class);
+        var node = context.getBean(NodeSessionLease.class);
+        var alerts = alertRuntime.get();
+        java.util.function.Supplier<WorkloadClaimFence> selected = () -> selectedStoragePublisher(member, membership, node);
+        alerts.cacheRttOwner(() -> selected.get() != null);
+        if (!Boolean.TRUE.equals(parent.getEnvironment().getProperty("tapstate.storage.cache-rtt.enabled", Boolean.class, true))) return;
+        var auth = original.preparation().authScope();
+        var binding = auth.cacheIncarnation() + ":" + auth.bindingVersion();
+        var resource = new io.tapstate.core.alerting.AlarmKey.Resource("cluster-storage", "cache", binding);
+        var probe = original.cache().latencyProbe();
+        var monitor = new CacheRttMonitor(context.getBean(Clock.class), selected, probe::measure, probe::close,
+                binding, context.getBean(MetricsExport.class), (sample, proof) -> alerts.cacheRttInput(resource, proof, sample));
+        cacheRttMonitor.set(monitor);
+        monitor.start();
     }
 
     private void startStorageInspection() {
@@ -152,21 +178,30 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                                 budget -> cache.inspectStructure(auth, budget))),
                 observation -> alertRuntime.get().structureInspection(resource, this::requireAlertHost, observation.observedAt(),
                         observation.domain(), observation.differences(), observation.complete()));
-        storageInspection.start();
+        storageInspection.start(() -> cache.prepareSrsCapabilityStorage(original.preparation().businessScope(),
+                original::requireBusiness));
     }
 
     private boolean inspectionOwner(HazelcastInstance member, ClusterMembershipGate membership) {
+        return active.get() && selectedStoragePublisher(member, membership, context.getBean(NodeSessionLease.class)) != null;
+    }
+
+    private WorkloadClaimFence selectedStoragePublisher(HazelcastInstance member, ClusterMembershipGate membership, NodeSessionLease node) {
         try {
-            if (!active.get() || !member.getLifecycleService().isRunning() || !membership.businessEligible()) return false;
+            if (!active.get() || !member.getLifecycleService().isRunning() || !membership.businessEligible()) return null;
+            original.requireBusiness();
             var committed = membership.committed();
-            if (committed == null) return false;
-            var local = context.getBean(NodeSessionLease.class).currentFence();
+            if (committed == null) return null;
+            var local = node.currentFence();
             var members = ClusterMembershipGate.dataMembersIfReadable(member);
             return members.stream().filter(committed.activeNodeIds()::contains).findFirst()
-                    .filter(id -> local.filter(fence -> fence.owner().nodeId().equals(id)).isPresent()).isPresent();
+                    .flatMap(id -> local.filter(fence -> fence.owner().nodeId().equals(id))).orElse(null);
+        } catch (io.tapstate.core.common.TapstateException inactive) {
+            if (inactive.code() != ControlError.STORAGE_UNAVAILABLE) throw inactive;
+            return null;
         } catch (RuntimeException changing) {
             if (!HazelcastLivePipelineRuns.theClusterIsChanging(changing)) throw changing;
-            return false;
+            return null;
         }
     }
 
@@ -199,6 +234,20 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     Optional<org.springframework.boot.availability.ApplicationAvailability> availability() {
         return active.get() ? Optional.ofNullable(availability) : Optional.empty();
     }
+
+    Object hostedMcpCall(io.tapstate.hostedmcp.HostedMcpCredentialVerifier.VerifiedRequest request,
+            io.tapstate.control.core.Operation operation, java.util.Map<String, Object> arguments,
+            java.time.Clock clock) {
+        if (!available()) throw StorageRuntime.unavailable();
+        original.requireBusiness();
+        return new io.tapstate.hostedmcp.HostedMcpOperations(
+                context.getBean(io.tapstate.control.core.SourceProjectionService.class),
+                context.getBean(io.tapstate.control.core.PipelineViewService.class),
+                context.getBean(io.tapstate.control.core.PipelineDraftService.class),
+                context.getBean(io.tapstate.control.core.AuditGate.class),
+                clock)
+                .execute(request, operation, arguments);
+    }
     /** CONFIG-backed monitoring remains available while an expired data-member lease fences business IO. */
     private void requireAlertHost() {if(!active.get())throw StorageRuntime.unavailable();original.requireBusiness();}
     Optional<PipelineAlertRuntime.Health> alertHealth() {
@@ -226,16 +275,362 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             preparer.prepareForStartIntent(scope, captured, intentRevision);
             return;
         }
-        var snapshot = ReadOnlyArtifactSnapshot.capture(context.getBean(ArtifactStore.class));
-        var authored = StoredArtifacts.requirePipeline(snapshot, scope.pipelineId());
-        var expanded = PipelineInlining.inline(authored, snapshot);
-        var sources = new LinkedHashMap<String,SourceResource>();
-        expanded.sourceIds().forEach(id -> sources.put(id, StoredArtifacts.requireSource(snapshot, id)));
-        var models = SourceModelSnapshot.capture(scope.pipelineId(), sources.values(), port.schemas());
-        var inputs = models.preparationInputs(scope, authored, expanded, sources);
+        var inputs = capturePreparation(scope).inputs();
         preparer.prepareForStartIntent(scope, inputs, intentRevision);
         preparer.verifyRetainedSources(scope, inputs);
     }
+
+    private record CapturedPreparation(ArtifactStore snapshot, PipelineResource expanded,
+            SourceModelSnapshot models, PipelinePreparationInputs inputs) {}
+
+    private CapturedPreparation capturePreparation(PipelineIntentScope scope) {
+        return capturePreparation(scope, null);
+    }
+
+    private CapturedPreparation capturePreparation(PipelineIntentScope scope, SinkPreparationStore.StoppedBatch stopped) {
+        var snapshot = ReadOnlyArtifactSnapshot.capture(context.getBean(ArtifactStore.class));
+        var saved = StoredArtifacts.requirePipeline(snapshot, scope.pipelineId());
+        var authored = stopped == null ? saved : StoreBackedDagSource.retainedMatchDefinition(saved, stopped);
+        if (authored != saved) snapshot = ReadOnlyArtifactSnapshot.overlay(snapshot, List.of(authored));
+        var expanded = PipelineInlining.inline(authored, snapshot);
+        var sources = new LinkedHashMap<String,SourceResource>();
+        for (var id : expanded.sourceIds()) sources.put(id, StoredArtifacts.requireSource(snapshot, id));
+        var models = SourceModelSnapshot.capture(scope.pipelineId(), sources.values(), port.schemas());
+        var inputs = models.preparationInputs(scope, authored, expanded, sources);
+        if (stopped != null && !inputs.equals(stopped.authoring())) throw ThreeLayerStorePort.refused();
+        return new CapturedPreparation(snapshot, expanded, models, inputs);
+    }
+
+    Map<OperatorPlacement, Long> inspectStoppedNest(PipelineIntentSnapshot intent, long epoch,
+            java.util.function.BiConsumer<String, io.tapstate.runtime.engine.nest.NestOutputReplay> visitor) {
+        return inspectStoppedNest(intent, epoch, null, (dag, plan, captured, scan, guard) ->
+                plan.inspect(scan, (key, stored) -> visitor.accept(key, stored.replay())), null);
+    }
+
+    /** Read-only pairing check. A successful comparison cannot authorize a source handoff. */
+    String verifyStoppedNestRows(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate) {
+        return prepareStoppedNestRows(intent, epoch, candidate, null);
+    }
+
+    /**
+     * Deliver only after pairing, source coverage and the stopped boundary have all passed. The receiver
+     * must discard its private copy on failure. Delivery grants no authority to activate a writer.
+     */
+    String prepareStoppedNestRows(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate,
+            java.util.function.BiConsumer<String, byte[]> receiver) {
+        var version = io.tapstate.core.model.canonical.CanonicalHash.of(candidate);
+        Runnable requireVersion = () -> {
+            if (!version.equals(io.tapstate.core.model.canonical.CanonicalHash.of(candidate))) {
+                throw ThreeLayerStorePort.refused();
+            }
+        };
+        try (var stage = receiver == null ? null : StoppedNestStaging.open()) {
+            var checks = new StoppedChecks(candidate);
+            inspectStoppedNest(intent, epoch, checks, (dag, plan, captured, scan, guard) -> {
+                var tables = dag.stoppedNestCandidate(plan, captured.models(), candidate);
+                for (var table : tables.tables().values()) checks.candidate.add(table.preparation());
+                return StoppedSyncTargets.verify(plan, captured.expanded(), captured.snapshot(),
+                        checks.connectors, context.getBean(ValidationMemberResources.Member.class),
+                        tables, scan, guard, checks.targets, stage == null ? null : stage::append);
+            }, stage == null ? null : guard -> {
+                requireVersion.run();
+                stage.deliver(guard, receiver);
+            });
+            requireVersion.run();
+            return version;
+        }
+    }
+
+    private interface StoppedInspection {
+        Map<OperatorPlacement, Long> inspect(StoreBackedDagSource dag, StoppedNestOutputs plan, CapturedPreparation captured,
+                NativeStoppedTerminalRecheck.Scan scan, Runnable guard);
+    }
+
+    private Map<OperatorPlacement, Long> inspectStoppedNest(PipelineIntentSnapshot intent, long epoch,
+            StoppedChecks checks, StoppedInspection inspection, java.util.function.Consumer<Runnable> afterChecks) {
+        return inspectStoppedSync(intent, epoch, checks, (dag, captured, targets, coverage, scan, guard) -> {
+            var plan = dag.stoppedNestOutputs(intent.scope(), captured.expanded(), captured.models(),
+                    targets, port.operatorStateStores().defaultDatabase(), coverage);
+            return inspection.inspect(dag, plan, captured, scan, guard);
+        }, afterChecks);
+    }
+
+    /** The roster is a planning result. A source snapshot and target pairing are still required. */
+    List<SinkPreparationStore.Input> stoppedSyncPreparations(PipelineIntentSnapshot intent, long epoch,
+            PipelineResource candidate) {
+        return inspectOrdinary(intent, epoch, candidate, null, (plan, captured, guard) -> plan.preparations());
+    }
+
+    Map<String, Long> compareStoppedSyncRows(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate) {
+        var checks = new StoppedChecks(candidate);
+        return inspectOrdinary(intent, epoch, candidate, checks,
+                (plan, captured, guard) -> compareOrdinary(plan, captured, checks, guard));
+    }
+
+    private Map<String, Long> compareOrdinary(StoreBackedDagSource.StoppedSyncPlan plan,
+            CapturedPreparation captured, StoppedChecks checks, Runnable guard) {
+        checks.candidate.addAll(plan.preparations());
+        var counts = new java.util.LinkedHashMap<String, Long>();
+        var connectors = checks.connectors;
+        var resources = context.getBean(ValidationMemberResources.Member.class);
+        for (var stream : plan.streams()) {
+            long count = StoppedSyncTargets.compare(captured.expanded(), captured.snapshot(), connectors,
+                    resources, stream.destinations(), guard, checks.targets, accept -> stream.read(connectors, resources, guard, accept));
+            counts.put(stream.stream(), count);
+        }
+        return Map.copyOf(counts);
+    }
+
+    private NativeStoppedTerminalRecheck terminalRecheck() {
+        return new NativeStoppedTerminalRecheck(configuration, original.cache(), context.getBean(Engine.class),
+                context.getBean(HazelcastExecutionPlans.class),
+                new HazelcastOperatorReadiness(context.getBean(HazelcastInstance.class), Duration.ofSeconds(30)),
+                memberStorage::requireNode);
+    }
+
+    private java.util.function.BiConsumer<String, String> stoppedSourceCheck(CapturedPreparation captured,
+            StoppedChecks checks, Runnable guard, SinkPreparationStore.Key key) {
+        return (binding, token) -> {
+            if (checks == null) return;
+            guard.run();
+            var reference = captured.expanded().sourceReference(binding);
+            var source = PipelineSourceConfig.effective(reference, StoredArtifacts.requireSource(captured.snapshot(), reference.id()));
+            var connector = checks.connectors.source(binding);
+            var budget = new ValidationLocalBudget.Amount(NativeValidationPdkRows.rowReadBytes(connector), 0, 1, 1);
+            try (var reservation = context.getBean(ValidationMemberResources.Member.class).reserve(budget, 0)) {
+                if (!PdkMysqlRetention.retained(NativeValidationPdkRows.rowConnection(source, connector), connector, token)) {
+                    throw StoreBackedDagSource.unverifiedSelection(key.scope().pipelineId(), key.nodeId(), key.target());
+                }
+            }
+            guard.run();
+        };
+    }
+
+    private List<SinkPreparationStore.Input> prepareRetainedSwitch(PipelineConvergencePass pass,
+            ReadOnlyArtifactSnapshot snapshot, SourceModelSnapshot models, PipelinePreparationInputs inputs,
+            List<SinkPreparationStore.Input> targets, SinkPreparationStore.Key changed) {
+        var scope = pass.scope();
+        var id = scope.pipelineId();
+        var prior = pass.claim();
+        var applied = pass.metricState().stoppedStart().orElseThrow(ThreeLayerStorePort::refused);
+        var cache = original.cache();
+        var terminal = terminalRecheck();
+        Runnable guard = () -> {
+            pass.requirePipeline(id);
+            memberStorage.requireNode();
+            if (Thread.currentThread().isInterrupted()) throw ThreeLayerStorePort.refused();
+        };
+        Runnable requireBoundary = () -> {
+            guard.run();
+            configuration.keyMoveWindows().requireClear(id);
+            if (configuration.intents().loadForActuation(id).filter(pass.intent()::equals).isEmpty()
+                    || cache.pipelineStates(scope).read(id).filter(applied::equals).isEmpty()
+                    || !terminal.terminal(scope, prior, prior.equals(pass.claim()) ? null : pass.claim())
+                    || !snapshot.sameInventory(ReadOnlyArtifactSnapshot.captureForStart(context.getBean(ArtifactStore.class), id))) {
+                throw ThreeLayerStorePort.refused();
+            }
+        };
+        requireBoundary.run();
+        var baseline = cache.stoppedTargetBatch(scope, prior, null, guard, null, List.of());
+        if (!baseline.receipts().stream().map(SinkPreparationStore.Snapshot::input).toList().equals(targets)) {
+            throw ThreeLayerStorePort.refused();
+        }
+        requireMatchSwitchAuthoring(id, changed, baseline, inputs);
+        var candidate = StoredArtifacts.requirePipeline(snapshot, id);
+        var previous = StoreBackedDagSource.retainedMatchDefinitionOrNull(candidate, baseline);
+        if (previous == null) {
+            throw StoreBackedDagSource.unverifiedSelection(id, changed.nodeId(), changed.target());
+        }
+        var definitions = ReadOnlyArtifactSnapshot.overlay(snapshot, List.of(previous));
+        var expanded = PipelineInlining.inline(previous, definitions);
+        if (!(expanded.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) throw ThreeLayerStorePort.refused();
+        var captured = new CapturedPreparation(definitions, expanded, models, baseline.authoring());
+        var coverage = StoppedWriterCoverage.retainedSwitch(cache, scope, prior, captured.inputs(), serve, guard);
+        var dag = new StoreBackedDagSource(port, context.getBean(NestSettings.class), definitions);
+        var checks = new StoppedChecks(candidate);
+        var executions = context.getBean(PipelineConnectorExecutions.class);
+        var nodes = dag.connectorNodes(expanded, models);
+        var chains = new LinkedHashMap<String, String>();
+        coverage.shared().forEach((binding, progress) -> chains.put(binding, progress.context().key().miningChainId()));
+        checks.connectors = executions.stopped(new ExecutionFence(scope, prior), nodes, chains, guard);
+        java.util.function.Supplier<PipelineConvergencePass.PreparedNest> prepareNest = null;
+        if (StoreBackedDagSource.startsWithNest(expanded)) {
+            var plan = dag.stoppedNestOutputs(scope, expanded, models, targets,
+                    port.operatorStateStores().defaultDatabase(), coverage);
+            var tables = dag.stoppedNestCandidate(plan, models, candidate);
+            for (var table : tables.tables().values()) checks.candidate.add(table.preparation());
+            prepareNest = () -> {
+                requireBoundary.run();
+                return prepareOpeningNest(pass, applied.epoch(), plan, tables, captured, checks, guard);
+            };
+        } else {
+            var plan = dag.stoppedSyncPlan(scope, models, targets, candidate);
+            compareOrdinary(plan, captured, checks, guard);
+        }
+        var change = verifiedMatchFieldChange(id, changed, baseline, inputs, checks.candidate, checks.layout);
+        var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
+        var logs = coverage.shared().isEmpty() ? null : KeyMoveRecovery.requireStoppedLogs(cache.srs(business, guard),
+                coverage.shared().values(), guard, stoppedSourceCheck(captured, checks, guard, targets.getFirst().key()));
+        checks.connectors.requireCurrent().run();
+        if (!baseline.equals(cache.stoppedTargetBatch(scope, prior, captured.inputs(), guard, change.targets(), checks.layout))) {
+            throw ThreeLayerStorePort.refused();
+        }
+        pass.guardOriginal(prior).run();
+        Runnable requireCurrent = () -> {
+            requireBoundary.run();
+            checks.connectors.requireCurrent().run();
+            var selected = executions.selection(scope, guard);
+            for (var node : nodes) {
+                var binding = selected.binding(node.id(), node.purpose());
+                var ref = node.purpose() == PipelineNode.Purpose.CAPTURE
+                        ? checks.connectors.source(node.id()) : checks.connectors.target(node.id());
+                if (binding == null ? !selected.current().isEmpty() : !binding.sha256().equals(ref.contentHash())
+                        || node.purpose() == PipelineNode.Purpose.CAPTURE && !Objects.equals(chains.get(node.id()), binding.chainId())) {
+                    throw ThreeLayerStorePort.refused();
+                }
+            }
+        };
+        pass.stageRetainedSwitch(new PipelineConvergencePass.RetainedSwitch(prior, change, coverage,
+                requireCurrent, () -> {
+                    checks.targets.forEach(Runnable::run);
+                    return logs == null ? Map.of() : logs.verify();
+                }, prepareNest));
+        return change.targets();
+    }
+
+    static void requireMatchSwitchAuthoring(String pipelineId, SinkPreparationStore.Key changed,
+            SinkPreparationStore.StoppedBatch baseline, PipelinePreparationInputs candidate) {
+        var original = baseline.authoring();
+        if (baseline.receipts().isEmpty()
+                || original.pipelineHash().equals(candidate.pipelineHash())
+                || !original.sourceHashes().equals(candidate.sourceHashes())
+                || !original.selectedTables().equals(candidate.selectedTables())
+                || !original.directChannels().equals(candidate.directChannels())) {
+            throw StoreBackedDagSource.unverifiedSelection(pipelineId, changed.nodeId(), changed.target());
+        }
+    }
+
+    static SinkPreparationStore.MatchFieldChange verifiedMatchFieldChange(String pipelineId,
+            SinkPreparationStore.Key changed, SinkPreparationStore.StoppedBatch baseline,
+            PipelinePreparationInputs candidate, List<SinkPreparationStore.Input> targets,
+            List<SinkPreparationStore.MatchLayout> layout) {
+        requireMatchSwitchAuthoring(pipelineId, changed, baseline, candidate);
+        if (targets.size() != baseline.receipts().size()) {
+            throw StoreBackedDagSource.unverifiedSelection(pipelineId, changed.nodeId(), changed.target());
+        }
+        return new SinkPreparationStore.MatchFieldChange(baseline, candidate, targets, layout);
+    }
+
+    private PipelineConvergencePass.PreparedNest prepareOpeningNest(PipelineConvergencePass pass, long epoch,
+            StoppedNestOutputs plan, StoreBackedDagSource.StoppedNestCandidate tables,
+            CapturedPreparation captured, StoppedChecks checks, Runnable guard) {
+        var stage = StoppedNestStaging.open();
+        try {
+            var proof = new java.util.concurrent.atomic.AtomicReference<SinkPreparationStore.NestReplacement>();
+            NativeStoppedTerminalRecheck.Scan scan = visitor -> {
+                var reading = original.cache().readStartingNest(pass.scope(), pass.claim(), epoch, guard,
+                        (placement, key, state, pending) -> {
+                            if (pending) throw PipelineKeyMoveWindows.unresolved(pass.scope().pipelineId());
+                            visitor.accept(placement, key, state, false);
+                        }, plan.root(), receiver -> stage.replay(guard, receiver));
+                if (!proof.compareAndSet(null, reading.replacement())) throw ThreeLayerStorePort.refused();
+                checks.targets.add(reading.reading().requireCurrent());
+                return reading.reading().counts();
+            };
+            StoppedSyncTargets.verify(plan, captured.expanded(), captured.snapshot(), checks.connectors,
+                    context.getBean(ValidationMemberResources.Member.class), tables, scan, guard, checks.targets, stage::append);
+            stage.seal();
+            return new PipelineConvergencePass.PreparedNest(stage, Objects.requireNonNull(proof.get()));
+        } catch (RuntimeException | Error failure) {
+            stage.close();
+            throw failure;
+        }
+    }
+
+    private interface OrdinaryInspection<T> {
+        T inspect(StoreBackedDagSource.StoppedSyncPlan plan, CapturedPreparation captured, Runnable guard);
+    }
+
+    private <T> T inspectOrdinary(PipelineIntentSnapshot intent, long epoch, PipelineResource candidate,
+            StoppedChecks checks, OrdinaryInspection<T> inspection) {
+        var version = io.tapstate.core.model.canonical.CanonicalHash.of(candidate);
+        var result = inspectStoppedSync(intent, epoch, checks, (dag, captured, targets, coverage, scan, guard) ->
+                inspection.inspect(dag.stoppedSyncPlan(intent.scope(), captured.models(), targets, candidate), captured, guard), null);
+        if (!version.equals(io.tapstate.core.model.canonical.CanonicalHash.of(candidate))) throw ThreeLayerStorePort.refused();
+        return result;
+    }
+
+    private static final class StoppedChecks {
+        final List<SinkPreparationStore.MatchLayout> layout;
+        StoppedChecks(PipelineResource candidate) {
+            layout = SinkPreparationStore.MatchLayout.of(candidate.serve());
+        }
+        PipelineConnectorExecutions.StoppedArtifacts connectors;
+        final List<SinkPreparationStore.Input> candidate = new java.util.ArrayList<>();
+        final List<Runnable> targets = new java.util.ArrayList<>();
+    }
+
+    private interface SyncInspection<T> {
+        T inspect(StoreBackedDagSource dag, CapturedPreparation captured, List<SinkPreparationStore.Input> targets,
+                StoppedWriterCoverage coverage, NativeStoppedTerminalRecheck.Scan scan, Runnable guard);
+    }
+
+    private <T> T inspectStoppedSync(PipelineIntentSnapshot intent, long epoch, StoppedChecks checks, SyncInspection<T> inspection,
+            java.util.function.Consumer<Runnable> afterChecks) {
+        if (!available()) throw StorageRuntime.unavailable();
+        var recheck = terminalRecheck();
+        return recheck.inspectStopped(context.getBean(PipelineActuationOwnership.class), intent, epoch, (claim, guard, scan, requireStopped) -> {
+            var scope = intent.scope();
+            var cache = original.cache();
+            var baseline = cache.stoppedTargetBatch(scope, claim, null, guard, null, List.of());
+            var captured = capturePreparation(scope, baseline);
+            var targets = baseline.receipts();
+            if (!(captured.expanded().serve() instanceof ServeBlock.Inline serve) || serve.sync() == null) {
+                throw ThreeLayerStorePort.refused();
+            }
+            var coverage = StoppedWriterCoverage.capture(cache, scope, claim, captured.inputs(), serve, guard);
+            var dag = new StoreBackedDagSource(port, context.getBean(NestSettings.class), captured.snapshot());
+            if (checks != null) {
+                var chains = new LinkedHashMap<String, String>();
+                coverage.shared().forEach((binding, progress) -> chains.put(binding, progress.context().key().miningChainId()));
+                checks.connectors = context.getBean(PipelineConnectorExecutions.class).stopped(new ExecutionFence(scope, claim),
+                        dag.connectorNodes(captured.expanded(), captured.models()), chains, guard);
+            }
+            var result = inspection.inspect(dag, captured, targets.stream().map(SinkPreparationStore.Snapshot::input).toList(),
+                    coverage, scan, guard);
+            var checkSource = stoppedSourceCheck(captured, checks, guard, targets.getFirst().input().key());
+            // Without a delivery step, complete the comparison before the sole source and receipt check.
+            if (afterChecks == null && checks != null) checks.targets.forEach(Runnable::run);
+            Runnable checkDirect = () -> coverage.direct().forEach((binding, state) -> checkSource.accept(binding, state.resumeToken()));
+            checkDirect.run();
+            Runnable requireRetained = null;
+            if (!coverage.shared().isEmpty()) {
+                var business = new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation());
+                requireRetained = KeyMoveRecovery.requireStoppedLogs(cache.srs(business, guard), coverage.shared().values(), guard, checkSource);
+            }
+            Runnable requireReceipts = () -> {
+                if (checks != null) checks.connectors.requireCurrent().run();
+                if (!coverage.equals(StoppedWriterCoverage.capture(cache, scope, claim, captured.inputs(), serve, guard))
+                        || !baseline.equals(cache.stoppedTargetBatch(scope, claim, captured.inputs(), guard,
+                                checks == null ? null : checks.candidate, checks == null ? List.of() : checks.layout))) {
+                    throw ThreeLayerStorePort.refused();
+                }
+            };
+            requireReceipts.run();
+            if (afterChecks != null) {
+                requireStopped.run();
+                afterChecks.accept(guard);
+                // Root delivery can outlive the first target scan.
+                // This detects changed mappings, but cannot exclude writers after the final read.
+                checks.targets.forEach(Runnable::run);
+                checkDirect.run();
+                if (requireRetained != null) requireRetained.run();
+                requireReceipts.run();
+            }
+            return result;
+        });
+    }
+
     private StoreBackedDerivedSchemas.Command modelCommand(String pipeline, PipelineActuationOwnership ownership) {
         return modelCommand(pipeline, ownership, false);
     }
@@ -345,6 +740,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         shutdown.complete(deadline, () -> closeOwned(deadline));
     }
     private void closeOwned(long deadline) {
+        if (nodeEngineAlerts != null) nodeEngineAlerts.orderlyShutdown();
         active.set(false); handlers = List.of();
         boolean retrying = shutdownOwners != null;
         var owners = shutdownOwners;
@@ -422,9 +818,18 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         if (pipelines != null) drain.add(pipelines::stopForShutdown);
         if (convergence != null) drain.add(convergence::close);
         if (periodic != null) drain.add(periodic::close);
+        if (nodeEngineAlerts != null) {
+            drain.add(nodeEngineAlerts::close);
+            drain.add(() -> nodeEngineAlerts.awaitStopped(deadline));
+        }
         if (storageInspection != null) {
             drain.add(storageInspection::close);
             drain.add(() -> storageInspection.awaitStopped(deadline));
+        }
+        var rtt = cacheRttMonitor.get();
+        if (rtt != null) {
+            drain.add(rtt::close);
+            drain.add(() -> rtt.awaitStopped(deadline));
         }
         if (alerts != null) {
             drain.add(alerts::close);
@@ -532,8 +937,14 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     return owner.original.cache().clusterMembership(owner.original.preparation().businessScope(), node, owner.memberStorage::requireNode);
                 }
                 @Override public Optional<ClusterMembership> read(String id) { return read.read(id); }
+                @Override public Observation observe(String id, List<NativeMember> local, boolean completeSample) {
+                    return read.observe(id, local, completeSample);
+                }
                 @Override public ClusterMembership createIfAbsent(String id, Set<String> nodes) { return writer().createIfAbsent(id, nodes); }
                 @Override public Optional<ClusterMembership> compareAndSet(String id, long revision, Set<String> nodes) { return writer().compareAndSet(id, revision, nodes); }
+                @Override public void publishNativeView(ClusterMembership membership, List<NativeMember> members, Duration ttl) {
+                    writer().publishNativeView(membership, members, ttl);
+                }
             };
         }
         @Bean ClusterWorkloadClaims clusterWorkloadClaims(WorkloadClaimStore claims, ClusterMembershipGate membership) {
@@ -572,10 +983,15 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             return new NativeValidationStartCoordinator(member,owner.configuration,router,resources,process,
                     owner.memberStorage::requireNode,Duration.ofSeconds(12),clock,owners::observeOwner);
         }
+        @Bean(destroyMethod="close") NativeValidationAlertFacts nativeValidationAlertFacts(NativeBusinessContext owner,
+                io.tapstate.core.logging.SecretRedactor redactor){
+            return new NativeValidationAlertFacts(owner.configuration,owner.memberStorage::requireNode,redactor);
+        }
         @Bean(destroyMethod="close") @Lazy NativeValidationScheduler nativeValidationScheduler(NativeBusinessContext owner,
                 ValidationMemberResources.Member resources,ValidationMemberResources process,org.springframework.beans.factory.ObjectProvider<NativeValidationStartCoordinator> coordinators,
-                MemoryValidationSchedules observations,Clock clock){
-            return new NativeValidationScheduler(owner.configuration,resources,process,coordinators::getObject,observations,clock,new ValidationScheduleCalculator(),owner.memberStorage::requireNode);
+                MemoryValidationSchedules observations,Clock clock,NativeValidationAlertFacts alerts){
+            return new NativeValidationScheduler(owner.configuration,resources,process,coordinators::getObject,observations,clock,
+                    new ValidationScheduleCalculator(),owner.memberStorage::requireNode,System::nanoTime,alerts);
         }
         @Bean @Lazy io.tapstate.runtime.probe.ValidationStartProbe validationStartProbe(NativeValidationStartCoordinator coordinator){return coordinator::start;}
         @Bean @Lazy io.tapstate.runtime.probe.ValidationProgressProbe validationProgressProbe(NativeValidationStartCoordinator coordinator){return coordinator::read;}
@@ -587,11 +1003,11 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         @Bean(destroyMethod = "close") NativeValidationOwnerReservations nativeValidationOwnerReservations(
                 NativeBusinessContext owner, HazelcastInstance member, NodeSessionLease node, ClusterMembershipGate membership,
                 ValidationMemberResources.Member resources, ValidationMemberResources process, ValidationOwnerTimers timers, ClusterProperties cluster,
-                Engine engine,ValidationPipelineInitials initials) {
+                Engine engine,ValidationPipelineInitials initials,NativeValidationAlertFacts alerts) {
             return new NativeValidationOwnerReservations(member, owner.configuration, owner.original.cache(), owner.original.preparation().businessScope(),
                     () -> node.currentFence().orElseThrow(ThreeLayerStorePort::refused), membership, resources, process, timers,
                     owner.memberStorage::requireNode, cluster.getWorkloadClaimTtl(), cluster.getWorkloadClaimRenewInterval(),
-                    new NativeValidationStartup(engine,initials,owner.configuration,owner.original.cache(),owner.original.preparation().businessScope(),owner.memberStorage::requireNode));
+                    new NativeValidationStartup(engine,initials,owner.configuration,owner.original.cache(),owner.original.preparation().businessScope(),owner.memberStorage::requireNode),alerts);
         }
         @Bean(destroyMethod = "close") ValidationOwnerRouter validationOwnerRouter(HazelcastInstance member, NodeSessionLease node,
                 ClusterMembershipGate membership, NativeValidationOwnerReservations owners, NativeBusinessContext owner,
@@ -697,6 +1113,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                             cluster.getWorkloadClaimRenewInterval(), owner.memberStorage::requireNode, clock), runtime, buffer, connectors).withSourceOperations(owner.configuration.artifacts()::sourceBinding, signals::source)
                     .withSharedStartupSourceIdentities(owner.configuration::retainedCaptureSourceBinding)
                     .withConnectorExecutions(connectorExecutions)
+                    .withBoundedPdkDeliveries(cluster.getProfile() != ClusterProperties.Profile.SINGLE)
                     .withReadRetries(new RetryPolicies(owner.configuration.retrySettings())::policy);
         }
         @Bean(destroyMethod="close") NativeValidationCaptureRoutes nativeValidationCaptureRoutes(NativeBusinessContext owner,
@@ -724,14 +1141,25 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     environment.getProperty("tapstate.execution.max-blocking-processors-per-member", Integer.class, 128));
         }
         @Bean DagSource dagSource(NativeBusinessContext owner, NestSettings nests, ConnectionTester tester, HazelcastInstance member,
-                CloudRuntimeSettings cloud, ParallelismBudget budget, ConnectorProvisioner connectors, ArtifactStore artifacts, SnapshotLoadReceipts boundedLoads,NativePipelineRecovery recovery, ValidationPipelineInitials initialLoads, PipelineConnectorExecutions connectorExecutions) {
-            return StoreBackedDagSource.scopedRoot(owner.port, nests, StoreReachability.probing(tester, Duration.ofSeconds(10)),
+                CloudRuntimeSettings cloud, ParallelismBudget budget, ConnectorProvisioner connectors, ArtifactStore artifacts, SnapshotLoadReceipts boundedLoads,NativePipelineRecovery recovery, ValidationPipelineInitials initialLoads, PipelineConnectorExecutions connectorExecutions, SnapshotBuffer buffer) {
+            var source = StoreBackedDagSource.scopedRoot(owner.port, nests, StoreReachability.probing(tester, Duration.ofSeconds(10)),
                     SourcePlacement.on(member.getCluster().getLocalMember().getAddress()), cloud.cloud(),
-                    () -> ClusterMembershipGate.dataMembers(member), budget, owner.configuration.requiredNotes(), connectors, artifacts,owner::captureRecoveryPinned,boundedLoads::forRun,recovery.capturedStartGuard()).observedInitialLoads(initialLoads::decorate).withRuntimeBindings(connectorExecutions, owner.original.binding().defaultSourceId());
+                    () -> ClusterMembershipGate.dataMembers(member), budget, owner.configuration.requiredNotes(), connectors, artifacts,owner::captureRecoveryPinned,boundedLoads::forRun,recovery.capturedStartGuard(owner::prepareRetainedSwitch)).observedInitialLoads(initialLoads::decorate).withRuntimeBindings(connectorExecutions, owner.original.binding().defaultSourceId());
+            if (member.getCluster().getLocalMember().getAttribute(ClusterMembershipGate.PROFILE_HASH_ATTRIBUTE) != null)
+                source.withCapacitySizing(new DagCapacityInspection.Sizing(member.getConfig().getJetConfig().getCooperativeThreadCount(),
+                        member.getConfig().getRingbufferConfigs().get("srs.*").getCapacity(), buffer.capacity(),
+                        java.util.OptionalLong.of(io.tapstate.adapters.pdk.PdkCapturePort.boundedStagingRecordsPerSource())));
+            return source;
         }
         @Bean(destroyMethod = "close") BoundedPipelinePreviewExecutor boundedPipelinePreviewExecutor(StorePort store, ConnectorProvisioner connectors,
                 HazelcastInstance member, NestSettings nests, Clock clock) {
             return new BoundedPipelinePreviewExecutor(store, connectors, member, nests, clock);
+        }
+        @Bean io.tapstate.spi.store.ClusterCapacityStore clusterCapacityStore(NativeBusinessContext owner) {
+            return owner.original.cache().clusterCapacity(owner.original.preparation().businessScope());
+        }
+        @Bean io.tapstate.spi.store.ClusterRecoveryStore clusterRecoveryStore(NativeBusinessContext owner) {
+            return owner.original.cache().clusterRecovery(owner.original.preparation().businessScope(), owner.original::requireBusiness);
         }
         @Bean HazelcastExecutionPlans executionPlans(HazelcastInstance member) { return new HazelcastExecutionPlans(member); }
         @Bean EngineLifecycleActuator lifecycleActuator(NativeBusinessContext owner, Engine engine, DagSource dags,
@@ -769,9 +1197,13 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     owner.port, reading, ownership, captures, () -> node.currentFence().orElseThrow(ThreeLayerStorePort::refused),
                     owner.memberStorage::requireNode, engine, actuator, new HazelcastOperatorReadiness(member, Duration.ofSeconds(30)), plans, clock);
         }
-        @Bean RebuildAdmission rebuildAdmission(ClusterProperties cluster, HazelcastProperties hazelcast,
-                PipelineActuationOwnership ownership, Engine engine) {
-            return new DataPlaneActuationConfiguration().rebuildAdmission(cluster, hazelcast, ownership, engine);
+        @Bean RebuildAdmission rebuildAdmission(NativeBusinessContext owner, ClusterProperties cluster,
+                HazelcastProperties hazelcast, PipelineActuationOwnership ownership, Engine engine,
+                ClusterWorkloadClaims claims, ClusterMembershipGate membership, NodeSessionLease node) {
+            if (cluster.getProfile() == ClusterProperties.Profile.SINGLE) return RebuildAdmission.never();
+            return new DurableClusterRebuildAdmission(
+                    owner.original.cache().clusterRecovery(owner.original.preparation().businessScope(), owner.memberStorage::requireNode),
+                    cluster, membership, claims, node, ownership, engine, hazelcast.getMaximumNoHeartbeat());
         }
         @Bean PipelineConverger pipelineConverger(NativeBusinessContext owner, EngineLifecycleActuator actuator, Clock clock, RebuildAdmission admission) {
             return new PipelineConverger(owner.port.desired(), owner.port.state(), actuator, clock, admission);
@@ -796,6 +1228,23 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 org.springframework.beans.factory.ObjectProvider<PipelineAlertRuntime> runtime,Clock clock,AlertDiagnosticMessages diagnostics){
             return new BuiltinResourceSignals(runtime::getObject,owner.original::binding,owner.original.preparation().authScope(),
                     owner::requireAlertHost,clock,diagnostics);
+        }
+        @Bean(destroyMethod = "close") NodeEngineAlertSource nodeEngineAlertSource(NativeBusinessContext owner,
+                HazelcastInstance member, NodeSessionLease session, ClusterMembershipGate membership,
+                PipelineAlertRuntime runtime, BuiltinResourceSignals signals, CloudRuntimeSettings cloud, Clock clock) {
+            return new NodeEngineAlertSource(member, session, membership, runtime, signals, owner::requireAlertHost, clock,
+                    () -> owner.configuration.alertNodeLifecycles(alertScope(owner, cloud), owner.original.binding().setup(),
+                            owner::requireAlertHost),
+                    fence -> {
+                        var committed = membership.committed();
+                        if (committed == null) throw ThreeLayerStorePort.refused();
+                        var setup = owner.original.binding().setup();
+                        return new io.tapstate.spi.store.AlertNodeLifecycleStore.Registration(
+                                new io.tapstate.spi.store.AlertNodeLifecycleStore.Key(alertScope(owner, cloud),
+                                        fence.owner().nodeId(), fence.owner().bootId()),
+                                setup, owner.original.preparation().authScope(), fence,
+                                member.getCluster().getLocalMember().getUuid().toString(), committed.revision());
+                    });
         }
         @Bean ScopedSinkStateProvider scopedSinkResourceAlerts(NativeBusinessContext owner, HazelcastInstance member,
                 PipelineAlertRuntime runtime, BuiltinResourceSignals signals) {
@@ -831,7 +1280,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     :new io.tapstate.core.alerting.AlarmKey.Scope(setup.installationId(),setup.clusterId());
         }
         @Bean(initMethod = "start",destroyMethod = "close") PipelineAlertRuntime pipelineAlertRuntime(NativeBusinessContext owner,
-                PipelineActuationOwnership ownership, NodeSessionLease node, CloudRuntimeSettings cloud, Clock clock,BuiltinResourceSignals signals, MetricsExport export,AlertRetentionSettings retentions,AlertDiagnosticMessages diagnostics) {
+                PipelineActuationOwnership ownership, NodeSessionLease node, CloudRuntimeSettings cloud, Clock clock,BuiltinResourceSignals signals, MetricsExport export,AlertRetentionSettings retentions,AlertDiagnosticMessages diagnostics,
+                NativeValidationAlertFacts validationFacts) {
             var types=owner.parent.getBeanProvider(AlertTypeAssembly.class).getIfAvailable(AlertTypeAssembly::builtin);
             String evaluatorId = java.util.UUID.randomUUID().toString();
             Runnable active=owner::requireAlertHost;
@@ -849,7 +1299,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 var target = cloud.cloud() ? new io.tapstate.core.alerting.AlertIntent.SdkTarget(managedBinding,scope.clusterId(),managedBinding) : null;
                 boolean outbound=AlertChannels.outboundEnabled(owner.parent.getEnvironment().getProperty("tapstate.alerting.outbound-enabled"));
                 var host = new io.tapstate.spi.store.AlertStore.Host(scope,setup,deployment,active,route,target,signals::resourceEvidence,AlertChannels.capabilities(deployment,cloud,outbound));
-                var store = owner.configuration.alerts(host, catalog, clock);
+                var store = owner.configuration.alertsForBoundRuntime(host, catalog, clock);
                 var environment=owner.parent.getEnvironment();
                 var links=cloud.cloud()?AlertMailLinks.none():new AlertMailLinks(environment.getProperty("tapstate.alerting.web-base-url"),
                         environment.getProperty("tapstate.browser-auth.public-origins"),Boolean.parseBoolean(environment.getProperty("tapstate.browser-auth.allow-insecure-loopback","false")));
@@ -860,6 +1310,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                                 owner.root.authentication()::continueAlertTest),types.providers(),types.descriptions(),maintenance);
             }, owner.configuration.intents(), ownership::evaluationProof, active, clock,
                     diagnostics);
+            runtime.validationFacts(validationFacts,completion->owner.configuration.releaseValidationSuccessHandoff(
+                    owner.original.cache(),owner.original.preparation().businessScope(),completion,active),cloud.baseUrl());
             owner.alertRuntime.set(runtime);
             return runtime;
         }
@@ -883,7 +1335,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                         return CloudAlertAccess.bind(originalCaller, scope, owner.original.preparation().authScope(), () -> {
                             owner.original.requireBusiness(); if (!owner.active.get()) throw ThreeLayerStorePort.refused();
                         });
-                    }, runtime::health, scope, deployment, clock, audit).dispatch(operation, caller, input, locale);
+                    }, runtime::health, scope, deployment, clock, audit, () -> {
+                        var monitor = owner.cacheRttMonitor.get();
+                        return monitor == null ? Map.of("source", "BACKGROUND", "status", "DISABLED") : monitor.diagnostics();
+                    }).dispatch(operation, caller, input, locale);
                 }
             };
         }
@@ -926,7 +1381,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             if (!(captures instanceof ScopedPipelineCaptureCoordinator scopedCaptures)) throw ThreeLayerStorePort.refused();
             var rebuilds = new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(owner.port.artifacts(), owner.port.schemas(),
                     owner.original.cache(), owner.context.getBean(SrsStores.class).consumers(), changes,
-                    owner.original.cache().pipelineRebuilds(scope, owner.memberStorage::requireNode)),
+                    owner.original.cache().pipelineRebuilds(scope, owner.memberStorage::requireNode), owner.configuration.keyMoveWindows()),
                     new PipelinePrivateNoteRetirement(owner.configuration.requiredNotes(), changes, connectors),
                     () -> node.currentFence().orElseThrow(ThreeLayerStorePort::refused), owner.memberStorage::requireNode,
                     (request, manifest) -> {
@@ -941,7 +1396,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     rebuilds::rebuild, (original, command) -> plans.forRun(original, () -> {
                         owner.memberStorage.requireNode(); if (!ownership.proveClaim(original.scope(), command)) throw ThreeLayerStorePort.refused();
                     }), original -> localCapturePreparationLease(cloud.cloud(), cluster.getProfile(), hz.getDiscovery().getMode(), owner.original.binding().mode(),
-                            member, membership, ownership, original), connectorExecutions);
+                            member, membership, ownership, original), connectorExecutions,
+                    cluster.getProfile() == ClusterProperties.Profile.SINGLE ? null : owner.original.cache().clusterCapacity(scope),
+                    admission instanceof DurableClusterRebuildAdmission durable ? durable : null,
+                    previous -> ClusterMembershipController.sameCohort(member, membership, previous), operators::closeOriginalCapture);
             var observationSampling = new NativeObservationSampling(owner.configuration, owner.original.cache(), scopedCaptures,
                     pipeline -> engine.captureRun(pipeline).map(run -> {
                         if (!(run.operatorManifest().executionIdentity() instanceof ExecutionFence original)) throw ThreeLayerStorePort.refused();
@@ -951,10 +1409,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     () -> owner.active.get() && node.active() && (cluster.getProfile() == ClusterProperties.Profile.SINGLE || membership.businessEligible()),
                     ownership, new ConvergenceDriver.ScopedPorts(owner.configuration.intents(), owner.original.cache(),
                             owner.memberStorage::requireNode, pass -> actuator.forPass(pass, ports, runProgress), pass -> {
-                                if (admission instanceof ClusterRebuildAdmission rebuildAdmission) {
-                                    rebuildAdmission.observeScope(pass.scope(), () -> owner.pipelineLogWindow(pass.scope().pipelineId()));
-                                }
-                                return admission;
+                                return admission instanceof DurableClusterRebuildAdmission durable ? durable.forPass(pass) : admission;
                             }, admission::retain,
                             alerts, owner.context.getBean(PipelineFirstStatePreparer.class)::prepareDeferred,
                             pipelineId -> owner.configuration.intents().load(pipelineId)
@@ -968,7 +1423,11 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                                             rebuilds.resume(intent.scope(), engine.captureRun(pipelineId).map(Engine.Run::operatorManifest));
                                         }
                                     }), observationSampling, observationWrites, stopped), periodicObservations, pipelineConvergences)
-                    .withRunProgress(runProgress).withFailureRedactor(redactor);
+                    .withRunProgress(runProgress).withFailureRedactor(redactor)
+                    .withStartAdmissionCheck(intent -> owner.context
+                            .getBean(io.tapstate.control.core.PipelineStartService.class)
+                            .acceptedCdcRefusal(StoredArtifacts.requirePipeline(owner.port.artifacts(), intent.scope().pipelineId()), intent))
+                    .withDurableStopCompletion(owner.configuration.durableStopCompletionEnabled());
         }
         @Bean(destroyMethod = "close") PipelineStatusDiagnostics nativePipelineStatusDiagnostics(NativeBusinessContext owner, Engine engine,
                 PipelineActuationOwnership ownership, HazelcastExecutionPlans plans, HazelcastInstance member) {
@@ -982,11 +1441,12 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     owner.configuration.intents(), owner.configuration.preparations(), owner.active::get, owner.original.cache());
         }
         @Bean(destroyMethod = "close") NativePipelineRunProgressPublisher pipelineRunProgressPublisher(
-                NativeBusinessContext owner, HazelcastInstance member, Engine engine) {
+                NativeBusinessContext owner, HazelcastInstance member, Engine engine, RebuildAdmission rebuilds) {
             var sender = owner.parent.getBeanProvider(CloudProductOutcomes.class).getIfAvailable();
             return new NativePipelineRunProgressPublisher(owner.original.cache(), owner.original.preparation().businessScope(),
                     owner.configuration.intents(), owner.memberStorage::requireNode, member, engine)
-                    .withOutcomes(sender == null ? null : sender.pipelineReceipts());
+                    .withOutcomes(sender == null ? null : sender.pipelineReceipts())
+                    .withRecovery(rebuilds instanceof DurableClusterRebuildAdmission durable ? durable : null);
         }
         @Bean(initMethod = "start", destroyMethod = "")
         RetiredPipelinePayloadCleanup retiredPipelinePayloadCleanup(NativeBusinessContext owner, NodeSessionLease node) {
@@ -994,7 +1454,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             if (owner.payloadCleanup != null) throw new IllegalStateException("retired payload cleanup already owned");
             owner.payloadCleanup = new RetiredPipelinePayloadCleanup(guard -> owner.original.cache().retiredPipelinePayloads(scope, () -> {
                 guard.run(); owner.memberStorage.requireNode();
-            }), node::currentFence, () -> owner.active.get() && node.active());
+            }), owner.configuration.keyMoveWindows(), node::currentFence, () -> owner.active.get() && node.active());
             return owner.payloadCleanup;
         }
         @Bean RequestMappingHandlerMapping runtimeRequestMappingHandlerMapping() {

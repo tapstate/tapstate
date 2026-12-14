@@ -7,9 +7,12 @@ import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.lifecycle.CasOutcome;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.model.OnFullLoad;
+import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.*;
@@ -323,6 +326,37 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void ordinaryDetachKeepsThePendingFullPinWhenTheClaimCarriesAnEarlierMarker() {
+        withFixture(true, f -> {
+            var intents = f.configuration.intents();
+            var initial = intents.load("flow").orElseThrow();
+            var pipelineHash = f.sharedInputs(initial.scope()).pipelineHash();
+            assertThat(intents.compareAndSet(initial.scope(), initial.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, pipelineHash, true))).isTrue();
+            var gen2 = new PipelineIntentScope(f.business.clusterId(), f.business.bindingVersion(),
+                    f.business.cacheIncarnation(), "flow", 2);
+            var original = new PipelineRebuildRequest("first-clear", intents.load("flow").orElseThrow(),
+                    f.advance("flow"), f.state().getLong("epoch"), f.sharedInputs(gen2));
+            var first = f.configuration.rebuilds().begin(original);
+            f.configuration.rebuilds().complete(f.rebuilds().prepare(first, f.node, TTL, AT));
+            var earlier = f.claim().get("pipelineRebuild", Document.class);
+
+            var shared = preparedSharedFull(f);
+            var full = shared.consumers.inspectFreshFull(shared.full, shared.run, 0, f.node, shared.capture);
+            var pinned = full.publish(2, "fixed-new-cut", Map.of("orders", table("orders", true), "quiet", table("quiet", false)), AT);
+            var filter = new Document("_id", MongoWorkloadClaimStore.id(shared.run.originalClaim().key()));
+            assertThat(f.claims().updateOne(filter, new Document("$set", new Document("pipelineRebuild", earlier)))
+                    .getModifiedCount()).isEqualTo(1);
+
+            var before = f.snapshot();
+            assertCode(() -> shared.consumers.detach(shared.run.context(), shared.run.membershipRevision(), shared.run.originalClaim()),
+                    IoError.DOCUMENT_UNREADABLE);
+            assertThat(f.snapshot()).isEqualTo(before);
+            assertThat(shared.consumers.progress(shared.run.context())).contains(pinned.progress());
+            assertThat(shared.chains.load(shared.chain).orElseThrow().pendingFreshFull()).isEqualTo(pinned.chain().pendingFreshFull());
+        });
+    }
+
     private static SourceTable table(String name, boolean changed) {
         var fields = new ArrayList<SourceField>(); fields.add(new SourceField("id", "integer"));
         if (changed) fields.add(new SourceField("note", "string"));
@@ -606,6 +640,88 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void firstSelectionAfterAnInferredKeyResetRequiresEveryTargetToClear() {
+        withFixture(f -> {
+            var original = f.domain.sinkPreparations(f.scope, f.advance("flow"), ACTIVE);
+            var inferred = target(f.scope, "orders", OnFullLoad.APPEND, true, List.of());
+            original.prepareTargets(List.of(inferred));
+            original.complete(original.begin(inferred), new SinkPreparationStore.Result(false));
+
+            var reset = resetMatchingTargets(f);
+            var scope = reset.preparation().request().targetScope();
+            var store = f.domain.sinkPreparations(scope, reset.claim(), ACTIVE);
+            assertThat(store.requiresFullReplacement()).isFalse();
+            var selected = target(scope, "orders", OnFullLoad.CLEAR, true, List.of("number"));
+            var append = target(scope, "returns", OnFullLoad.APPEND, true, List.of());
+            var cdc = target(scope, "orders", OnFullLoad.CLEAR, false, List.of("number"));
+            var before = f.snapshot();
+            assertCode(() -> store.prepareTargets(List.of(append, selected)), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+            assertCode(() -> store.prepareTargets(List.of(cdc), List.of()), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+            assertThat(f.snapshot()).isEqualTo(before);
+
+            var clear = target(scope, "returns", OnFullLoad.CLEAR, true, List.of());
+            store.prepareTargets(List.of(selected, clear));
+            assertThat(store.load(selected).phase()).isEqualTo(SinkPreparationStore.Phase.PREPARING);
+        });
+    }
+
+    @Test void droppingMatchFieldsRequiresACompletedReplacementEvenAcrossRepeatedResets() {
+        withFixture(f -> {
+            var original = f.domain.sinkPreparations(f.scope, f.advance("flow"), ACTIVE);
+            var selected = target(f.scope, "orders", OnFullLoad.APPEND, true, List.of("number"));
+            original.prepareTargets(List.of(selected));
+            original.complete(original.begin(selected), new SinkPreparationStore.Result(false));
+            resetMatchingTargets(f);
+            var interrupted = resetMatchingTargets(f);
+            var scope = interrupted.preparation().request().targetScope();
+            var store = f.domain.sinkPreparations(scope, interrupted.claim(), ACTIVE);
+            var orders = target(scope, "orders", OnFullLoad.CLEAR, true, List.of());
+            var returns = target(scope, "returns", OnFullLoad.CLEAR, true, List.of());
+            var before = f.snapshot();
+            for (var unsafe : List.of(target(scope, "returns", OnFullLoad.APPEND, true, List.of()),
+                    target(scope, "returns", OnFullLoad.CLEAR, false, List.of()))) {
+                assertCode(() -> store.prepareTargets(List.of(orders, unsafe)), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+                assertThat(f.snapshot()).isEqualTo(before);
+            }
+            store.prepareTargets(List.of(orders, returns));
+            store.complete(store.begin(orders), new SinkPreparationStore.Result(false));
+            store.begin(returns);
+
+            var retry = resetMatchingTargets(f);
+            var next = retry.preparation().request().targetScope();
+            var replacement = f.domain.sinkPreparations(next, retry.claim(), ACTIVE);
+            var keep = target(next, "orders", OnFullLoad.APPEND, true, List.of());
+            assertCode(() -> replacement.prepareTargets(List.of(keep)), IoError.SYNC_MATCH_CHANGE_UNVERIFIED);
+            var clear = target(next, "orders", OnFullLoad.CLEAR, true, List.of());
+            replacement.prepareTargets(List.of(clear));
+            replacement.complete(replacement.begin(clear), new SinkPreparationStore.Result(false));
+
+            var settled = resetMatchingTargets(f);
+            var last = settled.preparation().request().targetScope();
+            f.domain.sinkPreparations(last, settled.claim(), ACTIVE)
+                    .prepareTargets(List.of(target(last, "orders", OnFullLoad.APPEND, true, List.of())));
+        });
+    }
+
+    private static SinkPreparationStore.Input target(PipelineIntentScope scope, String table, OnFullLoad policy,
+            boolean fullLoad, List<String> matchFields) {
+        var key = new SinkPreparationStore.Key(scope, PipelineNode.Purpose.SYNC, "sink", table);
+        return new SinkPreparationStore.Input(key, "a".repeat(64), policy, fullLoad, matchFields,
+                matchFields.isEmpty() ? null : "c".repeat(64));
+    }
+
+    private static PipelineRebuildReceipt resetMatchingTargets(Fixture f) {
+        var current = f.configuration.intents().load("flow").orElseThrow();
+        assertThat(f.configuration.intents().compareAndSet(current.scope(), current.intentRevision(),
+                new DesiredState("flow", PipelineState.STOPPED, current.desired().revision(), true))).isTrue();
+        var pending = f.pending(f.state().getLong("epoch"));
+        var receipt = f.rebuilds().prepare(pending, f.node, TTL, AT);
+        var recovered = f.rebuilds().prepare(pending, f.node, TTL, AT);
+        assertThat(recovered.claim()).isEqualTo(receipt.claim());
+        f.configuration.rebuilds().complete(recovered);
+        return recovered;
+    }
+
     @Test void onlyTheWinningClearFullConsumesItsOldGateAndAReplyReplayCannotClearANewerGate() {
         withFixture(f -> {
             var first=modelFullRequest(f);var pending=f.configuration.rebuilds().begin(first);
@@ -739,13 +855,15 @@ class MongoCachePipelineRebuildsIT {
     }
 
     private static SharedFull preparedSharedFull(Fixture f) {
-        var inputs = f.sharedInputs(f.scope);
-        var originalClaim = f.advance("flow");
-        var request = new CapturePreparationRequest(f.scope, originalClaim, f.node, "input", inputs);
+        var originalScope = f.configuration.intents().load("flow").orElseThrow().scope();
+        var inputs = f.sharedInputs(originalScope);
+        var claims = f.domain.workloadClaims(f.business);
+        var originalOwner = claims.acquirePipeline(originalScope, OWNER, 1, TTL).claim();
+        var originalClaim = WorkloadClaimFence.from(claims.advanceExecution(originalOwner, 1, java.util.Set.of(OWNER.nodeId())).orElseThrow());
+        var request = new CapturePreparationRequest(originalScope, originalClaim, f.node, "input", inputs);
         var creation = ((CaptureCreationResult.Issued) f.configuration.capturePreparations().issueFirstCreate(request)).creation();
         f.domain.capturePreparations(f.business, ACTIVE).createFirst(creation);
         String chain = creation.preparation().chainId();
-        var claims = f.domain.workloadClaims(f.business);
         var capture = WorkloadClaimFence.from(claims.acquire(new WorkloadClaimKey(f.scope.clusterId(), WorkloadClaimType.CAPTURE,
                 creation.preparation().captureId()), OWNER, 1, TTL).claim());
         var chains = new MongoSrsChainStore(f.cacheClient, f.cache, f.business);
@@ -766,16 +884,17 @@ class MongoCachePipelineRebuildsIT {
         assertThat(chains.publishServingTables(chain, 1, oldModels.keySet(), capture)).isTrue();
         var checkpoint = new SrsCaptureCheckpoint(new io.tapstate.core.event.ChainPosition(new io.tapstate.core.event.SourceOrder(1, 1), "old-cut"), frontiers);
         chains.checkpoint(chain, 0, checkpoint, capture).orElseThrow();
-        var oldContext = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), 1);
+        var oldContext = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), originalScope.stateGeneration());
         var member = consumers.attach(oldContext, 0, oldModels.keySet(), originalClaim).orElseThrow();
         consumers.pinSnapshot(oldContext, member.revision(), 0, new SrsSnapshotPin(1, "old-cut", oldModels), originalClaim);
         var intent = f.configuration.intents().load("flow").orElseThrow();
-        assertThat(f.configuration.intents().compareAndSet(f.scope, intent.intentRevision(),
+        assertThat(f.configuration.intents().compareAndSet(originalScope, intent.intentRevision(),
                 new DesiredState("flow", PipelineState.STOPPED, inputs.pipelineHash(), true))).isTrue();
-        var target = new PipelineIntentScope(f.scope.clusterId(), f.scope.bindingVersion(), f.scope.cacheIncarnation(), "flow", 2);
+        var target = new PipelineIntentScope(originalScope.clusterId(), originalScope.bindingVersion(),
+                originalScope.cacheIncarnation(), "flow", originalScope.stateGeneration() + 1);
         var targetInputs = f.sharedInputs(target);
         var fullRequest = new PipelineRebuildRequest("shared-explicit-full", f.configuration.intents().load("flow").orElseThrow(),
-                originalClaim, 0, targetInputs);
+                originalClaim, f.state().getLong("epoch"), targetInputs);
         var pending = f.configuration.rebuilds().begin(fullRequest);
         var detached = consumers.detachForRebuild(pending, member, f.node).orElseThrow();
         var receipt = f.rebuilds().prepare(pending, f.node, TTL, AT);
@@ -785,7 +904,7 @@ class MongoCachePipelineRebuildsIT {
                 new DesiredState("flow", PipelineState.RUNNING, targetInputs.pipelineHash(), false))).isTrue();
         var owned = claims.acquirePipeline(target, OWNER, 1, TTL).claim();
         var running = WorkloadClaimFence.from(claims.advanceExecution(owned, 1, java.util.Set.of(OWNER.nodeId())).orElseThrow());
-        var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), 2);
+        var context = new SrsConsumerContext(new SrsConsumerKey(chain, "flow", "input"), target.stateGeneration());
         var current = consumers.attach(context, detached.revision(), oldModels.keySet(), running).orElseThrow();
         assertThat(chains.openEpoch(chain, 1, capture)).hasValue(2);
         var full = f.configuration.rebuilds().completedFull(prepared.scope(), targetInputs, Map.of()).orElseThrow();
@@ -1058,6 +1177,158 @@ class MongoCachePipelineRebuildsIT {
             assertCode(() -> f.configuration.requiredNotes().read(token,"late"),IoError.NOTE_SCOPE_UNAVAILABLE);
         });
     }
+
+    @Test void clearingRebuildAfterDeleteAndRecreateSucceedsWithoutStaleRebuildMarker() {
+        withFixture(f -> {
+            // Generation 1 -> 2: first rebuild writes pipelineRebuild onto workload_claims.
+            var firstRebuild = f.pending(0);
+            var firstReceipt = f.rebuilds().prepare(firstRebuild, f.node, TTL, AT);
+            f.configuration.rebuilds().complete(firstReceipt);
+            assertThat(f.claim()).containsKey("pipelineRebuild");
+            var gen2Scope = firstRebuild.request().targetScope();
+            var gen2Acquired = f.domain.workloadClaims(f.business).acquirePipeline(gen2Scope, OWNER, 1, TTL).claim();
+            var gen2Claim = f.domain.workloadClaims(f.business).advanceExecution(
+                    gen2Acquired, 1, java.util.Set.of(OWNER.nodeId())).orElseThrow();
+
+            // Delete (retire) generation 2.
+            var pipeline = f.configuration.artifacts().get("flow").orElseThrow();
+            var deleteReq = new PipelineRetirementRequest("delete-after-rebuild", gen2Scope, CanonicalHash.of(pipeline),
+                    java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(
+                            WorkloadClaimFence.from(gen2Claim), f.state().getLong("epoch"))));
+            var pendingDelete = f.configuration.retirements().begin(deleteReq);
+            var retiredReceipt = f.domain.pipelineRetirements(f.business, ACTIVE).retire(pendingDelete, f.node);
+            f.configuration.retirements().complete(retiredReceipt);
+
+            // Recreate with the same pipeline ID (generation 3).
+            f.configuration.artifacts().create(pipeline);
+            var gen3Scope = new PipelineIntentScope(f.scope.clusterId(), 1, f.scope.cacheIncarnation(), "flow", 3);
+            var authority = ((FirstPipelineCreationResult.Issued)
+                    f.configuration.preparations().issueFirstCreate(gen3Scope, f.node)).creation();
+            var reservation = f.domain.pipelinePreparations(f.business, ACTIVE).reserveFirst(authority, TTL);
+            var prepared = f.domain.pipelinePreparations(f.business, ACTIVE).seed(reservation, f.configuration.preparations(), AT);
+            f.configuration.preparations().complete(prepared);
+
+            // Start and then perform a clearing stop rebuild (generation 3 -> 4).
+            var tombstone = f.configuration.intents().load("flow").orElseThrow();
+            assertThat(f.configuration.intents().compareAndSet(gen3Scope, tombstone.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(pipeline), true))).isTrue();
+            var secondRebuild = f.pending(f.state().getLong("epoch"));
+            assertThat(f.claim()).doesNotContainKey("pipelineRebuild");
+            var secondReceipt = f.rebuilds().prepare(secondRebuild, f.node, TTL, AT);
+            var completed = f.configuration.rebuilds().complete(secondReceipt);
+            assertThat(completed.scope().stateGeneration()).isEqualTo(4);
+            assertThat(f.claim().get("pipelineRebuild", Document.class).getString("preparationId"))
+                    .isEqualTo(secondRebuild.preparationId());
+        });
+    }
+
+    @Test void clearingRebuildRecoversLegacyPreRetirementRebuildMarkerAndRejectsCorruption() {
+        withFixture(f -> {
+            // Generation 1 -> 2: capture the valid gen-2 pipelineRebuild marker.
+            var firstRebuild = f.pending(0);
+            var firstReceipt = f.rebuilds().prepare(firstRebuild, f.node, TTL, AT);
+            f.configuration.rebuilds().complete(firstReceipt);
+            Document legacyMarker = f.claim().get("pipelineRebuild", Document.class);
+            var gen2Scope = firstRebuild.request().targetScope();
+            var gen2Acquired = f.domain.workloadClaims(f.business).acquirePipeline(gen2Scope, OWNER, 1, TTL).claim();
+            var gen2Claim = f.domain.workloadClaims(f.business).advanceExecution(
+                    gen2Acquired, 1, java.util.Set.of(OWNER.nodeId())).orElseThrow();
+
+            // Delete gen 2 and recreate as gen 3.
+            var pipeline = f.configuration.artifacts().get("flow").orElseThrow();
+            var deleteReq = new PipelineRetirementRequest("delete-legacy", gen2Scope, CanonicalHash.of(pipeline),
+                    java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(
+                            WorkloadClaimFence.from(gen2Claim), f.state().getLong("epoch"))));
+            var pendingDelete = f.configuration.retirements().begin(deleteReq);
+            var retiredReceipt = f.domain.pipelineRetirements(f.business, ACTIVE).retire(pendingDelete, f.node);
+            f.configuration.retirements().complete(retiredReceipt);
+
+            f.configuration.artifacts().create(pipeline);
+            var gen3Scope = new PipelineIntentScope(f.scope.clusterId(), 1, f.scope.cacheIncarnation(), "flow", 3);
+            var authority = ((FirstPipelineCreationResult.Issued)
+                    f.configuration.preparations().issueFirstCreate(gen3Scope, f.node)).creation();
+            var reservation = f.domain.pipelinePreparations(f.business, ACTIVE).reserveFirst(authority, TTL);
+            var prepared = f.domain.pipelinePreparations(f.business, ACTIVE).seed(reservation, f.configuration.preparations(), AT);
+            f.configuration.preparations().complete(prepared);
+
+            var tombstone = f.configuration.intents().load("flow").orElseThrow();
+            assertThat(f.configuration.intents().compareAndSet(gen3Scope, tombstone.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(pipeline), true))).isTrue();
+            var secondRebuild = f.pending(f.state().getLong("epoch"));
+
+            // Corrupted pre-retirement markers must still be rejected with DOCUMENT_UNREADABLE.
+            Document badPrep = new Document(legacyMarker).append("preparationId", java.util.UUID.randomUUID().toString());
+            f.claims().updateOne(new Document("_id.resourceId", "flow"), new Document("$set", new Document("pipelineRebuild", badPrep)));
+            assertCode(() -> f.rebuilds().prepare(secondRebuild, f.node, TTL, AT), IoError.DOCUMENT_UNREADABLE);
+
+            Document badExtra = new Document(legacyMarker).append("unexpected", true);
+            f.claims().updateOne(new Document("_id.resourceId", "flow"), new Document("$set", new Document("pipelineRebuild", badExtra)));
+            assertCode(() -> f.rebuilds().prepare(secondRebuild, f.node, TTL, AT), IoError.DOCUMENT_UNREADABLE);
+
+            // Re-inject the exact genuine pre-retirement legacy marker written before deletion.
+            f.claims().updateOne(new Document("_id.resourceId", "flow"), new Document("$set", new Document("pipelineRebuild", legacyMarker)));
+            var secondReceipt = f.rebuilds().prepare(secondRebuild, f.node, TTL, AT);
+            var completed = f.configuration.rebuilds().complete(secondReceipt);
+            assertThat(completed.scope().stateGeneration()).isEqualTo(4);
+            assertThat(f.claim().get("pipelineRebuild", Document.class).getString("preparationId"))
+                    .isEqualTo(secondRebuild.preparationId());
+        });
+    }
+
+    @Test void clearingRebuildIgnoresAnEarlierGenerationMarkerOnANeverDeletedPipeline() {
+        withFixture(f -> {
+            var third = neverDeletedGenerationWithEarlierMarker(f, (marker, update) -> { });
+            assertThat(f.claim()).doesNotContainKey("pipelineRetirement");
+            assertThat(f.mapping()).containsEntry("phase", "REBUILDING")
+                    .containsEntry("operationId", third.request().operationId())
+                    .containsEntry("stateGeneration", 3L);
+            assertThat(f.rebuilds().originalDirectSources(third, f.node)).isEmpty();
+
+            var completed = f.configuration.rebuilds().complete(f.rebuilds().prepare(third, f.node, TTL, AT));
+            assertThat(completed.scope().stateGeneration()).isEqualTo(4);
+            var replaced = f.claim().get("pipelineRebuild", Document.class);
+            assertThat(replaced.getString("preparationId")).isEqualTo(third.preparationId());
+            assertThat(MongoPipelinePreparationFacts.scope(replaced.get("targetScope", Document.class)).stateGeneration()).isEqualTo(4);
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"checkpointEpoch", "runtimeWriteFence", "claimGeneration", "pipelineRetirement"})
+    void clearingRebuildRejectsAnEarlierGenerationMarkerThatDoesNotPrecedeTheLiveRow(String damage) {
+        withFixture(f -> {
+            var third = neverDeletedGenerationWithEarlierMarker(f, (marker, update) -> {
+                switch (damage) {
+                    case "checkpointEpoch" -> marker.put("checkpointEpoch", f.state().getLong("epoch"));
+                    case "runtimeWriteFence" -> marker.put("runtimeWriteFence", f.state().getLong("runtimeWriteFence"));
+                    case "claimGeneration" -> marker.put("claim", new Document(marker.get("claim", Document.class))
+                            .append("claimGeneration", f.claim().getLong("claimGeneration")));
+                    default -> update.append("pipelineRetirement", null);
+                }
+            });
+            var before = f.snapshot();
+            assertCode(() -> f.rebuilds().prepare(third, f.node, TTL, AT), IoError.DOCUMENT_UNREADABLE);
+            assertThat(f.snapshot()).isEqualTo(before);
+            f.configuration.rebuilds().requirePending(third);
+        });
+    }
+
+    /**
+     * Completes two clearing replacements (1 -> 2 -> 3) without deleting the pipeline, registers a third,
+     * and restores the marker left by the first replacement onto the generation 3 claim row.
+     */
+    private static PipelineRebuildPreparation neverDeletedGenerationWithEarlierMarker(Fixture f,
+            java.util.function.BiConsumer<Document, Document> damage) {
+        var first = f.pending(0);
+        f.configuration.rebuilds().complete(f.rebuilds().prepare(first, f.node, TTL, AT));
+        var earlier = new Document(f.claim().get("pipelineRebuild", Document.class));
+        var second = f.pending(f.state().getLong("epoch"));
+        f.configuration.rebuilds().complete(f.rebuilds().prepare(second, f.node, TTL, AT));
+        var third = f.pending(f.state().getLong("epoch"));
+        var update = new Document();
+        damage.accept(earlier, update);
+        f.claims().updateOne(new Document("_id.resourceId", "flow"), new Document("$set", update.append("pipelineRebuild", earlier)));
+        return third;
+    }
     @Test void currentConnectorVersionsReuseOneFullBindingAuditInTheirReadSnapshot() {
         withFixture(f -> {
             var intents = f.configuration.intents();
@@ -1293,6 +1564,55 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void deletionWaitsForRecoveryOfACompletedStopWithARetainedPermit() {
+        withFixture(f -> {
+            var id = f.scope.pipelineId();
+            var pipeline = f.configuration.artifacts().get(id).orElseThrow();
+            var hash = CanonicalHash.of(pipeline);
+            var claim = f.advance(id);
+            var states = f.domain.pipelineStates(f.scope, claim, ACTIVE);
+            var stops = (StateStore.StopReservations) states;
+            assertThat(states.compareAndSwap(id, 0, "RUNNING", AT)).isInstanceOf(CasOutcome.Applied.class);
+
+            var intents = f.configuration.intents();
+            var running = intents.loadForActuation(id).orElseThrow();
+            assertThat(intents.compareAndSet(f.scope, running.intentRevision(),
+                    new DesiredState(id, PipelineState.STOPPED, hash, false))).isTrue();
+            var stopping = intents.loadForActuation(id).orElseThrow();
+            var beforeStop = stops.readStop(id);
+            var permit = new StopReservation.StopPermit(stopping.intentRevision(), beforeStop.checkpoint().epoch() + 1, UUID.randomUUID());
+            var reservation = new StopReservation(permit, new StopReservation.Subject(123L, f.scope, claim), null, false);
+            assertThat(stops.reserveStop(id, beforeStop, reservation)).isInstanceOf(CasOutcome.Applied.class);
+            assertThat(intents.acquireStopCompletion(stopping, permit)).isTrue();
+            var settled = stops.completeStop(id, permit, AT);
+            assertThat(settled).isInstanceOf(CasOutcome.Applied.class);
+            var committed = stops.readStop(id);
+            assertThat(committed.checkpoint().stateJson()).isEqualTo("STOPPED");
+            assertThat(committed.reservation().completed()).isTrue();
+
+            var request = new PipelineRetirementRequest("delete-after-stop-recovery", f.scope, hash,
+                    java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(claim, committed.checkpoint().epoch())));
+            var retirements = f.configuration.retirements();
+            assertCode(() -> retirements.begin(request), IoError.PIPELINE_INTENT_FENCED);
+            assertCode(() -> retirements.begin(request, stopping), IoError.PIPELINE_INTENT_FENCED);
+            assertThat(retirements.pending(f.scope, request.operationId())).isEmpty();
+            assertThat(stops.readStop(id)).isEqualTo(committed);
+
+            var recovered = intents.loadForActuation(id).orElseThrow();
+            assertThat(recovered).isEqualTo(stopping);
+            assertThat(intents.stopCompletionPermit(recovered)).contains(permit);
+            assertThat(stops.completeStop(id, permit, AT.plusSeconds(1))).isEqualTo(settled);
+            intents.releaseStopCompletion(recovered, permit);
+            assertThat(stops.retireStop(id, committed.reservation())).isTrue();
+
+            var pending = retirements.begin(request);
+            var receipt = f.domain.pipelineRetirements(f.business, ACTIVE).retire(pending, f.node);
+            assertThat(retirements.complete(receipt).cache()).isPresent();
+            assertThat(f.configuration.artifacts().get(id)).isEmpty();
+            assertThat(f.configuration.pipelineStates().read(id).orElseThrow().phase()).isEqualTo(PipelineStateMapping.Phase.RETIRED);
+        });
+    }
+
     @Test void deletionClearsOnlyTheRetiringGenerationOfConfigurationDeadLetters() {
         withFixture(f -> {
             var deadLetters = SystemCollections.CONFIG_NEST_DEAD_LETTERS.on(f.config);
@@ -1378,6 +1698,33 @@ class MongoCachePipelineRebuildsIT {
             assertThat(f.configuration.artifacts().get("unused")).contains(pipeline);
             assertThat(f.configuration.retirements().completed("unused",request.operationId())).isEmpty();
             assertThat(f.configuration.pipelineStates().read("unused").orElseThrow().phase()).isEqualTo(PipelineStateMapping.Phase.RETIRING);
+        });
+    }
+
+    @Test void disabledValidationAllowsLongIdUnpreparedRetirementAndDraftTombstoneSkipsKeyWriteFence() {
+        withFixture(f -> {
+            String longId = "p".repeat(513);
+            var pipeline = new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: " + longId + "\nsource: []\n");
+            f.configuration.artifacts().create(pipeline);
+            var scope = new PipelineIntentScope(f.business.clusterId(), 1, f.business.cacheIncarnation(), longId, 1);
+            var request = new PipelineRetirementRequest("delete-long-unprepared", scope,
+                    CanonicalHash.of(pipeline), java.util.Optional.empty());
+            var pending = f.configuration.retirements().begin(request);
+            assertThat(f.configuration.retireValidation(pending, null, null, ACTIVE)).isTrue();
+            var receipt = f.domain.pipelineRetirements(f.business, ACTIVE).retire(pending, f.node);
+            assertThat(receipt.retiredState()).isEmpty();
+            f.configuration.retirements().complete(receipt);
+            assertThat(f.configuration.artifacts().get(longId)).isEmpty();
+
+            var now = java.time.Instant.parse("2026-04-01T00:00:00Z");
+            var draft = new PipelineDraft("draft_tombstone", 1, 1, PipelineDraft.Mode.DAG, "draft_tombstone", "",
+                    new PipelineDraft.Graph(List.of(), List.of(), new PipelineDraft.Viewport(0, 0, 1)),
+                    null, null, null, null, now, now, "author");
+            assertThat(f.configuration.drafts().create(draft)).isEqualTo(PipelineDraftMutation.CREATED);
+            long fenceBefore = SystemCollections.CLUSTER_KEYS.on(f.config).find().first().getLong("sourceWriteFence");
+            assertThat(f.configuration.drafts().delete("draft_tombstone", 1)).isEqualTo(PipelineDraftMutation.DELETED);
+            assertThat(SystemCollections.CLUSTER_KEYS.on(f.config).find().first().getLong("sourceWriteFence"))
+                    .isEqualTo(fenceBefore);
         });
     }
 
@@ -1999,6 +2346,27 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void rebuildAdmissionWaitsForTheStopCompletionPermit() {
+        withFixture(f -> {
+            f.advance("flow");
+            var request = modelFullRequest(f);
+            var intents = f.configuration.intents();
+            var permit = new io.tapstate.spi.store.StopReservation.StopPermit(request.intent().intentRevision(),
+                    request.originalStateEpoch() + 1, UUID.randomUUID());
+            assertThat(intents.acquireStopCompletion(request.intent(), permit)).isTrue();
+            var mapping = f.mapping();
+            long version = f.version();
+            assertCode(() -> f.configuration.rebuilds().begin(request), IoError.PIPELINE_INTENT_FENCED);
+            assertThat(f.mapping()).isEqualTo(mapping);
+            assertThat(f.version()).isEqualTo(version);
+
+            intents.releaseStopCompletion(request.intent(), permit);
+            f.configuration.rebuilds().begin(request);
+            assertThat(f.mapping().getString("phase")).isEqualTo("REBUILDING");
+            assertCode(() -> intents.acquireStopCompletion(request.intent(), permit), IoError.PIPELINE_INTENT_FENCED);
+        });
+    }
+
     @Test void aPendingClearCanRestoreAMissingDependencyWithoutChangingValidOnes() {
         withFixture(f -> {
             f.advance("flow");
@@ -2099,6 +2467,393 @@ class MongoCachePipelineRebuildsIT {
         var cipher = SourceConfigCipherProvider.fixed(new SourceConfigCipher(java.util.Base64.getUrlDecoder().decode(material)));
         return new MongoPipelineStateRebuilds(client, db, "cluster-a", new MongoStorageBindingStore(client, db, cipher),
                 new MongoConfigurationArtifactStore(client, db, cipher), ACTIVE);
+    }
+
+    private static MongoPipelineRetirements observedRetirements(Fixture f, MongoClient client) {
+        var db = client.getDatabase(f.config.getName());
+        var material = SystemCollections.CLUSTER_KEYS.on(f.config).find().first().getString("material");
+        var cipher = SourceConfigCipherProvider.fixed(new SourceConfigCipher(java.util.Base64.getUrlDecoder().decode(material)));
+        return new MongoPipelineRetirements(client, db, "cluster-a", new MongoStorageBindingStore(client, db, cipher),
+                new MongoConfigurationArtifactStore(client, db, cipher), new MongoRequiredNoteStore(client, db, cipher), ACTIVE);
+    }
+
+    @Test void retirementClaimsTheRevisionBeforeAlertWritesCanInvalidateValidation() {
+        withFixture(f -> {
+            var notes = f.configuration.requiredNotes();
+            notes.initialize(RequiredNoteOwner.forNode(1, new io.tapstate.core.model.PipelineNode("flow", "one"),
+                    io.tapstate.core.model.PipelineNode.Purpose.CAPTURE, 1));
+            notes.initialize(RequiredNoteOwner.forNode(1, new io.tapstate.core.model.PipelineNode("flow", "two"),
+                    io.tapstate.core.model.PipelineNode.Purpose.SYNC, 1));
+            var pipeline = f.configuration.artifacts().get("flow").orElseThrow();
+            var request = new PipelineRetirementRequest("delete-under-alert-contention", f.scope,
+                    CanonicalHash.of(pipeline), java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(f.advance("flow"), 0)));
+            var phase = new java.util.concurrent.atomic.AtomicReference<>("begin");
+            var beginWrites = new AtomicInteger();
+            var completeWrites = new AtomicInteger();
+            var versionFailures = new AtomicInteger();
+            var completeScopeScans = new AtomicInteger();
+            var listener = new com.mongodb.event.CommandListener() {
+                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                    var name = event.getCommandName();
+                    if ("complete".equals(phase.get()) && name.equals("find")
+                            && event.getCommand().getString("find").getValue().equals("pdk_note_scopes")
+                            && event.getCommand().getDocument("filter", new org.bson.BsonDocument()).containsKey("ownerKind")) {
+                        completeScopeScans.incrementAndGet();
+                    }
+                    if (!name.equals("findAndModify") && !name.equals("update")) return;
+                    if (!event.getCommand().getString(name).getValue().equals("configuration_version")) return;
+                    int count = "begin".equals(phase.get())
+                            ? beginWrites.incrementAndGet() : completeWrites.incrementAndGet();
+                    if (count == 1) {
+                        // An independent alert writer commits just before retirement sends its first version write.
+                        f.config.getCollection("configuration_version").updateOne(new Document("_id", "configuration"),
+                                new Document("$inc", new Document("alertWriteFence", 1L)));
+                    }
+                }
+                @Override public void commandFailed(com.mongodb.event.CommandFailedEvent event) {
+                    var name = event.getCommandName();
+                    if (name.equals("findAndModify") || name.equals("update")) {
+                        versionFailures.incrementAndGet();
+                    }
+                }
+            };
+            try (var client = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(CONFIG.getReplicaSetUrl()))
+                    .addCommandListener(listener).build())) {
+                var store = observedRetirements(f, client);
+                long before = f.version();
+                var pending = store.begin(request);
+                assertThat(store.begin(request)).isEqualTo(pending);
+                assertThat(beginWrites).hasValue(1);
+                assertThat(versionFailures).hasValue(0);
+                assertThat(f.version()).isEqualTo(before + 1);
+
+                var receipt = f.domain.pipelineRetirements(f.business, ACTIVE).retire(pending, f.node);
+                for (var token : notes.retirements(f.scope, request.operationId())) {
+                    token.completeAfterVerifiedRelease();
+                }
+
+                phase.set("complete");
+                var completed = store.complete(receipt);
+                assertThat(store.complete(receipt)).isEqualTo(completed);
+                assertThat(completeWrites).hasValue(1);
+                assertThat(versionFailures).hasValue(0);
+                // Complete scans pipeline note scopes once instead of repeating retirementScopes in the same snapshot.
+                assertThat(completeScopeScans).hasValue(1);
+                assertThat(f.version()).isEqualTo(before + 2);
+                assertThat(f.configuration.artifacts().get("flow")).isEmpty();
+            }
+        });
+    }
+
+    @Test void aRacingRetirementBeginOrCompleteRollsBackItsProvisionalRevisionAndReturnsTheWinner() {
+        withFixture(f -> {
+            var notes = f.configuration.requiredNotes();
+            notes.initialize(RequiredNoteOwner.forNode(1, new io.tapstate.core.model.PipelineNode("flow", "one"),
+                    io.tapstate.core.model.PipelineNode.Purpose.CAPTURE, 1));
+            var pipeline = f.configuration.artifacts().get("flow").orElseThrow();
+            var request = new PipelineRetirementRequest("delete-race", f.scope,
+                    CanonicalHash.of(pipeline), java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(f.advance("flow"), 0)));
+
+            var badHash = new PipelineRetirementRequest("delete-bad-hash", f.scope,
+                    "0".repeat(64), request.cache());
+            long versionBeforeRefusal = f.version();
+            assertCode(() -> f.configuration.retirements().begin(badHash), IoError.PIPELINE_INTENT_FENCED);
+            assertThat(f.version()).isEqualTo(versionBeforeRefusal);
+
+            SystemCollections.CONFIGURATION_VERSION.on(f.config).updateOne(new Document("_id", "configuration"),
+                    new Document("$set", new Document("revision", Long.MAX_VALUE - 2)));
+            assertCode(() -> f.configuration.retirements().begin(request), IoError.PIPELINE_INTENT_FENCED);
+            assertThat(f.version()).isEqualTo(Long.MAX_VALUE - 2);
+            SystemCollections.CONFIGURATION_VERSION.on(f.config).updateOne(new Document("_id", "configuration"),
+                    new Document("$set", new Document("revision", versionBeforeRefusal)));
+
+            var beginWinner = new java.util.concurrent.atomic.AtomicReference<PipelineRetirementPreparation>();
+            var beginListener = new com.mongodb.event.CommandListener() {
+                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                    if (event.getCommandName().equals("findAndModify") && beginWinner.get() == null) {
+                        beginWinner.set(f.configuration.retirements().begin(request));
+                    }
+                }
+            };
+            try (var client = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(CONFIG.getReplicaSetUrl()))
+                    .addCommandListener(beginListener).build())) {
+                long before = f.version();
+                var replay = observedRetirements(f, client).begin(request);
+                assertThat(beginWinner.get()).isNotNull();
+                assertThat(replay.request()).isEqualTo(beginWinner.get().request());
+                assertThat(f.version()).isEqualTo(before + 1);
+            }
+            var pending = beginWinner.get();
+
+            var receipt = f.domain.pipelineRetirements(f.business, ACTIVE).retire(pending, f.node);
+            // Completing before private notes are released must fail and roll back the provisional revision.
+            long beforeNoteRefusal = f.version();
+            assertCode(() -> f.configuration.retirements().complete(receipt), IoError.NOTE_SCOPE_UNAVAILABLE);
+            assertThat(f.version()).isEqualTo(beforeNoteRefusal);
+
+            for (var token : notes.retirements(f.scope, request.operationId())) {
+                token.completeAfterVerifiedRelease();
+            }
+
+            long versionBeforeCompleteSaturation = f.version();
+            SystemCollections.CONFIGURATION_VERSION.on(f.config).updateOne(new Document("_id", "configuration"),
+                    new Document("$set", new Document("revision", Long.MAX_VALUE - 1)));
+            assertCode(() -> f.configuration.retirements().complete(receipt), IoError.DOCUMENT_UNREADABLE);
+            assertThat(f.version()).isEqualTo(Long.MAX_VALUE - 1);
+            assertThat(f.configuration.artifacts().get("flow")).isPresent();
+            SystemCollections.CONFIGURATION_VERSION.on(f.config).updateOne(new Document("_id", "configuration"),
+                    new Document("$set", new Document("revision", versionBeforeCompleteSaturation)));
+
+            var completeWinner = new java.util.concurrent.atomic.AtomicReference<PipelineRetirementResult>();
+            var completeListener = new com.mongodb.event.CommandListener() {
+                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                    if (event.getCommandName().equals("findAndModify") && completeWinner.get() == null) {
+                        completeWinner.set(f.configuration.retirements().complete(receipt));
+                    }
+                }
+            };
+            try (var client = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(CONFIG.getReplicaSetUrl()))
+                    .addCommandListener(completeListener).build())) {
+                var observed = observedRetirements(f, client);
+                var observedPending = observed.pending(f.scope, request.operationId()).orElseThrow();
+                var observedReceipt = f.domain.pipelineRetirements(f.business, ACTIVE).retire(observedPending, f.node);
+                long before = f.version();
+                var replay = observed.complete(observedReceipt);
+                assertThat(completeWinner.get()).isNotNull();
+                assertThat(replay).isEqualTo(completeWinner.get());
+                assertThat(f.version()).isEqualTo(before + 1);
+            }
+        });
+    }
+
+    @Test void retiringPipelineDisplayHeadersPreserveIntentWithoutOpeningCache() {
+        withFixture(f -> {
+            f.initial("active");
+            var pipeline = f.configuration.artifacts().get("flow").orElseThrow();
+            var intent = f.configuration.intents().load("flow").orElseThrow();
+            assertThat(f.configuration.intents().compareAndSet(f.scope, intent.intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(pipeline), false))).isTrue();
+            var request = new PipelineRetirementRequest("delete-display", f.scope,
+                    CanonicalHash.of(pipeline), java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(f.advance("flow"), 0)));
+            assertThat(f.configuration.pipelineDeletionSnapshot("missing-pipeline", true)).isNull();
+            var activeSnap = f.configuration.pipelineDeletionSnapshot("flow", true);
+            assertThat(activeSnap).isNotNull();
+            assertThat(activeSnap.mapping().phase()).isEqualTo(PipelineStateMapping.Phase.ACTIVE);
+            assertThat(activeSnap.preparation().phase()).isEqualTo(PipelinePreparation.Phase.COMPLETE);
+            assertThat(activeSnap.intent()).isPresent();
+            assertThat(activeSnap.artifact()).contains(pipeline);
+            assertThat(f.configuration.pipelineDeletionSnapshot("flow", false).artifact()).isEmpty();
+            f.configuration.retirements().begin(request);
+            var retiringSnap = f.configuration.pipelineDeletionSnapshot("flow", true);
+            assertThat(retiringSnap).isNotNull();
+            assertThat(retiringSnap.mapping().phase()).isEqualTo(PipelineStateMapping.Phase.RETIRING);
+            assertThat(retiringSnap.artifact()).contains(pipeline);
+
+            var solo = f.configuration.pipelineDisplayHeadersBeforeCache(List.of("flow"), f.business);
+            assertThat(solo).containsKey("flow");
+            assertThat(solo.get("flow").mapping().phase()).isEqualTo(PipelineStateMapping.Phase.RETIRING);
+            assertThat(solo.get("flow").desired()).contains(new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(pipeline), false));
+
+            var page = List.of("active", "flow");
+            var before = f.configuration.pipelineDisplayHeadersBeforeCache(page, f.business);
+            assertThat(before).containsKeys("active", "flow");
+            assertThat(before.get("flow").mapping().phase()).isEqualTo(PipelineStateMapping.Phase.RETIRING);
+            var after = f.configuration.pipelineDisplayHeadersAfterCache(page, List.of("active"), before);
+            assertThat(after).containsKeys("active", "flow");
+            assertThat(after.get("flow").mapping().phase()).isEqualTo(PipelineStateMapping.Phase.RETIRING);
+            assertThat(after.get("flow").desired()).contains(new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(pipeline), false));
+        });
+    }
+
+    @Test void cacheRebuildAndRetirementClaimIdentityBeforeAuthWritesAndKeepCatalogOutsideTransactions() {
+        withFixture(f -> {
+            var pending = f.pending(0);
+            var inTransaction = new java.util.concurrent.atomic.AtomicBoolean();
+            var injectAuthWrite = new java.util.concurrent.atomic.AtomicBoolean(true);
+            var identityWrites = new AtomicInteger();
+            var identityFailures = new AtomicInteger();
+            var inTxCatalog = new AtomicInteger();
+            var cacheListener = new com.mongodb.event.CommandListener() {
+                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                    var name = event.getCommandName();
+                    var cmd = event.getCommand();
+                    if (cmd.getBoolean("startTransaction", org.bson.BsonBoolean.FALSE).getValue()) {
+                        inTransaction.set(true);
+                    }
+                    if ((name.equals("listCollections") || name.equals("listIndexes")) && inTransaction.get()) {
+                        inTxCatalog.incrementAndGet();
+                    }
+                    if ((name.equals("findAndModify") || name.equals("update"))
+                            && cmd.getString(name).getValue().equals("cache_identity")) {
+                        int count = identityWrites.incrementAndGet();
+                        if (count == 1 && injectAuthWrite.compareAndSet(true, false)) {
+                            // Simulate an independent Cloud auth_verify advancing authWriteFence on cache_identity.
+                            f.cache.getCollection("cache_identity").updateOne(new Document("_id", "cluster"),
+                                    new Document("$inc", new Document("authWriteFence", 1L)));
+                        }
+                    }
+                }
+                @Override public void commandSucceeded(com.mongodb.event.CommandSucceededEvent event) {
+                    var name = event.getCommandName();
+                    if (name.equals("commitTransaction") || name.equals("abortTransaction")) {
+                        inTransaction.set(false);
+                    }
+                }
+                @Override public void commandFailed(com.mongodb.event.CommandFailedEvent event) {
+                    var name = event.getCommandName();
+                    if (name.equals("commitTransaction") || name.equals("abortTransaction")) {
+                        inTransaction.set(false);
+                    }
+                    if (name.equals("findAndModify") || name.equals("update")) {
+                        identityFailures.incrementAndGet();
+                    }
+                }
+            };
+            try (var observedCache = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(CACHE.getReplicaSetUrl()))
+                    .addCommandListener(cacheListener).build())) {
+                var observedDb = observedCache.getDatabase(f.cache.getName());
+                var rebuilds = new MongoCachePipelineRebuilds(observedCache, observedDb, f.business, ACTIVE,
+                        MongoRateHistoryStore.DEFAULT_RETENTION);
+                long fenceBeforePrepare = cacheClaimAdmissionFence(f);
+                var receipt = rebuilds.prepare(pending, f.node, TTL, AT);
+                assertCacheIdentityAndCatalogCounts(f, identityWrites, identityFailures, inTxCatalog, 1, fenceBeforePrepare + 1);
+
+                // Replaying an already-prepared rebuild neither writes cache_identity nor runs in-tx catalog calls.
+                identityWrites.set(0);
+                var replayed = rebuilds.prepare(pending, f.node, TTL, AT.plusSeconds(1));
+                assertThat(replayed.claim()).isEqualTo(receipt.claim());
+                assertCacheIdentityAndCatalogCounts(f, identityWrites, identityFailures, inTxCatalog, 0, fenceBeforePrepare + 1);
+
+                // Completing the rebuild reserves CONFIG revision before alert writes and keeps CACHE receipt check read-only.
+                verifyConfigRebuildCompletion(f, pending, rebuilds, identityWrites, inTxCatalog);
+
+                // Now retire generation 2 under concurrent authWriteFence contention on cache_identity.
+                var pipeline = f.configuration.artifacts().get("flow").orElseThrow();
+                var targetScope = pending.request().targetScope();
+                var currentIntent = f.configuration.intents().load("flow").orElseThrow();
+                assertThat(f.configuration.intents().compareAndSet(targetScope, currentIntent.intentRevision(),
+                        new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(pipeline), false))).isTrue();
+                var deleteRequest = new PipelineRetirementRequest("delete-under-auth-contention", targetScope,
+                        CanonicalHash.of(pipeline), java.util.Optional.of(
+                                new PipelineRetirementRequest.CacheOriginal(receipt.claim(), receipt.checkpointEpoch())));
+                var deletePending = f.configuration.retirements().begin(deleteRequest);
+                var retirements = new MongoCachePipelineRetirements(observedCache, observedDb, f.business, ACTIVE);
+
+                // Read-only completed() before retire must never write cache_identity or run in-tx catalog calls.
+                identityWrites.set(0);
+                identityFailures.set(0);
+                inTxCatalog.set(0);
+                assertThat(retirements.completed(deletePending, f.node)).isEmpty();
+                assertCacheIdentityAndCatalogCounts(f, identityWrites, identityFailures, inTxCatalog, 0, fenceBeforePrepare + 1);
+
+                // Actual retire() acquires cache_identity atomically on first command without WriteConflict or in-tx catalog I/O.
+                injectAuthWrite.set(true);
+                long fenceBeforeRetire = cacheClaimAdmissionFence(f);
+                var deleteReceipt = retirements.retire(deletePending, f.node);
+                assertCacheIdentityAndCatalogCounts(f, identityWrites, identityFailures, inTxCatalog, 1, fenceBeforeRetire + 1);
+
+                // Post-retire completed() and requireCurrentReceipt() must never write cache_identity or run in-tx catalog calls.
+                identityWrites.set(0);
+                identityFailures.set(0);
+                inTxCatalog.set(0);
+                assertThat(retirements.completed(deletePending, f.node)).isPresent();
+                MongoCachePipelineRetirements.requireCurrentReceipt(deleteReceipt, f.node);
+                MongoCachePipelineRetirements.requireCurrentReceipt(deleteReceipt);
+                assertCacheIdentityAndCatalogCounts(f, identityWrites, identityFailures, inTxCatalog, 0, fenceBeforeRetire + 1);
+            }
+        });
+    }
+
+    private void assertCacheIdentityAndCatalogCounts(Fixture f, AtomicInteger identityWrites,
+            AtomicInteger identityFailures, AtomicInteger inTxCatalog, int expectedWrites, long expectedFence) {
+        assertThat(identityWrites).hasValue(expectedWrites);
+        assertThat(identityFailures).hasValue(0);
+        assertThat(inTxCatalog).hasValue(0);
+        assertThat(cacheClaimAdmissionFence(f)).isEqualTo(expectedFence);
+    }
+
+    private void verifyConfigRebuildCompletion(Fixture f, PipelineRebuildPreparation pending,
+            MongoCachePipelineRebuilds rebuilds, AtomicInteger identityWrites, AtomicInteger inTxCatalog) {
+        var configWrites = new AtomicInteger();
+        var configFailures = new AtomicInteger();
+        var configListener = new com.mongodb.event.CommandListener() {
+            @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                var name = event.getCommandName();
+                if ((name.equals("findAndModify") || name.equals("update"))
+                        && event.getCommand().getString(name).getValue().equals("configuration_version")
+                        && configWrites.incrementAndGet() == 1) {
+                    f.config.getCollection("configuration_version").updateOne(new Document("_id", "configuration"),
+                            new Document("$inc", new Document("alertWriteFence", 1L)));
+                }
+            }
+            @Override public void commandFailed(com.mongodb.event.CommandFailedEvent event) {
+                var name = event.getCommandName();
+                if (name.equals("findAndModify") || name.equals("update")) {
+                    configFailures.incrementAndGet();
+                }
+            }
+        };
+        try (var observedConfig = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                .applyConnectionString(new com.mongodb.ConnectionString(CONFIG.getReplicaSetUrl()))
+                .addCommandListener(configListener).build())) {
+            var configRebuilds = observedRebuilds(f, observedConfig);
+            var observedPending = configRebuilds.pending("flow", pending.request().inputs(),
+                    pending.request().dependencyHashes()).orElseThrow();
+            var observedReceipt = rebuilds.prepare(observedPending, f.node, TTL, AT);
+            long versionBefore = f.version();
+            var completedRebuild = configRebuilds.complete(observedReceipt);
+            assertThat(completedRebuild.scope()).isEqualTo(pending.request().targetScope());
+            assertThat(configRebuilds.complete(observedReceipt)).isEqualTo(completedRebuild);
+            assertThat(configWrites).hasValue(1);
+            assertThat(configFailures).hasValue(0);
+            assertThat(f.version()).isEqualTo(versionBefore + 1);
+            assertThat(identityWrites).hasValue(0);
+            assertThat(inTxCatalog).hasValue(0);
+        }
+    }
+
+    @Test void racingCacheRebuildAndRefusalRollBackProvisionalClaimAdmissionFence() {
+        withFixture(f -> {
+            var pending = f.pending(0);
+            long beforeSaturation = cacheClaimAdmissionFence(f);
+            SystemCollections.CACHE_IDENTITY.on(f.cache).updateOne(new Document("_id", "cluster"),
+                    new Document("$set", new Document("claimAdmissionFence", Long.MAX_VALUE - 1)));
+            assertCode(() -> f.rebuilds().prepare(pending, f.node, TTL, AT), IoError.CACHE_BUSINESS_FENCED);
+            assertThat(cacheClaimAdmissionFence(f)).isEqualTo(Long.MAX_VALUE - 1);
+            SystemCollections.CACHE_IDENTITY.on(f.cache).updateOne(new Document("_id", "cluster"),
+                    new Document("$set", new Document("claimAdmissionFence", beforeSaturation)));
+
+            var winner = new java.util.concurrent.atomic.AtomicReference<PipelineRebuildReceipt>();
+            var listener = new com.mongodb.event.CommandListener() {
+                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                    if (event.getCommandName().equals("findAndModify")
+                            && event.getCommand().getString("findAndModify").getValue().equals("cache_identity")
+                            && winner.get() == null) {
+                        winner.set(f.rebuilds().prepare(pending, f.node, TTL, AT));
+                    }
+                }
+            };
+            try (var observedCache = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(CACHE.getReplicaSetUrl()))
+                    .addCommandListener(listener).build())) {
+                var rebuilds = new MongoCachePipelineRebuilds(observedCache, observedCache.getDatabase(f.cache.getName()),
+                        f.business, ACTIVE, MongoRateHistoryStore.DEFAULT_RETENTION);
+                long before = cacheClaimAdmissionFence(f);
+                var replay = rebuilds.prepare(pending, f.node, TTL, AT);
+                assertThat(winner.get()).isNotNull();
+                assertThat(replay.claim()).isEqualTo(winner.get().claim());
+                assertThat(cacheClaimAdmissionFence(f)).isEqualTo(before + 1);
+            }
+        });
+    }
+
+    private static long cacheClaimAdmissionFence(Fixture f) {
+        return SystemCollections.CACHE_IDENTITY.on(f.cache).find(new Document("_id", "cluster")).first()
+                .getLong("claimAdmissionFence");
     }
 
     @Test void saturationAtBeginReservesBothOriginalMappingWrites() {

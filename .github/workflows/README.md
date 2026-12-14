@@ -42,6 +42,41 @@ tags and manual dispatch always retain full CI, including documentation-only
 commits. The routing fixtures run in the planner; workflow shape controls retain
 the full suite and required check names.
 
+## Editable Pipeline models
+
+The app PR/main integration shard runs `DraftModelSaveRefreshIT` against MongoDB.
+The source-swap case counts actual column derivations after saving a draft. The
+affected Filter must run once and the independent Filter must run zero times.
+The HTTP case compares the selected model ID with a Jet sample preview and
+counts database commands for saved, cold and warm queries. It exercises cursor
+continuation on a 130-table source. The Mongo integration shard checks calculation
+lease takeover and retention of current and pending snapshots. Track longer
+running latency trends in Nightly. The PR assertions cover operation counts.
+
+The JS parser and output-model unit tests cover field presence, nullability and
+the output of each emit or return. The draft HTTP case verifies how those fields
+reach a target selector. PR and main run `a-script-emits-two-distinct-rows`
+with the built-in file connector in both execution modes. It checks the two
+row images captured by successive emits and the final count after returning
+null. Nightly runs the MySQL and MongoDB example
+`a-script-reshapes-the-assembled-document` with the published connectors to
+verify the document rewritten by a child insert after Nest.
+
+## Target match fields
+
+PR and main run the unit cases for stopped target selection, key pairing,
+source retention and writer coverage. `NativeStoppedTerminalRecheckTest`
+changes the configuration revision, desired state, execution plan or checkpoint during
+comparison and verifies that the original stop can no longer authorize it.
+
+The full connector suite runs `a-filtered-order-matches-its-renamed-key` and
+`renamed-tables-choose-their-own-match-fields` in both execution modes.
+`ExplicitTargetKeyIT` also interrupts the preparation write on a local replica
+set. It checks that private windows, shared subscriptions and target receipts
+survive the failure, then retries the same selection and checks the queued
+changes. These cases require the published MySQL and MongoDB connectors.
+Managed Atlas checks use the controlled fixture in `RealMySqlToAtlasPipelineIT`.
+
 ## Hundred-table verification
 
 `AHundredTablesShareTheSinksWritersIT` runs in the default verification inventory.
@@ -88,6 +123,14 @@ suite workflows still support individual diagnostics, including `reactor-only`
 and an earlier pinned `source-sha` with a split policy. For older source revisions,
 use the original full scope of the legacy, manual-only `nightly-test.yml`.
 Nightly stores Actions artifacts; publication and registration belong to release.
+
+An automated CI follow-up supplies a canonical UUID in `automation-key`,
+`scope=both` and an exact default-branch `source-sha`. The request cannot also
+select a daily slot or generation. Both source artifacts retain the same
+`automation_key` and actual tested source. Its title includes `Auto <UUID>`
+so a dispatcher can reconcile a request whose response was lost. These batches
+run Basic and Feature and produce no performance handoff or batch messages.
+The report consumer also excludes this explicit purpose during fallback recovery.
 
 Release requires complete first-attempt Basic and Feature evidence for the same
 pinned commit and the default upstream connector-input mode. It reuses eligible
@@ -161,6 +204,32 @@ including `mongodb-atlas` and `aws-rds-mysql`. Connector production uses Maven
 set and witness admission must agree; adding unchecked files to a cache is not
 a replacement for building the selected artifacts. For a pinned-artifact
 comparison, choose the `release` connector input policy on a manual Nightly run.
+
+Feature Connector keeps ten workers. The planner reserves the declared default-fork
+classes and balances the remaining witnesses by measured duration, putting at least
+one published example on each reused-JVM worker. Test classes stay whole; published
+specifications run as one unit with both tiers. The duration file uses conservative
+observations from five Nightly batches, including observed lower bounds for truncated
+runs. Register each new witness in the duration file and review that its fixtures
+can run with the shared JVM and alongside other jobs. Use a measured timing or an
+explicit `null` for a reviewed witness awaiting timing. The planner budgets 180
+seconds for a provisional entry and rejects unregistered witnesses. Keep witnesses
+requiring the default-fork profile on the declared exception list.
+
+The Feature matrix includes setup and evidence in its 45-minute daily target and
+60-minute job cap. The planner adds a 210-second allowance to estimated test time
+and reports over-budget workers. Reaching the daily target emits a warning and
+lets tests continue. The job stops selected tests at minute 53 to retain available
+receipts and reports. Partial coverage still fails admission. A Basic + Feature batch caps its Reactor matrices
+at two workers per lane and its native CLI matrix at three. With ten Connector
+workers per lane, this leaves three concurrent jobs for the image and gate branches.
+
+For pre-merge diagnostics, manually dispatch Nightly Feature Test on a non-default
+branch with `connector-only=true` and the exact branch head. This mode uses
+upstream connector inputs and records partial evidence. It runs the Feature
+connector plan, workers and aggregate without entering the Cloud build, Reactor,
+CLI, distribution or full Feature gate. External live Atlas fixtures require
+the ordinary controlled workflow.
 
 External managed Atlas acceptance is temporarily deferred under
 [#702](https://github.com/tapstate/tapstate/issues/702). The exact four live classes
@@ -322,16 +391,20 @@ policy of that environment must allow the selected Tapstate ref.
 
 ## Maintenance releases
 
-Dispatch **Release** from `main`. Leave **Maintenance tag** empty for the latest
-release line and select the bump. To patch an older minor line of the current
-major, enter its latest published tag, starting at `v0.9.0`. For example, after
-`v0.10.0` ships, selecting `v0.9.1` releases `v0.9.2` from `maintenance/0.9`.
+Prepare the maintenance branch first. After the reviewed backports have landed
+and the required checks pass on the exact branch head, dispatch **Release** from
+`main` with **Maintenance tag** set to the latest published tag of that minor.
+The supported range starts at `v0.9.0` and includes the current minor of the
+current major. For example, with `v0.9.0` as Latest, selecting `v0.9.0` releases
+`v0.9.1` from `maintenance/0.9` and makes it Latest. If `v0.10.0` has shipped,
+a patch to `maintenance/0.9` preserves `v0.10.0` as Latest. A mainline release
+leaves **Maintenance tag** empty and selects the bump.
 
 - The release maintainer creates the Tapstate maintenance branch from the
   selected tag. Create the same branch in Web or Skills only when that
   repository has a reviewed backport. Use each repository's own matching tag
-  as its base. Release pins the branch head or the base tag in an unchanged
-  companion.
+  as its base. Review and merge the backports by PR. Release pins the branch
+  head or the base tag in an unchanged companion.
 - Before creating the maintenance branch, apply the lifecycle ruleset and the
   separate PR approval, code owner, required CI, and force-push ruleset. Use a
   required check that also runs on the exact maintenance-branch commit. If a
@@ -341,10 +414,17 @@ major, enter its latest published tag, starting at `v0.9.0`. For example, after
   maintenance CI triggers. In Tapstate that PR carries the protected maintenance
   trigger exception in the CI budget check, the installer selection guard, and
   removal of the legacy CI tag trigger.
-- Read the resolved references and SHAs in the Release summary before
-  approving. After all release tags and artifacts are verified, the release
-  maintainer can delete the maintenance branches. The next patch starts from
-  the newly published tags.
+- Keep the selected maintenance branch heads steady until Nightly validates
+  the pinned inputs. Read the resolved references and SHAs in the Release
+  summary before approving. After verifying the release tags and artifacts,
+  the maintainer can delete the maintenance branches. Use the newly published
+  tag as **Maintenance tag** for the next maintenance patch.
+- To resume same-minor patches from `main` after a maintenance release, include
+  the latest published tag of that minor in `main` during release closeout. Use
+  a reviewed PR and a merge that preserves the tag's ancestry. The version
+  write-back PR updates the pins. Once the tag is an ancestor of `main`, a
+  mainline `patch` counts up from it. For example, bringing `v0.9.2` into
+  `main` lets the next mainline patch use `v0.9.3`.
 
 ## Test placement
 
@@ -363,6 +443,16 @@ Record the test scope independently from placement. L0 is local logic or a
 static contract, L1 is one module, L2 is coordination, and L3 exercises the full
 product or a system recovery. Names and dependencies help locate the code.
 The assertion determines placement. Keep current `Test`, `IT`, and example names.
+
+PR and main run `NodeModelDerivationTest` for ordered key components, field
+origins and operator cardinality. `MapTransformTest` checks the runtime numeric
+values on direct rename and computation. The Nest tests compare inferred fields
+with the documents produced by flat embeds and rollups. The focused runs covered
+20 model cases, one numeric Map case, two flat rendering cases and 19 rollup
+cases, with zero skips. The packaged OP acceptance uses MySQL and MongoDB to
+compare Builder candidates, published columns, pinned start versions and rows
+after dropping or renaming part of a composite key. External connector and
+performance trend coverage stays in the Nightly lanes.
 
 For a review-only recommendation, put the inspected evidence in an array of
 objects in a JSON file and run:

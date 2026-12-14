@@ -155,6 +155,8 @@ class SourceApiTest {
                 assertThat(response).doesNotContain(SECRET);
             }
             assertThat(fetched.getHeaders().getETag()).isEqualTo(created.getHeaders().getETag());
+            assertThat(created.getHeaders().getCacheControl()).contains("no-store", "no-transform");
+            assertThat(fetched.getHeaders().getCacheControl()).contains("no-store", "no-transform");
         }
         JsonNode listed = JSON.readTree(request("reader").get().uri("/api/sources")
                 .retrieve().body(String.class));
@@ -435,6 +437,14 @@ class SourceApiTest {
                 .contains("version: tapstate/v1", "kind: source", "id: orders", "password: " + SECRET);
         assertThat(context.getBean(InMemoryArtifactStore.class).list()).isEmpty();
         assertThat(context.getBean(RecordingAuditStore.class).records).isEmpty();
+    }
+
+    @Test
+    void sourceDraftResponseRedactsYamlWhenStringified() {
+        var response = new SourceDraftController.Response("config: { password: " + SECRET + " }",
+                "Choose a read mode.");
+
+        assertThat(response.toString().contains(SECRET)).as("the draft response hides caller credentials").isFalse();
     }
 
     @Test

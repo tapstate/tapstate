@@ -1,5 +1,6 @@
 package io.tapstate.control.restapi;
 
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.spi.store.PipelineDraft;
 import tools.jackson.databind.ObjectMapper;
 
@@ -19,14 +20,14 @@ final class PipelineDraftJson {
     private PipelineDraftJson() {
     }
 
-    static PipelineDraft read(ObjectMapper json, Map<String, Object> body, String pathId, long defaultRevision,
+    static PipelineDraft read(ObjectMapper json, Map<?, ?> body, String pathId, long defaultRevision,
             String updatedBy) {
         String id = text(body.get("pipelineId"), "pipelineId");
         if (pathId != null && !pathId.equals(id)) {
             throw new IllegalArgumentException("pipelineId does not match the path");
         }
         int schemaVersion = schemaVersion(
-                body.getOrDefault("schemaVersion", PipelineDraft.CURRENT_SCHEMA_VERSION));
+                body.containsKey("schemaVersion") ? body.get("schemaVersion") : PipelineDraft.CURRENT_SCHEMA_VERSION);
         long revision = defaultRevision;
         String mode = text(body.get("mode"), "mode").toUpperCase(java.util.Locale.ROOT);
         Map<String, Object> graph = object(body.get("graph"));
@@ -66,7 +67,7 @@ final class PipelineDraftJson {
         result.put("description", draft.description());
         result.put("graph", draft.graph() == null ? null : json.convertValue(draft.graph(), Map.class));
         result.put("wizard", draft.wizard() == null ? null
-                : normalizeWizardForWire(json.convertValue(draft.wizard(), Map.class)));
+                : normalizeWizardForWire(json.convertValue(draft.wizard(), Map.class), draft.wizard().readMode()));
         result.put("baseArtifactHash", draft.baseArtifactHash());
         result.put("publishedDraftRevision", draft.publishedDraftRevision());
         result.put("publishedArtifactHash", draft.publishedArtifactHash());
@@ -78,6 +79,13 @@ final class PipelineDraftJson {
 
     private static Map<String, Object> normalizeWizardForModel(Map<String, Object> wizard) {
         Map<String, Object> normalized = new LinkedHashMap<>(wizard);
+        Object readMode = normalized.get("readMode");
+        if (readMode != null) {
+            if (!ReadMode.SNAPSHOT_ONLY.yaml().equals(readMode)) {
+                throw new IllegalArgumentException("wizard readMode only supports snapshot_only");
+            }
+            normalized.put("readMode", ReadMode.SNAPSHOT_ONLY.name());
+        }
         normalizeTransformMarkers(normalized, "transforms");
         Map<String, Object> root = object(wizard.get("root"));
         if (root != null) {
@@ -105,11 +113,25 @@ final class PipelineDraftJson {
                 if (shape instanceof String value) {
                     nextRelation.put("shape", value.toUpperCase(java.util.Locale.ROOT));
                 }
+                requireAlternativeMappings(nextRelation.get("orOn"));
                 nextEntry.put("relation", nextRelation);
             }
             return nextEntry;
         }).toList());
         return normalized;
+    }
+
+    private static void requireAlternativeMappings(Object value) {
+        if (value == null) return;
+        if (!(value instanceof List<?> alternatives)) {
+            throw new IllegalArgumentException("relation orOn must be a list of field mappings");
+        }
+        for (Object alternative : alternatives) {
+            if (!(alternative instanceof Map<?, ?> mapping) || mapping.values().stream()
+                    .anyMatch(field -> !(field instanceof String))) {
+                throw new IllegalArgumentException("relation orOn mappings must name parent fields as strings");
+            }
+        }
     }
 
     private static void normalizeTransformMarkers(Map<String, Object> owner, String key) {
@@ -142,9 +164,11 @@ final class PipelineDraftJson {
         return marker.isBlank() || EMPTY_MARKER.matcher(marker).matches() ? null : marker;
     }
 
-    /** The Wizard wire contract lowercases only the relation shape enum, never arbitrary user config. */
-    private static Map<String, Object> normalizeWizardForWire(Map<String, Object> wizard) {
+    /** Maps authored Wizard enums to their wire spelling. */
+    private static Map<String, Object> normalizeWizardForWire(Map<String, Object> wizard, ReadMode readMode) {
         Map<String, Object> normalized = new LinkedHashMap<>(wizard);
+        if (readMode == null) normalized.remove("readMode");
+        else normalized.put("readMode", readMode.yaml());
         Object relatedValue = normalized.get("related");
         if (!(relatedValue instanceof List<?> related)) {
             return normalized;
@@ -163,6 +187,9 @@ final class PipelineDraftJson {
                 Object shape = nextRelation.get("shape");
                 if (shape instanceof String value) {
                     nextRelation.put("shape", value.toLowerCase(java.util.Locale.ROOT));
+                }
+                if (nextRelation.get("orOn") == null) {
+                    nextRelation.remove("orOn");
                 }
                 nextEntry.put("relation", nextRelation);
             }

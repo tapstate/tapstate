@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from time import sleep
+from uuid import UUID
 from urllib.parse import urlencode
 
 import nightly_chain as chain
@@ -55,6 +57,12 @@ def publish(repo, name, value, sha):
     except subprocess.TimeoutExpired:
         pass
     saved = record(repo, name)
+    if name.startswith((f'{PERFORMANCE_CLAIMS}/', f'{PERFORMANCE_SETTLED}/', f'{PERFORMANCE_ALERTS}/')):
+        for delay in (1, 3, 6, 10):
+            if saved is not None:
+                break
+            sleep(delay)
+            saved = record(repo, name)
     if saved is None:
         raise ValueError(f'Cannot read back Nightly tag {name}')
     return saved
@@ -146,6 +154,20 @@ def recorded_slots(repo, namespace):
     refs = chain.api(repo, f'git/matching-refs/tags/{namespace}/')
     return {ref['ref'][len(prefix):] for ref in refs
             if ref['ref'].startswith(prefix) and DATE.fullmatch(ref['ref'][len(prefix):])}
+
+
+def validate_automation_inputs(inputs):
+    identity = inputs.get('automation-key')
+    if not identity:
+        return
+    try:
+        valid = str(UUID(identity)) == identity
+    except (ValueError, TypeError, AttributeError):
+        valid = False
+    if (not valid or inputs.get('scope') != 'both'
+            or not SHA.fullmatch(inputs.get('source-sha', ''))
+            or inputs.get('daily-slot') or inputs.get('generation')):
+        raise ValueError('Automated Nightly requires a canonical request UUID, both suites and an exact source only')
 
 
 def observed_default_source():
@@ -562,7 +584,9 @@ def main():
     repo = os.environ['GITHUB_REPOSITORY']
     run_id = int(os.environ['GITHUB_RUN_ID'])
     event = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
-    if sys.argv[1:] == ['performance']:
+    if sys.argv[1:] == ['validate-inputs']:
+        validate_automation_inputs(event.get('inputs') or {})
+    elif sys.argv[1:] == ['performance']:
         request_performance(repo, event['repository'], run_id, settle=False)
     elif sys.argv[1:] == ['admit']:
         if os.environ['GITHUB_RUN_ATTEMPT'] != '1' or not admit(repo, event['repository'], run_id, event['inputs']):

@@ -1,0 +1,14 @@
+# Each emit captures the row at that call. Returning null adds no third row.
+name: a-script-emits-two-distinct-rows
+setup:
+  connectors: [e2e_file]
+  apply: [src_file.tap.yml, tgt_file.tap.yml, pipeline.tap.yml]
+  discover: [src_file]
+pipeline: pipeline.tap.yml
+seed:
+  src_file.orders: { rows: 1 }
+steps:
+  - start
+  - await: { count: { tgt_file.orders: 2 } }
+  - assert: { doc: { tgt_file.orders: { where: { id: 101 }, expect: { seq: 11 } } } }
+  - assert: { doc: { tgt_file.orders: { where: { id: 102 }, expect: { seq: 22 } } } }

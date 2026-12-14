@@ -223,6 +223,55 @@ class PipelinePreviewServiceTest {
                 .hasMessageContaining("without a terminal event");
     }
 
+    @Test
+    void buildsAggregateStepContextsForGroupedAndGlobalAggregates() throws Exception {
+        SourceResource source = new SourceResource("source", null, "test", Map.of(), SourceMode.CDC,
+                null, null, null);
+        SourceResource target = new SourceResource("target", null, "test", Map.of(), SourceMode.CDC,
+                null, null, null);
+        Map<String, io.tapstate.core.model.RollupField> fields = new LinkedHashMap<>();
+        fields.put("order_count", io.tapstate.core.model.RollupField.of(
+                io.tapstate.core.model.RollupFunction.COUNT, Boolean.TRUE, null, null, null));
+        fields.put("revenue", io.tapstate.core.model.RollupField.of(
+                io.tapstate.core.model.RollupFunction.SUM, "$amount", null, null, 0));
+        Step grouped = Step.inline("by_region", FromClause.list(FromRef.literal("source.orders")),
+                new TransformBody.Aggregate(List.of("id"), null, Map.of("region", "$region"), fields), null);
+        Step global = Step.inline("totals", FromClause.list(FromRef.literal("source.orders")),
+                new TransformBody.Aggregate(List.of("id"), null, Map.of(), fields), null);
+        ServeBlock.Inline serve = new ServeBlock.Inline("serve", FromRef.literal("by_region"),
+                List.of(new SyncElement("sync_out", "target", WriteMode.UPSERT, null, null,
+                        io.tapstate.core.model.OnFullLoad.CLEAR)), null, null);
+        PipelineResource pipeline = new PipelineResource("pipeline", null,
+                List.of(SourceRef.spec("source", true)), List.of(grouped, global),
+                null, serve, null, null);
+        PipelinePreviewService service = new PipelinePreviewService(
+                candidateCompiler(List.of(source, target, pipeline)),
+                request -> stream(new AtomicInteger()), FIXED_CLOCK);
+
+        PipelinePreviewSession session = service.open("author", new PipelinePreviewCommand(
+                "pipeline", "sync_out", 5, null, List.of(new ArtifactDraft("candidate", "content"))));
+        session.next();
+        PipelinePreviewEvent compiled = session.next();
+        List<?> contexts = (List<?>) compiled.payload().get("contexts");
+
+        assertThat(contexts).anySatisfy(value -> {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> context = (Map<String, Object>) value;
+            assertThat(context)
+                    .containsEntry("id", "transform:by_region")
+                    .containsEntry("countEffect", "aggregate")
+                    .containsEntry("pointerPatterns", List.of("/region", "/order_count", "/revenue"));
+        }).anySatisfy(value -> {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> context = (Map<String, Object>) value;
+            assertThat(context)
+                    .containsEntry("id", "transform:totals")
+                    .containsEntry("countEffect", "aggregate")
+                    .containsEntry("pointerPatterns", List.of("/aggregate", "/order_count", "/revenue"));
+        });
+        session.cancel();
+    }
+
     private static Fixture fixture() {
         SourceResource source = new SourceResource("source", null, "test", Map.of(), SourceMode.CDC,
                 null, null, null);

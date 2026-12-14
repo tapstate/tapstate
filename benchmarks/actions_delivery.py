@@ -51,9 +51,9 @@ def make_result(repository, run, source, report, now):
     health = {"status": "reported" if report is not None else "report-missing",
               "report": report, "performance": run, "due_at": f"{source['date']}T01:06:00+08:00",
               "observed_at": now.isoformat()}
-    active, _ = notifications.signals(health)
+    active, _ = notifications.signals(health, include_legacy_gaps=True)
     details = f"https://github.com/{repository}/actions/runs/{run['id']}/attempts/1"
-    return {"card": notifications.card(health, list(active.values()), details) if active else None}
+    return {"card": notifications.card(health, list(active.values()), details)}
 
 
 def snapshot(repository, repo_meta, run_id, report_path, now):

@@ -65,6 +65,10 @@ highest="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' | sed 's/^v//' | sort -V | tai
 
 if [ "$version" = "$highest" ] || git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
     echo "v$version already exists - a version is spent once it is tagged" >&2
+    if [ "$bump" = patch ] && [[ "$highest" == "$major.$minor."* ]] &&
+        ! git merge-base --is-ancestor "refs/tags/v$version" "$ref"; then
+        echo "Use maintenance-tag with the latest published tag for $major.$minor, or preserve that tag's ancestry through a reviewed merge before retrying from main." >&2
+    fi
     exit 1
 fi
 

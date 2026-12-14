@@ -21,6 +21,11 @@ public interface DirectChannelStore {
     List<DirectBatch> pending(DirectChannelContext context,long epoch);
     OptionalLong beginCapture(DirectChannelContext context,long expectedRevision,long expectedEpoch,
                              WorkloadClaimFence originalCapture,WorkloadClaimFence originalPipeline);
+    /** Publish all successor windows and their original resume anchors in one transaction. */
+    default void beginRetainedCaptures(Map<String, DirectChannelProgress> stopped,
+            Map<String, WorkloadClaimFence> captures, WorkloadClaimFence pipeline, SinkPreparationStore.MatchFieldChange change) {
+        throw new io.tapstate.core.common.TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+    }
     default boolean confirmAnchor(DirectChannelContext context,long epoch,String sourcePosition,
                           WorkloadClaimFence originalCapture,WorkloadClaimFence originalPipeline) {
         return confirmAnchor(context,epoch,sourcePosition,null,originalCapture,originalPipeline);

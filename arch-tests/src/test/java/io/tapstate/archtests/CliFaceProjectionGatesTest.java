@@ -88,7 +88,7 @@ class CliFaceProjectionGatesTest {
             "pipeline.get", "pipeline.list", "pipeline.layout.get", "pipeline.layout.update", "pipeline.create", "pipeline.update",
             "pipeline.catalog",
             "pipeline-draft.list", "pipeline-draft.get", "pipeline-draft.create", "pipeline-draft.replace",
-            "pipeline-draft.delete", "pipeline-draft.preview", "pipeline-draft.publish", "pipeline-draft.rebase",
+            "pipeline-draft.delete", "pipeline-draft.preview", "pipeline-draft.node-models", "pipeline-draft.publish", "pipeline-draft.rebase",
             "pipeline.preview",
             "sample-source.list", "sample-source.install", "state-store.connect", "view.list",
             "user.create", "user.passwd", "user.list");

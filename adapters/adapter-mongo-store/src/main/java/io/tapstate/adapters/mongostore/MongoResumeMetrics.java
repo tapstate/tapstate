@@ -13,6 +13,12 @@ import org.bson.codecs.DocumentCodec;
 
 final class MongoResumeMetrics {
     private static final String FIELD = "resumeMetrics";
+
+    static void keepOnlyRevision(Document current, Document values, long revision) {
+        if (current.get(FIELD) == null || unavailableRevision(current) == revision) return;
+        var binding = read(current).applied();
+        if (binding == null || binding.revision() != revision) values.append(FIELD, null);
+    }
     private static final String UNKNOWN = "unavailableRevision";
     private static final int LIMIT = 1024 * 1024;
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(MongoResumeMetrics.class);

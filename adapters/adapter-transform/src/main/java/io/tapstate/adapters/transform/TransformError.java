@@ -82,7 +82,9 @@ public enum TransformError implements TapstateErrorCode {
      * saying it is the only reason anyone finds out. {@code key} is the shared key value as the
      * comparison sees it, which is what makes the offending row findable at the source.
      */
-    UNWIND_ROWS_SHARE_A_KEY(TransformErrorDefinitions.UNWIND_ROWS_SHARE_A_KEY);
+    UNWIND_ROWS_SHARE_A_KEY(TransformErrorDefinitions.UNWIND_ROWS_SHARE_A_KEY),
+
+    ROW_EXPANSION_LIMIT(TransformErrorDefinitions.ROW_EXPANSION_LIMIT);
 
     private final ProductErrorDefinition definition;
 

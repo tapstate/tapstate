@@ -55,6 +55,7 @@ class ObservedMongoConnectorJarTest {
                 "io/tapstate/e2e/mongowitness/LatencyWitness.class",
                 "io/tapstate/e2e/mongowitness/LatencyWitness$1.class",
                 "io/tapstate/e2e/mongowitness/LatencyWitness$Confirmation.class",
+                "io/tapstate/e2e/mongowitness/RelationalSnapshotContents.class",
                 "observed-mongo-spec.json", "mongo-write-witness-path.txt");
         assertThat(entries.get("observed-mongo-spec.json")).containsExactly(spec);
         assertThat(new String(entries.get("mongo-write-witness-path.txt"), StandardCharsets.UTF_8))

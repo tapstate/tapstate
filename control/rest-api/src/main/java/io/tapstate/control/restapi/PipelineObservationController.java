@@ -11,6 +11,7 @@ import io.tapstate.messages.MessageCatalog;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.Optional;
@@ -76,8 +77,10 @@ class PipelineObservationController {
 
     @Verb("pipeline.snapshot")
     @GetMapping("/pipelines/{id}/snapshot")
-    PipelineSnapshotResponse snapshot(@PathVariable("id") String id) {
-        PipelineSnapshot snapshot = observations.snapshot(id);
-        return PipelineSnapshotResponse.of(snapshot);
+    PipelineSnapshotResponse snapshot(@PathVariable("id") String id,
+            @RequestParam(name = "view", required = false) String view) {
+        boolean current = "current".equals(view);
+        PipelineSnapshot snapshot = current ? observations.snapshot(id) : observations.publishedSnapshot(id);
+        return PipelineSnapshotResponse.of(snapshot, current);
     }
 }

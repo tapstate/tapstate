@@ -52,6 +52,6 @@ class PipelineViewController {
     @GetMapping("/pipelines/{id}")
     ResponseEntity<PipelineView> get(@PathVariable("id") String id) {
         PipelineView view = pipelines.get(id);
-        return ResponseEntity.ok().eTag(view.contentHash()).body(view);
+        return ConditionalHttpHeaders.ok(view.contentHash(), view);
     }
 }

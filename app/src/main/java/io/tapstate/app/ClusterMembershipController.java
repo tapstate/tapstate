@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -30,6 +31,7 @@ final class ClusterMembershipController implements AutoCloseable {
     private final HazelcastInstance member;
     private final ClusterMembershipStore store;
     private final ClusterMembershipGate gate;
+    private final Duration observationTtl;
     private final ScheduledExecutorService reconciler;
     private final AtomicBoolean closed = new AtomicBoolean();
 
@@ -43,7 +45,7 @@ final class ClusterMembershipController implements AutoCloseable {
         this.member = Objects.requireNonNull(member, "member");
         this.store = Objects.requireNonNull(store, "store");
         this.gate = Objects.requireNonNull(gate, "gate");
-        Objects.requireNonNull(interval, "interval");
+        this.observationTtl = Objects.requireNonNull(interval, "interval").multipliedBy(3);
         this.reconciler = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "tapstate-cluster-membership-reconciler");
             thread.setDaemon(true);
@@ -58,6 +60,7 @@ final class ClusterMembershipController implements AutoCloseable {
         this.store = null;
         this.gate = null;
         this.reconciler = null;
+        this.observationTtl = null;
         this.closed.set(true);
     }
 
@@ -70,11 +73,14 @@ final class ClusterMembershipController implements AutoCloseable {
             return;
         }
         try {
-            Set<String> visible = ClusterMembershipGate.nodeIds(member.getCluster().getMembers());
+            var sample = member.getCluster().getMembers();
+            gate.requireCompatibleProfile(sample);
+            Set<String> visible = ClusterMembershipGate.nodeIds(sample);
             Optional<ClusterMembership> stored = store.read(clusterId);
             if (stored.isEmpty()) {
                 if (gate.canCommit(visible)) {
                     gate.install(store.createIfAbsent(clusterId, visible));
+                    publish(sample);
                 } else {
                     gate.failClosed();
                 }
@@ -90,10 +96,46 @@ final class ClusterMembershipController implements AutoCloseable {
             } else {
                 gate.canCommit(visible);
             }
+            publish(sample);
         } catch (RuntimeException unavailable) {
             gate.failClosed();
             LOG.warn("Could not refresh committed cluster membership; business work remains fail-closed", unavailable);
         }
+    }
+
+    private void publish(java.util.Collection<com.hazelcast.cluster.Member> sample) {
+        if (sample.stream().noneMatch(peer -> peer.getAttribute(ClusterMembershipGate.PROFILE_HASH_ATTRIBUTE) != null)) return;
+        var members = nativeMembers(sample);
+        var local = member.getCluster().getLocalMember().getUuid().toString();
+        if (members.stream().filter(peer -> peer.uuid().equals(local)).count() != 1
+                || members.stream().map(ClusterMembershipStore.NativeMember::uuid).distinct().count() != members.size()
+                || members.stream().map(ClusterMembershipStore.NativeMember::address).distinct().count() != members.size())
+            throw new io.tapstate.core.common.TapstateException(BootError.CLUSTER_PROFILE_INVALID, java.util.Map.of(), null);
+        try {
+            store.publishNativeView(gate.committed(), members, observationTtl);
+        } catch (RuntimeException unavailable) {
+            LOG.debug("Could not publish this member's complete native observation", unavailable);
+        }
+    }
+
+    static List<ClusterMembershipStore.NativeMember> nativeMembers(java.util.Collection<com.hazelcast.cluster.Member> sample) {
+        return sample.stream().map(peer -> new ClusterMembershipStore.NativeMember(
+                peer.getAttribute(ClusterMembershipGate.NODE_ID_ATTRIBUTE),
+                peer.getAttribute(ClusterMembershipGate.BOOT_ID_ATTRIBUTE), peer.getUuid().toString(),
+                peer.getAddress().toString(), peer.getAttribute(ClusterMembershipGate.CONTROL_URL_ATTRIBUTE))).toList();
+    }
+
+    static boolean sameCohort(HazelcastInstance member, ClusterMembershipGate gate,
+            List<ClusterMembershipStore.NativeMember> original) {
+        var sample = member.getCluster().getMembers();
+        gate.requireCompatibleProfile(sample);
+        return original.size() == sample.size() && !original.isEmpty()
+                && cohortIds(original).equals(cohortIds(nativeMembers(sample)));
+    }
+
+    private static Set<List<String>> cohortIds(List<ClusterMembershipStore.NativeMember> members) {
+        return members.stream().map(member -> List.of(member.nodeId(), member.bootId(), member.uuid()))
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
 
     /**

@@ -72,7 +72,35 @@ public interface ArtifactStore {
     default ReadableInventory readableInventory(String kind, String id) {
         var resource = get(id).filter(value -> kind.equals(value.kind()));
         return new ReadableInventory(resource.stream().toList(), Optional.empty(),
-                "source".equals(kind) && resource.isPresent() ? managedDefaultSourceId() : Optional.empty());
+                "source".equals(kind) && resource.isPresent() ? managedDefaultSourceId() : Optional.empty(),
+                resource.filter(value -> id.equals(value.id())).isPresent() ? Set.of(id) : Set.of());
+    }
+
+    /** Typed batch point read with the same display facts as {@link #readableInventory(String, String)}. */
+    default ReadableInventory readableInventory(String kind, Set<String> ids) {
+        Objects.requireNonNull(kind, "kind");
+        Objects.requireNonNull(ids, "ids");
+        if (ids.isEmpty()) return new ReadableInventory(List.of(), Optional.empty());
+        var resources = new ArrayList<Resource>();
+        var exactLookupIds = new java.util.HashSet<String>();
+        Optional<String> managed = Optional.empty();
+        for (String id : ids) {
+            var single = readableInventory(kind, id);
+            resources.addAll(single.resources());
+            exactLookupIds.addAll(single.exactLookupIds());
+            if (managed.isEmpty() && single.managedDefaultSourceId().isPresent()) {
+                managed = single.managedDefaultSourceId();
+            }
+        }
+        return new ReadableInventory(resources, Optional.empty(), managed, exactLookupIds);
+    }
+
+    /**
+     * Typed batch point read that may skip cross-kind untyped-lookup proofs when the caller only
+     * consumes typed summaries and will not reuse the result for untyped {@link #get(String)} hits.
+     */
+    default ReadableInventory readableInventory(String kind, Set<String> ids, boolean verifyUntypedLookup) {
+        return readableInventory(kind, ids);
     }
 
     /** Typed daily inventory; persistent adapters can select one physical collection directly. */
@@ -220,6 +248,13 @@ public interface ArtifactStore {
 
     /** Returns the stored resource for the id, or empty if none is stored. */
     Optional<Resource> get(String id);
+
+    /** Resolve only named dependencies. Keys are the requested lookup IDs, including supported aliases. */
+    default Map<String, Resource> getAll(Set<String> ids) {
+        var found = new java.util.LinkedHashMap<String, Resource>();
+        for (String id : ids) get(id).ifPresent(resource -> found.put(id, resource));
+        return Map.copyOf(found);
+    }
 
     /**
      * Captures the Source and its original lifetime/binding atomically. Empty means no Source exists;

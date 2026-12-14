@@ -22,7 +22,9 @@ final class StateWaveSize {
     }
 
     static byte[] encode(Serializable value) {
-        var bytes = new ByteArrayOutputStream();
+        // Even an empty root carries roughly 1 KiB of state. Avoid growing and copying
+        // the buffer repeatedly on each write, without retaining it across processor calls.
+        var bytes = new ByteArrayOutputStream(value instanceof RootAssembly ? 3072 : 32);
         write(value, bytes);
         return bytes.toByteArray();
     }

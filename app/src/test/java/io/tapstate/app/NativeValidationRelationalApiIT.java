@@ -43,7 +43,8 @@ class NativeValidationRelationalApiIT {
     void mysqlCustomerBalanceCanBeValidatedAfterCopyToAtlas() throws Exception {
         String table = "bmsql_customer";
         String ddl = "CREATE TABLE bmsql_customer (c_w_id INT NOT NULL, c_d_id INT NOT NULL, "
-                + "c_id INT NOT NULL, c_balance DECIMAL(12,2) NOT NULL, PRIMARY KEY (c_w_id,c_d_id,c_id))";
+                + "c_id INT NOT NULL, c_balance DECIMAL(12,2) NOT NULL, c_no BIGINT NOT NULL, "
+                + "PRIMARY KEY (c_w_id,c_d_id,c_id), UNIQUE KEY business_key (c_w_id,c_no))";
         var seeds = Files.createDirectory(work.resolve("seeds"));
         for (var connector : List.of("mysql", "mongodb-atlas")) {
             Files.copy(artifact(connector), seeds.resolve(connector + "-connector.jar"));
@@ -55,7 +56,7 @@ class NativeValidationRelationalApiIT {
                 .withStartupTimeout(Duration.ofSeconds(75))) {
             mysql.start();
             var seed = mysql.execInContainer("mysql", "--protocol=TCP", "--host=127.0.0.1", "--user=root",
-                    "--password=" + PASSWORD, DB, "-e", ddl + "; INSERT INTO bmsql_customer VALUES (1,1,1,-10.00)");
+                    "--password=" + PASSWORD, DB, "-e", ddl + "; INSERT INTO bmsql_customer VALUES (1,1,1,-10.00,41),(1,1,2,-10.00,42)");
             assertThat(seed.getExitCode()).as(seed.getStderr()).isZero();
             var inputSettings = Map.<String, Object>of("host", mysql.getHost(), "port", mysql.getMappedPort(3306),
                     "database", DB, "username", "root", "password", PASSWORD, "timezone", "+00:00",
@@ -103,7 +104,7 @@ class NativeValidationRelationalApiIT {
                             .retrieve().toBodilessEntity();
                     try {
                         org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
-                                assertThat(collection.find().first()).isNotNull().containsKey("c_balance"));
+                                assertThat(collection.countDocuments(new Document("c_balance", new Document("$exists", true)))).isEqualTo(2));
                     } catch (org.awaitility.core.ConditionTimeoutException timedOut) {
                         throw new AssertionError("Copy did not write the customer row. Pipeline status: "
                                 + get(http, read, "/api/pipelines/balance_flow/status"), timedOut);
@@ -170,12 +171,71 @@ class NativeValidationRelationalApiIT {
                             assertBalanceSample(reportField(sample, "target"), new BigDecimal("-11.00"));
                         });
                     });
+                    assertThat(collection.updateOne(new Document("c_id", 1), new Document("$set",
+                            new Document("c_balance", new Decimal128(new BigDecimal("-10.00"))))).getModifiedCount()).isOne();
+                    verifyStoppedKeyCorrespondence(http, write, read, collection, input);
                 } finally {
                     for (String database : List.of(storage.configurationDatabase(), storage.cacheDatabase(), storage.masterDatabase())) {
                         raw.getDatabase(database).drop();
                     }
                 }
             }
+        }
+    }
+
+    // Reuse the copied table and real validation readers. The old and proposed keys share c_w_id.
+    private static void verifyStoppedKeyCorrespondence(RestClient http, String write, String read,
+            com.mongodb.client.MongoCollection<Document> collection, Map<String, Object> selection) {
+        http.post().uri("/api/pipelines/balance_flow:stop").header("Authorization", "Bearer " + write)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("purgeState", false)).retrieve().toBodilessEntity();
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(35)).untilAsserted(() -> {
+            var status = get(http, read, "/api/pipelines/balance_flow/status");
+            assertThat(status.getOrDefault("observedState", status.get("state"))).isEqualTo("STOPPED");
+        });
+        assertThat(collection.listIndexes().into(new ArrayList<>())).anySatisfy(index -> {
+            assertThat(index.get("key")).isEqualTo(new Document("c_w_id", 1).append("c_no", 1));
+            assertThat(index.get("unique")).isEqualTo(true);
+        });
+        var first = collection.find(new Document("c_id", 1)).first().get("_id");
+        var second = collection.find(new Document("c_id", 2)).first().get("_id");
+        assignNumbers(collection, 42, 41);
+        assertThat(collection.find(new Document("c_no", 41)).first().get("_id")).isEqualTo(second);
+        assertThat(collection.find(new Document("c_no", 42)).first().get("_id")).isEqualTo(first);
+
+        var input = new LinkedHashMap<>(selection);
+        input.put("taskId", "correspondence");
+        input.put("method", "UNIQUE_KEY");
+        var fields = List.of("c_w_id", "c_d_id", "c_id", "c_no").stream()
+                .map(field -> Map.of("source", field, "target", field)).toList();
+        input.put("confirmations", Map.of("customer", Map.of("id", UUID.randomUUID().toString(), "fields", fields)));
+        var evaluated = post(http, write, "evaluate", input);
+        var saved = post(http, write, "save", Map.of("input", input, "fingerprint", evaluated.get("fingerprint"),
+                "commandId", UUID.randomUUID().toString(), "historyLimit", 10, "scheduleEnabled", false));
+        assertThat(saved).containsEntry("outcome", "APPLIED");
+        var operation = new LinkedHashMap<String, Object>(Map.of("context", evaluated.get("context"),
+                "pipeline", "balance_flow", "task", "correspondence", "taskGeneration", saved.get("taskGeneration"),
+                "revision", "1", "sequence", "1", "command", UUID.randomUUID().toString()));
+        // Both sets of keys are unchanged. Two expected pairs are missing and two unexpected pairs exist.
+        var swapped = run(http, write, read, operation);
+        assertThat((List<?>) swapped.get("tableFailures")).isEmpty();
+        assertThat(swapped).containsEntry("result", "COMPLETE_WITH_OBSERVATIONS").containsEntry("rootCount", "4");
+
+        assignNumbers(collection, 41, 42);
+        collection.updateMany(new Document(), new Document("$set", new Document("target_only", "retained")));
+        operation.put("sequence", "2");
+        operation.put("command", UUID.randomUUID().toString());
+        assertThat(run(http, write, read, operation))
+                .containsEntry("result", "COMPLETE_NO_ISSUES_OBSERVED").containsEntry("rootCount", "0");
+        assertThat(collection.countDocuments(new Document("target_only", "retained"))).isEqualTo(2);
+        assertThat(collection.find(new Document("c_no", 41)).first().get("_id")).isEqualTo(first);
+        assertThat(collection.find(new Document("c_no", 42)).first().get("_id")).isEqualTo(second);
+    }
+
+    private static void assignNumbers(com.mongodb.client.MongoCollection<Document> collection, long first, long second) {
+        // Use a spare value to keep the unique index active throughout the swap.
+        for (var change : List.of(List.of(1L, 43L), List.of(2L, second), List.of(1L, first))) {
+            assertThat(collection.updateOne(new Document("c_id", change.getFirst()),
+                    new Document("$set", new Document("c_no", change.getLast()))).getModifiedCount()).isOne();
         }
     }
 

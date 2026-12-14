@@ -46,6 +46,9 @@ public final class ValidationErrorDefinitions {
     public static final ProductErrorDefinition CODEC_VALUE_UNAVAILABLE =
             DEFINITIONS.define(19, Severity.ERROR, Set.of("connector", "field"));
 
+    public static final ProductErrorDefinition UNEXPECTED_FAILURE =
+            DEFINITIONS.define(20, Severity.ERROR, Set.of());
+
     private ValidationErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

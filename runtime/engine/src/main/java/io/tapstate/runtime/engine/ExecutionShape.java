@@ -23,7 +23,8 @@ import java.util.Objects;
  * property of the stream at that point in the graph, not of the node.
  *
  * <p>{@code sinkTargets} names, for each sink that runs wider than one processor, the target table and key of
- * every stream reaching it. A sink routes by where a row lands rather than by the stream it came in on, which
+ * every stream reaching it. A single-writer sink also retains the streams with explicit match fields for
+ * input validation. A sink routes by where a row lands rather than by the stream it came in on, which
  * is what lets two streams written into one target table keep a key's changes on one writer.
  *
  * <p>A node this shape says nothing about runs the way every node ran before shapes existed: one processor

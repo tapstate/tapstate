@@ -210,4 +210,22 @@ class FactsBecomeMetricDataTest {
         });
     }
 
+    @Test void cacheLatencyKeepsItsOwnGaugeAndClearsOnPublisherDeparture() {
+        var now = java.time.Instant.parse("2026-12-05T00:00:00Z");
+        var producer = new FactsMetricProducer(now);
+        var latency = io.tapstate.core.lifecycle.MetricFact.single("tapstate.cache.rtt.p50",
+                io.tapstate.core.lifecycle.MetricType.GAUGE, "ns",
+                io.tapstate.core.lifecycle.MetricPoint.reading(java.util.Map.of(), now, 26_000_000L));
+        producer.offerCacheRtt(now, List.of(latency));
+        producer.offerRuntime(now, List.of());
+        assertThat(producer.produce(Resource.empty())).singleElement().satisfies(metric -> {
+            assertThat(metric.getName()).isEqualTo("tapstate.cache.rtt.p50");
+            assertThat(metric.getUnit()).isEqualTo("ns");
+            assertThat(metric.getLongGaugeData().getPoints()).singleElement().satisfies(point ->
+                    assertThat(point.getValue()).isEqualTo(26_000_000L));
+        });
+        producer.offerCacheRtt(now, List.of());
+        assertThat(producer.produce(Resource.empty())).isEmpty();
+    }
+
 }

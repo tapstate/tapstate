@@ -96,6 +96,96 @@ class ANestedDocumentReachesTheSinkWithTheRootsModelTest {
     }
 
     @Test
+    void editModelCarriesOnlyTheRootIdentityThroughAMapAfterNest() {
+        String definition = PARSED_PIPELINE.replace("serve:\n  from: order_doc\n", """
+                  - id: project
+                    type: map
+                    from: order_doc
+                    fields: { order_no: $id, lines: $items }
+                serve:
+                  from: project
+                """);
+        var store = parsedStore(definition);
+        var pipeline = (PipelineResource) store.artifacts().get(PIPELINE).orElseThrow();
+        var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+        var source = new StoreBackedDagSource(store, capturing(new AtomicReference<>())).forDraftModels(inputs);
+        var branch = new io.tapstate.control.core.PipelineDraftCompiler.ModelBranch(pipeline, List.of(FromRef.literal("project")), null);
+        var output = source.draftModelOutputs("target", branch, inputs, null).getFirst();
+        assertThat(output.diagnostic()).isNull();
+        var model = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(output.deriveJson().get());
+        var candidates = (List<?>) model.get("candidateKeys");
+        assertThat(candidates).hasSize(1);
+        var candidate = (Map<?, ?>) candidates.getFirst();
+        assertThat(candidate.get("source")).isEqualTo(PARENT_SOURCE);
+        assertThat(candidate.get("outputNames")).isEqualTo(List.of(List.of("order_no")));
+        assertThat((List<?>) model.get("fields")).anySatisfy(item -> {
+            var field = (Map<?, ?>) item;
+            assertThat(field.get("name")).isEqualTo("lines");
+            assertThat(field.get("inferredType")).isEqualTo("ARRAY");
+        });
+        var fields = (Map<?, ?>) model.get("fieldEvidence");
+        assertThat(((Map<?, ?>) fields.get("lines")).get("type")).isEqualTo("ARRAY");
+    }
+
+    @Test
+    void mapOverwritingNestRootPrimaryKeyWithEmbeddedFieldReconcilesRenderedFieldsAndIndexes() {
+        String definition = PARSED_PIPELINE.replace("serve:\n  from: order_doc\n", """
+                  - id: project
+                    type: map
+                    from: order_doc
+                    fields: { id: $items }
+                serve:
+                  from: project
+                """);
+        var store = parsedStore(definition);
+        var pipeline = (PipelineResource) store.artifacts().get(PIPELINE).orElseThrow();
+        var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+        var source = new StoreBackedDagSource(store, capturing(new AtomicReference<>())).forDraftModels(inputs);
+        var branch = new io.tapstate.control.core.PipelineDraftCompiler.ModelBranch(pipeline, List.of(FromRef.literal("project")), null);
+        var output = source.draftModelOutputs("target", branch, inputs, null).getFirst();
+        assertThat(output.diagnostic()).isNull();
+        var model = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(output.deriveJson().get());
+        assertThat((List<?>) model.get("candidateKeys")).isEmpty();
+        assertThat((List<?>) model.get("indexes")).isEmpty();
+        var fieldEvidence = (Map<?, ?>) model.get("fieldEvidence");
+        assertThat(((Map<?, ?>) fieldEvidence.get("id")).get("type")).isEqualTo("ARRAY");
+        var renderedFields = ((List<?>) model.get("fields")).stream().map(Map.class::cast).toList();
+        assertThat(renderedFields).filteredOn(field -> "id".equals(field.get("name"))).singleElement().satisfies(id -> {
+            assertThat(id.get("inferredType")).isEqualTo("ARRAY");
+            assertThat(id.get("primaryKey")).isEqualTo(false);
+        });
+    }
+
+    @Test
+    void nestArrayEmbedOverwritingRootPrimaryKeyDropsStaleRootIndexAndPreservesUnaffectedIndexes() {
+        String definition = PARSED_PIPELINE.replace("path: items,", "path: id,");
+        var store = parsedStore(definition, List.of(), List.of(
+                new DiscoveredSourceModel(PARENT_SOURCE, "mysql", 0L, new SourceModel(List.of(
+                        new SourceTable(PARENT_TABLE, List.of(
+                                new SourceField("id", "bigint", TapstateType.INT64),
+                                new SourceField("email", "varchar", TapstateType.STRING),
+                                new SourceField("name", "varchar", TapstateType.STRING)),
+                                List.of("id"), List.of(
+                                        new io.tapstate.spi.store.SourceIndex("uq_email", List.of("email"), true),
+                                        new io.tapstate.spi.store.SourceIndex("idx_id_email", List.of("id", "email"), false))))))));
+        var pipeline = (PipelineResource) store.artifacts().get(PIPELINE).orElseThrow();
+        var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
+        var source = new StoreBackedDagSource(store, capturing(new AtomicReference<>())).forDraftModels(inputs);
+        var branch = new io.tapstate.control.core.PipelineDraftCompiler.ModelBranch(pipeline, List.of(FromRef.literal(STEP)), null);
+        var output = source.draftModelOutputs("target", branch, inputs, null).getFirst();
+        assertThat(output.diagnostic()).isNull();
+        var model = (Map<?, ?>) io.tapstate.core.common.JsonReader.parse(output.deriveJson().get());
+        assertThat((List<?>) model.get("candidateKeys")).isEmpty();
+        var renderedFields = ((List<?>) model.get("fields")).stream().map(Map.class::cast).toList();
+        assertThat(renderedFields).filteredOn(field -> "id".equals(field.get("name"))).singleElement().satisfies(id -> {
+            assertThat(id.get("inferredType")).isEqualTo("ARRAY");
+            assertThat(id.get("primaryKey")).isEqualTo(false);
+        });
+        var indexes = ((List<?>) model.get("indexes")).stream().map(Map.class::cast).toList();
+        assertThat(indexes).extracting(index -> index.get("fields")).containsExactly(List.of("email"));
+    }
+
+    @Test
     void aMapAfterNestPublishesItsProjectedFieldsTypesAndKeyToTheSyncTarget() {
         String pipeline = PARSED_PIPELINE.replace("serve:\n  from: order_doc\n", """
                   - id: project

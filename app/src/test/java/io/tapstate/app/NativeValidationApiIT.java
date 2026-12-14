@@ -37,11 +37,14 @@ class NativeValidationApiIT {
 
     private void verify(boolean countOnly) throws Exception {
         var storage=NativeAppStorage.createOnPremWithAdmin(MONGO,"validation_http","admin","validation-password");
+        var configuration = new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
         try(var schema=io.tapstate.adapters.mongostore.MongoConfigurationDomain.prepareValidationSchema(
-                new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(),null,Duration.ofSeconds(5)),storage.clusterId(),UUID.randomUUID());
+                configuration,storage.clusterId(),UUID.randomUUID());
                 var cache=io.tapstate.adapters.mongostore.MongoCacheDomain.connect(new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,storage.cacheUri(),storage.cacheDatabase(),null),Duration.ofSeconds(5),"validation-http-fixture")){
             schema.prepareCache(cache);while(!schema.advance(20).ready()){}
         }
+        assertThat(io.tapstate.adapters.mongostore.MongoConfigurationDomain.prepareValidationAlerts(configuration,
+                storage.clusterId(), "fixture-installation", StorageBinding.Mode.OP, UUID.randomUUID()).ready()).isTrue();
         var sourceDb="http_source_"+UUID.randomUUID().toString().replace("-","");var targetDb="http_target_"+UUID.randomUUID().toString().replace("-","");
         try(var observer=MongoClients.create(storage.configurationUri())){
             try(var app=new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated()).run(

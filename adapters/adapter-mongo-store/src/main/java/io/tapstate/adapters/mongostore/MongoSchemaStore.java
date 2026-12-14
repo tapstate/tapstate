@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -97,7 +98,14 @@ public final class MongoSchemaStore implements SchemaStore {
 
     private final MongoCollection<Document> collection;
 
+    private final ModelWatchTiming watchTiming;
+
     public MongoSchemaStore(MongoCollection<Document> collection) {
+        this(collection, ModelWatchTiming.DEFAULT);
+    }
+
+    MongoSchemaStore(MongoCollection<Document> collection, ModelWatchTiming watchTiming) {
+        this.watchTiming = watchTiming;
         this.collection = Objects.requireNonNull(collection, "collection");
     }
 
@@ -111,6 +119,10 @@ public final class MongoSchemaStore implements SchemaStore {
      * separator characters cannot collide in document keys.
      */
     private static final char SEPARATOR = '.';
+
+    @Override public PublicationFeed watchPublications() {
+        return new MongoSchemaPublicationFeed(collection, null, watchTiming);
+    }
 
     @Override
     public void save(DiscoveredSourceModel discovered) {
@@ -244,6 +256,158 @@ public final class MongoSchemaStore implements SchemaStore {
                 Map.of("connectionId", connectionId), null);
     }
 
+    @Override
+    public Map<String, DiscoveredSourceModel> getAll(Set<String> connectionIds) {
+        Objects.requireNonNull(connectionIds, "connectionIds");
+        if (connectionIds.isEmpty()) return Map.of();
+        var ids = List.copyOf(connectionIds);
+        if (ids.size() == 1) {
+            String only = ids.getFirst();
+            return get(only).map(model -> Map.of(only, model)).orElseGet(Map::of);
+        }
+        var aliasIds = new java.util.LinkedHashSet<String>();
+        var envelopes = readEnvelopes(ids, aliasIds);
+        var result = new LinkedHashMap<String, DiscoveredSourceModel>(ids.size());
+        if (!envelopes.isEmpty()) {
+            decodeExactEnvelopes(envelopes, result, aliasIds);
+        }
+        for (String aliasId : aliasIds) {
+            if (!result.containsKey(aliasId)) {
+                readPointFallback(aliasId).ifPresent(model -> result.put(aliasId, model));
+            }
+        }
+        return Map.copyOf(result);
+    }
+
+    private void decodeExactEnvelopes(Map<String, Document> envelopes, Map<String, DiscoveredSourceModel> result,
+            Set<String> aliasIds) {
+        var tablesById = readBatchTables(envelopes, aliasIds);
+        var remaining = envelopes.keySet().stream().filter(id -> !aliasIds.contains(id)).toList();
+        if (remaining.isEmpty()) return;
+        var verified = readEnvelopes(remaining, new java.util.HashSet<>());
+        for (String id : remaining) {
+            Document before = envelopes.get(id);
+            Document after = verified.get(id);
+            if (after != null && Objects.equals(before.get(GENERATION), after.get(GENERATION))) {
+                List<Document> tables = tablesById.computeIfAbsent(id, ignored -> new ArrayList<>());
+                tables.sort(Comparator.comparingInt(table -> order(table, id)));
+                result.put(id, decodeBatchEntry(id, before, tables));
+            } else {
+                readPointFallback(id).ifPresent(model -> result.put(id, model));
+            }
+        }
+    }
+
+    private Optional<DiscoveredSourceModel> readPointFallback(String id) {
+        try {
+            return get(id);
+        } catch (ClassCastException malformed) {
+            throw unreadable(id);
+        }
+    }
+
+    private Map<String, Document> readEnvelopes(List<String> ids, Set<String> aliasIds) {
+        var found = new LinkedHashMap<String, Document>();
+        for (int at = 0; at < ids.size(); at += 64) {
+            var slice = ids.subList(at, Math.min(at + 64, ids.size()));
+            StoreIo.run(() -> readEnvelopeSlice(slice, found, aliasIds));
+        }
+        return found;
+    }
+
+    private void readEnvelopeSlice(List<String> slice, Map<String, Document> found, Set<String> aliasIds) {
+        // Ask the collection's own collation which requested IDs matched each envelope.
+        var pipeline = List.of(
+                new Document("$match", new Document("_id", new Document("$in", slice))),
+                new Document("$addFields", new Document("_matchedRequestedIds",
+                        new Document("$filter", new Document("input", new Document("$literal", slice))
+                                .append("as", "req")
+                                .append("cond", new Document("$eq", List.of("$_id", "$$req")))))));
+        try (var cursor = collection.aggregate(pipeline).iterator()) {
+            while (cursor.hasNext()) {
+                collectEnvelope(cursor.next(), found, aliasIds);
+            }
+        }
+    }
+
+    private void collectEnvelope(Document doc, Map<String, Document> found, Set<String> aliasIds) {
+        Object matchedRaw = doc.remove("_matchedRequestedIds");
+        String id = doc.get("_id") instanceof String key ? key : null;
+        if (!classifyMatches(matchedRaw, id, aliasIds) || id == null || !batchCarriesResolvedTypes(doc, id)) {
+            return;
+        }
+        if (!(doc.get(GENERATION) instanceof String)) throw unreadable(id);
+        found.put(id, doc);
+    }
+
+    private static boolean classifyMatches(Object matchedRaw, String id, Set<String> aliasIds) {
+        if (!(matchedRaw instanceof List<?> matched)) return false;
+        boolean exactMatch = false;
+        for (Object entry : matched) {
+            if (!(entry instanceof String reqId)) continue;
+            if (reqId.equals(id)) exactMatch = true;
+            else aliasIds.add(reqId);
+        }
+        return exactMatch;
+    }
+
+    static boolean batchCarriesResolvedTypes(Document doc, String id) {
+        try {
+            return carriesResolvedTypes(doc);
+        } catch (ClassCastException malformed) {
+            throw unreadable(id);
+        }
+    }
+
+    static DiscoveredSourceModel decodeBatchEntry(String id, Document envelope, List<Document> tables) {
+        try {
+            return toDiscovered(envelope, tables);
+        } catch (ClassCastException malformed) {
+            throw unreadable(id);
+        }
+    }
+
+    private Map<String, List<Document>> readBatchTables(Map<String, Document> envelopes, Set<String> aliasIds) {
+        var tablesById = new LinkedHashMap<String, List<Document>>(envelopes.size());
+        var entries = List.copyOf(envelopes.entrySet());
+        for (int at = 0; at < entries.size(); at += 32) {
+            var slice = entries.subList(at, Math.min(at + 32, entries.size()));
+            StoreIo.run(() -> readTableSlice(slice, tablesById, aliasIds));
+        }
+        return tablesById;
+    }
+
+    private void readTableSlice(List<Map.Entry<String, Document>> slice,
+            Map<String, List<Document>> tablesById, Set<String> aliasIds) {
+        var branches = new ArrayList<Document>(slice.size());
+        var sliceGenById = new LinkedHashMap<String, String>(slice.size());
+        for (var entry : slice) {
+            String id = entry.getKey();
+            String generation = entry.getValue().getString(GENERATION);
+            sliceGenById.put(id, generation);
+            branches.add(new Document("_id", ownedKeys(id)).append(GENERATION, generation));
+        }
+        try (var cursor = collection.find(new Document("$or", branches)).iterator()) {
+            while (cursor.hasNext()) {
+                Document table = cursor.next();
+                String owner = ownerIdOfTable(table);
+                String expectedGen = owner == null ? null : sliceGenById.get(owner);
+                if (expectedGen == null || !expectedGen.equals(table.get(GENERATION))) {
+                    sliceGenById.keySet().forEach(tablesById::remove);
+                    aliasIds.addAll(sliceGenById.keySet());
+                    return;
+                }
+                tablesById.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(table);
+            }
+        }
+    }
+
+    private static String ownerIdOfTable(Document table) {
+        if (!(table.get("_id") instanceof String key)) return null;
+        int sep = key.indexOf(SEPARATOR);
+        return sep > 0 ? key.substring(0, sep) : null;
+    }
+
     /**
      * The stored table documents of a connection's current discovery, in the order they were
      * discovered. An envelope carrying the current stamp but naming no generation is corrupt: the two
@@ -330,11 +494,13 @@ public final class MongoSchemaStore implements SchemaStore {
         // A table nothing counted stores a null under the key rather than the key being left out; either
         // reads back as uncounted, and writing it keeps the shape of a stored table the same whether or
         // not the source could be counted.
-        return new Document("name", table.name())
+        var stored = new Document("name", table.name())
                 .append("fields", fields)
                 .append("primaryKey", List.copyOf(table.primaryKey()))
                 .append("indexes", indexes)
                 .append("approximateRowCount", table.approximateRowCount());
+        if (!table.requiredUniqueKeys().isEmpty()) stored.append("requiredUniqueKeys", table.requiredUniqueKeys());
+        return stored;
     }
 
     /** Nullable descriptor attributes retain the distinction between undeclared and zero. */
@@ -468,8 +634,17 @@ public final class MongoSchemaStore implements SchemaStore {
             }
             indexes.add(new SourceIndex(indexName, stringList(index.get("fields"), id), unique(index, id)));
         }
-        return new SourceTable(
-                name, fields, stringList(table.get("primaryKey"), id), indexes, approximateRowCount(table));
+        var required = new ArrayList<List<String>>();
+        if (table.containsKey("requiredUniqueKeys")) {
+            if (!(table.get("requiredUniqueKeys") instanceof List<?> keys)) throw unreadable(id);
+            for (var key : keys) required.add(stringList(key, id));
+        }
+        try {
+            return new SourceTable(name, fields, stringList(table.get("primaryKey"), id), indexes,
+                    approximateRowCount(table), required);
+        } catch (IllegalArgumentException inconsistentEvidence) {
+            throw unreadable(id);
+        }
     }
 
     /**

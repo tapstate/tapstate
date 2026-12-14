@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.PipelineKeyMoveWindows;
 import io.tapstate.spi.store.RetiredPipelinePayloads;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.PipelineIntentScope;
@@ -23,13 +24,15 @@ final class RetiredPipelinePayloadCleanup implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(RetiredPipelinePayloadCleanup.class);
     private final AtomicBoolean closed = new AtomicBoolean();
     private final RetiredPipelinePayloads payloads;
+    private final PipelineKeyMoveWindows windows;
     private final Supplier<Optional<WorkloadClaimFence>> node;
     private final BooleanSupplier eligible;
     private ScheduledExecutorService worker;
     private PipelineIntentScope after;
 
     RetiredPipelinePayloadCleanup(Function<Runnable, RetiredPipelinePayloads> factory,
-            Supplier<Optional<WorkloadClaimFence>> node, BooleanSupplier eligible) {
+            PipelineKeyMoveWindows windows, Supplier<Optional<WorkloadClaimFence>> node, BooleanSupplier eligible) {
+        this.windows = Objects.requireNonNull(windows);
         this.node = Objects.requireNonNull(node); this.eligible = Objects.requireNonNull(eligible);
         this.payloads = Objects.requireNonNull(factory.apply(this::requireOpen));
     }
@@ -54,6 +57,13 @@ final class RetiredPipelinePayloadCleanup implements AutoCloseable {
             selected = page.getFirst();
             var original = payloads.find(selected).orElseThrow(() -> new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null));
             if (!selected.equals(original.scope())) throw new IllegalStateException("cleanup inventory belongs to another scope");
+            // Older servers could retire the generation while its move was still unresolved.
+            // Leave its cursor and batches available, then continue with other generations.
+            var pending = windows.read(selected.pipelineId());
+            if (pending.isPresent() && pending.orElseThrow().scope().equals(selected)) {
+                after = selected;
+                return;
+            }
             requireOpen(); long removed = payloads.reclaim(original, originalNode.orElseThrow()); requireOpen();
             if (removed < 0 || removed > 256) throw new IllegalStateException("cleanup exceeded its batch bound");
             // A full batch may leave more of this finite retired payload; continue it on the next pass.

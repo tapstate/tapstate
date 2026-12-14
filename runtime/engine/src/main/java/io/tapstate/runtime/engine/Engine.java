@@ -240,6 +240,21 @@ public final class Engine {
     }
 
     /** Captures one marked job and its original placements; later operations never resolve its name again. */
+    public Optional<Run> captureRun(String pipelineId, long jobId, java.io.Serializable identity) {
+        refuseIfLost(pipelineId);
+        try {
+            var job = member.getJet().getJob(jobId);
+            if (job == null) return Optional.empty();
+            if (!pipelineId.equals(job.getName())) throw runRefused(pipelineId);
+            var manifest = requireOperatorManifest(job, job.getConfig());
+            if (!identity.equals(manifest.executionIdentity())) throw runRefused(pipelineId);
+            return Optional.of(new Run(pipelineId, identity, job, manifest));
+        } catch (com.hazelcast.jet.core.JobNotFoundException vanished) {
+            return Optional.empty();
+        }
+    }
+
+    /** Captures the current marked job and its original placements. */
     public Optional<Run> captureRun(String pipelineId) {
         try {
             Job job = jobNamed(pipelineId);
@@ -395,6 +410,21 @@ public final class Engine {
                     && identity.equals(job.getConfig().getArgument(RUN_IDENTITY_ARGUMENT));
         }
         public void suspend() { requireLive(); job.suspend(); }
+        public java.util.OptionalLong suspendedNativeExecution() {
+            var ordered = JetLiveExecution.orderedExecution(member, jobId());
+            return ordered != null && ordered.status() == JobStatus.SUSPENDED && ordered.current() != 0
+                    ? java.util.OptionalLong.of(ordered.current()) : java.util.OptionalLong.empty();
+        }
+
+        /** Proves a fresh iteration whose initialized native members match the admitted execution. */
+        public boolean initializedAfter(long previous, boolean sameJob, java.util.Set<String> members) {
+            var ordered = JetLiveExecution.orderedExecution(member, jobId());
+            return ordered != null && ordered.status() == JobStatus.RUNNING && ordered.current() != previous
+                    && ordered.current() != 0 && (!sameJob || ordered.previous() == previous)
+                    && !members.isEmpty()
+                    && JetLiveExecution.historyParticipantAddresses(member, jobId(), ordered.current()).equals(members);
+        }
+
         public void resume() { requireLive(); job.resume(); }
         public void cancel() {
             if (!isLost() && !job.getStatus().isTerminal()) job.cancel();

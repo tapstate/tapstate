@@ -15,6 +15,7 @@ import io.tapstate.spi.alerting.NotificationChannel;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Map;
@@ -159,7 +160,8 @@ final class CloudAlertSdkChannel implements NotificationChannel {
     private static ClusterEventRequest decodeEvent(byte[] payload) {
         try {
             var tree = JSON.readTree(payload);
-            if (tree == null || !tree.isObject() || tree.size() != 6 || !tree.path("type").asText().startsWith("cluster.alert.")
+            if (tree == null || !tree.isObject() || tree.size() != 6
+                    || !(tree.path("type").asText().startsWith("cluster.alert.") || validationSuccess(tree))
                     || !tree.path("dedupeKey").asText().matches("[a-f0-9]{64}") || !tree.path("subject").isTextual()
                     || !tree.path("occurredAt").isTextual() || !tree.path("payload").isObject()
                     || tree.path("payload").path("wireVersion").asInt(-1) != CloudAlertEventWire.VERSION) {
@@ -171,6 +173,20 @@ final class CloudAlertSdkChannel implements NotificationChannel {
         } catch (IOException bad) {
             throw CloudAlertEventWire.invalid(EVENT_PAYLOAD);
         }
+    }
+
+    private static boolean validationSuccess(com.fasterxml.jackson.databind.JsonNode event) {
+        if(!"cluster.validation.succeeded".equals(event.path("type").asText())
+                || !"INFO".equals(event.path("severity").asText()))return false;
+        var payload=event.path("payload");
+        if(!payload.isObject() || payload.size()!=5 || !"validation.succeeded".equals(payload.path("alarmTypeId").asText()))return false;
+        for(String field:java.util.List.of("pipelineId","taskId","runId")){
+            var value=payload.path(field);
+            if(!value.isTextual()||value.asText().isBlank()||value.asText().length()>512
+                    ||value.asText().codePoints().anyMatch(Character::isISOControl)
+                    ||!StandardCharsets.UTF_8.newEncoder().canEncode(value.asText()))return false;
+        }
+        return true;
     }
 
     private Result ingest(ApiClient client, ClusterEventRequest event) throws ApiException {

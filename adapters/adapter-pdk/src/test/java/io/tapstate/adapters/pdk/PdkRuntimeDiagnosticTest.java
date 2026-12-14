@@ -98,6 +98,60 @@ class PdkRuntimeDiagnosticTest {
         }
     }
 
+    @Test void retainsEarlyReaderDiagnosticAndAddsOnlySafeRetryHookDetails(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        var jar = Synthetic.countingSink(dir);
+        var connector = PdkConnector.open("fixture",
+                new ConnectorRef(List.of(jar), "synthetic.CountingSink", "2.0.8", null, SPEC),
+                Map.of("credential", "private-hook-alpha\rprivate-hook-beta"));
+        var failure = new io.tapdata.exception.TapCodeException("043", "original read refusal");
+        try (var batch = PdkCaptureBatch.start(connector, reading -> {
+            reading.seamSampled(java.util.Optional.empty());
+            reading.rememberReaderFailure(failure);
+            failure.addSuppressed(new IllegalStateException("retry hook refused private-hook-alpha\rprivate-hook-beta"));
+            throw failure;
+        }, "snapshot-retry-hook-diagnostic")) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(batch::hasNext).isSameAs(failure);
+            var fact = batch.failureFact(failure);
+            assertThat(fact.cause()).isSameAs(failure);
+            assertThat(fact.diagnostic()).containsEntry("code", "043")
+                    .containsEntry("rawMessage", "original read refusal");
+            assertThat(fact.diagnostic().get("stackTrace").toString())
+                    .contains("retry hook refused").doesNotContain("private-hook-alpha", "private-hook-beta");
+        }
+    }
+
+    @Test void anOperationWrapperKeepsTheEarlySourceDiagnostic(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        var jar = Synthetic.countingSink(dir);
+        var connector = PdkConnector.open("fixture",
+                new ConnectorRef(List.of(jar), "synthetic.CountingSink", "2.0.8", null, SPEC), Map.of());
+        var changed = new java.util.concurrent.atomic.AtomicBoolean();
+        var original = new io.tapdata.exception.TapCodeException("043", "original read refusal") {
+            @Override public String getCode() { return changed.get() ? "999" : "043"; }
+            @Override public String getMessage() { return changed.get() ? "changed after capture" : "original read refusal"; }
+        };
+        var wrapped = new TapstateException(ConnectorError.CAPTURE_FAILED,
+                Map.of("connector", "fixture", "detail", "snapshot failed"), original);
+        try (var batch = PdkCaptureBatch.start(connector, reading -> {
+            reading.seamSampled(java.util.Optional.empty());
+            reading.rememberRetryFailure(original);
+            changed.set(true);
+            original.addSuppressed(new IllegalStateException("retry preparation declined"));
+            throw wrapped;
+        }, "snapshot-wrapped-retry-diagnostic")) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(batch::hasNext).isSameAs(wrapped);
+            var fact = batch.failureFact(wrapped);
+            assertThat(fact.cause()).isSameAs(wrapped);
+            assertThat(fact.publicFailure().code()).isEqualTo(ConnectorError.CAPTURE_FAILED.code());
+            assertThat(fact.diagnostic().get("code")).isEqualTo(ConnectorError.CAPTURE_FAILED.code());
+            var source = (Map<?, ?>) fact.diagnostic().get("cause");
+            assertThat(source.get("code")).isEqualTo("043");
+            assertThat(source.get("rawMessage")).isEqualTo("original read refusal");
+            assertThat(source.get("stackTrace")).asString().contains("retry preparation declined");
+        }
+    }
+
     @Test void missingLogicalNodeDoesNotDisableSecretProtection() {
         var context = PdkRuntimeDiagnostic.bind("fixture", new ConnectorRef(List.of(), "fixture", null, null, SPEC),
                 Map.of("credential", "node-less-secret"), null);

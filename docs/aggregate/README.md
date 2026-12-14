@@ -264,7 +264,7 @@ altogether is found only by a check that names it.
 ## Known limits
 
 - One input. A nest or a join cannot be the input of an aggregate step.
-- A pipeline with an aggregate step cannot be previewed: there is no state behind a preview.
+- Preview runs over the bounded sample in ephemeral memory and discards its state when the preview ends; results reflect only the sampled rows.
 - A decimal column cannot be compared with a literal in `where:` or `filter:` yet
   (`=after.amount >= 1000` over a decimal is refused at apply).
 - No `HAVING`, top-N, array or string aggregation, or windows. The SQL `GROUP BY` spelling is not

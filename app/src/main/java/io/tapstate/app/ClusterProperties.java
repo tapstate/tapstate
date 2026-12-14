@@ -18,6 +18,7 @@ class ClusterProperties {
     private String nodeId;
     private Profile profile = Profile.SINGLE;
     private int bootstrapMinMembers = 3;
+    private int maxConcurrentRebuilds = 1;
     private Duration nodeSessionTtl = Duration.ofSeconds(30);
     private Duration nodeSessionRenewInterval = Duration.ofSeconds(10);
     private Duration workloadClaimTtl = Duration.ofSeconds(30);
@@ -61,6 +62,15 @@ class ClusterProperties {
 
     void setBootstrapMinMembers(int bootstrapMinMembers) {
         this.bootstrapMinMembers = bootstrapMinMembers;
+    }
+
+    int getMaxConcurrentRebuilds() {
+        return maxConcurrentRebuilds;
+    }
+
+    void setMaxConcurrentRebuilds(int maximum) {
+        if (maximum < 1) throw new IllegalArgumentException("rebuild concurrency must be positive");
+        maxConcurrentRebuilds = maximum;
     }
 
     Duration getNodeSessionTtl() {

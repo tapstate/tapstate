@@ -21,6 +21,7 @@ import io.tapstate.spi.store.ObservationStore;
 import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
+import io.tapstate.core.lifecycle.ExecutionPlans;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.LinkedHashMap;
@@ -35,6 +36,21 @@ class PipelineExplainServiceTest {
 
     private static final String ID = "orders";
     private static final Instant NOW = Instant.parse("2026-09-21T12:00:00Z");
+
+    @Test
+    void pendingStopKeepsTheObservedStateUntilTeardownFinishes() {
+        var closing = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var running = observation(PipelineState.RUNNING, Map.of("recordCount", 8L), 8, NOW);
+        var service = new PipelineExplainService(artifacts(ID), observations(running),
+                Clock.fixed(NOW, ZoneOffset.UTC), (key, arguments) -> key, ExecutionPlans.NONE, List::of,
+                pipeline -> ID.equals(pipeline) && closing.get());
+
+        var pending = service.explain(ID);
+        assertThat(pending.state()).isEqualTo(PipelineState.RUNNING);
+        assertThat(pending.pending()).isEqualTo(new PipelineExplanation.Pending(PipelineExplanation.PendingReason.STOP_PENDING));
+        closing.set(false);
+        assertThat(service.explain(ID).pending()).isNull();
+    }
 
     @Test
     void staleObservationWinsWhenEveryRuleMatchesAndDoesNotInventAState() {

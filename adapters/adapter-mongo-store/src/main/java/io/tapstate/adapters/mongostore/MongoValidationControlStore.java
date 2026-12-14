@@ -15,6 +15,7 @@ import com.mongodb.client.model.UpdateOptions;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.validation.*;
 import io.tapstate.spi.store.*;
+import io.tapstate.spi.store.ValidationReportAdmission;
 import org.bson.Document;
 import org.bson.BsonBinaryWriter;
 import org.bson.codecs.DocumentCodec;
@@ -27,6 +28,7 @@ import java.util.function.Function;
 /** CACHE-only validation control. Normal operations require an original jointly prepared claim/control. */
 final class MongoValidationControlStore implements ValidationControlStore,ValidationRunHistory {
     static final int MAX_ACTIVE_RUNS = 128;
+    private static final String HANDOFF_REQUIRED = "successHandoffRequired";
     static final long MAX_RETAINED_RUNS = 4096;
     private static final int MAX_CONTROL_BYTES = 1024 * 1024;
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
@@ -63,8 +65,8 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
         Objects.requireNonNull(run);
         // The original BORN check includes the CONFIG preparation and binding checks.
         boolean manualCount = initialState == ValidationRunState.RUNNING && validation != null && validation.manualCount();
-        if (!manualCount) requireJoinAdmission(run, initialState);
-        Runnable configFence = manualCount ? () -> requireJoinAdmission(run, initialState) : null;
+        var handoffRequired = new boolean[] {!manualCount && requireJoinAdmission(run, initialState)};
+        Runnable configFence = manualCount ? () -> handoffRequired[0] = requireJoinAdmission(run, initialState) : null;
         var joined = transaction(run.identity().owner(), true, configFence, (session, preparedControl) -> {
             var control = manualCount ? preparedControl : control(session, run.identity().owner().pipelineId());
             var existing = row(session, run);
@@ -96,6 +98,7 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
             if (slots.size() == MAX_ACTIVE_RUNS || control.getLong("retainedRuns") == MAX_RETAINED_RUNS) throw limit();
             slots.put(key, runId(run)); control.put("retainedRuns", control.getLong("retainedRuns") + 1);
             var record = record(run, initialState, false);
+            if (handoffRequired[0]) record.put(HANDOFF_REQUIRED, true);
             if (manualCount) writeCountJoin(session, control, record);
             else {
                 writeControl(session, control);
@@ -107,13 +110,10 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
         return joined;
     }
 
-    private void requireJoinAdmission(Run run, ValidationRunState initialState) {
-        if (initialState == ValidationRunState.RUNNING) {
-            validation.requireBornStart(run.admission());
-            return;
-        }
+    private boolean requireJoinAdmission(Run run, ValidationRunState initialState) {
+        if (initialState == ValidationRunState.RUNNING) return validation.requireBornStart(run.admission());
         requireAdmission(run, false);
-        if (validation != null) validation.requireRunSnapshot(run.admission(), run.snapshot());
+        return validation != null && validation.requireRunSnapshot(run.admission(), run.snapshot());
     }
 
     private Document record(Run run, ValidationRunState state, boolean retired) {
@@ -369,12 +369,88 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
         requireAdmission(run, true); return retired;
     }
 
+    /** A CACHE observation is either a retired original, an irreversible absence, or still unknown. */
+    record HandoffEvidence(ValidationRunState terminal, java.time.Instant endedAt, boolean fencedWithoutRun, boolean required) {
+        private static final HandoffEvidence UNKNOWN = new HandoffEvidence(null, null, false, false);
+        private static final HandoffEvidence FENCED = new HandoffEvidence(null, null, true, false);
+    }
+
+    static HandoffEvidence handoffEvidence(ClientSession session, MongoDatabase database, CacheBusinessScope scope,
+            ValidationReportAdmission.Start original, boolean observeMissingFence) {
+        if (!scope.clusterId().equals(original.task().clusterId()) || original.run().mode() != ValidationMode.FULL)
+            throw fenced();
+        var rows = SystemCollections.VALIDATION_RUNS.on(database);
+        var id = runId(original.run());
+        var row = rows.find(session, new Document("_id", id)).projection(controlHeader()).first();
+        if (row != null) {
+            if (!scope(scope).equals(row.get("scope")) || !id.equals(row.get("_id"))
+                    || !original.equals(MongoValidationAdmissionStore.decodeIdentity(row.get("admission", Document.class)))
+                    || !original.run().equals(decodeRun(row).identity()) || !(row.get("retired") instanceof Boolean retired))
+                throw unreadable("handoff-original-run");
+            if (!retired) return HandoffEvidence.UNKNOWN;
+            var terminal = state(row);
+            if (!terminal.terminal()) throw unreadable("handoff-retired-state");
+            return new HandoffEvidence(terminal, endedAt(row), false, handoffRequired(row));
+        }
+        if (!observeMissingFence) return HandoffEvidence.UNKNOWN;
+
+        // A later committed write to the claim serializes with original CACHE join attempts.
+        // Mere lease expiration and unqualified absence cannot furnish this proof.
+        var started = original.run().owner();
+        var key = ValidationClaims.key(scope.clusterId(), started.pipelineId());
+        var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database);
+        var stored = claims.find(session, new Document("_id", MongoWorkloadClaimStore.id(key))).first();
+        if (stored != null) {
+            var current = new MongoWorkloadClaimStore(claims).inStrictSession(session).decodeStored(stored);
+            if (!key.equals(current.key())) throw unreadable("handoff-claim");
+            if (current.claimGeneration() > started.claimGeneration()
+                    || current.claimGeneration() == started.claimGeneration() && current.executionGeneration() > started.executionGeneration())
+                return HandoffEvidence.FENCED;
+        }
+        var control = rows.find(session, new Document("_id", controlId(scope.clusterId(), started.pipelineId()))).first();
+        if (control != null) {
+            MongoValidationCachePreparations.validateRoot(control, scope, started.pipelineId());
+            var outcome = MongoValidationCachePreparations.outcome(control);
+            if (outcome == MongoValidationPreparationFacts.Outcome.RETIRED
+                    || outcome == MongoValidationPreparationFacts.Outcome.CANCELLED) return HandoffEvidence.FENCED;
+        }
+        return HandoffEvidence.UNKNOWN;
+    }
+
+    static boolean releaseHandoffRequirement(ClientSession session,MongoDatabase database,CacheBusinessScope scope,
+            ValidationReportAdmission.Start original,java.time.Instant completedAt){
+        var rows=SystemCollections.VALIDATION_RUNS.on(database);
+        var id=runId(original.run());
+        var row=rows.find(session,new Document("_id",id)).projection(controlHeader()).first();
+        // CONFIG already retains the exact immutable original retirement and both finished handoff legs.
+        if(row==null)return true;
+        var evidence=handoffEvidence(session,database,scope,original,false);
+        if(evidence.terminal()!=ValidationRunState.COMPLETED||!completedAt.equals(evidence.endedAt()))
+            throw unreadable("completed-handoff-retirement");
+        if(!evidence.required())return true;
+        var exact=new Document("_id",id).append("scope",row.get("scope")).append("identity",row.get("identity"))
+                .append("admission",row.get("admission")).append("retired",true).append("state",row.get("state"))
+                .append("endedAt",row.get("endedAt")).append(HANDOFF_REQUIRED,true);
+        return rows.updateOne(session,exact,new Document("$unset",new Document(HANDOFF_REQUIRED,1))).getMatchedCount()==1;
+    }
+
     @Override public Mutation expire(Expiration command){
         Objects.requireNonNull(command);var known=command.original();var original=known.run();
         if(validation==null||!validation.closedWithoutReport(original.admission()))return Mutation.STALE;
+        boolean full = original.identity().mode() == ValidationMode.FULL;
+        var evidence = full ? new MongoReadBudget(java.time.Duration.ofSeconds(5)).transaction(client, session -> {
+            requireActive.run();
+            new MongoCacheBusinessIdentity(database, scope).requireAdmissionState(session);
+            return handoffEvidence(session, database, scope, original.admission(), false);
+        }) : HandoffEvidence.UNKNOWN;
+        if (evidence.terminal() != null) {
+            if (evidence.terminal() != known.state() || !Objects.equals(evidence.endedAt(), known.endedAt())) return Mutation.STALE;
+            validation.settleSuccessHandoff(original.admission(), scope, evidence);
+        }
         var result=transaction(command.authority(),false,session->{
             var control=control(session,command.authority().pipelineId());var row=row(session,original,false);
             if(row==null)return Mutation.ALREADY_APPLIED;
+            if (full && evidence.terminal() == null) return Mutation.STALE;
             if(!Boolean.TRUE.equals(row.getBoolean("retired"))||state(row)!=known.state()||!Objects.equals(endedAt(row),known.endedAt()))return Mutation.STALE;
             if(slots(control).containsValue(runId(original)))throw unreadable("expired-run-slot");
             long retained=control.getLong("retainedRuns");if(retained<1)throw unreadable("retained-run-count");
@@ -653,6 +729,12 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
         if(next.terminal()&&!state(row).terminal())values.put("endedAt",java.time.Instant.now().toString());
         return values;
     }
+    private static boolean handoffRequired(Document row) {
+        if (!row.containsKey(HANDOFF_REQUIRED)) return false;
+        if (!Boolean.TRUE.equals(row.get(HANDOFF_REQUIRED))) throw unreadable("success-handoff-required");
+        return true;
+    }
+
     private static java.time.Instant endedAt(Document row){
         if(!row.containsKey("endedAt"))return null; // Older facts have no invented terminal time.
         if(!state(row).terminal()||!(row.get("endedAt") instanceof String value))throw unreadable("terminal-time");
@@ -697,9 +779,21 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
     static Document controlId(String cluster, String pipeline) { return new Document("kind", "pipeline").append("clusterId", cluster).append("pipelineId", pipeline); }
     static Document controlHeader() {
         return new Document("_id", 1).append("formatVersion", 1).append("scope", 1).append("identity", 1).append("state", 1)
-                .append("retired", 1).append("endedAt",1).append("validationSubject", 1).append("admission", 1).append("delayRequested", 1).append("delayApplied", 1);
+                .append("retired", 1).append("endedAt",1).append("validationSubject", 1).append("admission", 1)
+                .append(HANDOFF_REQUIRED, 1).append("delayRequested", 1).append("delayApplied", 1);
     }
-    static Document runId(Run run) { var id = run.identity(); return new Document("kind", "run").append("clusterId", id.owner().clusterId()).append("pipelineId", id.owner().pipelineId()).append("taskId", id.taskId()).append("mode", id.mode().name()).append("runId", id.runId()); }
+    static void requireDrained(MongoDatabase database, CacheBusinessScope scope) {
+        var filter = new Document("_id.clusterId", scope.clusterId()).append("_id.kind", "run")
+                .append("retired", new Document("$ne", true));
+        if (SystemCollections.VALIDATION_RUNS.on(database).find(filter)
+                .projection(new Document("_id", 1)).first() != null) throw MongoValidationSchema.refused();
+    }
+
+    static Document runId(Run run) { return runId(run.identity()); }
+    private static Document runId(ValidationRunIdentity id) {
+        return new Document("kind", "run").append("clusterId", id.owner().clusterId()).append("pipelineId", id.owner().pipelineId())
+                .append("taskId", id.taskId()).append("mode", id.mode().name()).append("runId", id.runId());
+    }
     private static String slotKey(ValidationRunIdentity run) { return slotKey(run.taskId(), run.mode().name()); }
     private static String slotKey(String task, String mode) { return Base64.getUrlEncoder().withoutPadding().encodeToString(task.getBytes(StandardCharsets.UTF_8)) + ":" + mode; }
     static Document identity(Run run) { var id = run.identity(); return new Document("pipelineId", id.owner().pipelineId()).append("owner", WorkloadClaimDocuments.stored(run.fence()))

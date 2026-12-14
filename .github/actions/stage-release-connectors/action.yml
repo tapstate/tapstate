@@ -45,6 +45,7 @@ runs:
         GH_TOKEN: ${{ github.token }}
         PROFILE: ${{ inputs.profile }}
       run: |
+        export TAPSTATE_CACHE_SOURCE_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
         python3 -B deploy/cloud/stage-published-connectors-cache.py hydrate \
           --parent-run "$GITHUB_RUN_ID" --parent-attempt "$GITHUB_RUN_ATTEMPT" \
           --profile "$PROFILE" --selection "$RUNNER_TEMP/release-connector-selection.json" \

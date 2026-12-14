@@ -2,10 +2,16 @@ package io.tapstate.app;
 
 import io.tapstate.control.core.*;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.store.ArtifactStore;
+import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.SchemaStore;
+import io.tapstate.spi.store.StorePort;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.spi.store.DataBrowserTableInfo;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.time.Clock;
 import java.time.Instant;
@@ -18,6 +24,12 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 class PipelineOutputNamesTest {
     @Test
@@ -166,6 +178,353 @@ class PipelineOutputNamesTest {
             var service = new PipelineViewService(new ArtifactQueryService(damaged.artifacts()), new PipelineRepresentation(), null, original);
             assertThatThrownBy(() -> service.list(0, 10)).isExactlyInstanceOf(failure.getClass()).hasMessage(failure.getMessage());
         }
+    }
+
+    @Test
+    void artifactPageKeepsHealthyOutputsWhenAnotherDiscoveryIsUnreadable() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: broken
+                connector: mongodb
+                tables: [orders]
+                """));
+        for (String source : List.of("src", "broken")) {
+            store.artifacts().save(parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p-%s
+                    source: %s
+                    serve:
+                      from: %s
+                      sync: [{id: sink, source: target}]
+                    """.formatted(source, source, source)));
+        }
+        var schemas = mock(SchemaStore.class, delegatesTo(store.schemas()));
+        var ids = Set.of("src", "broken");
+        var failure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "broken"), null);
+        doThrow(failure).when(schemas).getAll(ids);
+        doThrow(failure).when(schemas).get("broken");
+        var withBrokenSchema = mock(StorePort.class, delegatesTo(store));
+        doReturn(schemas).when(withBrokenSchema).schemas();
+        var resolver = new StoreBackedPipelineOutputNames(withBrokenSchema, false);
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(),
+                null, resolver);
+
+        var rows = service.list(0, 2);
+        assertThat(rows).extracting(PipelineView::id).containsExactly("p-broken", "p-src");
+        assertThat(rows.getFirst().outputTargets().outputs()).isEmpty();
+        assertThat(rows.getFirst().outputTargets().unresolved()).singleElement()
+                .satisfies(diagnostic -> assertThat(diagnostic.params()).containsEntry("id", "broken"));
+        assertThat(rows.getLast().outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                .containsExactlyInAnyOrder("orders", "customers");
+        assertThat(rows.getLast().outputTargets().unresolved()).isEmpty();
+        verify(schemas).getAll(ids);
+    }
+
+    @Test
+    void artifactPageKeepsHealthyRowsWhenAReusableViewIsUnreadable() {
+        var store = sources();
+        pipeline(store, """
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target}]
+                """);
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: uses-broken
+                source: src
+                view: {id: view, use: broken-view, from: src}
+                """));
+        var artifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var failure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "broken-view"), null);
+        doThrow(failure).when(artifacts).readableInventory("view", Set.of("broken-view"));
+        doThrow(failure).when(artifacts).get("broken-view");
+        var service = new PipelineViewService(new ArtifactQueryService(artifacts), new PipelineRepresentation(),
+                null, new StoreBackedPipelineOutputNames(store, false));
+        var expected = service.get("uses-broken").outputTargets();
+        assertThat(expected.unresolved()).singleElement()
+                .satisfies(diagnostic -> assertThat(diagnostic.params()).containsEntry("id", "broken-view"));
+
+        var rows = service.list(0, 2);
+        assertThat(rows).extracting(PipelineView::id).containsExactly("p", "uses-broken");
+        assertThat(rows.getFirst().outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                .containsExactlyInAnyOrder("orders", "customers");
+        assertThat(rows.getLast().outputTargets()).isEqualTo(expected);
+    }
+
+    @Test
+    void artifactPageKeepsHealthyRowsWhenAReusableServeStoreIsUnavailableWhileSourceUnavailableStillFails() {
+        var store = sources();
+        pipeline(store, """
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target}]
+                """);
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: uses-unavailable-serve
+                source: src
+                serve: {use: unavailable-serve, from: src}
+                """));
+        var serveArtifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var serveFailure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "serve timeout"), null);
+        doThrow(serveFailure).when(serveArtifacts).readableInventory("serve", Set.of("unavailable-serve"));
+        doThrow(serveFailure).when(serveArtifacts).get("unavailable-serve");
+        var serveService = new PipelineViewService(new ArtifactQueryService(serveArtifacts),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false));
+        var expected = serveService.get("uses-unavailable-serve").outputTargets();
+        assertThat(expected.unresolved()).singleElement()
+                .satisfies(diagnostic -> assertThat(diagnostic.code()).isEqualTo(IoError.STORE_UNAVAILABLE.code()));
+
+        var rows = serveService.list(0, 2);
+        assertThat(rows).extracting(PipelineView::id).containsExactly("p", "uses-unavailable-serve");
+        assertThat(rows.getFirst().outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                .containsExactlyInAnyOrder("orders", "customers");
+        assertThat(rows.getLast().outputTargets()).isEqualTo(expected);
+
+        var sourceArtifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var sourceFailure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "source timeout"), null);
+        doThrow(sourceFailure).when(sourceArtifacts).readableInventory("source", Set.of("src"));
+        doThrow(sourceFailure).when(sourceArtifacts).readableInventory("source", "src");
+        var sourceService = new PipelineViewService(new ArtifactQueryService(sourceArtifacts),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false));
+        assertThatThrownBy(() -> sourceService.list(0, 2))
+                .isInstanceOf(TapstateException.class)
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.STORE_UNAVAILABLE));
+    }
+
+    @Test
+    void artifactPageVerifiesManagedDefaultSourceThroughBindingInsteadOfRowMarker() {
+        var store = sources();
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: source
+                id: views
+                connector: mongodb
+                """));
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-sync
+                source: src
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target}]
+                """));
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-view
+                source: src
+                view: {id: orders_view, from: src.orders, primary_key: id}
+                """));
+        var artifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        // Simulate a stale systemRole marker on input source `src` while the verified binding points to `views`.
+        doReturn(new ArtifactStore.ReadableInventory(
+                List.of(store.artifacts().get("src").orElseThrow()),
+                Optional.empty(),
+                Optional.of("src"),
+                Set.of("src")))
+                .when(artifacts).readableInventory("source", Set.of("src"));
+        doReturn(Optional.of("views")).when(artifacts).managedDefaultSourceId();
+        var boundStore = mock(StorePort.class, delegatesTo(store));
+        doReturn(artifacts).when(boundStore).artifacts();
+        var service = new PipelineViewService(new ArtifactQueryService(artifacts),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(boundStore, false));
+
+        var rows = service.list(0, 2);
+        assertThat(rows).extracting(PipelineView::id).containsExactly("p-sync", "p-view");
+        assertThat(rows.getFirst().outputTargets().unresolved()).isEmpty();
+        assertThat(rows.getFirst().outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                .containsExactlyInAnyOrder("orders", "customers");
+        assertThat(rows.getLast().outputTargets().unresolved()).isEmpty();
+        assertThat(rows.getLast().outputTargets().outputs()).singleElement().satisfies(output -> {
+            assertThat(output.connection()).isEqualTo("views");
+            assertThat(output.table()).isEqualTo("orders_view");
+        });
+        verify(artifacts, times(1)).managedDefaultSourceId();
+    }
+
+    @Test
+    void artifactPageKeepsHealthyOutputsWhenBatchSchemaReadIsUnavailable() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: flaky
+                connector: mongodb
+                tables: [orders]
+                """));
+        for (String source : List.of("src", "flaky")) {
+            store.artifacts().save(parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p-%s
+                    source: %s
+                    serve:
+                      from: %s
+                      sync: [{id: sink, source: target}]
+                    """.formatted(source, source, source)));
+        }
+        var schemas = mock(SchemaStore.class, delegatesTo(store.schemas()));
+        var ids = Set.of("src", "flaky");
+        var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "schema timeout"), null);
+        doThrow(failure).when(schemas).getAll(ids);
+        doThrow(failure).when(schemas).get("flaky");
+        var withUnavailableSchema = mock(StorePort.class, delegatesTo(store));
+        doReturn(schemas).when(withUnavailableSchema).schemas();
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(withUnavailableSchema, false));
+
+        var rows = service.list(0, 2);
+        assertThat(rows).extracting(PipelineView::id).containsExactly("p-flaky", "p-src");
+        assertThat(rows.getFirst().outputTargets().outputs()).isEmpty();
+        assertThat(rows.getLast().outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                .containsExactlyInAnyOrder("orders", "customers");
+        assertThat(rows.getLast().outputTargets().unresolved()).isEmpty();
+        verify(schemas).getAll(ids);
+    }
+
+    @Test
+    void artifactPageSkipsUnreadableSinkOnlySourceReferencedByReusableServe() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: serve
+                id: shared-serve
+                sync: [{id: sink, source: broken-sink}]
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-reusable
+                source: src
+                serve: {use: shared-serve, from: src}
+                """));
+        var artifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var unreadableSink = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "broken-sink"), null);
+        doThrow(unreadableSink).when(artifacts).readableInventory("source", Set.of("broken-sink"));
+        doThrow(unreadableSink).when(artifacts).get("broken-sink");
+        var service = new PipelineViewService(new ArtifactQueryService(artifacts),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false));
+
+        var rows = service.list(0, 2);
+        assertThat(rows).singleElement().satisfies(row -> {
+            assertThat(row.id()).isEqualTo("p-reusable");
+            assertThat(row.outputTargets().unresolved()).isEmpty();
+            assertThat(row.outputTargets().outputs()).extracting(PipelineOutputNames.Output::connection)
+                    .containsOnly("broken-sink");
+            assertThat(row.outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                    .containsExactlyInAnyOrder("orders", "customers");
+        });
+        verify(artifacts).readableInventory("source", Set.of("src"));
+        verify(artifacts).readableInventory("serve", Set.of("shared-serve"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void hostedMcpPipelineListPreservesProjectionAndReadFailureSemanticsOverBatchedPage() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: broken-schema-src
+                connector: mongodb
+                tables: [orders]
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-healthy
+                source: src
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target}]
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-broken-schema
+                source: broken-schema-src
+                serve:
+                  from: broken-schema-src
+                  sync: [{id: sink, source: target}]
+                """));
+        var req = new io.tapstate.hostedmcp.HostedMcpCredentialVerifier.VerifiedRequest(
+                "user", "org", "cluster", "call-1", Set.of("workload:read"),
+                java.time.Instant.now().plusSeconds(60));
+
+        // 1. Successful artifact prefetch with batched SchemaStore.getAll failure isolates the schema error.
+        var schemas = mock(SchemaStore.class, delegatesTo(store.schemas()));
+        var schemaIds = Set.of("src", "broken-schema-src");
+        var schemaFailure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "broken-schema-src"), null);
+        doThrow(schemaFailure).when(schemas).getAll(schemaIds);
+        doThrow(schemaFailure).when(schemas).get("broken-schema-src");
+        var schemaWrappedStore = mock(StorePort.class, delegatesTo(store));
+        doReturn(schemas).when(schemaWrappedStore).schemas();
+        var schemaHosted = new io.tapstate.hostedmcp.HostedMcpOperations(
+                null,
+                new PipelineViewService(new ArtifactQueryService(store.artifacts()),
+                        new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(schemaWrappedStore, false)),
+                null,
+                new AuditGate(record -> { }, java.time.Clock.systemUTC()),
+                java.time.Clock.systemUTC());
+        var schemaResponse = (Map<String, Object>) schemaHosted.execute(
+                req, ControlOperations.PIPELINE_LIST, Map.of("offset", 0, "limit", 10));
+        var schemaItems = (List<Map<String, Object>>) schemaResponse.get("items");
+        assertThat(schemaItems).extracting(item -> item.get("id")).containsExactly("p-broken-schema", "p-healthy");
+        assertThat(schemaItems).allSatisfy(item -> assertThat((String) item.get("contentHash")).isNotBlank());
+        verify(schemas).getAll(schemaIds);
+
+        // 2. Reusable-view preload failure stays isolated on its row and keeps pipeline_list healthy.
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-broken-view
+                source: src
+                view: {id: view, use: broken-view, from: src}
+                """));
+        var viewArtifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var viewFailure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "broken-view"), null);
+        doThrow(viewFailure).when(viewArtifacts).readableInventory("view", Set.of("broken-view"));
+        doThrow(viewFailure).when(viewArtifacts).get("broken-view");
+        var viewHosted = new io.tapstate.hostedmcp.HostedMcpOperations(
+                null,
+                new PipelineViewService(new ArtifactQueryService(viewArtifacts),
+                        new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false)),
+                null,
+                new AuditGate(record -> { }, java.time.Clock.systemUTC()),
+                java.time.Clock.systemUTC());
+        var viewResponse = (Map<String, Object>) viewHosted.execute(
+                req, ControlOperations.PIPELINE_LIST, Map.of("offset", 0, "limit", 10));
+        var viewItems = (List<Map<String, Object>>) viewResponse.get("items");
+        assertThat(viewItems).extracting(item -> item.get("id"))
+                .containsExactly("p-broken-schema", "p-broken-view", "p-healthy");
+        assertThat(viewItems).allSatisfy(item -> assertThat((String) item.get("contentHash")).isNotBlank());
+
+        // 3. Unreadable declared input source still propagates DOCUMENT_UNREADABLE.
+        var unreadableSourceArtifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var sourceFailure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "src"), null);
+        doThrow(sourceFailure).when(unreadableSourceArtifacts).readableInventory("source", Set.of("src", "broken-schema-src"));
+        doThrow(sourceFailure).when(unreadableSourceArtifacts).readableInventory("source", "src");
+        var failingHosted = new io.tapstate.hostedmcp.HostedMcpOperations(
+                null,
+                new PipelineViewService(new ArtifactQueryService(unreadableSourceArtifacts),
+                        new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false)),
+                null,
+                new AuditGate(record -> { }, java.time.Clock.systemUTC()),
+                java.time.Clock.systemUTC());
+        assertThatThrownBy(() -> failingHosted.execute(req, ControlOperations.PIPELINE_LIST, Map.of("offset", 0, "limit", 10)))
+                .isInstanceOf(TapstateException.class)
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
     }
 
     @Test

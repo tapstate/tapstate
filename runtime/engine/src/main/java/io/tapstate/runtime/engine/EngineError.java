@@ -150,7 +150,9 @@ public enum EngineError implements TapstateErrorCode {
 
     TARGET_KEY_ORDER_UNKNOWN(EngineErrorDefinitions.TARGET_KEY_ORDER_UNKNOWN),
 
-    SINK_WRITE_UNCONFIRMED(EngineErrorDefinitions.SINK_WRITE_UNCONFIRMED);
+    SINK_WRITE_UNCONFIRMED(EngineErrorDefinitions.SINK_WRITE_UNCONFIRMED),
+
+    FILTER_VISIBILITY_UNPROVEN(EngineErrorDefinitions.FILTER_VISIBILITY_UNPROVEN);
 
     private final ProductErrorDefinition definition;
 

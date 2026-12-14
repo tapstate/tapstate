@@ -14,8 +14,7 @@ import io.tapstate.core.common.StringType;
  * resolved; a null type leaves the connector to infer one. When {@code inferredType} is present it
  * takes precedence: {@code type} then preserves the source spelling for diagnosis, and the adapter
  * converts the inferred portable type using the target connector's own mapping. {@code primaryKey} marks a field as part of
- * the key an upsert matches on; the key's column order follows the field order in the {@link
- * TargetTable}.
+ * the declared primary key, ordered by its position in the {@link TargetTable}.
  *
  * <p>Serializable so a resolved model travels with the sink factory the engine ships onto the DAG.
  */

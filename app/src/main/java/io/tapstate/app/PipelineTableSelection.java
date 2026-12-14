@@ -46,12 +46,23 @@ final class PipelineTableSelection {
         return referencedTables(pipeline, ref.binding(), known, false);
     }
 
+    static List<String> forOutputNames(PipelineResource pipeline, io.tapstate.core.model.SourceRef ref, List<String> known,
+            FromClause terminal) {
+        return referencedTables(pipeline, ref.binding(), known, false, terminal);
+    }
+
     private static List<String> referencedTables(PipelineResource pipeline, String sourceId,
             List<String> declared, boolean requireSelected) {
-        if (pipeline.transforms() == null && pipeline.view() == null && pipeline.serve() == null) {
+        return referencedTables(pipeline, sourceId, declared, requireSelected, null);
+    }
+
+    private static List<String> referencedTables(PipelineResource pipeline, String sourceId,
+            List<String> declared, boolean requireSelected, FromClause terminal) {
+        if (terminal == null && pipeline.transforms() == null && pipeline.view() == null && pipeline.serve() == null) {
             return declared;
         }
         Set<String> referenced = new LinkedHashSet<>();
+        if (terminal != null) collect(terminal, sourceId, declared, referenced, requireSelected);
         if (pipeline.transforms() != null) {
             for (Step step : pipeline.transforms()) {
                 collect(step.from(), sourceId, declared, referenced, requireSelected);

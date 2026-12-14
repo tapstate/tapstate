@@ -268,10 +268,10 @@ class OpAuthenticationRequestCostIT {
                 .contains(group.get("command")));
     }
 
-    private record Response(int status, Map<?, ?> body, Map<String, Object> diagnostics) { }
+    record Response(int status, Map<?, ?> body, Map<String, Object> diagnostics) { }
 
     @SuppressWarnings("unchecked")
-    private static Response request(HttpClient http, String origin, String method, String path,
+    static Response request(HttpClient http, String origin, String method, String path,
             String token, Map<String, Object> body) throws Exception {
         String trace = UUID.randomUUID().toString();
         var recorded = new CompletableFuture<Map<String, Object>>();
@@ -307,7 +307,8 @@ class OpAuthenticationRequestCostIT {
                 @Override protected void doFilterInternal(jakarta.servlet.http.HttpServletRequest request,
                         jakarta.servlet.http.HttpServletResponse response, jakarta.servlet.FilterChain chain)
                         throws java.io.IOException, jakarta.servlet.ServletException {
-                    var recorded = RECORDINGS.get(request.getHeader("X-Op-Auth-Trace"));
+                    var trace = request.getHeader("X-Op-Auth-Trace");
+                    var recorded = trace == null ? null : RECORDINGS.get(trace);
                     if (recorded == null) { chain.doFilter(request, response); return; }
                     try (var scope = MongoHttpDiagnosticsScope.open()) {
                         try { chain.doFilter(request, response); }

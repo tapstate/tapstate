@@ -133,4 +133,56 @@ class ConfigurationImportServiceTest {
         assertThatThrownBy(() -> f.service.status(OP, lost, admitted.operation().ticket().id())).isInstanceOf(TapstateException.class);
         assertThat(f.imports.commits).isZero();
     }
+
+    @Test void preflightVerifiesExplicitMatchFieldsWhilePreviewWorkspaceSkipsIt() {
+        var f = new Fixture();
+        var checked = new ArrayList<String>();
+        SchemaDerivation rejecting = new SchemaDerivation() {
+            @Override public void derive(String pipelineId) {}
+            @Override public void validateMatchFields(io.tapstate.core.model.PipelineResource pipeline, PublishedInputs inputs) {
+                checked.add(pipeline.id());
+                throw io.tapstate.core.dsl.MatchFieldsRules.unavailableOutput("sync_orders", "orders", "unverified-match-origin");
+            }
+        };
+        var strictValidation = new ApplyService(TapstateCatalog::load, f.definitions, f.audit,
+                new EmptySchemaStore(), PlanAdvisories.none(), rejecting);
+        var strictImport = new ConfigurationImportService(f.imports, f.codec, strictValidation, f.audit);
+        var mysql = new SourceResource("orders", null, "mysql", source("mysql").config(),
+                io.tapstate.core.model.SourceMode.CDC,
+                List.of(new io.tapstate.core.model.TableRef.Literal("items")), null, null);
+        var mongo = new SourceResource("mongo_dst", null, "mongodb",
+                Map.of("uri", "mongodb://localhost:27017/app"), null, null, null, null);
+        var pipeline = new io.tapstate.core.model.PipelineResource(
+                "match_import",
+                null,
+                List.of(io.tapstate.core.model.SourceRef.bare("orders")),
+                List.of(),
+                null,
+                new io.tapstate.core.model.ServeBlock.Inline(
+                        "serve_orders",
+                        io.tapstate.core.model.FromClause.list(io.tapstate.core.model.FromRef.literal("orders.items")),
+                        List.of(new io.tapstate.core.model.SyncElement(
+                                "sync_orders", "mongo_dst", io.tapstate.core.model.WriteMode.UPSERT, null, null,
+                                null, null, List.of("code"), null)),
+                        null,
+                        null),
+                null,
+                null);
+        var input = f.submit(payload(List.of(mysql, mongo, pipeline), List.of()));
+
+        assertThatThrownBy(() -> strictImport.preflight("admin", OP, () -> {}, input))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.CONFIGURATION_IMPORT_REFUSED);
+                    assertThat(failure.args()).containsEntry("reason", "invalid-definitions");
+                });
+        assertThat(checked).containsExactly("match_import");
+        assertThat(f.imports.admissions).isZero();
+
+        var writer = new CanonicalWriter();
+        var previewDrafts = List.of(mysql, mongo, pipeline).stream()
+                .map(resource -> new ArtifactDraft(null, writer.write(resource)))
+                .toList();
+        assertThatCode(() -> strictValidation.planPreviewWorkspace(previewDrafts)).doesNotThrowAnyException();
+        assertThat(checked).containsExactly("match_import");
+    }
 }

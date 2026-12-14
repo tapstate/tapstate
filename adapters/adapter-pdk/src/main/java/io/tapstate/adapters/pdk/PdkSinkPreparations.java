@@ -74,6 +74,14 @@ public final class PdkSinkPreparations {
     SinkPreparationStore.Attempt begin(TargetTable target){return store.begin(input(target));}
     void complete(SinkPreparationStore.Attempt original,boolean created){store.complete(original,new SinkPreparationStore.Result(created));}
     void requireReady(TargetTable target){if(load(target).phase()!=SinkPreparationStore.Phase.READY)throw new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED,Map.of("pipeline",scope.pipelineId()),null);}
+    java.util.Set<String> readyTables(java.util.Collection<TargetTable> targets) {
+        var inputs = targets.stream().map(this::input).distinct().toList();
+        var ready = new java.util.HashSet<String>();
+        for (var receipt : store.loadMany(inputs)) {
+            if (receipt.phase() == SinkPreparationStore.Phase.READY) ready.add(receipt.input().key().target());
+        }
+        return ready;
+    }
     void requireReady(java.util.Collection<TargetTable> targets) {
         var inputs = targets.stream().map(this::input).distinct().filter(input -> !opening.ready.contains(input)).toList();
         if (inputs.isEmpty()) return;
@@ -89,7 +97,8 @@ public final class PdkSinkPreparations {
             OnFullLoad policy,boolean fullLoad,TargetTable target) {
         if(!scope.pipelineId().equals(node.pipelineId()))throw new IllegalArgumentException("sink node belongs to another Pipeline");
         return new SinkPreparationStore.Input(new SinkPreparationStore.Key(scope,purpose,node.nodeId(),target.name()),modelHash(target),
-                io.tapstate.core.model.OnFullLoad.valueOf(policy.name()),fullLoad);
+                io.tapstate.core.model.OnFullLoad.valueOf(policy.name()), fullLoad,
+                target.matchFields() == null ? java.util.List.of() : target.matchFields(), target.matchOriginHash());
     }
     /** The original encoding and hash are shared with storage without an adapter dependency. */
     public static io.tapstate.core.common.PreparedTargetModel model(TargetTable target) {

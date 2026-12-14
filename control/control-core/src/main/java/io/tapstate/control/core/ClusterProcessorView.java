@@ -1,6 +1,8 @@
 package io.tapstate.control.core;
 
+import java.time.Instant;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
@@ -33,7 +35,23 @@ import java.util.TreeMap;
  */
 public record ClusterProcessorView(int index, int localIndex, String memberUuid, String nodeId, Long backlog,
         Map<String, Long> frontierGaps, Map<String, Long> frontierStalledMillis, Map<String, Long> queuedByStream,
-        Map<String, Long> inFlightByTable) {
+        Map<String, Long> inFlightByTable, Context context) {
+
+    public record Context(Source source, Instant measuredAt, List<String> measuredFrom, LocalIndexSource localIndexSource) {
+        public Context {
+            measuredFrom = List.copyOf(measuredFrom);
+        }
+
+        public enum Source { HAZELCAST_JOB_METRICS }
+        public enum LocalIndexSource { OBSERVED_WORKING_ORDER }
+    }
+
+    public ClusterProcessorView(int index, int localIndex, String memberUuid, String nodeId, Long backlog,
+            Map<String, Long> frontierGaps, Map<String, Long> frontierStalledMillis, Map<String, Long> queuedByStream,
+            Map<String, Long> inFlightByTable) {
+        this(index, localIndex, memberUuid, nodeId, backlog, frontierGaps, frontierStalledMillis, queuedByStream,
+                inFlightByTable, null);
+    }
 
     public ClusterProcessorView {
         frontierGaps = sorted(frontierGaps, "frontierGaps");

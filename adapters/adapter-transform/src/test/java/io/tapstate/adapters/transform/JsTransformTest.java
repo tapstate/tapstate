@@ -24,6 +24,17 @@ import org.junit.jupiter.api.Test;
  */
 class JsTransformTest {
 
+    @Test
+    void boundedScriptsCountBothEmittedAndReturnedRows() {
+        var row = Envelope.insert(1L, "orders", Map.of("id", 1), null);
+        try (var allowed = new JsPort("function process(r, ctx) { ctx.emit(r); return r; }", 2);
+                var refused = new JsPort("function process(r, ctx) { ctx.emit(r); ctx.emit(r); return r; }", 2)) {
+            assertThat(allowed.transform(row)).hasSize(2);
+            assertThatThrownBy(() -> refused.transform(row)).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(TransformError.ROW_EXPANSION_LIMIT));
+        }
+    }
+
     private static TransformPort js(String script) {
         return StatelessTransforms.js(script);
     }

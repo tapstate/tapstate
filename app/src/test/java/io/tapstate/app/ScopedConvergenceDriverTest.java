@@ -7,6 +7,7 @@ import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.DeliveryReading;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.Observation;
+import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.RateSample;
 import io.tapstate.core.lifecycle.StateJson;
@@ -23,6 +24,7 @@ import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelineIntentStore;
 import io.tapstate.spi.store.PipelineStoreViews;
 import io.tapstate.spi.store.StateStore;
+import io.tapstate.spi.store.StartAdmission;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -64,7 +66,7 @@ class ScopedConvergenceDriverTest {
     private final InMemoryWorkloadClaimStore claims = new InMemoryWorkloadClaimStore();
     private final Intents intents = new Intents();
     private final Views views = new Views();
-    private PipelineActuationOwnership ownership = mock(PipelineActuationOwnership.class);
+    private PipelineActuationOwnership ownership = ownershipWithNoPendingStop();
     private boolean realOwnership;
     private final AtomicBoolean eligible = new AtomicBoolean(true);
     private final AtomicBoolean carrying = new AtomicBoolean();
@@ -90,6 +92,12 @@ class ScopedConvergenceDriverTest {
     private ProcessObservationWriter observationWrites;
     private StoppedTerminalRecheck stoppedRecheck;
     private DeliveryReading stoppedDelivery;
+
+    private static PipelineActuationOwnership ownershipWithNoPendingStop() {
+        var ownership = mock(PipelineActuationOwnership.class);
+        when(ownership.finishStoppedRelease(any())).thenReturn(true);
+        return ownership;
+    }
 
     private ConvergenceDriver driver() {
         claims.acquire(KEY, OWNER, 7, Duration.ofMinutes(1));
@@ -168,6 +176,7 @@ class ScopedConvergenceDriverTest {
         var alarmScope=AlertEvaluationHostTest.definition("pipeline.failed").header().identity().scope();
         var rules=new ArrayList<io.tapstate.core.alerting.AlertConfiguration.Definition>();var providers=new java.util.HashSet<String>();
         for(var type:catalog.types()){
+            if (type.kind() != io.tapstate.core.alerting.AlarmTypeCatalog.Kind.STATEFUL) continue;
             var header=io.tapstate.core.alerting.AlertConfiguration.Header.create(io.tapstate.core.alerting.AlertConfiguration.Identity.create(io.tapstate.core.alerting.AlertConfiguration.Kind.RULE,alarmScope,"builtin-"+type.id()),io.tapstate.core.alerting.AlertChannelPolicy.Deployment.ON_PREM,java.time.Instant.now(),"operator");
             rules.add(new io.tapstate.core.alerting.AlertConfiguration.Rule(header,"Rule",type.id(),type.version(),new io.tapstate.core.alerting.AlertConfiguration.Resources(type.resourceKinds(),true,java.util.Set.of()),type.validatedParameters(Map.of()),null,true,null).validated(catalog).enrolled(null));providers.add(type.providerId());
         }
@@ -643,6 +652,44 @@ class ScopedConvergenceDriverTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aRefusedExplicitStartNeverStartsPreparationOrTeardown(boolean deferred) {
+        var desired = new DesiredState("orders", PipelineState.RUNNING, "original", false, null, !deferred,
+                deferred ? null : 0L);
+        var snapshot = new PipelineIntentSnapshot(FIRST, 4, desired, null, StartAdmission.WAITING);
+        if (deferred) {
+            intents.snapshot = null;
+            intents.pending = new PipelineIntentStore.PendingStart(snapshot,
+                    mock(io.tapstate.spi.store.PipelinePreparationInputs.class));
+            deferredStart = pending -> { throw new AssertionError("a refused start cannot prepare CACHE"); };
+        } else {
+            intents.snapshot = snapshot;
+            carrying.set(true);
+            views.state(FIRST).compareAndSwap("orders", 0, StateJson.of(PipelineState.RUNNING), T0);
+        }
+        var previous = views.state(FIRST).read("orders");
+        var refusal = new ObservationFailure(IoError.SRS_EVENT_MODEL_UNAVAILABLE.code(), Map.of());
+        try (var driver = driver().withStartAdmissionCheck(ignored -> Optional.of(refusal))) {
+            driver.reconcile();
+            assertThat(intents.refusals).containsExactly(refusal);
+            assertThat(views.state(FIRST).read("orders")).isEqualTo(previous);
+            assertThat(passes).isEmpty();
+            assertThat(carrying.get()).isEqualTo(!deferred);
+        }
+    }
+
+    @Test void aStartThatMayHaveEffectsKeepsItsExistingRecoveryPath() {
+        var desired = new DesiredState("orders", PipelineState.RUNNING, "original");
+        intents.snapshot = new PipelineIntentSnapshot(FIRST, 4, desired, null, StartAdmission.EFFECTS_POSSIBLE);
+        try (var driver = driver().withStartAdmissionCheck(ignored -> {
+            throw new AssertionError("an admitted start must retain its original recovery eligibility");
+        })) {
+            driver.reconcile();
+            assertThat(carrying).isTrue();
+        }
+    }
+
     @Test void pendingStartsCannotTakeEverySlotFromPeriodicWork() throws Exception {
         var outcomes = new java.util.concurrent.CountDownLatch(1);
         var release = new java.util.concurrent.CountDownLatch(1);
@@ -962,7 +1009,7 @@ class ScopedConvergenceDriverTest {
             var ports = new ConvergenceDriver.ScopedPorts(input, mock(PipelineStoreViews.class), () -> {},
                     ignored -> { throw new AssertionError("no prepared intent"); }, ignored -> RebuildAdmission.never(), ignored -> {});
             var driver = ConvergenceDriver.scoped(mock(PipelineConverger.class), mock(ObservationPublisher.class),
-                    null, MetricsExport.none(), () -> true, mock(PipelineActuationOwnership.class), ports, null, work);
+                    null, MetricsExport.none(), () -> true, ownershipWithNoPendingStop(), ports, null, work);
             try {
                 driver.reconcile();
                 assertThat(firstEntered.await(5, TimeUnit.SECONDS)).isTrue();
@@ -1327,6 +1374,11 @@ class ScopedConvergenceDriverTest {
         private List<String> ids = List.of("orders");
         private RuntimeException loadFailure;
         private PendingStart pending;
+        private final List<ObservationFailure> refusals = new ArrayList<>();
+        @Override public boolean refuseStartBeforeEffects(PipelineIntentSnapshot original, ObservationFailure refusal) {
+            refusals.add(refusal);
+            return true;
+        }
         @Override public Optional<PendingStart> pendingStart(String id) { return Optional.ofNullable(pending); }
         private int loads;
         private boolean hints = true;

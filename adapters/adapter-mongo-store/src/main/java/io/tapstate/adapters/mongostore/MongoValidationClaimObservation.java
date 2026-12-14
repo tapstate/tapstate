@@ -129,7 +129,7 @@ final class MongoValidationClaimObservation {
         if (row == null) return Optional.empty();
         var schema = one(row, "observedSchema", "business");
         MongoCacheBusinessIdentity.requireObservedAdmission(one(row, "observedIdentity", "cluster"), schema, scope);
-        if (!scope.equals(MongoValidationSchema.scope(MongoValidationSchema.requireVersionTwo(schema, "READY"))))
+        if (!scope.equals(MongoValidationSchema.scope(MongoValidationSchema.requireCacheMarker(schema, "READY"))))
             throw fenced();
         var control = one(row, "observedControl", controlId);
         MongoValidationCachePreparations.validateRoot(control, scope, pipeline);

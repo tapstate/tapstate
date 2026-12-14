@@ -19,6 +19,44 @@ import java.util.Map;
 class RowExpressionsTest {
 
     @Test
+    void imageReplayRequiresNamedFieldsAndAnEventDefinedClock() {
+        assertThat(RowExpressions.supportsImageReplay("has(before.active) && after.active && ts > 0")).isTrue();
+        assertThat(RowExpressions.supportsImageReplay("size(before) > 0")).isFalse();
+        assertThat(RowExpressions.supportsImageReplay("now()")).isFalse();
+        assertThat(RowExpressions.supportsImageReplay("today('UTC')")).isFalse();
+    }
+
+    @Test
+    void filterReplayDistinguishesDeleteDispatchFromEventContextPredicates() {
+        for (String safe : java.util.List.of(
+                "after.active == true",
+                "true",
+                "op == 'd' ? before.active : after.active",
+                "op != 'd' ? after.active : before.active",
+                "op == 'd' ? !has(before.active) || before.active : after.active",
+                "op == 'd' ? true : after.active",
+                "op == 'd' ? before.tags.exists(before, before > 0) : after.tags.exists(before, before > 0)")) {
+            assertThat(RowExpressions.rowInputs(safe).supportsFilterReplay())
+                    .as("expected replayable filter predicate: %s", safe).isTrue();
+        }
+        for (String unsafe : java.util.List.of(
+                "op == 'c' && after.active",
+                "op == 'u' && after.active",
+                "op != 'd' && after.active",
+                "op == 'd' ? before.active : op == 'u' && after.active",
+                "op == 'd' ? false : after.active",
+                "op == 'd' ? before.a : after.b",
+                "ts >= 100 && after.active",
+                "before.x == 1 && after.x == 2",
+                "has(schema.revision) && after.active",
+                "now() > timestamp('2000-01-01T00:00:00Z')",
+                "op == 'd' ? size(before) > 0 : size(after) > 0")) {
+            assertThat(RowExpressions.rowInputs(unsafe).supportsFilterReplay())
+                    .as("expected non-replayable filter predicate: %s", unsafe).isFalse();
+        }
+    }
+
+    @Test
     @DisplayName("predicateAst compiles a bool row predicate to a checked AST")
     void predicateAstCompilesBoolPredicate() {
         CelAbstractSyntaxTree ast = RowExpressions.predicateAst("after.deleted == 0");

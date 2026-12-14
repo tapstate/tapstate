@@ -131,7 +131,16 @@ public final class ResumeMetrics {
     }
 
     public record Checkpoint(CheckpointDoc state, Binding applied, long unavailableRevision, Prior prior,
-            Baseline pauseCandidate) {
+            Baseline pauseCandidate, PendingPipelineResume resume, StopReservation stopReservation) {
+        public Checkpoint(CheckpointDoc state, Binding applied, long unavailableRevision, Prior prior,
+                Baseline pauseCandidate, StopReservation stopReservation) {
+            this(state, applied, unavailableRevision, prior, pauseCandidate, null, stopReservation);
+        }
+        public Checkpoint(CheckpointDoc state, Binding applied, long unavailableRevision, Prior prior,
+                Baseline pauseCandidate) {
+            this(state, applied, unavailableRevision, prior, pauseCandidate, null);
+        }
+
         public Checkpoint(CheckpointDoc state, Binding applied, long unavailableRevision, Prior prior) {
             this(state, applied, unavailableRevision, prior, null);
         }

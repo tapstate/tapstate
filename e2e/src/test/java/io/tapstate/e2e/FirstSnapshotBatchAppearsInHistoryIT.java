@@ -53,6 +53,63 @@ class FirstSnapshotBatchAppearsInHistoryIT {
     private static final Duration WAIT = Duration.ofSeconds(90);
 
     @Test
+    void recoveringAHistorySampleFromAClaimConflictAuditsTheCatalogOnce(@TempDir Path directory) throws Exception {
+        try (var mongoServer = NetworkedMongo.startWithTestCommands();
+                var storage = PreparedNativeStore.createOn(mongoServer);
+                var server = InProcessServer.startPrepared(storage);
+                var config = MongoConfigurationDomain.openExisting(
+                        new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)));
+                var cache = MongoCacheDomain.connect(config.bindings().load().orElseThrow().cache(),
+                        Duration.ofSeconds(5), "history-retry-fixture");
+                var mongo = MongoClients.create(storage.cacheUri())) {
+            var running = RunningPipeline.started(server, directory, storage);
+            assertThat(server.stopPublishingObservationsAndAwaitWorkers()).isEqualTo(1);
+            server.awaitObservationWorkersIdle();
+
+            var pipeline = running.pipelineId();
+            var scope = config.intents().load(pipeline).orElseThrow().scope();
+            var claims = cache.workloadClaims(config.bindings().cachePreparation().orElseThrow().businessScope());
+            var lease = claims.readPipeline(scope).orElseThrow();
+            assertThat(lease.leased()).isTrue();
+            var claim = WorkloadClaimFence.from(lease.claim());
+            var database = mongo.getDatabase(storage.cacheDatabase());
+            var admin = mongo.getDatabase("admin");
+            var history = SystemCollections.CACHE_PIPELINE_RATE_HISTORY;
+            var claimTable = SystemCollections.CACHE_WORKLOAD_CLAIMS;
+            var indexes = new Document("command.listIndexes", history.collectionName());
+            var sample = new RateSample(pipeline, Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS),
+                    Map.of("records.out", ROWS), Map.of(), null);
+            var row = new Document("pipelineId", pipeline).append("observedAt", Date.from(sample.observedAt()));
+
+            database.runCommand(new Document("profile", 1).append("filter", indexes));
+            try {
+                var fault = new Document("configureFailPoint", "failCommand")
+                        .append("mode", new Document("times", 1))
+                        .append("data", new Document("failCommands", List.of("update"))
+                                .append("namespace", database.getName() + "." + claimTable.collectionName())
+                                .append("errorCode", 112).append("errorLabels", List.of("TransientTransactionError")));
+                var armed = admin.runCommand(fault);
+                Document cleared;
+                try {
+                    server.offerInitialLoadSample(scope, claim, sample);
+                    server.awaitObservationWorkersIdle();
+                } finally {
+                    cleared = admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+                }
+                assertThat(((Number) cleared.get("count")).longValue())
+                        .as("the fenced sample encountered the injected conflict")
+                        .isEqualTo(((Number) armed.get("count")).longValue() + 1);
+                assertThat(history.on(database).countDocuments(row)).as("the retried sample was retained once").isEqualTo(1);
+                assertThat(database.getCollection("system.profile").countDocuments(indexes))
+                        .as("a rejected claim attempt must not audit the history catalog")
+                        .isEqualTo(1);
+            } finally {
+                database.runCommand(new Document("profile", 0).append("filter", "unset"));
+            }
+        }
+    }
+
+    @Test
     void stopReleasesActuationAfterARejectedInitialLoadSample(@TempDir Path directory) throws Exception {
         DockerGate.require();
         try (var storage = PreparedNativeStore.create(); var server = InProcessServer.startPrepared(storage);

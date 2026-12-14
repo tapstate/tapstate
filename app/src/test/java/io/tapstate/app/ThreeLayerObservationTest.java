@@ -10,7 +10,9 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.*;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.spi.store.*;
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
@@ -76,6 +78,88 @@ class ThreeLayerObservationTest {
         assertThatThrownBy(() -> f.port.state().read("pipeline")).isInstanceOf(TapstateException.class);
     }
 
+    @Test void explainUsesTheActiveCheckpointToDistinguishClosingFromStopped() {
+        var f = new Fixture();
+        var states = f.stopCheckpoints();
+        when(states.read("pipeline")).thenReturn(Optional.of(
+                CheckpointDoc.initial("pipeline", StateJson.of(PipelineState.RUNNING), Instant.EPOCH)));
+        assertThat(f.explain().pending().reason()).isEqualTo(PipelineExplanation.PendingReason.STOP_PENDING);
+
+        when(states.read("pipeline")).thenReturn(Optional.of(
+                CheckpointDoc.initial("pipeline", StateJson.of(PipelineState.STOPPED), Instant.EPOCH)));
+        assertThat(f.explain().pending()).isNull();
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void explainKeepsTheDiagnosisWhenItsOriginalGenerationIsNoLongerActive(boolean alreadyReplaced) {
+        var f = new Fixture();
+        var intent = f.stopIntent();
+        var intents = f.intents();
+        var before = f.explain();
+        when(intents.load("pipeline")).thenAnswer(call -> {
+            f.mapping.set(alreadyReplaced
+                    ? new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.ACTIVE, null)
+                    : new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.REBUILDING, "clear"));
+            return Optional.of(intent);
+        });
+
+        var during = f.explain();
+        assertThat(during.state()).isEqualTo(PipelineState.RUNNING);
+        assertThat(during.kind()).isEqualTo(before.kind());
+        assertThat(during.pending()).isNull();
+        verify(f.cache, never()).pipelineStates(any(PipelineIntentScope.class));
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void explainDiscardsOnlyAFenceProvenToComeFromAChangedGeneration(boolean replaced) {
+        var f = new Fixture();
+        var states = f.stopCheckpoints();
+        var fenced = new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
+        when(states.read("pipeline")).thenAnswer(call -> {
+            if (replaced) f.mapping.set(new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.ACTIVE, null));
+            throw fenced;
+        });
+
+        if (replaced) {
+            assertThat(f.explain().pending()).isNull();
+        } else {
+            assertThatThrownBy(f::explain).isSameAs(fenced);
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void explainDiscardsASuccessfulStopCheckpointReadAfterTheOriginalMappingChanges(boolean replaced) {
+        var f = new Fixture();
+        var states = f.stopCheckpoints();
+        var running = CheckpointDoc.initial("pipeline", StateJson.of(PipelineState.RUNNING), Instant.EPOCH);
+        when(states.read("pipeline")).thenReturn(Optional.of(running));
+        var before = f.explain();
+        assertThat(before.pending().reason()).isEqualTo(PipelineExplanation.PendingReason.STOP_PENDING);
+        when(states.read("pipeline")).thenAnswer(call -> {
+            f.mapping.set(replaced
+                    ? new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.ACTIVE, null)
+                    : new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.REBUILDING, "clear"));
+            return Optional.of(running);
+        });
+
+        var after = f.explain();
+        assertThat(after.state()).isEqualTo(before.state());
+        assertThat(after.kind()).isEqualTo(before.kind());
+        assertThat(after.pending()).isNull();
+    }
+
+    @Test void explainPropagatesAnUnrelatedCheckpointReadFailureEvenDuringRebuild() {
+        var f = new Fixture();
+        var states = f.stopCheckpoints();
+        var unavailable = StorageRuntime.unavailable();
+        when(states.read("pipeline")).thenAnswer(call -> {
+            f.mapping.set(new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.REBUILDING, "clear"));
+            throw unavailable;
+        });
+
+        assertThatThrownBy(f::explain).isSameAs(unavailable);
+    }
+
     @Test void retirementAllowsDisplayReadsWithoutOpeningTheFencedCacheGeneration() {
         var f = new Fixture();
         f.mapping.set(new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.RETIRING, "delete"));
@@ -85,6 +169,93 @@ class ThreeLayerObservationTest {
         assertThatThrownBy(() -> f.port.scope("pipeline")).isInstanceOfSatisfying(TapstateException.class,
                 failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
         verifyNoInteractions(f.cache, f.recoveries, f.preparations);
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void retiringPipelineProjectsStoppedStatusForResumeWithoutOpeningCache(boolean previouslyPrepared) {
+        var f = new Fixture();
+        var retiringMapping = new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.RETIRING, "delete-op");
+        f.mapping.set(retiringMapping);
+        var node = new WorkloadClaimFence(
+                new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node-1"),
+                new WorkloadOwner("node-1", "boot-1"), 1, 0, 1);
+        var preparation = previouslyPrepared
+                ? new PipelinePreparation("pipeline", 1, PipelinePreparation.Phase.COMPLETE, f.scope, UUID.randomUUID().toString(), node)
+                : new PipelinePreparation("pipeline", 1, PipelinePreparation.Phase.UNASSIGNED, null, null, null);
+        var desired = new DesiredState("pipeline", PipelineState.STOPPED, "hash", false);
+        var retiringHeader = new MongoConfigurationDomain.PipelineDisplayHeader(retiringMapping, preparation,
+                Optional.of(desired), Optional.empty(), false);
+        var ids = List.of("pipeline");
+        when(f.configuration.pipelineDisplayHeadersBeforeCache(eq(ids), any(CacheBusinessScope.class)))
+                .thenReturn(Map.of("pipeline", retiringHeader));
+        when(f.configuration.pipelineDisplayHeaders(ids, false))
+                .thenReturn(Map.of("pipeline", retiringHeader));
+        var memory = new InMemoryStorePort();
+        memory.artifacts().save(new PipelineResource("pipeline", null, List.of(), null, null, null, null, null));
+        var artifacts = new ArtifactQueryService(memory.artifacts());
+        var observations = new PipelineObservationQueryService(artifacts, f.port.observations());
+        var catalog = new PipelineCatalogService(artifacts, new PipelineDraftService(mock(PipelineDraftStore.class)),
+                observations, f.port);
+
+        var detail = catalog.find("pipeline").orElseThrow();
+        assertThat(detail.status().state()).isEqualTo(PipelineCatalogItem.DisplayState.STOPPED);
+        assertThat(detail.status().displayState()).isEqualTo(PipelineCatalogItem.UiState.STOPPED);
+        assertThat(detail.status().desiredState()).isEqualTo(PipelineState.STOPPED);
+        assertThat(detail.status().observedState()).isNull();
+        assertThat(detail.status().stopState()).isNull();
+        assertThat(detail.status().failure()).isNull();
+        assertThat(catalog.list()).containsExactly(detail);
+        assertThat(observations.findStatusWithPlan(detail)).isEmpty();
+        assertThat(f.port.observations().readAll(ids)).isEmpty();
+        verifyNoInteractions(f.cache);
+    }
+
+    @Test void mixedCatalogPageProjectsRetiringAsStoppedWithoutReadingItsCacheScope() {
+        var f = new Fixture();
+        var node = new WorkloadClaimFence(
+                new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node-1"),
+                new WorkloadOwner("node-1", "boot-1"), 1, 0, 1);
+        var activeScope = new PipelineIntentScope("cluster", 1, "cache", "active", 1);
+        var retiringScope = new PipelineIntentScope("cluster", 1, "cache", "retiring", 1);
+        var activeMapping = new PipelineStateMapping("active", 1, PipelineStateMapping.Phase.ACTIVE, null);
+        var retiringMapping = new PipelineStateMapping("retiring", 1, PipelineStateMapping.Phase.RETIRING, "delete-op");
+        var activePrep = new PipelinePreparation("active", 1, PipelinePreparation.Phase.COMPLETE,
+                activeScope, UUID.randomUUID().toString(), node);
+        var retiringPrep = new PipelinePreparation("retiring", 1, PipelinePreparation.Phase.COMPLETE,
+                retiringScope, UUID.randomUUID().toString(), node);
+        var page = List.of("active", "retiring");
+        var before = Map.of(
+                "active", new MongoConfigurationDomain.PipelineDisplayHeader(activeMapping, activePrep,
+                        Optional.empty(), Optional.empty(), false),
+                "retiring", new MongoConfigurationDomain.PipelineDisplayHeader(retiringMapping, retiringPrep,
+                        Optional.empty(), Optional.empty(), false));
+        var after = Map.of(
+                "active", new MongoConfigurationDomain.PipelineDisplayHeader(activeMapping, activePrep,
+                        Optional.of(new DesiredState("active", PipelineState.RUNNING, "hash")), Optional.empty(), false),
+                "retiring", new MongoConfigurationDomain.PipelineDisplayHeader(retiringMapping, retiringPrep,
+                        Optional.of(new DesiredState("retiring", PipelineState.STOPPED, "hash")), Optional.empty(), false));
+        when(f.configuration.pipelineDisplayHeadersBeforeCache(eq(page), any(CacheBusinessScope.class))).thenReturn(before);
+        when(f.configuration.pipelineDisplayHeadersAfterCache(page, List.of("active"), before)).thenReturn(after);
+        var activeObserved = new Observation("active", PipelineState.RUNNING, Map.of(), Map.of(), Map.of(), null, Instant.EPOCH);
+        when(f.cache.pipelineObservationBatch(eq(List.of(activeScope)), any(), eq(true))).thenReturn(Map.of(
+                "active", new MongoCacheDomain.PipelineObservationReading(Optional.of(activeObserved), false, PipelineState.RUNNING)));
+
+        var memory = new InMemoryStorePort();
+        memory.artifacts().save(new PipelineResource("active", null, List.of(), null, null, null, null, null));
+        memory.artifacts().save(new PipelineResource("retiring", null, List.of(), null, null, null, null, null));
+        var artifacts = new ArtifactQueryService(memory.artifacts());
+        var catalog = new PipelineCatalogService(artifacts, new PipelineDraftService(mock(PipelineDraftStore.class)),
+                new PipelineObservationQueryService(artifacts, f.port.observations()), f.port);
+
+        var items = catalog.list();
+        var byId = items.stream().collect(java.util.stream.Collectors.toMap(PipelineCatalogItem::id, item -> item));
+        assertThat(byId.get("active").status().displayState()).isEqualTo(PipelineCatalogItem.UiState.RUNNING);
+        assertThat(byId.get("retiring").status().state()).isEqualTo(PipelineCatalogItem.DisplayState.STOPPED);
+        assertThat(byId.get("retiring").status().displayState()).isEqualTo(PipelineCatalogItem.UiState.STOPPED);
+        assertThat(byId.get("retiring").status().stopState()).isNull();
+        assertThat(byId.get("retiring").status().observedState()).isNull();
+        verify(f.cache).pipelineObservationBatch(eq(List.of(activeScope)), any(), eq(true));
+        verifyNoMoreInteractions(f.cache);
     }
 
     @ParameterizedTest @ValueSource(booleans = {false, true})
@@ -119,6 +290,44 @@ class ThreeLayerObservationTest {
         var f = new Fixture();
         assertThat(f.port.observations().read("pipeline")).contains(f.observed);
         verify(f.cache).pipelineObservations(f.scope);
+    }
+
+    @Test void aSnapshotReadChecksForClearingStartAdmissionAfterReadingCache() {
+        var f = new Fixture();
+        var stopped = new DesiredState("pipeline", PipelineState.STOPPED, "hash", true);
+        var clearing = new DesiredState("pipeline", PipelineState.RUNNING, "hash", true, "hash", true, 1L);
+        var latest = new AtomicReference<>(new PipelineIntentSnapshot(f.scope, 2, stopped));
+        when(f.configuration.loadSnapshotIntent("pipeline")).thenAnswer(call -> Optional.of(latest.get()));
+        var tables = Map.of("orders", new TableSnapshot(3, 3L, 100, true));
+        var previous = new Observation("pipeline", PipelineState.RUNNING, Map.of(), tables, Map.of(), null, Instant.EPOCH);
+        when(f.observations.read("pipeline")).thenReturn(Optional.of(previous));
+        var query = new PipelineObservationQueryService(new ArtifactQueryService(f.artifacts), f.port.observations(),
+                ExecutionPlans.NONE, List::of, PipelineStatusDiagnostics.NONE, java.time.Clock.systemUTC(), f.port::readSnapshot);
+
+        assertThat(query.snapshot("pipeline").snapshot()).isEqualTo(tables);
+        when(f.observations.read("pipeline")).thenAnswer(call -> {
+            latest.set(new PipelineIntentSnapshot(f.scope, 3, clearing));
+            return Optional.of(previous);
+        });
+
+        assertThat(query.snapshot("pipeline").snapshot()).isEmpty();
+        assertThat(query.publishedSnapshot("pipeline").snapshot()).isEqualTo(tables);
+    }
+
+    @Test void aPublishedSnapshotKeepsItsTableMapWhenTheIntentCannotBeRead() {
+        var f = new Fixture();
+        var tables = Map.of("orders", new TableSnapshot(3, 3L, 100, true));
+        var load = new InitialLoad("execution", Instant.EPOCH, "snapshot_only", Map.of());
+        var previous = new Observation("pipeline", PipelineState.RUNNING, Map.of(), tables, Map.of(), null,
+                Instant.EPOCH, List.of(), load);
+        when(f.observations.read("pipeline")).thenReturn(Optional.of(previous));
+        var failure = StorageRuntime.unavailable();
+        when(f.configuration.loadSnapshotIntent("pipeline")).thenThrow(failure);
+
+        var compatible = f.port.readSnapshot("pipeline", false).orElseThrow();
+        assertThat(compatible.observation().snapshot()).isEqualTo(tables);
+        assertThat(compatible.current()).isFalse();
+        assertThatThrownBy(() -> f.port.readSnapshot("pipeline", true)).isSameAs(failure);
     }
 
     @ParameterizedTest
@@ -297,6 +506,32 @@ class ThreeLayerObservationTest {
                 new PipelineStateMapping("pipeline", 1, PipelineStateMapping.Phase.ACTIVE, null));
         final Observation observed = new Observation("pipeline", PipelineState.RUNNING, Map.of(), Map.of(), Map.of(), null, Instant.EPOCH);
         final ThreeLayerStorePort port;
+        PipelineIntentSnapshot stopIntent() {
+            return new PipelineIntentSnapshot(scope, 2, new DesiredState("pipeline", PipelineState.STOPPED, "hash", true));
+        }
+
+        PipelineIntentStore intents() {
+            var intents = mock(PipelineIntentStore.class);
+            when(configuration.intents()).thenReturn(intents);
+            return intents;
+        }
+
+        StateStore stopCheckpoints() {
+            var intents = intents();
+            when(intents.load("pipeline")).thenReturn(Optional.of(stopIntent()));
+            var states = mock(StateStore.class);
+            when(cache.pipelineStates(scope)).thenReturn(states);
+            return states;
+        }
+
+        PipelineExplanation explain() {
+            var beans = new org.springframework.beans.factory.support.StaticListableBeanFactory();
+            var service = new ControlPlaneConfiguration().pipelineExplainService(new ArtifactQueryService(artifacts),
+                    port, Clock.fixed(Instant.EPOCH, ZoneOffset.UTC),
+                    beans.getBeanProvider(com.hazelcast.core.HazelcastInstance.class));
+            return service.explain("pipeline");
+        }
+
         Fixture() {
             when(configuration.pipelineStates()).thenReturn(mappings);
             when(configuration.artifacts()).thenReturn(artifacts);

@@ -8,4 +8,8 @@ public interface ChangeStreamReadyObserver {
     String USER_CONTEXT_KEY = "tapstate.srs.change-stream-ready";
 
     boolean ready(Object executionIdentity, long jobId, long executionId, Instant readyAt);
+
+    default boolean ready(Object executionIdentity, long jobId, long executionId, String stream, Instant readyAt) {
+        return ready(executionIdentity, jobId, executionId, readyAt);
+    }
 }

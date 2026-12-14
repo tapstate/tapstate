@@ -9,6 +9,8 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -90,18 +92,25 @@ class AnObjectIdReadsBackTheSameThroughBothFacesIT {
                     .hasSize(COLUMNS + 1)
                     .contains("_id", "a01", "a15");
 
-            // (2) Both faces, on one document. The follow is opened first and the document written after,
-            // so the same write is what each face answers about - reading the seeded one on the browse
-            // face and a different one on the follow face would compare two identities and pass on any
-            // implementation that rendered both the same way.
+            // (2) Wait for this follow to deliver a change before inserting the document under test.
+            // The WebSocket upgrade can finish before the connector has positioned its capture cursor.
             try (ControlPlane.Follow following = control.follow(SOURCE_ID, COLLECTION, null)) {
-                Document written = columns();
+                long deadline = System.nanoTime() + TIMEOUT.toNanos();
+                awaitFollowReady(following, mongo, data);
+
+                Document written = columns().append("a01", 0);
                 mongo.insert(data, COLLECTION, written);
                 ObjectId writtenId = written.getObjectId("_id");
 
-                String onTheFollowFace = lastIdentityOf(following.awaitFrame(
-                        frame -> identityOf(frame) != null, TIMEOUT,
-                        "the change the follow face carries for the document just written"));
+                // Identify the target by its fixture value so a wrong ObjectId still fails the comparison.
+                Predicate<Map<String, Object>> target = frame -> "INSERT".equals(frame.get("kind"))
+                        && frame.get("after") instanceof Map<?, ?> row
+                        && row.get("a01") instanceof Number column && column.longValue() == 0;
+                Map<String, Object> targetFrame = following.awaitFrame(
+                                target, Duration.ofNanos(deadline - System.nanoTime()),
+                                "the change the follow face carries for the document just written")
+                        .stream().filter(target).findFirst().orElseThrow();
+                Object onTheFollowFace = ((Map<?, ?>) targetFrame.get("after")).get("_id");
 
                 String onTheBrowseFace = browsedIdentity(control, writtenId);
 
@@ -116,24 +125,19 @@ class AnObjectIdReadsBackTheSameThroughBothFacesIT {
         }
     }
 
-    /** The identity a follow frame carries, from whichever side of the change the store described. */
-    private static String identityOf(Map<String, Object> frame) {
-        Object row = frame.get("after") != null ? frame.get("after") : frame.get("before");
-        return row instanceof Map<?, ?> fields && fields.get("_id") != null
-                ? String.valueOf(fields.get("_id"))
-                : null;
-    }
-
-    /** The identity the last frame delivered carries, which is the one the write under test produced. */
-    private static String lastIdentityOf(List<Map<String, Object>> delivered) {
-        String identity = null;
-        for (Map<String, Object> frame : delivered) {
-            String carried = identityOf(frame);
-            if (carried != null) {
-                identity = carried;
+    private static void awaitFollowReady(ControlPlane.Follow following, MongoEndpoints mongo, EndpointAddress data) {
+        AtomicInteger nextProbeValue = new AtomicInteger(-1);
+        Await.until("an update to the seeded row on this follow", TIMEOUT, () -> {
+            if (following.frames().stream().anyMatch(frame -> "UPDATE".equals(frame.get("kind"))
+                    && frame.get("after") instanceof Map<?, ?> row
+                    && row.get("a01") instanceof Number column && column.longValue() < 0)) {
+                return true;
             }
-        }
-        return identity;
+            // An update sent before capture starts can be missed. Give each probe a new value on the
+            // seed row so MongoDB always records a change. The target document is inserted only once.
+            mongo.update(data, COLLECTION, Map.of("a15", COLUMNS), Map.of("a01", nextProbeValue.getAndDecrement()));
+            return false;
+        }, () -> "WebSocket frames " + following.frames());
     }
 
     /** The identity the browse face answers with for the document just written. */

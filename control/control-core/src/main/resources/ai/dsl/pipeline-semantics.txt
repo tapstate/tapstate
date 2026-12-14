@@ -94,7 +94,8 @@ explicit upstream.
 ### Filter
 
 `filter.expr` is a CEL boolean predicate over the event envelope. Row events
-whose result is false are dropped. Non-row DDL events bypass the filter so a
+whose result is false are dropped on the ordinary path. For explicit target
+matching, evaluate membership on each side of the change as described below. Non-row DDL events bypass the filter so a
 predicate cannot silently swallow schema evolution.
 
 ### Map
@@ -112,8 +113,9 @@ Rules run in declaration order. Declared outputs come first, followed by
 unlisted input fields in input order. An output wins over a pass-through field
 with the same name. A rename consumes its source name. A rename whose source is
 missing produces nothing and does not suppress an unrelated same-named input.
-Map applies to the `after` row image; events with no `after` image, including
-deletes and DDL, pass through unchanged.
+Map normally projects the `after` image. Explicit matching also needs the
+previous projected values for deletes and moves. Keep the input columns needed
+to reconstruct them. DDL does not carry row values.
 
 ### JavaScript
 
@@ -134,21 +136,26 @@ multi-item list `from` defines the fan-in.
 
 `nest` materializes related streams into documents. Its alias-map `from` names
 the available streams. `root.from` selects the parent alias; `root.key` defines
-the parent upsert key; `root.mode` declares its write shape. Each `embed`:
+the identity used to assemble parent state. Select the destination identity on
+the sync element after all transforms. Each `embed`:
 
 - selects a child alias with `from`;
 - maps child fields to parent fields through `on`;
 - chooses `array`, `object`, or `flat` with `as`;
 - writes array/object at `path`; flat must omit both `path` and `arrayKey` and merges one row into the parent;
-- may define `key`, `arrayKey` for arrays, `ignoreUpdates`, and `trackKeyChanges`;
+- identifies each child row by `key` using the preprocessed child field names;
+- uses the effective child key to locate array elements when `arrayKey` is
+  absent. Leave it absent on new arrays. Preserve and recheck an existing
+  explicit `arrayKey` independently, even when editing `key`;
+- may set `ignoreUpdates` and `trackKeyChanges`;
 - may recursively contain more `embed` entries.
 
 Flat supports one-to-one children and many-to-one shared referenced rows. Several flat siblings may
 merge into one parent when their output fields are disjoint. A second live row under one parent is a
-one-to-many relationship and stops with `nest.flat-cardinality-violation`; use `array` for that shape.
+one-to-many relationship and stops with `TS0490014`; use `array` for that shape.
 Fields may not overlap the parent, another flat child, or an object/array path. Discovered models catch
 known conflicts before start and actual rows catch dynamic or model-less conflicts at runtime with
-`nest.flat-field-conflict`. Rename or drop fields in an upstream map, retaining any join/key fields until
+`TS0490005`. Rename or drop fields in an upstream map, retaining any join/key fields until
 after Nest has used them.
 
 `primary_key`, `order: main_first|sub_first`, capacity settings, and key-tracking switches provide
@@ -195,6 +202,41 @@ surfaces:
 - `push`: event-stream egress. `source` names a target connection supplier;
   `topic` selects the destination. `format` is either a whole-payload CEL value
   or an ordered field-rule map. Do not add a connector `type` field.
+
+### Destination match fields
+
+Use explicit keys only on a sync element whose effective write mode is
+`upsert`. Select final, top-level output fields after all transformations.
+Resolve each destination independently.
+
+1. Apply the table rename. Use an exact final name in `match_fields_by_table`.
+   An unknown override is an error. Check the entire mapping after renaming.
+2. Use `match_fields` for every remaining table. Test the default only where
+   it applies. A fully overridden table can lack a default field.
+3. With neither selection, keep that table's inferred key. To restore inference,
+   remove the applicable setting. Empty lists and empty override maps are invalid.
+
+Use an ordered list even for one field. Reject blanks, duplicates and partial
+keys. For example, after mapping `external_id` to `order_no`, a unique pair
+`(tenant_id, external_id)` becomes `match_fields: [tenant_id, order_no]`.
+Preserve this order across all inputs writing the same physical table.
+Prove uniqueness across their combined output as well as within each input.
+A matching choice creates no constraint. Verify a complete unique key, required
+non-null scalar fields, compatible comparison rules and a compatible unique
+constraint on the destination. An ordinary index cannot establish uniqueness.
+
+The editor analyzes JavaScript syntax without executing a script. Check every
+reachable return and each `ctx.emit` at the point of emission. A field may be
+conditional or have an unknown type. Multiple emissions may repeat an otherwise
+unique source key. Keep unproven choices unresolved until the output model
+establishes a complete identity. A sample cannot establish that guarantee.
+
+For Filter, compare visibility before and after the change. An entering row
+upserts, a leaving row deletes by the old key, and a row outside both times
+produces no write. For a row visible both times, project both images through
+Map and compare the ordered output keys. A changed value requires a move.
+A source delete uses the old projected key. See `runtime-support.md` for
+missing images, Nest history and recovery.
 
 ## View
 

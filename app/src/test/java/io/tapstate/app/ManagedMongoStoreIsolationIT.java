@@ -291,7 +291,8 @@ class ManagedMongoStoreIsolationIT {
                 });
                 assertThat(files.stage().handoff()).isEqualTo(InstallationFiles.Handoff.CONFIGURED);
                 assertComposedConfiguration(admin.getDatabase(configDb), admin.getDatabase(cacheDb), null);
-                assertThat(admin.getDatabase(cacheDb).getCollection("schema_migrations").find(new Document("_id", "business")).first().getInteger("installedVersion")).isEqualTo(2);
+                assertThat(admin.getDatabase(cacheDb).getCollection("schema_migrations")
+                        .find(new Document("_id", "business")).first().getInteger("installedVersion")).isEqualTo(3);
                 assertThat(admin.getDatabase(cacheDb).listCollectionNames()).contains("validation_runs");
                 assertThat(files.configurationUri()).contains(uri(user, configDb));
                 assertThat(admin.getDatabase(configDb).getCollection("users").countDocuments()).isZero();
@@ -300,7 +301,9 @@ class ManagedMongoStoreIsolationIT {
                 assertThat(initialRules).extracting(rule -> rule.get("_id", Document.class).getString("id"))
                         .containsExactlyInAnyOrder("builtin-cluster.storage-unavailable",
                                 "builtin-pipeline.failed", "builtin-pipeline.observation-stale", "builtin-source.connection-failed",
-                                "builtin-cluster.config-structure-drift", "builtin-cluster.cache-structure-drift");
+                                "builtin-cluster.config-structure-drift", "builtin-cluster.cache-structure-drift",
+                                "builtin-cluster.engine-unavailable", "builtin-validation.failed",
+                                "builtin-cluster.cache-rtt-high");
                 for (var rule : initialRules) {
                     assertThat(rule.get("_id", Document.class)).containsEntry("authorityId", setup.scope().installationId())
                             .containsEntry("clusterId", setup.scope().clusterId());
@@ -1406,6 +1409,7 @@ class ManagedMongoStoreIsolationIT {
         Path trace=work.resolve("disconnect-target-tests"),seeds=Files.createDirectory(work.resolve("disconnect-setup-seeds"));
         Path artifact=io.tapstate.adapters.pdk.SyntheticSinkJars.registeredStorageProbe(work.resolve("disconnect-probe"),trace,"mongodb-atlas","mongodb://");
         Files.copy(artifact,seeds.resolve("mongodb-atlas.jar"));
+        Files.copy(io.tapstate.adapters.pdk.SyntheticSinkJars.registeredStorageProbe(work.resolve("disconnect-probe-mongodb"),trace,"mongodb","mongodb://"),seeds.resolve("mongodb.jar"));
         var paused=new java.util.concurrent.CountDownLatch(1); var publish=new java.util.concurrent.CountDownLatch(1);
         var childRef=new AtomicReference<ConfigurableApplicationContext>(); var ownerRef=new AtomicReference<NativeBusinessContext>();
         var assemblies=new java.util.concurrent.atomic.AtomicInteger(); var response=new DisconnectedResponse();
@@ -1437,8 +1441,8 @@ class ManagedMongoStoreIsolationIT {
             })) {
                 String temporary=exchangeCookie(application,"old"); var root=application.getBean(StorageRoot.class);
                 var original=root.runtime().requireConfiguration().setupStates().load().scope();
-                var candidate=Map.of("cache",Map.of("kind","ATLAS","uri",uri(customerUser,cacheDb)+"&tls=true&authMechanism=SCRAM-SHA-256","database",cacheDb,"caPem",TLS.ca()),
-                        "master",Map.of("kind","ATLAS","uri",uri(customerUser,masterDb)+"&tls=true&authMechanism=SCRAM-SHA-256","database",masterDb,"caPem",TLS.ca()));
+                var candidate=Map.of("cache",Map.of("kind","MONGODB","uri",uri(customerUser,cacheDb)+"&tls=true&authMechanism=SCRAM-SHA-256","database",cacheDb,"caPem",TLS.ca()),
+                        "master",Map.of("kind","MONGODB","uri",uri(customerUser,masterDb)+"&tls=true&authMechanism=SCRAM-SHA-256","database",masterDb,"caPem",TLS.ca()));
                 var stamps=new LinkedHashMap<String,Object>();
                 for (var layer:List.of(io.tapstate.control.core.StorageSetupService.Layer.CACHE)) {
                     var tested=cloudPost(application,temporary,"/api/storage/test",Map.of("operationId",original.operationId(),"generation",original.generation(),
@@ -1620,6 +1624,8 @@ class ManagedMongoStoreIsolationIT {
         Path trace = work.resolve("target-tests"), seeds = Files.createDirectory(work.resolve("setup-seeds"));
         Path artifact = io.tapstate.adapters.pdk.SyntheticSinkJars.registeredStorageProbe(work.resolve("probe-build"), trace, "mongodb-atlas", "mongodb://");
         Files.copy(artifact, seeds.resolve("mongodb-atlas.jar"));
+        Files.copy(io.tapstate.adapters.pdk.SyntheticSinkJars.registeredStorageProbe(work.resolve("probe-build-mongodb"), trace,
+                "mongodb", "mongodb://"), seeds.resolve("mongodb.jar"));
         try (MongoClient admin = MongoClients.create(uri("root", "admin"))) {
             createUser(admin, configUser, List.of(configDb)); createUser(admin, customerUser, List.of(cacheDb, masterDb));
             var settings = new io.tapstate.adapters.mongostore.MongoConnectionSettings(uri(configUser, configDb), null, Duration.ofSeconds(5));
@@ -1654,8 +1660,8 @@ class ManagedMongoStoreIsolationIT {
                 var original = configuration.setupStates().load().scope();
                 String cacheUri = uri(customerUser, cacheDb) + "&tls=true&authMechanism=SCRAM-SHA-256";
                 String masterUri = uri(customerUser, masterDb) + "&tls=true&authMechanism=SCRAM-SHA-256";
-                var candidate = Map.of("cache", Map.of("kind", "ATLAS", "uri", cacheUri, "database", cacheDb, "caPem", TLS.ca()),
-                        "master", Map.of("kind", "ATLAS", "uri", masterUri, "database", masterDb, "caPem", TLS.ca()));
+                var candidate = Map.of("cache", Map.of("kind", "MONGODB", "uri", cacheUri, "database", cacheDb, "caPem", TLS.ca()),
+                        "master", Map.of("kind", "MONGODB", "uri", masterUri, "database", masterDb, "caPem", TLS.ca()));
                 var stamps = new java.util.LinkedHashMap<String,Object>();
                 for (var layer : List.of(io.tapstate.control.core.StorageSetupService.Layer.CACHE)) {
                     var tested = cloudPost(application, temporary, "/api/storage/test", Map.of("operationId", original.operationId(),
@@ -2868,7 +2874,8 @@ class ManagedMongoStoreIsolationIT {
             MongoDatabase cache, Map<?, ?> planned) {
         assertThat(files.stage().handoff()).isEqualTo(InstallationFiles.Handoff.CONFIGURED);
         assertComposedConfiguration(config, cache, (String) planned.get("operationId"));
-        assertThat(cache.getCollection("schema_migrations").find(new Document("_id", "business")).first().getInteger("installedVersion")).isEqualTo(2);
+        assertThat(cache.getCollection("schema_migrations").find(new Document("_id", "business"))
+                .first().getInteger("installedVersion")).isEqualTo(3);
         assertThat(cache.listCollectionNames()).contains("validation_runs");
         assertThat(files.capability()).isEmpty();
         var identity = cache.getCollection("cache_identity").find().first();
@@ -3268,7 +3275,7 @@ class ManagedMongoStoreIsolationIT {
     }
     private static void assertComposedConfiguration(MongoDatabase configuration, MongoDatabase cache, String operation) {
         var schema = configuration.getCollection("schema_migrations").find(new Document("_id", "config")).first();
-        assertThat(schema).containsEntry("installedVersion", 4).containsEntry("componentVersion", 3);
+        assertThat(schema).containsEntry("installedVersion", 5).containsEntry("componentVersion", 3);
         var marker = schema.get("validation", Document.class);
         assertThat(marker).containsEntry("phase", "READY").containsEntry("initializedPipelines", 0L);
         assertThat(UUID.fromString(marker.getString("operationId")).toString()).isEqualTo(marker.getString("operationId"));

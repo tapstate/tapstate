@@ -1,5 +1,6 @@
 package io.tapstate.control.core;
 
+import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
 
@@ -30,7 +31,13 @@ import java.util.Objects;
  */
 public record LivePipelineProcessor(int index, String memberUuid, boolean working, Long backlog,
         Map<String, Long> frontierGaps, Map<String, Long> frontierStalledMillis, Map<String, Long> queuedByStream,
-        Map<String, Long> inFlightByTable) {
+        Map<String, Long> inFlightByTable, Instant measuredAt) {
+
+    public LivePipelineProcessor(int index, String memberUuid, boolean working, Long backlog,
+            Map<String, Long> frontierGaps, Map<String, Long> frontierStalledMillis, Map<String, Long> queuedByStream,
+            Map<String, Long> inFlightByTable) {
+        this(index, memberUuid, working, backlog, frontierGaps, frontierStalledMillis, queuedByStream, inFlightByTable, null);
+    }
 
     public LivePipelineProcessor {
         frontierGaps = Map.copyOf(Objects.requireNonNull(frontierGaps, "frontierGaps"));

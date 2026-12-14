@@ -1,6 +1,7 @@
 package io.tapstate.runtime.engine;
 
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceKeyMovePreflight;
 import io.tapstate.core.lifecycle.Stage;
 import io.tapstate.spi.transform.TransformPort;
@@ -14,15 +15,18 @@ final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedR
     private static final long serialVersionUID = 1L;
     private final List<SourcePreflightStart.SerialPort> stages;
     private final int lastExpandingStage;
-    private final SourceKeyMovePreflight.Check downstream;
+    private final boolean mapsOnly;
+    private final SourcePreflightStart.Prepared downstream;
     private transient List<TransformPort> ports;
     private record Pending(Envelope input, PreparedTransformRows output) {}
+    private record Evaluation(PreparedTransformRows output, boolean moves) {}
     private transient ArrayDeque<Pending> prepared;
     private transient StageTimer timer;
 
     SerialTransformPreflight(List<SourcePreflightStart.SerialPort> stages,
-            SourceKeyMovePreflight.Check downstream) {
+            SourcePreflightStart.Prepared downstream) {
         this.stages = List.copyOf(stages);
+        mapsOnly = stages.stream().allMatch(SourcePreflightStart.SerialPort::map);
         int last = -1;
         for (int i = 0; i < stages.size(); i++) {
             if (stages.get(i).canExpand()) last = i;
@@ -33,16 +37,29 @@ final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedR
 
     @Override
     public void validate(Envelope row) {
+        prepare(row, true);
+    }
+
+    @Override
+    public boolean prepare(Envelope row, boolean sourceCandidate) {
+        // A serial Map can change an explicit output key even while the source key stays fixed.
+        if (!sourceCandidate && !(mapsOnly && row.op() == Op.UPDATE && downstream.hasSelectedKey(row.src()))) return false;
         if (ports == null) {
             timer = StageTimer.onProcessor(Stage.TRANSFORM);
             ports = new ArrayList<>(stages.size());
         }
         var output = evaluate(0, row);
         if (prepared == null) prepared = new ArrayDeque<>();
-        prepared.addLast(new Pending(row, output));
+        prepared.addLast(new Pending(row, output.output()));
+        return sourceCandidate || output.moves();
     }
 
-    private PreparedTransformRows evaluate(int stage, Envelope row) {
+    @Override
+    public SourceKeyMovePreflight.Check sourceImages() {
+        return downstream.sourceImages();
+    }
+
+    private Evaluation evaluate(int stage, Envelope row) {
         if (ports.size() == stage) ports.add(stages.get(stage).factory().get());
         long started = timer.begin();
         List<Envelope> results;
@@ -56,15 +73,21 @@ final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedR
         boolean deferChildren = results.size() > 1 && stage < lastExpandingStage;
         var transformed = TransformProcessor.outputs(results, row);
         var output = new ArrayList<>(results.size());
+        boolean moves = false;
         Object item;
         while ((item = transformed.next()) != null) {
             if (!deferChildren && item instanceof Envelope event) {
-                if (stage + 1 < stages.size()) item = evaluate(stage + 1, event);
-                else downstream.validate(event);
+                if (stage + 1 < stages.size()) {
+                    var next = evaluate(stage + 1, event);
+                    item = next.output();
+                    moves |= next.moves();
+                } else {
+                    moves |= downstream.inspect(event);
+                }
             }
             output.add(item);
         }
-        return new PreparedTransformRows(output);
+        return new Evaluation(new PreparedTransformRows(output), moves);
     }
 
     @Override

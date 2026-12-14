@@ -9,7 +9,13 @@ import static org.assertj.core.api.Assertions.*;
 class ActuationDiagnosticContractTest {
     @Test void actuationDefinitionsKeepParametersSeverityAndHistoricalRecovery() {
         var codes = ActuationError.values();
-        assertThat(codes).hasSize(36);
+        assertThat(codes).hasSize(39);
+        assertThat(ActuationError.SYNC_MATCH_PLAN_UNVERIFIED.code()).isEqualTo("TS0360037");
+        assertThat(ActuationError.SYNC_MATCH_TABLE_UNKNOWN.code()).isEqualTo("TS0360038");
+        assertThat(ActuationError.SYNC_MATCH_FIELD_UNKNOWN.code()).isEqualTo("TS0360039");
+        var codesWithoutHistoricalAliases = Set.of(ActuationError.PREVIEW_ASSOCIATION_KEY_DROPPED,
+                ActuationError.SYNC_MATCH_PLAN_UNVERIFIED, ActuationError.SYNC_MATCH_TABLE_UNKNOWN,
+                ActuationError.SYNC_MATCH_FIELD_UNKNOWN);
         var catalog = MessageCatalog.bundled();
         for (var code : codes) {
             String legacy = "actuation."
@@ -18,7 +24,7 @@ class ActuationDiagnosticContractTest {
             code.placeholders().forEach(name -> params.put(name, "value-" + name));
             assertThat(code.severity()).isEqualTo(Severity.ERROR);
             assertThat(code.code()).matches("TS036(?!0000)[0-9]{4}");
-            if (code == ActuationError.PREVIEW_ASSOCIATION_KEY_DROPPED) {
+            if (codesWithoutHistoricalAliases.contains(code)) {
                 assertThat(catalog.render(legacy, params).message()).isEqualTo(legacy);
             } else {
                 assertThat(catalog.render(code.code(), params)).isEqualTo(catalog.render(legacy, params));

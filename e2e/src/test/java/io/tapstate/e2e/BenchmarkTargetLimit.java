@@ -17,7 +17,6 @@ import org.bson.BsonDocument;
 import org.bson.BsonInt32;
 import org.bson.Document;
 import org.testcontainers.containers.MongoDBContainer;
-import org.testcontainers.utility.DockerImageName;
 
 /** An owned fixture delays only writes made by the target connector. */
 final class BenchmarkTargetLimit implements AutoCloseable {
@@ -37,7 +36,7 @@ final class BenchmarkTargetLimit implements AutoCloseable {
     }
 
     static MongoDBContainer newReplicaSet() {
-        var container = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
+        var container = new MongoDBContainer(SharedMongo.IMAGE)
                 .withCommand("--replSet", "docker-rs", "--bind_ip_all", "--setParameter", "enableTestCommands=1");
         String owner = System.getProperty("tapstate.e2e.resource-owner");
         if (owner != null) {

@@ -257,6 +257,12 @@ final class ControlPlane {
         return interpretObservedAt(response.statusCode(), response.body(), pipelineId);
     }
 
+    Map<?, ?> explain(String pipelineId) {
+        var response = send(authedGet("/api/pipelines/" + urlSegment(pipelineId) + "/explain"));
+        expect(response, 200, "explain pipeline " + pipelineId);
+        return (Map<?, ?>) JsonReader.parse(response.body());
+    }
+
     static Optional<Instant> interpretObservedAt(int status, String body, String pipelineId) {
         if (status == 404 && MonitorError.NO_OBSERVATION.code().equals(codeOf(body))) {
             return Optional.empty();
@@ -424,12 +430,15 @@ final class ControlPlane {
     }
 
     /** A fault witness can wait through the driver's transaction retry window, preserving coded refusals. */
-    Optional<List<String>> artifactIdsIfConfigurationAvailable(Duration timeout) {
+    Optional<List<String>> artifactIdsIfConfigurationAvailable(Duration timeout, String... publishedUnavailableCodes) {
         HttpResponse<String> response = send(authedGet("/api/artifacts", timeout));
-        if (response.statusCode() == 503
-                && Set.of(io.tapstate.spi.store.IoError.STORE_UNAVAILABLE.code(),
-                        io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code()).contains(codeOf(response.body()))) {
-            return Optional.empty();
+        if (response.statusCode() == 503) {
+            String code = codeOf(response.body());
+            if (io.tapstate.spi.store.IoError.STORE_UNAVAILABLE.code().equals(code)
+                    || io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code().equals(code)
+                    || java.util.Arrays.asList(publishedUnavailableCodes).contains(code)) {
+                return Optional.empty();
+            }
         }
         return Optional.of(artifactIds(response));
     }
@@ -536,7 +545,8 @@ final class ControlPlane {
         }
         List<String> nodeIds = new ArrayList<>();
         for (Object member : members) {
-            if (member instanceof Map<?, ?> one && one.get("nodeId") instanceof String nodeId) {
+            if (member instanceof Map<?, ?> one && one.get("nodeId") instanceof String nodeId
+                    && !"LOST".equals(one.get("state")) && !"INCOMPATIBLE".equals(one.get("state"))) {
                 nodeIds.add(nodeId);
             }
         }
@@ -1691,11 +1701,13 @@ final class ControlPlane {
      * <p>Empty when the pipeline has published no observation yet, on the same terms as {@link #metricsNamed}:
      * not yet is a reading, and a specification asserting a fact waits for it.
      */
-    @SuppressWarnings("unchecked")
     List<Map<String, Object>> metricFacts(String pipelineId) {
         HttpResponse<String> response = send(authedGet("/api/pipelines/" + pipelineId + "/metrics"));
-        int status = response.statusCode();
-        String body = response.body();
+        return interpretMetricFacts(response.statusCode(), response.body(), pipelineId);
+    }
+
+    @SuppressWarnings("unchecked")
+    static List<Map<String, Object>> interpretMetricFacts(int status, String body, String pipelineId) {
         if (status == 404 && MonitorError.NO_OBSERVATION.code().equals(codeOf(body))) {
             return List.of();
         }

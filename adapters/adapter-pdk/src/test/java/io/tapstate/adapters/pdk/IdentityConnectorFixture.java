@@ -42,7 +42,8 @@ public final class IdentityConnectorFixture {
                 public class IdentityConnector implements TapConnector {
                     public void registerCapabilities(ConnectorFunctions f, TapCodecsRegistry codecs) {
                         f.supportGetTableNamesFunction((c, size, out) -> out.accept(
-                            Boolean.FALSE.equals(c.getConnectionConfig().get("exists")) ? List.of() : List.of("orders")));
+                            Boolean.FALSE.equals(c.getConnectionConfig().get("exists")) ? List.of()
+                                    : (List<String>) c.getConnectionConfig().getOrDefault("collections", List.of("orders"))));
                         f.supportQueryIndexes((c, table, out) -> {
                             List<TapIndex> indexes = new ArrayList<>();
                             Object rows = c.getConnectionConfig().getOrDefault("rows", List.of());
@@ -63,6 +64,11 @@ public final class IdentityConnectorFixture {
                         f.supportWriteRecord((c, events, table, out) ->
                             out.accept(new WriteListResult<io.tapdata.entity.event.dml.TapRecordEvent>().insertedCount(events.size())));
                         f.supportExecuteCommandFunction((c, command, out) -> {
+                            if (Objects.equals(command.getParams().get("collection"), c.getConnectionConfig().get("missingCatalogFor"))
+                                    && c.getConnectionConfig().containsKey("missingCatalogFor")) {
+                                out.accept(new ExecuteResult<>().result(List.of()));
+                                return;
+                            }
                             Object pipeline = command.getParams().get("pipeline");
                             boolean pointCheck = pipeline instanceof List<?> stages && !stages.isEmpty()
                                 && stages.get(0) instanceof Map<?, ?> first && first.containsKey("$match");

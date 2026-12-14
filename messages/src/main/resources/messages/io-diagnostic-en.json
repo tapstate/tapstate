@@ -172,8 +172,8 @@
     "solution": "Read the current pipeline definition and draft to verify whether the original change took effect before retrying."
   },
   "TS0480043": {
-    "message": "Pipeline '{pipeline}' stopped before replay because a primary-key change may have reached its target.",
-    "solution": "Check the old and new keys and the saved source position before resuming from a verified baseline."
+    "message": "Pipeline '{pipeline}' stopped because a target key change may have committed before its acknowledgement was saved.",
+    "solution": "Keep the pipeline stopped with its state retained. Restart can proceed when the saved source position and all original writers cover the change. If that evidence is missing, rebuild from the source into an independent target, verify it has caught up, then switch consumers."
   },
   "TS0480044": {
     "message": "Pipeline '{pipeline}' stopped before dispatch because its installation does not support key moves.",
@@ -198,5 +198,13 @@
   "TS0480049": {
     "message": "Tapstate cannot verify that the earlier shared CDC start for chain {chain} established a source checkpoint.",
     "solution": "Keep the shared chain and its consumers' progress. Review the earliest pipeline startup logs for this source and ask your deployment administrator to verify the chain checkpoint and retained changes before resuming."
+  },
+  "TS0480050": {
+    "message": "Pipeline '{pipeline}' stopped before writing to '{node}.{table}'. Tapstate could not verify a common source and target position for the requested match fields.",
+    "solution": "If you kept the original state, restore the previous match fields, field mappings and target names. Before resuming, verify that the change log is complete from the saved position. If unsure, use a new pipeline to load a full snapshot into a separate target, reconcile the data and catch up on CDC before switching readers. After a reset, clear and reload all sync targets only if you intend to delete their contents."
+  },
+  "TS0480051": {
+    "message": "Stopped Nest state '{target}' for pipeline '{pipeline}' reached {roots} roots (limit {maxRoots}) and {bytes} bytes (limit {maxBytes}), exceeding the in-place replacement budget.",
+    "solution": "Keep the original pipeline state and rebuild from the source into a separate target, reconcile the data and catch up on CDC before switching readers. Clear and reload the pipeline only if you intend to replace the target contents."
   }
 }

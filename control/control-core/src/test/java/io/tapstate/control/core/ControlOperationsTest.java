@@ -35,6 +35,7 @@ class ControlOperationsTest {
                         "source.get",
                         "source.reveal-config",
                         "source.schema",
+                        "source.discover-schema",
                         "source.update",
                         "source.delete",
                         "sample-source.list",
@@ -70,7 +71,7 @@ class ControlOperationsTest {
                         "pipeline-draft.create",
                         "pipeline-draft.replace",
                         "pipeline-draft.delete",
-                        "pipeline-draft.preview",
+                        "pipeline-draft.preview", "pipeline-draft.node-models",
                         "pipeline.preview",
                         "pipeline-draft.publish",
                         "pipeline-draft.rebase",
@@ -119,6 +120,7 @@ class ControlOperationsTest {
         assertThat(registry.resolve("source.get").scope()).isEqualTo(Scope.READ);
         assertThat(registry.resolve("source.reveal-config").scope()).isEqualTo(Scope.ADMIN);
         assertThat(registry.resolve("source.schema").scope()).isEqualTo(Scope.READ);
+        assertThat(registry.resolve("source.discover-schema").scope()).isEqualTo(Scope.WRITE);
         assertThat(registry.resolve("source.update").scope()).isEqualTo(Scope.WRITE);
         assertThat(registry.resolve("source.delete").scope()).isEqualTo(Scope.WRITE);
         // connection.test persists its result for later query, so it is a state-mutating write.
@@ -194,6 +196,7 @@ class ControlOperationsTest {
                         "artifact.apply",
                         "artifact.delete",
                         "source.create",
+                        "source.discover-schema",
                         "source.update",
                         "source.delete",
                         "source.reveal-config",
@@ -257,14 +260,15 @@ class ControlOperationsTest {
     void theRegistryOpensEveryUsableOperationOnCliAndKeepsTheRevealReservationClosed() {
         // Console-only operations stay out of CLI. The reveal reservation stays unpublished
         // until its dedicated authorizer exists.
-        assertThat(registry.exposedOn(Frontend.CLI)).hasSize(89);
+        assertThat(registry.exposedOn(Frontend.CLI)).hasSize(90);
         assertThat(registry.all()).filteredOn(op -> !"source.reveal-config".equals(op.id())
                 && !"state-store.connection-uri".equals(op.id())
                 && !"system.pdk-version".equals(op.id())
                 && !"cluster.context".equals(op.id()) && !"pipeline.delete".equals(op.id())
                 && !"pipeline.id-availability".equals(op.id())
                 && !"pipeline.run-progress".equals(op.id())
-                && !"ai-provider.select".equals(op.id()) && !op.id().startsWith("retry-settings.")
+                && !"ai-provider.select".equals(op.id()) && !"source.discover-schema".equals(op.id())
+                && !op.id().startsWith("retry-settings.")
                 && !op.id().startsWith("validation.") && !op.id().startsWith("alert.")
                 && !op.id().startsWith("connector-center.")).allSatisfy(op ->
 
@@ -310,11 +314,11 @@ class ControlOperationsTest {
                         "storage.status", "storage.test", "storage.setup.commit", "storage.setup.status", "storage.setup.activate", "storage.recovery.plan", "storage.recovery.confirm", "storage.recovery.status",
                         "configuration.export", "configuration.import.preflight", "configuration.import.commit", "configuration.import.status", "system.version",
                         "connector.list", "connector.get",
-                        "source.draft", "source.list",
+                        "source.create", "source.draft", "source.list", "source.get", "source.schema", "source.discover-schema", "source.update", "source.delete",
                         "connection.test", "connection.test-result",
                         "connection.discover-schema", "connection.schema",
                         "artifact.validate", "artifact.apply", "artifact.delete", "artifact.get",
-                        "pipeline.list", "pipeline.start", "pipeline.stop", "pipeline.pause", "pipeline.resume",
+                        "pipeline.list", "pipeline.delete", "pipeline-draft.delete", "pipeline.preview", "pipeline.start", "pipeline.stop", "pipeline.pause", "pipeline.resume",
                         // read-scoped, so a caller with no write capability sees why a start would stop
                         "pipeline.start-checks",
                         "pipeline.status",
@@ -336,12 +340,12 @@ class ControlOperationsTest {
                         "ai-provider.get", "ai-provider.replace", "ai-provider.select", "ai-provider.delete", "ai-provider.check", "ai-provider.models",
                         "retry-settings.get", "retry-settings.replace",
                         "pipeline-draft.assistant", "pipeline-draft.assistant-validate",
-                        "sample-source.list", "sample-source.install", "state-store.connect", "state-store.connection-uri",
+                        "sample-source.list", "sample-source.install", "source.discover-schema", "state-store.connect", "state-store.connection-uri",
                         "storage.status", "storage.test", "storage.setup.commit", "storage.setup.status", "storage.setup.activate", "storage.recovery.plan", "storage.recovery.confirm", "storage.recovery.status",
                         "configuration.export", "configuration.import.preflight", "configuration.import.commit", "configuration.import.status",
                         "cluster.context", "view.list",
                         "pipeline-draft.list", "pipeline-draft.get", "pipeline-draft.create",
-                        "pipeline-draft.replace", "pipeline-draft.delete", "pipeline-draft.preview",
+                        "pipeline-draft.replace", "pipeline-draft.delete", "pipeline-draft.preview", "pipeline-draft.node-models",
                         "pipeline.preview",
                         "pipeline-draft.publish", "pipeline-draft.rebase", "pipeline.catalog", "pipeline.delete",
                         "pipeline.id-availability", "pipeline.run-progress");
@@ -383,13 +387,16 @@ class ControlOperationsTest {
      */
     @Test
     void theDestructiveArtifactVerbIsWriteScopedOnTheMcpFace() {
-        Operation delete = registry.resolve("artifact.delete");
-        assertThat(delete.exposure()).containsEntry(Frontend.MCP, Maturity.CURRENT);
-        assertThat(delete.scope())
-                .as("a READ-scoped delete would be exposed in read-only MCP sessions")
-                .isEqualTo(Scope.WRITE);
-        assertThat(delete.schema()).as("an MCP operation must carry a schema ref").isNotNull();
-        assertThat(delete.description()).as("an MCP tool must carry a description").isNotBlank();
+        for (String id : List.of("artifact.delete", "source.delete", "pipeline.delete", "pipeline-draft.delete")) {
+            Operation delete = registry.resolve(id);
+            assertThat(delete.exposure()).as(id).containsEntry(Frontend.MCP, Maturity.CURRENT);
+            assertThat(delete.scope())
+                    .as("a READ-scoped delete would be exposed in read-only MCP sessions: " + id)
+                    .isEqualTo(Scope.WRITE);
+            assertThat(delete.audited()).as(id).isTrue();
+            assertThat(delete.schema()).as("an MCP operation must carry a schema ref: " + id).isNotNull();
+            assertThat(delete.description()).as("an MCP tool must carry a description: " + id).isNotBlank();
+        }
     }
     @Test
     void directFullValidationKeepsItsWriteAuditAndReadOnlyQueryBoundaries() {

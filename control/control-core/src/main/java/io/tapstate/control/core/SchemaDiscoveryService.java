@@ -59,19 +59,47 @@ public final class SchemaDiscoveryService {
             String connectionId, String connectorId, Map<String, Object> settings, String principal) {
         SourceConnectionResolver.ResolvedConnection resolved =
                 sourceConnections.resolveWithSecrets(connectionId, connectorId, settings);
+        return discoverResolved(resolved, ControlOperations.CONNECTION_DISCOVER_SCHEMA, principal, null);
+    }
+
+    /**
+     * Discovers schema for an already-persisted Source using its server-stored configuration, saves the
+     * discovery under the Source's id, and projects the returned report through the Source's declared table
+     * selectors. No raw connection settings or credentials travel through the caller.
+     */
+    public SchemaReport discoverSource(String sourceId, String principal) {
+        SourceConnectionResolver.ResolvedSource resolved = sourceConnections.resolveStoredSource(sourceId);
+        return discoverResolved(
+                resolved.connection(), ControlOperations.SOURCE_DISCOVER_SCHEMA, principal, resolved.source());
+    }
+
+    private SchemaReport discoverResolved(
+            SourceConnectionResolver.ResolvedConnection resolved,
+            Operation operation,
+            String principal,
+            io.tapstate.core.model.SourceResource sourceFilter) {
         ConnectionConfig config = resolved.config();
         try {
             if (configValidator != null) {
                 configValidator.validate(config.connectorId(), config.settings(), resolved.catalogSnapshot());
             }
             return auditGate.dispatch(
-                    ControlOperations.CONNECTION_DISCOVER_SCHEMA,
+                    operation,
                     new AuditContext(principal, config.id()),
                     () -> {
                         SourceModel model = probe.discover(config);
                         DiscoveredSourceModel discovered =
                                 new DiscoveredSourceModel(config.id(), config.connectorId(), clock.millis(), model);
                         schemaStore.save(discovered);
+                        if (sourceFilter != null) {
+                            return new SchemaReport(
+                                    discovered.connectionId(),
+                                    discovered.connectorId(),
+                                    SourceTableScope.select(sourceFilter, discovered.model().tables()).stream()
+                                            .map(SchemaReport.Table::from)
+                                            .toList(),
+                                    discovered.discoveredAt());
+                        }
                         return SchemaReport.from(discovered);
                     });
         } catch (TapstateException failure) {

@@ -12,10 +12,16 @@ import java.time.Duration;
 import java.util.Map;
 
 /** Prepares native storage through actual initialization ports; this does not exercise the installation UI. */
-final class NativeMongoStorageFixture {
+public final class NativeMongoStorageFixture {
     static final String USER = "admin", PASSWORD = "native-restart-password";
 
     private NativeMongoStorageFixture() {}
+
+    /** Called by the released application loader so the origin writes its own storage layout. */
+    public static void main(String[] args) {
+        var cache = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, args[1], args[2], null);
+        prepare(args[0], cache, args[3], args[4], args[5], args[6]);
+    }
 
     static void prepare(String configUri, StorageBinding.Connection cacheBinding, String targetUri, String cluster) {
         prepare(configUri, cacheBinding, targetUri, cluster, USER, PASSWORD);

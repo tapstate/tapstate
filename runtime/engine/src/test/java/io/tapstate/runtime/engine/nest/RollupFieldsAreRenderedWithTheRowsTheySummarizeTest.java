@@ -1,11 +1,23 @@
 package io.tapstate.runtime.engine.nest;
 
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.dsl.NodeColumns;
+import io.tapstate.core.dsl.NodeModelDerivation;
+import io.tapstate.core.dsl.NodeModelEvidence;
 import io.tapstate.core.dsl.aggregate.ValueType;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
+import io.tapstate.core.model.FromClause;
+import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.NestRoot;
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.RollupField;
 import io.tapstate.core.model.RollupFunction;
+import io.tapstate.core.model.RollupPick;
+import io.tapstate.core.model.RollupResultType;
+import io.tapstate.core.model.SourceRef;
+import io.tapstate.core.model.Step;
+import io.tapstate.core.model.TransformBody;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
@@ -36,6 +48,66 @@ class RollupFieldsAreRenderedWithTheRowsTheySummarizeTest {
     private static final String PRIZES = TREE.slots().getFirst().children().getFirst().lookupMap();
     private static final List<String> ITEMS = List.of("item_movement");
     private static final List<String> RATINGS = List.of("$rollup[r]");
+
+    @Test
+    void derivedRollupFieldsAgreeWithTheRenderedEmptyAndMissingReferenceDocuments() {
+        var rules = new LinkedHashMap<>(itemRollups());
+        rules.put("item_count", RollupField.of(RollupFunction.COUNT, true, null, null, null));
+        rules.put("reward_count", RollupField.of(RollupFunction.COUNT, true,
+                "=after.prize_definition.prize_code == 'reward-points'", null, -1));
+        rules.put("average_amount", RollupField.of(RollupFunction.AVG, "$amount", null, null, null));
+        rules.put("distinct_prizes", RollupField.of(RollupFunction.COUNT_DISTINCT, "$prize_definition_id", null, null, null));
+        rules.put("least_amount", RollupField.of(RollupFunction.MIN, "$amount", null, RollupResultType.DOUBLE, null));
+        rules.put("greatest_amount", RollupField.of(RollupFunction.MAX, "$amount", null, null, -1));
+        rules.put("first_amount", RollupField.of(RollupFunction.FIRST, new RollupPick("$amount", List.of("$id")), null, null, -1));
+        var declared = List.of(items(rules), ratings());
+        var tree = compile(declared.toArray(Embed[]::new));
+        var tables = RollupFieldsAreCheckedWithTheTreeTest.TABLES;
+        var sources = new java.util.ArrayList<NodeModelDerivation.SourceNode>();
+        var constraints = new LinkedHashMap<String, List<NodeModelEvidence.SourceIdentity>>();
+        var bindings = new LinkedHashMap<String, FromRef>();
+        tables.forEach((alias, table) -> {
+            var columns = new LinkedHashMap<String, String>();
+            table.types().forEach((column, type) -> columns.put(column, type.type().name() + " NULL"));
+            sources.add(new NodeModelDerivation.SourceNode(alias, alias, alias, table.name(), table.name(), NodeColumns.known(columns)));
+            constraints.put(alias, List.of(new NodeModelEvidence.SourceIdentity(NodeModelEvidence.Kind.PRIMARY_KEY, table.primaryKey(), true)));
+            bindings.put(alias, FromRef.literal(alias));
+        });
+        var nest = new TransformBody.Nest(null, null, new NestRoot("t", List.of("id"), null, null, declared));
+        var pipeline = new PipelineResource("transactions", null, bindings.keySet().stream().<SourceRef>map(SourceRef::bare).toList(),
+                List.of(Step.inline("doc", FromClause.aliases(bindings), nest, null)), null, null, null, null);
+        var model = NodeModelDerivation.deriveWithEvidence(pipeline, sources, tables.keySet(), Map.of(), false, constraints).outputs().get("doc");
+        var empty = new RootAssembly();
+        empty.applyRoot(row("id", 1L, "player_id", 9L), at(1), noPositions());
+        var emptyDocument = empty.render(tree.slots(), Map.of(), "t1").orElseThrow();
+        var missingReference = transaction().render(tree.slots(), Map.of(), "t1").orElseThrow();
+        assertThat(emptyDocument).containsEntry("item_count", 0L).containsEntry("qty", 0L)
+                .containsEntry("amount", 0L).containsEntry("average_amount", null).containsEntry("latest_score", null)
+                .containsEntry("distinct_prizes", 0L).containsEntry("least_amount", null)
+                .containsEntry("greatest_amount", -1L).containsEntry("first_amount", -1L);
+        assertThat(missingReference).containsEntry("item_count", 2L).containsEntry("qty", 3L)
+                .containsEntry("amount", null).containsEntry("reward_count", null);
+        empty.applyElement(item(4L), row("id", 4L, "transaction_id", 1L), at(2), noPositions());
+        assertThat(empty.render(tree.slots(), Map.of(), "t1").orElseThrow()).containsEntry("first_amount", null);
+        for (var slot : tree.slots()) {
+            for (var spec : slot.rollups()) {
+                var field = model.fields().get(spec.field());
+                assertThat(field.type()).as(spec.field()).isEqualTo(spec.resultType().type());
+                assertThat(field.presence()).as(spec.field()).isEqualTo(NodeModelEvidence.Presence.REQUIRED);
+                assertThat(field.origin()).isNull();
+            }
+        }
+        assertThat(model.fields().get("qty").nullability()).isEqualTo(NodeModelEvidence.Nullability.NON_NULL);
+        assertThat(model.fields().get("item_count").nullability()).isEqualTo(NodeModelEvidence.Nullability.NON_NULL);
+        assertThat(model.fields().get("reward_count").nullability()).isEqualTo(NodeModelEvidence.Nullability.MAY_BE_NULL);
+        assertThat(model.fields().get("amount").nullability()).isEqualTo(NodeModelEvidence.Nullability.MAY_BE_NULL);
+        assertThat(model.fields().get("average_amount").nullability()).isEqualTo(NodeModelEvidence.Nullability.MAY_BE_NULL);
+        assertThat(model.fields().get("latest_score").nullability()).isEqualTo(NodeModelEvidence.Nullability.MAY_BE_NULL);
+        assertThat(model.fields().get("first_amount").nullability()).isEqualTo(NodeModelEvidence.Nullability.MAY_BE_NULL);
+        assertThat(model.fields().get("greatest_amount").nullability()).isEqualTo(NodeModelEvidence.Nullability.NON_NULL);
+        assertThat(model.fields().get("least_amount").type()).isEqualTo(TapstateType.DOUBLE);
+        assertThat(model.identities()).singleElement().satisfies(key -> assertThat(key.matches(List.of("id"))).isTrue());
+    }
 
     @Test
     void aTransactionCarriesItsTotalsBesideItsItemsAndItsLatestRatingWithoutTheRatings() {

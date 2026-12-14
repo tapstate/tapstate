@@ -62,6 +62,11 @@ public final class DirectCaptureWriter implements CaptureStartedListener, AutoCl
     /** Optional observation wraps the physical source callback, never the durable writer or its ACK. */
     public Subscription start(CapturePort port, CaptureConfig config, CaptureStart start, CaptureHealth health,
             CaptureObservation observation) {
+        return start(port, config, start, health, observation, null);
+    }
+
+    Subscription start(CapturePort port, CaptureConfig config, CaptureStart start, CaptureHealth health,
+            CaptureObservation observation, RetainedDirectCaptures retained) {
         Objects.requireNonNull(observation, "observation");
         Objects.requireNonNull(port,"port"); Objects.requireNonNull(start,"start"); Objects.requireNonNull(health,"health"); requireUsable();
         if (config.node()==null || !context.scope().pipelineId().equals(config.node().pipelineId())
@@ -74,11 +79,15 @@ public final class DirectCaptureWriter implements CaptureStartedListener, AutoCl
         if (!started.compareAndSet(false,true)) throw unavailable();
         initialStartAt=start instanceof CaptureStart.At at ? at.instant() : null;
         CaptureStart sourceStart=start instanceof CaptureStart.Resume resume
-                ? new CaptureStart.Resume(resume.position(),opened.pendingStartAt()) : start;
+                ? new CaptureStart.Resume(resume.position(), opened.pendingStartAt(), resume.snapshotBoundary()) : start;
         this.health=health;
         Subscription source=null;
         try {
-            source=Objects.requireNonNull(observation.start(health.recording(this), listener -> port.cdc(config,sourceStart,listener)),"source subscription"); sourceHandles.add(source); requireUsable();
+            source = Objects.requireNonNull(observation.start(health.recording(this), listener -> retained == null
+                    ? port.cdc(config, sourceStart, listener)
+                    : retained.attach(opened, port, config, sourceStart, listener)), "source subscription");
+            sourceHandles.add(source);
+            requireUsable();
             var original=source; var ended=new AtomicBoolean();
             return new Subscription() {
                 @Override public void acknowledge(SourcePosition position) { requireUsable(); original.acknowledge(position); }

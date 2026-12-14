@@ -59,6 +59,8 @@ public final class ViewSinkWriters {
             return guarded(writers.getEx(), view, key);
         }
 
+        @Override public boolean mayClearTargets() { return targets.mayClearTargets(); }
+
         @Override
         public void prepareTargets(HazelcastInstance coordinator) {
             targets.prepareTargets(coordinator);

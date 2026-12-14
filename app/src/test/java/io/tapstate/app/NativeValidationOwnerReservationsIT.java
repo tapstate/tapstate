@@ -119,7 +119,8 @@ class NativeValidationOwnerReservationsIT {
                 var before = f.configuration.configurationRevision();
                 var future = worker.submit(() -> {
                     commands.set((command, collection) -> {
-                        if (command.equals("update") && collection.equals("configuration_version") && attempts.incrementAndGet() == 1) {
+                        if (command.equals("findAndModify") && collection.equals("configuration_version") && attempts.incrementAndGet() == 1) {
+                            // Pause before Mongo acquires the version so the competing write commits first.
                             writeReached.countDown();
                             try {
                                 assertThat(release.await(10, TimeUnit.SECONDS)).isTrue();
@@ -148,7 +149,7 @@ class NativeValidationOwnerReservationsIT {
                         ? ValidationReportAdmission.Reservation.STALE : ValidationReportAdmission.Reservation.RESERVED);
                 assertThat(f.configuration.configurationRevision()).isEqualTo(before + (changeDependency ? 1 : 2));
                 assertThat(f.tasks.read("flow", "task").orElseThrow().full().nextStartSequence()).isEqualTo(changeDependency ? 1 : 2);
-                assertThat(attempts.get()).isEqualTo(changeDependency ? 1 : 2);
+                assertThat(attempts.get()).isOne();
             }
         }
     }
@@ -323,6 +324,50 @@ class NativeValidationOwnerReservationsIT {
         replacementClosesOriginalRun(true);
     }
 
+    @Test void aCommittedTakeoverStillSuppliesTheOriginalFailureWhenItsReplyIsLost() {
+        try (var f = new Fixture(Duration.ofSeconds(2));
+                var facts = new NativeValidationAlertFacts(f.configuration,()->{},new io.tapstate.core.logging.SecretRedactor())) {
+            var request = f.request("FULL", 1);
+            var accepted = f.owners.reserve(request);
+            assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+            var spec = new ValidationRunSpec(f.comparison, ValidationMode.FULL, ValidationMethod.COUNT);
+            var identity = new ValidationRunIdentity(accepted.owner(), "task", request.run(), spec.mode(), spec.fingerprint(), 1, "rules");
+            var start = new ValidationReportAdmission.Start(f.task, 1, 1, request.command().toString(), identity);
+            var original = new ValidationControlStore.Run(identity, 1, start, spec);
+            var node = WorkloadClaimFence.from(f.node);
+            var access = f.configuration.loadValidationAccess("flow", f.scope, f.cache, () -> {});
+            assertThat(access.admissions().reserve(start)).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+            assertThat(access.control().join(original)).isEqualTo(ValidationControlStore.Join.JOINED);
+            assertThat(access.admissions().open(new ValidationReportAdmission.Open(start, spec))).isEqualTo(ValidationReportAdmission.Birth.CREATED);
+            f.owners.close(); f.resources.close();
+
+            try (var resources = f.process.bind("cluster", "node", "boot", 4, () -> {});
+                    var replacement = f.owner(resources, facts)) {
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(()->replacement.readPreparedOwner("flow")
+                        .filter(value->!value.leased()).isPresent());
+                var lost = new java.util.concurrent.atomic.AtomicBoolean();
+                f.localGuard = () -> {
+                    if (!lost.get() && StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                            frame.getClassName().endsWith(".MongoValidationControlStore") && frame.getMethodName().equals("terminateLostOwner")))
+                            && access.history().terminal(node,original).isPresent() && lost.compareAndSet(false,true))
+                        throw new io.tapstate.core.common.TapstateException(ValidationError.READ_FAILED,Map.of("table","lost takeover reply"),null);
+                };
+                var refusal=replacement.reserve(f.request("FULL",2));
+                assertThat(refusal.outcome()).isIn(ValidationOwnerRouter.Outcome.REJECTED,ValidationOwnerRouter.Outcome.UNKNOWN);
+                assertThat(refusal.reasonCode()).isEqualTo(ValidationError.READ_FAILED.code());
+                assertThat(lost).isTrue();
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(()->facts.snapshot().failures().size()==1);
+                var ended=access.history().terminal(node,original).orElseThrow();
+                assertThat(ended.state()).isEqualTo(ValidationRunState.FAILED);
+                assertThat(facts.snapshot().failures()).singleElement().satisfies(failure->{
+                    assertThat(failure.original()).isEqualTo(start);
+                    assertThat(failure.occurredAt()).isEqualTo(ended.endedAt());
+                    assertThat(failure.source()).isEqualTo(NativeValidationAlertFacts.Source.SUCCESSOR);
+                });
+            }
+        }
+    }
+
     private void replacementClosesOriginalRun(boolean manualCount) {
         try (var f = new Fixture(Duration.ofSeconds(2))) {
             var request = f.request("FULL", 1); var accepted = f.owners.reserve(request);
@@ -336,7 +381,8 @@ class NativeValidationOwnerReservationsIT {
             access.admissions().open(new ValidationReportAdmission.Open(start, spec));
             f.owners.close(); f.resources.close();
             var resources = f.process.bind("cluster", "node", "boot", 4, () -> {});
-            try (var replacement = f.owner(resources)) {
+            try (var facts = new NativeValidationAlertFacts(f.configuration,()->{},new io.tapstate.core.logging.SecretRedactor());
+                    var replacement = f.owner(resources,facts)) {
                 org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(()->replacement.readOwner("flow")
                         .filter(value->!value.leased()).isPresent());
                 var reserved=new java.util.concurrent.atomic.AtomicReference<ValidationOwnerRouter.Result>();
@@ -368,6 +414,25 @@ class NativeValidationOwnerReservationsIT {
                 assertThat(current.control().snapshot(next.owner()).active()).isEmpty();
                 assertThat(f.raw.getDatabase(f.configName).getCollection("validation_reports").find().first()).containsEntry("closed", true);
                 assertThat(f.tasks.read("flow","task").orElseThrow().full().nextStartSequence()).isEqualTo(2);
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(()->facts.snapshot().failures().size()==1);
+                try(var delayed=new NativeValidationAlertFacts(f.configuration,()->{},new io.tapstate.core.logging.SecretRedactor())){
+                    var reads=new AtomicInteger();
+                    delayed.takeover(old.admission().task(), ()->reads.incrementAndGet()==1?Optional.empty():
+                            current.history().terminal(WorkloadClaimFence.from(f.node),old));
+                    org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5))
+                            .until(()->delayed.snapshot().complete()&&delayed.snapshot().failures().size()==1);
+                    assertThat(reads).hasValue(2);
+                    assertThat(delayed.snapshot().failures()).isEqualTo(facts.snapshot().failures());
+                }
+                assertThat(facts.snapshot().failures()).singleElement().satisfies(failure->{
+                    assertThat(failure.occurrence().task()).isEqualTo(f.task);
+                    assertThat(failure.occurrence().command()).isEqualTo(request.command().toString());
+                    assertThat(failure.runId()).isEqualTo(old.identity().runId());
+                    assertThat(failure.original()).isEqualTo(start);
+                    assertThat(failure.occurredAt()).isEqualTo(ended.endedAt());
+                    assertThat(failure.errorCode()).isEqualTo(ValidationError.UNEXPECTED_FAILURE.code());
+                    assertThat(failure.source()).isEqualTo(NativeValidationAlertFacts.Source.SUCCESSOR);
+                });
                 }
             }
         }
@@ -535,13 +600,13 @@ class NativeValidationOwnerReservationsIT {
         final String processId = "native-owner-test-" + suffix;
         final com.mongodb.client.MongoClient raw = MongoClients.create(MONGO.getReplicaSetUrl());
         final MongoConnectionSettings settings = new MongoConnectionSettings(MONGO.getReplicaSetUrl(configName), null, Duration.ofSeconds(5), processId);
-        final MongoConfigurationDomain configuration = MongoConfigurationBootstrap.prepare(settings, "cluster", "installation", "setup", 1);
+        final MongoConfigurationDomain configuration;
         final StorageBinding.Connection endpoint = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, MONGO.getReplicaSetUrl(cacheName), cacheName, null);
         final MongoCacheDomain cache = MongoCacheDomain.connect(endpoint, Duration.ofSeconds(5), processId);
         final ValidationMemberResources process = new ValidationMemberResources(); final ValidationOwnerTimers timers = new ValidationOwnerTimers();
         final ClusterMembershipGate gate; final HazelcastInstance member; final CacheBusinessScope scope; final WorkloadClaim node;
         final NodeSessionLease nodeLease;
-        final ValidationTaskStore tasks; final ValidationReportAdmission.Task task = new ValidationReportAdmission.Task("cluster", "flow", "task", UUID.randomUUID());
+        final ValidationTaskStore tasks; final ValidationReportAdmission.Task task;
         final ValidationTaskSpec comparison; final ValidationMemberResources.Member resources; final NativeValidationOwnerReservations owners;
         final int maxPipelines, maxOperations;
         final LongSupplier handoffClock;
@@ -549,6 +614,12 @@ class NativeValidationOwnerReservationsIT {
         volatile Runnable localGuard = () -> {};
         volatile NativeValidationOwnerReservations.Startup startup=(saved,spec)->NativeValidationOwnerReservations.StartupGate.ready();
         Fixture() { this(64, 128); }
+        static Fixture withSuccessHandoff(){
+            return withSuccessHandoff(StorageBinding.Mode.OP);
+        }
+        static Fixture withSuccessHandoff(StorageBinding.Mode mode){
+            return new Fixture(64,128,System::nanoTime,false,Duration.ofSeconds(30),4,true,mode);
+        }
         Fixture(int cooperativeThreads){this(64,128,System::nanoTime,false,Duration.ofSeconds(30),cooperativeThreads);}
         Fixture(Duration ownerTtl){this(64,128,System::nanoTime,false,ownerTtl);}
         Fixture(boolean peers){this(64,128,System::nanoTime,peers);}
@@ -561,19 +632,45 @@ class NativeValidationOwnerReservationsIT {
             this(maxPipelines,maxOperations,handoffClock,peers,ownerTtl,4);
         }
         Fixture(int maxPipelines,int maxOperations,LongSupplier handoffClock,boolean peers,Duration ownerTtl,int cooperativeThreads){
+            this(maxPipelines,maxOperations,handoffClock,peers,ownerTtl,cooperativeThreads,false,StorageBinding.Mode.OP);
+        }
+        Fixture(int maxPipelines,int maxOperations,LongSupplier handoffClock,boolean peers,Duration ownerTtl,int cooperativeThreads,boolean handoff,StorageBinding.Mode mode){
+            String clusterId=mode==StorageBinding.Mode.CLOUD?"012345678901234567890123":"cluster";
+            String installation = mode == StorageBinding.Mode.CLOUD ? "cloud-" + clusterId : "installation";
+            if (handoff) {
+                var deployment = mode == StorageBinding.Mode.CLOUD
+                        ? io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED
+                        : io.tapstate.core.alerting.AlertChannelPolicy.Deployment.ON_PREM;
+                var scope = new io.tapstate.core.alerting.AlarmKey.Scope(
+                        mode == StorageBinding.Mode.CLOUD ? "111111111111111111111111" : installation, clusterId);
+                configuration = MongoConfigurationBootstrap.prepareWithAlerts(settings, clusterId, installation, "setup", 1, scope, deployment);
+                raw.getDatabase(configName).getCollection("alert_rules").deleteMany(new org.bson.Document("body.typeId",
+                        new org.bson.Document("$in", List.of("validation.failed", "cluster.engine-unavailable"))));
+            } else {
+                configuration = MongoConfigurationBootstrap.prepare(settings, clusterId, installation, "setup", 1);
+            }
+            task=new ValidationReportAdmission.Task(clusterId,"flow","task",UUID.randomUUID());
             this.ownerTtl=ownerTtl;
             this.maxPipelines = maxPipelines; this.maxOperations = maxOperations;
             this.handoffClock = handoffClock;
-            var binding = configuration.bindings().commitWithFirstCache(new StorageSetupScope("cluster", "installation", "setup", 1), StorageBinding.Mode.OP, endpoint,
-                    new SourceResource("views", null, "mongodb", Map.of("uri", "mongodb://business.invalid/target"), null, null, null, null));
+            var binding = configuration.bindings().commitWithFirstCache(new StorageSetupScope(clusterId, installation, "setup", 1), mode, endpoint,
+                    new SourceResource(StorageBinding.defaultSourceId(mode), null, "mongodb", Map.of("uri", "mongodb://business.invalid/target"), null, null, null, null));
             scope = binding.preparation().businessScope(); cache.prepareFirstAuth(binding.firstCreation().orElseThrow()); cache.prepareInitialBusiness(binding.preparation(), () -> {});
+            if(mode==StorageBinding.Mode.CLOUD)configuration.artifacts().create(
+                    new SourceResource("views",null,"mongodb",Map.of("uri","mongodb://business.invalid/target"),null,null,null,null));
             configuration.artifacts().create(new SourceResource("input", null, "mongodb", Map.of("uri", "mongodb://business.invalid/source"), SourceMode.CDC,
                     List.of(TableRef.literal("orders")), null, null));
             configuration.artifacts().create(new PipelineResource("flow", null, List.of(SourceRef.spec("input", false)), null, null,
                     new ServeBlock.Inline("serving", FromRef.literal("orders"), List.of(new SyncElement("out", "views", null, null, null)), null, null), null, null));
-            try (var schema = MongoConfigurationDomain.prepareValidationSchema(settings, "cluster", UUID.randomUUID())) { schema.prepareCache(cache); while (!schema.advance(20).ready()) {} }
+            try (var schema = MongoConfigurationDomain.prepareValidationSchema(settings, clusterId, UUID.randomUUID())) { schema.prepareCache(cache); while (!schema.advance(20).ready()) {} }
+            if (handoff) {
+                configuration.bindings().complete(binding.binding().setup());
+                var prepared = MongoConfigurationDomain.prepareValidationAlerts(settings, clusterId, installation, mode, UUID.randomUUID());
+                assertThat(prepared.ready()).isTrue();
+                configuration.requireValidationHandoffOnAdmission();
+            }
             long nodeAskedAt = System.nanoTime();
-            node = cache.workloadClaims(scope).acquire(new WorkloadClaimKey("cluster", WorkloadClaimType.NODE_SESSION, "node"), new WorkloadOwner("node", "boot"), 1, Duration.ofMinutes(5)).claim();
+            node = cache.workloadClaims(scope).acquire(new WorkloadClaimKey(clusterId, WorkloadClaimType.NODE_SESSION, "node"), new WorkloadOwner("node", "boot"), 1, Duration.ofMinutes(5)).claim();
             var config = new Config().setClusterName("native-owner-" + suffix); config.getJetConfig().setEnabled(true).setCooperativeThreadCount(cooperativeThreads);
             config.addExecutorConfig(new com.hazelcast.config.ExecutorConfig(ValidationOwnerRouter.EXECUTOR).setPoolSize(2).setQueueCapacity(16));
             config.getMemberAttributeConfig().setAttribute(ClusterMembershipGate.NODE_ID_ATTRIBUTE, "node").setAttribute(ClusterMembershipGate.BOOT_ID_ATTRIBUTE, "boot");
@@ -586,7 +683,7 @@ class NativeValidationOwnerReservationsIT {
             nodeLease = new NodeSessionLease(cache.workloadClaims(scope), node, nodeAskedAt,
                     Duration.ofMinutes(5), Duration.ofMinutes(1), member::shutdown);
             gate = new ClusterMembershipGate(properties); gate.observeNodeSession(nodeLease::active);
-            gate.install(new ClusterMembership("cluster", 1, Set.of("node"))); gate.apply(member.getCluster().getMembers());
+            gate.install(new ClusterMembership(clusterId, 1, Set.of("node"))); gate.apply(member.getCluster().getMembers());
             tasks = configuration.validationTasks(() -> {}); var hashes = new TreeMap<String, String>();
             for (String id : List.of("flow", "input", "views")) hashes.put(id, CanonicalHash.of(configuration.artifacts().get(id).orElseThrow()));
             var keys = List.of(new ValidationKeyBinding.Component(List.of("id"), ValidationKey.Kind.EXACT_NUMBER, Set.of("exact-number")));
@@ -594,12 +691,15 @@ class NativeValidationOwnerReservationsIT {
                     new ValidationTaskSpec.Table("input", "input", "source", null, "orders", "model", "codec"),
                     new ValidationTaskSpec.Table("out", "views", "target", null, "orders", "model", "codec"), new ValidationTaskSpec.Keys("confirmed", keys, keys))));
             tasks.create(new ValidationTaskStore.Create(task, comparison, ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT, 1000), UUID.randomUUID()));
-            resources = process.bind("cluster", "node", "boot", cooperativeThreads, () -> {}); owners = owner(resources);
+            resources = process.bind(clusterId, "node", "boot", cooperativeThreads, () -> {}); owners = owner(resources);
         }
         ValidationOwnerRouter.Request request(String mode, long sequence) { return new ValidationOwnerRouter.Request("flow", "task", task.generation(), 1, sequence, mode, UUID.randomUUID(), UUID.randomUUID().toString()); }
         NativeValidationOwnerReservations owner(ValidationMemberResources.Member resources) {
+            return owner(resources,null);
+        }
+        NativeValidationOwnerReservations owner(ValidationMemberResources.Member resources,NativeValidationAlertFacts facts) {
             return new NativeValidationOwnerReservations(member, configuration, cache, scope, () -> WorkloadClaimFence.from(node), gate, resources, process, timers,
-                    () -> localGuard.run(), ownerTtl,ownerTtl.compareTo(Duration.ofSeconds(15))>=0?Duration.ofSeconds(5):ownerTtl.dividedBy(3), maxPipelines, maxOperations, handoffClock,(saved,spec)->startup.inspect(saved,spec));
+                    () -> localGuard.run(), ownerTtl,ownerTtl.compareTo(Duration.ofSeconds(15))>=0?Duration.ofSeconds(5):ownerTtl.dividedBy(3), maxPipelines, maxOperations, handoffClock,(saved,spec)->startup.inspect(saved,spec),facts);
         }
         @Override public void close() {
             Throwable failure = runCleanup(null, owners::close, resources::close,

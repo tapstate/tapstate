@@ -84,10 +84,15 @@ public final class StorageRecoveryService {
     }
     public StorageRecoveryCommands.Plan confirm(String subject, CacheAuthScope scope, Runnable active,
             String operationId, String planHash, long controlRevision, boolean explicitlyConfirmed) {
+        return confirm(subject, scope, active, operationId, planHash, controlRevision, explicitlyConfirmed, false);
+    }
+    public StorageRecoveryCommands.Plan confirm(String subject, CacheAuthScope scope, Runnable active,
+            String operationId, String planHash, long controlRevision, boolean explicitlyConfirmed, boolean oldWritersIsolated) {
         active.run();
         var original = commands.guardedBy(active).find(scope, operationId).orElseThrow(StorageRecoveryService::conflict);
         if (!explicitlyConfirmed || !original.originalScope().equals(scope) || !original.planHash().equals(planHash)
-                || original.controlRevision() != controlRevision) throw conflict();
+                || original.controlRevision() != controlRevision
+                || original.manifest().historyReset() != null && !oldWritersIsolated) throw conflict();
         if (original.phase() != StorageRecoveryCommands.Phase.PLANNED) {
             return publish(original);
         }

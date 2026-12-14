@@ -170,18 +170,41 @@ public final class PdkValidationReads {
             String table, Binding expected, List<ValidationKeyBinding.Component> keys, boolean fullColumns,
             Runnable requireCurrent, ExecutorService query, ExecutorService decode, int capacity,
             ValidationValues.Limits rowLimits,int nativeFieldLimit) {
-        return scan(connection, artifact, configurationHash, table, expected, keys, fullColumns,
-                requireCurrent, query, decode, capacity, rowLimits, nativeFieldLimit, true);
+        return scan(connection, artifact, configurationHash, table, expected, keys,
+                fullColumns ? Columns.ALL : Columns.KEYS, requireCurrent, query, decode, capacity, rowLimits, nativeFieldLimit, true);
     }
 
+    /** Include the native document identity without treating it as a homogeneous business key or sort column. */
+    public static List<String> targetIdentityFields(ConnectorRef artifact, List<String> keys) {
+        if (!supportsNativeObjectIds(artifact) || keys.contains("_id")) return List.copyOf(keys);
+        var projection = new ArrayList<>(keys);
+        projection.add("_id");
+        return List.copyOf(projection);
+    }
+
+    public static ValidationReadHandle scanTargetIdentity(ConnectionConfig connection, ConnectorRef artifact,
+            String configurationHash, String table, Binding expected, List<ValidationKeyBinding.Component> keys,
+            Runnable requireCurrent, ExecutorService query, ExecutorService decode, int capacity,
+            ValidationValues.Limits rowLimits) {
+        return scan(connection, artifact, configurationHash, table, expected, keys, Columns.TARGET_IDENTITY,
+                requireCurrent, query, decode, capacity, rowLimits, POSTGRES_NATIVE_FIELDS, true);
+    }
+
+    private enum Columns { ALL, KEYS, TARGET_IDENTITY }
+
     private static ValidationReadHandle scan(ConnectionConfig connection, ConnectorRef artifact, String configurationHash,
-            String table, Binding expected, List<ValidationKeyBinding.Component> keys, boolean fullColumns,
+            String table, Binding expected, List<ValidationKeyBinding.Component> keys, Columns columns,
             Runnable requireCurrent, ExecutorService query, ExecutorService decode, int capacity,
             ValidationValues.Limits rowLimits, int nativeFieldLimit, boolean requireTextModel) {
         if(nativeFieldLimit<1||nativeFieldLimit>POSTGRES_NATIVE_FIELDS)throw new IllegalArgumentException("invalid native field bound");
         inputs(connection,artifact,configurationHash); var confirmed=List.copyOf(keys); var fields=fields(confirmed);
+        List<String> projection = switch (columns) {
+            case ALL -> List.of();
+            case KEYS -> fields;
+            case TARGET_IDENTITY -> targetIdentityFields(artifact, fields);
+        };
         return deferred(table,query,decode,submit->PdkValidationSession.scan(connection.connectorId(),artifact,connection.settings(),expected.codecBinding(),
-                new PdkValidationSession.Scan(table,fields,fullColumns?List.of():fields,Math.min(capacity,64)),
+                new PdkValidationSession.Scan(table,fields,projection,Math.min(capacity,64)),
                 (model,codecs)->decoder(model,codecs,artifact,configurationHash,expected,confirmed,rowLimits,requireTextModel),
                 requireCurrent,submit,decode,capacity,rowLimits,nativeFieldLimit));
     }
@@ -202,7 +225,7 @@ public final class PdkValidationReads {
         for(int index=0;index<confirmed.size();index++)
             if(confirmed.get(index).domain()!=logicalKey.parts().get(index).kind())throw invalid("lookupKeyDomain");
         // The confirmed logical key is checked after the connector's conversion.
-        var reader=scan(connection,artifact,configurationHash,table,expected,confirmed,fullColumns,
+        var reader=scan(connection,artifact,configurationHash,table,expected,confirmed,fullColumns ? Columns.ALL : Columns.KEYS,
                 requireCurrent,query,decode,capacity,rowLimits,POSTGRES_NATIVE_FIELDS,false);
         return new ManagedRead(){
             private final ValidationFailureLatch failure=new ValidationFailureLatch();

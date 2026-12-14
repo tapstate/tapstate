@@ -1,5 +1,7 @@
 package io.tapstate.e2e;
 
+import io.tapstate.testsupport.RequiresCloudReleaseInputs;
+
 import com.mongodb.client.MongoClients;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;

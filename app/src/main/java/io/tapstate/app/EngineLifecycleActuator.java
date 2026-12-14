@@ -304,6 +304,15 @@ final class EngineLifecycleActuator implements LifecycleActuator {
 
     @Override
     public synchronized void stop(String pipelineId, boolean purgeState) {
+        stopInternal(pipelineId, purgeState, false);
+    }
+
+    @Override
+    public synchronized boolean closeForStop(String pipelineId, boolean purgeState) {
+        return stopInternal(pipelineId, purgeState, true);
+    }
+
+    private boolean stopInternal(String pipelineId, boolean purgeState, boolean requireTerminal) {
         requireLegacy();
         submittedRuns.remove(pipelineId);
         waitingForCapture.remove(pipelineId);
@@ -324,6 +333,7 @@ final class EngineLifecycleActuator implements LifecycleActuator {
                     pipelineId, dagSource.stateLocations(pipelineId, stateTeardown.defaultDatabase()));
         }
         boolean jobOver = engine.awaitTerminal(pipelineId, JOB_TEARDOWN_BUDGET);
+        if (requireTerminal && !jobOver) return false;
         captureCoordinator.stopCapture(pipelineId, purgeState);
         if (purgeState && jobOver && !engine.isLost()) {
             // Only once nothing is left to write into it. A processor still winding down writes state as it
@@ -336,6 +346,7 @@ final class EngineLifecycleActuator implements LifecycleActuator {
             // way back.
             stateTeardown.finishPending(pipelineId);
         }
+        return jobOver;
     }
 
     @Override

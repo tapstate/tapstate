@@ -461,15 +461,17 @@ class ConnectorApiTest {
 
     @Test
     void gettingAnUnknownConnectorReturnsACodedNotFound() {
-        ApiError body = client().get().uri("/api/connectors/missing")
+        ApiError body = client().get().uri("/api/connectors/example-missing-connector")
                 .header("Authorization", "Bearer " + token(Scope.READ))
+                .header("Accept-Language", "en")
                 .exchange((request, response) -> {
                     assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
                     return response.bodyTo(ApiError.class);
                 });
 
         assertThat(body.code()).isEqualTo("TS0380001");
-        assertThat(body.params()).containsEntry("connector", "missing");
+        assertThat(body.params()).containsEntry("connector", "example-missing-connector");
+        assertThat(body.solution()).contains("`tapstate connectors`");
     }
 
     // ---- the verb is a write, guarded like every other ----

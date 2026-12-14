@@ -35,6 +35,9 @@ class APipelineIdBecomesUnavailableAfterCreatingADraftIT {
                             """)).build();
             var created = client.send(draft, HttpResponse.BodyHandlers.ofString());
             assertThat(created.statusCode()).as(created.body()).isEqualTo(201);
+            assertThat(created.headers().firstValue("ETag")).contains("\"1\"");
+            assertThat(created.headers().firstValue("Cache-Control")).get().asString()
+                    .contains("no-store", "no-transform");
             assertAvailability(client, probe, false);
         }
     }

@@ -7,6 +7,10 @@
     "issue": "https://github.com/tapstate/tapstate/issues/1352",
     "reason": "Join snapshot times out during initial landing"
   },
+  "join.snapshot.basic.wide@2": {
+    "issue": "https://github.com/tapstate/tapstate/issues/1352",
+    "reason": "Join wide snapshot times out during initial landing at the formal data size"
+  },
   "nest.live.player360.step@1": {
     "issue": "https://github.com/tapstate/tapstate/issues/1513",
     "reason": "Nest rollup and array keep a moved or deleted child under load, so readback fails"

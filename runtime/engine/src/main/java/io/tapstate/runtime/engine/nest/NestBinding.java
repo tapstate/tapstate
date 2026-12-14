@@ -1,12 +1,15 @@
 package io.tapstate.runtime.engine.nest;
 
 import com.hazelcast.core.HazelcastInstance;
+import com.hazelcast.function.SupplierEx;
 import com.hazelcast.map.IMap;
 import io.tapstate.runtime.engine.OperatorRunManifest;
 import io.tapstate.runtime.engine.OperatorStepMaps;
 import io.tapstate.runtime.engine.OperatorMapCoordinates.NestMap;
 import io.tapstate.runtime.engine.ReplayFloorFactory;
+import io.tapstate.spi.transform.TransformPort;
 import java.io.Serializable;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -42,8 +45,34 @@ public record NestBinding(
         Optional<CompiledPlan> compiledPlan,
         Map<String, Long> snapshotEpochs) implements Serializable {
 
-    public record CompiledStep(NestTopology topology, NestSettings settings) implements Serializable {
-        public CompiledStep { Objects.requireNonNull(topology, "topology"); Objects.requireNonNull(settings, "settings"); }
+    public record OutputStage(String node, SupplierEx<? extends TransformPort> factory) implements Serializable {}
+
+    public record CompiledStep(NestTopology topology, NestSettings settings, List<OutputTarget> outputs,
+            List<OutputStage> stages)
+            implements Serializable {
+        public CompiledStep {
+            Objects.requireNonNull(topology, "topology");
+            Objects.requireNonNull(settings, "settings");
+            outputs = List.copyOf(outputs);
+            stages = List.copyOf(stages);
+        }
+
+        public CompiledStep(NestTopology topology, NestSettings settings) {
+            this(topology, settings, List.of(), List.of());
+        }
+    }
+
+    /** Keys of the final physical targets bound to this assembly at startup. */
+    public record OutputTarget(String node, String table, String origin, List<String> key, List<String> conflicts)
+            implements Serializable {
+        public OutputTarget {
+            Objects.requireNonNull(node);
+            Objects.requireNonNull(table);
+            Objects.requireNonNull(origin);
+            key = List.copyOf(key);
+            conflicts = List.copyOf(conflicts);
+            if (key.isEmpty()) throw new IllegalArgumentException("empty Nest target key");
+        }
     }
     public record CompiledPlan(String pipelineId, Map<String, CompiledStep> steps) implements Serializable {
         public CompiledPlan { Objects.requireNonNull(pipelineId, "pipelineId"); steps = Map.copyOf(steps); }

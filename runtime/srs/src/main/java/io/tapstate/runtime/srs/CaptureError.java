@@ -86,7 +86,10 @@ public enum CaptureError implements TapstateErrorCode {
      * source never was, and every change made while the snapshot ran would be missed silently — which is
      * why this refuses rather than choosing a start of its own.
      */
-    SNAPSHOT_REPORTS_NO_SEAM(CaptureErrorDefinitions.SNAPSHOT_REPORTS_NO_SEAM);
+    SNAPSHOT_REPORTS_NO_SEAM(CaptureErrorDefinitions.SNAPSHOT_REPORTS_NO_SEAM),
+
+    /** A private reader has yet to prove its saved position during a match-field change. */
+    RETAINED_READER_TIMEOUT(CaptureErrorDefinitions.RETAINED_READER_TIMEOUT);
 
     private final ProductErrorDefinition definition;
 

@@ -1,6 +1,7 @@
 package io.tapstate.cli;
 
 import java.util.Map;
+import java.util.List;
 
 /**
  * One processor instance of a vertex, as read back from the server (rule R6: mirrored, not shared).
@@ -17,7 +18,16 @@ import java.util.Map;
  */
 record RemoteProcessor(Integer index, Integer localIndex, String memberUuid, String nodeId, Long backlog,
         Map<String, Long> frontierGaps, Map<String, Long> frontierStalledMillis, Map<String, Long> queuedByStream,
-        Map<String, Long> inFlightByTable) {
+        Map<String, Long> inFlightByTable, Context context) {
+
+    record Context(String source, String measuredAt, List<String> measuredFrom, String localIndexSource) {}
+
+    RemoteProcessor(Integer index, Integer localIndex, String memberUuid, String nodeId, Long backlog,
+            Map<String, Long> frontierGaps, Map<String, Long> frontierStalledMillis, Map<String, Long> queuedByStream,
+            Map<String, Long> inFlightByTable) {
+        this(index, localIndex, memberUuid, nodeId, backlog, frontierGaps, frontierStalledMillis, queuedByStream,
+                inFlightByTable, null);
+    }
 
     RemoteProcessor {
         frontierGaps = frontierGaps == null ? Map.of() : Map.copyOf(frontierGaps);

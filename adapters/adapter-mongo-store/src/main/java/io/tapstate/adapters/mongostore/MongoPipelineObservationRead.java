@@ -50,6 +50,8 @@ final class MongoPipelineObservationRead {
                 .distinct().toList();
         for (int i = 0; i < ids.size(); i++) {
             String id = ids.get(i);
+            // Monitoring checks table membership only. Keep its bounded lookup on the original
+            // table range so optional authoring evidence cannot consume the observation budget.
             var tables = lookup(CACHE_SOURCE_SCHEMAS, "tables", List.of(
                     match(new Document("_id", MongoCacheSchemaStore.ownedKeys(id))
                             .append("cacheScope.clusterId", scope.clusterId()).append("cacheScope.bindingVersion", scope.bindingVersion())

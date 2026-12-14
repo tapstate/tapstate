@@ -63,6 +63,36 @@ class MongoCacheRecoveryStoreIT {
         });
     }
 
+    @Test void verifiedWholeCacheRecoveryRebindsAnIntentWithAnOldStopPermit() {
+        var captured = new java.util.concurrent.atomic.AtomicReference<PipelineIntentSnapshot>();
+        var token = UUID.randomUUID();
+        fixture(f -> {
+            var intent = f.domain.intents().load("a").orElseThrow();
+            captured.set(intent);
+            var permit = new StopReservation.StopPermit(intent.intentRevision(), 4, token);
+            assertThat(f.domain.intents().acquireStopCompletion(intent, permit)).isTrue();
+            assertThat(f.domain.intents().stopCompletionPermit(intent)).contains(permit);
+        }, f -> {
+            var confirmed = f.confirmed();
+            var changes = f.domain.cacheRecoveries().stageCluster(confirmed);
+            var recovered = changes.stream().filter(change -> change.targetScope().pipelineId().equals("a"))
+                    .findFirst().orElseThrow();
+            var current = f.domain.intents().load("a").orElseThrow();
+            assertThat(recovered.previousScope()).isEqualTo(captured.get().scope());
+            assertThat(current.scope()).isEqualTo(recovered.targetScope());
+            assertThat(current.desired().targetState()).isEqualTo(PipelineState.STOPPED);
+            assertThat(current.intentRevision()).isEqualTo(2);
+            assertThat(SystemCollections.PIPELINE_INTENTS.on(f.config).find(new Document("_id", "a")).first())
+                    .doesNotContainKey(MongoStopReservation.PERMIT);
+            var previous = captured.get();
+            var permit = new StopReservation.StopPermit(previous.intentRevision(), 4, token);
+            assertThat(f.domain.intents().acquireStopCompletion(previous, permit)).isFalse();
+            f.domain.intents().releaseStopCompletion(previous, permit);
+            assertThat(f.domain.cacheRecoveries().stageCluster(confirmed)).isEqualTo(changes);
+            assertThat(f.domain.intents().load("a")).contains(current);
+        });
+    }
+
     @Test void oneTransactionRebindsAllPipelinesStoppedWithoutCreatingRuntimeHistory() {
         fixture(f -> {
             var changes = f.domain.cacheRecoveries().inspectCluster(f.current());
@@ -480,6 +510,8 @@ class MongoCacheRecoveryStoreIT {
         String suffix = UUID.randomUUID().toString().replace("-", "");
         try (var admin = MongoClients.create(MONGO.getReplicaSetUrl())) {
             var config = admin.getDatabase("recovery_config_" + suffix); var cache = admin.getDatabase("recovery_cache_" + suffix);
+            assertThat(config.listCollectionNames().into(new java.util.ArrayList<>())).isEmpty();
+            assertThat(cache.listCollectionNames().into(new java.util.ArrayList<>())).isEmpty();
             var settings = new MongoConnectionSettings(MONGO.getReplicaSetUrl(config.getName()), null, Duration.ofSeconds(5));
             try (var domain = MongoConfigurationBootstrap.prepare(settings, "cluster", "install", "setup", 1)) {
                 var endpoint = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, MONGO.getReplicaSetUrl(cache.getName()), cache.getName(), null);
@@ -501,7 +533,10 @@ class MongoCacheRecoveryStoreIT {
                 cache.drop();
                 try (var auth = MongoCacheDomain.connect(endpoint, Duration.ofSeconds(5), "recovery-auth")) { domain.prepareAuthenticationRecovery(auth, ACTIVE); }
                 scenario.run(new Fixture(domain, settings, config, cache, committed.binding(), previous));
-            } finally { config.drop(); cache.drop(); }
+            } finally {
+                config.drop(); cache.drop();
+                assertThat(admin.listDatabaseNames().into(new java.util.ArrayList<>())).doesNotContain(config.getName(), cache.getName());
+            }
         } catch (Exception failure) { throw new AssertionError(failure); }
     }
     @FunctionalInterface private interface Scenario { void run(Fixture fixture) throws Exception; }

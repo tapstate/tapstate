@@ -15,6 +15,7 @@ import com.mongodb.client.model.ReplaceOptions;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftStore;
@@ -49,13 +50,34 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
     private final MongoCollection<Document> drafts;
     private final MongoCollection<Document> artifacts;
 
+    private final ModelWatchTiming watchTiming;
+
     public MongoPipelineDraftStore(MongoClient client, MongoCollection<Document> drafts,
             MongoCollection<Document> artifacts) {
+        this(client, drafts, artifacts, ModelWatchTiming.DEFAULT);
+    }
+
+    MongoPipelineDraftStore(MongoClient client, MongoCollection<Document> drafts,
+            MongoCollection<Document> artifacts, ModelWatchTiming watchTiming) {
+        this.watchTiming = watchTiming;
         this.client = Objects.requireNonNull(client, "client");
         this.drafts = Objects.requireNonNull(drafts, "drafts");
         this.artifacts = Objects.requireNonNull(artifacts, "artifacts");
         drafts.createIndex(Indexes.ascending(REVISION), new IndexOptions().name("pipeline_drafts_revision"));
         drafts.createIndex(Indexes.ascending("updatedAt"), new IndexOptions().name("pipeline_drafts_updated_at"));
+    }
+
+    @Override public Optional<Long> deletedRevision(String id) {
+        return StoreIo.call(() -> Optional.ofNullable(drafts.find(new Document("_id", id).append(DELETED, true)).first())
+                .map(row -> tombstoneRevision(row, id)));
+    }
+
+    @Override public io.tapstate.spi.store.SchemaStore.PublicationFeed watchSourceDefinitions() {
+        return MongoSchemaPublicationFeed.definitions(artifacts, watchTiming);
+    }
+
+    @Override public RevisionFeed watchRevisions() {
+        return new MongoDraftRevisionFeed(client, drafts, watchTiming);
     }
 
     @Override
@@ -195,6 +217,11 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
 
     @Override
     public PipelineDraftMutation create(PipelineDraft draft) {
+        return createWithDraft(draft).mutation();
+    }
+
+    @Override
+    public Created createWithDraft(PipelineDraft draft) {
         Objects.requireNonNull(draft, "draft");
         return StoreIo.call(() -> {
             while (true) {
@@ -202,7 +229,7 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                 if (current == null) {
                     try {
                         drafts.insertOne(toDocument(draft));
-                        return PipelineDraftMutation.CREATED;
+                        return new Created(PipelineDraftMutation.CREATED, draft);
                     } catch (MongoException error) {
                         if (ErrorCategory.fromErrorCode(error.getCode()) != ErrorCategory.DUPLICATE_KEY) {
                             throw error;
@@ -211,14 +238,14 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                     }
                 }
                 if (!Boolean.TRUE.equals(current.getBoolean("deleted"))) {
-                    return PipelineDraftMutation.ALREADY_EXISTS;
+                    return new Created(PipelineDraftMutation.ALREADY_EXISTS, null);
                 }
                 long previousRevision = tombstoneRevision(current, draft.pipelineId());
                 PipelineDraft revived = withRevision(draft, previousRevision + 1);
                 Document filter = new Document("_id", draft.pipelineId())
                         .append(REVISION, previousRevision).append("deleted", true);
                 if (drafts.replaceOne(filter, toDocument(revived)).getMatchedCount() == 1) {
-                    return PipelineDraftMutation.CREATED;
+                    return new Created(PipelineDraftMutation.CREATED, revived);
                 }
             }
         });
@@ -526,6 +553,9 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                 .append("transforms", wizard.transforms().stream().map(MongoPipelineDraftStore::transformDocument).toList())
                 .append("output", wizard.output() == null ? null
                         : new Document("kind", wizard.output().kind()).append("config", new Document(wizard.output().config())));
+        if (wizard.readMode() != null) {
+            document.put("readMode", wizard.readMode().yaml());
+        }
         return withSourceNodeConfigs(document, wizard.sourceNodeConfigs());
     }
 
@@ -568,6 +598,11 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
         if (relation.trackKeyChanges() != null) {
             relationDocument.append("trackKeyChanges", relation.trackKeyChanges());
         }
+        if (relation.orOn() != null) {
+            relationDocument.append("orOn", relation.orOn().stream().map(alternative -> alternative.entrySet().stream()
+                    .map(pair -> new Document("childField", pair.getKey()).append("parentField", pair.getValue()))
+                    .toList()).toList());
+        }
         return new Document("id", related.id()).append("parentId", related.parentId())
                 .append("sourceId", related.sourceId()).append("table", related.table())
                 .append("relation", relationDocument)
@@ -599,12 +634,16 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
             return new PipelineDraft.Wizard(null, List.of(), List.of(), null);
         }
         Document root = document.get("root", Document.class);
+        String readMode = document.getString("readMode");
+        if (readMode != null && !ReadMode.SNAPSHOT_ONLY.yaml().equals(readMode)) {
+            throw new IllegalArgumentException("invalid wizard read mode");
+        }
         return new PipelineDraft.Wizard(root == null ? null
                 : new PipelineDraft.Root(root.getString("id"), root.getString("sourceId"),
                         root.getString("table"), strings(root.get("key")), transforms(root.get("preTransforms"))),
                 documents(document, "related").stream().map(MongoPipelineDraftStore::related).toList(),
                 transforms(document.get("transforms")), output(document.get("output", Document.class)),
-                sourceNodeConfigs(document));
+                sourceNodeConfigs(document), readMode == null ? null : ReadMode.SNAPSHOT_ONLY);
     }
 
     private static PipelineDraft readDraft(Document document) {
@@ -651,8 +690,26 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                         strings(relation.get("arrayKey")),
                         relation.get("rollup") instanceof Document rollup
                                 ? MongoCatalogStore.normalizeMap(rollup) : null,
-                        relation.get("trackKeyChanges") instanceof Boolean track ? track : null),
+                        relation.get("trackKeyChanges") instanceof Boolean track ? track : null,
+                        alternatives(relation.get("orOn"))),
                 transforms(document.get("preTransforms")));
+    }
+
+    private static List<Map<String, String>> alternatives(Object value) {
+        if (value == null) return null;
+        List<?> alternatives = (List<?>) value;
+        return alternatives.stream().map(alternative -> {
+            Map<String, String> mapping = new LinkedHashMap<>();
+            for (Object item : (List<?>) alternative) {
+                Document pair = asDocument(item);
+                String child = Objects.requireNonNull(pair.getString("childField"), "child field");
+                String parent = Objects.requireNonNull(pair.getString("parentField"), "parent field");
+                if (mapping.putIfAbsent(child, parent) != null) {
+                    throw new IllegalArgumentException("duplicate alternative child field");
+                }
+            }
+            return Collections.unmodifiableMap(mapping);
+        }).toList();
     }
 
     private static List<PipelineDraft.Transform> transforms(Object value) {

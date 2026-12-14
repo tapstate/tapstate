@@ -133,6 +133,29 @@ class EngineRunHandleTest {
         assertThat(second.futures.get()).isZero();
     }
 
+    @Test void aRetainedJobIdRequiresTheOriginalNameAndExecutionIdentity() {
+        var original = new FakeJob(1, "run-a", JobStatus.RUNNING);
+        var manifest = new OperatorRunManifest("p", "run-a", List.of());
+        original.job.getConfig().setArgument(Engine.OPERATOR_MANIFEST_ARGUMENT, manifest);
+        var fixture = new Fixture(original);
+
+        assertThat(fixture.engine.captureRun("p", 1L, "run-a"))
+                .hasValueSatisfying(run -> assertThat(run.operatorManifest()).isEqualTo(manifest));
+        assertThat(fixture.engine.captureRun("p", 2L, "run-a")).isEmpty();
+        assertThatThrownBy(() -> fixture.engine.captureRun("other", 1L, "run-a"))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(EngineError.EXECUTION_NOT_AUTHORIZED));
+        assertThatThrownBy(() -> fixture.engine.captureRun("p", 1L, "run-b"))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(EngineError.EXECUTION_NOT_AUTHORIZED));
+        assertThat(original.cancels.get()).isZero();
+
+        original.onConfig = () -> { throw new com.hazelcast.jet.core.JobNotFoundException(1); };
+        assertThat(fixture.engine.captureRun("p", 1L, "run-a")).isEmpty();
+        fixture.named.set(null);
+        assertThat(fixture.engine.captureRun("p", 1L, "run-a")).isEmpty();
+    }
+
     @Test void cumulativeReadingsComeFromOneSampleOfTheCapturedJob() {
         var original = new FakeJob(1, "run-a", JobStatus.RUNNING);
         var manifest = new OperatorRunManifest("p", "run-a", List.of());
@@ -266,7 +289,12 @@ class EngineRunHandleTest {
         Fixture(FakeJob initial) {
             named.set(initial);
             JetService jet = proxy(JetService.class, (method, args) -> switch (method) {
-                case "getJob" -> { var captured = named.get(); onJobLookup.run(); yield captured == null ? null : captured.job; }
+                case "getJob" -> {
+                    var captured = named.get();
+                    onJobLookup.run();
+                    if (captured == null || args[0] instanceof Long id && captured.job.getId() != id) yield null;
+                    yield captured.job;
+                }
                 case "newJobIfAbsent" -> { submits.incrementAndGet(); submitted.set((JobConfig) args[1]); yield onSubmit == null ? named.get().job : onSubmit.get(); }
                 default -> throw new AssertionError("unexpected Jet operation: " + method);
             });

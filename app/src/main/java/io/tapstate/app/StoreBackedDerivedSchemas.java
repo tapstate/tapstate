@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.mongostore.MongoDestination;
 import io.tapstate.control.core.AuditContext;
 import io.tapstate.control.core.AuditGate;
 import io.tapstate.control.core.ControlOperations;
@@ -141,14 +142,14 @@ final class StoreBackedDerivedSchemas implements DerivedSchemas, SchemaDerivatio
         // makes the act one thing rather than two: a re-derivation over source copies that
         // were not refreshed records today's answer to yesterday's question, and the report
         // afterwards agrees with itself while agreeing with nothing outside.
-        joins.copySourceSchemas(pipelineId);
+        var copied = joins.copySourceSchemas(pipelineId);
         // Recorded through the same class the gate records through, so accepting cannot
         // write a shape a start would then refuse - which is what a second write path here
         // would eventually do.
         JoinSchemaDrift accepting = new JoinSchemaDrift(storePort.derivedSchemas());
         joins.compiledJoinsOf(pipelineId).forEach((stepId, compiled) -> accepting.record(
                 pipelineId, stepId, compiled.body(), compiled.plan(), compiled.tables()));
-        joins.refreshStepSchemas(pipelineId);
+        joins.refreshStepSchemas(copied);
     }
 
     @Override
@@ -161,8 +162,20 @@ final class StoreBackedDerivedSchemas implements DerivedSchemas, SchemaDerivatio
         // Apply converts this coded refusal into a warning after committing its artifacts. The held
         // run keeps its models; pipelines that are at rest can still refresh in the same batch.
         refuseUnlessAtRest(pipelineId);
-        joins.copySourceSchemas(pipelineId);
-        joins.refreshStepSchemas(pipelineId);
+        var copied = joins.copySourceSchemas(pipelineId);
+        joins.refreshStepSchemas(copied);
+    }
+
+    @Override
+    public boolean sameTargetDatabase(SourceResource original, SourceResource replacement) {
+        var before = MongoDestination.from(original);
+        var after = MongoDestination.from(replacement);
+        return before != null && after != null && before.database().equals(after.database());
+    }
+
+    @Override
+    public void validateMatchFields(PipelineResource pipeline, PublishedInputs inputs) {
+        joins.validateMatchFields(pipeline, inputs);
     }
 
     @Override

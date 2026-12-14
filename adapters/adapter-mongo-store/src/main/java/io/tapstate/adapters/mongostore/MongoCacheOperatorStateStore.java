@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import io.tapstate.spi.store.LeasedStateStore;
 import io.tapstate.spi.store.NestReleaseStore;
 import io.tapstate.spi.store.OperatorPlacement;
+import io.tapstate.spi.store.PipelineStoreViews;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.OrderedStateStore;
 import org.bson.Document;
@@ -219,6 +220,74 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         var value = row(id, state);
         if (route != null) value.append("pendingRelease", true).append("releaseKey", new Binary(route));
         return value;
+    }
+
+    private void requireStoppedPlacement(ClientSession session, Document inventory) {
+        if (table != SystemCollections.CACHE_NEST_STATE || !MongoOperatorInventory.knowsPlacement(inventory, placement)) {
+            throw MongoCachePipelineAccess.fenced();
+        }
+        if (!target.getName().equals(access.database.getName())) {
+            String owner = MongoCacheOperatorDatabases.requireOwner(session, target, access.operatorDatabases);
+            MongoOperatorInventory.requireDatabase(inventory, target.getName(), owner, access.scope);
+        }
+        new MongoCacheNestShapeStore(access, placement.database()).requirePath(session, placement);
+    }
+
+    void replaceStoppedRoots(ClientSession session, Document inventory, long count,
+            java.util.function.Consumer<java.util.function.BiConsumer<String, byte[]>> replay) {
+        requireStoppedPlacement(session, inventory);
+        if (table.on(target).countDocuments(session, new Document("_id.placement", address)) != count) {
+            throw MongoCachePipelineAccess.claimFenced();
+        }
+        class Batch implements java.util.function.BiConsumer<String, byte[]> {
+            final java.util.ArrayList<ReplaceOneModel<Document>> rows = new java.util.ArrayList<>();
+            long matched;
+            long bytes;
+
+            public void accept(String key, byte[] value) {
+                var identity = id(key);
+                long weight = value.length + 2L * key.length();
+                if (!rows.isEmpty() && (rows.size() == BATCH_KEYS || bytes + weight > BATCH_BYTES)) flush();
+                var filter = new Document("_id", identity).append("pendingRelease", new Document("$exists", false))
+                        .append("releaseKey", new Document("$exists", false));
+                rows.add(new ReplaceOneModel<>(filter, row(identity, value)));
+                bytes += weight;
+            }
+
+            void flush() {
+                if (rows.isEmpty()) return;
+                var result = table.on(target).bulkWrite(session, rows);
+                if (result.getMatchedCount() != rows.size()) throw MongoCachePipelineAccess.claimFenced();
+                matched += rows.size();
+                rows.clear();
+                bytes = 0;
+            }
+        }
+        var batch = new Batch();
+        replay.accept(batch);
+        batch.flush();
+        if (batch.matched != count) throw MongoCachePipelineAccess.claimFenced();
+    }
+
+    long inspectStopped(ClientSession session, Document inventory, Runnable check, PipelineStoreViews.NestVisitor visitor) {
+        requireStoppedPlacement(session, inventory);
+        long count = 0;
+        try (var cursor = table.on(target).find(session, new Document("_id.placement", address))
+                .hintString("operator_placement").batchSize(BATCH_KEYS).iterator()) {
+            while (cursor.hasNext()) {
+                if (count % BATCH_KEYS == 0) check.run();
+                var row = cursor.next();
+                if (!(row.get("_id") instanceof Document stored)
+                        || !List.copyOf(stored.keySet()).equals(List.of("placement", "key"))
+                        || !(stored.get("key") instanceof String encoded)) throw access.unreadable("operator-identity");
+                String key;
+                try { key = OperatorStateText.decode(encoded); }
+                catch (IllegalArgumentException invalid) { throw access.unreadable("operator-identity"); }
+                visitor.accept(placement, key, decode(row, id(key)), row.containsKey("pendingRelease"));
+                count++;
+            }
+        }
+        return count;
     }
 
     @Override public List<PendingKey> pendingReleases(String namespace, String afterKey) {

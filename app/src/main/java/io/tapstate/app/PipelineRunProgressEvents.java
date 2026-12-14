@@ -47,6 +47,16 @@ interface PipelineRunProgressEvents {
 
     default void observeTransitions(PipelineIntentScope scope, ScopedPipelineStateStore store) {}
 
+    default void observeTransitions(PipelineIntentSnapshot intent, ScopedPipelineStateStore store) {
+        observeTransitions(intent.scope(), store);
+    }
+
+    default void requested(PipelineIntentSnapshot intent) {}
+
+    default void rejectedStart(PipelineIntentSnapshot intent, String code, Instant at) {}
+
+    default boolean tracksTaskAttempts() { return false; }
+
     default long startRevision(PipelineIntentSnapshot intent) { return 0; }
 
     default void bind(PipelineIntentSnapshot intent, WorkloadClaimFence claim, long startRevision,

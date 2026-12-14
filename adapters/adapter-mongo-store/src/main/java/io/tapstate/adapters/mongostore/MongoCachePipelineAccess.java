@@ -8,6 +8,8 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
@@ -20,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Function;
 
 /** A fixed Pipeline state identity and, for mutations, the original actuation claim. */
@@ -105,6 +108,23 @@ final class MongoCachePipelineAccess {
 
     CheckpointDoc readCheckpoint(MongoStructureProof structures) {
         return readCheckpoint(structures, false, MongoStateStore::toCheckpoint);
+    }
+
+    Optional<MongoCacheDomain.PipelineTerminalAnalytics> terminalAnalytics(CheckpointDoc expected) {
+        requirePipeline(expected.pipelineId());
+        var actual = StateJson.parse(expected.stateJson());
+        if (actual != PipelineState.FAILED && actual != PipelineState.COMPLETED) return Optional.empty();
+        return observationTransaction(session -> {
+            var state = stateRow(session);
+            var checkpoint = MongoStateStore.toCheckpoint(state);
+            if (checkpoint.epoch() != expected.epoch() || !checkpoint.touchTime().equals(expected.touchTime())
+                    || !checkpoint.stateJson().equals(expected.stateJson())) return Optional.empty();
+            var claim = requirePreparedClaim(session, true);
+            var attempt = MongoPipelineRunAttempt.terminal(state, claim, expected.epoch());
+            var failure = actual == PipelineState.FAILED ? MongoTerminalFailure.read(state, claim, expected.epoch()) : null;
+            return attempt == null && failure == null ? Optional.empty()
+                    : Optional.of(new MongoCacheDomain.PipelineTerminalAnalytics(attempt, failure == null ? null : failure.code()));
+        });
     }
 
     <T> T readCheckpoint(MongoStructureProof structures, boolean resume, Function<Document, T> decode) {
@@ -467,7 +487,13 @@ final class MongoCachePipelineAccess {
                 requireActive.run();
                 new MongoCacheBusinessIdentity(database, new CacheBusinessScope(scope.clusterId(),
                         scope.bindingVersion(), scope.cacheIncarnation())).requireAdmissionState(session);
-                T result = rateHistoryOperation(session, true, budget, action);
+                state(session, true);
+                // Reject a conflicting claim before spending the sample's deadline on catalog reads.
+                // If catalog verification or the append fails, the transaction rolls the claim write back.
+                proveClaim(session, true);
+                new MongoCacheMetadataStructure(database, rateRetention)
+                        .verifyFacet(SystemCollections.CACHE_PIPELINE_RATE_HISTORY, budget::remainingMillis);
+                T result = action.apply(session);
                 requireActive.run();
                 return result;
             });
@@ -478,18 +504,13 @@ final class MongoCachePipelineAccess {
     }
 
     <T> T rateHistoryTransaction(boolean mutation, Function<ClientSession, T> action) {
-        return transaction(session -> rateHistoryOperation(session, mutation, null, action));
-    }
-
-    private <T> T rateHistoryOperation(ClientSession session, boolean mutation, MongoReadBudget budget,
-            Function<ClientSession, T> action) {
-        state(session, budget != null);
-        new MongoCacheMetadataStructure(database, rateRetention)
-                .verifyFacet(SystemCollections.CACHE_PIPELINE_RATE_HISTORY, budget == null ? null : budget::remainingMillis);
-        // Keep the original claim write in the sample transaction. Ordinary checkpoint
-        // progress neither invalidates this claim nor needs to serialize with sampling.
-        if (mutation) proveClaim(session, "fencedPipelineWrites", budget != null);
-        return action.apply(session);
+        return transaction(session -> {
+            state(session);
+            new MongoCacheMetadataStructure(database, rateRetention)
+                    .verifyFacet(SystemCollections.CACHE_PIPELINE_RATE_HISTORY);
+            if (mutation) proveClaim(session);
+            return action.apply(session);
+        });
     }
 
     private void requireUnpreparedModels(ClientSession session) {
@@ -646,6 +667,13 @@ final class MongoCachePipelineAccess {
         return state;
     }
 
+    /** Reuses a workload claim row already loaded in this same snapshot transaction. */
+    Document state(ClientSession session, Document claimRow) {
+        Document state = stateRow(session);
+        requirePreparedClaim(session, claimRow);
+        return state;
+    }
+
     Document stateRow(ClientSession session) {
         Document state = SystemCollections.CACHE_PIPELINE_STATE.on(database).find(session, new Document("_id", scope.pipelineId())).first();
         validateState(state);
@@ -739,7 +767,7 @@ final class MongoCachePipelineAccess {
         verifyOriginalClaim(session, false);
     }
 
-    void verifyOriginalClaim(ClientSession session, boolean structureChecked) {
+    Document verifyOriginalClaim(ClientSession session, boolean structureChecked) {
         if (original == null) throw fenced();
         if (!structureChecked) MongoCacheWorkloadClaimStore.requireCollection(database);
         var table = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database);
@@ -748,6 +776,7 @@ final class MongoCachePipelineAccess {
         Document row = table.find(session, filter).first();
         if (row == null) throw claimFenced();
         new MongoWorkloadClaimStore(table).inStrictSession(session).decodeStored(row);
+        return row;
     }
 
     void proveClaim(ClientSession session) { proveClaim(session, false); }
@@ -784,6 +813,15 @@ final class MongoCachePipelineAccess {
     /** This real write also serializes an observation with replacement of the current state scope. */
     void updateState(ClientSession session, Document current, Document values, boolean advanceEpoch) {
         MongoCachePipelineStateStore.advanceFence(database, session, current, values, advanceEpoch);
+    }
+
+    void retireStopReservation(ClientSession session, Document current) {
+        retireStopReservation(session, current, new Document(), false);
+    }
+
+    void retireStopReservation(ClientSession session, Document current, Document values, boolean advanceEpoch) {
+        MongoCachePipelineStateStore.advanceFence(database, session, current, values, advanceEpoch,
+                new Document(MongoStopReservation.RESERVATION, ""));
     }
 
     void verifyStructures() {

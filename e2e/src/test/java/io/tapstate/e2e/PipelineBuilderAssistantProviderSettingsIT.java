@@ -1,5 +1,7 @@
 package io.tapstate.e2e;
 
+import io.tapstate.testsupport.RequiresCloudReleaseInputs;
+
 import io.tapstate.control.core.ControlError;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
