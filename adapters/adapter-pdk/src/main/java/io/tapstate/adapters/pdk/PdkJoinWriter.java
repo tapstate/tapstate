@@ -39,6 +39,7 @@ public final class PdkJoinWriter implements AutoCloseable {
 
     public interface Peers {
         void record(Map<String, Object> peer, boolean verify);
+        default void validate() {}
         Peer next(String after);
     }
 
@@ -52,6 +53,7 @@ public final class PdkJoinWriter implements AutoCloseable {
             connector.underLoader(() -> {
                 fence.run();
                 var current = read(projection, peers, false);
+                if (keys.isEmpty() && current.total != current.exact) peers.validate();
                 if (!keys.isEmpty() && current.total > 1)
                     throw refused("another row occupies the selected key");
                 if (current.exact == desired && (keys.isEmpty() || current.total == desired)) {

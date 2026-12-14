@@ -187,8 +187,23 @@ class PreparedSrsSnapshotIT {
                     .containsExactlyInAnyOrder("t1", "t2");
             load.close();
             assertThat(cleanup).hasSize(1);
-            cleanup.getFirst().run();
-            assertThat(results.reclaim()).isZero();
+            // Lose the first process after publishing the bound, before its cleanup can run.
+            var replay = io.tapstate.adapters.mongostore.SystemCollections.CACHE_JOIN_REPLAY.on(f.database);
+            assertThat(replay.countDocuments()).isPositive();
+            var renewed = open.get().orElseThrow().results();
+            signer.initSign(issuer.getPrivate());
+            signer.update(renewed.prepare(destination.contract(), "allocation", expires));
+            renewed.submit(destination.contract(), signer.sign());
+            var restart = submitted.get();
+            var resumedCleanup = new ArrayList<Runnable>();
+            try (var resumed = restart.open(sinks, resumedCleanup::add, privateState)) {
+                assertThat(resumed.beginScan()).isEqualTo(next);
+                resumedCleanup.forEach(Runnable::run);
+                assertThat(replay.countDocuments()).isZero();
+                assertThat(restart.prepared().results().checkpoint().complete()).isTrue();
+                assertThat(restart.prepared().results().reclaim()).isZero();
+                assertThat(privateState.fact("42")).isEqualTo(fact);
+            }
         });
     }
 

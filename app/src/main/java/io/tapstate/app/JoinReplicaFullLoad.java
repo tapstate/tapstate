@@ -49,7 +49,11 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     /** Finish the interrupted head before the new traversal can consume its first input. */
     long beginScan() {
         var saved = store.checkpoint();
-        if (saved.complete()) return saved.scan();
+        if (saved.complete()) {
+            // A previous writer may have exited between publishing completion and draining replay.
+            scheduleCleanup();
+            return saved.scan();
+        }
         if (saved.fact() != null) {
             var input = store.recoveryInput(saved.fact());
             var image = input.length == 0 ? null : JoinStateEncoding.decodeRow(input);
@@ -104,15 +108,21 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             fact(instance, null);
         }
         store.finishScan(scan);
+        scheduleCleanup();
+    }
+
+    private void scheduleCleanup() {
         cleanup.execute(() -> { while (store.reclaim() > 0) { /* Drain bounded pages. */ } });
     }
 
     private PdkJoinWriter.Peers peers(String operation) {
         return new PdkJoinWriter.Peers() {
             @Override public void record(Map<String, Object> peer, boolean verify) {
-                byte[] bytes = JoinStateEncoding.encodeRow(peer);
+                byte[] bytes = JoinStateEncoding.encodeRow(canonical(peer));
                 store.peer(operation, digest(bytes), bytes, verify);
             }
+
+            @Override public void validate() { store.validatePeers(operation); }
 
             @Override public PdkJoinWriter.Peer next(String after) {
                 return store.nextPeer(operation, after).map(peer -> new PdkJoinWriter.Peer(peer.identity(),

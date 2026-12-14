@@ -353,22 +353,40 @@ public final class MongoJoinResultStore {
 
     public record Peer(String identity, byte[] before, long count) {}
 
-    /** Rebuild this operation's comparison group after retirement of any previous handle. */
+    private static Document removePeerMarker() {
+        return new Document("$unset", new Document("peerOf", "").append("peerCount", "").append("peerTotal", ""));
+    }
+
+    /** Rebuild the comparison group after retirement. Tagged contributions outlive the operation. */
     public void clearPeers(String operation) {
         boolean more;
         do {
             more = update((session, state) -> {
                 intent(session, state, operation);
                 var group = new Document("run", run).append("peerOf", operation);
-                var rows = results.find(session, group).projection(new Document("size", 1)).limit(256)
-                        .into(new java.util.ArrayList<>());
-                var ids = rows.stream().map(row -> row.get("_id")).toList();
-                if (!ids.isEmpty()) {
-                    long removed = results.deleteMany(session, group.append("_id", new Document("$in", ids))).getDeletedCount();
-                    if (removed != ids.size()) throw refused();
-                    release(state, removed, rows.stream().mapToLong(row -> row.getLong("size")).sum());
+                var rows = results.find(session, group).projection(new Document("size", 1).append("active", 1))
+                        .limit(256).into(new java.util.ArrayList<>());
+                var live = new java.util.ArrayList<Object>();
+                var temporary = new java.util.ArrayList<Object>();
+                long bytes = 0;
+                for (var row : rows) {
+                    if (row.getBoolean("active", false)) live.add(row.get("_id"));
+                    else {
+                        temporary.add(row.get("_id"));
+                        bytes += row.getLong("size");
+                    }
                 }
-                return ids.size() == 256;
+                if (!live.isEmpty()) {
+                    var marked = new Document(group).append("active", true).append("_id", new Document("$in", live));
+                    if (results.updateMany(session, marked, removePeerMarker()).getMatchedCount() != live.size()) throw refused();
+                }
+                if (!temporary.isEmpty()) {
+                    var copies = group.append("active", new Document("$exists", false))
+                            .append("_id", new Document("$in", temporary));
+                    if (results.deleteMany(session, copies).getDeletedCount() != temporary.size()) throw refused();
+                    release(state, temporary.size(), bytes);
+                }
+                return rows.size() == 256;
             });
         } while (more);
     }
@@ -376,22 +394,61 @@ public final class MongoJoinResultStore {
     public void peer(String operation, String identity, byte[] before, boolean verify) {
         update((session, state) -> {
             intent(session, state, operation);
-            var key = new Document("_id", new Document("operation", operation).append("peer", identity));
-            var previous = results.find(session, key).first();
+            var group = new Document("run", run).append("value", identity);
+            var previous = results.find(session, new Document(group).append("peerOf", operation)).first();
             var bytes = new Binary(before);
             if (previous == null) {
                 if (verify) throw refused();
-                var peer = key.append("run", run).append("version", 1).append("peerOf", operation)
+                if (markContribution(session, group, bytes, operation)) return null;
+                var id = new Document("operation", operation).append("peer", identity);
+                var peer = new Document("_id", id).append("run", run).append("version", 1).append("peerOf", operation)
                         .append("value", identity).append("row", bytes).append("count", 1L);
                 reserve(session, state, peer);
                 results.insertOne(session, peer);
             } else {
-                if (!bytes.equals(checked(previous).get("row")) || !run.equals(previous.get("run"))) throw refused();
-                if (verify && previous.getLong("count") == 1) {
-                    results.deleteOne(session, key);
-                    release(state, 1, previous.getLong("size"));
-                } else results.updateOne(session, key, new Document("$inc", new Document("count", verify ? -1L : 1L)));
+                if (!bytes.equals(checked(previous).get("row"))) throw refused();
+                var key = new Document("_id", previous.get("_id"));
+                boolean live = previous.getBoolean("active", false);
+                String counter = live ? "peerCount" : "count";
+                if (verify && previous.getLong(counter) == 1) {
+                    if (live) results.updateOne(session, key, removePeerMarker());
+                    else {
+                        results.deleteOne(session, key);
+                        release(state, 1, previous.getLong("size"));
+                    }
+                } else results.updateOne(session, key, new Document("$inc", new Document(counter, verify ? -1L : 1L)));
             }
+            return null;
+        });
+    }
+
+    // The exclusive writer cannot settle any other projection while this intent is outstanding.
+    // One live row therefore suffices to represent every fact contributing this exact image.
+    private boolean markContribution(ClientSession session, Document group, Binary image, String operation) {
+        Object first = null;
+        long total = 0;
+        try (var rows = results.find(session, group.append("active", true)).batchSize(1).iterator()) {
+            while (rows.hasNext()) {
+                var row = checked(rows.next());
+                if (!image.equals(row.get("row")) || row.getBoolean("keyed") || row.containsKey("peerOf")) throw refused();
+                if (first == null) first = row.get("_id");
+                total = Math.addExact(total, row.getLong("count"));
+            }
+        }
+        if (first == null) return false;
+        var marker = new Document("peerOf", operation).append("peerCount", 1L).append("peerTotal", total);
+        results.updateOne(session, new Document("_id", first), new Document("$set", marker));
+        return true;
+    }
+
+    /** Never start deleting a physical group if the observed and contributed counts differ. */
+    public void validatePeers(String operation) {
+        access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
+            requireWriter(session);
+            intent(session, state(session), operation);
+            var mismatch = new Document("run", run).append("peerOf", operation).append("active", true)
+                    .append("$expr", new Document("$ne", java.util.List.of("$peerTotal", "$peerCount")));
+            if (results.find(session, mismatch).projection(new Document("_id", 1)).first() != null) throw refused();
             return null;
         });
     }
@@ -404,7 +461,8 @@ public final class MongoJoinResultStore {
             if (after != null) filter.append("value", new Document("$gt", after));
             var row = results.find(session, filter).sort(new Document("value", 1)).first();
             return row == null ? Optional.empty() : Optional.of(new Peer(checked(row).getString("value"),
-                    row.get("row", Binary.class).getData(), row.getLong("count")));
+                    row.get("row", Binary.class).getData(),
+                    row.getLong(row.getBoolean("active", false) ? "peerCount" : "count")));
         });
     }
 

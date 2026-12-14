@@ -267,15 +267,26 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void signedReplicaSnapshotSettlesEveryOccurrenceBeforePublishingEitherInput(boolean keyed) throws Exception {
-        verifySignedSnapshot(keyed, false);
+        verifySignedSnapshot(keyed, Restart.NONE);
     }
 
     @Test void interruptedReplicaSnapshotReconcilesAnAbsentFactBeforeAck() throws Exception {
-        verifySignedSnapshot(false, true);
+        verifySignedSnapshot(false, Restart.DELETED);
     }
 
-    private static void verifySignedSnapshot(boolean keyed, boolean interrupt) throws Exception {
-        var mysql = SharedMySql.settings(interrupt ? "join_interrupted" : keyed ? "join_keyed" : "join_allocated");
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void interruptedSnapshotReplacesAReinsertedFactBeforeAck(boolean keyed) throws Exception {
+        verifySignedSnapshot(keyed, Restart.REINSERTED);
+    }
+
+    private enum Restart { NONE, DELETED, REINSERTED }
+
+    private static void verifySignedSnapshot(boolean keyed, Restart restart) throws Exception {
+        boolean interrupt = restart != Restart.NONE;
+        long originalRows = keyed ? 1 : 2;
+        var mysql = SharedMySql.settings("join_" + restart.name().toLowerCase(java.util.Locale.ROOT)
+                + (keyed ? "_keyed" : "_counted"));
         seed(mysql);
         execute(mysql, "INSERT INTO customers (id, name) VALUES (3, 'ada')");
         if (interrupt) {
@@ -333,14 +344,17 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                     Await.until("a committed contribution before the fact scan closes", Duration.ofSeconds(75), () -> {
                         var head = SystemCollections.CACHE_JOIN_PROGRESS.on(cache).find().first();
                         return head != null && !head.getBoolean("complete") && head.getLong("prefix") > 0
-                                && orders.countDocuments(new Document("qty", 2)) == 2;
+                                && orders.countDocuments(new Document("qty", 2)) == originalRows;
                     }, () -> first.failureCode("replica_load").toString());
                     interrupted.kill();
                 }
                 var original = SystemCollections.CACHE_JOIN_PROGRESS.on(cache).find().first();
                 assertThat(original.getBoolean("complete")).isFalse();
-                assertThat(orders.countDocuments(new Document("qty", 2))).isEqualTo(2);
+                assertThat(orders.countDocuments(new Document("qty", 2))).isEqualTo(originalRows);
                 execute(mysql, "DELETE FROM orders WHERE id=10");
+                if (restart == Restart.REINSERTED) {
+                    execute(mysql, "INSERT INTO orders (id, customer_id, qty) VALUES (10, 2, 91)");
+                }
             }
             try (var restarted = startSignedProcess(storage, trust)) {
                 var control = new ControlPlane(restarted.baseUrl());
@@ -354,7 +368,7 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                     assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.JOIN_TARGET_UNPROVEN.code());
                     assertThat(failure.params()).containsEntry("pipeline", "replica_load");
                     assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(cache).find().first()).isEqualTo(priorHead);
-                    assertThat(orders.countDocuments(new Document("qty", 2))).isEqualTo(2);
+                    assertThat(orders.countDocuments(new Document("qty", 2))).isEqualTo(originalRows);
                     control.stop("replica_load", false);
                     var checkpoints = SystemCollections.CACHE_PIPELINE_STATE.on(cache);
                     var key = new Document("_id", "replica_load");
@@ -362,12 +376,23 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                             () -> "STOPPED".equals(checkpoints.find(key).first().getString("stateJson")),
                             () -> "checkpoint=" + checkpoints.find(key).first().getString("stateJson")
                                     + " observed=" + control.state("replica_load") + " failure=" + control.failureCode("replica_load"));
-                    assertThat(orders.countDocuments(new Document("qty", 2))).isEqualTo(2);
+                    assertThat(orders.countDocuments(new Document("qty", 2))).isEqualTo(originalRows);
                     signTarget(control, keys, out);
                 }
                 control.lifecycle("replica_load", LifecycleVerb.START);
                 Await.until("both input bounds and the complete Join receipt", Duration.ofSeconds(75), () -> {
                     var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(cache).find().first();
+                    if (restart == Restart.REINSERTED) {
+                        // The next change can arrive before the live snapshot view is polled.
+                        // Observe the original consumer's durable bounds across that transition.
+                        var consumer = io.tapstate.spi.store.SrsConsumerId.of("replica_load", "shop_db").value();
+                        var offset = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(cache)
+                                .find(new Document("_id.consumer", consumer)).first();
+                        return progress != null && progress.getBoolean("complete") && offset != null
+                                && offset.get("progress", Document.class)
+                                        .getList("snapshotCompletedTables", String.class, java.util.List.of())
+                                        .containsAll(java.util.List.of("orders", "customers"));
+                    }
                     if (control.state("replica_load").filter(io.tapstate.core.lifecycle.PipelineState.FAILED::equals).isPresent()) {
                         throw new AssertionError("Join start failed " + control.failureCode("replica_load")
                                 + ", complete=" + (progress == null ? null : progress.get("complete"))
@@ -382,7 +407,19 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                         + " snapshot=" + control.snapshotTables("replica_load"));
                 long expectedAda = interrupt ? 0 : keyed ? 1 : 2;
                 long expectedBo = interrupt ? 25 : 1;
-                assertThat(orders.countDocuments()).isEqualTo(expectedAda + expectedBo);
+                long replacement = restart == Restart.REINSERTED ? 1 : 0;
+                assertThat(orders.countDocuments()).isEqualTo(expectedAda + expectedBo + replacement);
+                assertThat(orders.countDocuments(new Document("qty", 91).append("customer_name", "bo")))
+                        .isEqualTo(replacement);
+                if (interrupt) {
+                    var head = SystemCollections.CACHE_JOIN_PROGRESS.on(cache).find().first();
+                    assertThat(head.getLong("scan")).isGreaterThan(1);
+                    var results = SystemCollections.CACHE_JOIN_RESULTS.on(cache);
+                    assertThat(results.countDocuments(new Document("coverage", true)
+                            .append("scan", head.getLong("scan")))).isEqualTo(expectedBo + replacement);
+                    assertThat(results.countDocuments(new Document("active", true)
+                            .append("scan", new Document("$ne", head.getLong("scan"))))).isZero();
+                }
                 if (keyed) assertThat(orders.countDocuments(new Document("order_id", 10))).isOne();
                 assertThat(orders.countDocuments(new Document("qty", 2).append("customer_name", "ada"))).isEqualTo(expectedAda);
                 assertThat(orders.countDocuments(new Document("qty", 5).append("customer_name", "bo"))).isEqualTo(expectedBo);

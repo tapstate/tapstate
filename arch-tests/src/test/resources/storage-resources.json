@@ -4471,14 +4471,14 @@
     {
       "id": "mongo.cache.join_results",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_results"
       ],
-      "responsibility": "Versioned current contributions by scoped fact incarnation, physical target and match identity. Store the resolved retractable key or exact typed projection, multiplicity and revision. Index by target and value for ordered ownership checks and cross-fact totals. Verify actual values after digest lookup. Keep a coverage entry for each current fact even when the Join produced zero rows. Store bounded target peer preimages with their original operation until reconciliation.",
+      "responsibility": "Versioned current contributions by scoped fact incarnation, physical target and match identity. Store the resolved retractable key or exact typed projection, multiplicity and revision. Index by target and value for ordered ownership checks and cross-fact totals. Verify actual values after digest lookup. Keep a coverage entry for each current fact even when the Join produced zero rows. For a matching live projection, tag one contribution with the operation, observed count and expected cross-fact total. Validate totals before mutation. Remove only the tags on verification or replay. Untagged contributions remain valid. Keep independent bounded preimages for other peers.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4487,9 +4487,10 @@
       ],
       "recovery": "join-state-v2",
       "consistency": "join-state-v2",
-      "growth": "Scales with live fact contributions and old/new revisions under reconciliation. Page reads and replacements by both count and encoded bytes. Reclaim superseded contributions only after confirmed replacement or retraction. Temporary target peer rows share the pipeline replay budget.",
+      "growth": "Scales with live fact contributions and old/new revisions under reconciliation. Page reads and replacements by both count and encoded bytes. Reclaim superseded contributions only after confirmed replacement or retraction. At most one fixed-size marker per live peer projection. Independent temporary peer rows share the pipeline replay budget.",
       "evidence": [
         "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinDriverTest.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
         "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java"
       ]
     },

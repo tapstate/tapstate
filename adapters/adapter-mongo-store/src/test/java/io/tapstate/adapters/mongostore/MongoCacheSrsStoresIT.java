@@ -293,6 +293,87 @@ class MongoCacheSrsStoresIT {
         });
     }
 
+    @Test void livePeersSurviveAFullWindowAndLostTargetReceipt() throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            java.util.function.Supplier<MongoJoinResultStore> acquire = () -> {
+                var store = f.domain.joinResults(pipeline.scope(), pipeline.fence(), "join", "physical", authority, ACTIVE);
+                try {
+                    var signer = java.security.Signature.getInstance("Ed25519");
+                    signer.initSign(issuer.getPrivate());
+                    long until = Instant.now().plusSeconds(120).getEpochSecond();
+                    signer.update(store.prepare("contract", "grant", until));
+                    store.admit(store.challenge(), new JoinTargetAllocation.Receipt("grant", until, signer.sign()),
+                            "contract", Map.of("orders", "chain/1/10"));
+                } catch (java.security.GeneralSecurityException failed) { throw new AssertionError(failed); }
+                return store;
+            };
+            var first = acquire.get();
+            first.startScan();
+            for (int i = 0; i < 12; i++) {
+                String fact = "order-" + i;
+                first.beginFact(fact);
+                int index = i % 11;
+                var effect = first.dispatch(new MongoJoinResultStore.Change(fact, "peer-" + index,
+                        new byte[]{(byte) index}, 1, false));
+                first.committed(effect.operation());
+                first.settle(effect.operation());
+                first.confirmPrivate(fact, true);
+            }
+            assertThat(first.reclaim()).isZero();
+            first.beginFact("new");
+            var op = first.dispatch(new MongoJoinResultStore.Change("new", "other", new byte[]{42}, 1, false)).operation();
+            var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
+            var head = progress.find().first();
+            long bytes = head.getLong("bytes");
+            // The outstanding effect uses the final slot. No separate peer copy can fit.
+            var sibling = new Document(head).append("_id", new Document(head.get("_id", Document.class))
+                    .append("destination", "sibling")).append("items", 16_383L);
+            progress.insertOne(sibling);
+            var results = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+            var live = new Document("active", true);
+            var original = results.find(live).into(new java.util.ArrayList<>());
+            first.peer(op, "peer-0", new byte[]{0}, false);
+            assertThatThrownBy(() -> first.validatePeers(op)).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
+            assertThatThrownBy(() -> first.committed(op)).isInstanceOf(TapstateException.class);
+            var recovered = acquire.get();
+            assertThat(recovered.pending().orElseThrow().operation()).isEqualTo(op);
+            recovered.clearPeers(op);
+            assertThat(results.find(live).into(new java.util.ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
+            for (int i = 0; i < 12; i++) {
+                int index = i % 11;
+                recovered.peer(op, "peer-" + index, new byte[]{(byte) index}, false);
+            }
+            recovered.validatePeers(op);
+            assertThatThrownBy(() -> recovered.peer(op, "peer-0", new byte[]{33}, false))
+                    .isInstanceOf(TapstateException.class);
+            var counts = new java.util.LinkedHashMap<String, Long>();
+            for (var peer = recovered.nextPeer(op, null); peer.isPresent(); peer = recovered.nextPeer(op, peer.get().identity())) {
+                var row = peer.orElseThrow();
+                assertThat(row.identity()).isEqualTo("peer-" + row.before()[0]);
+                counts.put(row.identity(), row.count());
+            }
+            assertThat(counts).hasSize(11).containsEntry("peer-0", 2L);
+            assertThat(counts.values().stream().mapToLong(Long::longValue).sum()).isEqualTo(12);
+            assertThat(progress.find(new Document("_id", head.get("_id"))).first())
+                    .containsEntry("items", 1L).containsEntry("bytes", bytes);
+            for (int i = 11; i >= 0; i--) {
+                int index = i % 11;
+                recovered.peer(op, "peer-" + index, new byte[]{(byte) index}, true);
+            }
+            assertThat(recovered.nextPeer(op, null)).isEmpty();
+            assertThat(results.find(live).into(new java.util.ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
+            recovered.committed(op);
+            recovered.settle(op);
+            recovered.confirmPrivate("new", true);
+            assertThat(recovered.reclaim()).isZero();
+        });
+    }
+
     @Test void joinSettlementSurvivesLostReceiptAndRejectsUnprovenTakeover() throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
