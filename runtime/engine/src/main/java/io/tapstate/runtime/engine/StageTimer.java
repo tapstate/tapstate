@@ -1,6 +1,9 @@
 package io.tapstate.runtime.engine;
 
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
 import com.hazelcast.jet.core.Processor;
+import io.tapstate.core.event.Envelope;
 import io.tapstate.core.lifecycle.HistogramBounds;
 import io.tapstate.core.lifecycle.HistogramValue;
 import io.tapstate.core.lifecycle.Stage;
@@ -38,6 +41,7 @@ public final class StageTimer {
     private final StageGauge gauge;
     private final LongSupplier nanoClock;
     private final long countingSinceMillis;
+    private NodeFlowObservation sourceObservation;
     private long count;
     private long sumNanos;
     private final long[] buckets = new long[BOUNDS.buckets()];
@@ -73,6 +77,37 @@ public final class StageTimer {
         var gauge = new JetStageGauge(true);
         gauge.bind(stage, BOUNDS.buckets());
         return new StageTimer(stage, gauge, System::nanoTime, System.currentTimeMillis());
+    }
+
+    /** Bind source-only measurements before the processor publishes its timer to the metrics reader. */
+    public static StageTimer forSource(Processor.Context context) {
+        var timer = of(Stage.SOURCE, context);
+        if (context != null) timer.sourceObservation = NodeFlowObservation.forSource(context);
+        return timer;
+    }
+
+    public long beginSourceRead() {
+        return sourceObservation == null ? 0 : sourceObservation.startRead();
+    }
+
+    public void sourceRead(Envelope row) {
+        if (sourceObservation != null) sourceObservation.read(row);
+    }
+
+    public void endSourceRead(long started) {
+        if (sourceObservation != null) sourceObservation.finishRead(started);
+    }
+
+    public void sourceOffered(Envelope row, boolean accepted) {
+        if (sourceObservation != null) sourceObservation.offered(row, accepted);
+    }
+
+    public void stopSource() {
+        if (sourceObservation != null) sourceObservation.stop();
+    }
+
+    public void collectSource(MetricDescriptor descriptor, MetricsCollectionContext context) {
+        if (sourceObservation != null) sourceObservation.collect(descriptor, context);
     }
 
     /** A stage being executed on the current Jet processor's thread. */

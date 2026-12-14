@@ -1,6 +1,5 @@
 package io.tapstate.runtime.srs;
 
-import io.tapstate.runtime.engine.NodeFlowObservation;
 import io.tapstate.runtime.engine.StageTimer;
 import com.hazelcast.function.SupplierEx;
 import com.hazelcast.internal.metrics.DynamicMetricsProvider;
@@ -95,7 +94,6 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     private SourceKeyMovePreflight.Check sourceImages;
     private SourceKeyMovePreflight.PreparedRows preparedRows;
     private Object pendingEmission;
-    private volatile NodeFlowObservation nodeObservation;
 
     @Override public void withKeyMovePreflight(SourceKeyMovePreflight.Check check) {
         preflight = Objects.requireNonNull(check);
@@ -105,8 +103,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     @Override
     public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
         if (preflight instanceof DynamicMetricsProvider provider) provider.provideDynamicMetrics(descriptor, context);
-        NodeFlowObservation measured = nodeObservation;
-        if (measured != null) measured.collect(descriptor, context);
+        timer.collectSource(descriptor, context);
     }
 
     private int admittedRows;
@@ -179,7 +176,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     }
 
     // Times each read of the ring that produced something, which is this stage's unit of work.
-    private StageTimer timer = StageTimer.none(Stage.SOURCE);
+    private volatile StageTimer timer = StageTimer.none(Stage.SOURCE);
     private SourceArrivals arrivals = SourceArrivals.of(null);
     private java.util.function.Consumer<Throwable> failures;
 
@@ -211,9 +208,8 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     }
 
     private void initialize(Context context) {
-        this.timer = StageTimer.of(stage(), context);
+        this.timer = StageTimer.forSource(context);
         this.arrivals = SourceArrivals.of(context);
-        this.nodeObservation = NodeFlowObservation.forSource(context);
         // Take what the capture side has already buffered for this ring before opening the ring reader, so
         // the source emits every snapshot row (op r, no source position) ahead of the first cdc change -- the
         // ordering that keeps a stale snapshot from landing at the sink after a newer change of the same key.
@@ -243,9 +239,9 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
             holding = true;
             nextLookNanos = System.nanoTime();
         }
-        long initialRead = nodeObservation == null ? 0 : nodeObservation.startRead();
+        long initialRead = timer.beginSourceRead();
         drainBuffered();
-        if (nodeObservation != null) nodeObservation.finishRead(initialRead);
+        timer.endSourceRead(initialRead);
         if (ringTail != null) {
             // Both of these are local lookups. Where the reader starts is not -- it is a guarded operation on
             // the ring -- and it is deliberately left to the first pass below. Asking for it here would put
@@ -340,7 +336,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         // not a unit and is not timed, or the distribution would be swamped by the idle polls between rows.
         long started = timer.begin();
         int pendingBefore = pending.size();
-        long readStarted = nodeObservation == null ? 0 : nodeObservation.startRead();
+        long readStarted = timer.beginSourceRead();
         // Whatever the capture has handed over since the last pass, ahead of the ring as always.
         drainBuffered();
         // A durable record keeps the generation it was captured under. Replacing the member does not make
@@ -354,7 +350,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
                     SourceOrder order = orderOf(item, seq);
                     Envelope row = SrsProjection.toEnvelope(item, src, order);
                     arrivals.received(src, row);
-                    if (nodeObservation != null) nodeObservation.read(row);
+                    timer.sourceRead(row);
                     pending.add(row);
                     read = order;
                 }, readBatch);
@@ -366,7 +362,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
                 waitOut(refusal);
             }
         }
-        if (nodeObservation != null) nodeObservation.finishRead(readStarted);
+        timer.endSourceRead(readStarted);
         if (pending.size() > pendingBefore) {
             timer.end(started);
         }
@@ -379,7 +375,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         return completedInput;
     }
     @Override public void close() {
-        if (nodeObservation != null) nodeObservation.stop();
+        timer.stopSource();
         var observer = initialObserver; initialObserver = null;
         if (observer != null) try { observer.ended(observedJob, observedExecution, src, observedIndex, completedInput); }
         catch (RuntimeException failedObservation) { System.getLogger(SrsSourceProcessor.class.getName()).log(System.Logger.Level.WARNING, "initial-load end observation failed", failedObservation); }
@@ -484,7 +480,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         }
         for (Envelope row : rows) {
             arrivals.received(src, row);
-            if (nodeObservation != null) nodeObservation.read(row);
+            timer.sourceRead(row);
             if (holding && (!held.isEmpty() || !isLoadRow(row))) {
                 held.add(row);
             } else {
@@ -672,7 +668,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
 
     private boolean offerRow(Envelope row, Object item) {
         boolean accepted = tryEmit(item);
-        if (nodeObservation != null) nodeObservation.offered(row, accepted);
+        timer.sourceOffered(row, accepted);
         return accepted;
     }
 
