@@ -474,7 +474,9 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                 throw unreadable(scope);
             for (String field : List.of(PREPARATION_ID, PREVIOUS_PREPARATION_ID)) {
                 String id = marker.getString(field);
-                if (!java.util.UUID.fromString(id).toString().equals(id)) throw unreadable(scope);
+                if (id == null || !id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) {
+                    throw unreadable(scope, new IllegalArgumentException("Invalid UUID in rebuild marker field " + field));
+                }
             }
             var prior = MongoPipelinePreparationFacts.scope(marker.get(ORIGINAL_SCOPE, Document.class));
             var target = MongoPipelinePreparationFacts.scope(marker.get(TARGET_SCOPE, Document.class));
@@ -558,7 +560,10 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                 && prior.claim().executionGeneration() <= row.getLong(EXECUTION_GENERATION);
     }
     private static TapstateException unreadable(PipelineIntentScope scope) {
-        return new TapstateException(IoError.DOCUMENT_UNREADABLE, java.util.Map.of("id", scope.pipelineId(), "field", "pipeline-rebuild"), null);
+        return unreadable(scope, null);
+    }
+    private static TapstateException unreadable(PipelineIntentScope scope, Throwable cause) {
+        return new TapstateException(IoError.DOCUMENT_UNREADABLE, java.util.Map.of("id", scope.pipelineId(), "field", "pipeline-rebuild"), cause);
     }
     private static Document marker(Receipt receipt) {
         var original = receipt.preparation();

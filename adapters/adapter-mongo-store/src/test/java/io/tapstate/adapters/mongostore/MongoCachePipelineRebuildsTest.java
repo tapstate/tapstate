@@ -14,6 +14,8 @@ import io.tapstate.spi.store.WorkloadOwner;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 import java.time.Duration;
@@ -133,6 +135,32 @@ class MongoCachePipelineRebuildsTest {
         assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, retiredAtLiveClaimGen), gen3, GEN3_PREP, state);
         var retiredAheadExecGen = retiredState(gen2, GEN2_PREP, 5L, 6L, claimFence(4L, 3L));
         assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, retiredAheadExecGen), gen3, GEN3_PREP, state);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"preparationId", "previousPreparationId"})
+    void clearingValidationRetainsInvalidPreparationIdCause(String field) {
+        var gen4 = scope(4);
+        var marker = rebuildMarker(scope(2), scope(3), GEN3_PREP, GEN2_PREP,
+                3L, 4L, claimFence(2L, 1L));
+        marker.put(field, "invalid-uuid");
+        var row = claimRow(7L, 2L, GEN4_PREP, marker, null);
+        var before = row.toJson();
+        var state = stateDoc(10L, 10L);
+        var stateBefore = state.toJson();
+        assertThatThrownBy(() -> MongoCachePipelineRebuilds.requirePriorMarkerForClearing(
+                row, gen4, GEN4_PREP, state))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(
+                            java.util.Map.of("id", PIPELINE, "field", "pipeline-rebuild"));
+                    assertThat(row.toJson()).isEqualTo(before);
+                    assertThat(state.toJson()).isEqualTo(stateBefore);
+                    assertThat(failure.getMessage()).doesNotContain("invalid-uuid");
+                    assertThat(failure.getCause()).isInstanceOf(IllegalArgumentException.class)
+                            .hasMessage("Invalid UUID in rebuild marker field " + field);
+                    assertThat(failure.getCause().getMessage()).doesNotContain("invalid-uuid");
+                });
     }
 
     @Test void clearingValidationIgnoresAnEarlierGenerationMarkerWithoutRetirement() {
