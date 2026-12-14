@@ -18,7 +18,9 @@ import java.util.function.BiConsumer;
 /** Replay one root at a time with the same target identities and projection factories as the original DAG. */
 record StoppedNestOutputs(PipelineIntentScope scope, OperatorCoordinatePlan coordinates, String step,
         NestBinding.CompiledStep compiled, Map<String, ChainPosition> confirmations,
-        List<SinkPreparationStore.Input> preparations, NestOutputReplay.InferredCutoff baseline) {
+        List<SinkPreparationStore.Input> preparations,
+        Map<SinkPreparationStore.Key, io.tapstate.spi.sink.TargetTable> physicalModels,
+        NestOutputReplay.InferredCutoff baseline) {
     @Override public String toString() {
         return "StoppedNestOutputs[step=" + step + ", inputs=" + confirmations.size() + "]";
     }

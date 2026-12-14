@@ -103,13 +103,18 @@ class AttributesAreAttributesNotNameSuffixesIT {
                 control.discoverSchema("src_items", "mysql", config);
                 control.lifecycle(PIPELINE_ID, LifecycleVerb.START);
 
-                // Both families arrive with the first collection of the running job's statistics, and not
-                // before: a run that has not published either is waited out, never read as "no attributes".
-                Await.until("the frontier and nest readings of the running job to be published", SETTLE,
-                        () -> fact(control, FRONTIER_GAP).isPresent() && fact(control, NEST_ENTRIES).isPresent(),
-                        () -> control.metrics(PIPELINE_ID));
-
-                Map<String, Object> gap = fact(control, FRONTIER_GAP).orElseThrow();
+                // The two captures can publish their first points on different ticks. Use the same
+                // complete response to compare the attributed facts with the flat metrics.
+                var response = Await.answered("both chain points and the nest readings to be published", SETTLE, () -> {
+                    var sample = control.sourceResponse("GET", "/api/pipelines/" + PIPELINE_ID + "/metrics", null, null);
+                    var facts = ControlPlane.interpretMetricFacts(sample.statusCode(), sample.body(), PIPELINE_ID);
+                    var gap = fact(facts, FRONTIER_GAP);
+                    boolean complete = gap.filter(value -> pointWhere(value, CHAIN, PARENT_TABLE).isPresent()
+                            && pointWhere(value, CHAIN, CHILD_TABLE).isPresent()).isPresent();
+                    return complete && fact(facts, NEST_ENTRIES).isPresent() ? Optional.of(sample) : Optional.empty();
+                });
+                var facts = ControlPlane.interpretMetricFacts(response.statusCode(), response.body(), PIPELINE_ID);
+                Map<String, Object> gap = fact(facts, FRONTIER_GAP).orElseThrow();
                 assertThat(pointWhere(gap, CHAIN, PARENT_TABLE))
                         .as("the frontier distance of the orders chain is selected by its chain attribute; "
                                 + "a family that still spelled the chain into its name has no point to select")
@@ -124,8 +129,9 @@ class AttributesAreAttributesNotNameSuffixesIT {
                         .as("the second chain is another point of the same fact, not another fact")
                         .isPresent();
 
-                Map<String, Object> entries = fact(control, NEST_ENTRIES).orElseThrow();
-                Map<String, Long> flatEntries = control.metricsNamed(PIPELINE_ID, NEST_ENTRIES_FLAT);
+                Map<String, Object> entries = fact(facts, NEST_ENTRIES).orElseThrow();
+                Map<String, Long> flatEntries = ControlPlane.interpretMetricsNamed(
+                        response.statusCode(), response.body(), PIPELINE_ID, NEST_ENTRIES_FLAT);
                 assertThat(flatEntries)
                         .as("the queried pipeline publishes real nest namespace readings on the flat face")
                         .isNotEmpty();
@@ -149,7 +155,8 @@ class AttributesAreAttributesNotNameSuffixesIT {
 
                 // The flat face is untouched by the migration: the same readings sit under the keys every
                 // reader of that face was built against, and each carries the number that is on the point.
-                Map<String, Long> flatGaps = control.metricsNamed(PIPELINE_ID, FRONTIER_GAP_FLAT);
+                Map<String, Long> flatGaps = ControlPlane.interpretMetricsNamed(
+                        response.statusCode(), response.body(), PIPELINE_ID, FRONTIER_GAP_FLAT);
                 assertThat(flatGaps)
                         .as("the flat face still spells the orders chain's distance under its old key")
                         .containsEntry(FRONTIER_GAP_FLAT + PARENT_TABLE, ((Number) ordersPoint.get("value")).longValue());
@@ -158,7 +165,7 @@ class AttributesAreAttributesNotNameSuffixesIT {
                         .containsEntry(namespaceKey,
                                 ((Number) rootPoint.get("value")).longValue());
 
-                assertThat(control.metricFacts(PIPELINE_ID))
+                assertThat(facts)
                         .extracting(fact -> (String) fact.get("name"))
                         .as("no fact is left under a prefix that spelled its dimension into its name")
                         .noneMatch(name -> RETIRED_FACT_PREFIXES.stream().anyMatch(name::startsWith));
@@ -167,8 +174,8 @@ class AttributesAreAttributesNotNameSuffixesIT {
     }
 
     /** The fact named {@code name} on the metrics face right now, or empty while it is not published. */
-    private static Optional<Map<String, Object>> fact(ControlPlane control, String name) {
-        return control.metricFacts(PIPELINE_ID).stream()
+    private static Optional<Map<String, Object>> fact(List<Map<String, Object>> facts, String name) {
+        return facts.stream()
                 .filter(fact -> name.equals(fact.get("name")))
                 .findFirst();
     }

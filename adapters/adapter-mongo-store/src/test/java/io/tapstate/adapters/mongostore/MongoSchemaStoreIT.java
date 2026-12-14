@@ -29,6 +29,7 @@ import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
@@ -248,6 +249,107 @@ class MongoSchemaStoreIT {
             assertThat(store.get("orders-db").orElseThrow().model().tables())
                     .extracting(SourceTable::name).containsExactly("zulu", "alpha");
         });
+    }
+
+    @Test
+    void batchGetAllLoadsMultipleDistinctConnectionsAndSkipsMissingOrLegacyEnvelopes() {
+        withStore((store, collection) -> {
+            var first = new DiscoveredSourceModel("conn-a", "mysql", 1L, new SourceModel(List.of(
+                    new SourceTable("zulu", List.of(), List.of(), List.of()),
+                    new SourceTable("alpha", List.of(), List.of(), List.of()))));
+            var second = new DiscoveredSourceModel("conn-b", "postgres", 2L, ordersModel());
+            var empty = new DiscoveredSourceModel("conn-empty", "mysql", 3L, new SourceModel(List.of()));
+            store.save(first);
+            store.save(second);
+            store.save(empty);
+            collection.insertOne(new Document("_id", "legacy-conn")
+                    .append("modelVersion", 1)
+                    .append("connectorId", "mysql")
+                    .append("discoveredAt", 1L)
+                    .append("tables", List.of()));
+
+            assertThat(store.getAll(java.util.Set.of())).isEmpty();
+            assertThat(store.getAll(java.util.Set.of("conn-b"))).containsOnly(Map.entry("conn-b", second));
+            assertThat(store.get("conn-empty")).contains(empty);
+            var loaded = store.getAll(java.util.Set.of("conn-a", "conn-b", "conn-empty", "legacy-conn", "absent-conn"));
+            assertThat(loaded).containsOnlyKeys("conn-a", "conn-b", "conn-empty")
+                    .containsEntry("conn-b", second)
+                    .containsEntry("conn-empty", empty);
+            assertThat(loaded.get("conn-a").model().tables()).extracting(SourceTable::name).containsExactly("zulu", "alpha");
+
+            collection.insertOne(new Document("_id", "bad-version-conn")
+                    .append("modelVersion", "bad")
+                    .append("connectorId", "mysql")
+                    .append("discoveredAt", 1L));
+            collection.insertOne(new Document("_id", "bad-gen-conn")
+                    .append("modelVersion", MongoSchemaStore.RESOLVED_TYPES)
+                    .append("generation", 123)
+                    .append("connectorId", "mysql")
+                    .append("discoveredAt", 1L));
+            collection.insertOne(new Document("_id", "bad-table-conn")
+                    .append("modelVersion", MongoSchemaStore.RESOLVED_TYPES)
+                    .append("generation", "gen-bad-table")
+                    .append("connectorId", "mysql")
+                    .append("discoveredAt", 1L));
+            collection.insertOne(new Document("_id", "bad-table-conn.gen-bad-table.0")
+                    .append("generation", "gen-bad-table")
+                    .append("order", 0)
+                    .append("name", 12345));
+            assertThatThrownBy(() -> store.getAll(java.util.Set.of("conn-a", "bad-version-conn")))
+                    .isInstanceOf(TapstateException.class)
+                    .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            assertThatThrownBy(() -> store.getAll(java.util.Set.of("conn-a", "bad-gen-conn")))
+                    .isInstanceOf(TapstateException.class)
+                    .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            assertThatThrownBy(() -> store.getAll(java.util.Set.of("conn-a", "bad-table-conn")))
+                    .isInstanceOf(TapstateException.class)
+                    .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        });
+        try (MongoClient client = MongoClients.create(REPLICA_SET.getReplicaSetUrl())) {
+            var database = client.getDatabase(REPLICA_SET.database("tapstate"));
+            String ciCollection = "source_schemas_ci";
+            database.getCollection(ciCollection).drop();
+            database.createCollection(ciCollection, new com.mongodb.client.model.CreateCollectionOptions()
+                    .collation(com.mongodb.client.model.Collation.builder()
+                            .locale("en")
+                            .collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY)
+                            .build()));
+            var ciStore = new MongoSchemaStore(database.getCollection(ciCollection));
+            var upper = new DiscoveredSourceModel("ORDERS", "mysql", 1L, ordersModel());
+            var exact = new DiscoveredSourceModel("other", "postgres", 2L, ordersModel());
+            ciStore.save(upper);
+            ciStore.save(exact);
+
+            var expectedOrders = ciStore.get("orders").orElseThrow();
+            var ciBatch = ciStore.getAll(java.util.Set.of("orders", "other", "missing"));
+            assertThat(ciBatch).containsOnlyKeys("orders", "other")
+                    .containsEntry("orders", expectedOrders)
+                    .containsEntry("other", exact);
+            var ciBothSpellings = ciStore.getAll(java.util.Set.of("ORDERS", "orders", "other", "missing"));
+            assertThat(ciBothSpellings).containsOnlyKeys("ORDERS", "orders", "other")
+                    .containsEntry("ORDERS", upper)
+                    .containsEntry("orders", expectedOrders)
+                    .containsEntry("other", exact);
+
+            String numericCollection = "source_schemas_numeric";
+            database.getCollection(numericCollection).drop();
+            database.createCollection(numericCollection, new com.mongodb.client.model.CreateCollectionOptions()
+                    .collation(com.mongodb.client.model.Collation.builder()
+                            .locale("en")
+                            .numericOrdering(true)
+                            .build()));
+            var numericStore = new MongoSchemaStore(database.getCollection(numericCollection));
+            var orders2 = new DiscoveredSourceModel("orders2", "mysql", 1L, ordersModel());
+            numericStore.save(orders2);
+            numericStore.save(exact);
+
+            var expectedOrders02 = numericStore.get("orders02").orElseThrow();
+            var numericBatch = numericStore.getAll(java.util.Set.of("orders2", "orders02", "other", "missing"));
+            assertThat(numericBatch).containsOnlyKeys("orders2", "orders02", "other")
+                    .containsEntry("orders2", orders2)
+                    .containsEntry("orders02", expectedOrders02)
+                    .containsEntry("other", exact);
+        }
     }
 
     /**
