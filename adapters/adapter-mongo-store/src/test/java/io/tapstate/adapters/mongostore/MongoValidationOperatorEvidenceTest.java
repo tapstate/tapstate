@@ -52,6 +52,31 @@ class MongoValidationOperatorEvidenceTest {
     }
 
     @Test
+    void aBatchCountIsReadableBeforeItsFirstWriteIsEnabled() throws IOException {
+        var original = MongoValidationTaskCodec.snapshot(legacyTask(), "cluster");
+        var direct = original.comparison();
+        var mapping = direct.mappings().getFirst();
+        var source = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.NATIVE_COUNT, List.of(), HASH, HASH);
+        var target = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.BATCH_SCAN, List.of(), HASH, HASH);
+        var binding = new ValidationOperatorBinding(source, target, List.of(), List.of(), List.of());
+        var comparison = new ValidationTaskSpec(direct.pipelineId(), direct.dependencyHashes(), direct.mappingRevision(),
+                direct.comparisonRulesVersion(), List.of(new ValidationTaskSpec.Mapping(mapping.mappingId(), mapping.outputKind(),
+                        mapping.outputId(), mapping.source(), mapping.target(), null, binding)));
+        var run = new ValidationRunSpec(comparison, ValidationMode.FULL, ValidationMethod.COUNT);
+        var encoded = MongoValidationTaskCodec.run(run);
+        assertThat(encoded.get("comparison", Document.class).getInteger("formatVersion")).isEqualTo(3);
+        assertThat(MongoValidationTaskCodec.run(copy(encoded))).isEqualTo(run);
+        var settings = ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT, 10);
+        var task = legacyTask();
+        task.put("definition", MongoValidationTaskCodec.definition(comparison, settings));
+        assertThat(MongoValidationTaskCodec.snapshot(copy(task), "cluster").comparison()).isEqualTo(comparison);
+        var create = new ValidationTaskStore.Create(original.task(), comparison, settings, UUID.randomUUID());
+        assertThatThrownBy(() -> MongoValidationTaskCodec.initial(create)).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> new ValidationRunSpec(comparison, ValidationMode.FULL, ValidationMethod.UNIQUE_KEY))
+                .isInstanceOf(TapstateException.class);
+    }
+
+    @Test
     void readsV3ConfigurationAndRunSnapshotsButTaskBirthCannotWriteV3() throws IOException {
         var witness = legacyTask();
         var original = MongoValidationTaskCodec.snapshot(witness, "cluster");

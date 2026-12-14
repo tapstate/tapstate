@@ -22,6 +22,7 @@ public record ValidationOperatorBinding(Side source, Side target, List<Component
         public Branch {
             Objects.requireNonNull(table);
             Objects.requireNonNull(read);
+            if (read.strategy() == Strategy.BATCH_SCAN) throw ValidationError.invalid("spec.operator.branchInput");
             if (read.strategy()==Strategy.ORDERED_SCAN && (read.physicalKey().isEmpty()
                     || table.modelVersion()==null || table.codecBinding()==null))
                 throw ValidationError.invalid("spec.operator.branchInput");
@@ -30,7 +31,7 @@ public record ValidationOperatorBinding(Side source, Side target, List<Component
     public static final int MAX_RELATIONS = 64;
     public static final int MAX_RULES = 128;
 
-    public enum Strategy { NATIVE_COUNT, ORDERED_SCAN }
+    public enum Strategy { NATIVE_COUNT, ORDERED_SCAN, BATCH_SCAN }
     public enum Origin { FIELD, ORDINAL, DECLARATION }
     public enum Shape { ARRAY, OBJECT, FLAT, JOIN, GROUP }
 
@@ -41,7 +42,7 @@ public record ValidationOperatorBinding(Side source, Side target, List<Component
             physicalKey = key(physicalKey, false);
             hash(artifactHash);
             hash(capabilityHash);
-            if (strategy == Strategy.NATIVE_COUNT && !physicalKey.isEmpty())
+            if (strategy != Strategy.ORDERED_SCAN && !physicalKey.isEmpty())
                 throw ValidationError.invalid("spec.operator.nativeKey");
         }
     }
@@ -131,6 +132,8 @@ public record ValidationOperatorBinding(Side source, Side target, List<Component
         if (method != ValidationMethod.COUNT && (comparisonKey.isEmpty()
                 || source.strategy() != Strategy.ORDERED_SCAN || target.strategy() != Strategy.ORDERED_SCAN))
             throw ValidationError.invalid("spec.operator.method");
+        if (source.strategy() == Strategy.BATCH_SCAN && (!branches.isEmpty() || !relations.isEmpty()))
+            throw ValidationError.invalid("spec.operator.batchScope");
         if (method == ValidationMethod.COUNT && rules.isEmpty()
                 && source.strategy() == Strategy.NATIVE_COUNT && target.strategy() == Strategy.NATIVE_COUNT)
             throw ValidationError.invalid("spec.operator.nativeCount");
