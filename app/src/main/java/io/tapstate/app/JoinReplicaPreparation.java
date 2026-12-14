@@ -92,13 +92,13 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
     }
 
     JoinReplicaFullLoad open(MongoJoinResultStore.Challenge challenge, JoinTargetAllocation.Receipt receipt,
-            Target target, PdkSinkPort sinks, Executor cleanup) {
+            Target target, PdkSinkPort sinks, Executor cleanup, io.tapstate.runtime.engine.join.JoinStores privateState) {
         if (target.config().writeMode() != WriteMode.UPSERT || target.bindingFingerprint().isBlank())
             throw new TapstateException(IoError.JOIN_TARGET_UNPROVEN, Map.of("pipeline", pipeline), null);
         results.admit(challenge, receipt, target.contract(), anchors);
         var keys = target.table().writeKey();
         var writer = sinks.openPreparedJoin(target.config(), target.table(), keys);
-        return new JoinReplicaFullLoad(pipeline, matches, results, keys, writer, cleanup);
+        return new JoinReplicaFullLoad(pipeline, matches, results, keys, writer, cleanup, privateState);
     }
 
     /**

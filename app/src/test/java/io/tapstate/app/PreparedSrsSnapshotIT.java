@@ -124,26 +124,37 @@ class PreparedSrsSnapshotIT {
             assertThat(results.challenge()).isEqualTo(challenge);
             var receipt = new io.tapstate.adapters.mongostore.JoinTargetAllocation.Receipt("allocation", expires, signer.sign());
             var cleanup = new ArrayList<Runnable>();
-            var load = prepared.open(challenge, receipt, destination, sinks, cleanup::add);
+            var privateState = org.mockito.Mockito.spy(new io.tapstate.runtime.engine.join.MapJoinStores());
+            var load = prepared.open(challenge, receipt, destination, sinks, cleanup::add, privateState);
             assertThat(results.pendingRequest()).isEmpty();
-            assertThatThrownBy(() -> preparing.open(challenge, receipt, destination, sinks, cleanup::add))
+            assertThatThrownBy(() -> preparing.open(challenge, receipt, destination, sinks, cleanup::add, privateState))
                     .isInstanceOf(TapstateException.class);
             org.mockito.Mockito.verify(sinks).openPreparedJoin(config, table, List.of());
             long scan = results.startScan().scan();
             var fact = Map.<String, Object>of("code", 7);
-            assertThatThrownBy(() -> load.fact("41", fact, () -> { throw new IllegalStateException("interrupt"); }))
+            org.mockito.Mockito.doThrow(new IllegalStateException("interrupt")).doCallRealMethod()
+                    .when(privateState).putFact("41", fact);
+            assertThatThrownBy(() -> load.fact("41", fact))
                     .hasMessage("interrupt");
             assertThatThrownBy(() -> results.finishScan(scan)).isInstanceOf(TapstateException.class);
             assertThatThrownBy(() -> prepared.acknowledge(scan, (chain, position) -> {}))
                     .isInstanceOf(TapstateException.class);
             assertThat(consumers.progress(run.context())).contains(pinned);
-            assertThat(load.resume("41", fact, () -> {})).isTrue();
-            assertThat(load.fact("42", fact, () -> {})).isTrue();
+            assertThat(load.resume("41", fact)).isTrue();
+            assertThat(load.fact("42", fact)).isTrue();
+            assertThat(load.fact("43", Map.of("code", 99))).isTrue();
+            var reverse = prepared.matches().references(Map.of("code", 7.0), true).get("c");
+            var miss = prepared.matches().references(Map.of("code", 99L), true).get("c");
+            assertThat(privateState.indexPage("c", reverse, 0)).containsExactly("41", "42");
+            assertThat(privateState.indexPage("c", miss, 0)).containsExactly("43");
             long next = results.startScan().scan();
-            assertThat(load.fact("42", fact, () -> {})).isTrue();
-            var missing = new ArrayList<String>();
-            load.covered(next, missing::add);
-            assertThat(missing).containsExactly("41");
+            assertThat(load.fact("42", fact)).isTrue();
+            load.covered(next);
+            assertThat(privateState.fact("41")).isNull();
+            assertThat(privateState.fact("43")).isNull();
+            assertThat(privateState.fact("42")).isEqualTo(fact);
+            assertThat(privateState.indexPage("c", reverse, 0)).containsExactly("42");
+            assertThat(privateState.indexPage("c", miss, 0)).isEmpty();
             assertThat(totals).containsExactly(2L, 2L, 4L, 4L, 2L);
             assertThat(consumers.progress(run.context())).contains(pinned);
             var runId = "join-load";

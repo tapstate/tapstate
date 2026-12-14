@@ -363,7 +363,7 @@ class MongoCacheSrsStoresIT {
             }
             first.committed(other.operation());
             first.settle(other.operation());
-            assertThat(first.confirmPrivate("42@1").prefix()).isOne();
+            assertThat(first.confirmPrivate("42@1", true).prefix()).isOne();
             first.beginFact("41@1");
             first.stage(new MongoJoinResultStore.Change("41@1", "same", row, 1, false));
             first.stage(new MongoJoinResultStore.Change("41@1", "same", row, 1, false));
@@ -371,7 +371,7 @@ class MongoCacheSrsStoresIT {
             var interrupted = first.dispatch(first.staged().orElseThrow());
             assertThat(interrupted.desired()).isEqualTo(3);
             assertThatThrownBy(() -> first.settle(interrupted.operation())).isInstanceOf(TapstateException.class);
-            assertThatThrownBy(() -> first.confirmPrivate("41@1")).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> first.confirmPrivate("41@1", true)).isInstanceOf(TapstateException.class);
             assertThat(first.reclaim()).isOne();
             var nextRequest = open.get();
             var takeover = nextRequest.challenge();
@@ -393,13 +393,13 @@ class MongoCacheSrsStoresIT {
             assertThat(replayed.desired()).isEqualTo(3);
             second.committed(replayed.operation());
             second.settle(replayed.operation());
-            second.confirmPrivate("41@1");
+            second.confirmPrivate("41@1", true);
             long scan = second.startScan().scan();
             second.beginFact("42@1");
             var existing = second.dispatch(new MongoJoinResultStore.Change("42@1", "same", row, 1, false));
             second.committed(existing.operation());
             second.settle(existing.operation());
-            second.confirmPrivate("42@1");
+            second.confirmPrivate("42@1", true);
             assertThatThrownBy(() -> second.finishScan(scan)).isInstanceOf(TapstateException.class);
             String absent = second.unseen().orElseThrow();
             assertThat(absent).isEqualTo("41@1");
@@ -408,7 +408,7 @@ class MongoCacheSrsStoresIT {
             assertThat(retract.desired()).isOne();
             second.committed(retract.operation());
             second.settle(retract.operation());
-            assertThat(second.confirmPrivate(absent).prefix()).isEqualTo(4);
+            assertThat(second.confirmPrivate(absent, false).prefix()).isEqualTo(4);
             second.beginFact("41@2");
             var keyed = new MongoJoinResultStore.Change("41@2", "new-key", new byte[]{3}, 1, true);
             second.stage(keyed);
@@ -424,7 +424,7 @@ class MongoCacheSrsStoresIT {
             assertThat(staleKey.desired()).isZero();
             second.committed(staleKey.operation());
             second.settle(staleKey.operation());
-            second.confirmPrivate("41@2");
+            second.confirmPrivate("41@2", true);
             assertThat(second.finishScan(scan).complete()).isTrue();
             assertThat(second.reclaim()).isZero();
             assertThat(second.reclaim()).isZero();

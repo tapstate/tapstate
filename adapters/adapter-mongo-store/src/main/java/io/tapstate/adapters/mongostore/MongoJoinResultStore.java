@@ -395,11 +395,20 @@ public final class MongoJoinResultStore {
         return row == null ? null : checked(row);
     }
 
-    public Checkpoint confirmPrivate(String fact) {
+    public Checkpoint confirmPrivate(String fact, boolean present) {
         return update((session, state) -> {
             if (!fact.equals(state.get("fact")) || state.containsKey("pending") || stale(session, state) != null
                     || candidate(session, state) != null)
                 throw refused();
+            // Even an unmatched inner row owns reverse references. A later full scan must be
+            // able to retire that private row independently of the number of target effects.
+            var marker = new Document("run", run).append("fact", fact).append("coverage", true);
+            var key = new Document("_id", marker);
+            if (present) {
+                results.replaceOne(session, key, new Document("_id", marker).append("version", 1).append("run", run)
+                        .append("fact", fact).append("coverage", true).append("scan", state.getLong("scan")),
+                        new com.mongodb.client.model.ReplaceOptions().upsert(true));
+            } else results.deleteOne(session, key);
             state.remove("fact");
             state.remove("attempt");
             state.put("prefix", state.getLong("prefix") + 1);
@@ -416,7 +425,7 @@ public final class MongoJoinResultStore {
     }
 
     private Document unseen(ClientSession session, Document state) {
-        var row = results.find(session, new Document("run", run).append("active", true)
+        var row = results.find(session, new Document("run", run).append("coverage", true)
                 .append("scan", new Document("$lt", state.get("scan"))))
                 .first();
         return row == null ? null : checked(row);

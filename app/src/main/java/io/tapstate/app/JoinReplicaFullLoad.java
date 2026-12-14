@@ -15,7 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
-import java.util.function.Consumer;
+import io.tapstate.runtime.engine.join.JoinStores;
 
 /** Serial full-load settlement for one physical target. Capture ACK belongs to the outer pipeline. */
 final class JoinReplicaFullLoad implements AutoCloseable {
@@ -25,9 +25,11 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private final List<String> keys;
     private final PdkJoinWriter writer;
     private final Executor cleanup;
+    private final JoinStores privateState;
 
     JoinReplicaFullLoad(String pipeline, JoinReplicaMatches matches, MongoJoinResultStore store, List<String> keys,
-            PdkJoinWriter writer, Executor cleanup) {
+            PdkJoinWriter writer, Executor cleanup, JoinStores privateState) {
+        this.privateState = privateState;
         this.pipeline = pipeline;
         this.matches = matches;
         this.store = store;
@@ -38,18 +40,18 @@ final class JoinReplicaFullLoad implements AutoCloseable {
 
     /** On recovery, finish the original open fact before the next scan. A null image requires
      * independent proof of deletion at the retained position, including any source-key reuse. */
-    boolean resume(String instance, Map<String, Object> image, Runnable persistPrivate) {
+    boolean resume(String instance, Map<String, Object> image) {
         store.pending().ifPresent(this::apply);
         store.restartFact(instance);
-        return replace(instance, image, persistPrivate);
+        return replace(instance, image);
     }
 
-    boolean fact(String instance, Map<String, Object> image, Runnable persistPrivate) {
+    boolean fact(String instance, Map<String, Object> image) {
         store.beginFact(instance);
-        return replace(instance, image, persistPrivate);
+        return replace(instance, image);
     }
 
-    private boolean replace(String instance, Map<String, Object> image, Runnable persistPrivate) {
+    private boolean replace(String instance, Map<String, Object> image) {
         if (image != null && !matches.enumerate(image, result -> {
             var row = canonical(result.projection());
             var selected = new LinkedHashMap<String, Object>();
@@ -66,8 +68,8 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         }
         for (var next = store.staged(); next.isPresent(); next = store.staged()) apply(store.dispatch(next.get()));
         for (var old = store.stale(); old.isPresent(); old = store.stale()) apply(store.dispatch(old.get()));
-        persistPrivate.run();
-        store.confirmPrivate(instance);
+        matches.persist(privateState, instance, image);
+        store.confirmPrivate(instance, image != null);
         return true;
     }
 
@@ -83,11 +85,11 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     }
 
     /** Only a proven complete scan may use absence to retract an old instance. */
-    void covered(long scan, Consumer<String> removePrivate) {
+    void covered(long scan) {
         if (scan < 1 || store.checkpoint().scan() != scan) throw refused();
         for (var unseen = store.unseen(); unseen.isPresent(); unseen = store.unseen()) {
             String instance = unseen.get();
-            fact(instance, null, () -> removePrivate.accept(instance));
+            fact(instance, null);
         }
         store.finishScan(scan);
         cleanup.execute(() -> { while (store.reclaim() > 0) { /* Drain bounded pages. */ } });

@@ -81,6 +81,46 @@ final class JoinReplicaMatches {
         return indexes.stream().allMatch(store::prepare);
     }
 
+    /** Alias-specific reverse references include every matchable branch, including current misses. */
+    Map<String, String> references(Map<String, Object> row, boolean dimension) {
+        var keys = new LinkedHashMap<String, String>();
+        if (row == null) return keys;
+        for (var alias : aliases) {
+            for (var branch : alias.branches()) {
+                var values = new ArrayList<>();
+                for (var pair : branch.pairs()) {
+                    var column = dimension ? pair.right() : pair.left();
+                    Object value = logical(row.get(column.column()));
+                    if (value == null) break;
+                    values.add(value);
+                }
+                if (values.size() == branch.pairs().size()) {
+                    keys.put(branch.name(), java.util.Base64.getUrlEncoder().withoutPadding()
+                            .encodeToString(RowKeyV1.encode(Map.of("key", values))));
+                }
+            }
+        }
+        return keys;
+    }
+
+    void persist(io.tapstate.runtime.engine.join.JoinStores stores, String instance, Map<String, Object> row) {
+        var old = references(stores.fact(instance), false);
+        var next = references(row, false);
+        next.forEach((branch, key) -> {
+            // A retry can encounter an index page written before an interrupted mirror update.
+            int pages = stores.indexPageCount(branch, key);
+            for (int page = 0; page < pages; page++) {
+                if (stores.indexPage(branch, key, page).contains(instance)) return;
+            }
+            stores.indexAdd(branch, key, instance);
+        });
+        old.forEach((branch, key) -> {
+            if (!key.equals(next.get(branch))) stores.indexRemove(branch, key, instance);
+        });
+        if (row == null) stores.removeFact(instance);
+        else stores.putFact(instance, row);
+    }
+
     boolean enumerate(Map<String, Object> fact, Consumer<Result> stage) {
         var sources = new LinkedHashMap<String, Map<String, Object>>();
         sources.put(plan.factSource().name(), unwrap(fact));
