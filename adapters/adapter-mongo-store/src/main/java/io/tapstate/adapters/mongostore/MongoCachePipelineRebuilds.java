@@ -460,7 +460,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
     }
 
     private static boolean validatePriorMarker(Document row, PipelineIntentScope scope, String preparationId,
-            Document state, boolean allowStaleHistory) {
+            Document state, boolean clearing) {
         if (!row.containsKey(PIPELINE_REBUILD)) return false;
         try {
             var marker = row.get(PIPELINE_REBUILD, Document.class);
@@ -472,12 +472,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
                     || !(marker.get(CHECKPOINT_EPOCH) instanceof Long epoch) || epoch < 1 || epoch > state.getLong(EPOCH)
                     || !(marker.get(RUNTIME_WRITE_FENCE) instanceof Long writeFence) || writeFence < 2 || writeFence > state.getLong(RUNTIME_WRITE_FENCE))
                 throw unreadable(scope);
-            for (String field : List.of(PREPARATION_ID, PREVIOUS_PREPARATION_ID)) {
-                String id = marker.getString(field);
-                if (id == null || !id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) {
-                    throw unreadable(scope, new IllegalArgumentException("Invalid UUID in rebuild marker field " + field));
-                }
-            }
+            requireCanonicalPreparationIds(marker, scope, clearing);
             var prior = MongoPipelinePreparationFacts.scope(marker.get(ORIGINAL_SCOPE, Document.class));
             var target = MongoPipelinePreparationFacts.scope(marker.get(TARGET_SCOPE, Document.class));
             if (!prior.pipelineId().equals(target.pipelineId()) || prior.stateGeneration() + 1 != target.stateGeneration()
@@ -495,13 +490,25 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
             var historical = new PriorMarker(marker, target, epoch, writeFence, claim);
             if (row.containsKey(PIPELINE_RETIREMENT)) {
                 if (isPreRetirementRebuildMarker(row, scope, state, historical)) return false;
-            } else if (allowStaleHistory && isStalePriorGenerationMarker(row, scope, state, historical)) {
+            } else if (clearing && isStalePriorGenerationMarker(row, scope, state, historical)) {
                 warnStaleHistory(scope, preparationId, historical);
                 return false;
             }
             throw unreadable(scope);
         } catch (IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(scope); }
     }
+    private static void requireCanonicalPreparationIds(Document marker, PipelineIntentScope scope, boolean clearing) {
+        for (String field : List.of(PREPARATION_ID, PREVIOUS_PREPARATION_ID)) {
+            if (!(marker.get(field) instanceof String id)
+                    || !id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) {
+                if (clearing) {
+                    throw unreadable(scope, new IllegalArgumentException("Invalid UUID in rebuild marker field " + field));
+                }
+                throw unreadable(scope);
+            }
+        }
+    }
+
     private record PriorMarker(Document marker, PipelineIntentScope target, long epoch, long writeFence,
             WorkloadClaimFence claim) {}
 
