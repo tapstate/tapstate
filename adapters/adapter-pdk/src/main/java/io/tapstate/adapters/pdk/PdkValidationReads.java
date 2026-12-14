@@ -330,7 +330,8 @@ public final class PdkValidationReads {
         var request = new PdkValidationSession.Lookup(table,fields(identity),List.of(),Math.min(64,capacity),match,parent);
         return deferred(table,query,decode,submit -> PdkValidationSession.lookup(connection.connectorId(),artifact,
                 bounded.settings(),expected.codecBinding(),request,(model,codecs) ->
-                        decoder(model,codecs,artifact,configurationHash,expected,identity,limits,true),
+                        relationOrder(artifact, table, identity, limits,
+                                decoder(model,codecs,artifact,configurationHash,expected,identity,limits,true)),
                 (model,codecs,key) -> {
                     var values = new LinkedHashMap<String,Object>();
                     for (int i = 0; i < fields.size(); i++) {
@@ -359,6 +360,29 @@ public final class PdkValidationReads {
                     }
                     return values;
                 },guard,submit,decode,capacity,limits));
+    }
+
+    // One decoder spans every page of this lookup. Equal identities may be real duplicates.
+    static PdkValidationCursor.Decoder relationOrder(ConnectorRef artifact, String table,
+            List<ValidationKeyBinding.Component> identity, ValidationValues.Limits limits,
+            PdkValidationCursor.Decoder decoder) {
+        if (!boundedPostgresPages(artifact) || identity.stream().anyMatch(component ->
+                component.domain() != ValidationKey.Kind.EXACT_NUMBER
+                        || component.numericPolicy() != ValidationKeyBinding.NumericPolicy.EXACT_ONLY)) return decoder;
+        var order = new ValidationKeyBinding("relation-order", identity, Set.of(), limits);
+        return new PdkValidationCursor.Decoder() {
+            private ValidationKey previous;
+
+            @Override public ValidationValues.Row decode(Map<String, Object> raw) {
+                var row = decoder.decode(raw);
+                if (order.read(row) instanceof ValidationKeyBinding.Bound current) {
+                    if (previous != null && previous.compareTo(current.key()) > 0)
+                        throw new TapstateException(ValidationError.READ_PROTOCOL_VIOLATION, Map.of("table", table), null);
+                    previous = current.key();
+                }
+                return row;
+            }
+        };
     }
 
     /**
