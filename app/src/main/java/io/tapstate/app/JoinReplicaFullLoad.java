@@ -46,8 +46,20 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         return replace(instance, image);
     }
 
+    /** Finish the interrupted head before the new traversal can consume its first input. */
+    long beginScan() {
+        var saved = store.checkpoint();
+        if (saved.complete()) return saved.scan();
+        if (saved.fact() != null) {
+            var input = store.recoveryInput(saved.fact());
+            var image = input.length == 0 ? null : JoinStateEncoding.decodeRow(input);
+            if (!resume(saved.fact(), image)) throw refused();
+        }
+        return store.startScan().scan();
+    }
+
     boolean fact(String instance, Map<String, Object> image) {
-        store.beginFact(instance);
+        store.beginFact(instance, image == null ? new byte[0] : JoinStateEncoding.encodeRow(image));
         return replace(instance, image);
     }
 

@@ -215,12 +215,33 @@ public final class MongoJoinResultStore {
         });
     }
 
-    public void beginFact(String fact) {
+    void beginFact(String fact) {
+        beginFact(fact, null);
+    }
+
+    public void beginFact(String fact, byte[] input) {
         update((session, state) -> {
             if (state.getBoolean("complete") || state.getLong("scan") == 0 || state.containsKey("fact")) throw refused();
+            if (input != null) {
+                var head = new Document("fact", fact).append("image", new Binary(input));
+                reserve(session, state, head);
+                state.put("input", head);
+            }
             state.put("fact", Objects.requireNonNull(fact));
             state.put("attempt", UUID.randomUUID().toString());
             return null;
+        });
+    }
+
+    /** A zero-length image denotes a previously proven retraction. Absence is never a deletion. */
+    public byte[] recoveryInput(String fact) {
+        return access.metadataTransaction(CACHE_JOIN_PROGRESS, false, session -> {
+            requireWriter(session);
+            var state = state(session);
+            if (!fact.equals(state.get("fact")) || !(state.get("input") instanceof Document head)
+                    || !fact.equals(head.get("fact")) || !(head.get("image") instanceof Binary image))
+                throw access.unreadable("join-recovery-input");
+            return image.getData();
         });
     }
 
@@ -464,6 +485,7 @@ public final class MongoJoinResultStore {
                         .append("fact", fact).append("coverage", true).append("scan", state.getLong("scan")),
                         new com.mongodb.client.model.ReplaceOptions().upsert(true));
             } else results.deleteOne(session, key);
+            if (state.remove("input") instanceof Document head) release(state, 1, head.getLong("size"));
             state.remove("fact");
             state.remove("attempt");
             state.put("prefix", state.getLong("prefix") + 1);

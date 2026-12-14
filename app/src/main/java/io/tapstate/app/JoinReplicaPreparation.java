@@ -36,6 +36,21 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
         }
     }
 
+    record Authorized(JoinReplicaPreparation prepared, MongoJoinResultStore.Submission proof, Target target) {
+        JoinReplicaFullLoad open(PdkSinkPort sinks, Executor cleanup, io.tapstate.runtime.engine.join.JoinStores state) {
+            return prepared.open(proof.challenge(), proof.receipt(), target, sinks, cleanup, state);
+        }
+    }
+
+    static Optional<Authorized> submitted(MongoCacheDomain cache, SrsReplicaSettingsStore settings,
+            String step, JoinPlan plan, Map<String, Input> inputs, Target target, java.security.PublicKey publicKey,
+            Runnable active) {
+        var run = inputs.get(plan.factSource().name()).binding().run();
+        var proof = cache.submittedJoinTarget(run.scope(), run.originalClaim(), step, target.contract(), publicKey, active);
+        return prepare(cache, settings, step, plan, inputs, proof.challenge().destination(), proof.authority(), active)
+                .map(prepared -> new Authorized(prepared, proof, target));
+    }
+
     static Optional<JoinReplicaPreparation> prepare(MongoCacheDomain cache, SrsReplicaSettingsStore settings,
             String step, JoinPlan plan, Map<String, Input> inputs, String destination,
             JoinTargetAllocation authority, Runnable active) {

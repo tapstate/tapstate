@@ -118,19 +118,26 @@ class PreparedSrsSnapshotIT {
             org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, List.of())).thenReturn(target);
             var pending = requestStore.request(challenge, destination.contract(), "allocation", expires);
             signer.update(pending);
-            var prepared = open.get().orElseThrow();
+            java.util.function.Supplier<JoinReplicaPreparation.Authorized> submitted = () ->
+                    JoinReplicaPreparation.submitted(f.domain, settings, "join", plan, inputs, destination,
+                            issuer.getPublic(), () -> {}).orElseThrow();
+            assertThatThrownBy(submitted::get).isInstanceOf(TapstateException.class);
+            var signature = signer.sign();
+            requestStore.submit(destination.contract(), signature);
+            var admission = submitted.get();
+            var prepared = admission.prepared();
             var results = prepared.results();
             assertThat(results.pendingRequest().orElseThrow()).isEqualTo(pending);
             assertThat(results.challenge()).isEqualTo(challenge);
-            var receipt = new io.tapstate.adapters.mongostore.JoinTargetAllocation.Receipt("allocation", expires, signer.sign());
+            var receipt = new io.tapstate.adapters.mongostore.JoinTargetAllocation.Receipt("allocation", expires, signature);
             var cleanup = new ArrayList<Runnable>();
             var privateState = org.mockito.Mockito.spy(new io.tapstate.runtime.engine.join.MapJoinStores());
-            var load = prepared.open(challenge, receipt, destination, sinks, cleanup::add, privateState);
+            var load = admission.open(sinks, cleanup::add, privateState);
             assertThat(results.pendingRequest()).isEmpty();
             assertThatThrownBy(() -> preparing.open(challenge, receipt, destination, sinks, cleanup::add, privateState))
                     .isInstanceOf(TapstateException.class);
             org.mockito.Mockito.verify(sinks).openPreparedJoin(config, table, List.of());
-            long scan = results.startScan().scan();
+            long scan = load.beginScan();
             var fact = Map.<String, Object>of("code", 7);
             org.mockito.Mockito.doThrow(new IllegalStateException("interrupt")).doCallRealMethod()
                     .when(privateState).putFact("41", fact);
@@ -140,7 +147,11 @@ class PreparedSrsSnapshotIT {
             assertThatThrownBy(() -> prepared.acknowledge(scan, (chain, position) -> {}))
                     .isInstanceOf(TapstateException.class);
             assertThat(consumers.progress(run.context())).contains(pinned);
-            assertThat(load.resume("41", fact)).isTrue();
+            assertThat(io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(results.recoveryInput("41")))
+                    .isEqualTo(fact);
+            assertThat(load.beginScan()).isGreaterThan(scan);
+            assertThat(privateState.fact("41")).isEqualTo(fact);
+            assertThat(load.fact("41", fact)).isTrue();
             assertThat(load.fact("42", fact)).isTrue();
             assertThat(load.fact("43", Map.of("code", 99))).isTrue();
             var reverse = prepared.matches().references(Map.of("code", 7.0), true).get("c");
@@ -155,7 +166,7 @@ class PreparedSrsSnapshotIT {
             assertThat(privateState.fact("42")).isEqualTo(fact);
             assertThat(privateState.indexPage("c", reverse, 0)).containsExactly("42");
             assertThat(privateState.indexPage("c", miss, 0)).isEmpty();
-            assertThat(totals).containsExactly(2L, 2L, 4L, 4L, 2L);
+            assertThat(totals).containsExactly(2L, 2L, 2L, 4L, 4L, 2L);
             assertThat(consumers.progress(run.context())).contains(pinned);
             var runId = "join-load";
             assertThat(consumers.beginWriterRun(run.context(), run.membershipRevision(), runId,
