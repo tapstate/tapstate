@@ -43,10 +43,10 @@ class ValidationConfigurationServiceTest {
             };
         }
     }
-    private static ValidationConfigurationService service(Store store,Probe probe,AuditStore audit){
+    private static ValidationConfigurationService service(Store store,ValidationEvaluationProbe probe,AuditStore audit){
         return service(store,probe,audit,ignored->ValidationOperation.OwnerLease.UNKNOWN);
     }
-    private static ValidationConfigurationService service(Store store,Probe probe,AuditStore audit,
+    private static ValidationConfigurationService service(Store store,ValidationEvaluationProbe probe,AuditStore audit,
             java.util.function.Function<ValidationTaskStore.Snapshot,ValidationOperation.OwnerLease> leases){
         return new ValidationConfigurationService("cluster",store,probe,new ValidationSchedule.Calculator(){
             @Override public ValidationSchedule.Preview preview(ValidationSchedule schedule,Instant base,long revision,ValidationSchedule.SearchBudget budget){throw new AssertionError("no schedule");}
@@ -67,6 +67,28 @@ class ValidationConfigurationServiceTest {
         assertThat(service.save("alice",command).outcome()).isEqualTo("CONFLICT");assertThat(store.creates).isZero();assertThat(probe.calls).isEqualTo(2);assertThat(probe.active).isFalse();
         assertThat(audits).singleElement().satisfies(record->{assertThat(record.operationId()).isEqualTo("validation.save");assertThat(record.principal()).isEqualTo("alice");});
     }
+    @Test void aChangedKeyDomainConflictsOnSaveWithoutHidingOtherEvaluationFailures() {
+        var store = new Store();
+        var original = input("0");
+        var changed = new ValidationConfigurationService.Input("flow", "task", GENERATION.toString(), "0",
+                "UNIQUE_KEY", original.mappings(), Map.of("orders", new ValidationConfigurationService.Confirmation(
+                        UUID.randomUUID().toString(), List.of(new ValidationConfigurationService.Pair("id", "payload")))));
+        var save = new ValidationConfigurationService.Save(changed, "a".repeat(64), UUID.randomUUID().toString(), 10, null, false);
+        var mismatch = new TapstateException(ValidationError.RULE_UNSUPPORTED,
+                Map.of("node", "orders", "field", "id", "rule", "key-domain-mismatch"), null);
+        var service = service(store, request -> { throw mismatch; }, ignored -> {});
+        assertThatThrownBy(() -> service.evaluate(changed)).isSameAs(mismatch);
+        var refused = service.save("alice", save);
+        assertThat(refused.outcome()).isEqualTo("CONFLICT");
+        assertThat(refused.finding().code()).isEqualTo(mismatch.code().code());
+        assertThat(refused.finding().params()).containsEntry("node", "orders").containsEntry("field", "id");
+        var other = new TapstateException(ValidationError.RULE_UNSUPPORTED,
+                Map.of("node", "orders", "field", "id", "rule", "field-model-unknown"), null);
+        var unrelated = service(store, request -> { throw other; }, ignored -> {});
+        assertThatThrownBy(() -> unrelated.save("alice", save)).isSameAs(other);
+        assertThat(store.creates + store.updates).isZero();
+    }
+
     @Test void failedAuditNeverInvokesMetadataOrConfigMutation(){
         var probe=new Probe();var store=new Store();var service=service(store,probe,ignored->{throw new IllegalStateException("audit unavailable");});
         assertThatThrownBy(()->service.save("alice",new ValidationConfigurationService.Save(input("0"),"a".repeat(64),UUID.randomUUID().toString(),10,null,false)))

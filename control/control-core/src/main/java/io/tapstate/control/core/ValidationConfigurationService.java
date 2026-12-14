@@ -103,7 +103,19 @@ public final class ValidationConfigurationService {
             var settings=new ValidationTaskStore.Settings(new ValidationTaskStore.Full(checked.method,1,configured,command.scheduleEnabled(),command.historyLimit()),
                     previous==null?new ValidationTaskStore.Incremental(0,10):previous.settings().incremental());
             boolean replay=previous!=null&&id.equals(previous.commandId());
-            try(var evaluated=evaluations.evaluate(request(checked,previous,!replay))){
+            final ValidationEvaluation evaluated;
+            try {
+                evaluated = evaluations.evaluate(request(checked, previous, !replay));
+            } catch (TapstateException failure) {
+                // An incompatible choice cannot match the original confirmation. Keep the save conflict
+                // even when metadata revalidation detects it before the fingerprint comparison.
+                if (failure.code() != ValidationError.RULE_UNSUPPORTED
+                        || !"key-domain-mismatch".equals(failure.args().get("rule"))) throw failure;
+                return new Saved("CONFLICT", null, null, new Finding(failure.code().code(), Map.of(
+                        "node", String.valueOf(failure.args().get("node")), "field", String.valueOf(failure.args().get("field")),
+                        "rule", "key-domain-mismatch")));
+            }
+            try (evaluated) {
                 if(evaluated.comparison().isEmpty()){
                     var mappings = evaluated.view().mappings();
                     var finding = mappings.stream().filter(mapping -> mapping.readiness() == ValidationEvaluation.Readiness.UNAVAILABLE)
