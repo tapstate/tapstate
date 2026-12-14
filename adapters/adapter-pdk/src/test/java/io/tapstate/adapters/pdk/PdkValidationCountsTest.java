@@ -54,6 +54,13 @@ class PdkValidationCountsTest {
                         loader(); called(c,"counts");
                         if (!t.getId().equals("records") || q.getLimit()!=null || q.getSkip()!=null)
                             throw new AssertionError("wrong count scope");
+                        if (mode(c).equals("range")) {
+                            if (q.getOperators().size()!=1) throw new AssertionError("expected one comparison");
+                            var op=q.getOperators().get(0);
+                            if (!"amount".equals(op.getKey()) || !Long.valueOf(10L).equals(op.getValue()))
+                                throw new AssertionError("wrong range operand");
+                            return op.getOperator()==io.tapdata.pdk.apis.entity.QueryOperator.GTE ? 2L : 1L;
+                        }
                         if (mode(c).equals("missing")) throw new Exception("missing namespace");
                         if (mode(c).equals("fail") || mode(c).equals("fatal-cleanup")) throw new Exception("native count failed");
                         if (mode(c).equals("fatal-body")) throw new AssertionError("fatal count failed");
@@ -167,6 +174,20 @@ class PdkValidationCountsTest {
         }
         try (var reader=read(settings("zero"))) { assertThat(reader.count()).isZero(); }
     }
+    @Test void integerCountPreservesTheInclusiveBoundAndNeverRetriesWithAnEmptyFilter() {
+        var range = new PdkValidationCounts.Range("amount", io.tapstate.core.validation.ValidationPredicate.Operator.GE, 10L);
+        try (var reader = read(settings("range"))) {
+            assertThat(reader.countRange(range)).isEqualTo(2);
+        }
+        var failed = settings("fail");
+        try (var reader = read(failed)) {
+            assertThatThrownBy(() -> reader.countRange(range)).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ValidationError.READ_FAILED));
+            assertThat((AtomicInteger)failed.get("counts")).hasValue(1);
+            assertThat(reader.drained()).isTrue();
+        }
+    }
+
     @Test void missingNamespaceAndNativeFailureCannotBecomeZero() {
         for (var mode : List.of("missing","fail")) {
             var settings = settings(mode);

@@ -20,6 +20,7 @@ final class ValidationSavedDeclarations {
     final Map<String, Map<List<String>, io.tapstate.runtime.engine.validation.ValidationNestTree.Contribution>>
             nestContributions = new HashMap<>();
     final Map<String, Map<List<String>, ValidationLinearRules>> unionFilters = new HashMap<>();
+    final Map<String, io.tapstate.adapters.pdk.PdkValidationCounts.Range> countRanges = new HashMap<>();
 
     ValidationLinearRules unionFilter(String mapping, ValidationTaskSpec.Table table) {
         return unionFilters.getOrDefault(mapping, Map.of()).get(List.of(table.sourceId(), table.table()));

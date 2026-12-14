@@ -37,6 +37,11 @@ final class ValidationOperatorCompiler {
                         source.table,target.table,null,new ValidationOperatorBinding(source.binding,target.binding,List.of(),List.of(),List.of())));
             }
         }
+        var savedScans = new HashSet<String>();
+        if (previous != null) for (var old : previous.mappings()) {
+            if (old.operator() != null && old.operator().source().strategy() == ORDERED_SCAN
+                    && old.operator().comparisonKey().isEmpty()) savedScans.add(old.mappingId());
+        }
         for (var draft : selected.operatorMappings()) {
             scope.require();
             var output = selected.output(draft.outputId());
@@ -124,7 +129,12 @@ final class ValidationOperatorCompiler {
                 if (confirmed!=null && confirmed.fields().stream().anyMatch(pair->!pair.target().equals(join.publishedAs(fact.name(),pair.source()))))return null;
                 preservesRoots=scope.relations(draft.mappingId()).relations().stream().allMatch(rel->"LEFT".equals(rel.direction()));
             }
-            var source = side(scope,draft.source(),inputs.getFirst(),count && preservesRoots,
+            var range = count && !preservesRoots && !savedScans.contains(draft.mappingId())
+                    && inputs.getFirst().partitionCount() && (linear && !replay || nest != null)
+                    ? ValidationOperatorProgram.range(output) : null;
+            var rangeSide = range == null ? null : nativeRange(scope, draft.source(), inputs.getFirst(), range.field(),
+                    nest == null ? null : nest.root().key());
+            var source = rangeSide != null ? rangeSide : side(scope,draft.source(),inputs.getFirst(),count && preservesRoots,
                     replay || aggregate!=null ? physicalFields : count ? null : confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList());
             var lastWriter = replay ? output.routes().getFirst().steps().reversed().stream()
                     .map(step -> step.body()).filter(body -> !(body instanceof TransformBody.Filter)).findFirst().orElse(null) : null;
@@ -143,6 +153,7 @@ final class ValidationOperatorCompiler {
             if(replay && source.binding.strategy()!=ORDERED_SCAN)return null;
             var rules = ValidationOperatorProgram.confirmed(ValidationOperatorProgram.rules(output,hashes.get(pipeline),jsonExpansions),
                     confirmed==null?null:confirmed.id());
+            if (rangeSide != null) rules = ValidationOperatorProgram.rangeRules(rules);
             var keys = count ? List.<ValidationOperatorBinding.Component>of() : (replay||aggregate!=null?target:source).binding.physicalKey().stream()
                     .map(field -> aggregate!=null?new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.DECLARATION,stepNode.id(),field):derived.containsKey(field.path().getFirst())
                             ? new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.ORDINAL,derived.get(field.path().getFirst()),field)
@@ -168,7 +179,7 @@ final class ValidationOperatorCompiler {
                 }
                 if(branches.isEmpty())return null;
             }
-            if (!union && !linear && (!count || !preservesRoots)) {
+            if (!union && !linear && rangeSide == null && (!count || !preservesRoots)) {
                 var tables = nest!=null?nest.inputs():aliases;
                 var evidence=scope.relations(draft.mappingId());
                 if (evidence==null || !evidence.findings().isEmpty()) return null;
@@ -263,6 +274,26 @@ final class ValidationOperatorCompiler {
     }
 
     private record Side(ValidationTaskSpec.Table table,ValidationOperatorBinding.Side binding) {}
+
+    private static Side nativeRange(NativeValidationMetadata.Scope scope, ValidationTaskSpec.Table table,
+                                    ValidationEvaluation.Input input, String field, List<String> rootKey) {
+        if (!Boolean.TRUE.equals(input.present()) || !input.table().equals(table.table())
+                || !input.sourceId().equals(table.sourceId())) return null;
+        var observed = scope.operatorModel(table);
+        if (observed == null) return null;
+        var model = observed.model().model();
+        if (rootKey != null && !rootKey.equals(model.primaryKey())) return null;
+        // A range on a nullable or absent value can fail evaluation instead of excluding the row.
+        boolean required = input.declaredKeys().stream().anyMatch(key -> key.fields().contains(field)
+                && (key.primary() && key.fields().equals(model.primaryKey()) || model.requiredUniqueKeys().contains(key.fields())));
+        if (!required || model.fields().stream().noneMatch(value -> value.name().equals(field)
+                && value.type() == io.tapstate.core.common.TapstateType.INT64)) return null;
+        var bound = observed.model().binding();
+        var actual = new ValidationTaskSpec.Table(table.nodeId(), table.sourceId(), table.database(), table.schema(),
+                table.table(), bound.modelVersion(), bound.codecBinding());
+        return new Side(actual, new ValidationOperatorBinding.Side(NATIVE_COUNT, List.of(), input.artifactHash(),
+                CanonicalHash.ofText(ValidationOperatorProgram.RANGE_VERSION + "/" + field)));
+    }
 
     private static Side side(NativeValidationMetadata.Scope scope, ValidationTaskSpec.Table table,
                              ValidationEvaluation.Input input, boolean nativeAllowed, List<String> confirmed) {

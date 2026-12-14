@@ -86,7 +86,7 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                 int selected=index;var id=declarations.get(index).mapping().mappingId();
                 var mapping=declarations.get(index).mapping();
                 var output=saved.mapping(id);
-                if (ValidationSelectedDeclarations.nestRoute(output).stream().anyMatch(step -> step.body() instanceof io.tapstate.core.model.TransformBody.Filter)) nests.put(id, new ValidationNestedProgram(saved, mapping));
+                if (!saved.countRanges.containsKey(id) && ValidationSelectedDeclarations.nestRoute(output).stream().anyMatch(step -> step.body() instanceof io.tapstate.core.model.TransformBody.Filter)) nests.put(id, new ValidationNestedProgram(saved, mapping));
                 if(mapping.operator()!=null && mapping.operator().source().strategy()==ValidationOperatorBinding.Strategy.ORDERED_SCAN && ValidationReplay.needed(output))replays.put(id,new ValidationReplay(output,
                         mapping.operator().source().physicalKey().stream().map(field->field.path().getFirst()).toList(),mapping.source().table(),this::require,ValidationOperatorProgram.jsonExpansions(mapping.operator())));
                 compiled.add(new ValidationCountScan.Mapping(id,guard->read(selected,true,guard),guard->read(selected,false,guard)));
@@ -186,7 +186,8 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                 }
                 require();guard.run();var started=clock.instant();long count;
                 try {
-                    count = reader.count();
+                    var range = source ? saved.countRanges.get(declared.mapping().mappingId()) : null;
+                    count = range == null ? reader.count() : reader.countRange(range);
                 } catch (RuntimeException failed) {
                     if (!reader.drained()) throw failed;
                     throw NativeValidationReportFailure.forTable(failed, source

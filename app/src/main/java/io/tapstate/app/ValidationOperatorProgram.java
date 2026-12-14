@@ -1,6 +1,8 @@
 package io.tapstate.app;
 
 import io.tapstate.adapters.pdk.ConnectorRef;
+import io.tapstate.adapters.pdk.PdkValidationCounts;
+import io.tapstate.core.dsl.ValidationPredicateCompiler;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.ValidationDeclarations;
 import io.tapstate.core.model.*;
@@ -17,6 +19,32 @@ final class ValidationOperatorProgram {
             new ValidationPredicate.Limits(ROW, 100000, false), 128, 1024 * 1024);
 
     private ValidationOperatorProgram() {}
+
+    static final String RANGE_VERSION = "integer-range-v1";
+
+    /** Only the original root filter, optionally followed by one root-preserving Nest. */
+    static PdkValidationCounts.Range range(ValidationDeclarations.Inspection output) {
+        var steps = ValidationSelectedDeclarations.nestRoute(output);
+        if (steps.isEmpty()) {
+            if (output.routes().size() != 1 || output.steps().size() != 1) return null;
+            steps = output.routes().getFirst().steps();
+        } else if (steps.size() != 2 || !(steps.getLast().body() instanceof TransformBody.Nest)) return null;
+        if (!(steps.getFirst().body() instanceof TransformBody.Filter filter)) return null;
+        var predicate = ValidationPredicateCompiler.compile(steps.getFirst().id(), filter.expr(), LIMITS.predicate());
+        if (!(predicate.expression() instanceof ValidationPredicate.Compare comparison)
+                || !(comparison.left() instanceof ValidationPredicate.Field field) || field.binding() != -1 || field.path().size() != 1
+                || !(comparison.right() instanceof ValidationPredicate.Constant literal) || !(literal.value() instanceof Long value)
+                || comparison.operator() == ValidationPredicate.Operator.EQ || comparison.operator() == ValidationPredicate.Operator.NE)
+            return null;
+        return new PdkValidationCounts.Range(field.path().getFirst(), comparison.operator(), value);
+    }
+
+    static List<ValidationOperatorBinding.Rule> rangeRules(List<ValidationOperatorBinding.Rule> rules) {
+        var first = rules.getFirst();
+        var result = new ArrayList<>(rules);
+        result.set(0, new ValidationOperatorBinding.Rule(first.stepId(), first.kind(), RANGE_VERSION, first.digest()));
+        return List.copyOf(result);
+    }
 
     /** A content-only child graph cannot change the number of direct, uniquely keyed parents. */
     static boolean countViewParents(ValidationDeclarations.Inspection output,ValidationTaskSpec.Mapping mapping){
@@ -142,9 +170,17 @@ final class ValidationOperatorProgram {
             var expected = rules(output, task.dependencyHashes().get(task.pipelineId()), jsonExpansions(binding));
             if(saved.original().task().settings().full().method()!=ValidationMethod.COUNT)
                 expected=confirmed(expected,UUID.fromString(binding.rules().getFirst().version()));
-            if (!binding.rules().equals(expected)) throw invalid("rules");
             requireSide(mapping.source(), binding.source(), artifacts);
             requireSide(mapping.target(), binding.target(), artifacts);
+            if (!binding.rules().isEmpty() && RANGE_VERSION.equals(binding.rules().getFirst().version())) {
+                var filter = range(output);
+                if (filter == null || binding.source().strategy() != NATIVE_COUNT || !binding.branches().isEmpty()
+                        || !binding.relations().isEmpty() || !binding.rules().equals(rangeRules(expected)))
+                    throw invalid("range");
+                saved.countRanges.put(mapping.mappingId(), filter);
+                continue;
+            }
+            if (!binding.rules().equals(expected)) throw invalid("rules");
             if (ValidationReplay.needed(output) || saved.aggregates.containsKey(mapping.mappingId())) continue;
             if (!binding.branches().isEmpty()) {
                 if (ValidationSelectedDeclarations.terminalUnion(output).isEmpty()) throw invalid("unionShape");

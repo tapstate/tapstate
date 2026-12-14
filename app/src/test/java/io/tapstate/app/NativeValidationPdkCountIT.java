@@ -1208,6 +1208,19 @@ class NativeValidationPdkCountIT {
         verify(mysql,method,false);
     }
     private void verify(boolean mysql,ValidationMethod method,boolean stringIdentifiers)throws Exception{
+        verify(mysql, method, stringIdentifiers, RangeFixture.NONE);
+    }
+
+    private enum RangeFixture { NONE, FILTER, FILTER_THEN_NEST }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"true,FILTER", "false,FILTER", "false,FILTER_THEN_NEST"})
+    @Timeout(180)
+    void anIntegerRangeCountsOnlyEligibleSourceRowsAndTheWholeTarget(boolean mysql, RangeFixture range) throws Exception {
+        verify(mysql, ValidationMethod.COUNT, false, range);
+    }
+
+    private void verify(boolean mysql, ValidationMethod method, boolean stringIdentifiers, RangeFixture range) throws Exception {
         boolean count=method==ValidationMethod.COUNT;
         var kind=mysql?"mysql":"postgres";var sourceArtifact=artifact(kind);var targetArtifact=artifact("mongodb");int port=mysql?3306:5432;
         try(var sql=new GenericContainer<>(DockerImageName.parse(mysql?"mysql:8.0":"postgres:16")).withExposedPorts(port).withStartupTimeout(Duration.ofSeconds(75))){
@@ -1216,7 +1229,11 @@ class NativeValidationPdkCountIT {
                     .waitingFor(Wait.forLogMessage(".*mysqld: ready for connections\\..*port: 3306.*\\n",1));
             else sql.withEnv("POSTGRES_PASSWORD",PASSWORD).withEnv("POSTGRES_USER","validation").withEnv("POSTGRES_DB",DB)
                     .waitingFor(Wait.forLogMessage(".*database system is ready to accept connections.*\\n",2));
-            sql.start();var statement=count
+            sql.start();
+            var statement = range != RangeFixture.NONE
+                    ? "CREATE TABLE orders (amount BIGINT PRIMARY KEY); INSERT INTO orders VALUES (9),(10),(11);"
+                        + "CREATE TABLE items (id BIGINT PRIMARY KEY, parent BIGINT NOT NULL); INSERT INTO items VALUES (1,10),(2,10);"
+                    : count
                     ?"CREATE TABLE orders (id BIGINT PRIMARY KEY); CREATE TABLE empty_orders (id BIGINT PRIMARY KEY); CREATE TABLE items (id BIGINT PRIMARY KEY); INSERT INTO orders VALUES (1),(2),(3); INSERT INTO items VALUES(9);"
                     :"CREATE TABLE orders (id BIGINT, payload VARCHAR(32), amount BIGINT DEFAULT 9007199254740993); CREATE TABLE empty_orders (id BIGINT PRIMARY KEY); CREATE TABLE items (id BIGINT PRIMARY KEY, secondary BIGINT, alias_id BIGINT, alias_secondary BIGINT, payload VARCHAR(32)); INSERT INTO orders(id,payload) VALUES (0,'head'),(1,'same'),(2,'two'),(3,'missing'),(5,'duplicate-a'),(5,'duplicate-b'),(6,'expected'),(7,'numeric'),(12,NULL),(13,''); INSERT INTO items VALUES(9,90,9,90,'item'),(11,110,11,110,'tail');";
             var seeded=mysql?sql.execInContainer("mysql","--protocol=TCP","--host=127.0.0.1","--user=validation","--password="+PASSWORD,"--batch",DB,"-e",statement)
@@ -1229,6 +1246,18 @@ class NativeValidationPdkCountIT {
             try(var f=new NativeValidationOwnerReservationsIT.Fixture();var runs=new NativeValidationRuns(f.owners,f.resources,f.process,f.timers);
                 var processors=new ValidationProcessorRegistry(f.member,()->{})){
                 String destination="validation_target_"+f.suffix;var target=f.raw.getDatabase(destination);
+                if (range != RangeFixture.NONE) {
+                    try {
+                        target.getCollection("orders").insertMany(List.of(new Document("amount", 9L),
+                                new Document("amount", 10L), new Document("amount", 11L)));
+                        var source = new SourceResource("input", null, kind, sourceSettings, SourceMode.SNAPSHOT,
+                                List.of(TableRef.literal("orders"), TableRef.literal("items")), null, null);
+                        var dest = new SourceResource("dest", null, "mongodb",
+                                Map.of("uri", MONGO.getReplicaSetUrl(destination), "isUri", true), null, null, null, null);
+                        verifyRange(f, runs, processors, source, dest, range, id -> id.equals(kind) ? sourceArtifact : targetArtifact);
+                    } finally { target.drop(); }
+                    return;
+                }
                 var documents=count?List.of(new Document("id",1L),new Document("id",2L))
                         :List.of(new Document("id",1L).append("payload","same").append("extra_only",Date.from(java.time.Instant.parse("2026-10-21T01:02:03.123Z"))),new Document("id",2L).append("payload","two-a"),
                                 new Document("id",2L).append("payload","two-b"),new Document("id",4L).append("payload","extra"),
@@ -1360,6 +1389,81 @@ class NativeValidationPdkCountIT {
             }
         }
     }
+    private static void verifyRange(NativeValidationOwnerReservationsIT.Fixture f, NativeValidationRuns runs,
+            ValidationProcessorRegistry processors, SourceResource input, SourceResource dest,
+            RangeFixture range, ConnectorProvisioner provisioner) throws Exception {
+        var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: flow
+                source: input
+                transforms:
+                  - {id: eligible, type: filter, from: input.orders, expr: 'after.amount >= 10'}
+                """ + (range == RangeFixture.FILTER_THEN_NEST ? """
+                  - id: assembled
+                    type: nest
+                    from: {o: eligible, i: input.items}
+                    root:
+                      from: o
+                      key: [amount]
+                      embed: [{from: i, key: [id], on: {parent: amount}, as: array, path: items, arrayKey: [id]}]
+                serve: {from: assembled, sync: [{id: out, source: dest}]}
+                """ : "serve: {from: eligible, sync: [{id: out, source: dest}]}"));
+        var store = f.configuration.artifacts();
+        assertThat(store.replace("input", CanonicalHash.of(store.get("input").orElseThrow()), input)).isEqualTo(ArtifactMutation.REPLACED);
+        assertThat(store.create(dest)).isEqualTo(ArtifactMutation.CREATED);
+        assertThat(store.replace("flow", CanonicalHash.of(store.get("flow").orElseThrow()), pipeline)).isEqualTo(ArtifactMutation.REPLACED);
+        var schemas = f.cache.schemas(f.scope, () -> {});
+        var discovered = new io.tapstate.adapters.pdk.PdkSchemaDiscoverer(provisioner).discoverWithArtifact(
+                new ConnectionConfig(input.id(), input.connector(), input.config()));
+        schemas.save(new DiscoveredSourceModel(input.id(), input.connector(), System.currentTimeMillis(), discovered.model()),
+                new SchemaStore.Provenance(CanonicalHash.of(input), provisioner.resolve(input.connector()).contentHash()), discovered.validationModels());
+        try (var permit = io.tapstate.adapters.mongostore.IsolatedValidationWrites.open(MONGO, f.suffix, f.configuration, f.cache)) {
+            var metadata = new NativeValidationMetadata(f.configuration, f.resources, provisioner, Clock.systemUTC(), () -> schemas);
+            f.startup = new NativeValidationStartup(org.mockito.Mockito.mock(io.tapstate.runtime.engine.Engine.class),
+                    org.mockito.Mockito.mock(ValidationPipelineInitials.class), f.configuration, f.cache, f.scope, () -> {}, metadata);
+            var service = new ValidationConfigurationService("cluster", f.tasks, new NativeValidationEvaluation(metadata),
+                    new ValidationScheduleCalculator(), new AuditGate(event -> {}, Clock.systemUTC()), Clock.systemUTC());
+            var choice = new ValidationConfigurationService.Choice("orders", "out", "input", "orders");
+            var authored = new ValidationConfigurationService.Input("flow", "task", f.task.generation().toString(),
+                    "1", "COUNT", List.of(choice), Map.of());
+            String fingerprint;
+            try (var evaluation = service.evaluate(authored)) {
+                var mapping = evaluation.view().mappings().getFirst();
+                assertThat(mapping.readiness()).as("range preflight: %s", mapping).isEqualTo("AVAILABLE");
+                fingerprint = evaluation.view().fingerprint();
+            }
+            var command = new ValidationConfigurationService.Save(authored, fingerprint, UUID.randomUUID().toString(), 10, null, false);
+            assertThat(service.save("operator", command).outcome()).isEqualTo("APPLIED");
+            var comparison = f.tasks.read("flow", "task").orElseThrow().comparison();
+            var binding = comparison.mappings().getFirst().operator();
+            assertThat(binding.source().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.NATIVE_COUNT);
+            assertThat(binding.target().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.NATIVE_COUNT);
+            var spec = new ValidationRunSpec(comparison, ValidationMode.FULL, ValidationMethod.COUNT);
+            var request = new ValidationOwnerRouter.Request("flow", "task", f.task.generation(), 2, 1, "FULL",
+                    UUID.randomUUID(), UUID.randomUUID().toString());
+            var accepted = f.owners.reserve(request);
+            assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+            var identity = new ValidationRunIdentity(accepted.owner(), "task", request.run(), ValidationMode.FULL,
+                    spec.fingerprint(), comparison.mappingRevision(), comparison.comparisonRulesVersion());
+            var start = new ValidationReportAdmission.Start(f.task, 2, 1, request.command().toString(), identity);
+            var reservation = f.owners.take(start);
+            var reports = reservation.access().reports();
+            runs.start(start, new NativeValidationFullJob(reservation, processors, f.member, f.process, runs,
+                    new NativeValidationPdkPlans(provisioner, Clock.systemUTC())));
+            var ref = new ValidationReports.Reference("flow", "task", ValidationMode.FULL, identity.runId(), f.task.generation(), 1);
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(60)).until(() ->
+                    reports.find(ref).filter(row -> row.closed() && row.terminal() != null).isPresent());
+            var report = reports.find(ref).orElseThrow();
+            assertThat(report.terminal()).as("failure: %s", report.failure()).isEqualTo(ValidationRunState.COMPLETED);
+            assertThat(report.specification()).isEqualTo(spec);
+            assertThat(report.counts()).singleElement().satisfies(pair -> {
+                assertThat(pair.sourceCount()).isEqualTo(2);
+                assertThat(pair.targetCount()).isEqualTo(3);
+            });
+        }
+    }
+
     private static Document expandedRoot(List<Document> differences, long parent, long ordinal) {
         return differences.stream().filter(row -> {
             var parts = row.get("root", Document.class).getList("key", Document.class);

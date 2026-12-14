@@ -2,6 +2,8 @@ package io.tapstate.adapters.pdk;
 
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.pdk.apis.entity.TapAdvanceFilter;
+import io.tapdata.pdk.apis.entity.QueryOperator;
+import io.tapstate.core.validation.ValidationPredicate;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.validation.ValidationError;
 import io.tapstate.core.validation.ValidationFailureLatch;
@@ -27,6 +29,24 @@ import java.util.concurrent.CompletionStage;
  */
 public final class PdkValidationCounts implements AutoCloseable {
     public enum Operation { PARTITION_FILTER }
+
+    /** A single comparison on an admitted non-null integer field. */
+    public record Range(String field, ValidationPredicate.Operator operator, long value) {
+        public Range {
+            ValidationError.fieldName(field, "count.field");
+            if (operator == ValidationPredicate.Operator.EQ || operator == ValidationPredicate.Operator.NE)
+                throw invalid("range");
+        }
+        private QueryOperator condition() {
+            return switch (operator) {
+                case LT -> QueryOperator.lt(field, value);
+                case LE -> QueryOperator.lte(field, value);
+                case GT -> QueryOperator.gt(field, value);
+                case GE -> QueryOperator.gte(field, value);
+                default -> throw invalid("range");
+            };
+        }
+    }
 
     public record Request(String table) {
         public Request {
@@ -63,6 +83,9 @@ public final class PdkValidationCounts implements AutoCloseable {
 
     /** One original count attempt using the connector's native count contract. */
     public long count() { return attempt(false, false).count(); }
+    public long countRange(Range range) {
+        return attempt(false, false, Set.of(), false, Objects.requireNonNull(range)).count();
+    }
 
     /** An absent native count function leaves the scan on the PDK-ordered path. */
     public OptionalLong countIfSupported() {
@@ -115,6 +138,9 @@ public final class PdkValidationCounts implements AutoCloseable {
         return attempt(metadataOnly, optional, Set.of(), false);
     }
     private Outcome attempt(boolean metadataOnly, boolean optional, Set<String> tables, boolean inspectIndexes) {
+        return attempt(metadataOnly, optional, tables, inspectIndexes, null);
+    }
+    private Outcome attempt(boolean metadataOnly, boolean optional, Set<String> tables, boolean inspectIndexes, Range range) {
         synchronized (state) {
             if(cancelled)throw new TapstateException(ValidationError.READ_CANCELLED,Map.of("table",request.table()),null);
             if (started || returned) throw invalid("alreadyAttempted");
@@ -145,8 +171,10 @@ public final class PdkValidationCounts implements AutoCloseable {
                     if(optional)return new Outcome(null,null,null);
                     throw missing("count-by-partition-filter");
                 }
+                var filter = TapAdvanceFilter.create();
+                if (range != null) filter.op(range.condition());
                 long count = PdkValidationCounter.direct(request.table(),
-                        () -> function.countByPartitionFilter(opened.context(), table, TapAdvanceFilter.create()), this::check);
+                        () -> function.countByPartitionFilter(opened.context(), table, filter), this::check);
                 check();
                 return new Outcome(Operation.PARTITION_FILTER,count,null);
             });

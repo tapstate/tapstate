@@ -86,6 +86,46 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void originalIntegerRangesRequireNonNullEvidenceAndPreserveSavedScans() {
+        var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+        org.mockito.Mockito.when(scope.method()).thenReturn(io.tapstate.core.validation.ValidationMethod.COUNT);
+        var id = new io.tapstate.spi.store.SourceField("id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        var amount = new io.tapstate.spi.store.SourceField("amount", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        var model = new io.tapstate.spi.store.SourceTable("orders", List.of(id, amount), List.of("id"), List.of());
+        var metadata = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
+                new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound", "codec"));
+        var index = new io.tapstate.runtime.probe.ValidationEvaluation.Index(List.of("id"), true);
+        var target = new io.tapstate.runtime.probe.ValidationEvaluation.Input("TARGET", "target", "target_db", null,
+                "orders", "b".repeat(64), true, true, false, false, false, false, List.of(), "NATIVE_COUNT");
+        for (String expression : List.of("after.id >= 10", "after.amount >= 10", "after.id == 10", "after.id >= 10.5",
+                "after.id >= 10 && after.id < 20")) {
+            var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                    transforms: [{id: eligible, from: input.orders, type: filter, expr: '%s'}]
+                    serve: {from: eligible, sync: [{id: out, source: target}]}
+                    """.formatted(expression), false), List.of(choice("orders")));
+            var draft = selected.operatorMappings().getFirst();
+            org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+            org.mockito.Mockito.when(scope.operatorModel(draft.source())).thenReturn(new NativeValidationMetadata.Side(metadata, null, "a".repeat(64)));
+            var order = List.of(draft.mappingId());
+            io.tapstate.core.validation.ValidationTaskSpec oldScan = null;
+            for (boolean capable : List.of(false, true)) {
+                var source = new io.tapstate.runtime.probe.ValidationEvaluation.Input("SOURCE", "input", "source_db",
+                        "source_schema", "orders", "a".repeat(64), true, capable, false, false, true, true,
+                        List.of(index), "ORDERED_SCAN");
+                org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(List.of(source, target));
+                var spec = ValidationOperatorCompiler.compile(scope, Map.of(), null, order).comparison();
+                var path = spec.mappings().getFirst().operator();
+                if (capable && expression.equals("after.id >= 10")) {
+                    assertThat(path.source().strategy().name()).isEqualTo("NATIVE_COUNT");
+                    assertThat(path.rules().getFirst().version()).isEqualTo("integer-range-v1");
+                    assertThat(ValidationOperatorCompiler.compile(scope, Map.of(), spec, order).comparison()).isEqualTo(spec);
+                } else assertThat(path.source().strategy().name()).isEqualTo("ORDERED_SCAN");
+                if (!capable) oldScan = spec;
+                else assertThat(ValidationOperatorCompiler.compile(scope, Map.of(), oldScan, order).comparison()).isEqualTo(oldScan);
+            }
+        }
+    }
+
     @Test void directCountCanPinAnOrderedSourceWithoutChangingTheNativeTarget() {
         var selected=ValidationSelectedDeclarations.preflight(inputs("serve: { from: input.orders, sync: [{ id: out, source: target }] }",false),
                 List.of(choice("orders")));
