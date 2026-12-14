@@ -34,7 +34,8 @@ import java.util.Objects;
 public final class PassthroughProcessor extends AbstractProcessor implements DynamicMetricsProvider {
 
     private final LevelBounds bounds;
-    private volatile NodeFlowObservation observation;
+    private final java.util.concurrent.atomic.AtomicReference<NodeFlowObservation> observation =
+            new java.util.concurrent.atomic.AtomicReference<>();
 
     public PassthroughProcessor() {
         this(null);
@@ -102,24 +103,24 @@ public final class PassthroughProcessor extends AbstractProcessor implements Dyn
 
     @Override
     protected void init(Processor.Context context) {
-        observation = NodeFlowObservation.forMerge(context);
+        observation.set(NodeFlowObservation.forMerge(context));
     }
 
     @Override
     public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
-        NodeFlowObservation measured = observation;
+        NodeFlowObservation measured = observation.get();
         if (measured != null) measured.collect(descriptor, context);
     }
 
     @Override
     public void close() {
-        if (observation != null) observation.stop();
+        if (observation.get() != null) observation.get().stop();
     }
 
     @Override
     protected boolean tryProcess(int ordinal, Object item) {
         boolean accepted = tryEmit(item);
-        if (observation != null && item instanceof Envelope row) observation.offered(row, accepted);
+        if (observation.get() != null && item instanceof Envelope row) observation.get().offered(row, accepted);
         return accepted;
     }
 

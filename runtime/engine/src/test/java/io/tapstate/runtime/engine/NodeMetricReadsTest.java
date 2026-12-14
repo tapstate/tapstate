@@ -62,6 +62,42 @@ class NodeMetricReadsTest {
                 });
     }
 
+    @Test
+    void distinguishesRecordCountsFromWorkAndRejectsPartialWaitSamples() {
+        var expected = Map.of(
+                NodeMetricReads.Mode.ACK, new PipelineNodeMetrics.Counts(8L, 5L, null, 5L, 1L),
+                NodeMetricReads.Mode.WORK, new PipelineNodeMetrics.Counts(8L, 6L, 5L, null, null),
+                NodeMetricReads.Mode.NEST, new PipelineNodeMetrics.Counts(null, null, 5L, null, null),
+                NodeMetricReads.Mode.SOURCE, new PipelineNodeMetrics.Counts(null, 5L, 5L, null, null),
+                NodeMetricReads.Mode.MERGE, new PipelineNodeMetrics.Counts(null, 5L, 5L, null, null));
+        Instant started = Instant.ofEpochMilli(70_000);
+        expected.forEach((mode, counts) -> {
+            var facts = new LinkedHashMap<String, List<Measurement>>();
+            for (var part : NodeMetricReads.Part.values()) {
+                if (part == NodeMetricReads.Part.COVERED_TO) continue;
+                long value = switch (part) {
+                    case COVERED_FROM -> 60_000;
+                    case INPUTS -> 8;
+                    case SUCCESS_INPUTS -> 6;
+                    case OUTPUTS -> 5;
+                    case FAILED, FAILURE_NANOS -> 0;
+                    default -> 1;
+                };
+                facts.put(part.metric, List.of(point(part, value, 120_010, "node", EXECUTION.executionId(), "p", mode)));
+            }
+            assertThat(NodeMetricReads.completed(JobMetrics.of(facts), EXECUTION, started))
+                    .as(mode.name()).singleElement().satisfies(minute -> {
+                        assertThat(minute.counts()).isEqualTo(counts);
+                        assertThat(minute.coveredFrom()).isEqualTo(started);
+                        assertThat(minute.timings()).hasSize(mode == NodeMetricReads.Mode.MERGE ? 1 : 3);
+                        assertThat(minute.timings().getLast().metric()).isEqualTo(mode == NodeMetricReads.Mode.ACK
+                                ? PipelineNodeMetrics.Metric.QUEUE : PipelineNodeMetrics.Metric.BACKPRESSURE);
+                    });
+            facts.remove(NodeMetricReads.Part.WAIT_NANOS.metric);
+            assertThat(NodeMetricReads.completed(JobMetrics.of(facts), EXECUTION, started)).isEmpty();
+        });
+    }
+
     private static Measurement histogram(String name, String index, long value, long timestamp, String node) {
         var tags = new LinkedHashMap<>(Map.of(MetricTags.JOB, Util.idToString(EXECUTION.jobId()),
                 MetricTags.EXECUTION, Util.idToString(EXECUTION.executionId()),
@@ -73,10 +109,15 @@ class NodeMetricReadsTest {
 
     private static Measurement point(NodeMetricReads.Part part, long value, long timestamp, String node,
             long attempt, String processor) {
+        return point(part, value, timestamp, node, attempt, processor, NodeMetricReads.Mode.EVENT);
+    }
+
+    private static Measurement point(NodeMetricReads.Part part, long value, long timestamp, String node,
+            long attempt, String processor, NodeMetricReads.Mode mode) {
         return Measurement.of(part.metric, value, timestamp,
                 Map.of(MetricTags.JOB, Util.idToString(EXECUTION.jobId()), MetricTags.EXECUTION, Util.idToString(attempt),
                         MetricTags.MEMBER, "member", MetricTags.VERTEX, "vertex", MetricTags.PROCESSOR, processor,
                         NodeMetricReads.NODE, node, NodeMetricReads.START, "60000",
-                        NodeMetricReads.MODE, NodeMetricReads.Mode.EVENT.name()));
+                        NodeMetricReads.MODE, mode.name()));
     }
 }

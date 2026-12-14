@@ -25,7 +25,7 @@ final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedR
     private record Evaluation(PreparedTransformRows output, boolean moves) {}
     private transient ArrayDeque<Pending> prepared;
     private transient StageTimer timer;
-    private transient volatile NodeMinuteTimer[] minuteTiming;
+    private transient volatile java.util.concurrent.atomic.AtomicReferenceArray<NodeMinuteTimer> minuteTiming;
 
     SerialTransformPreflight(List<SourcePreflightStart.SerialPort> stages,
             SourcePreflightStart.Prepared downstream) {
@@ -51,10 +51,10 @@ final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedR
         if (ports == null) {
             timer = StageTimer.onProcessor(Stage.TRANSFORM);
             ports = new ArrayList<>(stages.size());
-            var measured = new NodeMinuteTimer[stages.size()];
+            var measured = new java.util.concurrent.atomic.AtomicReferenceArray<NodeMinuteTimer>(stages.size());
             for (int index = 0; index < stages.size(); index++) {
                 if (stages.get(index).node() != null) {
-                    measured[index] = new NodeMinuteTimer(System::currentTimeMillis, System::nanoTime);
+                    measured.set(index, new NodeMinuteTimer(System::currentTimeMillis, System::nanoTime));
                 }
             }
             minuteTiming = measured;
@@ -75,7 +75,7 @@ final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedR
         long started = timer.begin();
         List<Envelope> results;
         try {
-            results = NodeMinuteTimer.transform(minuteTiming[stage], ports.get(stage), row);
+            results = NodeMinuteTimer.transform(minuteTiming.get(stage), ports.get(stage), row);
         } finally {
             timer.end(started);
         }
@@ -105,8 +105,8 @@ final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedR
     public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
         var measured = minuteTiming;
         if (measured == null) return;
-        for (int index = 0; index < measured.length; index++) {
-            if (measured[index] != null) measured[index].collect(stages.get(index).node(), descriptor, context);
+        for (int index = 0; index < measured.length(); index++) {
+            if (measured.get(index) != null) measured.get(index).collect(stages.get(index).node(), descriptor, context);
         }
     }
 
@@ -120,8 +120,9 @@ final class SerialTransformPreflight implements SourceKeyMovePreflight.PreparedR
     public void close() {
         var measured = minuteTiming;
         if (measured != null) {
-            for (NodeMinuteTimer timer : measured) {
-                if (timer != null) timer.stop();
+            for (int index = 0; index < measured.length(); index++) {
+                var measuredTimer = measured.get(index);
+                if (measuredTimer != null) measuredTimer.stop();
             }
         }
         if (prepared != null) prepared.clear();

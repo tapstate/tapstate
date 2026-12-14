@@ -659,6 +659,13 @@ public final class PipelineDagBuilder {
         return new SelectedPaths(inputs, bySink, replaced);
     }
 
+    private static PipelineNodeMetrics.NodeKind nodeKind(TransformBody body) {
+        if (body instanceof TransformBody.Nest) return PipelineNodeMetrics.NodeKind.NEST;
+        if (body instanceof TransformBody.Join) return PipelineNodeMetrics.NodeKind.JOIN;
+        if (body instanceof TransformBody.Union) return PipelineNodeMetrics.NodeKind.MERGE;
+        return PipelineNodeMetrics.NodeKind.TRANSFORM;
+    }
+
     private static void rememberMetricsGraph(PipelineResource pipeline, DagBindings bindings, List<SinkNode> sinks,
             Map<String, String> sourceNodes, NodeVertices drawn) {
         Map<String, PipelineNodeMetrics.NodeKind> nodes = new LinkedHashMap<>();
@@ -666,12 +673,7 @@ public final class PipelineDagBuilder {
         sourceNodes.values().forEach(id -> nodes.put(id, PipelineNodeMetrics.NodeKind.SOURCE));
         if (pipeline.transforms() != null) for (Step step : pipeline.transforms()) {
             if (!(step instanceof Step.Inline inline)) return;
-            var kind = switch (inline.body()) {
-                case TransformBody.Nest ignored -> PipelineNodeMetrics.NodeKind.NEST;
-                case TransformBody.Join ignored -> PipelineNodeMetrics.NodeKind.JOIN;
-                case TransformBody.Union ignored -> PipelineNodeMetrics.NodeKind.MERGE;
-                default -> PipelineNodeMetrics.NodeKind.TRANSFORM;
-            };
+            var kind = nodeKind(inline.body());
             if (nodes.put(step.id(), kind) != null) return;
             upstream.put(step.id(), step.from() instanceof FromClause.Aliases
                     ? nestUpstream(step.from(), bindings) : resolveClause(step.from(), bindings));

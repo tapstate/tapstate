@@ -50,7 +50,8 @@ public final class TransformProcessor extends AbstractProcessor implements Stage
     private final TransformPort port;
     private final LevelBounds bounds;
     private final String logicalNode;
-    private volatile NodeMinuteTimer minuteTiming;
+    private final java.util.concurrent.atomic.AtomicReference<NodeMinuteTimer> minuteTiming =
+            new java.util.concurrent.atomic.AtomicReference<>();
     // Times each row through the port, which is this stage's unit of work. Counts for nobody until init
     // says whether there is a job to report into.
     private StageTimer timer = StageTimer.none(Stage.TRANSFORM);
@@ -86,7 +87,7 @@ public final class TransformProcessor extends AbstractProcessor implements Stage
             // the outbox's pace, which is the substrate's time and not this stage's.
             long started = timer.begin();
             try {
-                return outputs(NodeMinuteTimer.transform(minuteTiming, port, event), event);
+                return outputs(NodeMinuteTimer.transform(minuteTiming.get(), port, event), event);
             } finally {
                 timer.end(started);
             }
@@ -113,7 +114,7 @@ public final class TransformProcessor extends AbstractProcessor implements Stage
         this.timer = StageTimer.of(stage(), context);
         SelectedFilterBranches.initializeMetrics(port, context);
         if (logicalNode != null && context.hazelcastInstance() != null) {
-            minuteTiming = new NodeMinuteTimer(System::currentTimeMillis, System::nanoTime);
+            minuteTiming.set(new NodeMinuteTimer(System::currentTimeMillis, System::nanoTime));
         }
         this.pipelineId = context.jobConfig().getName();
         this.failureRegistry = JobFailureRegistry.forProcessor(context.hazelcastInstance(), context);
@@ -121,14 +122,14 @@ public final class TransformProcessor extends AbstractProcessor implements Stage
 
     @Override
     public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
-        NodeMinuteTimer measured = minuteTiming;
+        NodeMinuteTimer measured = minuteTiming.get();
         if (measured != null) measured.collect(logicalNode, descriptor, context);
         SelectedFilterBranches.collectMetrics(port, descriptor, context);
     }
 
     @Override
     public void close() {
-        if (minuteTiming != null) minuteTiming.stop();
+        if (minuteTiming.get() != null) minuteTiming.get().stop();
         port.close();
     }
 

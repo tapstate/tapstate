@@ -58,7 +58,8 @@ import java.util.function.Function;
  */
 public final class AssemblerProcessor extends AbstractProcessor implements Staged, DynamicMetricsProvider {
     private String logicalNode;
-    private volatile NodeFlowObservation observation;
+    private final java.util.concurrent.atomic.AtomicReference<NodeFlowObservation> observation =
+            new java.util.concurrent.atomic.AtomicReference<>();
 
     AssemblerProcessor withLogicalNode(String node) {
         logicalNode = vertex.pathId().isEmpty() ? node : null;
@@ -653,13 +654,13 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         this.failures = NestFailureRecording.of(context);
         this.timer = StageTimer.of(stage(), context);
         this.logger = context.logger();
-        this.observation = NodeFlowObservation.forNest(context, logicalNode);
+        observation.set(NodeFlowObservation.forNest(context, logicalNode));
         for (var stage : outputStages) stage.init(context);
     }
 
     @Override
     public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
-        NodeFlowObservation measured = observation;
+        NodeFlowObservation measured = observation.get();
         if (measured != null) measured.collect(descriptor, context);
         for (var stage : outputStages) stage.collect(descriptor, context);
     }
@@ -676,7 +677,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     private final class MeasuredOutputStage implements TransformPort {
         private final String node;
         private final TransformPort port;
-        private volatile NodeFlowObservation observation;
+        private final java.util.concurrent.atomic.AtomicReference<NodeFlowObservation> observation =
+            new java.util.concurrent.atomic.AtomicReference<>();
 
         MeasuredOutputStage(String node, TransformPort port) {
             this.node = node;
@@ -684,12 +686,12 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
 
         void init(Processor.Context context) {
-            observation = NodeFlowObservation.forTransform(context, node);
+            observation.set(NodeFlowObservation.forTransform(context, node));
         }
 
         @Override
         public List<Envelope> transform(Envelope row) {
-            var measured = observation;
+            var measured = observation.get();
             if (measured == null || row.op() == Op.DDL) return port.transform(row);
             long started = System.nanoTime();
             List<Envelope> result = null;
@@ -704,19 +706,19 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
 
         void collect(MetricDescriptor descriptor, MetricsCollectionContext context) {
-            var measured = observation;
+            var measured = observation.get();
             if (measured != null) measured.collect(descriptor, context);
         }
 
         @Override
         public void close() {
-            if (observation != null) observation.stop();
+            if (observation.get() != null) observation.get().stop();
             port.close();
         }
     }
 
     @Override public void close() {
-        if (observation != null) observation.stop();
+        if (observation.get() != null) observation.get().stop();
         outputStages.forEach(TransformPort::close);
     }
 
@@ -2010,7 +2012,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private void settle(Map<Object, Touched> touched, boolean allowMissingReferences, boolean allowMissingObjects,
             Map<String, Map<Object, Map<String, Object>>> snapshots, boolean batchLeaf, RootWrites writes) {
-        if (observation == null || touched.isEmpty()) {
+        if (observation.get() == null || touched.isEmpty()) {
             settleRoots(touched, allowMissingReferences, allowMissingObjects, snapshots, batchLeaf, writes);
             return;
         }
@@ -2027,7 +2029,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private void recordAssembly(long started, long priorOutputStages, boolean succeeded) {
         // Fused transforms publish their own durations, so exclude their work from the assembly time.
-        observation.recordWork(System.nanoTime() - started - (outputStageNanos - priorOutputStages), succeeded, 0);
+        observation.get().recordWork(System.nanoTime() - started - (outputStageNanos - priorOutputStages), succeeded, 0);
     }
 
     private void settleRoots(Map<Object, Touched> touched, boolean allowMissingReferences, boolean allowMissingObjects,
@@ -2411,7 +2413,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                     } else if (!isOwedAHandOver(entry.getKey()) && !waiting.contains(entry.getKey())) {
                         // Neither an owed subtree nor a known missing reference is released on a clock.
                         // Skipping known waits before reading also prevents repeated cold misses on idle turns.
-                        if (!measured && observation != null) {
+                        if (!measured && observation.get() != null) {
                             started = System.nanoTime();
                             measured = true;
                         }
@@ -2698,7 +2700,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         while (!outgoing.isEmpty()) {
             Object next = outgoing.peek();
             boolean accepted = tryEmit(next);
-            if (observation != null && next instanceof Envelope row) observation.offered(row, accepted);
+            if (observation.get() != null && next instanceof Envelope row) observation.get().offered(row, accepted);
             if (!accepted) break;
             if (vertex.pathId().isEmpty() && next instanceof Envelope document && document.op() == io.tapstate.core.event.Op.INSERT) {
                 rendered++;

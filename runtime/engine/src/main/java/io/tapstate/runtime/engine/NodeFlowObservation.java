@@ -69,7 +69,7 @@ public final class NodeFlowObservation {
 
     private static PipelineNodeMetrics.Definition definitionOf(Processor.Context context) {
         var config = context.jobConfig();
-        return config != null && config.getArgument(Engine.NODE_METRICS_DEFINITION)
+        return config.getArgument(Engine.NODE_METRICS_DEFINITION)
                 instanceof PipelineNodeMetrics.Definition definition ? definition : null;
     }
 

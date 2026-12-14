@@ -222,7 +222,18 @@ final class NodeMinuteTimer {
         }
     }
 
-    record BucketReading(long[] success, long[] failure) { }
+    static final class BucketReading {
+        private final long[] success;
+        private final long[] failure;
+
+        BucketReading(long[] success, long[] failure) {
+            this.success = success;
+            this.failure = failure;
+        }
+
+        long[] success() { return success; }
+        long[] failure() { return failure; }
+    }
 
     private static final class Slot {
         private final StampedLock version = new StampedLock();

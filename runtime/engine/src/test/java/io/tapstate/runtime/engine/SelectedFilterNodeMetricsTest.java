@@ -69,8 +69,8 @@ class SelectedFilterNodeMetricsTest {
         var port = path().factory("sink", SelectedFilterNodeMetricsTest::bind, targets()).get();
         var processor = new TransformProcessor(port);
         processor.init(new TestOutbox(128), context());
-        assertThatThrownBy(() -> processor.process(0,
-                new TestInbox(List.of(Envelope.insert(3, "orders", Map.of("id", 3, "explode", true), null)))))
+        var inbox = new TestInbox(List.of(Envelope.insert(3, "orders", Map.of("id", 3, "explode", true), null)));
+        assertThatThrownBy(() -> processor.process(0, inbox))
                 .isInstanceOf(IllegalStateException.class).hasMessage("visibility failure");
         close(processor);
         var facts = new Collected();
@@ -82,6 +82,44 @@ class SelectedFilterNodeMetricsTest {
         assertThat(facts.value("visible", NodeMetricReads.Part.FAILURE_NANOS.metric)).isPositive();
         assertThat(facts.value("after", NodeMetricReads.Part.INPUTS.metric)).isZero();
         assertThat(facts.value("merge", NodeMetricReads.Part.OUTPUTS.metric)).isZero();
+    }
+
+    @Test
+    void legacyRowsCountEveryStageButDoNotRunAfterAnEmptyOutput() throws Exception {
+        var port = path().factory("sink", SelectedFilterNodeMetricsTest::bind, Map.of()).get();
+        var processor = new TransformProcessor(port);
+        var outbox = new TestOutbox(128);
+        processor.init(outbox, context());
+        var visible = Envelope.insert(1, "orders", Map.of("id", 1, "visible", true), null);
+        var hidden = Envelope.insert(2, "orders", Map.of("id", 2, "visible", false), null);
+        processor.process(0, new TestInbox(List.of(visible, hidden)));
+        close(processor);
+        var facts = new Collected();
+        processor.provideDynamicMetrics(descriptor(), facts);
+        assertThat(outbox.<Envelope>queue(0)).containsExactly(visible);
+        assertThat(facts.value("before", NodeMetricReads.Part.SUCCESS_INPUTS.metric)).isEqualTo(2);
+        assertThat(facts.value("visible", NodeMetricReads.Part.OUTPUTS.metric)).isOne();
+        assertThat(facts.value("after", NodeMetricReads.Part.SUCCESS_INPUTS.metric)).isOne();
+        assertThat(facts.value("merge", NodeMetricReads.Part.OUTPUTS.metric)).isOne();
+    }
+
+    @Test
+    void aNullLegacyTransformOutputRecordsFailureAndPreservesTheInvariantError() throws Exception {
+        var port = path().factory("sink", step -> () -> {
+            if (step.id().equals("visible")) return bind(step).get();
+            return row -> null;
+        }, Map.of()).get();
+        var processor = new TransformProcessor(port);
+        processor.init(new TestOutbox(128), context());
+        var inbox = new TestInbox(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)));
+        assertThatThrownBy(() -> processor.process(0, inbox)).isInstanceOf(NullPointerException.class)
+                .hasMessage("transform output");
+        close(processor);
+        var facts = new Collected();
+        processor.provideDynamicMetrics(descriptor(), facts);
+        assertThat(facts.value("before", NodeMetricReads.Part.FAILED.metric)).isOne();
+        assertThat(facts.value("before", NodeMetricReads.Part.OUTPUTS.metric)).isZero();
+        assertThat(facts.value("visible", NodeMetricReads.Part.INPUTS.metric)).isZero();
     }
 
     private static SelectedFilterBranches.Path path() {
@@ -119,8 +157,11 @@ class SelectedFilterNodeMetricsTest {
     }
 
     private static void close(TransformProcessor processor) throws InterruptedException {
-        Thread.sleep(2);
-        if (Math.floorMod(System.currentTimeMillis(), 60_000) == 0) Thread.sleep(2);
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(1);
+        while (Math.floorMod(System.currentTimeMillis(), 60_000) == 0) {
+            if (System.nanoTime() >= deadline) throw new AssertionError("minute boundary did not advance");
+            Thread.onSpinWait();
+        }
         processor.close();
     }
 

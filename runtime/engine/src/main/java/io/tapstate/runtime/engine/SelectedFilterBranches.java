@@ -23,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -54,7 +55,7 @@ final class SelectedFilterBranches {
             var factories = orderedNodes.stream().map(node -> {
                 var step = byNode.get(node);
                 return step == null
-                        ? new Stage(node, () -> event -> List.of(event), false, false, true, measuredNodes.contains(node))
+                        ? new Stage(node, () -> List::of, false, false, true, measuredNodes.contains(node))
                         : new Stage(node, bind.apply(step), step.body() instanceof TransformBody.Filter,
                                 step.body() instanceof TransformBody.MapProjection map && map.softDelete() != null,
                                 false, measuredNodes.contains(node));
@@ -187,16 +188,16 @@ final class SelectedFilterBranches {
         private final Map<String, SinkTarget> targets;
         private final List<Stage> stages;
         private final List<TransformPort> ports = new ArrayList<>();
-        private volatile NodeFlowObservation[] observations;
+        private volatile java.util.concurrent.atomic.AtomicReferenceArray<NodeFlowObservation> observations;
 
         private void initializeMetrics(Processor.Context context) {
-            var measured = new NodeFlowObservation[stages.size()];
+            var measured = new java.util.concurrent.atomic.AtomicReferenceArray<NodeFlowObservation>(stages.size());
             for (int index = 0; index < stages.size(); index++) {
                 var stage = stages.get(index);
                 if (stage.measured()) {
-                    measured[index] = stage.merge()
+                    measured.set(index, stage.merge()
                             ? NodeFlowObservation.forMerge(context, stage.node())
-                            : NodeFlowObservation.forTransform(context, stage.node());
+                            : NodeFlowObservation.forTransform(context, stage.node()));
                 }
             }
             observations = measured;
@@ -279,7 +280,7 @@ final class SelectedFilterBranches {
 
         private NodeFlowObservation observation(int index) {
             var measured = observations;
-            return measured == null ? null : measured[index];
+            return measured == null ? null : measured.get(index);
         }
 
         private List<Envelope> legacy(Envelope row) {
@@ -292,7 +293,7 @@ final class SelectedFilterBranches {
                 long started = observation == null ? 0 : System.nanoTime();
                 List<Envelope> output = null;
                 try {
-                    output = ports.get(index).transform(row);
+                    output = Objects.requireNonNull(ports.get(index).transform(row), "transform output");
                 } finally {
                     if (observation != null) {
                         observation.recordTransform(started, System.nanoTime(), output != null,
@@ -309,7 +310,8 @@ final class SelectedFilterBranches {
         public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
             var measured = observations;
             if (measured == null) return;
-            for (var observation : measured) {
+            for (int index = 0; index < measured.length(); index++) {
+                var observation = measured.get(index);
                 if (observation != null) observation.collect(descriptor, context);
             }
         }
@@ -317,7 +319,8 @@ final class SelectedFilterBranches {
         @Override public void close() {
             var measured = observations;
             if (measured != null) {
-                for (var observation : measured) {
+                for (int index = 0; index < measured.length(); index++) {
+                    var observation = measured.get(index);
                     if (observation != null) observation.stop();
                 }
             }

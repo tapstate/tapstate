@@ -103,7 +103,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     @Override
     public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
         if (preflight instanceof DynamicMetricsProvider provider) provider.provideDynamicMetrics(descriptor, context);
-        timer.collectSource(descriptor, context);
+        publishedTimer.get().collectSource(descriptor, context);
     }
 
     private int admittedRows;
@@ -176,7 +176,10 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     }
 
     // Times each read of the ring that produced something, which is this stage's unit of work.
-    private volatile StageTimer timer = StageTimer.none(Stage.SOURCE);
+    private StageTimer timer = StageTimer.none(Stage.SOURCE);
+    // Publish once to the metrics thread while keeping reads on the processor thread local.
+    private final java.util.concurrent.atomic.AtomicReference<StageTimer> publishedTimer =
+            new java.util.concurrent.atomic.AtomicReference<>(timer);
     private SourceArrivals arrivals = SourceArrivals.of(null);
     private java.util.function.Consumer<Throwable> failures;
 
@@ -209,6 +212,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
 
     private void initialize(Context context) {
         this.timer = StageTimer.of(stage(), context).withSourceObservation(context);
+        publishedTimer.set(timer);
         this.arrivals = SourceArrivals.of(context);
         // Take what the capture side has already buffered for this ring before opening the ring reader, so
         // the source emits every snapshot row (op r, no source position) ahead of the first cdc change -- the

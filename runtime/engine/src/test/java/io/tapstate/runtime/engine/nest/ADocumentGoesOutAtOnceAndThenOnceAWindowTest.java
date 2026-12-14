@@ -226,7 +226,11 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         clock.advance(WINDOW + 1);
         assertThat(idle(processor)).singleElement().satisfies(row -> assertThat(row.op()).isEqualTo(Op.DELETE));
 
-        Thread.sleep(2);
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(1);
+        while (Math.floorMod(System.currentTimeMillis(), 60_000) == 0) {
+            if (System.nanoTime() >= deadline) throw new AssertionError("minute boundary did not advance");
+            Thread.onSpinWait();
+        }
         processor.close();
         var readings = new NodeReadings();
         processor.provideDynamicMetrics(metricDescriptor(), readings);

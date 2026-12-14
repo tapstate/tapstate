@@ -467,7 +467,8 @@ public final class ObservationPublisher {
     private final Function<String, SnapshotReading> runSnapshots;
     private final Function<String, InitialLoad> initialLoads;
     private final java.util.function.BiFunction<String, Instant, CaptureMeasurements> captureMeasurements;
-    private volatile Function<String, CheckpointJobReadings> checkpointJobReadings;
+    private final AtomicReference<Function<String, CheckpointJobReadings>> checkpointJobReadings =
+            new AtomicReference<>();
     private final AtomicReference<Function<String, Map<String, Long>>> aggregateReadings =
             new AtomicReference<>(id -> Map.of());
     private final Function<String, Map<String, Long>> frontierGaps;
@@ -911,7 +912,7 @@ public final class ObservationPublisher {
     }
 
     public ObservationPublisher withCheckpointJobReadings(Function<String, CheckpointJobReadings> readings) {
-        checkpointJobReadings = Objects.requireNonNull(readings, "readings");
+        checkpointJobReadings.set(Objects.requireNonNull(readings, "readings"));
         return this;
     }
 
@@ -1103,7 +1104,7 @@ public final class ObservationPublisher {
                 // Share each measurement between the observation and its alert watches. A second read
                 // could describe a different pass, especially while a failed execution is being released.
                 readings = nestStateReadings.apply(pipelineId);
-                var source = checkpointJobReadings;
+                var source = checkpointJobReadings.get();
                 var operators = actual == PipelineState.RUNNING && source != null ? source.apply(pipelineId) : null;
                 gaps = operators == null ? frontierGaps.apply(pipelineId) : operators.gaps();
                 pinned = operators == null ? frontierStalls.apply(pipelineId) : operators.stalls();

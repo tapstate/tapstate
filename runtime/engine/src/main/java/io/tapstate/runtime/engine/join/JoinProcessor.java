@@ -90,7 +90,8 @@ public final class JoinProcessor extends AbstractProcessor implements Staged, Dy
 
     /** How many arrivals before the next settlement marker have already been taken into the state. */
     private int taken;
-    private volatile NodeFlowObservation observation;
+    private final java.util.concurrent.atomic.AtomicReference<NodeFlowObservation> observation =
+            new java.util.concurrent.atomic.AtomicReference<>();
     private int observedBatchRows;
     private long observedBatchNanos;
     private final Map<String, ChainPosition> takenPositions = new LinkedHashMap<>();
@@ -109,12 +110,12 @@ public final class JoinProcessor extends AbstractProcessor implements Staged, Dy
     @Override
     protected void init(Processor.Context context) {
         this.timer = StageTimer.of(stage(), context);
-        this.observation = NodeFlowObservation.forJoin(context);
+        observation.set(NodeFlowObservation.forJoin(context));
     }
 
     @Override
     public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
-        NodeFlowObservation measured = observation;
+        NodeFlowObservation measured = observation.get();
         if (measured != null) measured.collect(descriptor, context);
     }
 
@@ -155,7 +156,7 @@ public final class JoinProcessor extends AbstractProcessor implements Staged, Dy
                             ? new SourceChange(source, (Envelope) owned.f1(), (String) owned.f0())
                             : new SourceChange(source, (Envelope) item);
                     changes.add(change);
-                    if (observation != null && change.event().op() != Op.DDL) businessRows++;
+                    if (observation.get() != null && change.event().op() != Op.DDL) businessRows++;
                     SettledPositions.fold(takenPositions, change.event().positions());
                 }
                 absorb(changes, businessRows);
@@ -179,7 +180,7 @@ public final class JoinProcessor extends AbstractProcessor implements Staged, Dy
 
     @Override
     public void close() {
-        if (observation != null) observation.stop();
+        if (observation.get() != null) observation.get().stop();
     }
 
     private void absorb(List<SourceChange> changes, int businessRows) {
@@ -189,41 +190,41 @@ public final class JoinProcessor extends AbstractProcessor implements Staged, Dy
         }
         long started = System.nanoTime();
         observedBatchRows = businessRows;
+        boolean succeeded = false;
         try {
             driver.absorb(changes);
-            observedBatchNanos = System.nanoTime() - started;
-        } catch (RuntimeException | Error failure) {
-            finishWork(started, false);
-            throw failure;
+            succeeded = true;
+        } finally {
+            if (succeeded) observedBatchNanos = System.nanoTime() - started;
+            else finishWork(started, false);
         }
     }
 
     private boolean drainUpdates() {
-        if (observation == null) return driver.drainUpdates(this::tryEmit);
+        if (observation.get() == null) return driver.drainUpdates(this::tryEmit);
         if (observedBatchRows == 0) return driver.drainUpdates(this::emitObserved);
         long started = System.nanoTime();
+        boolean returned = false;
         try {
-            if (driver.drainUpdates(this::emitObserved)) {
-                finishWork(started, true);
-                return true;
-            }
-            observedBatchNanos += System.nanoTime() - started;
-            return false;
-        } catch (RuntimeException | Error failure) {
-            finishWork(started, false);
-            throw failure;
+            boolean complete = driver.drainUpdates(this::emitObserved);
+            if (complete) finishWork(started, true);
+            else observedBatchNanos += System.nanoTime() - started;
+            returned = true;
+            return complete;
+        } finally {
+            if (!returned) finishWork(started, false);
         }
     }
 
     private void finishWork(long started, boolean succeeded) {
-        observation.recordWork(observedBatchNanos + System.nanoTime() - started, succeeded, observedBatchRows);
+        observation.get().recordWork(observedBatchNanos + System.nanoTime() - started, succeeded, observedBatchRows);
         observedBatchRows = 0;
         observedBatchNanos = 0;
     }
 
     private boolean emitObserved(JoinUpdate update) {
         boolean accepted = tryEmit(update);
-        observation.offered(update.event(), accepted);
+        observation.get().offered(update.event(), accepted);
         return accepted;
     }
 
