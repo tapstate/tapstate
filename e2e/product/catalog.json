@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "scenarios": [
+    {
+      "id": "pipeline.web-delivery",
+      "profiles": ["op", "cloud"],
+      "entry": "selenium",
+      "fixture": "mysql-orders-v1",
+      "prerequisites": ["verified-deployment", "isolated-target", "browser-session", "cdc-ready"],
+      "isolation": "exclusive-fixture"
+    },
+    {
+      "id": "pipeline.full-cdc",
+      "profiles": ["op", "cloud"],
+      "entry": "api",
+      "fixture": "mysql-orders-v1",
+      "prerequisites": ["verified-deployment", "isolated-target", "api-session", "cdc-ready"],
+      "isolation": "exclusive-fixture"
+    },
+    {
+      "id": "pipeline.target-protection",
+      "profiles": ["op"],
+      "entry": "selenium",
+      "fixture": "occupied-target-v1",
+      "prerequisites": ["verified-deployment", "isolated-target", "browser-session", "start-intent-reader"],
+      "isolation": "exclusive-fixture"
+    }
+  ]
+}

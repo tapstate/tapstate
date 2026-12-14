@@ -1,0 +1,87 @@
+# Packaged product end-to-end checks
+
+The catalog identifies tests against an installed product, including the entry
+point, fixture and prerequisites for each scenario. An instance is a scenario
+and a deployment profile. The first on-premises API runner exercises full load
+and change data capture using real MySQL writes and independent MongoDB reads.
+
+## Request and review a run
+
+The Actions entry freezes the requested product revision and the selected
+instances. Daily requests select both profiles. A manual request can select a
+profile and one or more comma-separated scenario IDs. A test-only request
+requires one profile and the logical ID of a registered deployment. The
+environment operator must check the actual installed version before calling the
+runner. A full request represents artifact preparation, deployment and testing.
+
+A frozen request or an Actions job success confirms planning only. The report
+lists each selected instance. Treat unavailable artifacts, missing observations
+and assertion failures as separate outcomes. A deployment failure for one
+profile leaves the other profile's receipts intact.
+
+Run the contract checks locally from the repository root:
+
+```sh
+python3 -B -m unittest discover -s e2e/product
+```
+
+## Run the on-premises full-load and CDC case
+
+Use an isolated registered installation with two qualified fixture clients:
+one writes and reads its own MySQL table, and one reads the external MongoDB
+database through its own connection. Use a MongoDB replica set for the first
+on-premises full-load and CDC fixture. The installed product must be able to
+access both target and source and have the corresponding connectors. Run with an
+executor-specific virtual environment that installs `requirements-fixtures.txt`.
+The operator verifies the deployed image and assigns a new resource namespace.
+
+```sh
+python3 -B e2e/product/full_cdc.py \
+  --profile "$E2E_PROFILE" \
+  --lease-context "$E2E_LEASE" \
+  --evidence "$E2E_JOURNAL"
+```
+
+The protected profile is a file owned by the executor with mode `0600`. It
+contains `api_url`, `username`, `password`, `mysql_control`, `mysql_fixture`,
+`mongo_control_uri`, and `mongo_observer_uri`. The MySQL configurations name the
+same database. The control settings use the connector's `username` field and
+the fixture uses the Python driver's `user` field. The observer and control
+MongoDB URIs designate the same target database.
+
+The protected lease context contains `instance_id` (`pipeline.full-cdc/op`),
+`request_key`, `plan_sha256`, `deployment_sha256` and a `namespace` matching
+`e2e_` followed by 16 to 32 lowercase hexadecimal characters. Reserve that
+namespace before execution. The runner uses it for two source records, one
+Pipeline, one source table and one destination collection. It creates a fresh
+mode `0600` journal for the attempt and refuses to reuse an existing journal.
+
+The fixture holds its lease throughout the process. If the process exits without
+a terminal observation, inspect the journal and the original resources before
+any replay. Use a new namespace and journal for a diagnostic rerun. Keep
+first-failure resources until the owner records a verified disposition and the
+authorized environment operator reads back their release. Keep raw logs,
+connection profiles, screenshot evidence and deployment access in that
+protected environment.
+
+`plan.py report` can reconcile allowlisted portable receipts for the exact
+plan. Only supply receipts from an authenticated executor with verified image
+and evidence identity. Authenticate the executor and check the deployment before passing receipts to
+the CLI. The CLI checks the receipt fields and their binding to the plan.
+
+## Add a scenario
+
+1. Identify the user promise and a concrete incorrect result the test detects.
+2. Assign a stable scenario ID. Set the applicable profiles, entry, fixture,
+   prerequisites and exclusive resource scope in the catalog. Reuse common
+   assertions across profiles whose product behavior matches.
+3. Add the deployed-product driver and the destination-side observation. Keep
+   setup and writes separate from read-only waits. Serialize dependent steps
+   within an instance and use a reserved namespace for concurrent instances.
+4. Run only the changed instance against a verified candidate. Exercise a
+   representative failure and check that the exact planned instance, result and
+   evidence are recoverable. Review changes to the planned instance set before
+   enabling the updated catalog on the daily trigger.
+5. Keep the original ID and test revision available for outstanding verification.
+   Record a replacement or retirement with the responsible maintainer when the
+   product promise changes.

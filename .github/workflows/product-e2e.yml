@@ -1,0 +1,175 @@
+name: Product E2E Plan
+run-name: Product E2E plan preview
+
+on:
+  schedule:
+    # 01:06 Asia/Shanghai on the following calendar day.
+    - cron: '6 17 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Preparation mode; target requires one profile and a registered environment ID
+        type: choice
+        options: [full, target]
+        default: full
+      version:
+        description: Product Git branch, tag, or full commit; resolved once to a commit
+        type: string
+        default: main
+      profiles:
+        description: Deployment profiles; target mode requires op or cloud
+        type: choice
+        options: [both, op, cloud]
+        default: both
+      scenarios:
+        description: Comma-separated scenario IDs; empty selects all applicable scenarios
+        type: string
+        default: ''
+      environment:
+        description: Registered logical environment ID; no URL or credential reference
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+# Each attempt retains its own artifacts. Business request identities remain stable.
+concurrency:
+  group: product-e2e-plan-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'tapstate/tapstate' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.default_branch == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Restore the original plan on a repeated Actions attempt
+        if: ${{ github.run_attempt != 1 }}
+        uses: actions/download-artifact@v4
+        with:
+          name: product-e2e-plan-${{ github.run_id }}-1
+          path: ${{ runner.temp }}
+
+      - name: Resolve the product commit and publish the required execution list
+        if: ${{ github.run_attempt == 1 }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import datetime
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import urllib.parse
+
+          event = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          daily = os.environ['GITHUB_EVENT_NAME'] == 'schedule'
+          inputs = {} if daily else event.get('inputs', {})
+          product_ref = inputs.get('version', 'main') or 'main'
+          mode = inputs.get('mode', 'full')
+          profiles = inputs.get('profiles', 'both')
+          scenarios = inputs.get('scenarios', '')
+          environment = inputs.get('environment', '')
+          if (not isinstance(product_ref, str) or
+                  not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,127}', product_ref) or
+                  '..' in product_ref or '//' in product_ref):
+              raise SystemExit('Invalid product reference.')
+          if mode not in ('full', 'target') or profiles not in ('both', 'op', 'cloud'):
+              raise SystemExit('Invalid preparation mode or profile selection.')
+          if not isinstance(environment, str) or (environment and not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,47}', environment)):
+              raise SystemExit('Invalid logical environment ID.')
+          if mode == 'target' and (profiles == 'both' or not environment):
+              raise SystemExit('Target mode requires one profile and a logical environment ID.')
+          if not isinstance(scenarios, str) or len(scenarios) > 512:
+              raise SystemExit('Invalid scenario selection.')
+
+          repository = os.environ['GITHUB_REPOSITORY']
+          def read_api(path):
+              response = subprocess.run(['gh', 'api', path], text=True, capture_output=True)
+              if response.returncode:
+                  raise SystemExit('The required GitHub identity could not be read.')
+              try:
+                  return json.loads(response.stdout)
+              except ValueError:
+                  raise SystemExit('GitHub returned an invalid identity response.') from None
+
+          commit = (os.environ['GITHUB_SHA'] if daily else
+                    read_api(f'repos/{repository}/commits/{urllib.parse.quote(product_ref, safe="")}').get('sha', ''))
+          if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit):
+              raise SystemExit('The product reference did not resolve to a full commit.')
+          output = pathlib.Path(os.environ['RUNNER_TEMP']) / 'product-e2e-plan.json'
+          command = ['python3', '-B', 'e2e/product/plan.py', 'create',
+                     '--trigger', 'daily' if daily else 'manual',
+                     '--driver-sha', os.environ['GITHUB_SHA'], '--version', commit,
+                     '--profiles', profiles, '--scenarios', scenarios, '--mode', mode,
+                     '--environment', environment, '--output', str(output)]
+          if daily:
+              run = read_api(f'repos/{repository}/actions/runs/{os.environ["GITHUB_RUN_ID"]}')
+              if str(run.get('id')) != os.environ['GITHUB_RUN_ID'] or run.get('event') != 'schedule':
+                  raise SystemExit('The scheduled run identity could not be verified.')
+              local = datetime.datetime.fromisoformat(run['created_at'].replace('Z', '+00:00')).astimezone(
+                  datetime.timezone(datetime.timedelta(hours=8)))
+              due = local.replace(hour=1, minute=6, second=0, microsecond=0)
+              if local < due:
+                  due -= datetime.timedelta(days=1)
+              command += ['--day', due.date().isoformat()]
+          else:
+              command += ['--request-id', os.environ['GITHUB_RUN_ID']]
+          result = subprocess.run(command, text=True, capture_output=True)
+          if result.returncode:
+              raise SystemExit('The requested execution list was rejected by the planner.')
+          if not output.is_file():
+              raise SystemExit('The planner did not publish the required execution list.')
+          PY
+
+      - name: Retain the immutable plan for this Actions attempt
+        uses: actions/upload-artifact@v4
+        with:
+          name: product-e2e-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/product-e2e-plan.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Report the unexecuted plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B e2e/product/plan.py report \
+            --plan "$RUNNER_TEMP/product-e2e-plan.json" \
+            --output "$RUNNER_TEMP/product-e2e-report.json"
+          python3 -B - <<'PY'
+          import json
+          import os
+          import pathlib
+
+          report = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'product-e2e-report.json').read_text())
+          with pathlib.Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as summary:
+              summary.write('## Product E2E plan preview\n\n')
+              summary.write('No product tests or deployments ran. This workflow is not connected to an internal executor. ')
+              summary.write('Daily execution requires approved environments and verified executor receipts. ')
+              summary.write('Planned or blocked instances are not passed tests.\n\n```json\n')
+              summary.write(json.dumps(report, indent=2, ensure_ascii=True))
+              summary.write('\n```\n')
+          PY
+
+      - name: Retain the safe planning report
+        uses: actions/upload-artifact@v4
+        with:
+          name: product-e2e-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/product-e2e-report.json
+          if-no-files-found: error
+          retention-days: 90
