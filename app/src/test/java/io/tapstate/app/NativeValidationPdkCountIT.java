@@ -1513,24 +1513,8 @@ class NativeValidationPdkCountIT {
                       - {id: priced, type: map, from: input.items, fields: {price: $amount}}
                     serve: {from: [input.orders, priced], sync: [{id: out, source: dest, rename: {prefix: checked_}}]}
                     """);
-            var store = f.configuration.artifacts();
-            for (var resource : List.<Resource>of(input, pipeline))
-                assertThat(store.replace(resource.id(), CanonicalHash.of(store.get(resource.id()).orElseThrow()), resource))
-                        .isEqualTo(ArtifactMutation.REPLACED);
-            assertThat(store.create(dest)).isEqualTo(ArtifactMutation.CREATED);
-            var schemas = f.cache.schemas(f.scope, () -> {});
-            for (var resource : List.of(input, dest)) {
-                var discovered = new io.tapstate.adapters.pdk.PdkSchemaDiscoverer(provisioner).discoverWithArtifact(
-                        new ConnectionConfig(resource.id(), resource.connector(), resource.config()));
-                schemas.save(new DiscoveredSourceModel(resource.id(), resource.connector(), System.currentTimeMillis(), discovered.model()),
-                        new SchemaStore.Provenance(CanonicalHash.of(resource), artifact.contentHash()), discovered.validationModels());
-            }
             try (var permit = io.tapstate.adapters.mongostore.IsolatedValidationWrites.open(MONGO, f.suffix, f.configuration, f.cache)) {
-                var metadata = new NativeValidationMetadata(f.configuration, f.resources, provisioner, Clock.systemUTC(), () -> schemas);
-                f.startup = new NativeValidationStartup(org.mockito.Mockito.mock(io.tapstate.runtime.engine.Engine.class),
-                        org.mockito.Mockito.mock(ValidationPipelineInitials.class), f.configuration, f.cache, f.scope, () -> {}, metadata);
-                var service = new ValidationConfigurationService("cluster", f.tasks, new NativeValidationEvaluation(metadata),
-                        new ValidationScheduleCalculator(), new AuditGate(event -> {}, Clock.systemUTC()), Clock.systemUTC());
+                var service = configuration(f, input, dest, pipeline, artifact, provisioner);
                 var choices = new ArrayList<ValidationConfigurationService.Choice>();
                 var confirmations = new LinkedHashMap<String, ValidationConfigurationService.Confirmation>();
                 for (var table : List.of("orders", "items")) {
@@ -1568,6 +1552,93 @@ class NativeValidationPdkCountIT {
                             .append("command.sort._id", 1))).isPositive();
                 }
             }
+        }
+    }
+
+
+    private static ValidationConfigurationService configuration(NativeValidationOwnerReservationsIT.Fixture f,
+            SourceResource input, SourceResource dest, PipelineResource pipeline, ConnectorRef artifact,
+            ConnectorProvisioner provisioner) throws Exception {
+        var store = f.configuration.artifacts();
+        for (var resource : List.<Resource>of(input, pipeline))
+            assertThat(store.replace(resource.id(), CanonicalHash.of(store.get(resource.id()).orElseThrow()), resource))
+                    .isEqualTo(ArtifactMutation.REPLACED);
+        assertThat(store.create(dest)).isEqualTo(ArtifactMutation.CREATED);
+        var schemas = f.cache.schemas(f.scope, () -> {});
+        for (var resource : List.of(input, dest)) {
+            var discovered = new io.tapstate.adapters.pdk.PdkSchemaDiscoverer(provisioner).discoverWithArtifact(
+                    new ConnectionConfig(resource.id(), resource.connector(), resource.config()));
+            schemas.save(new DiscoveredSourceModel(resource.id(), resource.connector(), System.currentTimeMillis(), discovered.model()),
+                    new SchemaStore.Provenance(CanonicalHash.of(resource), artifact.contentHash()), discovered.validationModels());
+        }
+        var metadata = new NativeValidationMetadata(f.configuration, f.resources, provisioner, Clock.systemUTC(), () -> schemas);
+        f.startup = new NativeValidationStartup(org.mockito.Mockito.mock(io.tapstate.runtime.engine.Engine.class),
+                org.mockito.Mockito.mock(ValidationPipelineInitials.class), f.configuration, f.cache, f.scope, () -> {}, metadata);
+        return new ValidationConfigurationService("cluster", f.tasks, new NativeValidationEvaluation(metadata),
+                new ValidationScheduleCalculator(), new AuditGate(event -> {}, Clock.systemUTC()), Clock.systemUTC());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = ValidationMethod.class, names = {"COUNT", "UNIQUE_KEY"})
+    @Timeout(90)
+    void anUnavailablePreviousValueOnlyBlocksMethodsThatNeedIt(ValidationMethod method) throws Exception {
+        var artifact = artifact("mongodb");
+        ConnectorProvisioner provisioner = id -> artifact;
+        try (var f = new NativeValidationOwnerReservationsIT.Fixture();
+             var runs = new NativeValidationRuns(f.owners, f.resources, f.process, f.timers);
+             var processors = new ValidationProcessorRegistry(f.member, () -> {});
+             var permit = io.tapstate.adapters.mongostore.IsolatedValidationWrites.open(MONGO, f.suffix, f.configuration, f.cache)) {
+            var sourceDb = "previous_source_" + f.suffix;
+            var targetDb = "previous_target_" + f.suffix;
+            var input = new SourceResource("input", null, "mongodb",
+                    Map.of("uri", MONGO.getReplicaSetUrl(sourceDb), "isUri", true), SourceMode.SNAPSHOT,
+                    List.of(TableRef.literal("orders")), null, null);
+            var dest = new SourceResource("dest", null, "mongodb",
+                    Map.of("uri", MONGO.getReplicaSetUrl(targetDb), "isUri", true), null, null, null, null);
+            f.raw.getDatabase(sourceDb).getCollection("orders").insertOne(new Document("_id", 1L).append("oldId", 101L));
+            f.raw.getDatabase(targetDb).getCollection("orders").insertOne(new Document("_id", 2L).append("display", 101L));
+            var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: input
+                    transforms:
+                      - {id: priced, type: map, from: input.orders, fields: {display: '=before.oldId'}}
+                    serve: {from: priced, sync: [{id: out, source: dest, match_fields: [_id]}]}
+                    """);
+            var service = configuration(f, input, dest, pipeline, artifact, provisioner);
+            var choices = List.of(new ValidationConfigurationService.Choice("orders", "out", "input", "orders"));
+            var confirmations = Map.of("orders", new ValidationConfigurationService.Confirmation(UUID.randomUUID().toString(),
+                    List.of(new ValidationConfigurationService.Pair("_id", "_id"))));
+            var full = new ValidationConfigurationService.Input("flow", "task", f.task.generation().toString(), "1",
+                    "FULL_COLUMN", choices, confirmations);
+            var expected = new ValidationConfigurationService.Finding(ValidationError.FULL_HISTORY_INPUT_UNAVAILABLE.code(),
+                    Map.of("node", "priced", "field", "oldId"));
+            try (var evaluation = service.evaluate(full)) {
+                assertThat(evaluation.view().fingerprint()).isNull();
+                assertThat(evaluation.view().mappings().getFirst().findings()).containsExactly(expected);
+            }
+            var refused = service.save("operator", new ValidationConfigurationService.Save(full, "a".repeat(64),
+                    UUID.randomUUID().toString(), 10, null, false));
+            assertThat(refused.outcome()).isEqualTo("PRECHECK_REQUIRED");
+            assertThat(refused.finding()).isEqualTo(expected);
+            var authored = new ValidationConfigurationService.Input("flow", "task", f.task.generation().toString(), "1",
+                    method.name(), choices, method == ValidationMethod.COUNT ? Map.of() : confirmations);
+            String fingerprint;
+            try (var evaluation = service.evaluate(authored)) {
+                assertThat(evaluation.view().mappings().getFirst().readiness()).isEqualTo("AVAILABLE");
+                fingerprint = evaluation.view().fingerprint();
+            }
+            var command = new ValidationConfigurationService.Save(authored, fingerprint, UUID.randomUUID().toString(), 10, null, false);
+            assertThat(service.save("operator", command).outcome()).isEqualTo("APPLIED");
+            var comparison = f.tasks.read("flow", "task").orElseThrow().comparison();
+            var report = runSaved(f, runs, processors, provisioner, new ValidationRunSpec(comparison, ValidationMode.FULL, method));
+            assertThat(report.terminal()).as("failure: %s", report.failure()).isEqualTo(ValidationRunState.COMPLETED);
+            if (method == ValidationMethod.UNIQUE_KEY) assertThat(report.rootCount()).isEqualTo(2);
+            else assertThat(report.counts()).singleElement().satisfies(pair -> {
+                assertThat(pair.sourceCount()).isOne();
+                assertThat(pair.targetCount()).isOne();
+            });
         }
     }
 

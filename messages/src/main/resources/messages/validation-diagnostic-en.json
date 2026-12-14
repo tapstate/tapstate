@@ -114,5 +114,9 @@
   "TS0300029": {
     "message": "Node {node} cannot read the full contents of table {table}.",
     "solution": "Choose a connector that can read all records in this table, then check again."
+  },
+  "TS0300030": {
+    "message": "Node {node} needs the previous value of {field}. Full validation can read only the current row.",
+    "solution": "Use a current row field or choose a validation method that does not need the previous value."
   }
 }

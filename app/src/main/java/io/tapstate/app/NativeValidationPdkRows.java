@@ -67,7 +67,7 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
             int selected=index;var declared=declarations.get(index);requireStaticScope(saved,declared);
             var join=saved.join(declared.mapping().mappingId());
             var inspection=saved.mapping(declared.mapping().mappingId());
-            if (ValidationReplay.needed(inspection)) {
+            if (!programs.containsKey(declared.mapping().mappingId()) && ValidationReplay.needed(inspection)) {
                 var item=declared.mapping();
                 replays.put(item.mappingId(),new ValidationReplay(inspection,item.operator().source().physicalKey().stream()
                         .map(field->field.path().getFirst()).toList(),item.source().table(),this::require,ValidationOperatorProgram.jsonExpansions(item.operator())));

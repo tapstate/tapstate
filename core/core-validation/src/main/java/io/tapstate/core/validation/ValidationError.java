@@ -38,7 +38,8 @@ public enum ValidationError implements TapstateErrorCode {
     FULL_KEY_STREAM_UNAVAILABLE(ValidationErrorDefinitions.FULL_KEY_STREAM_UNAVAILABLE),
     FULL_RELATION_READ_INCOMPLETE(ValidationErrorDefinitions.FULL_RELATION_READ_INCOMPLETE),
     FULL_WRITE_DISABLED(ValidationErrorDefinitions.FULL_WRITE_DISABLED),
-    FULL_SCOPE_READ_UNAVAILABLE(ValidationErrorDefinitions.FULL_SCOPE_READ_UNAVAILABLE);
+    FULL_SCOPE_READ_UNAVAILABLE(ValidationErrorDefinitions.FULL_SCOPE_READ_UNAVAILABLE),
+    FULL_HISTORY_INPUT_UNAVAILABLE(ValidationErrorDefinitions.FULL_HISTORY_INPUT_UNAVAILABLE);
 
     private final ProductErrorDefinition definition;
 

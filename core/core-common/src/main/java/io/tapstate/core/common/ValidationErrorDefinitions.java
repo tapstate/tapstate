@@ -72,6 +72,9 @@ public final class ValidationErrorDefinitions {
     public static final ProductErrorDefinition FULL_SCOPE_READ_UNAVAILABLE =
             DEFINITIONS.define(29, Severity.ERROR, Set.of("node", "table"));
 
+    public static final ProductErrorDefinition FULL_HISTORY_INPUT_UNAVAILABLE =
+            DEFINITIONS.define(30, Severity.ERROR, Set.of("node", "field"));
+
     private ValidationErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

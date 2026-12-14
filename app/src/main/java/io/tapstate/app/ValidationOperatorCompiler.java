@@ -74,11 +74,13 @@ final class ValidationOperatorCompiler {
             if (linear && (inputs.size()!=2 || output.routes().size()!=1)) return null;
             var stepNode=ValidationSelectedDeclarations.singleOperator(output).orElse(null);
             var aggregate=stepNode!=null && stepNode.body() instanceof TransformBody.Aggregate group?group:null;
-            boolean replay=linear && ValidationReplay.needed(output);
+            var history = ValidationHistoryInput.inspect(output);
+            if (history != null && history.required(scope, draft, confirmations.get(draft.mappingId()))) return null;
+            boolean replay=linear && history == null && ValidationReplay.needed(output);
             if(output.sync()==null && replay)return null;
-            if (linear && aggregate==null && !replay && output.steps().values().stream().anyMatch(step -> !(step.body() instanceof TransformBody.MapProjection
+            if (linear && aggregate==null && !replay && history==null && output.steps().values().stream().anyMatch(step -> !(step.body() instanceof TransformBody.MapProjection
                     || step.body() instanceof TransformBody.Filter))) return null;
-            if (linear && aggregate==null && !replay) ValidationLinearRules.compile(output,ValidationOperatorProgram.LIMITS);
+            if (linear && aggregate==null && !replay && history==null) ValidationLinearRules.compile(output,ValidationOperatorProgram.LIMITS);
             var confirmed = confirmations.get(draft.mappingId());
             if (aggregate==null && !replay && !preservesIdentity(scope,output,draft,inputs.getFirst(),confirmed)) return null;
             List<String> physicalFields=null;

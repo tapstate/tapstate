@@ -108,6 +108,29 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void previousRowRequirementsAreBoundToTheActualExpressionAndWriteKey() {
+        for (var expression : List.of("before.price >= 10", "10 < before.price", "after.name == 'before.price'", "after.before == 10")) {
+            var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                    transforms: [{id: eligible, from: input.orders, type: filter, expr: "%s"}]
+                    serve: {from: eligible, sync: [{id: out, source: target}]}
+                    """.formatted(expression), false), List.of(choice("orders")));
+            var history = ValidationHistoryInput.inspect(selected.mapping("mapping_orders"));
+            if (expression.startsWith("after.")) assertThat(history).isNull();
+            else assertThat(history).isEqualTo(new ValidationHistoryInput("eligible", "price", null));
+        }
+        var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                transforms: [{id: priced, from: input.orders, type: map, fields: {id: '=before.oldId'}}]
+                serve: {from: priced, sync: [{id: out, source: target, match_fields: [id]}]}
+                """, false), List.of(choice("orders")));
+        var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        var history = ValidationHistoryInput.inspect(selected.mapping("mapping_orders"));
+        for (var method : io.tapstate.core.validation.ValidationMethod.values()) {
+            org.mockito.Mockito.when(scope.method()).thenReturn(method);
+            assertThat(history.required(scope, selected.operatorMappings().getFirst(), null)).isTrue();
+        }
+    }
+
     @Test void originalIntegerRangesRequireNonNullEvidenceAndPreserveSavedScans() {
         var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
         org.mockito.Mockito.when(scope.method()).thenReturn(io.tapstate.core.validation.ValidationMethod.COUNT);

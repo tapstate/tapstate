@@ -181,7 +181,12 @@ final class ValidationOperatorProgram {
                 continue;
             }
             if (!binding.rules().equals(expected)) throw invalid("rules");
-            if (ValidationReplay.needed(output) || saved.aggregates.containsKey(mapping.mappingId())) continue;
+            var history = ValidationHistoryInput.inspect(output);
+            if (history == null && (ValidationReplay.needed(output) || saved.aggregates.containsKey(mapping.mappingId()))) continue;
+            if (history != null && (history.destination() == null
+                    || saved.original().task().settings().full().method() == ValidationMethod.FULL_COLUMN
+                    || binding.target().physicalKey().stream().anyMatch(key -> key.path().getFirst().equals(history.destination()))))
+                throw invalid("history");
             if (!binding.branches().isEmpty()) {
                 if (ValidationSelectedDeclarations.terminalUnion(output).isEmpty()) throw invalid("unionShape");
                 var filters = unionFilters(output);
@@ -212,7 +217,9 @@ final class ValidationOperatorProgram {
                 if (output.steps().values().stream().anyMatch(step -> !(step.body() instanceof TransformBody.MapProjection)))
                     throw invalid("nativeParticipation");
             }
-            var program = ValidationLinearRules.compile(output, LIMITS);
+            // Only a non-key value projection can be omitted. Preserve the complete row and identity.
+            var program = history == null ? ValidationLinearRules.compile(output, LIMITS)
+                    : ValidationLinearRules.compile(output.output().id(), List.of(), LIMITS);
             retained += program.retainedBytes();
             if (retained > 2L * 1024 * 1024) throw new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,
                     Map.of("limit", "validation.programs"), null);

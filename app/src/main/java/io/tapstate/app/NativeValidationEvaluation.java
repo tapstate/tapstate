@@ -76,7 +76,11 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 var output=scope.declarations().mapping(mapping.mappingId());
                 var findings=new ArrayList<ValidationEvaluation.Finding>();
                 if(!enabled)findings.add(writesDisabled(request.selection().pipelineId()));
-                if(request.inspectMetadata() && compiled==null)findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
+                var history = request.inspectMetadata() && compiled == null ? ValidationHistoryInput.inspect(output) : null;
+                boolean missingHistory = history != null && history.required(scope, mapping, confirmations.get(mapping.mappingId()));
+                if (missingHistory) findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_HISTORY_INPUT_UNAVAILABLE.code(),
+                        Map.of("node", history.node(), "field", history.field())));
+                else if(request.inspectMetadata() && compiled==null)findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
                         Map.of("node",output.output().id(),"field","output")));
                 var inputs=scope.inputs(mapping.mappingId());
                 var bound=pinned.get(mapping.mappingId());
@@ -103,7 +107,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                         requireObservedField(target,pair.target(),findings);
                     }
                 }
-                boolean unavailable = false;
+                boolean unavailable = missingHistory;
                 for (var input : inputs) {
                     projected += ValidationInputPlan.bytes(input);
                     var reason = ValidationInputPlan.refusal(request.method(),input);
