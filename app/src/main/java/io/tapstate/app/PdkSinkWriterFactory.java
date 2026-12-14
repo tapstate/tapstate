@@ -321,7 +321,13 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
     }
 
     /** The single embedded member in this process; more than one breaks the single-member run invariant. */
-    private static HazelcastInstance localMember() {
+    PdkSinkPort joinPort(HazelcastInstance member) {
+        if (configured == null || identities == null || targets.size() != 1)
+            throw ThreeLayerStorePort.refused();
+        return ScopedSinkStateProvider.of(member).open(member, configured, config(), provisioner(member), null, "writer:0:0");
+    }
+
+    static HazelcastInstance localMember() {
         Set<HazelcastInstance> instances = Hazelcast.getAllHazelcastInstances();
         if (instances.size() != 1) {
             throw new IllegalStateException(

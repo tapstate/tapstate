@@ -80,6 +80,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         beans.registerSingleton("nativeBusinessContext", this);
         port = new ThreeLayerStorePort(configuration, original, this::prepareStartIntent,
                 parent.getBeanProvider(CloudProductOutcomes.class).getIfAvailable() != null);
+        port.joinPublicKey(parent.getEnvironment().getProperty("tapstate.join.target-public-key"));
         beans.registerSingleton("storePort", port);
         beans.registerSingleton("storageBindingStore", configuration.bindings());
         var diagnosticCandidate = parent.getBeanProvider(IsolatedConnectionDiagnostics.class).getIfAvailable();
@@ -134,6 +135,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         }
         availability = context.getBean(EngineAvailability.class);
         memberStorage.admitted(context.getBean(NodeSessionLease.class));
+        context.getBean(HazelcastInstance.class).getUserContext().put(JoinReplicaSink.STORE, (JoinReplicaSink.Admission) port::prepareJoinReplica);
         context.getBean(SeedSweepRunner.class).run(new DefaultApplicationArguments(new String[0]));
         var ordered = new ArrayList<>(context.getBeansOfType(HandlerMapping.class).values());
         AnnotationAwareOrderComparator.sort(ordered); handlers = List.copyOf(ordered);

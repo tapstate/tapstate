@@ -202,6 +202,7 @@ public final class PdkSinkPort implements SinkPort {
                     Map.of("connector", config.connectorId(), "table", target.name(),
                             "detail", "unverified Join artifact"), null);
         }
+        if (preparations != null) return existingJoin(config, target, keys, ref);
         var owner = preparedWriter(config, Map.of(target.name(), target), ref);
         try {
             var connector = owner.connector();
@@ -215,6 +216,36 @@ public final class PdkSinkPort implements SinkPort {
                     keys, owner::close);
         } catch (Throwable failure) {
             owner.close();
+            throw failure instanceof TapstateException coded ? coded : PdkSinkWriter.writeFailed(config.connectorId(), failure);
+        }
+    }
+
+    /** The administrator prepared the physical table. Check the pinned connector without
+     * issuing create, clear, index, or row writes before the allocation CAS. */
+    private PdkJoinWriter existingJoin(SinkConfig config, TargetTable target, List<String> keys, ConnectorRef ref) {
+        var connector = started(config, ref, configuredDrive(config, ref, true));
+        Runnable close = () -> {
+            try { connector.stopQuietly(); connector.close(); }
+            finally { operationObserver.close(); }
+        };
+        try {
+            var writer = connector.underLoader(() -> {
+                var table = TargetTapTable.buildForWrite(target);
+                connector.context().getConnectorCapabilities().alternative("dml_insert_policy", "just_insert");
+                connector.fillFieldTypes(table);
+                return new PdkJoinWriter(connector, table, target.fields().stream().map(field -> field.name()).toList(),
+                        keys, close);
+            });
+            requireActive();
+            var retained = preparations.load(target);
+            if (retained.phase() != io.tapstate.spi.store.SinkPreparationStore.Phase.READY) {
+                var original = preparations.begin(target);
+                preparations.complete(original, false);
+            }
+            preparations.requireReady(target);
+            return writer;
+        } catch (Throwable failure) {
+            close.run();
             throw failure instanceof TapstateException coded ? coded : PdkSinkWriter.writeFailed(config.connectorId(), failure);
         }
     }

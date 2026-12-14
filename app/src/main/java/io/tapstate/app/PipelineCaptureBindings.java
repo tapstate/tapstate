@@ -24,7 +24,7 @@ record PipelineCaptureBindings(ExecutionFence original,Map<String,LoggedSource> 
     PipelineCaptureBindings(ExecutionFence original,Map<String,LoggedSource> logged,boolean freshFullLoad) {
         this(original,logged,Map.of(),Map.of(),freshFullLoad);
     }
-    record LoggedSource(SrsConsumerRun run,long snapshotEpoch,Map<String,Long> recoveryAfter,String canonicalChainId) {
+    record LoggedSource(SrsConsumerRun run,long snapshotEpoch,Map<String,Long> recoveryAfter,String canonicalChainId) implements java.io.Serializable {
         LoggedSource(SrsConsumerRun run,long snapshotEpoch,Map<String,Long> recoveryAfter) {
             this(run,snapshotEpoch,recoveryAfter,run.miningChainId());
         }

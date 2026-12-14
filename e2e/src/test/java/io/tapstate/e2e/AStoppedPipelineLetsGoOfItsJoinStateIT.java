@@ -264,6 +264,100 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void signedReplicaSnapshotSettlesEveryOccurrenceBeforePublishingEitherInput(boolean keyed) throws Exception {
+        var mysql = SharedMySql.settings(keyed ? "join_keyed" : "join_allocated");
+        seed(mysql);
+        execute(mysql, "INSERT INTO customers (id, name) VALUES (3, 'ada')");
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var base64 = java.util.Base64.getEncoder();
+        var out = "join_result_" + java.util.UUID.randomUUID().toString().substring(0, 8);
+        var uri = SharedMongo.replicaSetUrl(out);
+        try (var storage = PreparedNativeStore.create().retainingConnectorDirectory();
+             var client = MongoClients.create(uri);
+             var reader = MongoClients.create(storage.cacheUri())) {
+            var db = client.getDatabase(out);
+            db.createCollection("orders");
+            var orders = db.getCollection("orders");
+            var cache = reader.getDatabase(storage.cacheDatabase());
+            var trust = "--tapstate.join.target-public-key=" + base64.encodeToString(keys.getPublic().getEncoded());
+            try (var server = InProcessServer.startPrepared(storage, java.util.List.of(trust))) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
+                control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+                execute(mysql, "ALTER TABLE customers ADD COLUMN match_id INT");
+                execute(mysql, "UPDATE customers SET match_id = IF(id = 3, 1, id)");
+                control.apply(Map.of("shop_db.tap.yml", sourceYaml(mysql),
+                        "join_output.tap.yml", targetYaml(uri, out),
+                        "pipeline.tap.yml", """
+                                version: tapstate/v1
+                                kind: pipeline
+                                id: replica_load
+                                source: [{ id: shop_db, srs: true }]
+                                settings: { read_mode: snapshot_and_cdc }
+                                transforms:
+                                  - id: widen
+                                    type: join
+                                    from: { o: orders, c: customers }
+                                    engine: builtin
+                                    sql: |
+                                      SELECT %so.qty AS qty, c.name AS customer_name
+                                      FROM o JOIN c ON o.customer_id = c.%s
+                                serve:
+                                  from: widen
+                                  sync: [{ id: out, source: join_output }]
+                                """.formatted(keyed ? "o.id AS order_id, " : "", keyed ? "id" : "match_id")));
+                control.discoverSchema("shop_db", "mysql", mysql);
+                var endpoint = "/api/pipelines/replica_load:";
+                var request = new LinkedHashMap<String, Object>();
+                request.put("step", "widen");
+                request.put("node", "out");
+                request.put("destination", out + "/orders");
+                request.put("principal", "fixture-writer");
+                request.put("allocation", out);
+                request.put("expiresAt", java.time.Instant.now().plusSeconds(300).getEpochSecond());
+                var export = control.sourceResponse("POST", endpoint + "request-join-target", request, null);
+                assertThat(export.statusCode()).as(export.body()).isEqualTo(200);
+                var statement = (String) ((Map<?, ?>) io.tapstate.core.common.JsonReader.parse(export.body())).get("statement");
+                var signer = java.security.Signature.getInstance("Ed25519");
+                signer.initSign(keys.getPrivate());
+                signer.update(statement.getBytes(StandardCharsets.UTF_8));
+                request.remove("allocation");
+                request.remove("expiresAt");
+                request.put("signature", base64.encodeToString(signer.sign()));
+                var submit = control.sourceResponse("POST", endpoint + "submit-join-receipt", request, null);
+                assertThat(submit.statusCode()).as(submit.body()).isEqualTo(204);
+            }
+            try (var restarted = RealProcessServer.startPrepared(storage.configurationUri(), "127.0.0.1",
+                    storage.connectorDirectory(), port -> java.util.List.of(trust, "--tapstate.cluster.id=" + storage.clusterId(),
+                            "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2"))) {
+                var control = new ControlPlane(restarted.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.lifecycle("replica_load", LifecycleVerb.START);
+                Await.until("both input bounds and the complete Join receipt", Duration.ofSeconds(75), () -> {
+                    var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(cache).find().first();
+                    if (control.state("replica_load").filter(io.tapstate.core.lifecycle.PipelineState.FAILED::equals).isPresent()) {
+                        throw new AssertionError("Join start failed " + control.failureCode("replica_load")
+                                + ", progress present=" + (progress != null));
+                    }
+                    var tables = control.snapshotTables("replica_load");
+                    return progress != null && progress.getBoolean("complete") && tables.size() == 2
+                            && tables.values().stream().allMatch(t -> t.landed());
+                }, () -> "state=" + control.state("replica_load") + " rows=" + orders.countDocuments()
+                        + " snapshot=" + control.snapshotTables("replica_load"));
+                assertThat(orders.countDocuments()).isEqualTo(keyed ? 2 : 3);
+                if (keyed) assertThat(orders.countDocuments(new Document("order_id", 10))).isOne();
+                assertThat(orders.countDocuments(new Document("qty", 2).append("customer_name", "ada"))).isEqualTo(keyed ? 1 : 2);
+                assertThat(orders.countDocuments(new Document("qty", 5).append("customer_name", "bo"))).isOne();
+                assertThat(SystemCollections.CACHE_JOIN_TARGET_OWNERS.on(cache).find().first())
+                        .containsKey("writer").doesNotContainKey("application");
+                assertThat(SystemCollections.CACHE_JOIN_DIMENSIONS.on(cache).countDocuments()).isZero();
+            }
+        }
+    }
+
     private static void seed(Map<String, Object> settings) throws Exception {
         try (Connection connection = SharedMySql.connect(settings);
                 Statement statement = connection.createStatement()) {
@@ -326,15 +420,15 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                         config.get("username"), config.get("password"));
     }
 
-    private static String targetYaml(String targetUri) {
+    private static String targetYaml(String targetUri, String database) {
         return """
                 version: tapstate/v1
                 kind: source
-                id: views
+                id: join_output
                 connector: mongodb
-                config: { uri: "%s" }
+                config: { uri: "%s", database: %s }
                 """
-                .formatted(targetUri);
+                .formatted(targetUri, database);
     }
 
     /** One join step, one dimension, aliased c - which is the alias the namespaces above are named for. */

@@ -101,6 +101,22 @@ public final class JoinDag {
         if (axes != null) {
             sourceByOrdinal.forEach((edge, source) -> chainsByOrdinal.put(edge, chainsOfSource.apply(declared.get(source))));
         }
+        if (stores instanceof ReplicaSnapshotInputs snapshot) {
+            if (width.isNative() || axes == null) throw new IllegalStateException("snapshot Join needs one ordered lane");
+            var epochs = snapshot.epochs();
+            var supplier = ProcessorSupplier.of((com.hazelcast.function.SupplierEx<Processor>) () ->
+                    new ReplicaSnapshotInputs.Gather(pipelineId, nodeId, epochs, chainsByOrdinal, axes));
+            var gather = width.sized(dag.newVertex(nodeId, width.metaSupplier(nodeId, supplier, axes, chainsByOrdinal)));
+            width.buffer(gather, new io.tapstate.runtime.engine.VertexBufferBound(1, 1, true));
+            sourceByOrdinal.forEach((edge, source) -> {
+                var producers = sourceUpstream.apply(declared.get(source));
+                if (producers.size() != 1) throw new IllegalStateException("snapshot Join needs one table per alias");
+                var producer = producers.getFirst();
+                dag.edge(Edge.from(producer, nextOutbound.applyAsInt(producer)).to(gather, edge)
+                        .distributed().allToOne(nodeId));
+            });
+            return gather;
+        }
         Vertex vertex = width.sized(dag.newVertex(nodeId, width.metaSupplier(nodeId, new JoinVertexSupplier(
                 plan, pipelineId, nodeId, factKeyColumns, dimensionRowKeyColumns,
                 Map.copyOf(sourceByOrdinal), stores, displaced, false, axes, chainsByOrdinal),

@@ -63,12 +63,22 @@ final class ThreeLayerStorePort implements StorePort {
         return bound.cache().joinResults(control.scope(), control.claim(), step, destination, authority, this::active);
     }
 
-    Optional<JoinReplicaPreparation> prepareJoinReplica(String step, io.tapstate.core.sql.JoinPlan plan,
-            Map<String, JoinReplicaPreparation.Input> inputs, String destination,
-            io.tapstate.adapters.mongostore.JoinTargetAllocation authority) {
-        active();
-        return JoinReplicaPreparation.prepare(bound.cache(), configuration.srsReplicaSettings(), step, plan,
-                inputs, destination, authority, this::active);
+    private String joinPublicKey;
+
+    void joinPublicKey(String value) { joinPublicKey = value; }
+
+    boolean hasJoinTarget(PipelineConvergencePass original) {
+        original.requirePipeline(original.scope().pipelineId());
+        return bound.cache().hasJoinTarget(original.scope(), original.guardOriginal(original.claim()));
+    }
+
+    Optional<JoinReplicaPreparation.Authorized> prepareJoinReplica(String step, io.tapstate.core.sql.JoinPlan plan,
+            Map<String, JoinReplicaPreparation.Input> inputs, JoinReplicaPreparation.Target target, Runnable guard) {
+        var run = inputs.get(plan.factSource().name()).binding().run();
+        if (!business().equals(run.cacheScope())) throw refused();
+        var key = NativeJoinTargetApplications.verificationKey(joinPublicKey, run.scope().pipelineId());
+        return JoinReplicaPreparation.submitted(bound.cache(), configuration.srsReplicaSettings(), step, plan,
+                inputs, target, key, () -> { active(); guard.run(); });
     }
 
     SrsReplicaLookup replicaLookup() {

@@ -423,6 +423,14 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return new MongoJoinResultStore(access, step, destination, authority);
     }
 
+    public boolean hasJoinTarget(PipelineIntentScope scope, Runnable active) {
+        var access = pipelineAccess(scope, null, active);
+        return access.metadataTransaction(SystemCollections.CACHE_JOIN_TARGET_OWNERS, false, session ->
+                SystemCollections.CACHE_JOIN_TARGET_OWNERS.on(database)
+                        .find(session, new org.bson.Document("run.scope", MongoPipelinePreparationFacts.scope(scope)))
+                        .projection(new org.bson.Document("_id", 1)).first() != null);
+    }
+
     public MongoJoinResultStore.Submission submittedJoinTarget(PipelineIntentScope scope, WorkloadClaimFence claim,
             String step, String contract, java.security.PublicKey key, Runnable active) {
         return MongoJoinResultStore.submission(pipelineAccess(scope, Objects.requireNonNull(claim), active), step, contract, key);

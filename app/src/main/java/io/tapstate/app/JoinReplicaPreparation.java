@@ -26,7 +26,13 @@ import java.util.concurrent.Executor;
 /** Resolve only this pipeline's pinned snapshot and its original capture coordinates. */
 record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore results,
         Map<String, String> anchors, String pipeline, Map<String, Input> inputs) {
-    record Input(PipelineCaptureBindings.LoggedSource binding, SourceResource source, String table, String stream) {}
+    record Input(PipelineCaptureBindings.LoggedSource binding, String sourceId, String database, String schema,
+            String table, String stream) implements java.io.Serializable {
+        Input(PipelineCaptureBindings.LoggedSource binding, SourceResource source, String table, String stream) {
+            this(binding, source.id(), source.config().get("database") instanceof String value ? value : "",
+                    source.config().get("schema") instanceof String value ? value : "", table, stream);
+        }
+    }
 
     record Target(SinkConfig config, TargetTable table, String bindingFingerprint) {
         String contract() {
@@ -76,7 +82,8 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                 throw unavailable(run.miningChainId());
             var model = stores.models().require(snapshot.models().get(table));
             long floor = input.binding().recoveryAfter().get(table);
-            var identity = NativeSrsManagement.identity(input.source(), chain.captureId(), table);
+            var identity = new SrsReplicaSettingsStore.Identity(input.sourceId(), chain.captureId(),
+                    input.database(), input.schema(), table);
             long generation = 0;
             long keyVersion = 0;
             if (!alias.equals(plan.factSource())) {
@@ -108,9 +115,21 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
 
     JoinReplicaFullLoad open(MongoJoinResultStore.Challenge challenge, JoinTargetAllocation.Receipt receipt,
             Target target, PdkSinkPort sinks, Executor cleanup, io.tapstate.runtime.engine.join.JoinStores privateState) {
-        if (target.config().writeMode() != WriteMode.UPSERT || target.bindingFingerprint().isBlank())
+        if (target.config().writeMode() != WriteMode.UPSERT || target.bindingFingerprint().isBlank()
+                || results.pendingRequest().isEmpty())
             throw new TapstateException(IoError.JOIN_TARGET_UNPROVEN, Map.of("pipeline", pipeline), null);
-        results.admit(challenge, receipt, target.contract(), anchors);
+        var candidate = openHandle(target, sinks, cleanup, privateState);
+        try {
+            results.admit(challenge, receipt, target.contract(), anchors);
+            return candidate;
+        } catch (RuntimeException | Error failed) {
+            candidate.close();
+            throw failed;
+        }
+    }
+
+    JoinReplicaFullLoad openHandle(Target target, PdkSinkPort sinks, Executor cleanup,
+            io.tapstate.runtime.engine.join.JoinStores privateState) {
         var keys = target.table().writeKey();
         var writer = sinks.openPreparedJoin(target.config(), target.table(), keys);
         return new JoinReplicaFullLoad(pipeline, matches, results, keys, writer, cleanup, privateState);
