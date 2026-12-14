@@ -14,6 +14,9 @@ import io.tapstate.spi.store.WorkloadOwner;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 import java.time.Duration;
@@ -133,6 +136,34 @@ class MongoCachePipelineRebuildsTest {
         assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, retiredAtLiveClaimGen), gen3, GEN3_PREP, state);
         var retiredAheadExecGen = retiredState(gen2, GEN2_PREP, 5L, 6L, claimFence(4L, 3L));
         assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, retiredAheadExecGen), gen3, GEN3_PREP, state);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"preparationId, false", "preparationId, true",
+            "previousPreparationId, false", "previousPreparationId, true"})
+    void clearingValidationRetainsInvalidPreparationIdCause(String field, boolean wrongType) {
+        var gen4 = scope(4);
+        var marker = rebuildMarker(scope(2), scope(3), GEN3_PREP, GEN2_PREP,
+                3L, 4L, claimFence(2L, 1L));
+        Object invalidId = wrongType ? 8675309 : "invalid-uuid";
+        marker.put(field, invalidId);
+        var row = claimRow(7L, 2L, GEN4_PREP, marker, null);
+        var before = row.toJson();
+        var state = stateDoc(10L, 10L);
+        var stateBefore = state.toJson();
+        assertThatThrownBy(() -> MongoCachePipelineRebuilds.requirePriorMarkerForClearing(
+                row, gen4, GEN4_PREP, state))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(
+                            java.util.Map.of("id", PIPELINE, "field", "pipeline-rebuild"));
+                    assertThat(row.toJson()).isEqualTo(before);
+                    assertThat(state.toJson()).isEqualTo(stateBefore);
+                    assertThat(failure.getMessage()).doesNotContain(invalidId.toString());
+                    assertThat(failure.getCause()).isInstanceOf(IllegalArgumentException.class)
+                            .hasMessage("Invalid UUID in rebuild marker field " + field);
+                    assertThat(failure.getCause().getMessage()).doesNotContain(invalidId.toString());
+                });
     }
 
     @Test void clearingValidationIgnoresAnEarlierGenerationMarkerWithoutRetirement() {
@@ -260,6 +291,24 @@ class MongoCachePipelineRebuildsTest {
                 .isInstanceOfSatisfying(TapstateException.class, failure -> {
                     assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
                     assertThat(failure.args()).containsEntry("id", PIPELINE).containsEntry("field", "pipeline-rebuild");
+                });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"preparationId", "previousPreparationId"})
+    void detachGuardPreservesTheExistingDiagnosticForInvalidPreparationIds(String field) {
+        var gen2 = scope(2);
+        var marker = rebuildMarker(scope(1), gen2, GEN2_PREP, PREV_PREP, 3L, 4L, claimFence(2L, 1L));
+        marker.put(field, "invalid-uuid");
+        var row = claimRow(6L, 2L, GEN2_PREP, marker, null);
+
+        assertThatThrownBy(() -> MongoSrsConsumerStore.requireDetachWithoutActiveRebuild(
+                row, gen2, stateDoc(10L, 10L), "chain-1"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(
+                            java.util.Map.of("id", PIPELINE, "field", "pipeline-rebuild"));
+                    assertThat(failure).hasNoCause().hasMessageNotContaining("invalid-uuid");
                 });
     }
 

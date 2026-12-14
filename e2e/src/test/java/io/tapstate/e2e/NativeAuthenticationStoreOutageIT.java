@@ -1,5 +1,7 @@
 package io.tapstate.e2e;
 
+import io.tapstate.testsupport.ConfigurationKeyWriteAudit;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.mongodb.client.MongoClients;
@@ -120,7 +122,7 @@ class NativeAuthenticationStoreOutageIT {
                     cache.uriForThisHost("cache"), "cache", null);
             NativeMongoStorageFixture.prepare(configurationUri, binding, config.uriForThisHost("master"), cluster);
             try (var rawConfig = MongoClients.create(configurationUri); var rawCache = MongoClients.create(binding.uri());
-                 RealProcessServer server = RealProcessServer.startPrepared(configurationUri, "127.0.0.1",
+                 RealProcessServer server = RealProcessServer.startObserved(configurationUri,
                          port -> List.of("--tapstate.cluster.id=" + cluster, "--tapstate.hz.member-port=0",
                                  "--tapstate.hz.jet.cooperative-thread-count=2"))) {
                 var configuration = rawConfig.getDatabase("configuration");
@@ -135,21 +137,25 @@ class NativeAuthenticationStoreOutageIT {
                 assertThat(control.clusterMembers()).singleElement()
                         .satisfies(member -> assertThat(member.bootId()).isNotBlank());
                 control.awaitInitialAlertMaintenance();
-                Document readyKeys=SystemCollections.CLUSTER_KEYS.on(configuration).find().first();
-                assertThat(keyIdentity(readyKeys)).isEqualTo(keyIdentity(keys));
-                assertThat(readyKeys.getLong("sourceWriteFence")).isGreaterThanOrEqualTo(keys.getLong("sourceWriteFence"));
-                NetworkedMongo unavailable = layer == Layer.CONFIG ? config : cache;
-                unavailable.freeze();
-                try {
-                    assertThat(control.clusterReadRefusal()).contains(ControlError.STORAGE_UNAVAILABLE.code());
-                } finally {
-                    unavailable.thaw();
+                // Start committed-state observation before attaching to the process or taking the ready snapshot.
+                try (var keyAudit = new ConfigurationKeyWriteAudit(configuration);
+                     var attempts = ProcessKeyAttempts.watch(configuration.getName(), cacheDatabase.getName(), server)) {
+                    Document readyKeys=SystemCollections.CLUSTER_KEYS.on(configuration).find().first();
+                    assertThat(keyIdentity(readyKeys)).isEqualTo(keyIdentity(keys));
+                    assertThat(readyKeys.getLong("sourceWriteFence")).isGreaterThanOrEqualTo(keys.getLong("sourceWriteFence"));
+                    NetworkedMongo unavailable = layer == Layer.CONFIG ? config : cache;
+                    unavailable.freeze();
+                    try {
+                        assertThat(control.clusterReadRefusal()).contains(ControlError.STORAGE_UNAVAILABLE.code());
+                    } finally {
+                        unavailable.thaw();
+                    }
+                    assertThat(control.storageStatus().get("clusterId")).isEqualTo(cluster);
+                    keyAudit.verify("authentication-" + layer.name().toLowerCase(java.util.Locale.ROOT));
+                    assertThat(SystemCollections.STORAGE_BINDING.on(configuration).find().first()).isEqualTo(bound);
+                    assertThat(authIdentity(SystemCollections.CACHE_IDENTITY.on(cacheDatabase).find().first())).isEqualTo(auth);
+                    assertThat(SystemCollections.OP_SESSIONS.on(cacheDatabase).countDocuments()).isZero();
                 }
-                assertThat(control.storageStatus().get("clusterId")).isEqualTo(cluster);
-                assertThat(SystemCollections.CLUSTER_KEYS.on(configuration).find().first()).isEqualTo(readyKeys);
-                assertThat(SystemCollections.STORAGE_BINDING.on(configuration).find().first()).isEqualTo(bound);
-                assertThat(authIdentity(SystemCollections.CACHE_IDENTITY.on(cacheDatabase).find().first())).isEqualTo(auth);
-                assertThat(SystemCollections.OP_SESSIONS.on(cacheDatabase).countDocuments()).isZero();
             }
         }
     }

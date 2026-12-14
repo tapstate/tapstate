@@ -53,6 +53,8 @@ class BenchmarkRunIT {
     private static final String DUMMY = "dummy_orders";
     private static final java.util.Set<String> PACED_BULK_CASES = java.util.Set.of(
             HANDOFF, SLOW_TARGET, "aggregate.live.basic.standard",
+            "copy.backlog.fixed-iud.standard", "copy.live.basic.standard",
+            "join.backlog.basic.standard", "unwind.live.basic.standard",
             "filter.backlog.basic.standard", "filter.live.basic.standard",
             "join.backlog.composite-key.standard", "join.backlog.rekey.standard", "join.lifecycle.release.standard",
             "join.live.steady-state.standard", "js.backlog.basic.standard", "js.live.basic.standard",
@@ -60,6 +62,8 @@ class BenchmarkRunIT {
             "union.backlog.basic.standard", "union.live.basic.standard");
     private static final java.util.Set<String> LARGE_SOURCE_BATCH_CASES = java.util.Set.of(
             HANDOFF, SLOW_TARGET, "aggregate.live.basic.standard",
+            "copy.backlog.fixed-iud.standard", "copy.live.basic.standard",
+            "join.backlog.basic.standard", "unwind.live.basic.standard",
             "filter.backlog.basic.standard", "filter.live.basic.standard", "join.backlog.composite-key.standard",
             "js.live.basic.standard", "nest.backlog.basic.standard", "nest.live.basic.standard",
             "union.backlog.basic.standard");
