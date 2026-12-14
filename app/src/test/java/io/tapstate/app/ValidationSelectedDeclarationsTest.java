@@ -156,9 +156,33 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void explicitWriteKeyEvidenceDoesNotReplacePhysicalCandidatesOrSurviveIndexWithdrawal() {
+        var map = "type: map, fields: {label: fixed}";
+        for (var method : List.of(ValidationMethod.UNIQUE_KEY, ValidationMethod.FULL_COLUMN)) {
+            var known = preflightRule(map, method, true);
+            assertThat(known.target().pipelineWriteKeyUnknown()).isFalse();
+            assertThat(known.target().candidates()).containsExactly(
+                    new ValidationEvaluation.Candidate("PIPELINE_WRITE", List.of("id"), List.of()),
+                    new ValidationEvaluation.Candidate("PRIMARY_KEY", List.of("id"), List.of()));
+            assertThat(known.source().candidates()).extracting(ValidationEvaluation.Candidate::origin)
+                    .containsExactly("PRIMARY_KEY");
+            var withdrawn = preflightRule(map, method, false);
+            assertThat(withdrawn.target().pipelineWriteKeyUnknown()).isTrue();
+            assertThat(withdrawn.target().candidates()).isEmpty();
+            var implicit = preflightRule(map, method, true, "");
+            assertThat(implicit.target().pipelineWriteKeyUnknown()).isTrue();
+            assertThat(implicit.target().candidates()).extracting(ValidationEvaluation.Candidate::origin)
+                    .containsExactly("PRIMARY_KEY");
+        }
+    }
+
     private static ValidationEvaluation.Mapping preflightRule(String rule, ValidationMethod method, boolean currentIndex) {
+        return preflightRule(rule, method, currentIndex, ", match_fields: [id]");
+    }
+
+    private static ValidationEvaluation.Mapping preflightRule(String rule, ValidationMethod method, boolean currentIndex, String match) {
         var declaration = inputs("transforms: [{id: projected, from: input.orders, " + rule
-                + "}]\nserve: {from: projected, sync: [{id: out, source: target, match_fields: [id]}]}", false);
+                + "}]\nserve: {from: projected, sync: [{id: out, source: target" + match + "}]}", false);
         var choice = choice("orders");
         var selected = ValidationSelectedDeclarations.preflight(declaration, List.of(choice));
         var draft = selected.operatorMappings().getFirst();

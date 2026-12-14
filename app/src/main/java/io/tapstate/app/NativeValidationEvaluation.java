@@ -117,8 +117,12 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                     }
                     inputs=List.copyOf(verified);
                 }
-                var source=operatorSide(scope,bound==null?mapping.source():bound.source(),inputs.isEmpty()?null:inputs.getFirst(),true);
-                var target=operatorSide(scope,bound==null?mapping.target():bound.target(),inputs.isEmpty() ? null : inputs.getLast(),false);
+                var source=operatorSide(scope,bound==null?mapping.source():bound.source(),inputs.isEmpty()?null:inputs.getFirst(),true,List.of());
+                var targetTable = bound == null ? mapping.target() : bound.target();
+                List<String> writeKey = output.sync() == null || output.sync().writeMode() == WriteMode.APPEND
+                        || request.method() == ValidationMethod.COUNT || unavailable ? List.of()
+                        : output.sync().matchFieldsForTable(targetTable.table()).orElse(List.of());
+                var target=operatorSide(scope,targetTable,inputs.isEmpty() ? null : inputs.getLast(),false,writeKey);
                 var confirmation = request.confirmations().get(mapping.mappingId());
                 if (confirmation != null && bound==null) {
                     for (var pair : confirmation.fields()) {
@@ -265,7 +269,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
     }
 
     private static ValidationEvaluation.Side operatorSide(NativeValidationMetadata.Scope scope, ValidationTaskSpec.Table table,
-                                                           ValidationEvaluation.Input input, boolean source) {
+                                                           ValidationEvaluation.Input input, boolean source, List<String> writeKey) {
         if (input == null || !Boolean.TRUE.equals(input.present())) return side(table,null,source);
         var observed = scope.modelFor(table);
         if (observed.isEmpty()) {
@@ -280,6 +284,12 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 rules.fields().containsKey(field.name()) ? rules.fields().get(field.name()).domain().name() : null,
                 rules.unavailable().get(field.name()))).toList();
         var candidates = new ArrayList<ValidationEvaluation.Candidate>();
+        // A declared match is distinct from a physical key. Keep both origins when the current facts agree.
+        boolean knownWriteKey = !writeKey.isEmpty() && model.primaryKey().equals(writeKey)
+                && rules.fields().keySet().containsAll(writeKey)
+                && input.declaredKeys().stream().anyMatch(index -> index.primary() && index.fields().equals(writeKey));
+        if (knownWriteKey) candidates.add(new ValidationEvaluation.Candidate(
+                ValidationKeyRecommendations.Origin.PIPELINE_WRITE.name(), writeKey, List.of()));
         for (var index : input.declaredKeys()) {
             var issues = new ArrayList<String>();
             if (!index.primary()) issues.add(ValidationKeyRecommendations.Issue.INDEX_COVERAGE_REQUIRED.name());
@@ -287,7 +297,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
             candidates.add(new ValidationEvaluation.Candidate(index.primary() ? "PRIMARY_KEY" : "UNIQUE_INDEX",index.fields(),issues));
         }
         return new ValidationEvaluation.Side(table.nodeId(),table.sourceId(),table.database(),table.schema(),table.table(),
-                table.modelVersion()==null ? "discovery:" + discovery.generation() : table.modelVersion(),table.codecBinding(),null,fields,candidates,!source);
+                table.modelVersion()==null ? "discovery:" + discovery.generation() : table.modelVersion(),table.codecBinding(),null,fields,candidates,!source && !knownWriteKey);
     }
     private static ValidationEvaluation.Side side(ValidationTaskSpec.Table table,NativeValidationMetadata.Side observed,boolean source){
         if (observed == null) return new ValidationEvaluation.Side(table.nodeId(), table.sourceId(), table.database(), table.schema(),
