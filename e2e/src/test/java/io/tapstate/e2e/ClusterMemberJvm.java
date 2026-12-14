@@ -19,7 +19,8 @@ record ClusterMemberJvm(long requestedHeapBytes, long maximumHeapBytes, int proc
     private static final List<String> COLLECTORS = List.of("UseSerialGC", "UseParallelGC", "UseG1GC",
             "UseZGC", "UseShenandoahGC", "UseEpsilonGC");
     private static final Pattern HEAP_OPTION = Pattern.compile(
-            "-Xmn.+|-XX:(NewSize|MaxNewSize|NewRatio|SurvivorRatio|ObjectAlignmentInBytes|G1HeapRegionSize|ShenandoahRegionSize)=.+"
+            "-Xmn.+|-XX:(NewSize|MaxNewSize|NewRatio|SurvivorRatio|InitialSurvivorRatio|MinSurvivorRatio"
+                    + "|ObjectAlignmentInBytes|G1HeapRegionSize|ShenandoahRegionSize)=.+"
                     + "|-XX:[+-](UseAdaptiveSizePolicy|ZGenerational|UnlockExperimentalVMOptions)");
     static final String COOPERATIVE_THREADS = "--tapstate.hz.jet.cooperative-thread-count=2";
     private static final Pattern STARTUP_FAILURE = Pattern.compile("Retained storage startup failed \\[([A-Z0-9]+)\\]");
