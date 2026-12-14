@@ -1,4 +1,4 @@
-"""Run the full-load and CDC scenario against a registered on-premises deployment."""
+"""Run the full-load and CDC scenario against a registered deployment."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -14,8 +14,12 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
+from scenario_errors import Blocked, Failed, ObservationUnavailable
 
-INSTANCE = "pipeline.full-cdc/op"
+
+PRIVATE_INSTANCE = "pipeline.full-cdc/op"
+CLOUD_INSTANCE = "pipeline.full-cdc/cloud"
+LOCAL_CLOUD_INSTANCE = "pipeline.full-cdc/cloud-local"
 SNAPSHOT = [(101, 100), (102, 200)]
 OPERATIONS = (
     ("insert", SNAPSHOT + [(103, 300)]),
@@ -23,21 +27,6 @@ OPERATIONS = (
     ("delete", SNAPSHOT),
 )
 READY = {"ENGINE_RUNNING", "INITIAL_LOAD_COMPLETED", "CDC_READY"}
-
-
-class Blocked(Exception):
-    """Unavailable or unsafe prerequisites, or missing execution evidence."""
-
-
-class ObservationUnavailable(Blocked):
-    """A transient HTTP response from a read-only observation."""
-
-    def __init__(self, status):
-        self.status = status
-
-
-class Failed(Exception):
-    """An observed product response or destination violates the scenario."""
 
 
 def require(condition, error=Failed):
@@ -194,11 +183,11 @@ def connect(profile, names):
                        names, (int, Int64))
 
 
-def register(api, profile, names):
+def register(api, profile, names, target_connector):
     resources = [
         {"id": names.source, "connector": "mysql", "config": profile["mysql_control"], "mode": "cdc",
          "tables": [{"type": "literal", "name": names.table}]},
-        {"id": names.target, "connector": "mongodb", "config": {"uri": profile["mongo_control_uri"]}},
+        {"id": names.target, "connector": target_connector, "config": {"uri": profile["mongo_control_uri"]}},
     ]
     for resource in resources:
         created = api.call("POST", "/api/sources", resource, status=201)
@@ -240,17 +229,21 @@ def wait_for(observe, timeout, error):
 
 
 def run(api, fixture, profile, names, record, timeout=90):
-    route = "/api/pipelines/" + names.pipeline
-    progress_route = route + "/run-progress"
     record("login")
     token = api.call("POST", "/auth/login", {"username": profile["username"], "password": profile["password"]})["token"]
     require(isinstance(token, str) and token, Blocked)
     api.token = token
+    run_business(api, fixture, profile, names, record, "mongodb", timeout)
+
+
+def run_business(api, fixture, profile, names, record, target_connector, timeout=90):
+    route = "/api/pipelines/" + names.pipeline
+    progress_route = route + "/run-progress"
     record("prepare")
     fixture.prepare()
     require(fixture.source_rows() == SNAPSHOT, Blocked)
     record("register")
-    register(api, profile, names)
+    register(api, profile, names, target_connector)
     record("publish")
     digest = publish(api, names, route)
     require(api.call("GET", progress_route).get("availability") == "UNAVAILABLE", Blocked)
@@ -329,43 +322,67 @@ def run(api, fixture, profile, names, record, timeout=90):
     record("completed", revision=digest, run_id=run_id)
 
 
-def execute(profile_path, lease_path, evidence_path):
+def execution_instance(edition, profile):
+    if edition == "op":
+        require("local_fixture" not in profile, Blocked)
+        return PRIVATE_INSTANCE
+    require(edition == "cloud", Blocked)
+    return LOCAL_CLOUD_INSTANCE if "local_fixture" in profile else CLOUD_INSTANCE
+
+
+def execute(profile_path, lease_path, evidence_path, edition="op"):
     profile = private_input(profile_path)
     lease = private_input(lease_path)
-    require(lease["instance_id"] == INSTANCE and isinstance(lease["request_key"], str)
+    instance_id = execution_instance(edition, profile)
+    require(lease["instance_id"] == instance_id and isinstance(lease["request_key"], str)
             and lease["request_key"] and all(re.fullmatch("[a-f0-9]{64}", lease[key])
                                            for key in ("plan_sha256", "deployment_sha256")), Blocked)
     names = Names(lease["namespace"])
     fd = os.open(evidence_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as stream:
         record = Journal(stream)
-        record("registered", instance_id=INSTANCE, request_key=lease["request_key"], namespace=names.namespace,
+        record("registered", instance_id=instance_id, request_key=lease["request_key"], namespace=names.namespace,
                plan_sha256=lease["plan_sha256"], deployment_sha256=lease["deployment_sha256"])
         try:
             with connect(profile, names) as fixture:
-                run(Api(profile["api_url"]), fixture, profile, names, record)
+                if edition == "cloud":
+                    from cloud_session import CloudSession
+
+                    session = CloudSession.from_profile(profile)
+                    record("login")
+                    session.login()
+                    record("cloud_session_verified")
+                    connector = "mongodb" if instance_id == LOCAL_CLOUD_INSTANCE else "mongodb-atlas"
+                    run_business(session, fixture, profile, names, record, connector)
+                else:
+                    run(Api(profile["api_url"]), fixture, profile, names, record)
         except Exception as exc:
             fields = {"status": "failed" if isinstance(exc, Failed) else "blocked"}
             if isinstance(exc.__cause__, HTTPError):
                 fields["http_status"] = exc.__cause__.code
             record("interrupted", **fields)
             raise
+    return instance_id
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--edition", choices=("op", "cloud"), default="op")
     parser.add_argument("--profile", required=True, help="protected connection profile JSON file")
     parser.add_argument("--lease-context", required=True, help="protected registered execution context JSON file")
     parser.add_argument("--evidence", required=True, help="new private investigation journal path")
     args = parser.parse_args()
+    result = {}
     try:
-        execute(args.profile, args.lease_context, args.evidence)
+        instance_id = execute(args.profile, args.lease_context, args.evidence, args.edition)
+        if instance_id == LOCAL_CLOUD_INSTANCE:
+            result["scope"] = "local_fixture"
         status = "passed"
     except Failed:
         status = "failed"
     except Exception:
         status = "blocked"
-    print(json.dumps({"status": status}))
+    print(json.dumps({"status": status, **result}))
     return {"passed": 0, "failed": 1, "blocked": 2}[status]
 
 

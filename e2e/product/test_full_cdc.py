@@ -5,7 +5,7 @@ import json
 import unittest
 from urllib.request import BaseHandler, build_opener
 
-from full_cdc import Api, Blocked, Failed, Fixtures, Names, READY, SNAPSHOT, run
+from full_cdc import Api, Blocked, Failed, Fixtures, Names, READY, SNAPSHOT, execution_instance, run
 
 
 NAMES = Names("e2e_0123456789abcdef")
@@ -131,6 +131,13 @@ class FullCdcTest(unittest.TestCase):
                 observe(stage)
 
         run(self.api, self.pair, PROFILE, NAMES, record, timeout=0)
+
+    def test_local_cloud_is_separate_from_formal_receipt_identity(self):
+        self.assertEqual("pipeline.full-cdc/op", execution_instance("op", {}))
+        self.assertEqual("pipeline.full-cdc/cloud", execution_instance("cloud", {}))
+        self.assertEqual("pipeline.full-cdc/cloud-local", execution_instance("cloud", {"local_fixture": {}}))
+        with self.assertRaises(Blocked):
+            execution_instance("op", {"local_fixture": {}})
 
     def test_complete_wire_and_all_four_independent_reads(self):
         self.exercise()

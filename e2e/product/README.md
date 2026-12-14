@@ -69,6 +69,30 @@ plan. Only supply receipts from an authenticated executor with verified image
 and evidence identity. Authenticate the executor and check the deployment before passing receipts to
 the CLI. The CLI checks the receipt fields and their binding to the plan.
 
+## Validate a Cloud deployment
+
+Use `--edition cloud` with a protected profile for a registered test organization
+and Cluster. The profile includes the Control Plane HTTPS origin as
+`control_plane_url`, the Cluster HTTPS origin as `api_url`, the fixture
+`email` and `password`, and the expected `organization_id` and `cluster_id`.
+It also supplies the isolated MySQL and MongoDB connections described above.
+Set `instance_id` to `pipeline.full-cdc/cloud` in the lease. The runner obtains
+a fresh Cloud handoff, exchanges it once, checks the installed Cluster context,
+and verifies the same data sequence with the Atlas connector.
+
+An owned local Cloud fixture can use its own TLS CA and hostname aliases through
+the profile's `local_fixture` field. Use `pipeline.full-cdc/cloud-local` in the
+lease for this diagnostic. This variant uses a local MongoDB target and stays
+outside the scheduled Cloud result set. The business case requires the Cluster
+context, draft, published revision, and run-progress APIs. Older fixtures can
+provide a separate handoff observation.
+
+Use the fixture's test account with the Selenium handoff runner and a dedicated
+WebDriver whose browser trusts the fixture certificate. The browser validates
+the Console and Cluster origins. A handoff result proves browser entry; the
+planned browser delivery case also requires saving and reopening the Pipeline,
+a pinned start, and independent destination observations.
+
 ## Add a scenario
 
 1. Identify the user promise and a concrete incorrect result the test detects.
