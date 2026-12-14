@@ -2,6 +2,14 @@ package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.RowDelta;
+import io.tapstate.core.event.SourceOrder;
+import io.tapstate.adapters.mongostore.MongoJoinResultStore;
+import io.tapstate.spi.store.SrsLogRecord;
+import io.tapstate.spi.store.SrsLogStore;
+import io.tapstate.spi.store.SrsStores;
+import static org.mockito.Mockito.*;
 import io.tapstate.core.sql.SourceColumn;
 import io.tapstate.core.sql.SourceTable;
 import io.tapstate.core.sql.SqlFrontEnd;
@@ -140,6 +148,59 @@ class JoinReplicaMatchesTest {
         });
         matches.enumerate(Map.of("id", 7, "code", "C7"), rows::add);
         assertThat(pages.scans).isEqualTo(5);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    void factRemovalUsesOnlyTheOriginalAssignmentsBeforeAck(boolean interrupted, boolean widerKey) {
+        var plan = SqlFrontEnd.derive("SELECT o.id, o.hub FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        assertThat(matches.prepare()).isTrue();
+        var state = new io.tapstate.runtime.engine.join.MapJoinStores();
+        java.util.function.Function<Map<String, Object>, String> identity = row ->
+                java.util.Base64.getEncoder().encodeToString(io.tapstate.runtime.srs.RowKeyV1.encode(
+                        Map.of("key", List.of(row.get("id")))));
+        String one = identity.apply(Map.of("id", 1));
+        matches.persist(state, one, Map.of("id", 1, "code", "C7", "hub", 10));
+        var prepared = mock(JoinReplicaPreparation.class);
+        var store = mock(MongoJoinResultStore.class);
+        when(prepared.results()).thenReturn(store);
+        when(prepared.matches()).thenReturn(matches);
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "shop", 1);
+        var run = new io.tapstate.spi.store.SrsConsumerRun(scope, "chain", "src", 1, "member", "boot", 1, 1, 1);
+        var source = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L));
+        var input = new JoinReplicaPreparation.Input(source, "src", "", "", "orders", "orders");
+        when(prepared.inputs()).thenReturn(Map.of("o", input));
+        var event = new MongoJoinResultStore.Event("orders", 2, 0);
+        when(store.beginEvent(event, -1)).thenReturn(true);
+        Object incomingId = widerKey ? (Object) 1L : 1;
+        var row = Map.<String, Object>of("id", incomingId, "code", "C9");
+        assertThat(identity.apply(row)).isEqualTo(one);
+        var delta = new RowDelta("id", List.of(), List.of("hub"));
+        var logged = new SrsLogRecord(null, io.tapstate.core.event.Op.UPDATE, 9, Map.of(), row, 1,
+                run.originalClaim(), 2, delta);
+        var log = mock(SrsLogStore.class);
+        when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new io.tapstate.spi.store.SrsLogBatch(
+                new io.tapstate.spi.store.SrsLogBounds(0, -1), Map.of(0L, logged)));
+        var stores = mock(SrsStores.class);
+        when(prepared.stores()).thenReturn(stores);
+        when(stores.log()).thenReturn(log);
+        when(stores.models()).thenReturn(mock(io.tapstate.spi.store.SrsModelStore.class));
+        when(store.openEvent()).thenReturn(Optional.of(event));
+        var load = new JoinReplicaFullLoad("shop", matches, store, List.of(),
+                mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run, state);
+        var changes = new JoinReplicaChanges(prepared, load, state, "o", List.of("id"), identity, () -> {});
+        var incoming = interrupted ? changes.interrupted().orElseThrow()
+                : Envelope.update(9, "orders", Map.of(), row, null).withOrder(new SourceOrder(2, 0));
+        changes.accept(incoming);
+        verify(store).finishEvent(event);
+        assertThat(state.fact(one)).doesNotContainKey("hub").containsEntry("code", "C7");
+        var change = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
+        verify(store).stage(change.capture());
+        assertThat(change.getValue().count()).isEqualTo(2);
+        assertThat(io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(change.getValue().row()))
+                .containsEntry("hub", null);
     }
 
     private static JoinReplicaMatches.Dimension dimension(String table) {

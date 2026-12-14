@@ -127,6 +127,15 @@ class JoinReplicaSinkTest {
                 verify(load, never()).fact(any(), any());
                 var change = Envelope.update(9, "orders", Map.of(), Map.of("id", 42, "amount", 10), null)
                         .withOrder(new io.tapstate.core.event.SourceOrder(2, 0));
+                var stores = mock(io.tapstate.spi.store.SrsStores.class);
+                var log = mock(io.tapstate.spi.store.SrsLogStore.class);
+                when(prepared.stores()).thenReturn(stores);
+                when(stores.log()).thenReturn(log);
+                when(stores.models()).thenReturn(mock(io.tapstate.spi.store.SrsModelStore.class));
+                var record = new io.tapstate.spi.store.SrsLogRecord(null, change.op(), change.ts(), change.before(),
+                        change.after(), 1, run.originalClaim(), 2);
+                when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new io.tapstate.spi.store.SrsLogBatch(
+                        new io.tapstate.spi.store.SrsLogBounds(0, -1), Map.of(0L, record)));
                 var delivery = writer.write(List.of(change)).toCompletableFuture().join();
                 assertThat(delivery.acknowledgedRows()).isOne();
                 var ordered = inOrder(load, results);

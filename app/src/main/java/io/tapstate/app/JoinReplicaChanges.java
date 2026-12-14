@@ -7,6 +7,7 @@ import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.runtime.engine.join.JoinStores;
+import io.tapstate.runtime.srs.RowKeyV1;
 import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsLogRecord;
@@ -47,7 +48,7 @@ final class JoinReplicaChanges {
             if (record.epoch() != event.epoch()) throw unavailable();
             var at = new ChainPosition(new SourceOrder(record.epoch(), event.sequence()), record.srcToken());
             return new Envelope(record.op(), record.ts(), event.stream(), record.before(), record.after(),
-                    null, Map.of(event.stream(), at));
+                    null, Map.of(event.stream(), at)).withRowDelta(record.rowDelta());
         });
     }
 
@@ -101,7 +102,28 @@ final class JoinReplicaChanges {
         String old = before == null ? null : identity.apply(before);
         if (change.op() == Op.UPDATE && old != null) {
             var base = state.fact(old);
-            if (base != null) {
+            var delta = change.rowDelta();
+            if (delta == null) {
+                // The generic source projection can omit assignment evidence. Consult the exact
+                // retained event, never a later source lookup or a different consumer's cursor.
+                var original = retained(input, event.sequence());
+                if (original.epoch() != event.epoch() || original.op() != change.op()) throw unavailable();
+                delta = original.rowDelta();
+            }
+            if (delta != null) {
+                if (base == null || !sameKey(base.get(delta.stableKey()), row.get(delta.stableKey())))
+                    throw unavailable();
+                var merged = new LinkedHashMap<>(base);
+                for (String field : delta.assignments()) {
+                    if (field.contains(".") || !row.containsKey(field)) throw unavailable();
+                    merged.put(field, row.get(field));
+                }
+                for (String field : delta.removals()) {
+                    if (field.contains(".")) throw unavailable();
+                    merged.remove(field);
+                }
+                row = merged;
+            } else if (base != null) {
                 var merged = new LinkedHashMap<>(base);
                 merged.putAll(row);
                 change.removed().forEach(merged::remove);
@@ -120,6 +142,18 @@ final class JoinReplicaChanges {
         }
         if (next != null && !olderThanOrigin(next, event)) {
             settle(next, row, next.equals(old) ? null : event);
+        }
+    }
+
+    private boolean sameKey(Object previous, Object current) {
+        if (io.tapstate.core.event.ConvertedValue.unwrap(previous) == null
+                || io.tapstate.core.event.ConvertedValue.unwrap(current) == null) return false;
+        try {
+            return java.util.Arrays.equals(RowKeyV1.encode(Map.of("key", previous)),
+                    RowKeyV1.encode(Map.of("key", current)));
+        } catch (RowKeyV1.UnsupportedValueException unsupported) {
+            throw new TapstateException(IoError.DOCUMENT_INVALID,
+                    Map.of("id", prepared.pipeline(), "field", "join-fact-key"), unsupported);
         }
     }
 
