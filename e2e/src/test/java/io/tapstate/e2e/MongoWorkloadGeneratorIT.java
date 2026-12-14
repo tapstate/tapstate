@@ -416,6 +416,83 @@ class MongoWorkloadGeneratorIT {
         });
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            "join.lifecycle.release.standard, 30, 32, 1111",
+            "filter.live.basic.standard, 100, 96, 859",
+            "join.backlog.composite-key.standard, 50, 96, 1058",
+            "copy.live.handoff.standard, 100, 96, 742",
+            "aggregate.live.basic.standard, 100, 96, 781",
+            "union.backlog.basic.standard, 50, 96, 758"
+    })
+    void formalCdcSourceWithOneSlowAcknowledgement(String id, int rate, int batchSize, int delayMillis)
+            throws Exception {
+        var definition = definition(id);
+        boolean backlog = id.contains(".backlog.");
+        boolean lifecycle = id.equals("join.lifecycle.release.standard");
+        var rows = new HashMap<String, Integer>();
+        definition.getDocument("workload_spec").getDocument("scenario").getDocument("inputs")
+                .keySet().forEach(table -> rows.put(table, 160));
+        for (boolean batched : List.of(false, true)) {
+            withSource(source -> {
+                var clock = new AtomicLong();
+                var phaseWrites = new AtomicInteger();
+                var scored = new AtomicBoolean();
+                var beforeScore = new AtomicInteger();
+                var observed = observingPhases(source, () -> {}, () -> {
+                    if (scored.get()) {
+                        int millis = phaseWrites.incrementAndGet() == 1 ? delayMillis : 2;
+                        clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(millis));
+                    } else {
+                        beforeScore.incrementAndGet();
+                    }
+                });
+                var generator = new MongoWorkloadGenerator(observed, WorkloadRecipe.fromCatalog(definition, rows, null),
+                        id, batchSize, clock::get, clock::addAndGet);
+                if (batched) generator.enablePacedBulkWrites();
+                var prepared = generator.prepare(generator.calibrateStringLengths());
+                beforeScore.set(0);
+                Runnable score = () -> {
+                    phaseWrites.set(0);
+                    scored.set(true);
+                };
+                var windows = new ArrayList<MongoWorkloadGenerator.PhaseReport>();
+                var live = new LiveWindow(rate, lifecycle ? Duration.ofSeconds(10) : Duration.ofMillis(200),
+                        Duration.ofSeconds(10));
+                if (lifecycle) {
+                    for (int cycle = 0; cycle < 3; cycle++) {
+                        if (cycle > 0) score.run();
+                        var result = prepared.injectSteadyCycle(live, score, () -> {});
+                        if (cycle > 0) windows.add(result.warmup());
+                        windows.add(result.measured());
+                    }
+                } else {
+                    windows.add(backlog ? prepared.pacedBacklog(live, null, score).batch()
+                                        : prepared.inject(live, null, null, score).measured());
+                }
+                var rates = new ArrayList<Double>();
+                for (var window : windows) {
+                    assertTrue(window.complete(), window::toString);
+                    int committed = 0;
+                    for (var entry : window.streams().entrySet()) {
+                        var stream = entry.getValue();
+                        assertEquals(stream.acknowledged(), stream.observed());
+                        assertEquals(stream.observed().total(), readHistory(source, entry.getKey(), stream).size());
+                        committed += stream.observed().total();
+                    }
+                    if (backlog) {
+                        assertEquals(rate / 5, beforeScore.get());
+                        committed -= beforeScore.get();
+                    }
+                    double actual = committed / 10.0;
+                    assertEquals(batched, actual >= rate * 0.98, window::toString);
+                    rates.add(actual);
+                }
+                System.out.printf("%s %s: %s of %d changes/s%n", id, batched ? "batched" : "single", rates, rate);
+            });
+        }
+    }
+
     @Test
     void pacedBacklogTraceSeparatesResumeFromBulkPreparation() throws Exception {
         String property = "tapstate.benchmarks.cdc-pacing-trace";

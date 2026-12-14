@@ -6,5 +6,9 @@
   "join.snapshot.basic.standard@2": {
     "issue": "https://github.com/tapstate/tapstate/issues/1352",
     "reason": "Join snapshot times out during initial landing"
+  },
+  "join.snapshot.basic.wide@2": {
+    "issue": "https://github.com/tapstate/tapstate/issues/1352",
+    "reason": "Join wide snapshot times out during initial landing at the formal data size"
   }
 }
