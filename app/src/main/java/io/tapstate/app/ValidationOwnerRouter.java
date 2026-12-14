@@ -86,6 +86,7 @@ final class ValidationOwnerRouter implements AutoCloseable {
         /** CAPACITY/REDIRECT must prove no claim, ticket, Job or unknown allocation was retained. */
         Result reserve(Request request);
         default Result reserve(Request request, boolean manualFull) { return reserve(request); }
+        default Result reserveManualRows(Request request) { return reserve(request); }
         /** Passive lookup only. Missing original state never authorizes preparation or a new reservation. */
         default LocalReceipt receipt(Request request){return LocalReceipt.unknown();}
     }
@@ -215,6 +216,10 @@ final class ValidationOwnerRouter implements AutoCloseable {
     Attempt reserveAttempt(Request request) { return reserveAttempt(request, false); }
 
     Attempt reserveAttempt(Request request, boolean manualFull) {
+        return reserveAttempt(request, manualFull, false);
+    }
+
+    Attempt reserveAttempt(Request request, boolean manualFull, boolean manualRows) {
         Objects.requireNonNull(request); var before = roster(); long deadline = nanoTime.getAsLong() + timeoutNanos;
         var tried = new HashSet<Identity>();
         Attempt lastCapacity = null;
@@ -242,7 +247,7 @@ final class ValidationOwnerRouter implements AutoCloseable {
                 tried.add(selected);
                 var destination = before.members.get(selected.node);
                 var attempt = before.members.size() == 1 && destination.localMember()
-                        ? invokeLocal(request, selected, before.revision, manualFull)
+                        ? invokeLocal(request, selected, before.revision, manualFull, manualRows)
                         : invoke(request, selected, before.revision, destination, deadline, manualFull);
                 var reply=attempt.reply();
                 var retained = attempt.dispatched() ? attempt : lastCapacity;
@@ -273,14 +278,14 @@ final class ValidationOwnerRouter implements AutoCloseable {
         return new Attempt(unknown(request,receiver==null?target:receiver.identity(),reason),receiver,retained!=null&&retained.dispatched());
     }
 
-    private Attempt invokeLocal(Request request, Identity target, long revision, boolean manualFull) {
+    private Attempt invokeLocal(Request request, Identity target, long revision, boolean manualFull, boolean manualRows) {
         // The entry already owns a paid control worker. Local storage preparation can outlast
         // the member RPC deadline, so reserve locally under the same identity and roster checks.
         Receiver receiver = null;
         try {
             receiver = probe(target, revision);
             if (receiver == null) return new Attempt(rejected(request, target, null), null, false);
-            return new Attempt(receive(request, target, revision, manualFull), receiver, true);
+            return new Attempt(receive(request, target, revision, manualFull, manualRows), receiver, true);
         } catch (CancellationException | RejectedExecutionException | HazelcastInstanceNotActiveException
                 | TargetDisconnectedException | TargetNotMemberException | OperationTimeoutException unavailable) {
             return new Attempt(unknown(request, target, null), receiver, receiver != null);
@@ -353,12 +358,15 @@ final class ValidationOwnerRouter implements AutoCloseable {
                 owner==null?0:owner.executionGeneration(),owner==null?0:owner.topologyRevision(),value.reasonCode()),result.disposed());
     }
     private Reply receive(Request request, Identity expected, long revision, boolean manualFull) {
+        return receive(request, expected, revision, manualFull, false);
+    }
+    private Reply receive(Request request, Identity expected, long revision, boolean manualFull, boolean manualRows) {
         boolean entered = false;
         try {
             var current = roster();
             if (current.revision != revision || !expected.matches(member.getCluster().getLocalMember())
                     || !expected.equals(current.identities.get(expected.node))) return rejected(request, expected, null);
-            entered = true; var result = Objects.requireNonNull(local.reserve(request, manualFull));
+            entered = true; var result = Objects.requireNonNull(manualRows ? local.reserveManualRows(request) : local.reserve(request, manualFull));
             requireActive(); if (!current.same(roster())) return unknown(request, expected, result.reasonCode());
             var owner = result.owner();
             if (owner != null && (!owner.clusterId().equals(current.cluster) || !owner.pipelineId().equals(request.pipeline())

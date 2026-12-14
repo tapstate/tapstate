@@ -2089,6 +2089,47 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     new MongoValidationAdmissionStore(client, database, configuration.clusterId, this::requireOpen, authority),
                     cache.validationControlHandle(authority, local)));
         }
+        /** A read-only negative check for obsolete rights. An active slot or an older
+         * permission still requires the ordinary fenced recovery and cleanup path. */
+        public Optional<ClosedCountLedger> settledRowLedger(io.tapstate.core.validation.ValidationOwner owner) {
+            requireOpen();
+            if (countOwner != null || !pipelineId().equals(owner.pipelineId())) throw MongoValidationPreparations.fenced();
+            var observed = new MongoValidationClaimObservation(configuration.connection.database(),
+                    configuration.bindings, scope(), pipelineId());
+            var ledger = cache.observeClosedCountLedger(observed, original.subject(), owner);
+            if (ledger.isEmpty()) return ledger;
+            var store = new MongoValidationAdmissionStore(configuration.connection.client(), configuration.connection.database(),
+                    configuration.clusterId, this::requireOpen, new MongoValidationPreparations.Authority(original));
+            if (!store.transaction(session -> store.rowPermissionsCurrent(session, owner))) return Optional.empty();
+            // Confirm the same live owner and closed ledger after the independent CONFIG read.
+            var checked = cache.observeClosedCountLedger(observed, original.subject(), owner);
+            requireOpen();
+            return ledger.equals(checked) ? checked : Optional.empty();
+        }
+
+        /** Preserve ordinary owner authority. Only the two handshakes for a manual scan combine their reads. */
+        public io.tapstate.spi.store.ValidationControlStore manualRowsControl() {
+            var current = control();
+            return current instanceof MongoValidationControlStore store ? store.forManualRows() : current;
+        }
+
+        /** Internal single-member startup check. No proof is carried across transactions or requests. */
+        public boolean settledFullHistory(io.tapstate.spi.store.WorkloadClaimFence node,
+                io.tapstate.spi.store.ValidationTaskStore.Snapshot saved, io.tapstate.core.validation.ValidationRunSpec spec) {
+            if (saved.closed() || !pipelineId().equals(saved.task().pipelineId())
+                    || spec.mode() != io.tapstate.core.validation.ValidationMode.FULL
+                    || spec.method() != io.tapstate.core.validation.ValidationMethod.FULL_COLUMN
+                    || !spec.task().equals(saved.comparison())) return false;
+            int keep = saved.settings().full().historyLimit();
+            if (!(history() instanceof MongoValidationControlStore controls)) return false;
+            var statuses = controls.settledFull(node, saved.task(), spec, keep);
+            if (statuses.isEmpty() || !(reports() instanceof MongoValidationResultStore reports)) return false;
+            var retention = new io.tapstate.spi.store.ValidationReports.Retention(saved.task(), spec.mode(), keep, statuses.get());
+            if (!reports.matchesSettledFull(retention, spec)) return false;
+            var result = reports.retain(retention);
+            return !result.blocked() && result.removed() == 0 && result.retained() == statuses.get().size();
+        }
+
         public io.tapstate.spi.store.ValidationRunHistory history() { requireOpen(); return cache.validationHistory(original, local); }
         public io.tapstate.spi.store.ValidationReportAdmission admissions() {
             requireCurrent(); return new MongoValidationAdmissionStore(configuration.connection.client(), configuration.connection.database(), configuration.clusterId,

@@ -184,6 +184,35 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         }catch(RuntimeException bad){throw unreadable("observation-metadata");}
         return value;
     }
+    boolean matchesSettledFull(Retention command, ValidationRunSpec spec) {
+        admission.requirePipeline(command.task().pipelineId());
+        var expected = MongoValidationTaskCodec.run(spec);
+        return admission.transaction(session -> {
+            var remaining = new java.util.HashMap<Reference, io.tapstate.spi.store.ValidationControlStore.Status>();
+            for (var item : command.pending()) {
+                if (remaining.put(reference(item.run().admission()), item) != null) return false;
+            }
+            var filter = new Document("_id.clusterId", clusterId).append("_id.pipelineId", command.task().pipelineId())
+                    .append("_id.taskId", command.task().taskId()).append("admission.mode", ValidationMode.FULL.name())
+                    .append("admission.taskGeneration", command.task().generation().toString());
+            try (var cursor = reports.withDocumentClass(RawBsonDocument.class).find(session, filter)
+                    .batchSize(4).limit(remaining.size() + 1).iterator()) {
+                while (cursor.hasNext()) {
+                    var row = decodeBounded(cursor.next(), reports.getCodecRegistry().get(Document.class),
+                            MAX_REPORT_HEADER_BYTES, "report-bson-size");
+                    if (!expected.equals(row.get("specSnapshot"))) return false;
+                    var report = snapshot(row, spec);
+                    var known = remaining.remove(report.reference());
+                    if (known == null || !known.run().admission().equals(report.admission()) || !report.closed()
+                            || report.terminal() != known.state() || !known.endedAt().equals(report.endedAt())
+                            || report.stopReason() != known.stopReason()
+                            || number(terminal(row), "countingGeneration") != known.run().countingGeneration()) return false;
+                }
+            }
+            return remaining.isEmpty();
+        });
+    }
+
     @Override public Cleanup retain(Retention command){
         Objects.requireNonNull(command);if(!clusterId.equals(command.task().clusterId()))throw invalid("report.clusterId");
         admission.requirePipeline(command.task().pipelineId());
@@ -483,10 +512,11 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
     private static Reference reference(io.tapstate.spi.store.ValidationReportAdmission.Start start){
         return new Reference(start.task().pipelineId(),start.task().taskId(),start.run().mode(),start.run().runId(),start.task().generation(),start.sequence());
     }
-    private Snapshot snapshot(Document row){
+    private Snapshot snapshot(Document row){ return snapshot(row, null); }
+    private Snapshot snapshot(Document row, ValidationRunSpec verified){
         try{
             var start=start(row);var spec=row.get("specSnapshot",Document.class);if(spec==null)throw unreadable("report-specification");
-            var specification=MongoValidationTaskCodec.run(spec);var terminal=terminal(row);var facts=terminal==null?observation(row):terminal;var counts=new ArrayList<ValidationCountCheck>();
+            var specification=verified == null ? MongoValidationTaskCodec.run(spec) : verified;var terminal=terminal(row);var facts=terminal==null?observation(row):terminal;var counts=new ArrayList<ValidationCountCheck>();
             if(!specification.fingerprint().equals(start.run().specHash()))throw unreadable("report-specification");
             long summaryBytes=countSummaryBytes(row)+tableFailureBytes(row);
             var failures=tableFailures(row,specification);

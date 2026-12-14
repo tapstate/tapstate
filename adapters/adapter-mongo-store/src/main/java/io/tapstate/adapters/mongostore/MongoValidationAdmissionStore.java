@@ -593,6 +593,13 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
             throw unreadable("original-permission-closure");
     }
 
+    boolean rowPermissionsCurrent(ClientSession session, io.tapstate.core.validation.ValidationOwner current) {
+        if (validation == null || validation.closing() || validation.manualCount()
+                || !validation.pipelineId().equals(current.pipelineId()) || !clusterId.equals(current.clusterId()))
+            throw unreadable("obsolete-permission-closure");
+        return pipelinePermissionsCurrent(session, database, clusterId, current.pipelineId(), current.claimGeneration(), true);
+    }
+
     boolean countPermissionsCurrent(ClientSession session, io.tapstate.core.validation.ValidationOwner current) {
         if (validation == null || !validation.manualCount()) throw unreadable("obsolete-permission-closure");
         validation.requireCountStartOwner(session, current);
@@ -712,10 +719,14 @@ final class MongoValidationAdmissionStore implements ValidationReportAdmission {
         if (report.getBoolean("closed")) throw unreadable("original-report-closed");
     }
     void requireRunSnapshotInTransaction(ClientSession session, Start start, io.tapstate.core.validation.ValidationRunSpec snapshot) {
+        requireDirectStart(session, start, snapshot, false);
+    }
+    void requireDirectStart(ClientSession session, Start start, io.tapstate.core.validation.ValidationRunSpec snapshot, boolean born) {
         var task=requireOriginalInTransaction(session,start,false);
         if (task.containsKey("definition") && snapshot == null)
             throw new TapstateException(ValidationError.INVALID_CONTRACT, Map.of("field", "control.specSnapshot"), null);
         if (snapshot != null) new Open(start, snapshot);
+        if (born) requireBornReport(task, reports.find(session, new Document("_id", reportId(start.run()))).first(), start);
     }
     boolean savedDelayInTransaction(ClientSession session, Start start, long revision, java.util.UUID command, long delayMillis) {
         var task = task(session, start); if (task == null || Boolean.TRUE.equals(task.get("closed"))) return false;

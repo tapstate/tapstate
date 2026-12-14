@@ -37,6 +37,7 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
     private final Runnable requireActive;
     private final MongoCollection<Document> rows;
     private final MongoValidationPreparations.Authority validation;
+    private final boolean manualRows;
 
     MongoValidationControlStore(MongoClient client, MongoDatabase database, CacheBusinessScope scope, Runnable requireActive) {
         this(client, database, scope, requireActive, null);
@@ -44,10 +45,26 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
 
     MongoValidationControlStore(MongoClient client, MongoDatabase database, CacheBusinessScope scope, Runnable requireActive,
             MongoValidationPreparations.Authority validation) {
+        this(client, database, scope, requireActive, validation, false);
+    }
+
+    private MongoValidationControlStore(MongoClient client, MongoDatabase database, CacheBusinessScope scope,
+            Runnable requireActive, MongoValidationPreparations.Authority validation, boolean manualRows) {
+        this.manualRows = manualRows;
         this.client = Objects.requireNonNull(client); this.database = Objects.requireNonNull(database);
         this.scope = Objects.requireNonNull(scope); this.requireActive = Objects.requireNonNull(requireActive);
         rows = SystemCollections.VALIDATION_RUNS.on(database);
         this.validation = validation;
+    }
+
+    MongoValidationControlStore forManualRows() {
+        if (validation == null || validation.closing() || validation.manualCount()) throw fenced();
+        return new MongoValidationControlStore(client, database, scope, requireActive, validation, true);
+    }
+
+    private boolean directStart(Run run) {
+        return manualRows && run.snapshot() != null && run.snapshot().mode() == ValidationMode.FULL
+                && run.snapshot().method() == ValidationMethod.FULL_COLUMN && !run.snapshot().task().hasOperatorBindings();
     }
 
     @Override public Join join(Run run) { return join(run, ValidationRunState.STARTING); }
@@ -63,10 +80,12 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
         Objects.requireNonNull(run);
         // The original BORN check includes the CONFIG preparation and binding checks.
         boolean manualCount = initialState == ValidationRunState.RUNNING && validation != null && validation.manualCount();
-        if (!manualCount) requireJoinAdmission(run, initialState);
-        Runnable configFence = manualCount ? () -> requireJoinAdmission(run, initialState) : null;
+        boolean manualDirect = directStart(run) && initialState == ValidationRunState.STARTING;
+        Runnable configFence = manualDirect ? () -> validation.requireDirectStart(run, false)
+                : manualCount ? () -> requireJoinAdmission(run, initialState) : null;
+        if (configFence == null) requireJoinAdmission(run, initialState);
         var joined = transaction(run.identity().owner(), true, configFence, (session, preparedControl) -> {
-            var control = manualCount ? preparedControl : control(session, run.identity().owner().pipelineId());
+            var control = configFence != null ? preparedControl : control(session, run.identity().owner().pipelineId());
             var existing = row(session, run);
             if (existing != null) {
                 if (existing.getBoolean("retired") || state(existing).terminal() || control.getBoolean("closed")) return Join.GENERATION_CLOSED;
@@ -103,7 +122,7 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
             }
             return Join.JOINED;
         });
-        if (!manualCount) requireJoinAdmission(run, initialState);
+        if (configFence == null) requireJoinAdmission(run, initialState);
         return joined;
     }
 
@@ -180,6 +199,37 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
         return transaction(authority, false, session -> {
             control(session, authority.pipelineId()); var row = row(session, original);
             return row == null ? Optional.empty() : Optional.of(new Status(decodeRun(row), state(row), row.getBoolean("retired"), endedAt(row),stopReason(row)));
+        });
+    }
+
+    // A single bounded snapshot can prove an entirely settled history. Mixed specs,
+    // unretired controls and histories requiring cleanup use the ordinary reconciler.
+    Optional<List<Status>> settledFull(WorkloadClaimFence node, ValidationReportAdmission.Task task,
+                                      ValidationRunSpec spec, int keep) {
+        if (!scope.clusterId().equals(task.clusterId())) throw fenced();
+        return readHistory(node, task.pipelineId(), session -> {
+            var filter = new Document("_id.kind", "run").append("_id.clusterId", scope.clusterId())
+                    .append("_id.pipelineId", task.pipelineId()).append("_id.taskId", task.taskId())
+                    .append("_id.mode", ValidationMode.FULL.name()).append("admission.taskGeneration", task.generation().toString());
+            var expected = MongoValidationTaskCodec.run(spec);
+            var result = new ArrayList<Status>();
+            try (var cursor = rows.find(session, filter).projection(controlHeader().append("specSnapshot", 1))
+                    .limit(keep + 1).batchSize(4).iterator()) {
+                while (cursor.hasNext()) {
+                    if (result.size() == keep) return Optional.empty();
+                    var row = cursor.next();
+                    if (!expected.equals(row.remove("specSnapshot"))) return Optional.empty();
+                    bounded(row, 32 * 1024);
+                    var run = decodeRun(row);
+                    requireRow(row, run, false);
+                    if (!run.admission().task().equals(task) || !Boolean.TRUE.equals(row.get("retired"))
+                            || state(row) != ValidationRunState.COMPLETED || endedAt(row) == null || stopReason(row) != null)
+                        return Optional.empty();
+                    new ValidationReportAdmission.Open(run.admission(), spec);
+                    result.add(new Status(run, state(row), true, endedAt(row), null));
+                }
+            }
+            return Optional.of(List.copyOf(result));
         });
     }
 
@@ -316,9 +366,12 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
 
     @Override public Mutation transition(Transition command) {
         Objects.requireNonNull(command); var run = command.run();
-        requireTransitionAdmission(command);
-        var changed = transaction(run.identity().owner(), command.next() == ValidationRunState.RUNNING, session -> {
-            var control = control(session, run.identity().owner().pipelineId()); var row = row(session, run, command.next() == ValidationRunState.RUNNING);
+        boolean starting = command.next() == ValidationRunState.RUNNING;
+        Runnable configFence = starting && directStart(run) ? () -> validation.requireDirectStart(run, true) : null;
+        if (configFence == null) requireTransitionAdmission(command);
+        var changed = transaction(run.identity().owner(), starting, configFence, (session, preparedControl) -> {
+            var control = configFence != null ? preparedControl : control(session, run.identity().owner().pipelineId());
+            var row = row(session, run, starting);
             if (row == null || row.getBoolean("retired") || !current(control, run) || !slot(control, run)) return Mutation.STALE;
             var current = state(row);
             if (current == command.next()) return Mutation.ALREADY_APPLIED;
@@ -329,7 +382,7 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
             updateRun(session, run, row, values);
             return Mutation.APPLIED;
         });
-        requireTransitionAdmission(command);
+        if (configFence == null) requireTransitionAdmission(command);
         return changed;
     }
 

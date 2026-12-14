@@ -133,7 +133,15 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     @Override public Result reserve(Request request) { return reserve(request, false); }
 
     @Override public Result reserve(Request request, boolean manualCountHint) {
-        requireActive();var attempt=new ReserveAttempt(request, manualCountHint);var failures=new ValidationFailureLatch();
+        return reserve(request, manualCountHint, false);
+    }
+
+    @Override public Result reserveManualRows(Request request) {
+        return reserve(request, false, true);
+    }
+
+    private Result reserve(Request request, boolean manualCountHint, boolean manualRows) {
+        requireActive();var attempt=new ReserveAttempt(request, manualCountHint, manualRows);var failures=new ValidationFailureLatch();
         var local=pipeline(request.pipeline());attempt.local=local;
         if(!local.lock.tryLock()){unpin(local);return new Result(Outcome.BUSY,null,null);}
         Result result=null;Throwable bodyFailure=null,cleanupFailure=null;
@@ -151,8 +159,11 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     private final class ReserveAttempt {
         private final Request request;
         private final boolean manualCountHint;
+        private final boolean manualRows;
         private Pipeline local;private Reservation operation;private Handoff handoff;
-        private ReserveAttempt(Request request, boolean manualCountHint){this.request=request;this.manualCountHint=manualCountHint;}
+        private ReserveAttempt(Request request, boolean manualCountHint, boolean manualRows){
+            this.request=request;this.manualCountHint=manualCountHint;this.manualRows=manualRows;
+        }
         private Result prepare(){
             try {
                 boolean manualCount = manualCountHint && request.mode().equals("FULL");
@@ -213,7 +224,10 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 operation.claimUncertain = true;
                 if (replacementGeneration != null && !access(local).generation().equals(replacementGeneration))
                     throw unauthorized(local.pipeline);
-                var selectedOwner = ensureOwner(local, manualCount);
+                boolean directFull = manualRows && operation.spec.mode() == ValidationMode.FULL
+                        && operation.spec.method() == ValidationMethod.FULL_COLUMN && !operation.spec.task().hasOperatorBindings();
+                operation.directFull = directFull;
+                var selectedOwner = ensureOwner(local, manualCount, directFull);
                 operation.claimUncertain = false;
                 if (selectedOwner == null) return operation.redirect();
                 var owner = selectedOwner.owner();
@@ -224,7 +238,8 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 if(operation.quotaMetadata!=null){owner.quotaMetadata=operation.quotaMetadata;owner.quotaGeneration=owner.countingGeneration;}
                 if (!selectedOwner.obsoleteChecked() && !closeObsolete(local, owner, manualCount))
                     throw invalid("owner.obsoletePermissions");
-                if (!manualCount || needsQuota(operation.spec)) {
+                if ((!manualCount || needsQuota(operation.spec))
+                        && !(directFull && local.access.settledFullHistory(node.get(), saved, operation.spec))) {
                     NativeValidationReportHistory.reconcile(local.access,node.get(),saved,java.time.Clock.systemUTC(),
                             known->local.access.control().expire(new ValidationControlStore.Expiration(owner.lease.owner(),known)));
                 }
@@ -367,11 +382,12 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
 
     private record SelectedOwner(Owner owner, boolean obsoleteChecked) {}
 
-    private SelectedOwner ensureOwner(Pipeline local, boolean manualCount) {
+    private SelectedOwner ensureOwner(Pipeline local, boolean manualCount, boolean directFull) {
         var current = local.owner;
         if (current != null && !current.retired.get() && current.lease.authorized()) {
-            if (current.countingGeneration == 0) return initializeOwner(local, current, manualCount);
-            var observed = closedCountLedger(current, manualCount);
+            if (current.countingGeneration == 0) return initializeOwner(local, current, manualCount, directFull);
+            var observed = directFull ? access(local).settledRowLedger(current.lease.owner())
+                    : closedCountLedger(current, manualCount);
             if (observed.isPresent()) {
                 var ledger = observed.orElseThrow();
                 if (!current.lease.owner().equals(ledger.owner()) || ledger.countingGeneration() != current.countingGeneration)
@@ -382,7 +398,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                         && snapshot.countingGeneration() == current.countingGeneration)) return new SelectedOwner(current, false);
             }
             current.retire();
-            if (!manualCount) current.lease.close();
+            if (!manualCount && !directFull) current.lease.close();
             local.owner = null;
         } else if (current != null) { current.retire(); local.owner = null; }
         var actualNode = node.get();
@@ -410,6 +426,17 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
             granted = tenure.claim();
             claims = new ClusterWorkloadClaims(tenure.claims(), membership);
             countAccess = tenure.access();
+        } else if (directFull) {
+            // The ordinary validation claim store advances both generations in one fenced write.
+            // Keep the row quota, report birth and STARTING transition separate from COUNT.
+            claims = new ClusterWorkloadClaims(access.claims(), membership);
+            var topology = membership.committed();
+            if (topology == null) throw unauthorized(local.pipeline);
+            askedAt = System.nanoTime();
+            var acquired = claims.acquireValidationExecution(key, actualNode.owner(), topology.revision(), ttl);
+            if (acquired.isEmpty()) return null;
+            if (!topology.equals(membership.committed())) throw unauthorized(local.pipeline);
+            granted = acquired.orElseThrow();
         } else {
             claims = new ClusterWorkloadClaims(access.claims(), membership);
             var previous = claims.read(key);
@@ -432,12 +459,16 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         owner.countAccess = countAccess;
         local.owner = owner;
         owner.lease.maintain(timers.renewals, timers.deadlines, renewal, Duration.ofMillis(250)); owner.lease.require();
-        return initializeOwner(local, owner, manualCount);
+        return initializeOwner(local, owner, manualCount, directFull);
     }
 
-    private SelectedOwner initializeOwner(Pipeline local, Owner owner, boolean manualCount) {
-        if (!closeObsolete(local, owner, manualCount)) throw invalid("owner.obsoletePermissions");
-        var observed = closedCountLedger(owner, manualCount);
+    private SelectedOwner initializeOwner(Pipeline local, Owner owner, boolean manualCount, boolean directFull) {
+        var observed = directFull ? access(local).settledRowLedger(owner.lease.owner()) : Optional.<MongoConfigurationDomain.ValidationAccess.ClosedCountLedger>empty();
+        if (observed.isEmpty()) {
+            if (!closeObsolete(local, owner, manualCount)) throw invalid("owner.obsoletePermissions");
+            observed = closedCountLedger(owner, manualCount);
+        }
+        owner.lease.require();
         if (observed.isPresent()) {
             long generation = observed.orElseThrow().countingGeneration();
             if (generation == Long.MAX_VALUE) throw invalid("owner.countingGeneration");
@@ -446,8 +477,8 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         }
         var control = ownerControl(local, owner, manualCount);
         var snapshot = control.snapshot(owner.lease.owner());
-        // Reuse only a clean check from this reservation after the COUNT epoch was registered.
-        boolean reusable = manualCount && owner.countAccess != null && snapshot.active().isEmpty();
+        // Reuse this reservation's cleanup only on an empty ledger. Recovery can change permissions.
+        boolean reusable = (directFull || manualCount && owner.countAccess != null) && snapshot.active().isEmpty();
         if (!snapshot.active().isEmpty()) {
             // Recovery must validate the obsolete report under its original identity.
             var recovery = manualCount && owner.countAccess != null ? access(local).control() : control;
@@ -698,6 +729,11 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         synchronized ValidationMemberResources.Metadata takeQuotaMetadata(){
             requireReserved();var frame=quotaMetadata;if(frame==null)throw new IllegalStateException("root quota was not admitted with its original declaration");
             quotaMetadata=null;return frame;
+        }
+        private boolean directFull;
+        ValidationControlStore startControl() {
+            requireReserved();
+            return directFull ? access.manualRowsControl() : access.control();
         }
         ValidationRunSpec spec() { requireReserved(); return spec; }
         ValidationMemberResources.Run resources() { requireReserved(); return bound; }

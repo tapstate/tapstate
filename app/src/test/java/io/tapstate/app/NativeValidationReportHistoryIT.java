@@ -15,6 +15,59 @@ import static org.assertj.core.api.Assertions.*;
 @RequiresDocker
 class NativeValidationReportHistoryIT {
     @Container static final MongoDBContainer MONGO=NativeValidationOwnerReservationsIT.MONGO;
+    @Test void manualFullBatchesOnlyMatchingSettledOriginals() throws Exception {
+        try (var f = new NativeValidationOwnerReservationsIT.Fixture()) {
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 1, f.comparison,
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), UUID.randomUUID())))
+                    .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var request = new ValidationOwnerRouter.Request("flow", "task", f.task.generation(), 2, 1, "FULL",
+                    UUID.randomUUID(), UUID.randomUUID().toString());
+            var accepted = f.owners.reserveManualRows(request);
+            assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+            var node = WorkloadClaimFence.from(f.node);
+            var access = f.configuration.loadValidationAccess("flow", f.scope, f.cache, () -> {});
+            var saved = f.tasks.read("flow", "task").orElseThrow();
+            var spec = new ValidationRunSpec(f.comparison, ValidationMode.FULL, ValidationMethod.FULL_COLUMN);
+            var counts = new ArrayList<Integer>();
+            var owner = accepted.owner();
+            var claims = access.claims();
+            var key = ValidationClaims.key("cluster", "flow");
+            for (int i = 1; i <= 6; i++) {
+                if (i > 1) {
+                    var next = claims.acquireValidationExecution(key, f.node.owner(), 1, Duration.ofMinutes(5)).orElseThrow();
+                    assertThat(next.executionGeneration()).isGreaterThan(owner.executionGeneration());
+                    owner = ValidationClaims.owner("flow", next);
+                }
+                var run = ended(f, access, owner, f.task, 2, i, spec);
+                assertThat(access.settledFullHistory(node, saved, spec)).isFalse();
+                NativeValidationReportHistory.reconcile(access, node, saved, Clock.systemUTC(),
+                        unused -> { throw new AssertionError("Premature expiry"); });
+                if (i == 1 || i == 6) {
+                    var field = Class.forName("io.tapstate.adapters.mongostore.MongoCommandObservation").getDeclaredField("CURRENT");
+                    field.setAccessible(true);
+                    @SuppressWarnings("unchecked")
+                    var listener = (ThreadLocal<java.util.function.Consumer<String>>) field.get(null);
+                    var commands = new ArrayList<String>();
+                    listener.set(commands::add);
+                    try { assertThat(access.settledFullHistory(node, saved, spec)).isTrue(); }
+                    finally { listener.remove(); }
+                    assertThat(commands).contains("find", "commitTransaction").doesNotContain("abortTransaction");
+                    counts.add(commands.size());
+                }
+                assertThat(access.history().terminal(node, run)).isPresent();
+            }
+            // Only the two bounded cursor continuations grow between one and six settled runs.
+            assertThat(counts.getLast()).isLessThanOrEqualTo(counts.getFirst() + 2);
+            var reports = f.raw.getDatabase(f.configName).getCollection("validation_reports");
+            var filter = new Document("_id.runId", "original-3");
+            var change = new Document("$inc", new Document("terminalMetadata.countingGeneration", 1L));
+            assertThat(reports.updateOne(filter, change).getModifiedCount()).isOne();
+            assertThat(access.settledFullHistory(node, saved, spec)).isFalse();
+            assertThatThrownBy(() -> NativeValidationReportHistory.reconcile(access, node, saved,
+                    Clock.systemUTC(), ignored -> {})).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        }
+    }
+
     @Test void aDamagedTaskCannotStarveTheNextHealthyHistory()throws Exception{
         try(var f=new NativeValidationOwnerReservationsIT.Fixture()){
             var request=f.request("FULL",1);var accepted=f.owners.reserve(request);assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
@@ -122,7 +175,11 @@ class NativeValidationReportHistoryIT {
     }
     private static ValidationControlStore.Run ended(NativeValidationOwnerReservationsIT.Fixture f,
             io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationAccess access,ValidationOwner owner,ValidationReportAdmission.Task task,long revision,int sequence){
-        var spec=new ValidationRunSpec(f.comparison,ValidationMode.FULL,ValidationMethod.COUNT);
+        return ended(f, access, owner, task, revision, sequence, new ValidationRunSpec(f.comparison,ValidationMode.FULL,ValidationMethod.COUNT));
+    }
+    private static ValidationControlStore.Run ended(NativeValidationOwnerReservationsIT.Fixture f,
+            io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationAccess access, ValidationOwner owner,
+            ValidationReportAdmission.Task task, long revision, int sequence, ValidationRunSpec spec) {
         var identity=new ValidationRunIdentity(owner,task.taskId(),"original-"+sequence,ValidationMode.FULL,spec.fingerprint(),1,"rules");
         var start=new ValidationReportAdmission.Start(task,revision,sequence,UUID.randomUUID().toString(),identity);
         assertThat(access.admissions().reserve(start)).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
@@ -130,7 +187,7 @@ class NativeValidationReportHistoryIT {
         assertThat(access.control().join(original)).isEqualTo(ValidationControlStore.Join.JOINED);
         assertThat(access.admissions().open(new ValidationReportAdmission.Open(start,spec))).isEqualTo(ValidationReportAdmission.Birth.CREATED);
         var read=new ValidationCheckEvent.ReadBoundary("count","v1",Instant.EPOCH,Instant.EPOCH);
-        access.results().publishCount(new ValidationResultStore.CountWrite(start.report(),spec,new ValidationCountCheck(identity,"mapping","out",1,1,read,read)));
+        if (spec.method() == ValidationMethod.COUNT) access.results().publishCount(new ValidationResultStore.CountWrite(start.report(),spec,new ValidationCountCheck(identity,"mapping","out",1,1,read,read)));
         access.control().transition(new ValidationControlStore.Transition(original,ValidationRunState.STARTING,ValidationRunState.RUNNING));
         access.admissions().close(start);
         access.control().transition(new ValidationControlStore.Transition(original,ValidationRunState.RUNNING,ValidationRunState.COMPLETED));
