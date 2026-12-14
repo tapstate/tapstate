@@ -398,12 +398,21 @@ final class TargetModelResolver {
             shared.merge(target.name(), target, (left, right) -> unionTable(left, right, append));
         }
         var result = new LinkedHashMap<String, TargetTable>();
-        resolved.forEach((stream, table) -> result.put(stream, shared.get(table.name())));
+        resolved.forEach((stream, table) -> {
+            var model = shared.get(table.name());
+            // The connector decides whether a preserved source id is needed for this physical target.
+            result.put(stream, Objects.equals(model.unwindIdentity(), table.unwindIdentity()) ? model
+                    : new TargetTable(model.name(), model.fields(), model.indexes(), table.unwindIdentity(),
+                            model.matchFields(), model.matchOriginHash(), model.uniqueMatchKey(), model.createMatchIndex()));
+        });
         return Collections.unmodifiableMap(result);
     }
 
     private static TargetTable unionTable(TargetTable left, TargetTable right, boolean append) {
-        if (left.fields().size() != right.fields().size() || !Objects.equals(left.unwindIdentity(), right.unwindIdentity())
+        if (left.fields().size() != right.fields().size()
+                || (left.unwindIdentity() == null) != (right.unwindIdentity() == null)
+                || left.unwindIdentity() != null && !left.unwindIdentity().parentKey().equals(right.unwindIdentity().parentKey())
+                || left.uniqueMatchKey() != right.uniqueMatchKey() || left.createMatchIndex() != right.createMatchIndex()
                 || !Objects.equals(left.matchFields(), right.matchFields())
                 || !Objects.equals(left.matchOriginHash(), right.matchOriginHash())
                 || !append && !left.writeKey().equals(right.writeKey())) throw incompatibleUnion(left);
@@ -421,7 +430,8 @@ final class TargetModelResolver {
         }
         var indexes = left.indexes().stream().filter(index -> !append || !index.unique())
                 .filter(right.indexes()::contains).toList();
-        return new TargetTable(left.name(), fields, indexes, left.unwindIdentity(), left.matchFields(), left.matchOriginHash());
+        return new TargetTable(left.name(), fields, indexes, left.unwindIdentity(), left.matchFields(), left.matchOriginHash(),
+                left.uniqueMatchKey(), left.createMatchIndex());
     }
 
     private static TapstateException incompatibleUnion(TargetTable target) {
