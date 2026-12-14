@@ -76,7 +76,7 @@ final class ValidationNestedProgram {
         }
         if (!metadata.keySet().containsAll(branches.parts().keySet())) throw invalid();
         plan = ValidationNestRelations.compileFull(declaration.step().id(),declaration.root(),declaration.inputs().keySet(),
-                metadata,new ValidationNestRelations.Limits(64,32,512*1024));
+                metadata,new ValidationNestRelations.Limits(64,32,512L*1024));
         identity = ValidationStaticMap.compile(plan.node(),new TransformBody.MapProjection(Map.of()),ROW);
     }
 

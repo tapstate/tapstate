@@ -147,7 +147,7 @@ public final class RollupExpressions {
     static CelAbstractSyntaxTree validationAst(String field, String expression, boolean predicate) {
         requireValidationLength(expression);
         var ast = evaluableAst(expression, predicate);
-        var nodes = CelNavigableAst.fromAst(ast).getRoot().allNodes().limit(VALIDATION_EXPRESSION_NODES + 1).toList();
+        var nodes = CelNavigableAst.fromAst(ast).getRoot().allNodes().limit(VALIDATION_EXPRESSION_NODES + 1L).toList();
         if (nodes.size() > VALIDATION_EXPRESSION_NODES) throw validationLimit();
         for (var node : nodes) {
             var expr = node.expr();

@@ -16,7 +16,7 @@ import static io.tapstate.core.validation.ValidationOperatorBinding.Strategy.*;
 final class ValidationOperatorProgram {
     static final ValidationValues.Limits ROW = new ValidationValues.Limits(64L * 1024, 8192, 32);
     static final ValidationLinearRules.Limits LIMITS = new ValidationLinearRules.Limits(
-            new ValidationPredicate.Limits(ROW, 100000, false), 128, 1024 * 1024);
+            new ValidationPredicate.Limits(ROW, 100000, false), 128, 1024L * 1024);
 
     private ValidationOperatorProgram() {}
 

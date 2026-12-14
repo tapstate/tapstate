@@ -69,7 +69,7 @@ public final class RollupFold {
         private final Map<Expression, Prepared> programs = new HashMap<>();
 
         public static void requireProgramLimit(Stream<RollupSpec> specs) {
-            long programs = specs.flatMap(spec -> expressions(spec).stream()).distinct().limit(MAX_PROGRAMS + 1).count();
+            long programs = specs.flatMap(spec -> expressions(spec).stream()).distinct().limit(MAX_PROGRAMS + 1L).count();
             if (programs > MAX_PROGRAMS) throw RollupExpressions.validationLimit();
         }
 

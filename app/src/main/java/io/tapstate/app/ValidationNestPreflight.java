@@ -146,7 +146,7 @@ final class ValidationNestPreflight {
         final ValidationNestRelations.Plan plan;
         try {
             plan = ValidationNestRelations.compileFull(node, declaration.root(), declaration.inputs().keySet(),
-                    constraints, new ValidationNestRelations.Limits(ValidationOperatorBinding.MAX_RELATIONS, 32, 512 * 1024));
+                    constraints, new ValidationNestRelations.Limits(ValidationOperatorBinding.MAX_RELATIONS, 32, 512L * 1024));
         } catch (TapstateException unsupported) {
             if (unsupported.code() != ValidationError.RULE_UNSUPPORTED) throw unsupported;
             return new Inspection(new ValidationRelationEvidence(List.of(), List.of(unverified(node, (String) unsupported.args().get("field")))), Map.of());

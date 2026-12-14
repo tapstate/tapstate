@@ -229,7 +229,7 @@ public final class PdkValidationCounts implements AutoCloseable {
             finally { names.seal(); }
         }
         var result = new HashMap<String,TableFacts>();
-        long remaining = 512 * 1024;
+        long remaining = 512L * 1024;
         for (var name : selected.stream().sorted().toList()) {
             check();
             Boolean present = enumerate == null ? null : names.observed.contains(name);

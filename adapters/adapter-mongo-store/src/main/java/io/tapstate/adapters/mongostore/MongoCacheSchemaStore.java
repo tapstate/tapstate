@@ -186,7 +186,7 @@ final class MongoCacheSchemaStore implements SchemaStore {
             var captured = rows.aggregate(session, List.of(new Document("$match", filter),
                     new Document("$project", capturedRow()))).first();
             if (captured == null) throw unreadable(id);
-            if (captured.getBoolean("large")) return Optional.empty();
+            if (captured.getBoolean("large").booleanValue()) return Optional.empty();
             var row = captured.get("value", Document.class);
             var table = access.payload(row);
             table.remove("_id"); table.remove(GENERATION); table.remove("order");

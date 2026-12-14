@@ -27,7 +27,7 @@ final class MongoValidationStoredObservation {
             if (!Integer.valueOf(2).equals(payload.get("evidenceVersion"))
                     || !(payload.get("noSourceRow") instanceof Boolean noSourceRow)
                     || !(payload.get("sourceExhausted") instanceof Boolean sourceExhausted)
-                    || noSourceRow && (!sourceExhausted || binding.comparisonKey().stream()
+                    || noSourceRow.booleanValue() && (!sourceExhausted.booleanValue() || binding.comparisonKey().stream()
                             .noneMatch(component -> component.origin() == ValidationOperatorBinding.Origin.DECLARATION)))
                 throw unreadable();
             requireKeyDomains(root.rootKey(), binding.comparisonKey().stream().map(ValidationOperatorBinding.Component::binding).toList());
@@ -206,7 +206,7 @@ final class MongoValidationStoredObservation {
         } else if (row.get("logicalType") != null || row.get("value") != null) throw unreadable();
     }
 
-    private static final ValidationValues.Limits SAMPLE_LIMITS = new ValidationValues.Limits(1024 * 1024, 65536, 64);
+    private static final ValidationValues.Limits SAMPLE_LIMITS = new ValidationValues.Limits(1024L * 1024, 65536, 64);
     private record Sample(ValidationPhysicalIdentity identity, Map<String, ?> fields) {}
 
     private static void requireRowKey(ValidationValues.Row row, List<ValidationKeyBinding.Component> components, ValidationKey expected) {

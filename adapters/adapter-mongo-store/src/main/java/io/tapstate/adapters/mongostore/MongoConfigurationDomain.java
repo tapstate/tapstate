@@ -2523,7 +2523,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             if (ledger.isEmpty()) return ledger;
             var store = new MongoValidationAdmissionStore(configuration.connection.client(), configuration.connection.database(),
                     configuration.clusterId, this::requireOpen, new MongoValidationPreparations.Authority(original));
-            if (!store.transaction(session -> store.rowPermissionsCurrent(session, owner))) return Optional.empty();
+            boolean current = store.transaction(session -> store.rowPermissionsCurrent(session, owner));
+            if (!current) return Optional.empty();
             // Confirm the same live owner and closed ledger after the independent CONFIG read.
             var checked = cache.observeClosedCountLedger(observed, original.subject(), owner);
             requireOpen();

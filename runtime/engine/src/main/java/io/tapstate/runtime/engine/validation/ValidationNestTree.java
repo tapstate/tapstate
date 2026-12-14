@@ -315,7 +315,7 @@ public final class ValidationNestTree {
                         issue(sourceIssue);
                         uncertainty = List.of(sourceIssue.finding());
                     }
-                } else if (!result.matches()) {
+                } else if (Boolean.FALSE.equals(result.matches())) {
                     disposition = ValidationRelationRows.Disposition.EXCLUDED;
                 }
             }
