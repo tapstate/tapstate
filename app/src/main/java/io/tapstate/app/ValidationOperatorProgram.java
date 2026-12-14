@@ -208,7 +208,7 @@ final class ValidationOperatorProgram {
                 continue;
             }
             if (!binding.relations().isEmpty()) throw invalid("unexpectedRelations");
-            if (binding.source().strategy() == NATIVE_COUNT) {
+            if (binding.source().strategy() != ORDERED_SCAN) {
                 if (output.steps().values().stream().anyMatch(step -> !(step.body() instanceof TransformBody.MapProjection)))
                     throw invalid("nativeParticipation");
             }

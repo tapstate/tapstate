@@ -110,5 +110,9 @@
   "TS0300028": {
     "message": "New full validation bindings cannot be saved or started for pipeline {pipeline} while versioned writes are disabled.",
     "solution": "Wait until compatible runtimes are deployed and new writes are enabled. Existing direct validation remains available."
+  },
+  "TS0300029": {
+    "message": "Node {node} cannot read the full contents of table {table}.",
+    "solution": "Choose a connector that can read all records in this table, then check again."
   }
 }

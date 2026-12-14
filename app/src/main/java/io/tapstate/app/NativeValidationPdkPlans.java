@@ -165,8 +165,8 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                 var artifact=artifacts.get(resource.id());
                 if(artifact==null)throw invalid("artifactScope");
                 var op=declared.mapping().operator();
-                if (op!=null) {
-                    var side=source?op.source():op.target();
+                var side = op == null ? null : source ? op.source() : op.target();
+                if (side != null) {
                     if (side.strategy()==ValidationOperatorBinding.Strategy.ORDERED_SCAN)
                         return scan(resource,artifact,table,side,source?declared.mapping():null,source?replays.get(declared.mapping().mappingId()):null,source?programs.get(declared.mapping().mappingId()):null,
                                 source && saved.join(declared.mapping().mappingId())!=null ?
@@ -184,10 +184,11 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                 }catch(RuntimeException|Error failed){
                     if(reader!=null)reader.close();lease.close();throw failed;
                 }
+                boolean batch = side != null && side.strategy() == ValidationOperatorBinding.Strategy.BATCH_SCAN;
                 require();guard.run();var started=clock.instant();long count;
                 try {
                     var range = source ? saved.countRanges.get(declared.mapping().mappingId()) : null;
-                    count = range == null ? reader.count() : reader.countRange(range);
+                    count = batch ? reader.countBatch() : range == null ? reader.count() : reader.countRange(range);
                 } catch (RuntimeException failed) {
                     if (!reader.drained()) throw failed;
                     throw NativeValidationReportFailure.forTable(failed, source
@@ -195,7 +196,7 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                 }
                 require();guard.run();
                 return new ValidationCountScan.Scalar(table,count,new ValidationCheckEvent.ReadBoundary(
-                        UUID.randomUUID().toString(),"pdk-native-count-v1",started,clock.instant()));
+                        UUID.randomUUID().toString(),batch ? "pdk-batch-count-v1" : "pdk-native-count-v1",started,clock.instant()));
             }finally{
                 try{if(current!=null)current.releaseIfDrained();}finally{reading.set(false);clearDrainedMetadata();}
             }

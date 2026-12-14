@@ -29,7 +29,8 @@ final class ValidationInputPlan {
             return null;
         }
         if (input.advancedQuery()) return null;
-        if (!input.role().equals("DEPENDENCY")) return ValidationError.FULL_KEY_STREAM_UNAVAILABLE;
+        if (!input.role().equals("DEPENDENCY"))
+            return input.batchRead() ? ValidationError.FULL_KEY_STREAM_UNAVAILABLE : ValidationError.FULL_SCOPE_READ_UNAVAILABLE;
         return input.batchRead() ? null : ValidationError.FULL_RELATION_READ_INCOMPLETE;
     }
 

@@ -1,6 +1,8 @@
 package io.tapstate.adapters.pdk;
 
 import io.tapdata.entity.schema.TapTable;
+import io.tapdata.entity.event.TapEvent;
+import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.pdk.apis.entity.TapAdvanceFilter;
 import io.tapdata.pdk.apis.entity.QueryOperator;
 import io.tapstate.core.validation.ValidationPredicate;
@@ -83,8 +85,13 @@ public final class PdkValidationCounts implements AutoCloseable {
 
     /** One original count attempt using the connector's native count contract. */
     public long count() { return attempt(false, false).count(); }
+    /** Count all snapshot events from a fresh independent batch read, without reusing an offset. */
+    public long countBatch() {
+        return attempt(false, false, Set.of(), false, null, new BatchCount()).count();
+    }
+
     public long countRange(Range range) {
-        return attempt(false, false, Set.of(), false, Objects.requireNonNull(range)).count();
+        return attempt(false, false, Set.of(), false, Objects.requireNonNull(range), null).count();
     }
 
     /** An absent native count function leaves the scan on the PDK-ordered path. */
@@ -138,9 +145,9 @@ public final class PdkValidationCounts implements AutoCloseable {
         return attempt(metadataOnly, optional, Set.of(), false);
     }
     private Outcome attempt(boolean metadataOnly, boolean optional, Set<String> tables, boolean inspectIndexes) {
-        return attempt(metadataOnly, optional, tables, inspectIndexes, null);
+        return attempt(metadataOnly, optional, tables, inspectIndexes, null, null);
     }
-    private Outcome attempt(boolean metadataOnly, boolean optional, Set<String> tables, boolean inspectIndexes, Range range) {
+    private Outcome attempt(boolean metadataOnly, boolean optional, Set<String> tables, boolean inspectIndexes, Range range, BatchCount batch) {
         synchronized (state) {
             if(cancelled)throw new TapstateException(ValidationError.READ_CANCELLED,Map.of("table",request.table()),null);
             if (started || returned) throw invalid("alreadyAttempted");
@@ -154,9 +161,23 @@ public final class PdkValidationCounts implements AutoCloseable {
             check();
             outcome=opened.underLoader(() -> {
                 check(); opened.connector().init(opened.context()); check();
-                // COUNT never discovers value models: schema discovery may sample business rows.
+                // Preflight and scalar native counts never discover value models: discovery may sample business rows.
                 if (!tables.isEmpty()) return new Outcome(null,null,null,inputs(opened,tables,inspectIndexes,!optional));
                 var table = new TapTable(request.table());
+                if (batch != null) {
+                    var read = opened.functions().getBatchReadFunction();
+                    if (read == null) throw missing("batch-read");
+                    // Only an admitted batch scan may discover the column-bearing snapshot descriptor.
+                    opened.connector().discoverSchema(opened.context(), List.of(request.table()), 2, batch::discovered);
+                    var descriptor = batch.descriptor();
+                    opened.fillFieldTypes(descriptor);
+                    opened.context().setTableMap(PdkCapturePort.tableMap(Map.of(request.table(), descriptor)));
+                    check();
+                    try { read.batchRead(opened.context(), descriptor, null, BatchCount.SIZE, batch::accept); }
+                    finally { batch.seal(); }
+                    check();
+                    return new Outcome(null, batch.total, null);
+                }
                 if (metadataOnly) requireTable(opened);
                 var function = opened.functions().getCountByPartitionFilterFunction();
                 var operation=function==null?null:Operation.PARTITION_FILTER;
@@ -309,6 +330,54 @@ public final class PdkValidationCounts implements AutoCloseable {
         finally { names.seal(); }
         names.requireFound();
     }
+    private final class BatchCount {
+        private static final int SIZE = 64;
+        private long total;
+        private boolean sealed;
+
+        private TapTable model;
+        private boolean reading;
+
+        synchronized void discovered(List<TapTable> tables) {
+            try {
+                check();
+                if (reading || tables == null || tables.size() > 1) throw protocol();
+                for (var table : tables) {
+                    if (model != null || table == null || !request.table().equals(table.getId())
+                            || table.getNameFieldMap() == null || table.getNameFieldMap().isEmpty()
+                            || table.getNameFieldMap().size() > 4096) throw protocol();
+                    model = table;
+                }
+            } catch (RuntimeException | Error failure) {
+                record(failure);
+                throw failure;
+            }
+        }
+
+        synchronized TapTable descriptor() {
+            check();
+            if (model == null) throw protocol();
+            reading = true;
+            return model;
+        }
+
+        synchronized void accept(List<TapEvent> events, Object offset) {
+            try {
+                check();
+                if (sealed || events == null || events.size() > SIZE) throw protocol();
+                for (var event : events) {
+                    if (!(event instanceof TapInsertRecordEvent row) || row.getAfter() == null
+                            || !request.table().equals(row.getTableId())) throw protocol();
+                }
+                total = Math.addExact(total, events.size());
+            } catch (RuntimeException | Error failure) {
+                record(failure);
+                throw failure;
+            }
+        }
+        synchronized void seal() { sealed = true; }
+    }
+
     private final class Names {
         private final Set<String> selected;
         private final Set<String> observed = new HashSet<>();

@@ -153,6 +153,33 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void directCountCanBindABatchOnlyTargetButCannotRecoverAnAbsentReader() {
+        var selected = ValidationSelectedDeclarations.preflight(inputs(
+                "serve: {from: input.orders, sync: [{id: out, source: target}]}", false), List.of(choice("orders")));
+        var draft = selected.mappings().getFirst().mapping();
+        var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        org.mockito.Mockito.when(scope.method()).thenReturn(io.tapstate.core.validation.ValidationMethod.COUNT);
+        var source = new io.tapstate.runtime.probe.ValidationEvaluation.Input("SOURCE", "input", "source_db",
+                "source_schema", "orders", "a".repeat(64), true, true, false, false, false, false, List.of(), "NATIVE_COUNT");
+        var order = List.of(draft.mappingId());
+        for (boolean batch : List.of(true, false)) {
+            var target = new io.tapstate.runtime.probe.ValidationEvaluation.Input("TARGET", "target", "target_db",
+                    null, "orders", "b".repeat(64), true, false, false, batch, false, false, List.of(), batch ? "BATCH_SCAN" : null);
+            org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(List.of(source, target));
+            var plan = ValidationOperatorCompiler.compile(scope, Map.of(), null, order);
+            if (!batch) {
+                assertThat(plan).isNull();
+                continue;
+            }
+            var binding = plan.comparison().mappings().getFirst().operator();
+            assertThat(binding.source().strategy().name()).isEqualTo("NATIVE_COUNT");
+            assertThat(binding.target().strategy().name()).isEqualTo("BATCH_SCAN");
+            assertThat(binding.target().physicalKey()).isEmpty();
+            assertThat(ValidationOperatorCompiler.compile(scope, Map.of(), plan.comparison(), order)).isEqualTo(plan);
+        }
+    }
+
     private static ValidationSelectedDeclarations view(String tail,String options) {
         var original=inputs("""
                 transforms:

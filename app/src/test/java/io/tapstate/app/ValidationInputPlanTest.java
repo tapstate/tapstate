@@ -12,12 +12,23 @@ class ValidationInputPlanTest {
         var target = input("TARGET",true,true,false,false);
         assertThat(ValidationInputPlan.refusal(ValidationMethod.COUNT,target)).isNull();
         for (var method : List.of(ValidationMethod.UNIQUE_KEY,ValidationMethod.FULL_COLUMN)) {
-            assertThat(ValidationInputPlan.refusal(method,target)).isEqualTo(ValidationError.FULL_KEY_STREAM_UNAVAILABLE);
+            assertThat(ValidationInputPlan.refusal(method,target)).isEqualTo(ValidationError.FULL_SCOPE_READ_UNAVAILABLE);
             assertThat(ValidationInputPlan.refusal(method,input("TARGET",true,true,true,false)))
                     .isEqualTo(ValidationError.FULL_KEY_STREAM_UNAVAILABLE);
             assertThat(ValidationInputPlan.refusal(method,input("DEPENDENCY",true,true,false,false)))
                     .isEqualTo(ValidationError.FULL_RELATION_READ_INCOMPLETE);
             assertThat(ValidationInputPlan.refusal(method,input("DEPENDENCY",true,true,false,true))).isNull();
+        }
+    }
+
+    @Test void removingTheLastCompleteReadDistinguishesTheCountAndKeyObligations() {
+        var target = input("TARGET", true, false, false, false);
+        assertThat(ValidationInputPlan.refusal(ValidationMethod.COUNT, target)).isEqualTo(ValidationError.FULL_EXACT_COUNT_UNAVAILABLE);
+        for (var method : List.of(ValidationMethod.UNIQUE_KEY, ValidationMethod.FULL_COLUMN)) {
+            assertThat(ValidationInputPlan.refusal(method, target)).isEqualTo(ValidationError.FULL_SCOPE_READ_UNAVAILABLE);
+            assertThat(ValidationInputPlan.refusal(method, input("TARGET", true, false, true, false)))
+                    .isEqualTo(ValidationError.FULL_KEY_STREAM_UNAVAILABLE);
+            assertThat(ValidationInputPlan.refusal(method, input("TARGET", true, false, false, true))).isNull();
         }
     }
 

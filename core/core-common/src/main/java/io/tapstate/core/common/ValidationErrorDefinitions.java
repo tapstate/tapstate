@@ -69,6 +69,9 @@ public final class ValidationErrorDefinitions {
     public static final ProductErrorDefinition FULL_WRITE_DISABLED =
             DEFINITIONS.define(28, Severity.ERROR, Set.of("pipeline"));
 
+    public static final ProductErrorDefinition FULL_SCOPE_READ_UNAVAILABLE =
+            DEFINITIONS.define(29, Severity.ERROR, Set.of("node", "table"));
+
     private ValidationErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

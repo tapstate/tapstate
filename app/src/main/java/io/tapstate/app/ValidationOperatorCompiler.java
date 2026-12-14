@@ -29,8 +29,8 @@ final class ValidationOperatorCompiler {
             for (var item : direct.comparison().mappings()) {
                 var inputs=scope.inputs(item.mappingId());
                 if (!count || inputs.isEmpty()) { mappings.put(item.mappingId(),item);continue; }
-                var source=side(scope,item.source(),inputs.getFirst(),true,null);
-                var target=side(scope,item.target(),inputs.getLast(),true,null);
+                var source=rawCount(scope,item.source(),inputs.getFirst());
+                var target=rawCount(scope,item.target(),inputs.getLast());
                 if(source==null || target==null)return null;
                 if(source.binding.strategy()==NATIVE_COUNT && target.binding.strategy()==NATIVE_COUNT)return null;
                 mappings.put(item.mappingId(),new ValidationTaskSpec.Mapping(item.mappingId(),item.outputKind(),item.outputId(),
@@ -134,7 +134,9 @@ final class ValidationOperatorCompiler {
                     ? ValidationOperatorProgram.range(output) : null;
             var rangeSide = range == null ? null : nativeRange(scope, draft.source(), inputs.getFirst(), range.field(),
                     nest == null ? null : nest.root().key());
-            var source = rangeSide != null ? rangeSide : side(scope,draft.source(),inputs.getFirst(),count && preservesRoots,
+            var source = rangeSide != null ? rangeSide
+                    : count && preservesRoots && linear ? rawCount(scope, draft.source(), inputs.getFirst())
+                    : side(scope,draft.source(),inputs.getFirst(),count && preservesRoots,
                     replay || aggregate!=null ? physicalFields : count ? null : confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList());
             var lastWriter = replay ? output.routes().getFirst().steps().reversed().stream()
                     .map(step -> step.body()).filter(body -> !(body instanceof TransformBody.Filter)).findFirst().orElse(null) : null;
@@ -147,8 +149,9 @@ final class ValidationOperatorCompiler {
                             || step.body() instanceof TransformBody.Filter
                             || step.body() instanceof TransformBody.MapProjection map && map.softDelete()==null
                             && map.fields().values().stream().noneMatch(FieldRule.Computed.class::isInstance));
-            var target = side(scope,draft.target(),inputs.getLast(),count,
-                    count ? null : confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList(),ordinalWrite,false);
+            var target = count ? rawCount(scope, draft.target(), inputs.getLast())
+                    : side(scope, draft.target(), inputs.getLast(), false,
+                            confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList(), ordinalWrite, false);
             if (source == null || target == null) return null;
             if(replay && source.binding.strategy()!=ORDERED_SCAN)return null;
             var rules = ValidationOperatorProgram.confirmed(ValidationOperatorProgram.rules(output,hashes.get(pipeline),jsonExpansions),
@@ -274,6 +277,16 @@ final class ValidationOperatorCompiler {
     }
 
     private record Side(ValidationTaskSpec.Table table,ValidationOperatorBinding.Side binding) {}
+
+    /** Only for a complete table whose rows each contribute one count. Keep established paths first. */
+    private static Side rawCount(NativeValidationMetadata.Scope scope, ValidationTaskSpec.Table table,
+                                 ValidationEvaluation.Input input) {
+        var current = side(scope, table, input, true, null);
+        if (current != null || !input.batchRead() || !Boolean.TRUE.equals(input.present())
+                || !input.table().equals(table.table()) || !input.sourceId().equals(table.sourceId())) return current;
+        return new Side(table, new ValidationOperatorBinding.Side(BATCH_SCAN, List.of(), input.artifactHash(),
+                CanonicalHash.ofText("batch-count-v1")));
+    }
 
     private static Side nativeRange(NativeValidationMetadata.Scope scope, ValidationTaskSpec.Table table,
                                     ValidationEvaluation.Input input, String field, List<String> rootKey) {

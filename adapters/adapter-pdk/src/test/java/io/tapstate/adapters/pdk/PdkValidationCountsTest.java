@@ -50,6 +50,27 @@ class PdkValidationCountsTest {
                         sink.accept(mode(c).equals("missing")?List.of():mode(c).equals("catalog")?List.of("records","other_records"):List.of("records"));
                     });
                     f.supportBatchCount((c,t) -> { throw new AssertionError("estimate fallback"); });
+                    f.supportBatchRead((c,t,offset,size,consumer) -> {
+                        loader();
+                        if (offset != null || size != 64) throw new AssertionError("wrong batch scope");
+                        if (t.getNameFieldMap() == null || t.getNameFieldMap().get("id").getTapType() == null
+                                || c.getTableMap().get("records") != t)
+                            throw new AssertionError("batch requires the discovered, typed table in its own context");
+                        var row = io.tapdata.entity.event.dml.TapInsertRecordEvent.create()
+                                .table(mode(c).equals("wrong") ? "other" : t.getId()).after(Map.of("id", 1L));
+                        if (mode(c).equals("empty")) return;
+                        try {
+                            consumer.accept(Collections.nCopies(mode(c).equals("oversized") ? 65 : 64, row), 1L);
+                        } catch (RuntimeException ignored) { return; }
+                        if (mode(c).equals("partial")) throw new java.io.IOException("source stopped");
+                        if (mode(c).equals("wait")) {
+                            ((CountDownLatch)c.getConnectionConfig().get("entered")).countDown();
+                            ((CountDownLatch)c.getConnectionConfig().get("release")).await();
+                        }
+                        consumer.accept(List.of(), 2L);
+                        for (int i=0; i<4; i++) consumer.accept(Collections.nCopies(64, row), i+3L);
+                        consumer.accept(Collections.nCopies(29, row), null);
+                    });
                     f.supportCountByPartitionFilterFunction((c,t,q) -> {
                         loader(); called(c,"counts");
                         if (!t.getId().equals("records") || q.getLimit()!=null || q.getSkip()!=null)
@@ -95,7 +116,12 @@ class PdkValidationCountsTest {
                         throw new Exception("first cleanup failed");
                 }
                 public void discoverSchema(TapConnectionContext c,List<String> t,int n,Consumer<List<TapTable>> sink) {
-                    throw new AssertionError("count must not discover or sample business values");
+                    if (!Set.of("batch", "wrong", "empty", "oversized", "partial", "wait").contains(mode(c)))
+                        throw new AssertionError("native count must not discover or sample business values");
+                    loader();
+                    if (!t.equals(List.of("records"))) throw new AssertionError("unexpected discovery scope");
+                    sink.accept(List.of(new TapTable("records").add(new io.tapdata.entity.schema.TapField("id","BIGINT")
+                            .tapType(new io.tapdata.entity.schema.type.TapNumber().fixed(true)))));
                 }
                 public ConnectionOptions connectionTest(TapConnectionContext c,Consumer<TestItem> sink) { return ConnectionOptions.create(); }
                 public int tableCount(TapConnectionContext c) { return 1; }
@@ -174,6 +200,43 @@ class PdkValidationCountsTest {
         }
         try (var reader=read(settings("zero"))) { assertThat(reader.count()).isZero(); }
     }
+    @Test void batchCountRequiresNormalReturnAndCountsOnlyTheSelectedTable() {
+        var input = settings("batch");
+        try (var reader = read(input)) {
+            assertThat(reader.countBatch()).isEqualTo(349);
+            assertThat((AtomicInteger)input.get("counts")).hasValue(0);
+            assertThat(reader.drained()).isTrue();
+        }
+        try (var reader = read(settings("empty"))) {
+            assertThat(reader.countBatch()).isZero();
+        }
+        for (var mode : List.of("wrong", "oversized", "partial")) {
+            try (var reader = read(settings(mode))) {
+                assertThatThrownBy(reader::countBatch).isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(mode.equals("partial")
+                                ? ValidationError.READ_FAILED : ValidationError.READ_PROTOCOL_VIOLATION));
+                assertThat(reader.drained()).isTrue();
+            }
+        }
+    }
+
+    @Test void cancellationCannotPublishAPartialBatchCountOrClaimEarlyDrain() throws Exception {
+        var input = settings("wait");
+        var release = (CountDownLatch) input.get("release");
+        try (var io = Executors.newSingleThreadExecutor(); var reader = read(input)) {
+            var pending = io.submit(reader::countBatch);
+            try {
+                assertThat(((CountDownLatch) input.get("entered")).await(5, TimeUnit.SECONDS)).isTrue();
+                reader.close();
+                assertThat(reader.drained()).isFalse();
+            } finally { release.countDown(); }
+            assertThatThrownBy(() -> pending.get(5, TimeUnit.SECONDS)).isInstanceOf(ExecutionException.class)
+                    .cause().isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(ValidationError.READ_CANCELLED));
+            assertThat(reader.drained()).isTrue();
+        }
+    }
+
     @Test void integerCountPreservesTheInclusiveBoundAndNeverRetriesWithAnEmptyFilter() {
         var range = new PdkValidationCounts.Range("amount", io.tapstate.core.validation.ValidationPredicate.Operator.GE, 10L);
         try (var reader = read(settings("range"))) {
