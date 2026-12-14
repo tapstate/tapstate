@@ -55,6 +55,65 @@ class ValidationLinearRulesTest {
     }
 
     @Test
+    void anElementKeyIdentifiesEachChildWhileAnOrdinalKeepsItsOriginalPosition() {
+        var steps = declarations("""
+                transforms:
+                  - {id: expanded, from: src.orders, type: unwind, path: items, element_key: sku, include_array_index: pos}
+                  - {id: kept, from: expanded, type: filter, expr: 'after.pos > 0'}
+                serve: {from: kept, sync: [{id: output, source: target}]}
+                """);
+        try (var replay = new ValidationReplay(steps, List.of("id"), "orders", () -> {})) {
+            assertThat(replay.outputFields()).containsExactly("id", "sku");
+            var item = Map.of("sku", 15L);
+            var parent = row(Map.of("id", 7L, "items", List.of(Map.of("sku", 11L), item)));
+            assertThat(replay.apply(parent)).singleElement().satisfies(result ->
+                    assertThat(result.fields()).containsEntry("sku", 15L).containsEntry("pos", 1L).containsEntry("items", item));
+            var duplicate = row(Map.of("id", 7L, "items", List.of(item, item, item)));
+            assertThatThrownBy(() -> replay.apply(duplicate)).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.args()).containsEntry("field", "validation.replayIdentity"));
+        }
+    }
+
+    @Test
+    void preservingAnEmptyArrayMustNotInventAnOrdinalForAnUpsertKey() {
+        var definition = """
+                transforms:
+                  - {id: expanded, from: src.orders, type: unwind, path: items, include_array_index: pos, preserve_null_and_empty_arrays: true}
+                serve: {from: expanded, sync: [{id: output, source: target, write_mode: %s}]}
+                """;
+        var empty = row(Map.of("id", 7L, "items", List.of()));
+        try (var append = new ValidationReplay(declarations(definition.formatted("append")), List.of("id"), "orders", () -> {});
+             var upsert = new ValidationReplay(declarations(definition.formatted("upsert")), List.of("id"), "orders", () -> {})) {
+            assertThat(append.apply(empty)).singleElement().satisfies(value ->
+                    assertThat(value.fields()).containsEntry("items", null).containsEntry("pos", null));
+            assertThatThrownBy(() -> upsert.apply(empty)).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.args()).containsEntry("field", "validation.replayIdentity"));
+            var nullMember = row(Map.of("id", 7L, "items", java.util.Collections.singletonList(null)));
+            assertThat(upsert.apply(nullMember)).singleElement().satisfies(value ->
+                    assertThat(value.fields()).containsEntry("items", null).containsEntry("pos", 0L));
+        }
+    }
+
+    @Test
+    void twoExpansionsRetainBothOrdinalsAcrossParents() {
+        var definition = declarations("""
+                transforms:
+                  - {id: lines, from: src.orders, type: unwind, path: items, include_array_index: line_no}
+                  - {id: labels, from: lines, type: unwind, path: tags, include_array_index: tag_no}
+                serve: {from: labels, sync: [{id: output, source: target}]}
+                """);
+        try (var replay = new ValidationReplay(definition, List.of("id"), "orders", () -> {})) {
+            assertThat(replay.outputFields()).containsExactly("id", "line_no", "tag_no");
+            for (long id : List.of(7L, 8L)) {
+                var parent = row(Map.of("id", id, "items", List.of(11L, 12L), "tags", List.of("a", "b")));
+                assertThat(replay.apply(parent)).extracting(value -> List.of(value.fields().get("id"),
+                        value.fields().get("line_no"), value.fields().get("tag_no")))
+                        .containsExactly(List.of(id, 0L, 0L), List.of(id, 0L, 1L), List.of(id, 1L, 0L), List.of(id, 1L, 1L));
+            }
+        }
+    }
+
+    @Test
     void onlyDeclaredArrayExpansionsSurviveRenameAndRetainPhysicalSamples() {
         var declaration = declarations("""
                 transforms:
@@ -473,6 +532,26 @@ class ValidationLinearRulesTest {
                 .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(ValidationError.READ_FAILED));
         assertThat(missing.closedRows).isOne();
         assertThat(missing.closed).isTrue();
+    }
+
+    @Test
+    void closingAnOrderedUnionReleasesBothTheCurrentBranchAndItsLookahead() {
+        var first = new Cursor(List.of(row(Map.of("id", 7L))));
+        var other = new Cursor(List.of(row(Map.of("id", 8L))));
+        var key = binding(List.of("id"));
+        var inputs = List.of(
+                new ValidationUnionRows.Input(new ValidationTaskSpec.Table("src", "src", null, null, "orders", "model", "codec"), key, first),
+                new ValidationUnionRows.Input(new ValidationTaskSpec.Table("src", "src", null, null, "history", "model", "codec"), key, other));
+        try (var groups = new ValidationUnionRows(inputs, false, () -> {}).orderedGroups(ROW.bytes(), Clock.systemUTC())) {
+            try (var group = groups.next().orElseThrow()) {
+                assertThat(first.closed).isFalse();
+                assertThat(other.closed).isFalse();
+            }
+        }
+        assertThat(first.closed).isTrue();
+        assertThat(other.closed).isTrue();
+        assertThat(first.closedRows).isOne();
+        assertThat(other.closedRows).isOne();
     }
 
     @Test

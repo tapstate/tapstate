@@ -34,7 +34,10 @@ final class ValidationTaskCompiler {
         }
         if(previous!=null&&!previous.pipelineId().equals(selected.original().selection().pipelineId()))throw invalid("previousPipeline");
         long revision=previous==null?1:previous.mappingRevision();
-        if(previous!=null&&!previous.mappings().equals(mappings)){if(revision>=Long.MAX_VALUE-1)throw invalid("mappingRevision");revision++;}
+        if (previous != null && !previous.mappings().equals(mappings)) {
+            if (revision >= Long.MAX_VALUE - 1) throw invalid("mappingRevision");
+            revision++;
+        }
         var comparison=new ValidationTaskSpec(selected.original().selection().pipelineId(),selected.original().dependencyHashes(),revision,RULES_VERSION,mappings);
         comparison.requireFor(method,ValidationMode.FULL);metadata.require();return new Compiled(comparison,fingerprint(comparison,method,metadata.mappings(),selected.original().parentGeneration()),method);
     }

@@ -86,6 +86,52 @@ class ValidationJoinPreflightTest {
         assertThat(result.findings()).isNotEmpty();
     }
 
+    @Test
+    void declaredJoinInputsAreNotEvidenceOfACompleteOrCurrentLookup() {
+        var join = step("LEFT", "c.id = o.customer_id", "o.id, c.name");
+        var sources = Map.of("o", FACT, "c", DIMENSION);
+        var declared = ValidationJoinPreflight.declarations(join, sources);
+        assertThat(declared.relations()).extracting(row -> row.alias()).containsExactlyInAnyOrder("o", "c");
+        assertThat(declared.relations()).allSatisfy(row -> {
+            assertThat(row.source().modelVersion()).isNull();
+            assertThat(row.lookup()).isEmpty();
+        });
+        var models = observed(TapstateType.INT64);
+        var plans = new java.util.ArrayList<io.tapstate.core.sql.JoinPlan>();
+        var fact = models.get("o");
+        var dimension = models.get("c");
+        var stale = new ValidationJoinPreflight.Model(dimension.table(), "previous", "codec", "a".repeat(64), false);
+        for (var incomplete : List.of(Map.of("o", fact), Map.of("o", fact, "c", fact), Map.of("o", fact, "c", stale))) {
+            var result = ValidationJoinPreflight.inspect(join, MAPPING, sources, incomplete, plans::add);
+            assertThat(result.findings()).isNotEmpty();
+            assertThat(result.relations()).allSatisfy(row -> assertThat(row.physicalIdentity()).isEmpty());
+            assertThat(plans).isEmpty();
+        }
+        var current = ValidationJoinPreflight.inspect(join, MAPPING, sources, models, plans::add);
+        assertThat(plans).hasSize(1);
+        assertThat(current.relations()).singleElement().satisfies(row -> {
+            assertThat(row.physicalIdentity()).containsExactly("id");
+            assertThat(row.lookup().getFirst().parentField()).isEqualTo("customer_id");
+            assertThat(row.lookup().getFirst().sourceField()).isEqualTo("id");
+        });
+    }
+
+    @Test
+    void aWithdrawnDimensionIdentityDoesNotReuseTheFactKeyOrAnUnrelatedModel() {
+        var models = observed(TapstateType.INT64);
+        var inputs = Map.of("o", FACT, "c", DIMENSION);
+        var unkeyed = new SourceTable("customers", models.get("c").table().fields(), List.of(), List.of());
+        var updated = Map.of("o", models.get("o"), "c", side(unkeyed));
+        var join = step("INNER", "o.customer_id = c.id", "o.id, c.name");
+        var missing = ValidationJoinPreflight.inspect(join, MAPPING, inputs, updated);
+        assertThat(missing.findings()).singleElement().satisfies(item -> assertThat(item.params()).containsEntry("field", "c/key"));
+        assertThat(missing.relations().getFirst().physicalIdentity()).isEmpty();
+        var wrongFact = new ValidationTaskSpec.Mapping("customers", MAPPING.outputKind(), "out", DIMENSION, MAPPING.target(), null);
+        var wrong = ValidationJoinPreflight.inspect(join, wrongFact, inputs, models);
+        assertThat(wrong.findings()).singleElement().satisfies(item -> assertThat(item.params()).containsEntry("field", "join.fact"));
+        assertThat(wrong.relations()).isEmpty();
+    }
+
     private static Step.Inline step(String kind, String condition, String projection) {
         return Step.inline("joined", FromClause.aliases(Map.of("o", FromRef.literal("source_orders.orders"),
                 "c", FromRef.literal("source_customers.customers"))), new TransformBody.Join(JoinEngine.BUILTIN,

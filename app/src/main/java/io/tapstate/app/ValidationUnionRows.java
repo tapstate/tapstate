@@ -41,6 +41,11 @@ final class ValidationUnionRows implements ValidationRowCursor {
         }
     }
 
+    /** The group reader owns this cursor and all branch cursors through the last pending group. */
+    ValidationOrderedGroups orderedGroups(long rowBytes, java.time.Clock clock) {
+        return new ValidationOrderedGroups(UUID.randomUUID().toString(), this, unused -> key(), rowBytes, clock);
+    }
+
     ValidationOrderedGroups.Key key(){return current;}
 
     private void advance(Input input,ValidationKey prior,long ordinal) {

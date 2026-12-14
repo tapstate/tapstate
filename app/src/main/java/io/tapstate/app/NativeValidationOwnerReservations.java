@@ -807,7 +807,11 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         synchronized void rememberTerminal(ValidationRunState state,boolean admitted,String code,boolean reportBorn,String cause){
             if(!state.terminal())throw new IllegalArgumentException("original terminal receipt needs a terminal state");
             if(terminal!=null){if(terminal!=state||terminalAdmitted!=admitted)throw new IllegalStateException("original terminal receipt changed");return;}
-            stopReason=cause;terminalAdmitted=admitted;terminalWithoutReport=!reportBorn;if(reason==null)reason=code;terminal=state;
+            stopReason=cause;
+            terminalAdmitted=admitted;
+            terminalWithoutReport=!reportBorn;
+            if (reason == null) reason = code;
+            terminal = state;
         }
         private boolean namesOriginal(ValidationReportAdmission.Start start){
             return start!=null&&bound!=null&&start.equals(new ValidationReportAdmission.Start(task(request),request.configurationRevision(),

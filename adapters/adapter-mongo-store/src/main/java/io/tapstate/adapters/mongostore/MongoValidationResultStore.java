@@ -102,7 +102,8 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             var id=new Document("report",report.get("_id")).append("rootHash",new Binary(java.util.HexFormat.of().parseHex(rootHash)));
             var row=decodeBounded(differences.withDocumentClass(RawBsonDocument.class).find(session,new Document("_id",id).append("openVersion",reference.sequence())).batchSize(1).first(),
                     differences.getCodecRegistry().get(Document.class),MAX_ROOT_BYTES,"root-bson-size");
-            if(row==null)return java.util.Optional.empty();var root=validateRoot(row,reference,original.specification());
+            if (row == null) return java.util.Optional.empty();
+            var root = validateRoot(row,reference,original.specification());
             return java.util.Optional.of(new RootDetail(rootHash,number(row,"revision"),root,portable(row.get("payload",Document.class))));
         });
     }

@@ -6,6 +6,12 @@ import io.tapstate.core.model.*;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.core.validation.ValidationError;
+import io.tapstate.core.validation.ValidationMethod;
+import io.tapstate.spi.store.ValidationReportAdmission;
+import io.tapstate.core.validation.ValidationTaskSpec;
+import io.tapstate.adapters.pdk.ConnectorRef;
+import io.tapstate.adapters.pdk.PdkValidationCounts;
+import io.tapstate.runtime.probe.ValidationEvaluation;
 import io.tapstate.spi.store.ValidationTaskStore;
 import java.util.*;
 import org.junit.jupiter.api.Test;
@@ -163,6 +169,7 @@ class ValidationSelectedDeclarationsTest {
                 if (capable && expression.equals("after.id >= 10")) {
                     assertThat(path.source().strategy().name()).isEqualTo("NATIVE_COUNT");
                     assertThat(path.rules().getFirst().version()).isEqualTo("integer-range-v1");
+                    verifySavedCountArtifacts(selected, spec);
                     assertThat(ValidationOperatorCompiler.compile(scope, Map.of(), spec, order).comparison()).isEqualTo(spec);
                 } else assertThat(path.source().strategy().name()).isEqualTo("ORDERED_SCAN");
                 if (!capable) oldScan = spec;
@@ -225,6 +232,71 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void countPreflightDistinguishesARetainedBatchPlanFromIncompatibleWritersAndMissingReads() {
+        var selected = ValidationSelectedDeclarations.preflight(inputs(
+                "serve: {from: input.orders, sync: [{id: out, source: target}]}", false), List.of(choice("orders")));
+        var draft = selected.mappings().getFirst().mapping();
+        var source = new ValidationEvaluation.Input("SOURCE", "input", "source_db", "source_schema", "orders",
+                "a".repeat(64), true, true, false, false, false, false, List.of(), "NATIVE_COUNT");
+        for (boolean allowed : List.of(false, true)) {
+            for (boolean batch : List.of(true, false)) {
+                var target = new ValidationEvaluation.Input("TARGET", "target", "target_db", null, "orders",
+                        "b".repeat(64), true, false, false, batch, false, false, List.of(), batch ? "BATCH_SCAN" : null);
+                var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+                org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+                org.mockito.Mockito.when(scope.method()).thenReturn(ValidationMethod.COUNT);
+                org.mockito.Mockito.when(scope.writesEnabled()).thenReturn(allowed);
+                org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(List.of(source, target));
+                org.mockito.Mockito.when(scope.mappings()).thenReturn(List.of(new NativeValidationMetadata.Mapping(draft.mappingId(),
+                        new NativeValidationMetadata.Side(null, PdkValidationCounts.Operation.PARTITION_FILTER, "a".repeat(64)),
+                        new NativeValidationMetadata.Side(null, null, "b".repeat(64),
+                                new PdkValidationCounts.Capabilities(null, batch, false)))));
+                var reader = org.mockito.Mockito.mock(NativeValidationMetadata.class);
+                var c = choice("orders");
+                var deadline = java.time.Instant.now().plusSeconds(5);
+                org.mockito.Mockito.when(reader.inspect(selected.original().selection(), List.of(c), ValidationMethod.COUNT,
+                        Map.of(), deadline, true)).thenReturn(scope);
+                var request = new ValidationEvaluation.Request(selected.original().selection(),
+                        List.of(new ValidationEvaluation.Choice(c.mappingId(), c.outputId(), c.sourceId(), c.table())),
+                        ValidationMethod.COUNT, Map.of(), null, deadline);
+                try (var evaluation = new NativeValidationEvaluation(reader).evaluate(request)) {
+                    var mapping = evaluation.view().mappings().getFirst();
+                    if (allowed && batch) {
+                        assertThat(mapping.inputs()).extracting(ValidationEvaluation.Input::readCandidate)
+                                .containsExactly("NATIVE_COUNT", "BATCH_SCAN");
+                        assertThat(evaluation.view().fingerprint()).isNotBlank();
+                        verifySavedCountArtifacts(selected, evaluation.comparison().orElseThrow());
+                    } else {
+                        assertThat(evaluation.comparison()).isEmpty();
+                        assertThat(evaluation.view().fingerprint()).isNull();
+                        assertThat(mapping.readiness()).isEqualTo(batch ? ValidationEvaluation.Readiness.WRITE_DISABLED
+                                : ValidationEvaluation.Readiness.UNAVAILABLE);
+                        assertThat(mapping.findings()).extracting(ValidationEvaluation.Finding::code)
+                                .contains(batch ? ValidationError.FULL_WRITE_DISABLED.code() : ValidationError.FULL_EXACT_COUNT_UNAVAILABLE.code());
+                    }
+                }
+            }
+        }
+    }
+
+    private static void verifySavedCountArtifacts(ValidationSelectedDeclarations selected, ValidationTaskSpec comparison) {
+        var task = new ValidationReportAdmission.Task("cluster", "flow", "task", UUID.randomUUID());
+        var command = UUID.randomUUID();
+        var snapshot = new ValidationTaskStore.Snapshot(task, 1, command, comparison,
+                ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT, 0), 1, command, false,
+                new ValidationTaskStore.Mode(1, null), new ValidationTaskStore.Mode(1, null));
+        var saved = ValidationSavedDeclarations.inspect(new ValidationTaskStore.Inputs(snapshot,
+                selected.original().configurationRevision(), selected.original().canonicalResources()), "target");
+        var original = org.mockito.Mockito.mock(ConnectorRef.class);
+        var target = org.mockito.Mockito.mock(ConnectorRef.class);
+        org.mockito.Mockito.when(original.contentHash()).thenReturn("a".repeat(64));
+        org.mockito.Mockito.when(target.contentHash()).thenReturn("b".repeat(64));
+        // A raw count needs no row transform, but both original connector bindings remain mandatory.
+        assertThat(ValidationOperatorProgram.compile(saved, Map.of("input", original, "target", target))).isEmpty();
+        assertThatThrownBy(() -> ValidationOperatorProgram.compile(saved, Map.of("input", original, "target", original)))
+                .isInstanceOf(TapstateException.class).hasMessageContaining("operator.artifact");
+    }
+
     private static ValidationSelectedDeclarations view(String tail,String options) {
         var original=inputs("""
                 transforms:
@@ -266,6 +338,7 @@ class ValidationSelectedDeclarationsTest {
             assertThat(op.source().strategy().name()).isEqualTo("NATIVE_COUNT");
             assertThat(op.target().strategy().name()).isEqualTo("NATIVE_COUNT");
             assertThat(op.relations()).isEmpty();
+            verifySavedCountArtifacts(selected, compiled.comparison());
         }
         for(var changed:List.of(view("type: filter, expr: 'after.id > 5'",""),
                 view("type: map, fields: {id: '=after.id + 1'}",""),

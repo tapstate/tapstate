@@ -344,28 +344,48 @@ final class NativeValidationMetadata {
             var connection = new ConnectionConfig(resource.id(), resource.connector(), resource.config());
             var probe = member.admitProbe();
             synchronized(this){if(closed){probe.close();throw invalid("scopeClosed");}active.add(probe);}
-            probe.released().whenComplete((ignored,failed)->{if(failed!=null)record(failed);synchronized(Scope.this){active.remove(probe);}releaseIfDone();});
+            observeRelease(probe);
             try {
-                var reader = new PdkValidationCounts(connection, ref, new PdkValidationCounts.Request(tables.iterator().next()),
-                        () -> { require(); probe.require(); }, name -> {
-                            if (directSources != null) for (var declared : directSources)
-                                ValidationDirectMappings.requireObservedSourceTable(declared,name);
-                        });
-                var drained = new CompletableFuture<Void>();
-                try { probe.retain(()->{try{reader.close();}finally{if(reader.drained())drained.complete(null);}},reader.callExited(),drained); }
-                catch(RuntimeException|Error refused){closeUnsubmitted(reader,refused);throw refused;}
-                var call = probe.queryExecutor().submit(() -> {
-                    try {
-                        return directSources == null ? reader.inspectInputs(tables, method != ValidationMethod.COUNT || writesEnabled())
-                                : reader.inspectRequiredTables(tables);
-                    }
-                    finally { if(reader.drained())drained.complete(null); }
-                });
-                return await(call);
+                return inspectRetained(probe, new PdkValidationCounts(connection, ref,
+                        new PdkValidationCounts.Request(tables.iterator().next()), () -> { require(); probe.require(); }, name -> {
+                            if (directSources != null) {
+                                for (var declared : directSources) ValidationDirectMappings.requireObservedSourceTable(declared, name);
+                            }
+                        }), tables, directSources != null);
             } finally {
                 probe.close();
                 await(probe.released().toCompletableFuture());
             }
+        }
+
+        private void observeRelease(ValidationMemberResources.Probe probe) {
+            probe.released().whenComplete((ignored, failed) -> {
+                if (failed != null) record(failed);
+                synchronized (Scope.this) { active.remove(probe); }
+                releaseIfDone();
+            });
+        }
+
+        /** Transfer cleanup to the probe before submission. Closing the scope waits for physical exit. */
+        private PdkValidationCounts.Inputs inspectRetained(ValidationMemberResources.Probe probe, PdkValidationCounts reader,
+                                                         Set<String> tables, boolean direct) {
+            var drained = new CompletableFuture<Void>();
+            try {
+                probe.retain(() -> {
+                    try { reader.close(); } finally { if (reader.drained()) drained.complete(null); }
+                }, reader.callExited(), drained);
+            } catch (RuntimeException | Error refused) {
+                closeUnsubmitted(reader, refused);
+                throw refused;
+            }
+            return await(probe.queryExecutor().submit(() -> {
+                try {
+                    return direct ? reader.inspectRequiredTables(tables)
+                            : reader.inspectInputs(tables, method != ValidationMethod.COUNT || writesEnabled());
+                } finally {
+                    if (reader.drained()) drained.complete(null);
+                }
+            }));
         }
         private ValidationRelationEvidence withDiscovery(ValidationRelationEvidence declaration, Map<String,ValidationTaskSpec.Table> tables) {
             if (schemas == null) return declaration;
@@ -461,7 +481,7 @@ final class NativeValidationMetadata {
             var connection=NativeValidationPdkRows.rowConnection(resource,artifact);
             var probe=member.admitProbeWithConsumer();
             synchronized(this){if(closed){probe.close();throw invalid("scopeClosed");}active.add(probe);}
-            probe.released().whenComplete((ignored,failed)->{if(failed!=null)record(failed);synchronized(Scope.this){active.remove(probe);}releaseIfDone();});
+            observeRelease(probe);
             try{
                 var projection=method==ValidationMethod.FULL_COLUMN?List.<String>of():fields;
                 var reader=PdkValidationReads.inspect(connection,artifact,CanonicalHash.of(resource),side.table(),projection,

@@ -323,8 +323,8 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
                     branches.add(new ValidationUnionRows.Input(table,physical,branch(table,physical,guard,filter != null),filter));
                 }
                 boolean countOnlyIdentity = !full() && declarations.get(index).sync().writeMode() != io.tapstate.core.model.WriteMode.APPEND;
-                var union=new ValidationUnionRows(branches, countOnlyIdentity, ()->{require();guard.run();});
-                return new ValidationOrderedGroups(UUID.randomUUID().toString(),union,unused->union.key(),ROW.bytes(),clock);
+                return new ValidationUnionRows(branches, countOnlyIdentity, () -> { require(); guard.run(); })
+                        .orderedGroups(ROW.bytes(), clock);
             }catch(RuntimeException|Error failed){
                 for(var input:branches)try{input.cursor().close();}catch(RuntimeException|Error cleanup){record(cleanup);}
                 throw failed;

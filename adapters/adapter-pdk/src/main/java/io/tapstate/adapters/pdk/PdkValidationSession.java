@@ -339,9 +339,12 @@ final class PdkValidationSession {
                         throw new TapstateException(ValidationError.RULE_UNSUPPORTED,Map.of("node",connectorId,"field",field.getName(),
                                 "rule","native-nested-codec-expansion-unproven"),null);
                 }
-                if(paged)for(var field:fields)
-                    if(PdkTypeMapping.resolve(field.getTapType()).type()==io.tapstate.core.common.TapstateType.UNKNOWN)
-                        throw new TapstateException(ValidationError.RULE_UNSUPPORTED,Map.of("node",connectorId,"field",field.getName(),"rule","field-model-unknown"),null);
+                if (paged) {
+                    for (var field : fields) {
+                        if (PdkTypeMapping.resolve(field.getTapType()).type() == io.tapstate.core.common.TapstateType.UNKNOWN)
+                            throw new TapstateException(ValidationError.RULE_UNSUPPORTED,Map.of("node",connectorId,"field",field.getName(),"rule","field-model-unknown"),null);
+                    }
+                }
                 if(paged&&scan.ascendingKeys().isEmpty())throw new TapstateException(ConnectorError.CAPABILITY_MISSING,
                         Map.of("connector",connectorId,"capability","bounded-query-stable-order"),null);
                 TapAdvanceFilter filter = TapAdvanceFilter.create().batchSize(scan.batchSize());

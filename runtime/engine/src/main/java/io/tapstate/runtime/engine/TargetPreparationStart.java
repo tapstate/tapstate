@@ -66,15 +66,7 @@ final class TargetPreparationStart implements ProcessorMetaSupplier {
             try {
                 targets.prepareTargets(context.hazelcastInstance());
             } catch (io.tapstate.core.common.TapstateException failure) {
-                // Retain the connector-redacted refusal before Jet replaces it with terminal job text.
-                var conflict = io.tapstate.core.common.ConnectorErrorDefinitions.UNION_APPEND_CONFLICT;
-                if (conflict.code().equals(failure.code().code()) && context.hazelcastInstance() != null) {
-                    var safe = new io.tapstate.core.common.FailureFact.PublicFailure(conflict.code(),
-                            Map.of("table", String.valueOf(failure.args().get("table")),
-                                    "fields", String.valueOf(failure.args().get("fields"))));
-                    JobFailureRegistry.of(context.hazelcastInstance()).forPlanning(context)
-                            .record(new io.tapstate.core.common.FailureFact(failure, Map.of(), safe));
-                }
+                recordUnionRefusal(context.hazelcastInstance(), context, failure);
                 throw failure;
             }
         } else {
@@ -93,6 +85,18 @@ final class TargetPreparationStart implements ProcessorMetaSupplier {
             }
         }
         delegate.init(context);
+    }
+
+    /** A directly driven supplier may have no member. Keep the original exception in either case. */
+    private static void recordUnionRefusal(com.hazelcast.core.HazelcastInstance member, Context context,
+                                           io.tapstate.core.common.TapstateException failure) {
+        var conflict = io.tapstate.core.common.ConnectorErrorDefinitions.UNION_APPEND_CONFLICT;
+        if (member == null || !conflict.code().equals(failure.code().code())) return;
+        var safe = new io.tapstate.core.common.FailureFact.PublicFailure(conflict.code(),
+                Map.of("table", String.valueOf(failure.args().get("table")),
+                        "fields", String.valueOf(failure.args().get("fields"))));
+        JobFailureRegistry.of(member).forPlanning(context)
+                .record(new io.tapstate.core.common.FailureFact(failure, Map.of(), safe));
     }
 
     private static boolean defersVerifiedCreation(PreparesTargets targets, String stream) {

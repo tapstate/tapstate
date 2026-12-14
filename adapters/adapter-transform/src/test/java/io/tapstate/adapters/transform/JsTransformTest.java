@@ -54,6 +54,25 @@ class JsTransformTest {
     }
 
     @Test
+    void validationScriptConditionsUseTheCurrentRowAndNeverBorrowPriorEventFacts() {
+        for (var op : List.of("===", "!==", ">", ">=", "<", "<=")) {
+            var source = "function process(r){if(r.after.amount " + op + " 10)return r;return null;}";
+            try (var replay = new ValidationScript(source, () -> {}, 65536, 1)) {
+                assertThat(replay.replay("orders", Map.of("amount", 10L))).as(op + " at boundary")
+                        .hasSize(List.of("===", ">=", "<=").contains(op) ? 1 : 0);
+                assertThat(replay.replay("orders", Map.of("amount", 11L))).as(op + " above boundary")
+                        .hasSize(List.of("!==", ">", ">=").contains(op) ? 1 : 0);
+            }
+        }
+        for (var condition : List.of("r.before.amount > 0", "r.ts > 0", "Math.random() > 0", "r.after.amount + 1 > 10")) {
+            String script = "function process(r){if(" + condition + ")return r;return null;}";
+            assertThatThrownBy(() -> new ValidationScript(script, () -> {}, 65536, 1))
+                    .as(condition).isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(TransformError.SCRIPT_OUTPUT_INVALID));
+        }
+    }
+
+    @Test
     void replayRejectsUnboundedStringGrowthBeforeExecutingGuestAssignments() {
         var growth = "function process(r){" + "r.after.x = r.after.x + r.after.x;".repeat(12) + "return r;}";
         assertThatThrownBy(() -> new ValidationScript(growth,()->{},2048,1)).isInstanceOf(TapstateException.class);

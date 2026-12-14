@@ -237,7 +237,11 @@ final class ValidationSelectedDeclarations {
     }
     ValidationTaskStore.DeclarationInputs original(){return original;}
     ArtifactStore artifacts(){return artifacts;}
-    ValidationDeclarations.Inspection mapping(String id){var value=inspections.get(id);if(value==null)throw invalid("mapping");return value;}
+    ValidationDeclarations.Inspection mapping(String id) {
+        var value = inspections.get(id);
+        if (value == null) throw invalid("mapping");
+        return value;
+    }
     List<ValidationDirectMappings.Declared> mappings(){return mappings;}
     List<ValidationTaskSpec.Mapping> operatorMappings(){return operatorMappings;}
     @Override public String toString(){return "ValidationSelectedDeclarations[mappings="+mappings.size()+"]";}

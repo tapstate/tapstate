@@ -247,12 +247,98 @@ class ValidationNestTreeTest {
         assertThat(fixture.opened).doesNotContain("product");
     }
 
+    @Test void childPredicateUsesTheMemberIdentityAndReportsAMissingInputAtThatMember() {
+        var fixture = new Fixture(); fixture.rootArrayOnly = true;
+        fixture.data.put("items", List.of(rootItem(11), rootItem(12)));
+        fixture.predicate = "after.items.exists(e, e.amount >= 6)";
+        assertThat(fixture.participates()).isTrue();
+        var absent = new HashMap<>(rootItem(11)); absent.remove("amount");
+        fixture = new Fixture(); fixture.rootArrayOnly = true; fixture.data.put("items", List.of(absent));
+        fixture.predicate = "after.items.exists(e, e.amount >= 6)";
+        var result = fixture.read(List.of(order()));
+        assertThat(result.counts()).containsEntry(Kind.SOURCE_FIELD_MISSING, 1L);
+        assertThat(result.findings().keySet()).anySatisfy(finding -> {
+            assertThat(finding.kind()).isEqualTo(Kind.SOURCE_FIELD_MISSING);
+            assertThat(finding.location().scope().ancestors()).containsExactly(new ValidationRoot.Ancestor(List.of("items"), key(11)));
+            assertThat(finding.location().fieldPath()).containsExactly("amount");
+        });
+        assertThat(result.notCompared()).isNotEmpty();
+        assertThat(result.observedAgreement()).isFalse();
+    }
+
+    @Test void countParticipationCannotTurnMissingPredicateInputIntoAnExcludedRoot() {
+        var included = new Fixture(); included.predicate = "after.customer.name == 'Ada'";
+        assertThat(included.participates()).isTrue();
+        var excluded = new Fixture(); excluded.predicate = "after.shipping.label == 'other'";
+        assertThat(excluded.participates()).isFalse();
+        var missing = new Fixture(); missing.predicate = "after.customer.unknown == 'Ada'";
+        assertThatThrownBy(missing::participates).isInstanceOfSatisfying(TapstateException.class,
+                error -> assertThat(error.code()).isEqualTo(ValidationError.READ_FAILED));
+        assertThat(missing.cursors).allSatisfy(cursor -> {
+            assertThat(cursor.closed).isTrue(); assertThat(cursor.borrowed).isEqualTo(cursor.released);
+        });
+    }
+
+    @Test void arraySizeCannotChooseAWinnerForDuplicateSourceMemberKeys() {
+        var fixture = new Fixture(); fixture.rootArrayOnly = true;
+        fixture.data.put("items", List.of(rootItem(11), rootItem(11)));
+        fixture.predicate = "size(after.items) == 1";
+        var result = fixture.read(List.of(order()));
+        assertThat(result.counts()).containsEntry(Kind.SOURCE_DUPLICATE, 1L);
+        assertThat(result.notCompared()).isNotEmpty();
+        assertThat(result.observedAgreement()).isFalse();
+        var empty = new Fixture(); empty.rootArrayOnly = true; empty.data.put("items", List.of());
+        empty.predicate = "size(after.items) == 0";
+        assertThat(empty.participates()).isTrue();
+    }
+
+    @Test void orderedDuplicateRootsDoNotOpenChildLookupsOrChooseAContentWinner() {
+        var fixture = new Fixture();
+        try (var merge = new ValidationOrderedMerge(
+                new ValidationOrderedGroups("source", fixture.cursor("root", List.of(order(), order())),
+                        row -> new ValidationOrderedGroups.Key(key(102), identity("root", 102)), ROW.bytes(), CLOCK),
+                new ValidationOrderedGroups("target", fixture.cursor("target", List.of(target(false, false))),
+                        row -> new ValidationOrderedGroups.Key(key(102), identity("target", 102)), ROW.bytes(), CLOCK));
+             var pair = merge.next().orElseThrow()) {
+            var result = fixture.tree().readOrdered(ROOT, pair, ValidationMethod.FULL_COLUMN, CLOCK, () -> {}, fixture.rule("root"),
+                    raw -> new ValidationRootReader.Target(raw, identity("target", 102)));
+            assertThat(result.counts()).containsOnlyKeys(Kind.SOURCE_DUPLICATE);
+            assertThat(fixture.opened).containsExactly("root", "target");
+        }
+        assertThat(fixture.cursors).allSatisfy(cursor -> {
+            assertThat(cursor.closed).isTrue(); assertThat(cursor.borrowed).isEqualTo(cursor.released);
+        });
+    }
+
+    @Test void flatKeyChecksDistinguishWrongMissingAndInvalidTargetIdentityWithoutComparingValues() {
+        for (Object actual : List.of(78, "wrong-domain", "absent")) {
+            var fixture = new Fixture(); fixture.flat = true; fixture.flatKeys = true;
+            var shipment = Map.<String, Object>of("ship_key", 77, "order_id", 102, "zip", "02101");
+            fixture.data.put("shipping", List.of(shipment));
+            var target = new HashMap<>(order()); target.putAll(shipment); target.put("zip", "unrelated-value");
+            if (actual.equals("absent")) target.remove("ship_key"); else target.put("ship_key", actual);
+            try (var merge = new ValidationOrderedMerge(
+                    new ValidationOrderedGroups("source", fixture.cursor("root", List.of(order())),
+                            row -> new ValidationOrderedGroups.Key(key(102), identity("root", 102)), ROW.bytes(), CLOCK),
+                    new ValidationOrderedGroups("target", fixture.cursor("target", List.of(target)),
+                            row -> new ValidationOrderedGroups.Key(key(102), identity("target", 102)), ROW.bytes(), CLOCK));
+                 var pair = merge.next().orElseThrow()) {
+                var result = fixture.tree().readOrdered(ROOT, pair, ValidationMethod.UNIQUE_KEY, CLOCK, () -> {}, fixture.rule("root"),
+                        raw -> new ValidationRootReader.Target(raw, identity("target", 102)));
+                var expected = actual.equals("absent") ? Kind.TARGET_MISSING : actual instanceof Number ? Kind.TARGET_IDENTITY : Kind.TARGET_KEY_INVALID;
+                assertThat(result.counts()).containsOnlyKeys(expected);
+                assertThat(result.findings().keySet()).singleElement().satisfies(finding ->
+                        assertThat(finding.location().fieldPath()).containsExactly("ship_key"));
+            }
+        }
+    }
+
     private static final class Fixture {
         final Map<String, List<Map<String, Object>>> data = new HashMap<>();
         final List<String> opened = new ArrayList<>(); final List<Cursor> cursors = new ArrayList<>();
         final AtomicInteger queryIds = new AtomicInteger(); boolean partialProduct; boolean failProduct; int queryLimit = 20;
         boolean excludeItems; String sourceElement = "id"; boolean noChildren; long bytes = 32 * 1024 * 1024;
-        boolean wideTarget; boolean foreignEvidence; boolean partialItem; int rowLimit = 100; boolean rootArrayOnly; boolean flat; boolean flatChildren; boolean flatOptionalObject;
+        boolean wideTarget; boolean foreignEvidence; boolean partialItem; int rowLimit = 100; boolean rootArrayOnly; boolean flat; boolean flatChildren; boolean flatOptionalObject; boolean flatKeys; String predicate;
         Fixture() {
             data.put("root", List.of(order())); data.put("customer", List.of(Map.of("id", 9, "name", "Ada")));
             data.put("items", List.of(item(11), item(12)));
@@ -260,6 +346,15 @@ class ValidationNestTreeTest {
             data.put("shipping", List.of(Map.of("id", 77, "label", "ship")));
         }
         ValidationRootCheck read(List<Map<String, Object>> targets) {
+            return tree().read(ROOT, new ValidationRootReader.Query("root-source", "v1", () -> cursor("root", data.get("root"))),
+                    new ValidationRootReader.Query("target", "v1", () -> cursor("target", targets)), CLOCK, () -> {}, rule("root"), raw -> {
+                        var fields = new HashMap<String, Object>(raw.fields()); if (wideTarget) fields.put("payload", "x".repeat(90_000));
+                        return new ValidationRootReader.Target(wideTarget ? row(fields) : raw,
+                                identity("target", ((Number) raw.fields().get("id")).longValue()));
+                    });
+        }
+        boolean participates() { return tree().countParticipation(ROOT, "root-source", row(data.get("root").getFirst()), CLOCK, () -> {}, rule("root")); }
+        ValidationNestTree tree() {
             var product = embed("product", Map.of("id", "product_id"), EmbedAs.OBJECT, List.of());
             var items = embed("items", Map.of("customer_id", "id"), EmbedAs.ARRAY, List.of(product));
             var customer = embed("customer", Map.of("id", "customer_id"), EmbedAs.OBJECT, List.of(items));
@@ -278,18 +373,14 @@ class ValidationNestTreeTest {
             var plan = ValidationNestRelations.compile("tree", root,
                     data.keySet(), Map.of(), new ValidationNestRelations.Limits(16, 8, 1024 * 1024));
             var bindings = new LinkedHashMap<List<String>, ValidationNestTree.Binding>(); bind(plan.children(), bindings);
-            var tree = ValidationNestTree.forFull(new ValidationNestObjectProjection.Scope(ROOT.run(), "mapping", "output"), plan,
+            return ValidationNestTree.forFull(new ValidationNestObjectProjection.Scope(ROOT.run(), "mapping", "output"), plan,
                     new ValidationNestObjectProjection.RootKeys(ID, ID), bindings,
                     new ValidationNestTree.Limits(ROW, bytes, 64 * 1024 * 1024, 100_000,
                             queryLimit, rowLimit, 8, 20, new Limits(4 * 1024 * 1024, 100, 100, 256, 20)), Set.of(), String::equals,
                     Optional.empty(), flat ? Map.of(List.of("$flat[shipping]"),
-                            new ValidationNestTree.Contribution(List.of("ship_key", "order_id", "zip"), List.of())) : Map.of());
-            return tree.read(ROOT, new ValidationRootReader.Query("root-source", "v1", () -> cursor("root", data.get("root"))),
-                    new ValidationRootReader.Query("target", "v1", () -> cursor("target", targets)), CLOCK, () -> {}, rule("root"), raw -> {
-                        var fields = new HashMap<String, Object>(raw.fields()); if (wideTarget) fields.put("payload", "x".repeat(90_000));
-                        return new ValidationRootReader.Target(wideTarget ? row(fields) : raw,
-                                identity("target", ((Number) raw.fields().get("id")).longValue()));
-                    });
+                            new ValidationNestTree.Contribution(List.of("ship_key", "order_id", "zip"), List.of())) : Map.of(),
+                    predicate == null ? Optional.empty() : Optional.of(ValidationNestFilter.compile(List.of(new Step.Inline("eligible",
+                            FromClause.list(FromRef.literal("root")), new TransformBody.Filter(predicate), null)), new ValidationPredicate.Limits(ROW, 2000, false))));
         }
         void bind(List<ValidationNestRelations.Relation> relations, Map<List<String>, ValidationNestTree.Binding> bindings) {
             for (var relation : relations) {
@@ -302,7 +393,8 @@ class ValidationNestTreeTest {
                     var selected = data.get(relation.alias()).stream().filter(fields ->
                             key(((Number) fields.get(relation.join().getFirst().child())).longValue()).equals(request.key())).toList();
                     return new ValidationRootReader.Query("child-" + queryIds.incrementAndGet(), "v1", () -> cursor(relation.alias(), selected));
-                }, rule(relation.alias()), array));
+                }, rule(relation.alias()), array, flatKeys && relation.shape() == EmbedAs.FLAT
+                        ? Optional.of(new ValidationNestTree.FlatKeys(keys("ship_key"), keys("ship_key"))) : Optional.empty()));
                 bind(relation.children(), bindings);
             }
         }
@@ -357,6 +449,7 @@ class ValidationNestTreeTest {
         return new Embed(name, on, as, name, List.of("id"), null, null, null, children);
     }
     private static Map<String, Object> order() { return Map.of("id", 102, "customer_id", 9, "shipping_id", 77, "label", "ok"); }
+    private static Map<String, Object> rootItem(int id) { var row = new HashMap<>(item(id)); row.put("customer_id", 102); return row; }
     private static Map<String, Object> item(int id) { return Map.of("id", id, "customer_id", 9, "product_id", id + 490, "amount", id - 6); }
     private static Map<String, Object> target(boolean wrong, boolean partial) {
         var root = new HashMap<>(order()); var customer = new HashMap<String, Object>(Map.of("id", 9, "name", "Ada"));

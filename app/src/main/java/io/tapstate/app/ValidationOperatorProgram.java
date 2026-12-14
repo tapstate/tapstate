@@ -94,8 +94,11 @@ final class ValidationOperatorProgram {
         var union = ValidationSelectedDeclarations.terminalUnion(output);
         if (union.isPresent()) {
             var steps = new LinkedHashMap<String,Step.Inline>();
-            for (var route : output.routes()) for (var step : route.steps())
-                if (step.body() instanceof TransformBody.Filter) steps.put(step.id(), step);
+            for (var route : output.routes()) {
+                for (var step : route.steps()) {
+                    if (step.body() instanceof TransformBody.Filter) steps.put(step.id(), step);
+                }
+            }
             steps.put(union.get().id(), union.get());
             return steps.values().stream().map(step -> new ValidationOperatorBinding.Rule(step.id(), step.body().type(),
                     step.body() instanceof TransformBody.Union ? "union-v1" : "linear-v1",
