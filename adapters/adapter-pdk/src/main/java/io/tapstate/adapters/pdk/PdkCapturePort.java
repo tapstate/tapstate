@@ -1735,8 +1735,10 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         List<Envelope> decoded = new ArrayList<>(Math.min(events.size(), BATCH_SIZE));
         for (TapEvent event : events) {
             if (!(event instanceof ControlEvent)) {
-                var change = TapEventCodec.decodeChange(event, connector.conversions(), declaredTypes(declared, event));
-                decoded.add(connector.sharedMongoUpdateEvidence() ? MongoUpdateEvidence.attach(event, change) : change);
+                var schema = declaredTypes(declared, event);
+                var change = TapEventCodec.decodeChange(event, connector.conversions(), schema);
+                decoded.add(connector.sharedMongoUpdateEvidence() ? MongoUpdateEvidence.attach(event, change)
+                        : SharedUpdateEvidence.attach(connector.sharedArtifact(), event, change, schema));
             }
         }
         listener.onBatch(decoded, position(connector, offset));

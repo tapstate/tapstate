@@ -35,6 +35,7 @@ public record ReplicaSnapshotInputs(JoinStoresBinding state, Map<String, Long> e
         private final Map<String, Long> epochs;
         private final Map<Integer, List<String>> inputs;
         private final LevelBounds bounds;
+        private final Map<String, Integer> firstEdge = new LinkedHashMap<>();
         private final ChainAxes axes;
         private final Map<String, Watermark> arrived = new LinkedHashMap<>();
         private final ArrayDeque<Watermark> outgoing = new ArrayDeque<>();
@@ -45,6 +46,7 @@ public record ReplicaSnapshotInputs(JoinStoresBinding state, Map<String, Long> e
             this.epochs = epochs;
             this.inputs = inputs;
             this.axes = axes;
+            inputs.forEach((edge, streams) -> streams.forEach(stream -> firstEdge.merge(stream, edge, Math::min)));
             bounds = new LevelBounds(inputs, axes, LevelBounds.HOLDS_NOTHING);
         }
 
@@ -52,15 +54,25 @@ public record ReplicaSnapshotInputs(JoinStoresBinding state, Map<String, Long> e
 
         @Override protected boolean tryProcess(int ordinal, Object item) {
             if (!(item instanceof Envelope event) || !inputs.get(ordinal).contains(event.src())
-                    || event.position() == null || !snapshot(event.src(), event.position().order())
-                    || arrived.containsKey(event.src()) || event.after() == null) throw refused();
+                    || event.position() == null || event.position().order() == null) throw refused();
+            var order = event.position().order();
+            if (order.seq() >= 0) {
+                if (order.epoch() < 1 || event.positions().size() != 1 || event.op() == io.tapstate.core.event.Op.READ)
+                    throw refused();
+                // Fan out inside the private writer. A physical stream can feed several aliases.
+                return firstEdge.get(event.src()) != ordinal || tryEmit(event);
+            }
+            if (!snapshot(event.src(), order) || arrived.containsKey(event.src()) || event.after() == null
+                    || event.op() != io.tapstate.core.event.Op.READ) throw refused();
             return ordinal != 0 || tryEmit(Envelope.read(event.ts(), step, event.after(), null));
         }
 
         @Override public boolean tryProcessWatermark(int ordinal, Watermark watermark) {
             if (!outgoing.isEmpty()) return drain();
             String stream = axes.chainOn(watermark.key());
-            if (!snapshot(stream, FrontierOrders.unpack(watermark.timestamp()))) throw refused();
+            var order = FrontierOrders.unpack(watermark.timestamp());
+            if (order.seq() >= 0) return bounds.advance(ordinal, watermark, this::tryEmit);
+            if (!snapshot(stream, order)) throw refused();
             var promise = bounds.observe(ordinal, watermark.key(), watermark.timestamp());
             if (promise.isPresent()) {
                 arrived.put(stream, new Watermark(promise.getAsLong(), watermark.key()));

@@ -51,6 +51,21 @@ class ReplicaSnapshotInputsTest {
         assertThat(take()).isEmpty();
     }
 
+    @Test void changeAfterRestartKeepsItsOriginalPositionAndWaitsForEveryAliasBound() throws Exception {
+        gather.init(outbox, new TestProcessorContext());
+        var order = new SourceOrder(7, 2);
+        var delete = Envelope.delete(10, "customers", Map.of("id", 8), null).withOrder(order).withSrcPos("offset");
+        gather.process(2, new TestInbox(List.of(delete)));
+        assertThat(take()).isEmpty();
+        gather.process(1, new TestInbox(List.of(delete)));
+        assertThat(take()).containsExactly(delete);
+        var through = new Watermark(FrontierOrders.pack("customers", order), axes.axisOf("customers"));
+        assertThat(gather.tryProcessWatermark(1, through)).isTrue();
+        assertThat(take()).isEmpty();
+        assertThat(gather.tryProcessWatermark(2, through)).isTrue();
+        assertThat(take()).containsExactly(through);
+    }
+
     private List<Object> take() {
         var events = new ArrayList<Object>();
         outbox.drainQueueAndReset(0, events, false);

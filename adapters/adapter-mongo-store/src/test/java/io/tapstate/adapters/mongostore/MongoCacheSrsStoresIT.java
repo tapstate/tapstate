@@ -523,6 +523,44 @@ class MongoCacheSrsStoresIT {
             assertThat(second.finishScan(scan).complete()).isTrue();
             assertThat(second.reclaim()).isZero();
             assertThat(second.reclaim()).isZero();
+            assertThat(second.completedAnchors()).isEqualTo(anchors);
+            var order = new MongoJoinResultStore.Event("orders", 2, 11);
+            var dimension = new MongoJoinResultStore.Event("customers", 2, 21);
+            assertThat(second.beginEvent(order, 10)).isTrue();
+            second.beginFact("41@2", row, order);
+            var write = second.dispatch(new MongoJoinResultStore.Change("41@2", "same", row, 1, false));
+            assertThat(write.desired()).isEqualTo(2);
+            assertThatThrownBy(() -> second.finishEvent(order)).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> second.beginEvent(dimension, 20)).isInstanceOf(TapstateException.class);
+            assertThat(second.reclaimPage()).isFalse();
+            var third = open.get();
+            var nextWriter = third.challenge();
+            var signedAgain = sign.apply(nextWriter);
+            third.request(nextWriter, "contract", signedAgain.allocation(), signedAgain.expiresAt());
+            third.admit(nextWriter, signedAgain, "contract", anchors);
+            assertThat(third.openEvent()).contains(order);
+            assertThat(third.pending().orElseThrow().operation()).isEqualTo(write.operation());
+            assertThatThrownBy(() -> second.committed(write.operation())).isInstanceOf(TapstateException.class);
+            third.committed(write.operation());
+            third.settle(write.operation());
+            assertThatThrownBy(() -> third.finishEvent(order)).isInstanceOf(TapstateException.class);
+            third.confirmPrivate("41@2", true);
+            assertThat(third.origin("41@2")).contains(order);
+            third.finishEvent(order);
+            assertThat(third.openEvent()).isEmpty();
+            assertThat(third.beginEvent(order, 10)).isFalse();
+            assertThatThrownBy(() -> third.beginEvent(new MongoJoinResultStore.Event("orders", 2, 13), 10))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(third.beginEvent(dimension, 20)).isTrue();
+            third.beginFact("41@2", row);
+            var refreshed = third.dispatch(new MongoJoinResultStore.Change("41@2", "same", row, 1, false));
+            third.committed(refreshed.operation());
+            third.settle(refreshed.operation());
+            third.confirmPrivate("41@2", true);
+            third.finishEvent(dimension);
+            assertThat(third.origin("41@2")).contains(order);
+            assertThat(third.beginEvent(dimension, 20)).isFalse();
+            assertThat(third.reclaim()).isZero();
         });
     }
 

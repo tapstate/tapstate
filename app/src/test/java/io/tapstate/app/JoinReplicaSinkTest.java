@@ -32,7 +32,15 @@ class JoinReplicaSinkTest {
         exercise(false, true);
     }
 
+    @Test void missingRetainedEventPreventsEvenReplayOfAnInterruptedFact() throws Exception {
+        exercise(true, false, true);
+    }
+
     private static void exercise(boolean complete, boolean rejected) throws Exception {
+        exercise(complete, rejected, false);
+    }
+
+    private static void exercise(boolean complete, boolean rejected, boolean missing) throws Exception {
         var scope = new PipelineIntentScope("cluster", 1, "cache", "shop", 1);
         var run = new SrsConsumerRun(scope, "chain", "src", 1, "member", "boot", 1, 1, 1);
         var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L));
@@ -48,13 +56,17 @@ class JoinReplicaSinkTest {
         when(plan.factSource()).thenReturn(fact);
         var prepared = mock(JoinReplicaPreparation.class);
         var results = mock(MongoJoinResultStore.class);
-        var checkpoint = new MongoJoinResultStore.Checkpoint(4, 2, null, complete);
+        var checkpoint = new MongoJoinResultStore.Checkpoint(4, 2, missing ? "interrupted" : null, complete);
         when(prepared.results()).thenReturn(results);
+        when(prepared.inputs()).thenReturn(Map.of("o", input));
+        when(prepared.matches()).thenReturn(mock(JoinReplicaMatches.class));
+        when(results.beginEvent(any(), anyLong())).thenReturn(true);
         when(prepared.pipeline()).thenReturn("shop");
         when(results.admit(any(), any(), any(), any())).thenReturn(checkpoint);
         when(results.checkpoint()).thenReturn(checkpoint);
         var load = mock(JoinReplicaFullLoad.class);
         when(load.fact(any(), any())).thenReturn(true);
+        when(load.fact(any(), any(), any())).thenReturn(true);
         when(load.beginScan()).thenReturn(2L);
         when(prepared.openHandle(any(), any(), any(), any())).thenReturn(load);
         if (rejected) when(prepared.openHandle(any(), any(), any(), any())).thenThrow(ThreeLayerStorePort.refused());
@@ -80,6 +92,21 @@ class JoinReplicaSinkTest {
                     verify(results, never()).admit(any(), any(), any(), any());
                     return;
                 }
+                if (missing) {
+                    when(results.openEvent()).thenReturn(Optional.of(new MongoJoinResultStore.Event("orders", 2, 0)));
+                    var stores = mock(io.tapstate.spi.store.SrsStores.class);
+                    var log = mock(io.tapstate.spi.store.SrsLogStore.class);
+                    when(prepared.stores()).thenReturn(stores);
+                    when(stores.log()).thenReturn(log);
+                    when(log.readBatch(anyString(), eq(0L), eq(1))).thenReturn(new io.tapstate.spi.store.SrsLogBatch(
+                            new io.tapstate.spi.store.SrsLogBounds(0, 0), Map.of()));
+                    org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.write(List.of(row)))
+                            .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                                    failure -> assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE));
+                    verify(load, never()).beginScan();
+                    verify(results, never()).finishEvent(any());
+                    return;
+                }
                 if (!complete) {
                     var text = Envelope.read(0, "wide", Map.of("id", "42"), null);
                     var hex = "00112233445566778899aabb";
@@ -98,6 +125,13 @@ class JoinReplicaSinkTest {
                 verify(results).admit(any(), any(), any(), any());
                 verify(sink, never()).prepareTargets(any());
                 verify(load, never()).fact(any(), any());
+                var change = Envelope.update(9, "orders", Map.of(), Map.of("id", 42, "amount", 10), null)
+                        .withOrder(new io.tapstate.core.event.SourceOrder(2, 0));
+                var delivery = writer.write(List.of(change)).toCompletableFuture().join();
+                assertThat(delivery.acknowledgedRows()).isOne();
+                var ordered = inOrder(load, results);
+                ordered.verify(load).fact(anyString(), eq(change.after()), isNull());
+                ordered.verify(results).finishEvent(new MongoJoinResultStore.Event("orders", 2, 0));
             }
         }
     }

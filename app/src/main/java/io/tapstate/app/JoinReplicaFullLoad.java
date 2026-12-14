@@ -49,21 +49,24 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     /** Finish the interrupted head before the new traversal can consume its first input. */
     long beginScan() {
         var saved = store.checkpoint();
-        if (saved.complete()) {
-            // A previous writer may have exited between publishing completion and draining replay.
-            scheduleCleanup();
-            return saved.scan();
-        }
         if (saved.fact() != null) {
             var input = store.recoveryInput(saved.fact());
             var image = input.length == 0 ? null : JoinStateEncoding.decodeRow(input);
             if (!resume(saved.fact(), image)) throw refused();
         }
+        if (saved.complete()) {
+            scheduleCleanup();
+            return saved.scan();
+        }
         return store.startScan().scan();
     }
 
     boolean fact(String instance, Map<String, Object> image) {
-        store.beginFact(instance, image == null ? new byte[0] : JoinStateEncoding.encodeRow(image));
+        return fact(instance, image, null);
+    }
+
+    boolean fact(String instance, Map<String, Object> image, MongoJoinResultStore.Event origin) {
+        store.beginFact(instance, image == null ? new byte[0] : JoinStateEncoding.encodeRow(image), origin);
         return replace(instance, image);
     }
 
@@ -135,8 +138,8 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         scheduleCleanup();
     }
 
-    private void scheduleCleanup() {
-        cleanup.execute(() -> { while (store.reclaim() > 0) { /* Drain bounded pages. */ } });
+    void scheduleCleanup() {
+        cleanup.execute(() -> { while (store.reclaimPage()) { /* Drain bounded pages. */ } });
     }
 
     private PdkJoinWriter.Peers peers(String operation) {

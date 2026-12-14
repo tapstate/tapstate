@@ -215,15 +215,106 @@ public final class MongoJoinResultStore {
         });
     }
 
+    /** Sequence belongs to a single retained table ring. Epoch verifies the original capture. */
+    public record Event(String stream, long epoch, long sequence) {
+        private Document document() {
+            return new Document("stream", stream).append("epoch", epoch).append("sequence", sequence);
+        }
+
+        private static Event read(Document doc) {
+            return new Event(doc.getString("stream"), doc.getLong("epoch"), doc.getLong("sequence"));
+        }
+    }
+
+    /** The original floor stays pinned even when a later consumer has acknowledged more. */
+    public Map<String, String> completedAnchors() {
+        return access.metadataTransaction(CACHE_JOIN_PROGRESS, false, session -> {
+            var saved = progress.find(session, new Document("_id", run)).first();
+            if (saved == null || !checked(saved).getBoolean("complete")) return Map.of();
+            var values = new java.util.LinkedHashMap<String, String>();
+            for (var entry : saved.getList("anchors", Document.class))
+                values.put(entry.getString("source"), entry.getString("position"));
+            return Map.copyOf(values);
+        });
+    }
+
+    public Optional<Event> openEvent() {
+        return access.metadataTransaction(CACHE_JOIN_PROGRESS, false, session -> {
+            requireWriter(session);
+            return Optional.ofNullable(state(session).get("event", Document.class)).map(Event::read);
+        });
+    }
+
+    public boolean beginEvent(Event event, long floor) {
+        return update((session, state) -> {
+            if (!state.getBoolean("complete") || event.epoch() < 1 || event.sequence() < 0) throw refused();
+            if (state.containsKey("event")) {
+                if (!event.document().equals(state.get("event"))) throw refused();
+                return true;
+            }
+            long through = floor;
+            for (var row : state.getList("settledThrough", Document.class, java.util.List.of())) {
+                var last = Event.read(row);
+                if (!last.stream().equals(event.stream())) continue;
+                if (last.sequence() == event.sequence() && last.epoch() != event.epoch()) throw refused();
+                through = Math.max(through, last.sequence());
+            }
+            if (event.sequence() <= through) return false;
+            if (event.sequence() != through + 1) throw refused();
+            state.put("event", event.document());
+            return true;
+        });
+    }
+
+    public void finishEvent(Event event) {
+        update((session, state) -> {
+            if (!event.document().equals(state.get("event")) || state.containsKey("fact")
+                    || state.containsKey("pending")) throw refused();
+            var positions = new java.util.ArrayList<>(state.getList("settledThrough", Document.class, java.util.List.of()));
+            positions.removeIf(row -> event.stream().equals(row.getString("stream")));
+            positions.add(event.document());
+            state.put("settledThrough", positions);
+            state.remove("event");
+            return null;
+        });
+    }
+
+    /** Key-only dimension events cannot supply a lost non-key lookup tuple. */
+    public Optional<String> nextCoveredFact(String after) {
+        return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
+            requireWriter(session);
+            var filter = new Document("run", run).append("coverage", true);
+            if (after != null) filter.append("fact", new Document("$gt", after));
+            var row = results.find(session, filter).sort(new Document("fact", 1)).first();
+            return row == null ? Optional.empty() : Optional.of(checked(row).getString("fact"));
+        });
+    }
+
+    public Optional<Event> origin(String fact) {
+        return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
+            requireWriter(session);
+            var id = new Document("run", run).append("fact", fact).append("coverage", true);
+            var marker = results.find(session, new Document("_id", id)).first();
+            return marker == null ? Optional.empty()
+                    : Optional.ofNullable(checked(marker).get("origin", Document.class)).map(Event::read);
+        });
+    }
+
     void beginFact(String fact) {
         beginFact(fact, null);
     }
 
     public void beginFact(String fact, byte[] input) {
+        beginFact(fact, input, null);
+    }
+
+    public void beginFact(String fact, byte[] input, Event origin) {
         update((session, state) -> {
-            if (state.getBoolean("complete") || state.getLong("scan") == 0 || state.containsKey("fact")) throw refused();
+            if (state.getBoolean("complete") != state.containsKey("event")
+                    || state.getLong("scan") == 0 || state.containsKey("fact")) throw refused();
             if (input != null) {
                 var head = new Document("fact", fact).append("image", new Binary(input));
+                if (origin != null) head.put("origin", origin.document());
                 reserve(session, state, head);
                 state.put("input", head);
             }
@@ -539,9 +630,12 @@ public final class MongoJoinResultStore {
             var marker = new Document("run", run).append("fact", fact).append("coverage", true);
             var key = new Document("_id", marker);
             if (present) {
-                results.replaceOne(session, key, new Document("_id", marker).append("version", 1).append("run", run)
-                        .append("fact", fact).append("coverage", true).append("scan", state.getLong("scan")),
-                        new com.mongodb.client.model.ReplaceOptions().upsert(true));
+                var value = new Document("version", 1).append("run", run).append("fact", fact)
+                        .append("coverage", true).append("scan", state.getLong("scan"));
+                var input = state.get("input", Document.class);
+                if (input != null && input.containsKey("origin")) value.put("origin", input.get("origin"));
+                results.updateOne(session, key, new Document("$set", value),
+                        new com.mongodb.client.model.UpdateOptions().upsert(true));
             } else results.deleteOne(session, key);
             if (state.remove("input") instanceof Document head) release(state, 1, head.getLong("size"));
             state.remove("fact");
@@ -617,16 +711,21 @@ public final class MongoJoinResultStore {
         });
     }
 
-    private void reclaim(ClientSession session, Document state, int limit) {
+    public boolean reclaimPage() {
+        return update((session, state) -> reclaim(session, state, 256) == 256);
+    }
+
+    private long reclaim(ClientSession session, Document state, int limit) {
         var eligible = new Document("run", run).append("settled", true)
                 .append("batch", new Document("$lte", state.getLong("prefix")));
         var retired = replay.find(session, eligible).projection(new Document("size", 1)).limit(limit)
                 .into(new java.util.ArrayList<>());
-        if (retired.isEmpty()) return;
+        if (retired.isEmpty()) return 0;
         var ids = retired.stream().map(row -> row.get("_id")).toList();
         long removed = replay.deleteMany(session, eligible.append("_id", new Document("$in", ids))).getDeletedCount();
         if (removed != ids.size()) throw refused();
         release(state, removed, retired.stream().mapToLong(row -> row.getLong("size")).sum());
+        return removed;
     }
 
     private Document intent(ClientSession session, Document state, String operation) {

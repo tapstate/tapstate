@@ -25,7 +25,8 @@ import java.util.concurrent.Executor;
 
 /** Resolve only this pipeline's pinned snapshot and its original capture coordinates. */
 record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore results,
-        Map<String, String> anchors, String pipeline, Map<String, Input> inputs) {
+        Map<String, String> anchors, String pipeline, Map<String, Input> inputs,
+        io.tapstate.spi.store.SrsStores stores, io.tapstate.spi.store.SrsReplicaControlStore controls) {
     record Input(PipelineCaptureBindings.LoggedSource binding, String sourceId, String database, String schema,
             String table, String stream) implements java.io.Serializable {
         Input(PipelineCaptureBindings.LoggedSource binding, SourceResource source, String table, String stream) {
@@ -63,6 +64,8 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
         var fact = inputs.get(plan.factSource().name()).binding().run();
         var stores = cache.runtimeSrs(fact.cacheScope(), active);
         var controls = cache.srsReplicaControls(fact.cacheScope(), active);
+        var results = cache.joinResults(fact.scope(), fact.originalClaim(), step, destination, authority, active);
+        var original = results.completedAnchors();
         var dimensions = new LinkedHashMap<String, JoinReplicaMatches.Dimension>();
         var anchors = new LinkedHashMap<String, String>();
         for (var alias : plan.from().sources()) {
@@ -102,15 +105,23 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                 dimensions.put(alias.name(), new JoinReplicaMatches.Dimension(
                         new SrsReplicaScan.Table(id, generation, keyVersion, floor), rows));
             }
+            // Keep the original anchor in the admission CAS. Only the per-table reader advances.
+            long pinnedFloor = floor;
+            if (original.containsKey(alias.name())) {
+                var pin = io.tapstate.core.common.JsonReader.parseUnique(original.get(alias.name()));
+                if (!(pin instanceof List<?> parts) || parts.size() != 13 || !(parts.get(10) instanceof Number start)
+                        || start.longValue() > floor) throw unavailable(run.miningChainId());
+                pinnedFloor = start.longValue();
+            }
             anchors.put(alias.name(), JsonWriter.write(List.of(identity.sourceId(), chain.captureId(), identity.database(),
                     identity.schema(), table, run.miningChainId(), model.key().captureEpoch(), model.key().modelVersion(),
-                    snapshot.snapshotEpoch(), snapshot.sourcePosition(), floor, generation, keyVersion)));
+                    snapshot.snapshotEpoch(), snapshot.sourcePosition(), pinnedFloor, generation, keyVersion)));
         }
         var lookup = (SrsReplicaScan) cache.srsReplicaLookup(fact.cacheScope(), active);
         var matches = new JoinReplicaMatches(plan, dimensions, lookup, new SrsReplicaScan.Budget(256, 1024 * 1024));
         if (!matches.prepare()) return Optional.empty();
-        return Optional.of(new JoinReplicaPreparation(matches, cache.joinResults(fact.scope(), fact.originalClaim(),
-                step, destination, authority, active), Map.copyOf(anchors), fact.scope().pipelineId(), Map.copyOf(inputs)));
+        return Optional.of(new JoinReplicaPreparation(matches, results, Map.copyOf(anchors),
+                fact.scope().pipelineId(), Map.copyOf(inputs), stores, controls));
     }
 
     JoinReplicaFullLoad open(MongoJoinResultStore.Challenge challenge, JoinTargetAllocation.Receipt receipt,

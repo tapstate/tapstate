@@ -46,6 +46,7 @@ final class JoinReplicaMatches {
     private final SrsReplicaScan.Budget budget;
     private final List<Alias> aliases = new ArrayList<>();
     private final Set<Index> indexes = new LinkedHashSet<>();
+    private LookupPage shared;
 
     JoinReplicaMatches(JoinPlan plan, Map<String, Dimension> dimensions,
             SrsReplicaScan store, SrsReplicaScan.Budget budget) {
@@ -121,6 +122,106 @@ final class JoinReplicaMatches {
         else stores.putFact(instance, row);
     }
 
+    private record Reference(String branch, String key) {}
+
+    /** The same fact can reference both an old and a new tuple, or several OR branches.
+     * Its first matching reference owns the recomputation, without an unbounded seen set. */
+    boolean affected(Set<String> names, Map<String, Object> before, Map<String, Object> after,
+            io.tapstate.runtime.engine.join.JoinStores state,
+            java.util.function.BiConsumer<String, Map<String, Object>> visit) {
+        var keys = new LinkedHashSet<Reference>();
+        for (var row : java.util.Arrays.asList(before, after)) {
+            if (row == null) continue;
+            var lookup = references(row, true);
+            for (var alias : aliases) {
+                if (!names.contains(alias.name())) continue;
+                for (var branch : alias.branches()) {
+                    if (branch.pairs().stream().anyMatch(pair -> !row.containsKey(pair.right().column()))) return false;
+                    var key = lookup.get(branch.name());
+                    if (key != null) keys.add(new Reference(branch.name(), key));
+                }
+            }
+        }
+        for (var ref : keys) {
+            int pages = state.indexPageCount(ref.branch(), ref.key());
+            for (int page = 0; page < pages; page++) {
+                var facts = state.indexPage(ref.branch(), ref.key(), page);
+                for (var id : facts) {
+                    var row = state.fact(id);
+                    if (row == null) continue;
+                    var current = references(row, false);
+                    for (var match : keys) {
+                        if (match.key().equals(current.get(match.branch()))) {
+                            if (ref.equals(match)) visit.accept(id, row);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    void awaitApplied(Set<String> names, long through, io.tapstate.spi.store.SrsReplicaControlStore controls,
+            Runnable guard) {
+        for (var alias : aliases) {
+            if (!names.contains(alias.name())) continue;
+            var table = alias.dimension().table();
+            while (true) {
+                guard.run();
+                var held = controls.load(table.id()).orElse(null);
+                if (held == null || held.generation() != table.generation() || held.keyVersion() != table.keyVersion()
+                        || Thread.currentThread().isInterrupted())
+                    throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE,
+                            Map.of("chain", table.id().table()), null);
+                if (held.pendingWrite() == null && held.canRead(table.generation(), table.keyVersion(), through)) break;
+                java.util.concurrent.locks.LockSupport.parkNanos(100_000_000L);
+            }
+        }
+    }
+
+    /** Reuse only a complete single-page lookup for this one dimension event. The writer
+     * is serial. Larger results and multi-alias combinations keep their own read view. */
+    void withSharedLookup(io.tapstate.spi.store.SrsReplicaControlStore controls, Runnable action) {
+        if (aliases.size() == 1 && aliases.getFirst().branches().size() == 1)
+            shared = new LookupPage(controls);
+        try {
+            action.run();
+        } finally {
+            shared = null;
+        }
+    }
+
+    private static final class LookupPage {
+        private final io.tapstate.spi.store.SrsReplicaControlStore controls;
+        private Map<String, Object> predicate;
+        private SrsReplicaScan.Page page;
+        private long revision;
+
+        LookupPage(io.tapstate.spi.store.SrsReplicaControlStore controls) {
+            this.controls = controls;
+        }
+
+        void scan(long observed, SrsReplicaScan.View view, Index index, Map<String, Object> equality,
+                SrsReplicaScan.Budget budget, Consumer<SrsReplicaScan.Page> emit) {
+            if (observed >= 0 && revision == observed && equality.equals(predicate)) {
+                if (page != null) emit.accept(page);
+                return;
+            }
+            predicate = null;
+            page = null;
+            int[] count = {0};
+            view.scan(index, equality, budget, next -> {
+                page = ++count[0] == 1 ? next : null;
+                emit.accept(next);
+            });
+            if (count[0] <= 1 && observed >= 0) {
+                predicate = equality;
+                revision = observed;
+            }
+        }
+    }
+
     // A connector can return a different numeric carrier for the same projected value.
     // Preserve the exact preimage when the declared SQL type would round or truncate it.
     Map<String, Object> peerImage(Map<String, Object> stored) {
@@ -138,7 +239,16 @@ final class JoinReplicaMatches {
     boolean enumerate(Map<String, Object> fact, Consumer<Result> stage) {
         var sources = new LinkedHashMap<String, Map<String, Object>>();
         sources.put(plan.factSource().name(), unwrap(fact));
-        return store.snapshot(indexes, view -> expand(view, fact, sources, new ArrayList<>(), stage));
+        if (shared == null) return store.snapshot(indexes, view -> expand(view, fact, sources, new ArrayList<>(), stage));
+        // Sample before opening the snapshot. A newer revision cannot be assigned to an older page.
+        var table = aliases.getFirst().dimension().table();
+        var held = shared.controls.load(table.id()).orElse(null);
+        long stamp = table.readable(held) ? held.revision() : -1;
+        return store.snapshot(indexes, view -> {
+            SrsReplicaScan.View lookup = (index, equality, limit, emit) ->
+                    shared.scan(stamp, view, index, equality, limit, emit);
+            expand(lookup, fact, sources, new ArrayList<>(), stage);
+        });
     }
 
     private void expand(SrsReplicaScan.View view, Map<String, Object> fact,

@@ -3740,7 +3740,7 @@
     {
       "id": "mongo.cache.srs_events",
       "resourceVersion": 2,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -3756,10 +3756,12 @@
       ],
       "recovery": "srs-log-retention",
       "consistency": "srs-log-retention",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing (ring, seq) identity and ts field remain. Hard expiry uses source event time and trims in bounded table-prefix slices. Verified updates may carry two small lists of field names, committed with their original row images. Legacy records have no update evidence. Replay only interprets the lists for the same retained record and valid replica predecessor. Readers lacking this evidence stop before applying that update. No new identity, query, retention field or index.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing (ring, seq) identity and ts field remain. Hard expiry uses source event time and trims in bounded table-prefix slices. Verified updates may carry two small lists of field names, committed with their original row images. The original stable source key can differ from the physical replica identity. Only verified event-specific assignments with a matching key and a proven predecessor are applied. Older records without evidence remain unproved. Replay only interprets the lists for the same retained record and valid replica predecessor. Readers lacking this evidence stop before applying that update. No new identity, query, retention field or index.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
+        "runtime/srs/src/test/java/io/tapstate/runtime/srs/SrsReplicaRowsTest.java",
+        "e2e/src/test/java/io/tapstate/e2e/AStoppedPipelineLetsGoOfItsJoinStateIT.java",
         "e2e/src/test/java/io/tapstate/e2e/SrsReplicaCatchUpRecoveryIT.java"
       ]
     },
@@ -4471,14 +4473,14 @@
     {
       "id": "mongo.cache.join_results",
       "resourceVersion": 1,
-      "proposalVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_results"
       ],
-      "responsibility": "Versioned current contributions by scoped fact incarnation, physical target and match identity. Store the resolved retractable key or exact typed projection, multiplicity and revision. Index by target and value for ordered ownership checks and cross-fact totals. Verify actual values after digest lookup. Keep a coverage entry for each current fact even when the Join produced zero rows. For a matching live projection, tag one contribution with the operation, observed count and expected cross-fact total. Validate totals before mutation. Remove only the tags on verification or replay. Untagged contributions remain valid. Keep independent bounded preimages for other peers.",
+      "responsibility": "Versioned current contributions by scoped fact incarnation, physical target and match identity. Store the resolved retractable key or exact typed projection, multiplicity and revision. Index by target and value for ordered ownership checks and cross-fact totals. Verify actual values after digest lookup. Keep a coverage entry for each current fact even when the Join produced zero rows. Retain the optional original table, capture epoch and insert sequence of a replacement fact on its coverage entry. A prior marker without that position still denotes the pinned snapshot. For a matching live projection, tag one contribution with the operation, observed count and expected cross-fact total. Validate totals before mutation. Remove only the tags on verification or replay. Untagged contributions remain valid. Keep independent bounded preimages for other peers.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4497,14 +4499,14 @@
     {
       "id": "mongo.cache.join_progress",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_progress"
       ],
-      "responsibility": "Versioned Join settlement frontier per step, generation and snapshot or CDC epoch. Pin per-table capture anchors, target contracts, fragment cursor, pending identities and digests, separate receipts, contiguous prefix and cleanup accounting. Keep one bounded replay input (typed snapshot fact or proven retraction) with the open head until private confirmation so recovery can settle it before rescanning from the original consumer position.",
+      "responsibility": "Versioned Join settlement frontier per step, generation and snapshot or CDC epoch. Pin per-table capture anchors, target contracts, fragment cursor, pending identities and digests, separate receipts, contiguous prefix and cleanup accounting. Keep one bounded replay input (typed snapshot fact or proven retraction) with the open head until private confirmation so recovery can settle it before rescanning from the original consumer position. After scan completion retain one original in-flight change coordinate and the last fully settled position per input stream. Resume the open change against the retained log before allowing replay from the original consumer. Older completed scans without change positions start at their original anchors.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4513,7 +4515,7 @@
       ],
       "recovery": "join-state-v2",
       "consistency": "join-state-v2",
-      "growth": "One control per active epoch plus bounded pending descriptors. Cap pending and cleanup debt together at 16384 items or 64 MiB per pipeline generation. Reserve head and cleanup capacity before admitting later work.",
+      "growth": "One control per active epoch plus one position per input and bounded pending descriptors. Cap pending and cleanup debt together at 16384 items or 64 MiB per pipeline generation. Reserve head and cleanup capacity before admitting later work.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java"

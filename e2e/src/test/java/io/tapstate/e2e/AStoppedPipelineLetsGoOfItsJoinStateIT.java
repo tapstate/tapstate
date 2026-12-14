@@ -335,6 +335,17 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                                 """.formatted(keyed ? "o.id AS order_id, " : "", keyed ? "id" : "match_id")));
                 control.discoverSchema("shop_db", "mysql", mysql);
                 signTarget(control, keys, out);
+                // Shut down the setup server only after the independent shared origin has
+                // established its first checkpoint. The Join itself still starts cold.
+                var capture = (String) control.srsDetails("shop_db", "").get("capture");
+                var chains = SystemCollections.SRS_CHAINS.on(cache);
+                var bound = new Document("captureId", capture);
+                Await.until("the shared source to publish its first checkpoint", Duration.ofSeconds(75), () -> {
+                    var chain = chains.find(bound).first();
+                    return chain != null && chain.get("checkpoint") != null
+                            && chain.getList("servingTables", String.class).containsAll(java.util.List.of("customers", "orders"));
+                }, () -> "capture=" + capture + " registered=" + chains.countDocuments(bound));
+                assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(cache).countDocuments()).isZero();
             }
             if (interrupt) {
                 try (var interrupted = startSignedProcess(storage, trust)) {
@@ -356,7 +367,10 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                     execute(mysql, "INSERT INTO orders (id, customer_id, qty) VALUES (10, 2, 91)");
                 }
             }
-            try (var restarted = startSignedProcess(storage, trust)) {
+            try (var inserted = restart == Restart.REINSERTED ? orders.watch(java.util.List.of(
+                        new Document("$match", new Document("operationType", "insert").append("fullDocument.qty", 91))))
+                        .cursor() : null;
+                 var restarted = startSignedProcess(storage, trust)) {
                 var control = new ControlPlane(restarted.baseUrl());
                 storage.loginAndAwaitBusiness(control);
                 if (interrupt) {
@@ -426,8 +440,70 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                 assertThat(SystemCollections.CACHE_JOIN_TARGET_OWNERS.on(cache).find().first())
                         .containsKey("writer").doesNotContainKey("application");
                 assertThat(SystemCollections.CACHE_JOIN_DIMENSIONS.on(cache).countDocuments()).isZero();
+                if (interrupt) {
+                    awaitJoinAck(control, cache, "orders", replacement);
+                    if (inserted != null) {
+                        var first = Await.answered("the first replacement insert", Duration.ofSeconds(10),
+                                () -> java.util.Optional.ofNullable(inserted.tryNext()));
+                        assertThat(orders.find(new Document("qty", 91)).first().get("_id"))
+                                .as("the earlier delete must not remove and recreate the replacement")
+                                .isEqualTo(first.getFullDocument().get("_id"));
+                    }
+                    assertThat(orders.countDocuments()).isEqualTo(expectedBo + replacement);
+                    assertThat(orders.countDocuments(new Document("qty", 91))).isEqualTo(replacement);
+                } else {
+                    execute(mysql, "DELETE FROM customers WHERE id=3");
+                    awaitJoinAck(control, cache, "customers", 0);
+                    assertThat(orders.countDocuments(new Document("qty", 2).append("customer_name", "ada"))).isOne();
+                    execute(mysql, "UPDATE customers SET name='bea' WHERE id=2");
+                    awaitJoinAck(control, cache, "customers", 1);
+                    assertThat(orders.countDocuments(new Document("qty", 5).append("customer_name", "bea"))).isOne();
+                    assertThat(orders.countDocuments()).isEqualTo(2);
+                }
+                if (restart != Restart.REINSERTED || keyed) return;
+                control.stop("replica_load", false);
+                Await.until("a retained stop after the replacement was confirmed", () ->
+                        "STOPPED".equals(SystemCollections.CACHE_PIPELINE_STATE.on(cache)
+                                .find(new Document("_id", "replica_load")).first().getString("stateJson")),
+                        () -> "state=" + control.state("replica_load"));
+                // Hand over while the stopped owner can still prove its original scope.
+                signTarget(control, keys, out);
+            }
+            long previousScan = SystemCollections.CACHE_JOIN_PROGRESS.on(cache).find().first().getLong("scan");
+            try (var resumed = startSignedProcess(storage, trust)) {
+                var control = new ControlPlane(resumed.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.lifecycle("replica_load", LifecycleVerb.START);
+                execute(mysql, "UPDATE orders SET qty=92 WHERE id=10");
+                awaitJoinAck(control, cache, "orders", 2);
+                assertThat(orders.countDocuments()).isEqualTo(26);
+                assertThat(orders.countDocuments(new Document("qty", 91))).isZero();
+                assertThat(orders.countDocuments(new Document("qty", 92).append("customer_name", "bo"))).isOne();
+                assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(cache).find().first().getLong("scan"))
+                        .isEqualTo(previousScan);
             }
         }
+    }
+
+    private static void awaitJoinAck(ControlPlane control, MongoDatabase cache, String table, long sequence) {
+        var consumer = io.tapstate.spi.store.SrsConsumerId.of("replica_load", "shop_db").value();
+        var offsets = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(cache);
+        var filter = new Document("_id.consumer", consumer);
+        var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(cache);
+        Await.until("Join settlement and original " + table + " ACK through " + sequence, Duration.ofSeconds(90), () -> {
+            var cursor = offsets.find(filter).first();
+            var head = progress.find().first();
+            if (control.state("replica_load").filter(io.tapstate.core.lifecycle.PipelineState.FAILED::equals).isPresent())
+                throw new AssertionError("CDC failed " + control.failureCode("replica_load")
+                        + " interrupted=" + head.get("event") + " through=" + head.get("settledThrough"));
+            if (cursor == null || head.containsKey("event") || head.containsKey("pending") || head.containsKey("fact"))
+                return false;
+            return cursor.getList("ringDoneThrough", Document.class).stream().anyMatch(row ->
+                    table.equals(row.getString("table")) && row.getLong("sequence") >= sequence)
+                    && head.getList("settledThrough", Document.class, java.util.List.of()).stream().anyMatch(row ->
+                            table.equals(row.getString("stream")) && row.getLong("sequence") >= sequence);
+        }, () -> "state=" + control.state("replica_load") + " through=" + progress.find().first().get("settledThrough")
+                + " event=" + progress.find().first().get("event") + " ack=" + offsets.find(filter).first().get("ringDoneThrough"));
     }
 
     private static RealProcessServer startSignedProcess(PreparedNativeStore storage, String trust) {

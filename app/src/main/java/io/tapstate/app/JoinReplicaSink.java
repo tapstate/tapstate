@@ -52,6 +52,7 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
         private final Runnable guard;
         private final JoinReplicaPreparation.Input fact = inputs.get(plan.factSource().name());
         private JoinReplicaFullLoad load;
+        private JoinReplicaChanges changes;
         private long scan;
         private boolean complete;
 
@@ -81,8 +82,14 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
             try {
                 guard.run();
                 var checkpoint = prepared.results().admit(proof.challenge(), proof.receipt(), target.contract(), prepared.anchors());
-                scan = candidate.beginScan();
                 complete = checkpoint.complete();
+                changes = new JoinReplicaChanges(prepared, candidate, state, plan.factSource().name(),
+                        factKeys, this::identity, guard);
+                var interrupted = complete ? changes.interrupted() : Optional.<Envelope>empty();
+                if (complete && checkpoint.fact() != null && interrupted.isEmpty())
+                    throw NativeJoinTargetApplications.refused(prepared.pipeline());
+                scan = candidate.beginScan();
+                interrupted.ifPresent(changes::accept);
                 load = candidate;
             } catch (RuntimeException | Error failed) {
                 candidate.close();
@@ -92,26 +99,37 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
 
         @Override public CompletionStage<WriteResult> write(List<Envelope> records) {
             open();
+            long written = 0;
+            boolean changed = false;
             for (var record : records) {
-                if (!step.equals(record.src()) || record.after() == null) throw ThreeLayerStorePort.refused();
-                // A completed scan can owe the outer consumer its final bound after a crash.
-                // Only rows from the exact pinned snapshot reach this private edge.
-                if (complete) continue;
-                var values = factKeys.stream().map(record.after()::get).toList();
-                if (values.stream().anyMatch(value -> ConvertedValue.unwrap(value) == null))
-                    throw NativeJoinTargetApplications.refused(fact.binding().run().scope().pipelineId());
-                String instance;
-                try {
-                    instance = fact.binding().snapshotEpoch() + "/" + java.util.Base64.getUrlEncoder()
-                            .withoutPadding().encodeToString(RowKeyV1.encode(Map.of("key", values)));
-                } catch (RowKeyV1.UnsupportedValueException unsupported) {
-                    throw new TapstateException(IoError.DOCUMENT_INVALID,
-                            Map.of("id", fact.binding().run().scope().pipelineId(), "field", "join-fact-key"), unsupported);
+                if (record.position() != null) {
+                    if (!complete) throw ThreeLayerStorePort.refused();
+                    changes.accept(record);
+                    changed = true;
+                } else {
+                    if (!step.equals(record.src()) || record.after() == null) throw ThreeLayerStorePort.refused();
+                    if (complete) continue;
+                    if (!load.fact(identity(record.after()), record.after()))
+                        throw new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE,
+                                Map.of("chain", fact.binding().run().miningChainId()), null);
                 }
-                if (!load.fact(instance, record.after())) throw new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE,
-                        Map.of("chain", fact.binding().run().miningChainId()), null);
+                written++;
             }
-            return CompletableFuture.completedFuture(new WriteResult(complete ? 0 : records.size(), records.size()));
+            if (changed) load.scheduleCleanup();
+            return CompletableFuture.completedFuture(new WriteResult(written, records.size()));
+        }
+
+        private String identity(Map<String, Object> image) {
+            var values = factKeys.stream().map(image::get).toList();
+            if (values.stream().anyMatch(value -> ConvertedValue.unwrap(value) == null))
+                throw NativeJoinTargetApplications.refused(fact.binding().run().scope().pipelineId());
+            try {
+                return fact.binding().snapshotEpoch() + "/" + java.util.Base64.getUrlEncoder()
+                        .withoutPadding().encodeToString(RowKeyV1.encode(Map.of("key", values)));
+            } catch (RowKeyV1.UnsupportedValueException unsupported) {
+                throw new TapstateException(IoError.DOCUMENT_INVALID,
+                        Map.of("id", fact.binding().run().scope().pipelineId(), "field", "join-fact-key"), unsupported);
+            }
         }
 
         @Override public void snapshotDelivered(String stream) {

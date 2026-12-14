@@ -151,7 +151,8 @@ public final class SrsReplicaRows {
     public record SelectedDeltaKeys(Object previous, Object next) { }
 
     public boolean acceptsSelectedDelta(Envelope event, RowDelta delta) {
-        return delta != null && !directIdentity && !keyless() && identityField.equals(delta.stableKey())
+        return delta != null && !directIdentity && !keyless()
+                && (identityField.equals(delta.stableKey()) || keyFields.equals(List.of(delta.stableKey())))
                 && event.op() == Op.UPDATE && hasKey(event.before());
     }
 
@@ -166,10 +167,11 @@ public final class SrsReplicaRows {
     /** Reconstructs a selected-key update from its fenced predecessor and exact source assignments. */
     public List<Envelope> replaySelectedDelta(Envelope event, RowDelta delta, SelectedDeltaKeys keys,
             Map<String, Object> predecessor, boolean destinationOccupied, long generation, long sequence) {
-        if (predecessor == null || event.after() == null || event.after().get(identityField) == null)
-            throw failure(Reason.PREDECESSOR_UNAVAILABLE);
+        String stable = delta.stableKey();
+        if (!acceptsSelectedDelta(event, delta) || predecessor == null || event.after() == null
+                || event.after().get(stable) == null) throw failure(Reason.PREDECESSOR_UNAVAILABLE);
         var before = restore(predecessor);
-        if (before.get(identityField) == null || !sameIdentity(before.get(identityField), event.after().get(identityField))
+        if (before.get(stable) == null || !sameIdentity(before.get(stable), event.after().get(stable))
                 || !sameIdentity(identity(before, Reason.PREDECESSOR_UNAVAILABLE), keys.previous())
                 || destinationOccupied && !sameIdentity(keys.previous(), keys.next()))
             throw failure(Reason.PREDECESSOR_UNAVAILABLE);

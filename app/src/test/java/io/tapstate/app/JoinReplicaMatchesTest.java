@@ -90,6 +90,58 @@ class JoinReplicaMatchesTest {
         }
     }
 
+    @Test void dimensionKeyMoveVisitsBothBucketsOnceAndIgnoresUnrelatedFacts() {
+        var plan = SqlFrontEnd.derive("SELECT o.id, c.label FROM orders o LEFT JOIN customers c "
+                + "ON o.code=c.code OR o.hub=c.hub", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        var state = new io.tapstate.runtime.engine.join.MapJoinStores(1);
+        matches.persist(state, "old", Map.of("code", "C7", "hub", 10));
+        matches.persist(state, "overlap", Map.of("code", "C7", "hub", 7L));
+        matches.persist(state, "new", Map.of("code", "C8", "hub", 7.0d));
+        matches.persist(state, "other", Map.of("code", "C9", "hub", 9));
+        var visited = new ArrayList<String>();
+        assertThat(matches.affected(Set.of("c"), Map.of("code", "C7", "hub", 7),
+                Map.of("code", "C8", "hub", 8), state, (id, row) -> visited.add(id))).isTrue();
+        assertThat(visited).containsExactlyInAnyOrder("old", "overlap", "new");
+        visited.clear();
+        assertThat(matches.affected(Set.of("c"), Map.of("id", 7), null, state,
+                (id, row) -> visited.add(id))).isFalse();
+        assertThat(visited).isEmpty();
+    }
+
+    @Test void onlyCompletePagesAtTheSameReplicaRevisionCanBeSharedForOneChange() {
+        var pages = new Pages();
+        var dimension = dimension("customers");
+        var plan = SqlFrontEnd.derive("SELECT o.id, c.label FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension), pages, new SrsReplicaScan.Budget(1, 4096));
+        assertThat(matches.prepare()).isTrue();
+        var controls = org.mockito.Mockito.mock(io.tapstate.spi.store.SrsReplicaControlStore.class);
+        var id = dimension.table().id();
+        var anchor = new io.tapstate.spi.store.SrsTableCheckpoint(
+                new io.tapstate.spi.store.SrsModelKey("chain", "customers", "cache", 1, 1), -1);
+        var ready = io.tapstate.spi.store.SrsReplicaControl.reserved(id, id.shortName(0), 1)
+                .startBuild("writer", 1, anchor).finishScan("writer", anchor).publishReady("writer");
+        org.mockito.Mockito.when(controls.load(id)).thenReturn(Optional.of(ready));
+        var rows = new ArrayList<JoinReplicaMatches.Result>();
+        matches.withSharedLookup(controls, () -> {
+            for (int n = 0; n < 3; n++) assertThat(matches.enumerate(Map.of("id", n, "code", "C8"), rows::add)).isTrue();
+            assertThat(rows).extracting(row -> row.projection().get("id")).containsExactly(0L, 1L, 2L);
+            assertThat(pages.scans).isOne();
+            var next = new io.tapstate.spi.store.SrsReplicaControl.Write("update", 0);
+            var changed = ready.beginWrite("writer", next).confirmWrite("writer", next);
+            org.mockito.Mockito.when(controls.load(id)).thenReturn(Optional.of(changed));
+            matches.enumerate(Map.of("id", 4, "code", "C8"), rows::add);
+            assertThat(pages.scans).isEqualTo(2);
+            matches.enumerate(Map.of("id", 5, "code", "C7"), rows::add);
+            matches.enumerate(Map.of("id", 6, "code", "C7"), rows::add);
+            assertThat(pages.scans).isEqualTo(4);
+            assertThat(rows).hasSize(8);
+        });
+        matches.enumerate(Map.of("id", 7, "code", "C7"), rows::add);
+        assertThat(pages.scans).isEqualTo(5);
+    }
+
     private static JoinReplicaMatches.Dimension dimension(String table) {
         var id = new SrsReplicaId(new CacheBusinessScope("cluster", 1, "cache"), "source", "chain", "db", "", table);
         return new JoinReplicaMatches.Dimension(new SrsReplicaScan.Table(id, 1, 1, -1),
@@ -97,11 +149,13 @@ class JoinReplicaMatchesTest {
     }
 
     private static final class Pages implements SrsReplicaScan {
+        private int scans;
         private final Set<Index> indexes = new HashSet<>();
         @Override public boolean prepare(Index index) { indexes.add(index); return true; }
         @Override public boolean snapshot(Set<Index> requested, Consumer<View> read) {
             assertThat(requested).isEqualTo(indexes);
             read.accept((index, equality, budget, pages) -> {
+                scans++;
                 for (var row : List.<Map<String, Object>>of(
                         Map.of("_id", 1, "code", "C7", "label", "same"),
                         Map.of("_id", 2, "code", "C8", "hub", 7, "label", "same"),
