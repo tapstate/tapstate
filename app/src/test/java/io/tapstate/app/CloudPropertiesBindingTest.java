@@ -136,4 +136,42 @@ class CloudPropertiesBindingTest {
                         new SystemEnvironmentPropertySource("sdk-cluster-env", Map.of("CLUSTER_ID", "sdk-cluster"))))
                 .run(context -> assertThat(context).hasFailed());
     }
+
+    @Test
+    void cloudSessionLifetimesDefaultToSevenDaysAndBindExternalOverrides() {
+        runner.run(context -> {
+            ControlAuthProperties properties = context.getBean(ControlAuthProperties.class);
+            var lifetimes = properties.resolveCloudSessionLifetimes();
+            assertThat(lifetimes.idleTtl()).isEqualTo(java.time.Duration.ofDays(7));
+            assertThat(lifetimes.absoluteTtl()).isEqualTo(java.time.Duration.ofDays(7));
+        });
+        runner.withPropertyValues(
+                        "tapstate.control.auth.cloud-session-idle-ttl=12h",
+                        "tapstate.control.auth.cloud-session-absolute-ttl=3d")
+                .run(context -> {
+                    ControlAuthProperties properties = context.getBean(ControlAuthProperties.class);
+                    var lifetimes = properties.resolveCloudSessionLifetimes();
+                    assertThat(lifetimes.idleTtl()).isEqualTo(java.time.Duration.ofHours(12));
+                    assertThat(lifetimes.absoluteTtl()).isEqualTo(java.time.Duration.ofDays(3));
+                });
+    }
+
+    @Test
+    void invalidCloudSessionLifetimePropertiesFailClosed() {
+        ControlAuthProperties zeroIdle = new ControlAuthProperties();
+        zeroIdle.setCloudSessionIdleTtl(java.time.Duration.ZERO);
+        org.assertj.core.api.Assertions.assertThatThrownBy(zeroIdle::resolveCloudSessionLifetimes)
+                .isInstanceOf(IllegalArgumentException.class);
+
+        ControlAuthProperties negativeAbsolute = new ControlAuthProperties();
+        negativeAbsolute.setCloudSessionAbsoluteTtl(java.time.Duration.ofMinutes(-1));
+        org.assertj.core.api.Assertions.assertThatThrownBy(negativeAbsolute::resolveCloudSessionLifetimes)
+                .isInstanceOf(IllegalArgumentException.class);
+
+        ControlAuthProperties idleExceedsAbsolute = new ControlAuthProperties();
+        idleExceedsAbsolute.setCloudSessionIdleTtl(java.time.Duration.ofDays(10));
+        idleExceedsAbsolute.setCloudSessionAbsoluteTtl(java.time.Duration.ofDays(7));
+        org.assertj.core.api.Assertions.assertThatThrownBy(idleExceedsAbsolute::resolveCloudSessionLifetimes)
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 }

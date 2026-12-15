@@ -25,6 +25,21 @@ class BootstrapCloudSessionsTest {
             assertThat(sessions.create(record("live"))).isFalse();
         }
     }
+
+    @Test void absoluteCreationFloorClampsIdleExpiryAndRejectsAgedBootstrapSessions() {
+        try (var sessions = new BootstrapCloudSessions(ID, () -> {})) {
+            assertThat(sessions.create(record("bounded"))).isTrue();
+            Instant t1 = NOW.plusSeconds(40);
+            assertThat(sessions.authenticate(ID, "bounded", "hash", t1, t1.plusSeconds(60), t1.minusSeconds(90)))
+                    .get().satisfies(updated -> {
+                        assertThat(updated.lastUsedAt()).isEqualTo(t1);
+                        assertThat(updated.idleExpiresAt()).isEqualTo(NOW.plusSeconds(90));
+                    });
+            Instant atCeiling = NOW.plusSeconds(90);
+            assertThat(sessions.authenticate(ID, "bounded", "hash", atCeiling, atCeiling.plusSeconds(60),
+                    atCeiling.minusSeconds(90))).isEmpty();
+        }
+    }
     @Test void closingSetupRejectsLateCreatesAuthenticationsAndCallbacksWithoutReopening() {
         var sessions = new BootstrapCloudSessions(ID, () -> {});
         assertThat(sessions.create(record("live"))).isTrue(); sessions.close();
