@@ -36,12 +36,15 @@ public record PipelinePreparationInputs(String pipelineHash,Map<String,String> s
         if (!new HashSet<>(pipeline.sourceIds()).equals(physicalHashes.keySet()) || !selections.keySet().equals(hashes.keySet()))
             throw new IllegalArgumentException("source snapshots and selections must close the Pipeline references");
         var settings = pipeline.settings(); ReadMode mode = settings == null || settings.readMode() == null ? ReadMode.SNAPSHOT_AND_CDC : settings.readMode();
-        String start = DirectChannelPreparation.checkedStart(scope,settings == null ? null : settings.startFrom());
+        DirectChannelPreparation.checkedStart(scope,settings == null ? null : settings.startFrom());
         for (var reference : pipeline.sources()) {
             if (!(reference instanceof SourceRef.Spec spec)) throw new IllegalStateException("a prepared Pipeline requires materialized source switches");
             var tables = selections.get(reference.binding());
-            if (!spec.srs() && mode != ReadMode.SNAPSHOT_ONLY && !tables.isEmpty())
+            if (!Boolean.TRUE.equals(spec.srs()) && mode != ReadMode.SNAPSHOT_ONLY && !tables.isEmpty()) {
+                String start = DirectChannelPreparation.checkedStart(
+                        scope, StartFromResolution.resolveExplicit(pipeline, spec));
                 direct.add(DirectChannelPreparation.of(scope,sources.get(reference.id()),spec,mode,start,tables));
+            }
         }
         return new PipelinePreparationInputs(CanonicalHash.of(pipeline),hashes,selections,direct);
     }

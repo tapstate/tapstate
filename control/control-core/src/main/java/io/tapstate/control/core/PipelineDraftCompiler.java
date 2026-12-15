@@ -12,6 +12,7 @@ import io.tapstate.core.model.Metadata;
 import io.tapstate.core.model.OnFullLoad;
 import io.tapstate.core.model.NestRoot;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.RollupField;
 import io.tapstate.core.model.ServeBlock;
@@ -175,9 +176,8 @@ public final class PipelineDraftCompiler {
 
     private record WizardFlow(List<SourceRef> sources, List<Step> steps, String terminal, String outputInputTable) {
         PipelineResource pipeline(PipelineDraft draft, ServeBlock serve) {
-            var readMode = draft.wizard().readMode();
-            var settings = readMode == null ? null : new Settings(null, null, null, null, readMode, null);
-            return new PipelineResource(draft.pipelineId(), metadata(draft), sources, steps, null, serve, settings, Map.of());
+            return new PipelineResource(draft.pipelineId(), metadata(draft),
+                    applySourceStartFrom(sources, draft), steps, null, serve, compileSettings(draft), Map.of());
         }
     }
 
@@ -1074,8 +1074,40 @@ public final class PipelineDraftCompiler {
             }
         }
         return new PipelineResource(draft.pipelineId(), metadata(draft),
-                sourceRefs(bindings, Set.of()),
-                List.copyOf(steps.values()), view, serve, null, Map.of());
+                applySourceStartFrom(sourceRefs(bindings, Set.of()), draft),
+                List.copyOf(steps.values()), view, serve, compileSettings(draft), Map.of());
+    }
+
+    private static Settings compileSettings(PipelineDraft draft) {
+        PipelineDraft.Settings authored = draft.effectiveSettings();
+        if (authored == null) {
+            return null;
+        }
+        ReadMode readMode = authored.readMode();
+        String startFrom = readMode == ReadMode.SNAPSHOT_ONLY ? null : authored.startFrom();
+        if (readMode == null && startFrom == null) {
+            return null;
+        }
+        return new Settings(null, null, null, null, readMode, startFrom);
+    }
+
+    private static List<SourceRef> applySourceStartFrom(List<SourceRef> refs, PipelineDraft draft) {
+        PipelineDraft.Settings authored = draft.effectiveSettings();
+        if (authored == null || authored.readMode() == ReadMode.SNAPSHOT_ONLY || authored.sourceStartFrom().isEmpty()) {
+            return refs;
+        }
+        Map<String, String> byBinding = authored.sourceStartFrom();
+        List<SourceRef> result = new ArrayList<>(refs.size());
+        for (SourceRef ref : refs) {
+            String override = byBinding.get(ref.binding());
+            if (override != null) {
+                Boolean srs = ref instanceof SourceRef.Spec spec ? spec.srs() : null;
+                result.add(SourceRef.of(ref.id(), srs, ref.nodeConfig(), ref.alias(), override));
+            } else {
+                result.add(ref);
+            }
+        }
+        return List.copyOf(result);
     }
 
     private static RenameSpec graphTargetRename(PipelineDraft.Node target, Map<String, PipelineDraft.Node> nodes,

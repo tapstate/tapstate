@@ -189,6 +189,51 @@ class ObservationPublisherTest {
                 .containsEntry("nestStateColdKeys.nest.orders.doc.$root", 400L);
     }
 
+    @Test
+    void mergesMonotonicLastIncrementalEventBySourceAndCarriesAcrossPausedStoppedAndFailed() {
+        var liveDelivery = new java.util.concurrent.atomic.AtomicReference<>(io.tapstate.core.lifecycle.DeliveryReading.NONE);
+        var wired = new ObservationPublisher(
+                state, observations,
+                id -> OptionalLong.empty(), id -> Map.of(), id -> SnapshotReading.NONE, id -> Map.of(), id -> Map.of(),
+                new NestColdLayerWatch(NestColdLayerPressure.DEFAULT, NestColdLayerAlert.NONE),
+                id -> Map.of(),
+                new FrontierStallWatch(FrontierStallPressure.DEFAULT, FrontierStallAlert.NONE),
+                id -> Map.of(), id -> Map.of(), id -> Map.of(),
+                id -> io.tapstate.core.lifecycle.CaptureReading.NONE,
+                id -> liveDelivery.get(),
+                id -> io.tapstate.core.lifecycle.StageReading.NONE,
+                Clock.fixed(OBSERVED_AT, ZoneOffset.UTC));
+
+        Instant t1 = Instant.parse("2026-12-14T10:00:00Z");
+        Instant t2 = Instant.parse("2026-12-14T10:05:00Z");
+        Instant t3 = Instant.parse("2026-12-14T10:02:00Z");
+
+        state.seed("orders", PipelineState.RUNNING);
+        liveDelivery.set(new io.tapstate.core.lifecycle.DeliveryReading(
+                Map.of(), Map.of(), Map.of(), null, Map.of(), null, null, null,
+                Map.of("src_a", t1.toEpochMilli(), "src_b", t2.toEpochMilli())));
+        var first = wired.publish("orders").orElseThrow().lastIncrementalEvent();
+        assertThat(first).isNotNull();
+        assertThat(first.at()).isEqualTo(t1);
+        assertThat(first.bySource()).containsExactly(entry("src_a", t1), entry("src_b", t2));
+
+        // Advancing src_a to t3 raises pipeline-wide min (at) to t3 while src_b never regresses.
+        liveDelivery.set(new io.tapstate.core.lifecycle.DeliveryReading(
+                Map.of(), Map.of(), Map.of(), null, Map.of(), null, null, null,
+                Map.of("src_a", t3.toEpochMilli(), "src_b", t1.toEpochMilli())));
+        var second = wired.publish("orders").orElseThrow().lastIncrementalEvent();
+        assertThat(second.at()).isEqualTo(t3);
+        assertThat(second.bySource()).containsExactly(entry("src_a", t3), entry("src_b", t2));
+
+        // Transitioning to PAUSED, STOPPED, and FAILED with empty delivery readings carries the watermark.
+        liveDelivery.set(io.tapstate.core.lifecycle.DeliveryReading.NONE);
+        for (PipelineState next : List.of(PipelineState.PAUSED, PipelineState.STOPPED, PipelineState.FAILED)) {
+            state.seed("orders", next);
+            var carried = wired.publish("orders").orElseThrow().lastIncrementalEvent();
+            assertThat(carried).as("state %s must carry lastIncrementalEvent", next).isEqualTo(second);
+        }
+    }
+
     private static final Instant T0 = Instant.parse("2026-07-01T00:00:00Z");
     private static final Instant OBSERVED_AT = Instant.parse("2026-07-01T12:34:56.789Z");
 
