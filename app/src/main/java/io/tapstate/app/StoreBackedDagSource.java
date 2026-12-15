@@ -3861,7 +3861,11 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, JoinReplicaPreparation.Input> joinInputs = replicaSnapshot
                 ? replicaInputs(compiledJoins.values().iterator().next(), sourceVertices, captureBindings) : Map.of();
         var epochs = new LinkedHashMap<String, Long>();
-        joinInputs.values().forEach(input -> epochs.put(input.stream(), input.binding().snapshotEpoch()));
+        var replayKeys = new LinkedHashMap<String, JoinReplicaPreparation.DimensionKey>();
+        for (var input : joinInputs.values()) {
+            epochs.put(input.stream(), input.binding().snapshotEpoch());
+            if (input.replayKey() != null) replayKeys.put(input.stream(), input.replayKey());
+        }
         var boundJoinState = replicaSnapshot
                 ? new io.tapstate.runtime.engine.join.ReplicaSnapshotInputs(joinState, epochs) : joinState;
         return new DagBindings(
@@ -3870,7 +3874,7 @@ final class StoreBackedDagSource implements DagSource {
                         progress.get(sourceVertices.get(key).stream()).kind() == ConsumerProgressKind.DIRECT_SOURCE,
                         captureBindings, sourceEpochs.get(sourceVertices.get(key).stream()),
                         copyDeltaKey != null && scopedSources.containsKey(sourceVertices.get(key).stream()) ? copyDeltaKey : null,
-                        nestImages.get(key)),
+                        nestImages.get(key), replayKeys.get(sourceVertices.get(key).stream())),
                 step -> transformBinding(step, stepsById, sourceVertices, sourceKeyByTable, sourceKeysById, stepIds),
                 element -> {
                     if (replicaSnapshot) {
@@ -5540,7 +5544,7 @@ final class StoreBackedDagSource implements DagSource {
     private ProcessorMetaSupplier sourceVertex(
             SourceVertex vertex, Set<String> operatorKeys, ChainAxes axes, boolean snapshotOnly, long snapshotEpoch, StartFrom freshStart,
             boolean direct,PipelineCaptureBindings captureBindings, long sourceEpoch, String copyDeltaKey,
-            SrsSourceProcessor.NestInput nestInput) {
+            SrsSourceProcessor.NestInput nestInput, JoinReplicaPreparation.DimensionKey replayKey) {
         if (vertex == null) {
             throw new IllegalStateException("source vertex binding is missing");
         }
@@ -5564,7 +5568,7 @@ final class StoreBackedDagSource implements DagSource {
                     direct ? captureBindings.requireDirect(vertex.sourceId(), physical, vertex.table()).context().captureId() : null);
             var keys = new LinkedHashSet<>(table.primaryKey());
             keys.addAll(operatorKeys);
-            var guard = new ScopedKeyMoveGuard(captureBindings.original(), List.copyOf(keys), stream);
+            var guard = new ScopedKeyMoveGuard(captureBindings.original(), List.copyOf(keys), stream, replayKey);
             if (direct) {
                 var source = captureBindings.requireDirect(vertex.sourceId(),vertex.resolution().chainId().value(),vertex.table());
                 return SrsSourceProcessor.directMetaSupplier(captureBindings.bufferKey(vertex.sourceId()),vertex.resolution().ringName(vertex.table()),vertex.stream(),source.loadEpoch(),
@@ -6691,6 +6695,16 @@ final class StoreBackedDagSource implements DagSource {
             var source = StoredArtifacts.requireSource(artifacts(), vertex.artifactId());
             inputs.put(alias.name(), new JoinReplicaPreparation.Input(binding, source, vertex.table(), vertex.stream()));
         }
+        var fact = inputs.get(join.plan().factSource().name());
+        var dimensions = inputs.values().stream().filter(input -> !input.stream().equals(fact.stream()))
+                .map(JoinReplicaPreparation.Input::identity).distinct().toList();
+        var settings = ((ThreeLayerStorePort) storePort).replicaSettings(dimensions);
+        inputs.replaceAll((alias, input) -> {
+            if (input.stream().equals(fact.stream())) return input;
+            var model = tableForVertex(selected.get(join.tableByName().get(alias)));
+            return model == null ? input : input.pin(JoinReplicaPreparation.DimensionKey.proven(
+                    model.primaryKey(), settings.get(input.identity())));
+        });
         return Map.copyOf(inputs);
     }
 

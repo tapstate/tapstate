@@ -28,10 +28,32 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
         Map<String, String> anchors, String pipeline, Map<String, Input> inputs,
         io.tapstate.spi.store.SrsStores stores, io.tapstate.spi.store.SrsReplicaControlStore controls) {
     record Input(PipelineCaptureBindings.LoggedSource binding, String sourceId, String database, String schema,
-            String table, String stream) implements java.io.Serializable {
+            String table, String stream, DimensionKey replayKey) implements java.io.Serializable {
+        Input(PipelineCaptureBindings.LoggedSource binding, String sourceId, String database, String schema,
+                String table, String stream) {
+            this(binding, sourceId, database, schema, table, stream, null);
+        }
+
+        SrsReplicaSettingsStore.Identity identity() {
+            return new SrsReplicaSettingsStore.Identity(sourceId, binding.captureId(), database, schema, table);
+        }
+
+        Input pin(DimensionKey key) {
+            return new Input(binding, sourceId, database, schema, table, stream, key);
+        }
+
         Input(PipelineCaptureBindings.LoggedSource binding, SourceResource source, String table, String stream) {
             this(binding, source.id(), source.config().get("database") instanceof String value ? value : "",
                     source.config().get("schema") instanceof String value ? value : "", table, stream);
+        }
+    }
+
+    // RowDelta attests exactly one stable column. A different or composite key stays guarded.
+    record DimensionKey(String field, long version) implements java.io.Serializable {
+        static DimensionKey proven(List<String> primary, SrsReplicaSettingsStore.Settings settings) {
+            return primary.size() == 1 && settings != null && settings.enabled()
+                    && primary.equals(settings.rowKey().fields())
+                    ? new DimensionKey(primary.getFirst(), settings.keyVersion()) : null;
         }
     }
 
@@ -92,6 +114,9 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
             if (!alias.equals(plan.factSource())) {
                 var configured = settings.get(identity).filter(SrsReplicaSettingsStore.Settings::enabled);
                 if (configured.isEmpty()) return Optional.empty();
+                if (input.replayKey() != null && (!identity.equals(input.identity())
+                        || !input.replayKey().equals(DimensionKey.proven(model.table().primaryKey(), configured.get()))))
+                    throw unavailable(run.miningChainId());
                 var key = configured.get().rowKey();
                 NativeSrsReplicaCoordinator.requireImageAdmission(identity, key);
                 var id = new SrsReplicaId(fact.cacheScope(), identity.sourceId(), identity.binding(),

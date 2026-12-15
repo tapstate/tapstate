@@ -3729,14 +3729,14 @@
     {
       "id": "mongo.config.pipeline_key_move_windows",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "pipeline_key_move_windows"
       ],
-      "responsibility": "Hold one unresolved key-move interval per pipeline with the original generation and source bounds. Stores no business images or target commit receipts. Verify the fresh-install capability before the first admission. A legacy installation can read an empty interval without creating the collection, and refuses moves before dispatch. A missing collection on an enabled installation stops recovery.",
+      "responsibility": "Hold one unresolved key-move interval per pipeline with the original generation and source bounds. Stores no business images or target commit receipts. Verify the fresh-install capability before the first admission. A legacy installation can read an empty interval without creating the collection, and refuses moves before dispatch. A missing collection on an enabled installation stops recovery. For a signed single-writer replica Join, a dimension association change with proven unchanged source and replica row identities belongs to the Join event journal. Never bypass an existing interval or an unproven move.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoKeyMoveWindowStore"
       ],
@@ -3747,6 +3747,7 @@
       "consistency": "pipeline-key-move-window",
       "growth": "At most one unresolved document per pipeline; bounds are coalesced per participating source chain, independent of event count. Remove after safe recovery coverage.",
       "evidence": [
+        "e2e/src/test/java/io/tapstate/e2e/AStoppedPipelineLetsGoOfItsJoinStateIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoPipelineIntentStoreIT.java"
       ]
     },
@@ -4566,14 +4567,14 @@
     {
       "id": "mongo.cache.join_progress",
       "resourceVersion": 1,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_progress"
       ],
-      "responsibility": "Versioned Join settlement frontier per step, generation and snapshot or CDC epoch. Pin per-table capture anchors, target contracts, fragment cursor, pending identities and digests, separate receipts, contiguous prefix and cleanup accounting. Keep one bounded replay input (typed snapshot fact or proven retraction) with the open head until private confirmation so recovery can settle it before rescanning from the original consumer position. After scan completion retain one original in-flight change coordinate and the last fully settled position per input stream. Resume the open change against the retained log before allowing replay from the original consumer. Older completed scans without change positions start at their original anchors. For multiple destinations a single ordered writer stages one traversal, settles the followers before the leading target and advances the shared input only after every destination confirms. The leading target retains the open fact and original event across partial completion.",
+      "responsibility": "Versioned Join settlement frontier per step, generation and snapshot or CDC epoch. Pin per-table capture anchors, target contracts, fragment cursor, pending identities and digests, separate receipts, contiguous prefix and cleanup accounting. Keep one bounded replay input (typed snapshot fact or proven retraction) with the open head until private confirmation so recovery can settle it before rescanning from the original consumer position. After scan completion retain one original in-flight change coordinate and the last fully settled position per input stream. Resume the open change against the retained log before allowing replay from the original consumer. Older completed scans without change positions start at their original anchors. For multiple destinations a single ordered writer stages one traversal, settles the followers before the leading target and advances the shared input only after every destination confirms. The leading target retains the open fact and original event across partial completion. For signed direct replica Joins this event also covers dimension association changes when the pinned source and replica identities are proven unchanged. Recheck key binding and original log position under the new target allocation before settlement.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoJoinResultStore"
       ],
@@ -4584,6 +4585,7 @@
       "consistency": "join-state-v2",
       "growth": "One control per active epoch plus one position per input and bounded pending descriptors. Cap pending and cleanup debt together at 16384 items or 64 MiB per pipeline generation. Reserve head and cleanup capacity before admitting later work.",
       "evidence": [
+        "e2e/src/test/java/io/tapstate/e2e/AStoppedPipelineLetsGoOfItsJoinStateIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java"
       ]

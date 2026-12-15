@@ -621,23 +621,44 @@ final class ReplicaJoinFixture implements AutoCloseable {
         assertThat(head()).containsKeys("pending", "event", "fact");
         assertThat(orders.countDocuments(new Document("order_id", 101))).isZero();
         var windows = PIPELINE_KEY_MOVE_WINDOWS.on(reader.getDatabase(storage.configurationDatabase()));
-        var window = windows.find(new Document("_id", PIPELINE)).first();
-        System.out.println("Join at interrupted move " + window + " event=" + head().get("event") + " ACK=" + ack("customers"));
+        var interrupted = head();
+        var affected = new Document("_id", PIPELINE);
+        assertThat(windows.find(affected).first()).isNull();
+        assertThat(interrupted.get("event", Document.class)).containsEntry("sequence", 5L).containsEntry("stream", "customers");
+        var remaining = orders.find().into(new ArrayList<>());
+        assertThat(remaining).hasSize(1);
+        var ring = SrsRingbuffer.ringName(offset().get("_id", Document.class).getString("chain"), "customers");
+        var events = SRS_EVENTS.on(cache);
+        var original = events.find(new Document("_id.ring", ring).append("_id.seq", 5L)).first();
+        assertThat(original).containsEntry("op", "u").containsKeys("before", "after", "ts");
+        System.out.println("Join association interrupted at event 5, ACK 4, one row remaining");
         server.kill();
         server.close();
         launch();
         Await.until("interrupted move to require withdrawal of the old writer", WAIT,
                 () -> control.failureCode(PIPELINE).isPresent(), () -> control.state(PIPELINE).toString());
-        System.out.println("Join at restart " + control.failureCode(PIPELINE) + " window="
-                + windows.find(new Document("_id", PIPELINE)).first() + " event=" + head().get("event") + " ACK=" + ack("customers"));
+        assertThat(ack("customers")).isEqualTo(4);
+        assertThat(windows.find(affected).first()).isNull();
+        assertThat(head()).isEqualTo(interrupted);
+        assertThat(orders.find().into(new ArrayList<>())).isEqualTo(remaining);
         assertThat(control.failureCode(PIPELINE)).contains(IoError.JOIN_TARGET_UNPROVEN.code());
         stop();
         signTarget(control, keys, out);
         start();
         awaitJoinAck(control, cache, "customers", 5);
+        Await.until("the complete replayed association interval", WAIT,
+                () -> aligned("customers", tail("customers")) && aligned("orders", -1),
+                () -> "tail=" + tail("customers") + " ack=" + ack("customers"));
         long through = tail("customers");
+        for (long i = 6; i <= through; i++) {
+            var repeated = events.find(new Document("_id.ring", ring).append("_id.seq", i)).first();
+            assertThat(repeated).containsEntry("op", "u").containsEntry("before", original.get("before"))
+                    .containsEntry("after", original.get("after")).containsEntry("ts", original.get("ts"));
+        }
         compare(through, moved);
+        assertThat(head()).doesNotContainKeys("pending", "event", "fact");
         assertThat(activeKeys()).isEqualTo(afterMove);
+        System.out.println("Join association recovered with original keys and ACK " + through);
     }
 
     private List<String> activeKeys() {
