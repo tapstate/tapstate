@@ -16,25 +16,72 @@ class PipelineDraftJsonTest {
     private final ObjectMapper json = new ObjectMapper();
 
     @Test
-    void roundTripsOnlyTheOptInWizardReadMode() {
+    void roundTripsTopLevelSettingsAndLiftsLegacyWizardReadMode() {
         var wizard = new java.util.LinkedHashMap<String, Object>();
         wizard.put("related", List.of());
         wizard.put("transforms", List.of());
-        var body = Map.of("pipelineId", "orders", "mode", "wizard", "wizard", wizard);
+        var body = new java.util.LinkedHashMap<String, Object>();
+        body.put("pipelineId", "orders");
+        body.put("mode", "wizard");
+        body.put("wizard", wizard);
 
         var legacy = PipelineDraftJson.read(json, body, "orders", 1, "author");
         assertThat(legacy.wizard().readMode()).isNull();
-        assertThat(((Map<?, ?>) PipelineDraftJson.write(json, legacy).get("wizard")).containsKey("readMode")).isFalse();
+        assertThat(legacy.settings()).isNull();
+        var legacyWire = PipelineDraftJson.write(json, legacy);
+        assertThat(((Map<?, ?>) legacyWire.get("wizard")).containsKey("readMode")).isFalse();
+        assertThat(legacyWire).doesNotContainKey("settings");
 
         wizard.put("readMode", "snapshot_only");
         var selected = PipelineDraftJson.read(json, body, "orders", 1, "author");
         assertThat(selected.wizard().readMode()).isEqualTo(ReadMode.SNAPSHOT_ONLY);
-        assertThat(((Map<?, ?>) PipelineDraftJson.write(json, selected).get("wizard")).get("readMode"))
-                .isEqualTo("snapshot_only");
+        assertThat(selected.settings()).isEqualTo(new PipelineDraft.Settings(ReadMode.SNAPSHOT_ONLY, null, Map.of()));
+        var selectedWire = PipelineDraftJson.write(json, selected);
+        assertThat(asMap(selectedWire.get("wizard"))).containsEntry("readMode", "snapshot_only");
+        assertThat(asMap(selectedWire.get("settings"))).containsEntry("readMode", "snapshot_only");
 
-        wizard.put("readMode", "cdc_only");
-        assertThatThrownBy(() -> PipelineDraftJson.read(json, body, "orders", 1, "author"))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("readMode");
+        wizard.remove("readMode");
+        Map<String, Object> sourceStartFrom = new java.util.LinkedHashMap<>();
+        sourceStartFrom.put("pg_a", "latest");
+        sourceStartFrom.put("pg_b", "2026-12-14T08:00:00+08:00");
+        sourceStartFrom.put("pg_blank", "  ");
+        sourceStartFrom.put("pg_null", null);
+        body.put("settings", Map.of(
+                "readMode", "cdc_only",
+                "startFrom", "2026-12-14T10:00:00Z",
+                "sourceStartFrom", sourceStartFrom));
+        var topLevel = PipelineDraftJson.read(json, body, "orders", 1, "author");
+        assertThat(topLevel.settings()).isEqualTo(new PipelineDraft.Settings(
+                ReadMode.CDC_ONLY, "2026-12-14T10:00:00Z",
+                Map.of("pg_a", "latest", "pg_b", "2026-12-14T08:00:00+08:00")));
+        var topLevelWire = asMap(PipelineDraftJson.write(json, topLevel).get("settings"));
+        assertThat(topLevelWire)
+                .containsEntry("readMode", "cdc_only")
+                .containsEntry("startFrom", "2026-12-14T10:00:00Z")
+                .containsEntry("sourceStartFrom", Map.of("pg_a", "latest", "pg_b", "2026-12-14T08:00:00+08:00"));
+
+        body.put("settings", Map.of("startFrom", "earliest"));
+        var startOnly = PipelineDraftJson.read(json, body, "orders", 1, "author");
+        assertThat(startOnly.settings()).isEqualTo(new PipelineDraft.Settings(null, "earliest", Map.of()));
+        var startOnlyWire = asMap(PipelineDraftJson.write(json, startOnly).get("settings"));
+        assertThat(startOnlyWire)
+                .doesNotContainKey("readMode")
+                .containsEntry("startFrom", "earliest")
+                .doesNotContainKey("sourceStartFrom");
+
+        for (Object invalid : List.of(
+                "not-an-object",
+                Map.of("unknown", true),
+                Map.of("readMode", 99),
+                Map.of("readMode", "bogus_mode"),
+                Map.of("sourceStartFrom", "not-an-object"),
+                Map.of("sourceStartFrom", Map.of(" ", "latest")),
+                Map.of("sourceStartFrom", Map.of("pg_a", 7)))) {
+            body.put("settings", invalid);
+            assertThatThrownBy(() -> PipelineDraftJson.read(json, body, "orders", 1, "author"))
+                    .as("settings=%s", invalid)
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
     }
 
     @Test
@@ -116,5 +163,10 @@ class PipelineDraftJsonTest {
         assertThat(wireRelation.get("shape")).isEqualTo("rollup");
         assertThat(wireRelation.get("rollup")).isEqualTo(rollup);
         assertThat(wireRelation.get("trackKeyChanges")).isEqualTo(false);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> asMap(Object value) {
+        return (Map<String, Object>) value;
     }
 }

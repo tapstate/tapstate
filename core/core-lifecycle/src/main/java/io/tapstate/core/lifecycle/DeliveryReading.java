@@ -35,7 +35,8 @@ import java.util.Optional;
 public record DeliveryReading(Map<String, Map<String, Long>> rowsByTableAndOp,
         Map<String, Long> bytesByTable, Map<String, Long> newestEventTimeByTable,
         Instant countingSince, Map<String, HistogramValue> deliveryDurationByTable,
-        CdcDeliveryTotals cdcDelivery, PendingCdcWrite pendingCdcWrite, RateSample.StartupEvidence startupEvidence) {
+        CdcDeliveryTotals cdcDelivery, PendingCdcWrite pendingCdcWrite, RateSample.StartupEvidence startupEvidence,
+        Map<String, Long> lastIncrementalEventBySource) {
 
     /** A reading from a run reporting nothing — no live job, or one that has settled nothing yet. */
     public static final DeliveryReading NONE =
@@ -52,6 +53,8 @@ public record DeliveryReading(Map<String, Map<String, Long>> rowsByTableAndOp,
                 newestEventTimeByTable == null ? Map.of() : Map.copyOf(newestEventTimeByTable);
         deliveryDurationByTable =
                 deliveryDurationByTable == null ? Map.of() : Map.copyOf(deliveryDurationByTable);
+        lastIncrementalEventBySource =
+                lastIncrementalEventBySource == null ? Map.of() : Map.copyOf(lastIncrementalEventBySource);
         if ((!rowsByTableAndOp.isEmpty() || !bytesByTable.isEmpty() || !deliveryDurationByTable.isEmpty()
                 || cdcDelivery != null)
                 && countingSince == null) {
@@ -60,6 +63,15 @@ public record DeliveryReading(Map<String, Map<String, Long>> rowsByTableAndOp,
                             + " hand every consumer a stream in which a restart and a decrease are the"
                             + " same observation");
         }
+    }
+
+    public DeliveryReading(Map<String, Map<String, Long>> rowsByTableAndOp,
+            Map<String, Long> bytesByTable, Map<String, Long> newestEventTimeByTable,
+            Instant countingSince, Map<String, HistogramValue> deliveryDurationByTable,
+            CdcDeliveryTotals cdcDelivery, PendingCdcWrite pendingCdcWrite,
+            RateSample.StartupEvidence startupEvidence) {
+        this(rowsByTableAndOp, bytesByTable, newestEventTimeByTable, countingSince,
+                deliveryDurationByTable, cdcDelivery, pendingCdcWrite, startupEvidence, Map.of());
     }
 
     public DeliveryReading(Map<String, Map<String, Long>> rowsByTableAndOp,
@@ -100,6 +112,7 @@ public record DeliveryReading(Map<String, Map<String, Long>> rowsByTableAndOp,
     /** Whether this run reported nothing at all, as opposed to reporting nothing delivered. */
     public boolean isEmpty() {
         return rowsByTableAndOp.isEmpty() && bytesByTable.isEmpty()
-                && newestEventTimeByTable.isEmpty() && deliveryDurationByTable.isEmpty() && cdcDelivery == null && pendingCdcWrite == null;
+                && newestEventTimeByTable.isEmpty() && deliveryDurationByTable.isEmpty()
+                && cdcDelivery == null && pendingCdcWrite == null && lastIncrementalEventBySource.isEmpty();
     }
 }

@@ -1,5 +1,6 @@
 package io.tapstate.control.core;
 
+import io.tapstate.core.lifecycle.LastIncrementalEvent;
 import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineState;
 
@@ -52,7 +53,16 @@ public record PipelineCatalogItem(
             Instant observedAt,
             IntentReadFailure intentReadFailure,
             StopState stopState,
-            ObservationFailure startAdmissionFailure) {
+            ObservationFailure startAdmissionFailure,
+            LastIncrementalEvent lastIncrementalEvent) {
+
+        public Status(DisplayState state, UiState displayState, PipelineState desiredState,
+                PipelineState observedState, ObservationFailure failure, Instant observedAt,
+                IntentReadFailure intentReadFailure, StopState stopState,
+                ObservationFailure startAdmissionFailure) {
+            this(state, displayState, desiredState, observedState, failure, observedAt, intentReadFailure,
+                    stopState, startAdmissionFailure, null);
+        }
 
         public Status(DisplayState state, UiState displayState, PipelineState desiredState,
                 PipelineState observedState, ObservationFailure failure, Instant observedAt,
