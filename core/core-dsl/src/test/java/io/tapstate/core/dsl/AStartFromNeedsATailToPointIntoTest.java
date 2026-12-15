@@ -109,8 +109,15 @@ class AStartFromNeedsATailToPointIntoTest {
         var resources = Stream.of(SOURCE, secondCdc, multi).map(parser::parse).toList();
         assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
 
+        var parsed = (io.tapstate.core.model.PipelineResource) resources.get(2);
+        assertThat(parsed.sources()).hasSize(3);
+        assertThat(parsed.sources().get(0).startFrom()).isEqualTo("latest");
+        assertThat(parsed.sources().get(1).alias()).isEqualTo("src_a_hist");
+        assertThat(parsed.sources().get(1).startFrom()).isEqualTo("2026-12-14T10:00:00+08:00");
+        assertThat(parsed.sources().get(2).startFrom()).isNull();
+
         var writer = new io.tapstate.core.model.canonical.CanonicalWriter();
-        String canonical = writer.write(resources.get(2));
+        String canonical = writer.write(parsed);
         assertThat(canonical).contains("start_from: latest");
         assertThat(writer.write(parser.parse(canonical))).isEqualTo(canonical);
     }
