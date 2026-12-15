@@ -1,5 +1,6 @@
 package io.tapstate.control.restapi;
 
+import io.tapstate.control.core.AnalyticsContext;
 import io.tapstate.control.core.ControlError;
 import io.tapstate.control.core.DraftNodeModels;
 import io.tapstate.control.core.PipelineDraftError;
@@ -187,7 +188,8 @@ class PipelineDraftController {
         long expected = number(body.get("revision"), "revision");
         String artifactHash = body.get("artifactHash") instanceof String value ? value : null;
         PipelineDraftService.PublishResult result = service().publish(
-                id, expected, artifactHash, AuthenticatedCaller.subject(), AnalyticsRetryHeaders.read(http));
+                id, expected, artifactHash, AuthenticatedCaller.subject(),
+                AnalyticsContext.of(AnalyticsRetryHeaders.read(http), CloudAnalyticsActor.resolve(http)));
         refuse(result.mutation(), id);
         return Map.of("pipelineId", id, "revision", expected, "artifactHash", result.artifactHash(),
                 "published", true, "warnings", result.warnings());

@@ -148,6 +148,18 @@
       "visibleWhen": null
     },
     {
+      "name": "transactionAliveMinutes",
+      "type": "number",
+      "label": {
+        "en_US": "Transaction retention limit (minutes)"
+      },
+      "required": false,
+      "default": "720",
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
       "name": "enableDebug",
       "type": "boolean",
       "label": {
@@ -337,7 +349,7 @@
   ],
   "provenance": {
     "specPath": "connectors/db2i-connector/src/main/resources/spec_db2.json",
-    "specContentHash": "af3e00058809854b",
+    "specContentHash": "4033b131ad09967f",
     "pdkApiVersion": null,
     "requiredLevel": null,
     "modeSource": {
