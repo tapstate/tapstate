@@ -159,6 +159,58 @@ class ValidationSelectedDeclarationsTest {
                 transforms: [{id: merged, type: union, from: [%s]}]
                 serve: {from: merged, sync: [{id: out, source: target, write_mode: %s, rename: {map: {%s}}}]}
                 """.formatted(sources, mode, rename), false, names.stream().map(TableRef::literal).map(TableRef.class::cast).toList());
+        return evaluateUnion(declaration, names, method, complete, fault);
+    }
+
+    @Test void onlyConflictingWritesForEverySourceRowNeedAnUnrecoverableWinner() {
+        var full = ValidationMethod.FULL_COLUMN;
+        var rejected = taggedUnion(full, "upsert", "tag: blue", "current");
+        assertThat(rejected.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
+        assertThat(rejected.findings()).containsExactly(new ValidationEvaluation.Finding(
+                ValidationError.FULL_WRITE_ORDER_UNAVAILABLE.code(), Map.of("node", "merged", "left", "first", "right", "second", "key", "id")));
+        for (var method : List.of(ValidationMethod.COUNT, ValidationMethod.UNIQUE_KEY)) {
+            assertThat(taggedUnion(method, "upsert", "tag: blue", "current").readiness())
+                    .isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+        }
+        for (var fault : List.of("missing", "text", "otherBinding", "noIndex", "noTag", "filtered", "otherSource")) {
+            assertThat(taggedUnion(full, "upsert", "tag: blue", fault).readiness()).as(fault)
+                    .isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+        }
+        for (var rule : List.of("tag: blue, extra: 7", "extra: kept, tag: blue", "total: $amount, tag: blue",
+                "tag: blue, id: $id")) {
+            assertThat(taggedUnion(full, "upsert", rule, "current").findings()).as(rule).isEqualTo(rejected.findings());
+        }
+        assertThat(taggedUnion(full, "upsert", "tag: blue", "bothText").findings()).isEqualTo(rejected.findings());
+        for (var rule : List.of("tag: red", "other: blue", "tag: $name", "tag: 2",
+                "tag: blue, id: fixed", "tag: blue, old: $id", "tag: blue, id: false", "tag: blue, id: $other")) {
+            assertThat(taggedUnion(full, "upsert", rule, "current").readiness()).as(rule)
+                    .isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+        }
+        assertThat(taggedUnion(full, "append", "tag: blue", "current").readiness())
+                .isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+        assertThat(taggedUnion(full, "upsert", "tag: blue", "unconfirmed").readiness())
+                .isEqualTo(ValidationEvaluation.Readiness.KEY_CONFIRMATION_REQUIRED);
+    }
+
+    private static ValidationEvaluation.Mapping taggedUnion(ValidationMethod method, String mode, String rule, String fault) {
+        boolean other = fault.equals("otherSource");
+        var names = other ? List.of("orders", "items") : List.of("orders");
+        var filtered = fault.equals("filtered");
+        var declaration = inputs("""
+                transforms:
+                  - {id: first, from: input.orders, type: map, fields: {tag: red}}
+                %s  - {id: second, from: %s, type: map, fields: {%s}}
+                  - {id: merged, type: union, from: [first, second]}
+                serve: {from: merged, sync: [{id: out, source: target, write_mode: %s%s}]}
+                """.formatted(filtered ? "  - {id: kept, from: input.orders, type: filter, expr: 'after.id > 1'}\n" : "",
+                        filtered ? "kept" : other ? "input.items" : "input.orders", rule, mode,
+                        other ? ", rename: {map: {items: orders}}" : ""), false,
+                names.stream().map(TableRef::literal).map(TableRef.class::cast).toList());
+        return evaluateUnion(declaration, names, method, true, fault);
+    }
+
+    private static ValidationEvaluation.Mapping evaluateUnion(ValidationTaskStore.DeclarationInputs declaration,
+            List<String> names, ValidationMethod method, boolean complete, String fault) {
         var choice = choice("orders");
         var selected = ValidationSelectedDeclarations.preflight(declaration, List.of(choice));
         var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
@@ -173,11 +225,15 @@ class ValidationSelectedDeclarationsTest {
         org.mockito.Mockito.when(scope.modelFor(org.mockito.ArgumentMatchers.any())).thenReturn(Optional.of(observation));
         org.mockito.Mockito.when(scope.operatorModel(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> {
             ValidationTaskSpec.Table table = call.getArgument(0);
-            boolean altered = table.table().equals("s2");
+            boolean destination = table.sourceId().equals("target");
+            boolean altered = names.size() == 1 ? destination : table.table().equals("s2");
             if (altered && fault.equals("missing")) return null;
-            var key = altered && fault.equals("text")
+            var key = fault.equals("bothText") || altered && fault.equals("text")
                     ? new io.tapstate.spi.store.SourceField("id", "TEXT", io.tapstate.core.common.TapstateType.STRING) : field;
-            var physical = new io.tapstate.spi.store.SourceTable(table.table(), List.of(key), List.of("id"), List.of());
+            var fields = names.size() == 1 && destination && !fault.equals("noTag")
+                    ? List.of(key, new io.tapstate.spi.store.SourceField("tag", "TEXT", io.tapstate.core.common.TapstateType.STRING))
+                    : List.of(key);
+            var physical = new io.tapstate.spi.store.SourceTable(table.table(), fields, List.of("id"), List.of());
             var metadata = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(physical,
                     new io.tapstate.adapters.pdk.PdkValidationReads.Binding("current", "codec"));
             return new NativeValidationMetadata.Side(metadata, null, (altered && fault.equals("otherBinding") ? "c"
@@ -192,7 +248,7 @@ class ValidationSelectedDeclarationsTest {
                     true, true, true, true, true, indexes, root ? method == ValidationMethod.COUNT ? "BATCH_SCAN" : "ORDERED_SCAN" : "LOOKUP"));
         }
         inputs.add(new ValidationEvaluation.Input("TARGET", "target", "target_db", null, "orders",
-                "b".repeat(64), true, true, true, true, true, true, indexes, method == ValidationMethod.COUNT ? "NATIVE_COUNT" : "ORDERED_SCAN"));
+                "b".repeat(64), true, true, true, true, true, true, fault.equals("noIndex") ? List.of() : indexes, method == ValidationMethod.COUNT ? "NATIVE_COUNT" : "ORDERED_SCAN"));
         org.mockito.Mockito.when(scope.inputs(choice.mappingId())).thenReturn(inputs);
         var reader = org.mockito.Mockito.mock(NativeValidationMetadata.class);
         var deadline = java.time.Instant.now().plusSeconds(5);
@@ -200,7 +256,7 @@ class ValidationSelectedDeclarationsTest {
                 ? Map.of(choice.mappingId(), new NativeValidationMetadata.Projection(List.of("id"), List.of("id")))
                 : Map.<String,NativeValidationMetadata.Projection>of();
         org.mockito.Mockito.when(reader.inspect(declaration.selection(), List.of(choice), method, projection, deadline, true)).thenReturn(scope);
-        var confirmations = method == ValidationMethod.COUNT ? Map.<String, ValidationEvaluation.Confirmation>of()
+        var confirmations = method == ValidationMethod.COUNT || fault.equals("unconfirmed") ? Map.<String, ValidationEvaluation.Confirmation>of()
                 : Map.of(choice.mappingId(), new ValidationEvaluation.Confirmation(UUID.randomUUID(), List.of(new ValidationEvaluation.Pair("id", "id"))));
         var selection = new ValidationEvaluation.Choice(choice.mappingId(), "out", "input", "orders");
         try (var evaluated = new NativeValidationEvaluation(reader).evaluate(new ValidationEvaluation.Request(

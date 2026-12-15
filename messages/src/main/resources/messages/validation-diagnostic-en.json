@@ -134,5 +134,9 @@
   "TS0300034": {
     "message": "Unwind {node} refers to array {field}, which the preceding Map removed or renamed.",
     "solution": "Keep the array in Map or use its new name in Unwind, then run the check again."
+  },
+  "TS0300035": {
+    "message": "At Union {node}, branches {left} and {right} write different values for the same key ({key}). The source cannot show which value was written last.",
+    "solution": "Make both branches write the same value or give each branch a distinct write key. Then run the precheck again."
   }
 }

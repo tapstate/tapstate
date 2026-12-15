@@ -87,6 +87,9 @@ public final class ValidationErrorDefinitions {
     public static final ProductErrorDefinition FULL_ARRAY_SHAPE_UNAVAILABLE =
             DEFINITIONS.define(34, Severity.ERROR, Set.of("node", "field"));
 
+    public static final ProductErrorDefinition FULL_WRITE_ORDER_UNAVAILABLE =
+            DEFINITIONS.define(35, Severity.ERROR, Set.of("node", "left", "right", "key"));
+
     private ValidationErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

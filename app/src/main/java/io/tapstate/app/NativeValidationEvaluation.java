@@ -138,6 +138,13 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                             }
                         }
                     }
+                    if (enabled && (request.previous() == null || !request.previous().hasOperatorBindings())) {
+                        var order = ValidationInputPlan.writeOrder(scope, output, mapping, confirmed, inputs);
+                        if (order != null) {
+                            findings.add(order);
+                            unavailable = true;
+                        }
+                    }
                     var capacity = enabled ? ValidationInputPlan.unionCapacity(scope, output, mapping, confirmed, inputs) : null;
                     if (capacity != null) {
                         findings.add(capacity);

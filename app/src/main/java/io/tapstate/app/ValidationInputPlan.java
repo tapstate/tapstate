@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import io.tapstate.adapters.pdk.PdkValidationCounts;
 import io.tapstate.core.dsl.ValidationDeclarations;
+import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.TableRename;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.WriteMode;
@@ -61,6 +62,46 @@ final class ValidationInputPlan {
         return null;
     }
 
+    /** Both unconditional branches write the same source row. Overlap between different tables is not implied. */
+    static ValidationEvaluation.Finding writeOrder(NativeValidationMetadata.Scope scope, ValidationDeclarations.Inspection output,
+            ValidationTaskSpec.Mapping mapping, ValidationTaskCompiler.Confirmation confirmed,
+            List<ValidationEvaluation.Input> inputs) {
+        if (scope.method() != ValidationMethod.FULL_COLUMN || confirmed == null || inputs.size() != 2
+                || output.sync() == null || output.sync().writeMode() == WriteMode.APPEND || !output.pending().isEmpty()
+                || output.routes().size() != 2 || output.steps().size() != 3) return null;
+        var keys = confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList();
+        for (var route : output.routes()) {
+            if (!mapping.source().sourceId().equals(route.source()) || !mapping.source().table().equals(route.table())
+                    || route.steps().size() != 2 || !(route.steps().getLast().body() instanceof TransformBody.Union)
+                    || !ValidationSelectedDeclarations.staticMap(route.steps().getFirst())) return null;
+            var map = (TransformBody.MapProjection) route.steps().getFirst().body();
+            for (var entry : map.fields().entrySet()) {
+                if (entry.getValue() instanceof FieldRule.Rename rename) {
+                    if (entry.getKey().equals(rename.sourceField())) continue;
+                    if (keys.contains(rename.sourceField())) return null;
+                }
+                if (keys.contains(entry.getKey())) return null;
+            }
+        }
+        var left = output.routes().getFirst().steps();
+        var right = output.routes().getLast().steps();
+        if (!left.getLast().id().equals(right.getLast().id()) || left.getFirst().id().equals(right.getFirst().id())
+                || !TableRename.apply(mapping.source().table(), output.sync().rename()).equals(mapping.target().table())
+                || !ValidationOperatorCompiler.hasOrderedUnionInputs(scope, inputs, output, confirmed, true)) return null;
+        var first = ((TransformBody.MapProjection) left.getFirst().body()).fields();
+        var second = ((TransformBody.MapProjection) right.getFirst().body()).fields();
+        var target = scope.operatorModel(mapping.target());
+        if (target == null || target.model().model().fields().stream().noneMatch(field ->
+                field.type() == io.tapstate.core.common.TapstateType.STRING
+                && first.get(field.name()) instanceof FieldRule.Literal a && a.value() instanceof String x
+                && second.get(field.name()) instanceof FieldRule.Literal b && b.value() instanceof String y
+                && !x.equals(y))) return null;
+        var key = String.join(", ", keys);
+        if (key.length() > 512) return null;
+        return new ValidationEvaluation.Finding(ValidationError.FULL_WRITE_ORDER_UNAVAILABLE.code(),
+                Map.of("node", left.getLast().id(), "left", left.getFirst().id(), "right", right.getFirst().id(), "key", key));
+    }
+
     /** A lower bound on the simultaneous readers for a single physical Union, independent of current load. */
     static ValidationEvaluation.Finding unionCapacity(NativeValidationMetadata.Scope scope, ValidationDeclarations.Inspection output,
             ValidationTaskSpec.Mapping mapping, ValidationTaskCompiler.Confirmation confirmed,
@@ -92,7 +133,7 @@ final class ValidationInputPlan {
             if (!sources.remove(List.of(input.sourceId(), input.table()))) return null;
         }
         var ordered = inputs.subList(0, count ? branches : inputs.size());
-        if (!ValidationOperatorCompiler.hasOrderedUnionInputs(scope, ordered, output, confirmed)) return null;
+        if (!ValidationOperatorCompiler.hasOrderedUnionInputs(scope, ordered, output, confirmed, false)) return null;
         return new ValidationEvaluation.Finding(ValidationError.FULL_RESOURCE_PLAN_UNAVAILABLE.code(),
                 Map.of("node", step.id(), "resource", count ? "MiB" : "connections",
                         "required", Long.toString(required), "limit", Long.toString(limit)));

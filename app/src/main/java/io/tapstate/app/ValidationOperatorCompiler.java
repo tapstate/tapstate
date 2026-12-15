@@ -329,7 +329,7 @@ final class ValidationOperatorCompiler {
 
     /** Check only the metadata for a necessary merge. Never construct or authorize a wider executable Union. */
     static boolean hasOrderedUnionInputs(NativeValidationMetadata.Scope scope, List<ValidationEvaluation.Input> inputs,
-            ValidationDeclarations.Inspection output, ValidationTaskCompiler.Confirmation confirmed) {
+            ValidationDeclarations.Inspection output, ValidationTaskCompiler.Confirmation confirmed, boolean allowText) {
         List<ValidationKeyBinding.Component> expected = null;
         for (var input : inputs) {
             if (!Boolean.TRUE.equals(input.present()) || !input.advancedQuery() || !input.indexQuery()
@@ -347,7 +347,7 @@ final class ValidationOperatorCompiler {
                 if (confirmed != null && (!keys.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList())
                         || !keys.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList()))) return false;
             }
-            var selected = orderedSide(scope, table, input, keys, false, false, model);
+            var selected = orderedSide(scope, table, input, keys, false, allowText, model);
             if (selected == null || expected != null && !expected.equals(selected.binding.physicalKey())) return false;
             expected = selected.binding.physicalKey();
         }
