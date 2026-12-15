@@ -281,12 +281,22 @@ class PerSourceStartFromIT {
                         claims.advanceExecution(original, 1, Set.of(OWNER.nodeId())).orElseThrow());
                 var secondRun = root.forRun(cdcScope, secondFence, new ExecutionFence(cdcScope, secondFence));
                 secondRun.startCapture("direct_multi_cdc", ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()), cdcModels);
+                Map<String, Instant> expectedPending = new HashMap<>();
+                expectedPending.put("direct_a", null);
+                expectedPending.put("direct_a_alias", aliasTs);
+                expectedPending.put("direct_b", pipelineTs);
                 for (String binding : List.of("direct_a", "direct_a_alias", "direct_b")) {
                     await("direct resume for " + binding).atMost(Duration.ofSeconds(10))
                             .until(() -> portsByBinding.get(binding).size() >= 2
                                     && portsByBinding.get(binding).get(1).start.get() != null);
                     assertThat(portsByBinding.get(binding).get(1).start.get())
-                            .isEqualTo(CaptureStart.resume(new SourcePosition("anchor-" + binding)));
+                            .isInstanceOfSatisfying(CaptureStart.Resume.class, resumed -> {
+                                assertThat(resumed.position())
+                                        .isEqualTo(new SourcePosition("anchor-" + binding));
+                                assertThat(resumed.pendingStartAt())
+                                        .isEqualTo(expectedPending.get(binding));
+                                assertThat(resumed.snapshotBoundary()).isFalse();
+                            });
                 }
                 secondRun.stopCapture("direct_multi_cdc", false);
 
@@ -315,7 +325,11 @@ class PerSourceStartFromIT {
                 assertThat(snapPort.snapshotUsed.get()).isTrue();
                 assertThat(snapPort.start.get())
                         .as("snapshot_and_cdc must resume from the snapshot seam rather than start_from")
-                        .isEqualTo(CaptureStart.resume(new SourcePosition("seam-direct_snap_cdc")));
+                        .isInstanceOfSatisfying(CaptureStart.Resume.class, resumed -> {
+                            assertThat(resumed.position())
+                                    .isEqualTo(new SourcePosition("seam-direct_snap_cdc"));
+                            assertThat(resumed.pendingStartAt()).isNull();
+                        });
                 snapRun.stopCapture("direct_snap_cdc", false);
             }
         });
