@@ -871,6 +871,30 @@ class ValidationSelectedDeclarationsTest {
         assertThat(expansionPlan(ValidationMethod.COUNT, "include_array_index: seq", key, key, false)).isFalse();
     }
 
+    @Test void gatheredElementCountRequiresTheMemberIdentityAndTheEntireWriteKey() {
+        var key = List.of("tenant", "order_id", "sku");
+        var ordinal = List.of("tenant", "order_id", "seq");
+        var parent = List.of("tenant", "order_id");
+        for (var options : List.of("element_key: sku", "element_key: sku, include_array_index: seq")) {
+            assertThat(expansionPlan(ValidationMethod.COUNT, options, List.of(), key, true)).isTrue();
+            assertThat(expansionPlan(ValidationMethod.COUNT, options, key, key, true)).isTrue();
+            assertThat(expansionPlan(ValidationMethod.COUNT, options, key, key, false)).isFalse();
+            for (var bad : List.of(parent, ordinal, List.of("order_id", "sku"))) {
+                assertThat(expansionPlan(ValidationMethod.COUNT, options, bad, key, true)).isFalse();
+                assertThat(expansionPlan(ValidationMethod.COUNT, options, List.of(), bad, true)).isFalse();
+            }
+            for (var method : List.of(ValidationMethod.UNIQUE_KEY, ValidationMethod.FULL_COLUMN)) {
+                assertThat(expansionPlan(method, options, key, key, true)).isFalse();
+            }
+        }
+        assertThat(expansionPlan(ValidationMethod.COUNT, "element_key: owner", List.of(),
+                List.of("tenant", "order_id", "owner"), true)).isFalse();
+        for (var extra : List.of("preserve_null_and_empty_arrays: true", "include_array_index: sku",
+                "include_array_index: order_id", "include_array_index: tenant", "include_array_index: items")) {
+            assertThat(expansionPlan(ValidationMethod.COUNT, "element_key: sku, " + extra, List.of(), key, true)).isFalse();
+        }
+    }
+
     @Test void anOrdinalRefusalRequiresCurrentModelsAndAMultiMemberJoin() {
         var key = List.of("tenant", "order_id", "seq");
         var scope = expansionScope(ValidationMethod.UNIQUE_KEY, "include_array_index: seq", "", key, true);

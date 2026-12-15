@@ -24,7 +24,7 @@ final class ValidationNestExpansion {
         if (steps.size() < 2 || steps.size() > 3
                 || !(steps.getFirst().body() instanceof TransformBody.Nest nest)
                 || !(steps.getLast().body() instanceof TransformBody.Unwind unwind)
-                || unwind.elementKey() != null || unwind.includeArrayIndex() == null
+                || UnwindWriteKeys.elementLocator(unwind) == null
                 || Boolean.TRUE.equals(unwind.preserveNullAndEmptyArrays()) || unwind.path().contains(".")) return false;
         var root = nest.root();
         if (root == null || root.key() == null || root.key().isEmpty() || root.embed() == null || root.embed().size() != 1
@@ -33,6 +33,8 @@ final class ValidationNestExpansion {
         if (child.as() != EmbedAs.ARRAY || !unwind.path().equals(child.path()) || !child.rollupFields().isEmpty()
                 || child.embed() != null && !child.embed().isEmpty() || child.orOn() != null && !child.orOn().isEmpty()
                 || Boolean.TRUE.equals(child.ignoreUpdates())) return false;
+        // Counting gathered groups is exact only when expansion uses that same member identity.
+        if (unwind.elementKey() != null && !List.of(unwind.elementKey()).equals(child.arrayKey())) return false;
         if (steps.size() == 2) return true;
         return steps.get(1).body() instanceof TransformBody.MapProjection map && map.softDelete() == null
                 && map.fields().values().stream().allMatch(rule -> rule instanceof FieldRule.Rename rename
@@ -49,6 +51,7 @@ final class ValidationNestExpansion {
             List<ValidationEvaluation.Input> inputs, ValidationTaskCompiler.Confirmation confirmed) {
         if (confirmed == null || scope.method() == ValidationMethod.COUNT || output.sync() == null
                 || inputs.size() < 2 || inputs.size() > 3 || !shape(ValidationSelectedDeclarations.nestRoute(output))
+                || ((TransformBody.Unwind) output.routes().getFirst().steps().getLast().body()).elementKey() != null
                 || !hasWriteKey(scope, output, mapping, inputs, confirmed)) return null;
         var relation = scope.relations(mapping.mappingId()).relations().getFirst();
         var join = relation.lookup().stream().map(ValidationEvaluation.RelationKey::sourceField).toList();
@@ -86,6 +89,8 @@ final class ValidationNestExpansion {
         var primary = model.primaryKey();
         var nest = (TransformBody.Nest) steps.getFirst().body();
         var unwind = (TransformBody.Unwind) steps.getLast().body();
+        if (unwind.elementKey() != null && (!List.of(unwind.elementKey()).equals(evidence.relations().getFirst().memberIdentity())
+                || unwind.elementKey().equals(unwind.path()))) return false;
         if (!primary.equals(nest.root().key()) || inputs.getFirst().declaredKeys().stream()
                 .noneMatch(index -> index.fields().equals(primary))) return false;
         Map<String, FieldRule> fields = steps.size() == 3
@@ -99,7 +104,8 @@ final class ValidationNestExpansion {
         }
         projected.add(UnwindWriteKeys.elementLocator(unwind));
         if (new HashSet<>(projected).size() != projected.size() || unwind.path().equals(unwind.includeArrayIndex())
-                || model.fields().stream().anyMatch(field -> field.name().equals(unwind.path())
+                || unwind.elementKey() != null && projected.contains(unwind.includeArrayIndex())
+                || model.fields().stream().anyMatch(field -> field.name().equals(unwind.path()) || field.name().equals(unwind.elementKey())
                 || field.name().equals(unwind.includeArrayIndex()) || fields.containsKey(field.name()))) return false;
         if (confirmed != null && (!source.artifactHash().equals(inputs.getFirst().artifactHash())
                 || !projected.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList())

@@ -143,6 +143,13 @@ class NativeValidationPdkCountIT {
         verifyOperators(ValidationMethod.COUNT, false, duplicate ? "GATHER_DUPLICATE" : "GATHER_COUNT");
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"ELEMENT", "ELEMENT_INDEX", "ELEMENT_DUPLICATE", "ELEMENT_MISSING"})
+    @Timeout(180)
+    void gatheredElementCountRequiresCompleteMembersWithinEachParent(String variant) throws Exception {
+        verifyOperators(ValidationMethod.COUNT, false, variant);
+    }
+
     @Test @Timeout(180)
     void theDefaultGatherWriteKeyRetainsTheEntireParentAndOrdinal() throws Exception {
         verifyOperators(ValidationMethod.COUNT, false, "GATHER_DEFAULT");
@@ -243,9 +250,11 @@ class NativeValidationPdkCountIT {
             firstItems.getLast().append("part_id", 62L);
             secondItems.getFirst().append("part_id", 61L);
         }
-        boolean duplicateMember = "GATHER_DUPLICATE".equals(join);
+        boolean elementGather = join != null && join.startsWith("ELEMENT");
+        boolean missingMember = "ELEMENT_MISSING".equals(join);
+        boolean duplicateMember = "GATHER_DUPLICATE".equals(join) || "ELEMENT_DUPLICATE".equals(join);
         boolean defaultGather = "GATHER_DEFAULT".equals(join);
-        boolean gathered = duplicateMember || defaultGather || "GATHER_COUNT".equals(join);
+        boolean gathered = elementGather || duplicateMember || defaultGather || "GATHER_COUNT".equals(join);
         boolean renameExpand = "EXPAND_RENAME".equals(join);
         boolean expand = renameExpand || "EXPAND".equals(join);
         boolean left="LEFT".equals(join);
@@ -276,7 +285,8 @@ class NativeValidationPdkCountIT {
                 sourceRows.insertMany(List.of(new Document("_id", 1L), new Document("_id", 2L), new Document("_id", 3L)));
                 f.raw.getDatabase(sourceDb).getCollection("items").insertMany(List.of(
                         new Document("_id", 11L).append("order_id", 1L).append("sku", 40L),
-                        new Document("_id", 12L).append("order_id", 1L).append("sku", duplicateMember ? 40L : 30L),
+                        missingMember ? new Document("_id", 12L).append("order_id", 1L)
+                                : new Document("_id", 12L).append("order_id", 1L).append("sku", duplicateMember ? 40L : 30L),
                         new Document("_id", 13L).append("order_id", 1L).append("sku", 20L),
                         new Document("_id", 31L).append("order_id", 3L).append("sku", 40L),
                         new Document("_id", 88L).append("order_id", 8L).append("sku", 10L)));
@@ -396,7 +406,13 @@ class NativeValidationPdkCountIT {
                 target = new SourceResource("dest", null, "mongodb", Map.of("uri", MONGO.getReplicaSetUrl(database),
                         "isUri", true), null, null, null, null);
             }
-            if (gathered || renameExpand && !primaryTuple) {
+            if (elementGather) {
+                var output = f.raw.getDatabase(database).getCollection("orders");
+                output.createIndex(new Document("order_id", 1).append("sku", 1), new com.mongodb.client.model.IndexOptions().unique(true));
+                output.insertMany(List.of(new Document("order_id", 1L).append("sku", 20L),
+                        new Document("order_id", 3L).append("sku", 40L),
+                        new Document("order_id", 9L).append("sku", 90L)));
+            } else if (gathered || renameExpand && !primaryTuple) {
                 var output = f.raw.getDatabase(database).getCollection("orders");
                 output.createIndex(new Document("order_id", 1).append("seq", 1), new com.mongodb.client.model.IndexOptions().unique(true));
                 output.insertMany(List.of(
@@ -513,9 +529,12 @@ class NativeValidationPdkCountIT {
                           key: [_id]
                           embed: [{from: i, key: [_id], on: {order_id: _id}, as: array, path: items, arrayKey: [sku]}]
                       - {id: renamed, from: assembled, type: map, fields: {order_id: $_id}}
-                      - {id: expanded, from: renamed, type: unwind, path: items, include_array_index: seq}
+                      - {id: expanded, from: renamed, type: unwind, path: items, %s}
                     serve: {from: expanded, sync: [{id: out, source: dest%s}]}
-                    """.formatted(defaultGather ? "" : ", match_fields: [order_id, seq]") : renameExpand ? """
+                    """.formatted(!elementGather ? "include_array_index: seq" : "ELEMENT_INDEX".equals(join)
+                            ? "element_key: sku, include_array_index: seq" : "element_key: sku",
+                            defaultGather || "ELEMENT".equals(join) ? "" : elementGather
+                                    ? ", match_fields: [order_id, sku]" : ", match_fields: [order_id, seq]") : renameExpand ? """
                     version: tapstate/v1
                     kind: pipeline
                     id: flow
@@ -764,7 +783,7 @@ class NativeValidationPdkCountIT {
                 var service = new ValidationConfigurationService("cluster",f.tasks,evaluator,
                         org.mockito.Mockito.mock(ValidationSchedule.Calculator.class),new AuditGate(event->{},Clock.systemUTC()),Clock.systemUTC());
                 var choices=List.of(new ValidationConfigurationService.Choice("orders","out","input","orders"));
-                if (gathered && !duplicateMember) {
+                if (gathered && !elementGather && !duplicateMember) {
                     assertGatheredOrdinalRefused(service, f.task.generation().toString(), "1", choices);
                 }
                 var confirmations=count?Map.<String,ValidationConfigurationService.Confirmation>of():
@@ -784,7 +803,7 @@ class NativeValidationPdkCountIT {
                 assertThat(service.save("operator",command).outcome()).isEqualTo("DUPLICATE");
                 comparison=f.tasks.read("flow","task").orElseThrow().comparison();
                 assertThat(comparison.hasOperatorBindings()).isTrue();
-                if (gathered && !duplicateMember) {
+                if (gathered && !elementGather && !duplicateMember) {
                     var saved = f.tasks.read("flow", "task").orElseThrow();
                     assertGatheredOrdinalRefused(service, f.task.generation().toString(), Long.toString(saved.revision()), choices);
                     assertThat(f.tasks.read("flow", "task").orElseThrow().comparison()).isEqualTo(comparison);
@@ -849,7 +868,7 @@ class NativeValidationPdkCountIT {
                     assertThat(binding.relations()).hasSize(1);
                     assertThat(NativeValidationOwnerReservations.executionBudget(spec, 1).reads()).isEqualTo(2);
                     assertThat(report.rootCount()).isZero();
-                    if (duplicateMember) {
+                    if (duplicateMember || missingMember) {
                         assertThat(report.terminal()).isEqualTo(ValidationRunState.FAILED);
                         assertThat(report.failure().code()).isEqualTo(ValidationError.READ_FAILED.code());
                         assertThat(report.counts()).isEmpty();

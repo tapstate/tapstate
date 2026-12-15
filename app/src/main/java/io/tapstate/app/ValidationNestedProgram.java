@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.RollupFold;
+import io.tapstate.core.dsl.UnwindWriteKeys;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.validation.*;
@@ -28,7 +29,7 @@ final class ValidationNestedProgram {
     private final Map<List<String>, ValidationNestTree.Contribution> contributions;
     private final Map<List<String>,List<ValidationOperatorBinding.Relation>> paths = new HashMap<>();
     private final ValidationNestBranches branches;
-    private final String expansionIndex;
+    private final TransformBody.Unwind expansion;
 
     ValidationNestedProgram(ValidationSavedDeclarations saved, ValidationTaskSpec.Mapping mapping) {
         this(saved, mapping, new RollupFold.Validation(), () -> {});
@@ -46,8 +47,7 @@ final class ValidationNestedProgram {
         var declaration = ValidationNestPreflight.declare(saved.mapping(mapping.mappingId()),mapping,saved.artifacts())
                 .orElseThrow(ValidationNestedProgram::invalid);
         var steps = ValidationSelectedDeclarations.nestRoute(saved.mapping(mapping.mappingId()));
-        expansionIndex = ValidationNestExpansion.shape(steps)
-                ? ((TransformBody.Unwind) steps.getLast().body()).includeArrayIndex() : null;
+        expansion = ValidationNestExpansion.shape(steps) ? (TransformBody.Unwind) steps.getLast().body() : null;
         prefix = declaration.prefix().isEmpty() ? Optional.empty()
                 : Optional.of(ValidationLinearRules.compile(mapping.outputId(), declaration.prefix(), ValidationOperatorProgram.LIMITS));
         long prefixBytes = prefix.map(program -> program.retainedBytes() + 5L * ROW.bytes()).orElse(0L);
@@ -105,9 +105,14 @@ final class ValidationNestedProgram {
             var physical = physical(mapping.source(), source, raw);
             var observation = new ValidationObservation(run,
                     new ValidationRoot(mapping.mappingId(), mapping.outputId(), physical.actualKey(), List.of()), 1);
-            if (expansionIndex != null)
+            if (expansion != null) {
+                // The tree guards the locator. A separate display index must not overwrite a parent field either.
+                if (expansion.elementKey() != null && expansion.includeArrayIndex() != null
+                        && raw.fields().containsKey(expansion.includeArrayIndex()))
+                    throw new TapstateException(ValidationError.READ_FAILED, Map.of("table", mapping.source().table()), null);
                 return tree.countExpandedMembers(observation, sourceReadId, raw, clock, guard,
-                        (context, parent) -> rootRow(context, source, parent, guard), expansionIndex);
+                        (context, parent) -> rootRow(context, source, parent, guard), UnwindWriteKeys.elementLocator(expansion));
+            }
             return tree.countParticipation(observation, sourceReadId, raw, clock, guard,
                     (context, parent) -> rootRow(context, source, parent, guard)) ? 1 : 0;
         };
