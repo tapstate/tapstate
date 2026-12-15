@@ -2573,7 +2573,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
             var statuses = controls.settledFull(node, saved.task(), spec, keep);
             if (statuses.isEmpty() || !(reports() instanceof MongoValidationResultStore reports)) return false;
             var retention = new io.tapstate.spi.store.ValidationReports.Retention(saved.task(), spec.mode(), keep, statuses.get());
-            if (!reports.matchesSettledFull(retention, spec, manual)) return false;
+            if (spec.task().hasOperatorBindings() && statuses.get().stream()
+                    .anyMatch(status -> status.run().admission().configurationRevision() != saved.revision())) return false;
+            if (!reports.matchesSettledFull(retention, spec, manual, saved.revision())) return false;
             if (manual) return true;
             var result = reports.retain(retention);
             return !result.blocked() && result.removed() == 0 && result.retained() == statuses.get().size();

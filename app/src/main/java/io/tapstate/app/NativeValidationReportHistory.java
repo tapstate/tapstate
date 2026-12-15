@@ -78,7 +78,8 @@ final class NativeValidationReportHistory implements AutoCloseable {
             if(saved.closed())return;
             var access=configuration.loadValidationAccess(current,scope,cache,this::requireActive);
             var currentNode = node.get();
-            if (saved.settings().full().method() == ValidationMethod.FULL_COLUMN && !saved.comparison().hasOperatorBindings()) {
+            if (saved.settings().full().method() == ValidationMethod.FULL_COLUMN
+                    && (!saved.comparison().hasOperatorBindings() || configuration.operatorValidationWritesEnabled())) {
                 var spec = new ValidationRunSpec(saved.comparison(), ValidationMode.FULL, ValidationMethod.FULL_COLUMN);
                 if (access.settledFullHistory(currentNode, saved, spec)) return;
             }

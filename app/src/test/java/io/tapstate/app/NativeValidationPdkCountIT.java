@@ -999,6 +999,37 @@ class NativeValidationPdkCountIT {
                 }
                 }
                 NativeValidationFullJobIT.await(()->f.resources.snapshot().metadataFrames()==0&&f.resources.snapshot().processReserved().isEmpty());
+                if ("UNION_FULL".equals(join)) {
+                    var saved = f.tasks.read("flow", "task").orElseThrow();
+                    var node = WorkloadClaimFence.from(f.node);
+                    var history = f.configuration.loadValidationAccess("flow", f.scope, f.cache, () -> {});
+                    var page = new ValidationReports.Paging(0, 10);
+                    var originals = history.reports().history("flow", "task", ValidationMode.FULL, page).items();
+                    assertThat(originals).hasSize(1);
+                    assertThat(history.settledFullHistory(node, saved, spec)).isTrue();
+                    assertThat(history.settledManualHistory(node, saved, spec)).isFalse();
+                    var original = new Document("_id.runId", originals.getFirst().reference().runId());
+                    var controls = f.raw.getDatabase(f.cacheName).getCollection("validation_runs");
+                    assertThat(controls.updateOne(original, new Document("$set", new Document("retired", false)))
+                            .getModifiedCount()).isOne();
+                    assertThat(history.settledFullHistory(node, saved, spec)).isFalse();
+                    assertThat(controls.updateOne(original, new Document("$set", new Document("retired", true)))
+                            .getModifiedCount()).isOne();
+                    assertThat(history.settledFullHistory(node, saved, spec)).isTrue();
+                    var reports = f.raw.getDatabase(f.configName).getCollection("validation_reports");
+                    var detached = reports.findOneAndDelete(original);
+                    assertThat(detached).isNotNull();
+                    assertThat(history.settledFullHistory(node, saved, spec)).isFalse();
+                    reports.insertOne(detached);
+                    assertThat(history.settledFullHistory(node, saved, spec)).isTrue();
+                    assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, saved.revision(), comparison,
+                            saved.settings(), UUID.randomUUID()))).isEqualTo(ValidationTaskStore.Write.APPLIED);
+                    var next = f.tasks.read("flow", "task").orElseThrow();
+                    assertThat(next.revision()).isGreaterThan(saved.revision());
+                    assertThat(history.settledFullHistory(node, saved, spec)).isFalse();
+                    assertThat(history.settledFullHistory(node, next, spec)).isFalse();
+                    assertThat(history.reports().history("flow", "task", ValidationMode.FULL, page).items()).isEqualTo(originals);
+                }
             }
             assertThat(f.configuration.operatorValidationWritesEnabled()).isFalse();
         }

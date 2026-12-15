@@ -3,6 +3,7 @@ package io.tapstate.app;
 import com.hazelcast.cluster.Member;
 import com.hazelcast.core.*;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.app.ValidationOwnerRouter.ManualStart;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.validation.*;
 import io.tapstate.runtime.probe.ValidationOperation;
@@ -26,7 +27,7 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
     }
     private record Known(ValidationReportAdmission.Start start,boolean closed,Status passive) {}
     private record Fence(UUID generation,long nextSequence,boolean closed) implements Serializable {}
-    private record Lookup(Known known, boolean eligible, Status refusal, Fence fence, boolean count, boolean directFull) {}
+    private record Lookup(Known known, boolean eligible, Status refusal, Fence fence, ManualStart manualStart) {}
     private final HazelcastInstance member;
     private final MongoConfigurationDomain configuration;
     private final ValidationOwnerRouter router;
@@ -389,8 +390,7 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                 if(verb!=Verb.START)return;
                 if(!checked.eligible()){publish(entry,checked.refusal());return;}
                 synchronized(entries){if(closed||entry.reservationAttempted)return;entry.reservationAttempted=true;}
-                var attempt=router.reserveAttempt(request(entry.original), entry.latest == null && checked.count(),
-                        entry.latest == null && checked.directFull());var reply=attempt.reply();
+                var attempt=router.reserveAttempt(request(entry.original), entry.latest == null ? checked.manualStart() : ManualStart.NONE);var reply=attempt.reply();
                 synchronized(entries){
                     if(attempt.dispatched())entry.receiver=attempt.receiver();
                     // These router outcomes positively exclude a retained original allocation.
@@ -455,23 +455,25 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
                 var start=permission.start();var terminal=configuration.validationReports(this::require).find(reference(start)).orElse(null);
                 if(permission.phase()==ValidationTaskStore.Phase.BORN&&terminal==null)throw invalid("entry.bornReportMissing");
                 var passive=passive(operation,start,permission.phase()==ValidationTaskStore.Phase.CLOSED,terminal);
-                return new Lookup(new Known(start,permission.phase()==ValidationTaskStore.Phase.CLOSED,passive),false,null,fence(saved),false,false);
+                return new Lookup(new Known(start,permission.phase()==ValidationTaskStore.Phase.CLOSED,passive),false,null,fence(saved),ManualStart.NONE);
             }
         }
         // Historical original reports can survive a later definition or task lifetime; they still grant no replacement start.
         var retained=configuration.validationReports(this::require).find(new ValidationReports.Reference(operation.pipeline(),operation.task(),ValidationMode.FULL,
                 runId(operation),operation.taskGeneration(),operation.sequence())).orElse(null);
-        if(retained!=null&&matches(operation,retained.admission()))return new Lookup(new Known(retained.admission(),retained.closed(),passive(operation,retained.admission(),retained.closed(),retained)),false,null,fence(saved),false,false);
+        if(retained!=null&&matches(operation,retained.admission()))return new Lookup(new Known(retained.admission(),retained.closed(),passive(operation,retained.admission(),retained.closed(),retained)),false,null,fence(saved),ManualStart.NONE);
         boolean valid=saved!=null&&!saved.closed()&&saved.task().generation().equals(operation.taskGeneration())&&saved.revision()==operation.revision()
                 &&saved.full().nextStartSequence()==operation.sequence()
                 &&(saved.full().permission()==null||saved.full().permission().phase()==ValidationTaskStore.Phase.CLOSED
                 ||observePermissionOwner(saved)==OwnerLease.NOT_LIVE);
         if(valid&&saved.comparison().hasOperatorBindings()&&!configuration.operatorValidationWritesEnabled())
-            return new Lookup(null,false,status(operation,Outcome.REJECTED,ValidationError.FULL_WRITE_DISABLED.code()),fence(saved),false,false);
-        boolean count = valid && saved.settings().full().method() == io.tapstate.core.validation.ValidationMethod.COUNT;
-        boolean directFull = valid && saved.settings().full().method() == io.tapstate.core.validation.ValidationMethod.FULL_COLUMN
-                && !saved.comparison().hasOperatorBindings();
-        return new Lookup(null, valid, status(operation, Outcome.REJECTED, null), fence(saved), count, directFull);
+            return new Lookup(null,false,status(operation,Outcome.REJECTED,ValidationError.FULL_WRITE_DISABLED.code()),fence(saved),ManualStart.NONE);
+        var start = !valid ? ManualStart.NONE : switch (saved.settings().full().method()) {
+            case COUNT -> ManualStart.COUNT;
+            case FULL_COLUMN -> saved.comparison().hasOperatorBindings() ? ManualStart.OPERATOR_FULL : ManualStart.DIRECT_FULL;
+            default -> ManualStart.NONE;
+        };
+        return new Lookup(null, valid, status(operation, Outcome.REJECTED, null), fence(saved), start);
     }
     private static Fence fence(ValidationTaskStore.Snapshot saved){return saved==null?null:new Fence(saved.task().generation(),saved.full().nextStartSequence(),saved.closed());}
     private <T>T paid(ResponseScope scope,java.util.concurrent.Callable<T> command){return paid(scope.control(),command);}

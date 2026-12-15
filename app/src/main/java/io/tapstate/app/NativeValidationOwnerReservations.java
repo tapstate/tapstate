@@ -144,15 +144,19 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     @Override public Result reserve(Request request) { return reserve(request, false); }
 
     @Override public Result reserve(Request request, boolean manualCountHint) {
-        return reserve(request, manualCountHint, false);
+        return reserve(request, manualCountHint ? ManualStart.COUNT : ManualStart.NONE);
     }
 
     @Override public Result reserveManualRows(Request request) {
-        return reserve(request, false, true);
+        return reserve(request, ManualStart.DIRECT_FULL);
     }
 
-    private Result reserve(Request request, boolean manualCountHint, boolean manualRows) {
-        requireActive();var attempt=new ReserveAttempt(request, manualCountHint, manualRows);var failures=new ValidationFailureLatch();
+    @Override public Result reserveManualOperators(Request request) {
+        return reserve(request, ManualStart.OPERATOR_FULL);
+    }
+
+    private Result reserve(Request request, ManualStart start) {
+        requireActive();var attempt=new ReserveAttempt(request, start);var failures=new ValidationFailureLatch();
         var local=pipeline(request.pipeline());attempt.local=local;
         if(!local.lock.tryLock()){unpin(local);return new Result(Outcome.BUSY,null,null);}
         Result result=null;Throwable bodyFailure=null,cleanupFailure=null;
@@ -169,15 +173,15 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     /** One caller owns preparation and cleanup; failures escape only after lock and pin release. */
     private final class ReserveAttempt {
         private final Request request;
-        private final boolean manualCountHint;
-        private final boolean manualRows;
+        private final ManualStart start;
         private Pipeline local;private Reservation operation;private Handoff handoff;
-        private ReserveAttempt(Request request, boolean manualCountHint, boolean manualRows){
-            this.request=request;this.manualCountHint=manualCountHint;this.manualRows=manualRows;
+        private ReserveAttempt(Request request, ManualStart start){
+            this.request=request;this.start=start;
         }
         private Result prepare(){
             try {
-                boolean manualCount = manualCountHint && request.mode().equals("FULL");
+                boolean manualCount = start == ManualStart.COUNT && request.mode().equals("FULL");
+                boolean manualRows = start == ManualStart.DIRECT_FULL;
                 var replacementGeneration = discardStaleLifetime(local, manualCount);
                 reap(local);
                 for(var previous:local.operations.values())if(sameBlock(previous.request,request)&&previous.blocked.contains(request.command()))
@@ -252,7 +256,9 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 if (!selectedOwner.obsoleteChecked() && !closeObsolete(local, owner, manualCount))
                     throw invalid("owner.obsoletePermissions");
                 if ((!manualCount || needsQuota(operation.spec))
-                        && !(directFull && local.access.settledManualHistory(node.get(), saved, operation.spec))) {
+                        && !(directFull && local.access.settledManualHistory(node.get(), saved, operation.spec))
+                        && !(start == ManualStart.OPERATOR_FULL && saved.comparison().hasOperatorBindings()
+                                && local.access.settledFullHistory(node.get(), saved, operation.spec))) {
                     NativeValidationReportHistory.reconcile(local.access,node.get(),saved,java.time.Clock.systemUTC(),
                             known->local.access.control().expire(new ValidationControlStore.Expiration(owner.lease.owner(),known)));
                 }
