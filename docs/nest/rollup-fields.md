@@ -127,6 +127,32 @@ rollup:
   reward_qty: { sum: $amount, filter: "=after.prize_definition.prize_code == 'reward-points'", default: 0 }
 ```
 
+### Exclude a MySQL zero datetime from one field
+
+If your source delivers `0000-00-00 00:00:00` as text and your policy is to omit
+it from `last_game`, add a filter to that field in the pipeline YAML.
+
+```yaml
+rollup:
+  bet_count: { count: true }
+  total_amount: { sum: $amount }
+  last_game:
+    last: { value: $game, by: $placed_at }
+    filter: "=has(after.placed_at) && dyn(after.placed_at) != '0000-00-00 00:00:00'"
+```
+
+The bet still contributes to the count and sum. If no candidate remains, the
+field uses its configured `default:` or is null. When a correction changes the
+date to a valid datetime, the row can compete for `last_game` on its next render.
+
+The predicate matches the exact text, including ordinary strings with the same
+contents, and excludes missing or null dates. Other invalid dates can still fail
+the comparison. A row excluded by the filter produces no zero-date warning.
+Changing the rule changes the pipeline definition. Existing target documents
+can retain their old results until they are rendered again. Review whether you
+need to rebuild them. An already failed run still needs an
+[explicit recovery action](../quickstart-online.md#restart-recovery).
+
 ## Numbers are exact or refused
 
 A rollup is computed exactly in a type fixed when the pipeline is applied, from the argument's declared
