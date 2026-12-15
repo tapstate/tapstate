@@ -1101,7 +1101,7 @@ public final class PipelineDraftCompiler {
         for (SourceRef ref : refs) {
             String override = byBinding.get(ref.binding());
             if (override != null) {
-                Boolean srs = ref instanceof SourceRef.Spec spec && !spec.srs() ? Boolean.FALSE : null;
+                Boolean srs = ref instanceof SourceRef.Spec spec ? spec.srs() : null;
                 result.add(SourceRef.of(ref.id(), srs, ref.nodeConfig(), ref.alias(), override));
             } else {
                 result.add(ref);

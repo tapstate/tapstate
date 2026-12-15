@@ -433,4 +433,38 @@ class MongoPipelineDraftStoreTest {
         assertThat(restored.graph().nodes()).isEmpty();
         assertThat(restored.graph().viewport().zoom()).isEqualTo(1D);
     }
+
+    @Test
+    void roundTripsTopLevelSettingsAndLiftsLegacyWizardReadModeInPlainAndEncryptedStores() {
+        var settings = new PipelineDraft.Settings(
+                ReadMode.CDC_ONLY,
+                "2026-12-14T08:00:00Z",
+                Map.of("src_a", "latest", "src_a_hist", "2026-12-14T10:00:00+08:00"));
+        var dagDraft = new PipelineDraft("dag-sync", PipelineDraft.CURRENT_SCHEMA_VERSION, 1, PipelineDraft.Mode.DAG,
+                "DAG Sync", "", new PipelineDraft.Graph(List.of(), List.of(), new PipelineDraft.Viewport(0, 0, 1)),
+                null, null, null, null, Instant.EPOCH, Instant.EPOCH, "author", settings);
+
+        Document plainDoc = MongoPipelineDraftStore.toDocument(dagDraft);
+        assertThat(plainDoc.get("settings", Document.class))
+                .containsEntry("readMode", "cdc_only")
+                .containsEntry("startFrom", "2026-12-14T08:00:00Z");
+        assertThat(MongoPipelineDraftStore.fromDocument(plainDoc)).isEqualTo(dagDraft);
+
+        var codec = new EncryptedDraftCodec(SourceConfigCipherProvider.fixed(new SourceConfigCipher(new byte[32])));
+        Document encrypted = codec.encode(dagDraft, mock(ClientSession.class));
+        assertThat(encrypted.toJson()).doesNotContain("cdc_only", "2026-12-14T10:00:00+08:00", "src_a_hist");
+        assertThat(codec.decode(encrypted)).isEqualTo(dagDraft);
+
+        // Legacy stored document containing only wizard.readMode (no top-level settings) lifts cleanly on read.
+        Document legacyWizard = new Document("_id", "legacy-snap")
+                .append("schemaVersion", 1)
+                .append("revision", 1L)
+                .append("mode", "wizard")
+                .append("name", "Legacy Snap")
+                .append("wizard", new Document("readMode", "snapshot_only"))
+                .append("updatedBy", "legacy");
+        PipelineDraft lifted = MongoPipelineDraftStore.fromDocument(legacyWizard);
+        assertThat(lifted.settings()).isEqualTo(new PipelineDraft.Settings(ReadMode.SNAPSHOT_ONLY, null, Map.of()));
+        assertThat(lifted.effectiveSettings().readMode()).isEqualTo(ReadMode.SNAPSHOT_ONLY);
+    }
 }

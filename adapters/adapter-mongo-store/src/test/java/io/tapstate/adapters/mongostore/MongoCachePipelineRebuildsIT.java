@@ -3028,6 +3028,45 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void clearingStopRebuildCarriesLastIncrementalEventAndRetirementReclaimsIt() {
+        withFixture(f -> {
+            Instant t1 = Instant.parse("2026-12-14T10:00:00Z");
+            Instant t2 = Instant.parse("2026-12-14T10:05:00Z");
+            var watermark = io.tapstate.core.lifecycle.LastIncrementalEvent.of(Map.of("src_a", t1, "src_b", t2));
+            var initialClaim = WorkloadClaimFence.from(f.domain.workloadClaims(f.business).readPipeline(f.scope).orElseThrow().claim());
+            var gen1Obs = f.domain.pipelineObservations(f.scope, initialClaim, ACTIVE);
+            gen1Obs.save(new Observation("flow", PipelineState.STOPPED, Map.of(), Map.of(), Map.of(), null,
+                    AT, List.of(), null, watermark));
+            assertThat(gen1Obs.read("flow").orElseThrow().lastIncrementalEvent()).isEqualTo(watermark);
+
+            // Clearing stop rebuild transitions gen 1 -> gen 2 and reaps gen 1 observations; watermark must survive.
+            var pending = f.pending(0);
+            var receipt = f.rebuilds().prepare(pending, f.node, TTL, AT.plusSeconds(5));
+            f.configuration.rebuilds().complete(receipt);
+
+            var nextScope = new PipelineIntentScope(f.scope.clusterId(), f.scope.bindingVersion(),
+                    f.scope.cacheIncarnation(), "flow", f.scope.stateGeneration() + 1);
+            var gen2Obs = f.domain.pipelineObservations(nextScope);
+            var afterClear = gen2Obs.read("flow").orElseThrow();
+            assertThat(afterClear.state()).isEqualTo(PipelineState.STOPPED);
+            assertThat(afterClear.lastIncrementalEvent()).isEqualTo(watermark);
+            assertThat(gen2Obs.latestIncrementalEvent("flow")).contains(watermark);
+
+            // Pipeline deletion/retirement must reclaim the observation and its lastIncrementalEvent.
+            var pipeline = f.configuration.artifacts().get("flow").orElseThrow();
+            var claim = f.domain.workloadClaims(f.business).readPipeline(nextScope).orElseThrow().claim();
+            var originalCache = new PipelineRetirementRequest.CacheOriginal(WorkloadClaimFence.from(claim), 0L);
+            var retirement = f.configuration.retirements().begin(new PipelineRetirementRequest(
+                    "delete-after-clear", nextScope, CanonicalHash.of(pipeline), java.util.Optional.of(originalCache)));
+            f.configuration.retirements().complete(f.domain.pipelineRetirements(f.business, ACTIVE).retire(retirement, f.node));
+
+            assertThat(gen2Obs.read("flow")).isEmpty();
+            assertThat(gen2Obs.latestIncrementalEvent("flow")).isEmpty();
+            assertThat(SystemCollections.CACHE_PIPELINE_OBSERVATION.on(f.cache)
+                    .countDocuments(new Document("pipelineId", "flow"))).isZero();
+        });
+    }
+
     private static void withFixture(Scenario scenario) { withFixture(false, scenario); }
     private static void withFixture(boolean shared, Scenario scenario) {
         withFixture(CONFIG::getReplicaSetUrl, CACHE::getReplicaSetUrl, shared, scenario);

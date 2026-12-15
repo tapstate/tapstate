@@ -81,4 +81,157 @@ class AStartFromNeedsATailToPointIntoTest {
                 .as("reading the current rows once is a legal read; it is the pairing that is not")
                 .doesNotThrowAnyException();
     }
+
+    @Test
+    void perSourceStartFromAcceptsMultiSourceAndAliasedOverridesAndPreservesExplicitLatest() {
+        String secondCdc = """
+                version: tapstate/v1
+                kind: source
+                id: src_b
+                connector: mysql
+                mode: cdc
+                tables: [ customers ]
+                """;
+        String multi = """
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source:
+                  - { id: src_a, start_from: latest }
+                  - { id: src_a, as: src_a_hist, start_from: "2026-12-14T10:00:00+08:00" }
+                  - src_b
+                settings: { read_mode: cdc_only, start_from: "2026-12-14T08:00:00Z" }
+                serve:
+                  from: [ src_a.orders, src_a_hist.orders, src_b.customers ]
+                  sync: [ { id: s, source: src_a } ]
+                """;
+        DslParser parser = new DslParser();
+        var resources = Stream.of(SOURCE, secondCdc, multi).map(parser::parse).toList();
+        assertThatCode(() -> Workspace.of(resources)).doesNotThrowAnyException();
+
+        var writer = new io.tapstate.core.model.canonical.CanonicalWriter();
+        String canonical = writer.write(resources.get(2));
+        assertThat(canonical).contains("start_from: latest");
+        assertThat(writer.write(parser.parse(canonical))).isEqualTo(canonical);
+    }
+
+    @Test
+    void rejectsPerSourceStartFromOnSnapshotSource() {
+        String snapSource = """
+                version: tapstate/v1
+                kind: source
+                id: src_snap
+                connector: mysql
+                mode: snapshot
+                tables: [ dim ]
+                """;
+        String multi = """
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source:
+                  - src_a
+                  - { id: src_snap, start_from: earliest }
+                settings: { read_mode: cdc_only }
+                serve:
+                  from: [ src_a.orders, src_snap.dim ]
+                  sync: [ { id: s, source: src_a } ]
+                """;
+        DslParser parser = new DslParser();
+        Throwable t = catchThrowable(() -> Workspace.of(Stream.of(SOURCE, snapSource, multi).map(parser::parse).toList()));
+
+        assertThat(t).isInstanceOfSatisfying(DslException.class, refused -> {
+            assertThat(refused.code()).isEqualTo(DslError.MODE_MISMATCH);
+            assertThat(refused.path()).isEqualTo("source[src_snap].start_from");
+            assertThat(refused.args()).containsEntry("mode", "snapshot");
+        });
+    }
+
+    @Test
+    void rejectsSnapshotOnlyWhenReferencingAStreamSource() {
+        String streamSource = """
+                version: tapstate/v1
+                kind: source
+                id: src_stream
+                connector: kafka
+                mode: stream
+                tables: [ events ]
+                """;
+        String pipeline = """
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source: [ src_a, src_stream ]
+                settings: { read_mode: snapshot_only }
+                serve:
+                  from: [ src_a.orders, src_stream.events ]
+                  sync: [ { id: s, source: src_a } ]
+                """;
+        DslParser parser = new DslParser();
+        Throwable t = catchThrowable(() -> Workspace.of(Stream.of(SOURCE, streamSource, pipeline).map(parser::parse).toList()));
+
+        assertThat(t).isInstanceOfSatisfying(DslException.class, refused -> {
+            assertThat(refused.code()).isEqualTo(DslError.MODE_MISMATCH);
+            assertThat(refused.path()).isEqualTo("settings.read_mode");
+            assertThat(refused.args()).containsEntry("mode", "stream");
+        });
+    }
+
+    @Test
+    void rejectsPerSourceStartFromUnderSnapshotOnlyReadMode() {
+        String pipeline = """
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source:
+                  - { id: src_a, as: orders_alias, start_from: earliest }
+                settings: { read_mode: snapshot_only }
+                serve:
+                  from: orders_alias.orders
+                  sync: [ { id: s, source: src_a } ]
+                """;
+        DslParser parser = new DslParser();
+        Throwable t = catchThrowable(() -> Workspace.of(Stream.of(SOURCE, pipeline).map(parser::parse).toList()));
+
+        assertThat(t).isInstanceOfSatisfying(DslException.class, refused -> {
+            assertThat(refused.code()).isEqualTo(DslError.MODE_MISMATCH);
+            assertThat(refused.path()).isEqualTo("source[orders_alias].start_from");
+            assertThat(refused.args()).containsEntry("mode", "snapshot_only");
+        });
+    }
+
+    @Test
+    void rejectsMalformedStartFromSyntaxOfflineForPipelineAndPerSourceSettings() {
+        for (String invalid : new String[] {"yesterday", "2026-12-14T10:00:00", "+999999999-01-01T00:00:00Z"}) {
+            Throwable pipelineError = catchThrowable(
+                    () -> batch("settings: { read_mode: cdc_only, start_from: \"" + invalid + "\" }\n"));
+            assertThat(pipelineError).as("pipeline start_from=%s", invalid)
+                    .isInstanceOfSatisfying(DslException.class, refused -> {
+                        assertThat(refused.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                        assertThat(refused.path()).isEqualTo("settings.start_from");
+                        assertThat(refused.args()).containsEntry("value", invalid);
+                    });
+
+            String sourceOverride = """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p
+                    source:
+                      - { id: src_a, as: a_alias, start_from: "%s" }
+                    settings: { read_mode: cdc_only }
+                    serve:
+                      from: a_alias.orders
+                      sync: [ { id: s, source: src_a } ]
+                    """.formatted(invalid);
+            DslParser parser = new DslParser();
+            Throwable sourceError = catchThrowable(
+                    () -> Workspace.of(Stream.of(SOURCE, sourceOverride).map(parser::parse).toList()));
+            assertThat(sourceError).as("source start_from=%s", invalid)
+                    .isInstanceOfSatisfying(DslException.class, refused -> {
+                        assertThat(refused.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                        assertThat(refused.path()).isEqualTo("source[0].start_from");
+                        assertThat(refused.args()).containsEntry("value", invalid);
+                    });
+        }
+    }
 }

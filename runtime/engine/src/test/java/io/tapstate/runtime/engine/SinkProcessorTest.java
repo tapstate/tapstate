@@ -1200,4 +1200,106 @@ class SinkProcessorTest {
             super(message);
         }
     }
+
+    @Test
+    void recordsSettledIncrementalEventTimesBySourceBindingAndIgnoresSnapshotDdlAndFailedWrites() throws Exception {
+        Map<String, Long> recorded = new LinkedHashMap<>();
+        DeliveryGauge gauge = new DeliveryGauge() {
+            @Override
+            public void delivered(Map<String, Map<String, Long>> rowsByTableAndOp) { }
+
+            @Override
+            public void carried(Map<String, Long> bytesByTable) { }
+
+            @Override
+            public void reached(Map<String, Long> newestEventTimeByTable) { }
+
+            @Override
+            public void took(Map<String, io.tapstate.core.lifecycle.HistogramValue> durationByTable) { }
+
+            @Override
+            public void countingSince(long epochMillis) { }
+
+            @Override
+            public void incrementalReached(Map<String, Long> lastIncrementalEventBySource) {
+                lastIncrementalEventBySource.forEach((binding, ts) -> recorded.merge(binding, ts, Math::max));
+            }
+        };
+        Map<String, String> sourceByChain = Map.of(
+                "src_a.orders", "src_a",
+                "src_a_alias.orders", "src_a_alias",
+                "src_b.items", "src_b");
+        SinkWriter dmlCountingWriter = new SinkWriter() {
+            @Override
+            public CompletionStage<WriteResult> write(List<Envelope> records) {
+                long dml = records.stream().filter(e -> e.op() != io.tapstate.core.event.Op.DDL).count();
+                return CompletableFuture.completedFuture(new WriteResult(dml));
+            }
+
+            @Override
+            public void close() { }
+        };
+        SinkProcessor processor = init(new SinkProcessor(
+                dmlCountingWriter, null, null, 1, 16, FrontierGauge.none(), gauge, () -> 0L, null, false)
+                .withSourceByChain(sourceByChain));
+
+        Envelope snapshotRow = Envelope.read(5_000L, "src_a.orders", Map.of("id", 1), null)
+                .withOrder(SourceOrder.snapshotRow(1));
+        Envelope snapshotAsInsert = Envelope.insert(6_000L, "src_a.orders", Map.of("id", 2), null)
+                .withOrder(SourceOrder.snapshotRow(1));
+        Envelope ddlRow = Envelope.ddl(7_000L, "src_a.orders", null)
+                .withOrder(new SourceOrder(1, 0));
+        Envelope cdcA = Envelope.insert(1_000L, "src_a.orders", Map.of("id", 3), null)
+                .withOrder(new SourceOrder(1, 1));
+        Envelope cdcALater = Envelope.update(2_500L, "src_a.orders", Map.of("id", 3), Map.of("id", 3), null)
+                .withOrder(new SourceOrder(1, 2));
+        Envelope assembledAliasAndB = Envelope.insert(1_800L, "joined_out", Map.of("id", 4), null)
+                .withPositions(Map.of(
+                        "src_a_alias.orders", new ChainPosition(new SourceOrder(1, 1), "p1"),
+                        "src_b.items", new ChainPosition(new SourceOrder(1, 1), "p2")));
+
+        TestInbox inbox = new TestInbox();
+        inbox.addAll(List.of(snapshotRow, snapshotAsInsert, ddlRow, cdcA, cdcALater, assembledAliasAndB));
+        processor.process(0, inbox);
+        drain(processor);
+
+        assertThat(recorded).containsExactlyInAnyOrderEntriesOf(Map.of(
+                "src_a", 2_500L,
+                "src_a_alias", 1_800L,
+                "src_b", 1_800L));
+
+        Map<String, Long> failedRecorded = new LinkedHashMap<>();
+        DeliveryGauge failedGauge = new DeliveryGauge() {
+            @Override
+            public void delivered(Map<String, Map<String, Long>> rowsByTableAndOp) { }
+
+            @Override
+            public void carried(Map<String, Long> bytesByTable) { }
+
+            @Override
+            public void reached(Map<String, Long> newestEventTimeByTable) { }
+
+            @Override
+            public void took(Map<String, io.tapstate.core.lifecycle.HistogramValue> durationByTable) { }
+
+            @Override
+            public void countingSince(long epochMillis) { }
+
+            @Override
+            public void incrementalReached(Map<String, Long> lastIncrementalEventBySource) {
+                lastIncrementalEventBySource.forEach((binding, ts) -> failedRecorded.merge(binding, ts, Math::max));
+            }
+        };
+        SinkProcessor failing = init(new SinkProcessor(
+                new FailingWriter(new SinkFailure("boom")), null, null, 1, 1,
+                FrontierGauge.none(), failedGauge, () -> 0L, null, false)
+                .withSourceByChain(sourceByChain));
+        TestInbox failingInbox = new TestInbox();
+        failingInbox.add(cdcALater);
+        assertThatThrownBy(() -> {
+            failing.process(0, failingInbox);
+            drain(failing);
+        }).isInstanceOf(SinkFailure.class);
+        assertThat(failedRecorded).isEmpty();
+    }
 }

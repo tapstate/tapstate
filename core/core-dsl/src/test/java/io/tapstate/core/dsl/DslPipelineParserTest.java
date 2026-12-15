@@ -194,6 +194,34 @@ class DslPipelineParserTest {
     }
 
     @Test
+    void perSourceStartFrom_parsedAndSurvivesCanonicalRoundTripWithExplicitLatest() {
+        String yaml = """
+                version: tapstate/v1
+                kind: pipeline
+                id: p
+                source:
+                  - { id: src_a, start_from: latest }
+                  - { id: src_a, as: src_a_replay, start_from: "2026-12-14T10:00:00+08:00" }
+                  - src_b
+                serve:
+                  from: [src_a.orders, src_a_replay.orders, src_b.items]
+                  sync: [ { id: s, source: tgt } ]
+                settings: { read_mode: cdc_only, start_from: "2026-12-14T08:00:00Z" }
+                """;
+
+        PipelineResource parsed = (PipelineResource) parser.parse(yaml);
+        assertThat(parsed.sources()).hasSize(3);
+        assertThat(parsed.sources().get(0).startFrom()).isEqualTo("latest");
+        assertThat(parsed.sources().get(1).alias()).isEqualTo("src_a_replay");
+        assertThat(parsed.sources().get(1).startFrom()).isEqualTo("2026-12-14T10:00:00+08:00");
+        assertThat(parsed.sources().get(2).startFrom()).isNull();
+
+        String canonical = writer.write(parsed);
+        assertThat(canonical).contains("start_from: latest");
+        assertThat(writer.write(parser.parse(canonical))).isEqualTo(canonical);
+    }
+
+    @Test
     void serveFromAcceptsLegacyScalarAndExplicitMultipleReferences() {
         String single = """
                 version: tapstate/v1
