@@ -88,6 +88,26 @@ class PdkIdentityIndexesTest {
     }
 
     @org.junit.jupiter.api.Test
+    void aCountedJoinNeedsAnExplicitlyVisibleUnconstrainedTable() throws Throwable {
+        try (var connector = PdkConnector.open("mysql", ref, Map.of())) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> PdkIdentityIndexes.read(connector, "orders", true))
+                    .isInstanceOf(IllegalStateException.class);
+            connector.functions().supportExecuteCommandFunction((context, command, out) -> {});
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> PdkIdentityIndexes.read(connector, "orders", true))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+        for (String table : List.of("orders", "another")) {
+            try (var connector = PdkConnector.open("mysql", ref,
+                    Map.of("rows", List.of(Map.of("unindexed_table", table))))) {
+                var result = PdkIdentityIndexes.read(connector, "orders", true);
+                assertThat(result.keys()).isEmpty();
+                assertThat(result.opaqueUniqueConstraints()).isEqualTo(!table.equals("orders"));
+                assertThat(PdkIdentityIndexes.read(connector, "orders").opaqueUniqueConstraints()).isTrue();
+            }
+        }
+    }
+
+    @org.junit.jupiter.api.Test
     void isMysqlCoversAllSupportedMysqlVariants() {
         for (String mysqlVariant : List.of("mysql", "aws-rds-mysql", "aliyun-rds-mysql", "aliyun-rds-mariadb")) {
             assertThat(PdkIdentityIndexes.isMysql(mysqlVariant)).as(mysqlVariant).isTrue();

@@ -31,7 +31,12 @@ final class PdkIdentityIndexes {
     record Evidence(List<List<String>> keys, boolean opaqueUniqueConstraints, Set<String> signedInt64Columns) { }
 
     static Evidence read(PdkConnector connector, String table) throws Throwable {
-        return connector.connectorId().equals("postgres") ? postgres(connector, table) : mysql(connector, table);
+        return read(connector, table, false);
+    }
+
+    static Evidence read(PdkConnector connector, String table, boolean requireVisibleTable) throws Throwable {
+        return connector.connectorId().equals("postgres") ? postgres(connector, table)
+                : mysql(connector, table, requireVisibleTable);
     }
 
     private static Evidence postgres(PdkConnector connector, String table) throws Throwable {
@@ -89,17 +94,33 @@ final class PdkIdentityIndexes {
         return fields.stream().map(String.class::cast).toList();
     }
 
-    private static Evidence mysql(PdkConnector connector, String table) throws Throwable {
+    private static Evidence mysql(PdkConnector connector, String table, boolean requireVisibleTable) throws Throwable {
+        // The driver may emit no result batch for a zero-row query. A counted Join needs
+        // positive evidence of the table even if it has no unique indexes.
+        String origin = requireVisibleTable
+                ? ", IF(s.INDEX_NAME IS NULL, t.TABLE_NAME, NULL) AS unindexed_table FROM information_schema.tables t "
+                    + "LEFT JOIN information_schema.statistics s ON t.TABLE_SCHEMA=s.TABLE_SCHEMA "
+                    + "AND t.TABLE_NAME=s.TABLE_NAME AND s.NON_UNIQUE=0 "
+                : " FROM information_schema.statistics s ";
+        String selector = requireVisibleTable
+                ? "WHERE t.TABLE_TYPE='BASE TABLE' AND t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME="
+                : "WHERE s.NON_UNIQUE = 0 AND s.TABLE_SCHEMA = DATABASE() AND s.TABLE_NAME = ";
         String sql = "SELECT s.INDEX_NAME AS index_name, s.COLUMN_NAME AS column_name, s.SUB_PART AS prefix_length, "
-                + "c.COLLATION_NAME AS collation_name, c.COLUMN_TYPE AS column_type, c.GENERATION_EXPRESSION AS generated_expression FROM information_schema.statistics s "
-                + "LEFT JOIN information_schema.columns c ON c.TABLE_SCHEMA = s.TABLE_SCHEMA "
+                + "c.COLLATION_NAME AS collation_name, c.COLUMN_TYPE AS column_type, c.GENERATION_EXPRESSION AS generated_expression"
+                + origin + "LEFT JOIN information_schema.columns c ON c.TABLE_SCHEMA = s.TABLE_SCHEMA "
                 + "AND c.TABLE_NAME = s.TABLE_NAME AND c.COLUMN_NAME = s.COLUMN_NAME "
-                + "WHERE s.NON_UNIQUE = 0 AND s.TABLE_SCHEMA = DATABASE() "
-                + "AND s.TABLE_NAME = " + literal(table, false) + " ORDER BY s.INDEX_NAME, s.SEQ_IN_INDEX";
+                + selector + literal(table, false) + " ORDER BY s.INDEX_NAME, s.SEQ_IN_INDEX";
+        var rows = query(connector, sql);
+        if (requireVisibleTable) {
+            if (rows.isEmpty()) throw new IllegalStateException("target table is not visible");
+            if (rows.size() == 1 && table.equals(rows.getFirst().get("unindexed_table"))
+                    && rows.getFirst().get("index_name") == null && rows.getFirst().get("column_name") == null)
+                return new Evidence(List.of(), false, Set.of());
+        }
         Map<String, List<String>> indexes = new LinkedHashMap<>();
         Set<String> integers = new java.util.HashSet<>();
         Set<String> unsupported = new java.util.HashSet<>();
-        for (Map<?, ?> row : query(connector, sql)) {
+        for (Map<?, ?> row : rows) {
             String name = String.valueOf(row.get("index_name"));
             if (!(row.get("column_name") instanceof String field) || row.get("prefix_length") != null
                     || row.get("collation_name") != null) {

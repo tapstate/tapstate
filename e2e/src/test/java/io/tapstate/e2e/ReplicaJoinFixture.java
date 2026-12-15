@@ -507,6 +507,10 @@ final class ReplicaJoinFixture implements AutoCloseable {
         assertThat(interrupted.get("event", Document.class)).containsEntry("sequence", 0L);
         assertThat(interrupted).containsKeys("pending", "fact");
         assertThat(ack("customers")).isEqualTo(-1);
+        var ring = SrsRingbuffer.ringName(offset().get("_id", Document.class).getString("chain"), "customers");
+        var events = SRS_EVENTS.on(cache);
+        var originalDelete = events.find(new Document("_id.ring", ring).append("_id.seq", 0L)).first();
+        assertThat(originalDelete).containsEntry("op", "d").containsKey("before");
         System.out.println("Join lost receipt " + interrupted.get("pending") + " ACK=-1 target=1");
         server.kill();
         server.close();
@@ -520,7 +524,20 @@ final class ReplicaJoinFixture implements AutoCloseable {
         stop();
         signTarget(control, keys, out);
         start();
-        compare(0, equalRows(1));
+        // A crash can precede the capture checkpoint. Require every re-delivery to be
+        // the very same deletion and wait for all consumers at the actual log frontier.
+        awaitJoinAck(control, cache, "customers", 0);
+        Await.until("the complete replayed delete interval", WAIT, () -> {
+            long through = tail("customers");
+            return through >= 0 && aligned("customers", through) && aligned("orders", -1);
+        }, () -> "tail=" + tail("customers") + " ack=" + ack("customers") + " replica=" + replica("customers"));
+        long through = tail("customers");
+        for (long i = 1; i <= through; i++) {
+            var repeated = events.find(new Document("_id.ring", ring).append("_id.seq", i)).first();
+            assertThat(repeated).containsEntry("op", "d").containsEntry("before", originalDelete.get("before"))
+                    .containsEntry("ts", originalDelete.get("ts"));
+        }
+        compare(through, equalRows(1));
     }
 
     @FunctionalInterface
@@ -918,9 +935,18 @@ final class ReplicaJoinFixture implements AutoCloseable {
     void verifyRelationalTarget() throws Exception {
         seed("(7,'C7',0,'A001'),(8,'C7',7,'a001')");
         relationalTarget = SharedMySql.settings(out);
-        execute(relationalTarget, "CREATE TABLE orders (label VARCHAR(64) COLLATE utf8mb4_0900_ai_ci, amount INT)");
         prepare("SELECT c.name AS label, o.amount AS amount FROM o JOIN c ON o.code=c.code");
         launch();
+        var absent = joinChecks(control);
+        assertThat(absent.get("outcome")).isEqualTo("BLOCKED");
+        assertThat(absent.get("findings").toString()).contains("TS0060003");
+        execute(relationalTarget, "CREATE TABLE orders (label VARCHAR(64) COLLATE utf8mb4_0900_ai_ci, amount INT, UNIQUE KEY legacy (amount))");
+        var conflicting = joinChecks(control);
+        assertThat(conflicting.get("outcome")).isEqualTo("BLOCKED");
+        assertThat(conflicting.get("findings").toString()).contains("TS0060003", "migrate");
+        assertThat(head()).isNull();
+        assertThat(offset()).isNull();
+        execute(relationalTarget, "DROP INDEX legacy ON orders");
         start();
         compare(-1, List.of(List.of("A001", 45), List.of("a001", 45)));
         try (var connection = SharedMySql.connect(relationalTarget); var stmt = connection.createStatement();

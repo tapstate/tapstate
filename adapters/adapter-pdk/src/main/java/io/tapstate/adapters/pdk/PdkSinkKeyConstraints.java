@@ -197,7 +197,7 @@ final class PdkSinkKeyConstraints {
         connector.requireActive();
         if (!PdkIdentityIndexes.supports(connector.connectorId()))
             return inspect(connector, target, new java.util.HashMap<>(), fallback);
-        var catalog = PdkIdentityIndexes.read(connector, target.name());
+        var catalog = PdkIdentityIndexes.read(connector, target.name(), true);
         if (catalog.opaqueUniqueConstraints()) return TargetKeyConstraints.unknown();
         return new TargetKeyConstraints(catalog.keys(), true, false, Map.of(), true);
     }
