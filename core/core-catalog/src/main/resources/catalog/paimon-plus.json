@@ -19,6 +19,18 @@
   "pushOut": false,
   "config": [
     {
+      "name": "queryAllowFullScan",
+      "type": "boolean",
+      "label": {
+        "en_US": "Allow custom queries without partition or leading primary key filters"
+      },
+      "required": false,
+      "default": "true",
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
       "name": "warehouse",
       "type": "string",
       "label": {
@@ -269,7 +281,7 @@
   ],
   "provenance": {
     "specPath": "connectors/paimon-plus-connector/src/main/resources/spec.json",
-    "specContentHash": "a0bd49e5db79c496",
+    "specContentHash": "3b074e9fba7b3eb5",
     "pdkApiVersion": null,
     "requiredLevel": null,
     "modeSource": {
