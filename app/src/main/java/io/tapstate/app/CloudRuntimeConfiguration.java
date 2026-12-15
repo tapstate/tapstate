@@ -73,7 +73,8 @@ class CloudRuntimeConfiguration {
     CloudAuthenticationService cloudAuthenticationService(
             CloudRuntimeSettings settings, ObjectProvider<CloudSdkBridge> bridges,
             ObjectProvider<CloudSessionStore> stores, ObjectProvider<TokenSecrets> secrets,
-            ObjectProvider<Clock> clocks, ObjectProvider<ControlAuthProperties> authProperties) {
+            ObjectProvider<Clock> clocks, ObjectProvider<ControlAuthProperties> authProperties,
+            ObjectProvider<io.tapstate.control.core.CloudAnalyticsConfigProvider> analyticsConfigs) {
         if (!settings.cloud()) {
             return null;
         }
@@ -95,7 +96,8 @@ class CloudRuntimeConfiguration {
                 bridge, bridge,
                 new CloudSessionService(store, identity, tokenSecrets, clock, observer,
                         lifetimes.idleTtl(), lifetimes.absoluteTtl()),
-                observer, new CachedCloudClusterEgressAddressProvider(bridge, clock));
+                observer, new CachedCloudClusterEgressAddressProvider(bridge, clock),
+                analyticsConfigs.getIfAvailable(() -> new CachedCloudAnalyticsConfigProvider(settings, clock)));
     }
 
     static CloudAuthenticationObserver authenticationObserver() {

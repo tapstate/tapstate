@@ -104,11 +104,10 @@ class PipelineDirectPreparationIT {
         nativeSharedRecoveryCase("ring-reopen");
     }
     private void nativeSharedRecoveryCase(String mode) {
-        withFixture(f -> {
+        withFixture(true, f -> {
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.SNAPSHOT_AND_CDC,"latest",null));
             var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
             f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs());
-            f.configuration.bindings().complete(new StorageSetupScope("cluster","installation","setup",1));
             f.configuration.firstAdmin().create(f.configuration.firstAdmin().load().orElseThrow().scope(),new User("admin","fixture-hash","admin"));
             var claims=f.cache.workloadClaims(f.business());
             var fence=WorkloadClaimFence.from(claims.advanceExecution(claims.readPipeline(f.scope).orElseThrow().claim(),1,Set.of(OWNER.nodeId())).orElseThrow());
@@ -1801,7 +1800,9 @@ class PipelineDirectPreparationIT {
         }
     }
 
-    private static void withFixture(Scenario scenario) {
+    private static void withFixture(Scenario scenario) { withFixture(false, scenario); }
+
+    private static void withFixture(boolean publishClusterHistory, Scenario scenario) {
         String suffix = UUID.randomUUID().toString().replace("-",""); var configName = "direct_cfg_"+suffix; var cacheName = "direct_cache_"+suffix;
         try (var configClient = MongoClients.create(CONFIG.getReplicaSetUrl()); var cacheClient = MongoClients.create(CACHE.getReplicaSetUrl())) {
             var configDb = configClient.getDatabase(configName); var cacheDb = cacheClient.getDatabase(cacheName);
@@ -1812,6 +1813,10 @@ class PipelineDirectPreparationIT {
                 var master = new SourceResource(StorageBinding.defaultSourceId(StorageBinding.Mode.OP),null,"mongodb",Map.of("uri","mongodb://master.invalid/master"),null,null,null,null);
                 var committed = configuration.bindings().commitWithFirstCache(new StorageSetupScope("cluster","installation","setup",1),StorageBinding.Mode.OP,cacheConnection,master);
                 var business = committed.preparation().businessScope(); cache.prepareFirstAuth(committed.firstCreation().orElseThrow()); cache.prepareInitialBusiness(committed.preparation(),ACTIVE);
+                if (publishClusterHistory) {
+                    configuration.bindings().complete(committed.binding().setup());
+                    configuration.prepareClusterRecoveryStorage(committed.preparation(), cache, ACTIVE);
+                }
                 configuration.artifacts().create(source("input","x",null)); configuration.artifacts().create(pipeline("input",false,ReadMode.CDC_ONLY,"latest",null));
                 var scope = new PipelineIntentScope(business.clusterId(),business.bindingVersion(),business.cacheIncarnation(),"flow",1);
                 var claims = (DeadlineWorkloadClaimStore) cache.workloadClaims(business);

@@ -126,8 +126,8 @@ public final class ApplyService {
     private final DslParser parser = new DslParser();
     private final CanonicalWriter writer = new CanonicalWriter();
     private Consumer<PipelineResource> pipelineCreated = ignored -> {};
-    private java.util.function.BiFunction<AnalyticsRetry, PipelineResource, PipelineDraftService.FirstPublicationAttempt>
-            pipelineCreation = (retry, pipeline) -> null;
+    private java.util.function.BiFunction<AnalyticsContext, PipelineResource, PipelineDraftService.FirstPublicationAttempt>
+            pipelineCreation = (context, pipeline) -> null;
     // These pre-commit domain refusals prove that the whole artifact write was rejected.
     private static final Set<String> CONFIRMED_WRITE_REFUSALS = Set.of(
             ControlError.AUDIT_BLOCKED.code(), ArtifactError.VERSION_CONFLICT.code(),
@@ -681,7 +681,7 @@ public final class ApplyService {
                 SourceResource declaring = batchSources.get(ref.id());
                 own = declaring == null ? null : declaring.srsEnabled();
             }
-            refs.add(own == null ? ref : new SourceRef.Spec(ref.id(), own, ref.nodeConfig(), ref.alias()));
+            refs.add(own == null ? ref : new SourceRef.Spec(ref.id(), own, ref.nodeConfig(), ref.alias(), ref.startFrom()));
             anyRecorded |= own != null;
         }
         return anyRecorded
@@ -742,11 +742,15 @@ public final class ApplyService {
     }
 
     ArtifactWriteResult create(String principal, Resource resource, Operation operation) {
-        return create(principal, resource, operation, null);
+        return create(principal, resource, operation, (AnalyticsContext) null);
     }
 
     ArtifactWriteResult create(String principal, Resource resource, Operation operation, AnalyticsRetry retry) {
-        return writeTyped(principal, resource, ArtifactWrite.Intent.CREATE_ONLY, null, operation, retry);
+        return create(principal, resource, operation, AnalyticsContext.of(retry, null));
+    }
+
+    ArtifactWriteResult create(String principal, Resource resource, Operation operation, AnalyticsContext context) {
+        return writeTyped(principal, resource, ArtifactWrite.Intent.CREATE_ONLY, null, operation, context);
     }
 
     /** Applies one typed resource only while its stored canonical hash equals {@code expectedContentHash}. */
@@ -767,12 +771,12 @@ public final class ApplyService {
             ArtifactWrite.Intent intent,
             String expectedContentHash,
             Operation operation,
-            AnalyticsRetry retry) {
+            AnalyticsContext context) {
         Objects.requireNonNull(principal, "principal");
         Objects.requireNonNull(resource, "resource");
         Objects.requireNonNull(operation, "operation");
         var creating = intent == ArtifactWrite.Intent.CREATE_ONLY && resource instanceof PipelineResource pipeline
-                ? pipelineCreation.apply(retry, pipeline) : null;
+                ? pipelineCreation.apply(context, pipeline) : null;
         ApplyPlan plan;
         try {
             plan = planTypedWrite(principal, resource, intent, operation);
@@ -994,6 +998,13 @@ public final class ApplyService {
 
     public ApplyService onPipelineCreationAttempt(
             java.util.function.BiFunction<AnalyticsRetry, PipelineResource, PipelineDraftService.FirstPublicationAttempt> observer) {
+        Objects.requireNonNull(observer);
+        pipelineCreation = (context, pipeline) -> observer.apply(context == null ? null : context.retry(), pipeline);
+        return this;
+    }
+
+    public ApplyService onPipelineCreationContextAttempt(
+            java.util.function.BiFunction<AnalyticsContext, PipelineResource, PipelineDraftService.FirstPublicationAttempt> observer) {
         pipelineCreation = Objects.requireNonNull(observer);
         return this;
     }
@@ -1027,7 +1038,12 @@ public final class ApplyService {
     }
 
     public ApplyResult apply(String principal, List<ArtifactDraft> drafts, boolean resolveStored) {
+        return apply(principal, drafts, resolveStored, null);
+    }
+
+    public ApplyResult apply(String principal, List<ArtifactDraft> drafts, boolean resolveStored, String analyticsActorId) {
         Objects.requireNonNull(principal, "principal");
+        AnalyticsContext analytics = AnalyticsContext.of(null, analyticsActorId);
         AttributedPlan attributed = attributedWithSnapshots(principal, planArtifactBatch(drafts, resolveStored));
         ApplyPlan plan = attributed.plan();
         List<ArtifactOutcome> outcomes = new ArrayList<>();
@@ -1072,7 +1088,7 @@ public final class ApplyService {
         for (int index = 0; index < outcomes.size(); index++) {
             if (outcomes.get(index).change() == ArtifactOutcome.Change.CREATED
                     && plan.artifacts().get(index).resource() instanceof PipelineResource pipeline) {
-                var attempt = pipelineCreation.apply(null, pipeline);
+                var attempt = pipelineCreation.apply(analytics, pipeline);
                 if (attempt != null) creationAttempts.put(pipeline, attempt);
             }
         }

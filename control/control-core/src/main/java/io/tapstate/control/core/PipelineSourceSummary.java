@@ -7,7 +7,7 @@ import java.util.Objects;
 
 /** Stable Source identity and display metadata embedded in a Pipeline projection. */
 public record PipelineSourceSummary(String id, Metadata metadata, String connector, boolean resolved,
-        Map<String, Object> nodeConfig, String alias) {
+        Map<String, Object> nodeConfig, String alias, String startFrom) {
 
     public PipelineSourceSummary {
         Objects.requireNonNull(id, "id");
@@ -18,8 +18,13 @@ public record PipelineSourceSummary(String id, Metadata metadata, String connect
     }
 
     public PipelineSourceSummary(String id, Metadata metadata, String connector, boolean resolved,
+            Map<String, Object> nodeConfig, String alias) {
+        this(id, metadata, connector, resolved, nodeConfig, alias, null);
+    }
+
+    public PipelineSourceSummary(String id, Metadata metadata, String connector, boolean resolved,
             Map<String, Object> nodeConfig) {
-        this(id, metadata, connector, resolved, nodeConfig, null);
+        this(id, metadata, connector, resolved, nodeConfig, null, null);
     }
 
     String binding() {

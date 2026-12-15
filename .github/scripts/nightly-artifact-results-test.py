@@ -1,6 +1,8 @@
 """Regression cases for retained Nightly results in partial job reruns."""
 
 import importlib.util
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import tempfile
@@ -77,6 +79,93 @@ class RetainedArtifactsTest(unittest.TestCase):
         self.archive('reactor-regression-results-second', 'second', 'second')
         self.collect(lane='', family='reactor-regression')
         self.assertEqual({'first', 'second'}, {path.name for path in self.output.iterdir()})
+
+    def test_failure_only_inventory_reports_every_shard_and_keeps_both_lanes_red(self):
+        plan = {'shards': [{'id': f'shard-{n}'} for n in range(1, 11)]}
+        for lane in ('basic', 'feature'):
+            with self.subTest(lane=lane):
+                inventory = [
+                    {'name': f'{lane}-1-connector-failure-shard-{n}', 'id': n, 'expired': False}
+                    for n in range(1, 11)
+                ]
+                report = self.root.parent / f'{lane}.md'
+                with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, 'missing for:'):
+                    artifacts.collect(self.root, self.output, plan, lane, 'connector', 1,
+                                      inventory=inventory, summary=report)
+                self.assertFalse(self.output.exists())
+                for n in range(1, 11):
+                    self.assertIn(f'| shard-{n} | 1 | Failed (failure evidence) | {n} |', report.read_text())
+
+    def test_scoped_inventory_reports_a_missing_shard_then_admits_a_real_retry(self):
+        retained = 'feature-1-connector-results-first'
+        retry = 'feature-2-connector-results-second'
+        self.archive(retained, 'first', 'first-attempt')
+        inventory = [{'name': retained, 'id': 4, 'expired': False}]
+        with redirect_stdout(StringIO()) as report, self.assertRaisesRegex(ValueError, 'missing for: second'):
+            artifacts.collect(self.root, self.output, self.plan, 'feature', 'connector', 1, inventory=inventory)
+        self.assertIn('| first | 1 | Result retained | 4 |', report.getvalue())
+        self.assertIn('| second | - | Missing | - |', report.getvalue())
+        self.assertFalse(self.output.exists())
+
+        self.archive(retry, 'second', 'second-attempt', producer=2)
+        inventory.append({'name': retry, 'id': 5, 'expired': False})
+        with redirect_stdout(StringIO()) as report:
+            artifacts.collect(self.root, self.output, self.plan, 'feature', 'connector', 2, inventory=inventory)
+        self.assertIn('| first | 1 | Result retained | 4 |', report.getvalue())
+        self.assertIn('| second | 2 | Result retained | 5 |', report.getvalue())
+        self.assertEqual('first-attempt', self.contents(self.output / 'first/manifest.json'))
+        self.assertEqual('second-attempt', self.contents(self.output / 'second/manifest.json'))
+
+    def test_later_failure_expiry_or_missing_download_cannot_reuse_a_stale_result(self):
+        names = ['feature-1-connector-results-first', 'feature-1-connector-results-second']
+        self.archive(names[0], 'first', 'old-first')
+        self.archive(names[1], 'second', 'old-second')
+        inventory = [{'name': name, 'id': index, 'expired': False} for index, name in enumerate(names, 1)]
+        for kind, expired, status in (
+                ('failure', False, 'Failed (failure evidence)'),
+                ('results', True, 'Missing (expired artifact)'),
+                ('results', False, 'Missing (result was not downloaded)')):
+            with self.subTest(kind=kind, expired=expired):
+                latest = {'name': f'feature-2-connector-{kind}-second', 'id': 3, 'expired': expired}
+                with redirect_stdout(StringIO()) as report, self.assertRaisesRegex(ValueError, 'missing for: second'):
+                    artifacts.collect(self.root, self.output, self.plan, 'feature', 'connector', 2,
+                                      inventory=[*inventory, latest])
+                self.assertIn(f'| second | 2 | {status} | 3 |', report.getvalue())
+                self.assertFalse(self.output.exists())
+
+    def test_scoped_all_green_keeps_the_downloaded_payload_for_each_shard(self):
+        inventory = []
+        for index, shard in enumerate(('first', 'second'), 1):
+            name = f'basic-1-connector-results-{shard}'
+            self.archive(name, shard, shard)
+            inventory.append({'name': name, 'id': index, 'expired': False})
+        with redirect_stdout(StringIO()) as report:
+            artifacts.collect(self.root, self.output, self.plan, 'basic', 'connector', 1, inventory=inventory)
+        self.assertEqual(2, report.getvalue().count('| 1 | Result retained |'))
+        for shard in ('first', 'second'):
+            self.assertEqual(shard, self.contents(self.output / shard / 'manifest.json'))
+
+    def test_scoped_reconciliation_rejects_invalid_root_scope_and_download(self):
+        for name in ('basic-1-connector-failure-first', 'feature-2-connector-failure-first',
+                     'feature-1-connector-failure-unknown'):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Nightly (scope|plan)'):
+                artifacts.collect(self.root, self.output, self.plan, 'feature', 'connector', 1,
+                                  inventory=[{'name': name, 'id': 1, 'expired': False}])
+        for root in (self.root / 'absent', self.root / 'file', self.root / 'symlink'):
+            if root.name == 'file':
+                root.touch()
+            if root.name == 'symlink':
+                root.symlink_to(self.root)
+            with self.subTest(root=root), self.assertRaisesRegex(ValueError, 'Invalid retained artifact root'):
+                artifacts.collect(root, self.output, self.plan, 'feature', 'connector', 1, inventory=[])
+        (self.root / 'file').unlink()
+        (self.root / 'symlink').unlink()
+        name = 'feature-1-connector-results-first'
+        self.archive(name, 'first', 'expired')
+        with self.assertRaisesRegex(ValueError, 'Unexpected downloaded connector artifacts'):
+            artifacts.collect(self.root, self.output, self.plan, 'feature', 'connector', 1,
+                              inventory=[{'name': name, 'id': 1, 'expired': True}])
+        self.assertFalse(self.output.exists())
 
 
 if __name__ == '__main__':
