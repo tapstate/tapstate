@@ -1277,6 +1277,13 @@ jobs:
       - name: Set up pinned Maven
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash .github/scripts/setup-ci-maven.sh
+      - name: Configure Maven Central mirror for amd64 image smoke
+        if: needs.shard-plan.outputs.docs-only != 'true' && matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          settings="$RUNNER_TEMP/image-smoke-maven-settings.xml"
+          python3 .github/scripts/connector-maven-inputs.py mirror-settings "$HOME/.m2/settings.xml" "$settings"
+          printf 'TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS=%s\n' "$settings" >> "$GITHUB_ENV"
       - name: image smoke (builds the boot jar + image, then runs the black-box checks)
         if: needs.shard-plan.outputs.docs-only != 'true'
         env:

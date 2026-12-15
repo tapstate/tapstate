@@ -105,6 +105,28 @@ trap 'cleanup' EXIT
 health_of() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null || echo gone; }
 is_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || echo false)" = "true" ]; }
 
+run_image_maven() {
+  local remaining
+  if [[ -z ${TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS:-} ]]; then
+    mvn -q -pl app -am "$@"
+    return
+  fi
+
+  remaining=$(( maven_deadline - SECONDS ))
+  if (( remaining <= 0 )); then
+    red "Image smoke Maven build exceeded its 12-minute budget" >&2
+    return 124
+  fi
+  # Give active transfers time to finish while bounding stalled requests and server backoff.
+  timeout --verbose --kill-after=10s "${remaining}s" mvn -q -pl app -am \
+    --settings "$TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS" \
+    -Daether.transport.http.connectTimeout=10000 \
+    -Daether.transport.http.requestTimeout=60000 \
+    -Daether.transport.http.retryHandler.count.central=2 \
+    -Daether.transport.http.retryHandler.intervalMax.central=30000 \
+    "$@"
+}
+
 if [[ $DO_BUILD -eq 1 ]]; then
   WEB="$WORK/web"
   mkdir -p "$WEB/fixtures/assets" "$WEB/apps/web" "$WORK/bin"
@@ -143,7 +165,8 @@ COMPILER
   # `clean` so a prior ${revision} (e.g. a stale -SNAPSHOT) jar cannot linger beside the freshly built
   # one and make the Dockerfile's single-file COPY glob match two files and fail.
   bold "building boot jar (mvn -pl app -am clean package -DskipTests)…"
-  ( cd "$REPO_ROOT" && mvn -q -pl app -am clean )
+  maven_deadline=$(( SECONDS + 12 * 60 ))
+  ( cd "$REPO_ROOT" && run_image_maven clean )
   ( cd "$REPO_ROOT" && bash scripts/prepare-web-assets.sh \
       --web-root "$WEB" \
       --web-revision "$WEB_REVISION" \
@@ -151,7 +174,7 @@ COMPILER
       --tapstate-revision "$TAPSTATE_REVISION" \
       --release-version "$RELEASE_VERSION" \
       --output app/target/generated-resources/tapstate-web )
-  ( cd "$REPO_ROOT" && mvn -q -pl app -am -DskipTests package )
+  ( cd "$REPO_ROOT" && run_image_maven -DskipTests package )
   bold "building image $IMAGE (docker build -f $DOCKERFILE)…"
   FILES_SHA256="$(sed -n 's/^files.sha256=//p' "$REPO_ROOT/app/target/generated-resources/tapstate-web/META-INF/tapstate-web.properties")"
   ( cd "$REPO_ROOT" && docker build -f "$DOCKERFILE" -t "$IMAGE" \
