@@ -334,7 +334,18 @@ public enum SystemCollections {
     SRS_REPLICA_SETTINGS("srs_replica_settings", Database.CONFIG, MongoSrsReplicaSettingsStore.class, Strategy.MIGRATED, 1),
     VALIDATION_SUCCESS_HANDOFFS("validation_success_handoffs", Database.CONFIG,
             MongoValidationSuccessHandoffStore.class, Strategy.MIGRATED, 2,
-            new IndexSpec(List.of("phase", "_id"), false, MongoValidationSuccessHandoffStore.SCAN_INDEX));
+            new IndexSpec(List.of("phase", "_id"), false, MongoValidationSuccessHandoffStore.SCAN_INDEX)),
+    CACHE_JOIN_RESULTS("join_results", Database.CACHE, MongoJoinResultStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("run", "fact", "revision", "_id"), false, "join_fact"),
+            new IndexSpec(List.of("run", "value", "active"), false, "join_total")),
+    CACHE_JOIN_PROGRESS("join_progress", Database.CACHE, MongoJoinResultStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("_id.scope"), false, "join_scope")),
+    CACHE_JOIN_REPLAY("join_replay", Database.CACHE, MongoJoinResultStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("run", "batch", "fragment"), true, "join_fragment"),
+            new IndexSpec(List.of("run", "fact"), false, "join_pending")),
+    CACHE_JOIN_TARGET_OWNERS("join_target_owners", Database.CACHE, MongoJoinResultStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("run"), true, "join_target"),
+            new IndexSpec(List.of("run.scope", "run.step", "application.contract"), false, "join_application"));
 
     /** What happens to a collection's documents as the product's shape moves on. */
     public enum Strategy {

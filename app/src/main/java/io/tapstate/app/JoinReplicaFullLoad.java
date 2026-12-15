@@ -1,0 +1,277 @@
+package io.tapstate.app;
+
+import io.tapstate.adapters.mongostore.MongoJoinResultStore;
+import io.tapstate.adapters.mongostore.MongoJoinResultStore.Change;
+import io.tapstate.adapters.mongostore.MongoJoinResultStore.Effect;
+import io.tapstate.adapters.pdk.PdkJoinWriter;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.runtime.engine.join.JoinStateEncoding;
+import io.tapstate.spi.store.IoError;
+
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Executor;
+import io.tapstate.runtime.engine.join.JoinStores;
+
+/** Serial full-load settlement for one physical target. Capture ACK belongs to the outer pipeline. */
+final class JoinReplicaFullLoad implements AutoCloseable {
+    private final String pipeline;
+    private final JoinReplicaMatches matches;
+    private final MongoJoinResultStore store;
+    private final List<String> keys;
+    private final PdkJoinWriter writer;
+    private final Executor cleanup;
+    private final JoinStores privateState;
+    private List<JoinReplicaFullLoad> targets = List.of(this);
+    private final java.util.List<io.tapstate.spi.sink.SinkWriter> histories = new java.util.ArrayList<>();
+    private String output;
+
+    private String factStream;
+
+    void coordinate(String step, String factStream, List<JoinReplicaFullLoad> peers) {
+        this.factStream = factStream;
+        output = step;
+        var all = new java.util.ArrayList<>(peers);
+        all.add(this);
+        targets = List.copyOf(all);
+        store.coordinate(peers.stream().map(peer -> peer.store).toList());
+    }
+
+    void append(io.tapstate.spi.sink.SinkWriter writer) { histories.add(writer); }
+
+    JoinReplicaFullLoad(String pipeline, JoinReplicaMatches matches, MongoJoinResultStore store, List<String> keys,
+            PdkJoinWriter writer, Executor cleanup, JoinStores privateState) {
+        this.privateState = privateState;
+        this.pipeline = pipeline;
+        this.matches = matches;
+        this.store = store;
+        this.keys = List.copyOf(keys);
+        this.writer = writer;
+        this.cleanup = cleanup;
+    }
+
+    /** On recovery, finish the original open fact before the next scan. A null image requires
+     * independent proof of deletion at the retained position, including any source-key reuse. */
+    boolean resume(String instance, Map<String, Object> image) {
+        for (var target : targets) {
+            target.store.pending().ifPresent(target::apply);
+            target.store.restartFact(instance);
+        }
+        return replace(instance, image);
+    }
+
+    /** Finish the interrupted head before the new traversal can consume its first input. */
+    long beginScan() {
+        var saved = store.checkpoint();
+        if (saved.fact() != null) {
+            var input = store.recoveryInput(saved.fact());
+            var image = input.length == 0 ? null : JoinStateEncoding.decodeRow(input);
+            if (!resume(saved.fact(), image)) throw refused();
+        }
+        if (saved.complete()) {
+            scheduleCleanup();
+            return saved.scan();
+        }
+        return store.startScan().scan();
+    }
+
+    boolean fact(String instance, Map<String, Object> image) {
+        return fact(instance, image, null);
+    }
+
+    boolean fact(String instance, Map<String, Object> image, MongoJoinResultStore.Event origin) {
+        store.beginFact(instance, image == null ? new byte[0] : JoinStateEncoding.encodeRow(image), origin);
+        return replace(instance, image);
+    }
+
+    // Only one consecutive run is retained. Repeated values separated by other results
+    // are still combined by the store. A keyed duplicate must reach the collision check.
+    private final class Contributions {
+        private Change run;
+
+        void add(Change next) {
+            if (next.keyed()) {
+                store.stage(next);
+            } else if (run != null && java.util.Arrays.equals(run.row(), next.row())) {
+                run = new Change(run.fact(), run.identity(), run.row(), Math.incrementExact(run.count()), false);
+            } else {
+                flush();
+                run = next;
+            }
+        }
+
+        void flush() {
+            if (run != null) store.stage(run);
+            run = null;
+        }
+    }
+
+    private boolean replace(String instance, Map<String, Object> image) {
+        var groups = targets.stream().map(target -> target.new Contributions()).toList();
+        if (image != null && !matches.enumerate(image, result -> {
+            var row = canonical(result.projection());
+            byte[] keyed = null;
+            Change counted = null;
+            for (int index = 0; index < targets.size(); index++) {
+                var target = targets.get(index);
+                if (target.keys.isEmpty()) {
+                    if (counted == null) {
+                        byte[] payload = countedImage(row);
+                        counted = new Change(instance, digest(payload), payload, 1, false);
+                    }
+                    groups.get(index).add(counted);
+                } else {
+                    if (keyed == null) keyed = JoinStateEncoding.encodeRow(row);
+                    groups.get(index).add(target.keyedChange(instance, row, keyed));
+                }
+            }
+        })) {
+            targets.forEach(target -> target.store.restartFact(instance));
+            return false;
+        }
+        groups.forEach(Contributions::flush);
+        for (var target : targets) target.dispatch();
+        matches.persist(privateState, instance, image);
+        store.confirmPrivate(instance, image != null);
+        return true;
+    }
+
+    private static byte[] countedImage(Map<String, Object> row) {
+        var image = new LinkedHashMap<>(row);
+        image.replaceAll((field, value) -> PdkJoinWriter.countedValue(value));
+        return JoinStateEncoding.encodeRow(image);
+    }
+
+    private Change keyedChange(String instance, Map<String, Object> row, byte[] payload) {
+        var selected = new LinkedHashMap<String, Object>();
+        for (var key : keys) {
+            if (row.get(key) == null)
+                throw new TapstateException(IoError.JOIN_RESULT_KEY_CONFLICT, Map.of("pipeline", pipeline), null);
+            selected.put(key, row.get(key));
+        }
+        return new Change(instance, digest(JoinStateEncoding.encodeRow(selected)), payload, 1, true);
+    }
+
+    private void dispatch() {
+        for (var next = store.staged(); next.isPresent(); next = store.staged()) apply(store.dispatch(next.get()));
+        for (var old = store.stale(); old.isPresent(); old = store.stale()) apply(store.dispatch(old.get()));
+    }
+
+    private void apply(Effect effect) {
+        if (effect.keyed() != !keys.isEmpty()) throw refused();
+        store.clearPeers(effect.operation());
+        writer.reconcile(JoinStateEncoding.decodeRow(effect.row()), effect.desired(), peers(effect.operation()), () -> {
+            if (store.pending().filter(expected -> effect.operation().equals(expected.operation())).isEmpty())
+                throw refused();
+        });
+        if (!histories.isEmpty()) {
+            var change = store.history(effect.operation(), factStream);
+            var projection = PdkJoinWriter.withBinaryCarriers(JoinStateEncoding.decodeRow(change.row()));
+            var record = io.tapstate.core.event.Envelope.insert(0, output, projection, null);
+            for (long i = 0; i < change.occurrences(); i++) {
+                for (var history : histories) {
+                    if (history.write(List.of(record)).toCompletableFuture().join().acknowledgedRows() != 1)
+                        throw refused();
+                }
+            }
+        }
+        store.committed(effect.operation());
+        store.settle(effect.operation());
+    }
+
+    /** Only a proven complete scan may use absence to retract an old instance. */
+    void covered(long scan) {
+        if (scan < 1 || store.checkpoint().scan() != scan) throw refused();
+        for (var unseen = store.unseen(); unseen.isPresent(); unseen = store.unseen()) {
+            String instance = unseen.get();
+            fact(instance, null);
+        }
+        store.finishScan(scan);
+        scheduleCleanup();
+    }
+
+    void scheduleCleanup() {
+        cleanup.execute(() -> {
+            for (var target : targets) while (target.store.reclaimPage()) { /* Drain bounded pages. */ }
+        });
+    }
+
+    private PdkJoinWriter.Peers peers(String operation) {
+        return new PdkJoinWriter.Peers() {
+            @Override public void record(Map<String, Object> peer, boolean verify) {
+                byte[] bytes = countedImage(canonical(matches.peerImage(peer)));
+                store.peer(operation, digest(bytes), bytes, verify);
+            }
+
+            private MongoJoinResultStore.Peer lastMatch;
+
+            @Override public boolean recordConfirmed(java.util.function.Predicate<Map<String, Object>> matches,
+                    boolean verify) {
+                if (lastMatch != null && recordIfMatching(lastMatch, matches, verify)) return true;
+                String after = null;
+                while (true) {
+                    var page = store.countedImages(operation, after);
+                    if (page.isEmpty()) return false;
+                    for (var candidate : page) {
+                        if (recordIfMatching(candidate, matches, verify)) return true;
+                    }
+                    after = page.getLast().identity();
+                }
+            }
+
+            private boolean recordIfMatching(MongoJoinResultStore.Peer candidate,
+                    java.util.function.Predicate<Map<String, Object>> matches, boolean verify) {
+                var bytes = candidate.before();
+                if (!matches.test(JoinStateEncoding.decodeRow(bytes))) return false;
+                if (!candidate.identity().equals(digest(bytes))) throw refused();
+                store.peer(operation, candidate.identity(), bytes, verify);
+                lastMatch = candidate;
+                return true;
+            }
+
+            @Override public void validate() { store.validatePeers(operation); }
+
+            @Override public PdkJoinWriter.Peer next(String after) {
+                return store.nextPeer(operation, after).map(peer -> new PdkJoinWriter.Peer(peer.identity(),
+                        JoinStateEncoding.decodeRow(peer.before()), peer.count())).orElse(null);
+            }
+        };
+    }
+
+    // Decimal equality ignores scale both in SQL and in the target readback comparison.
+    static Map<String, Object> canonical(Map<String, Object> row) {
+        var result = new LinkedHashMap<String, Object>();
+        row.forEach((field, value) -> result.put(field, value instanceof java.math.BigDecimal decimal
+                ? decimal.stripTrailingZeros() : value));
+        return result;
+    }
+
+    private static String digest(byte[] value) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value));
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    @Override public void close() {
+        RuntimeException failure = null;
+        for (var history : histories) {
+            try { history.close(); }
+            catch (RuntimeException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
+        }
+        for (var target : targets) {
+            try { target.writer.close(); }
+            catch (RuntimeException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
+        }
+        if (failure != null) throw failure;
+    }
+
+    private TapstateException refused() {
+        return new TapstateException(IoError.JOIN_TARGET_UNPROVEN, Map.of("pipeline", pipeline), null);
+    }
+}

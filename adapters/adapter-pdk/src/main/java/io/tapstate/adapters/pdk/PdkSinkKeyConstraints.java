@@ -191,6 +191,17 @@ final class PdkSinkKeyConstraints {
         return TargetKeyConstraints.unknown();
     }
 
+    /** A complete empty unique-index set is valid evidence for a counted destination. */
+    static TargetKeyConstraints joinConstraints(PdkConnector connector, TargetTable target,
+            MongoCatalogFallback fallback) throws Throwable {
+        connector.requireActive();
+        if (!PdkIdentityIndexes.supports(connector.connectorId()))
+            return inspect(connector, target, new java.util.HashMap<>(), fallback);
+        var catalog = PdkIdentityIndexes.read(connector, target.name(), true);
+        if (catalog.opaqueUniqueConstraints()) return TargetKeyConstraints.unknown();
+        return new TargetKeyConstraints(catalog.keys(), true, false, Map.of(), true);
+    }
+
     static TargetKeyConstraints relational(PdkIdentityIndexes.Evidence evidence, TargetTable target) {
         List<String> selected = target.matchFields();
         if (evidence == null || evidence.keys().isEmpty() || selected == null) {

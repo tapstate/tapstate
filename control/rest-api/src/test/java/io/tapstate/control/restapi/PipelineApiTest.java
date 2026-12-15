@@ -1666,6 +1666,20 @@ class PipelineApiTest {
         assertThat(forbidden.params()).containsEntry("op", "pipeline.layout.update").containsEntry("required", "write");
     }
 
+    @Test
+    void joinTargetManagementRequiresPipelineWritePermission() {
+        for (var verb : List.of("request-join-target", "submit-join-receipt")) {
+            ApiError denied = client().post().uri("/api/pipelines/pl1:" + verb)
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + machineToken(Scope.READ))
+                    .contentType(MediaType.APPLICATION_JSON).body(Map.of())
+                    .exchange((request, response) -> {
+                        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+                        return response.bodyTo(ApiError.class);
+                    });
+            assertThat(denied.params()).containsEntry("op", "pipeline." + verb).containsEntry("required", "write");
+        }
+    }
+
     // ---- the endpoint table is a derivation of the registry: the pipeline verbs project onto /api ----
 
     @Test
@@ -1704,6 +1718,7 @@ class PipelineApiTest {
                 .containsExactlyInAnyOrder(
                         "pipeline.list", "pipeline.catalog", "pipeline.get", "pipeline.layout.get", "pipeline.layout.update", "pipeline.create",
                         "pipeline.update", "pipeline.delete", "pipeline.id-availability",
+                        "pipeline.request-join-target", "pipeline.submit-join-receipt",
                         "pipeline.preview",
                         "pipeline.start", "pipeline.start-checks", "pipeline.stop", "pipeline.pause",
                         "pipeline.resume",

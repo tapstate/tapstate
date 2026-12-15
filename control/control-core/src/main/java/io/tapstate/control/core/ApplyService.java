@@ -433,7 +433,9 @@ public final class ApplyService {
         var observedModels = publication == null ? new LinkedHashMap<String, Optional<DiscoveredSourceModel>>() : publication.models();
         Map<String, List<DiscoveredTable>> discovered = discoveredTables(validationResources, observedModels);
         RowExpressionTypeRules.validate(validationResources, discovered);
-        WriteKeyRules.validate(validationResources, discovered);
+        WriteKeyRules.validate(validationResources, discovered, (pipeline, definitions) ->
+                derivation.writesJoinOutput(pipeline, new SchemaDerivation.PublishedInputs(
+                        definitions, observedModels, managedSource)));
         // Judged over the submitted resources and resolved against the whole candidate workspace.
         // The two differ on both sides here: the typed path's validation set is a reference closure
         // that reaches stored referrers, which must not be refused for an edit they were pulled into,

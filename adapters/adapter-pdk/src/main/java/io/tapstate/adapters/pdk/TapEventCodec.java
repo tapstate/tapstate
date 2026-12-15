@@ -155,7 +155,7 @@ public final class TapEventCodec {
      * carrier retains the exact value kind and type description needed by the target's reverse
      * conversion; integer widths are normalized without routing exact numbers through doubles.
      */
-    private static Map<String, Object> row(
+    static Map<String, Object> row(
             Map<String, Object> row, PdkValueConversions conversions, PdkRowSchema schema) {
         SchemaNames names = SchemaNames.read(conversions.codecs(), schema.declared(), row, null);
         return conversions.read(row, schema, names::of, TapEventCodec::portable).orElse(null);
@@ -475,7 +475,7 @@ public final class TapEventCodec {
      * narrowed to a double, and the known MongoDB timestamp result whose seconds were interpreted as
      * milliseconds.
      */
-    private static Object portable(Object source, Object value) {
+    static Object portable(Object source, Object value) {
         var exactDecimal = PdkBsonDecimal.fromNarrowed(source, value);
         if (exactDecimal != null) return exactDecimal;
         if (BSON_TIMESTAMP.equals(source.getClass().getName()) && value instanceof DateTime timestamp) {
@@ -534,7 +534,7 @@ public final class TapEventCodec {
      * A fresh mutable copy PDK can write through in place, or {@code null} when the map is absent, with
      * every carried value put back the way the target wants it.
      */
-    private static Map<String, Object> mutable(Map<String, Object> map, PdkValueConversions conversions,
+    static Map<String, Object> mutable(Map<String, Object> map, PdkValueConversions conversions,
             Map<String, TapField> targetFields) {
         return conversions.write(map, targetFields, carrier -> restored(carrier, conversions.codecs())).orElse(null);
     }

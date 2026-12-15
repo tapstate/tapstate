@@ -316,6 +316,9 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     }
 
     private static SrsReplicaRows.Evidence evidence(io.tapstate.runtime.srs.SrsItem event, long generation, long sequence) {
+        if (event.rowDelta() != null && event.rowDelta().completeImages()) {
+            return SrsReplicaRows.Evidence.complete(generation, sequence);
+        }
         // An insert has a complete new row. The generic CDC envelope alone proves neither an
         // event-specific update image nor that a chosen business key is immutable.
         return new SrsReplicaRows.Evidence(generation, sequence, SrsReplicaRows.Image.UNKNOWN,
@@ -330,7 +333,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         return escape;
     }
 
-    private static NativeSrsReplicaTable.PhysicalTarget target(SourceTable table, SrsReplicaSettingsStore.RowKey key, String name) {
+    static NativeSrsReplicaTable.PhysicalTarget target(SourceTable table, SrsReplicaSettingsStore.RowKey key, String name) {
         var rows = new SrsReplicaRows(name, key.fields(), "_id", replicaSourceIdField(table));
         var fields = new ArrayList<TargetField>();
         if (!key.fields().equals(List.of("_id"))) fields.add(new TargetField("_id", null, true));

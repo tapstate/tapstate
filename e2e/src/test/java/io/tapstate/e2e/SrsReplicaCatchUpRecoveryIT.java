@@ -29,6 +29,119 @@ class SrsReplicaCatchUpRecoveryIT {
     private static final Duration WAIT = Duration.ofSeconds(90);
 
     @Test
+    void completeUpdatesCatchUpEvenWhenTheScanNeverSawTheDeletedRow() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mysql", "mongodb");
+        try (var f = new SrsLogJobRecoveryIT.Fixture(); var process = f.debuggableProcess()) {
+            var control = new ControlPlane(process.baseUrl());
+            var source = prepareOrders(f, control);
+            var chain = Await.answered("the source checkpoint covering both tables", WAIT, () ->
+                    f.documents.miningChainIds().stream().filter(id -> {
+                        var current = f.documents.chain(id);
+                        return current.get("checkpoint") != null && current.getList("servingTables", String.class)
+                                .containsAll(List.of("orders", "customers"));
+                    }).findFirst());
+            String capture = f.documents.chain(chain).getString("captureId");
+            enable(control, "orders", capture);
+            Await.until("the first replica to finish its scan", WAIT,
+                    () -> "READY".equals(control.srsDetails(SOURCE, suffix("orders", capture)).get("state")),
+                    () -> control.srsDetails(SOURCE, suffix("orders", capture)).toString());
+            var vm = process.attachDebugger();
+            var point = arm(vm, "scan", null);
+            enable(control, "customers", capture);
+            var held = await(vm, point, System.nanoTime() + WAIT.toNanos()).events();
+            try {
+                point.disable();
+                var starting = replicaControl(f, "customers");
+                assertThat(starting.get("replayAnchor", Document.class).getLong("sequence")).isEqualTo(-1L);
+                AStoppedPipelineLetsGoOfItsJoinStateIT.execute(source, "UPDATE customers SET name='changed' WHERE id=8");
+                AStoppedPipelineLetsGoOfItsJoinStateIT.execute(source, "DELETE FROM customers WHERE id=8");
+                Await.until("both log entries committed before opening the scan", WAIT,
+                        () -> SrsLogJobRecoveryIT.frontier(f.checkpoint(chain), "customers") == 1,
+                        () -> f.checkpoint(chain).toJson());
+                assertThat(f.events.find(new Document("_id.ring", SrsRingbuffer.ringName(chain, "customers")))
+                        .sort(new Document("_id.seq", 1)).map(row -> row.getString("op")).into(new ArrayList<>()))
+                        .containsExactly("u", "d");
+            } finally {
+                held.resume();
+            }
+            Await.until("standalone replica through the deletion", WAIT, () -> {
+                var current = replicaControl(f, "customers");
+                var status = control.srsDetails(SOURCE, suffix("customers", capture));
+                assertThat(status.get("state")).as("replica status %s", status).isNotEqualTo("FAILED");
+                return "READY".equals(current.getString("phase")) && current.getLong("acknowledgedThrough") == 1;
+            }, () -> replicaControl(f, "customers").toJson());
+            var end = replicaControl(f, "customers");
+            assertThat(end.getLong("catchUpThrough")).isEqualTo(1);
+            assertThat(f.cache.getCollection(end.getString("collection")).find().into(new ArrayList<>()))
+                    .singleElement().satisfies(row -> assertThat(row).containsEntry("name", "original"));
+        }
+    }
+
+    @Test
+    void nestConsumesCompleteLogImagesWithoutRequestingSparsePreImages() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mysql", "mongodb");
+        try (var f = new SrsLogJobRecoveryIT.Fixture(); var process = f.debuggableProcess()) {
+            var control = new ControlPlane(process.baseUrl());
+            var source = prepareOrders(f, control);
+            f.workspace.put("pipeline.tap.yml", """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: nest_orders
+                    source: [{ id: %s, srs: true }]
+                    settings: { read_mode: snapshot_and_cdc }
+                    transforms:
+                      - id: order_doc
+                        type: nest
+                        from: { o: orders, c: customers }
+                        root:
+                          from: o
+                          key: [id]
+                          embed:
+                            - { from: c, on: { id: customer_id }, as: object, path: customer }
+                    serve:
+                      from: order_doc
+                      sync: [{ id: out, source: join_output }]
+                    """.formatted(SOURCE));
+            control.apply(f.workspace);
+            control.lifecycle("nest_orders", LifecycleVerb.START);
+            var orders = f.target.getCollection("orders");
+            Await.until("initial customer embedded", WAIT,
+                    () -> orders.countDocuments(new Document("customer.name", "original")) == 1
+                            && control.snapshotTables("nest_orders").values().stream().allMatch(t -> t.landed()),
+                    () -> control.failure("nest_orders") + " " + orders.find().first());
+            String chain = f.documents.miningChainIds().iterator().next();
+            String consumer = io.tapstate.spi.store.SrsConsumerId.of("nest_orders", SOURCE).value();
+            AStoppedPipelineLetsGoOfItsJoinStateIT.execute(source, "UPDATE customers SET name='changed' WHERE id=7");
+            Await.until("the NEST output and durable consumer position", WAIT, () -> {
+                assertThat(control.failure("nest_orders")).isEmpty();
+                return f.documents.consumerReadSeq(chain, consumer, "customers") == 0
+                        && orders.countDocuments(new Document("customer.name", "changed")) == 1;
+            }, () -> control.failure("nest_orders") + " " + orders.find().first());
+            assertThat(orders.countDocuments()).isOne();
+        }
+    }
+
+    private static Map<String, Object> prepareOrders(SrsLogJobRecoveryIT.Fixture f, ControlPlane control) throws Exception {
+        var source = SharedMySql.settings(f.name);
+        try (var connection = SharedMySql.connect(source); var sql = connection.createStatement()) {
+            sql.execute("CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT)");
+            sql.execute("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(64))");
+            sql.execute("INSERT INTO orders VALUES (101,7)");
+            sql.execute("INSERT INTO customers VALUES (7,'original'),(8,'removed')");
+        }
+        f.storage.loginAndAwaitBusiness(control);
+        control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
+        control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+        f.workspace.put("source.tap.yml", AStoppedPipelineLetsGoOfItsJoinStateIT.sourceYaml(source).replace("shop_db", SOURCE));
+        f.workspace.put("target.tap.yml", AStoppedPipelineLetsGoOfItsJoinStateIT.targetYaml(f.outputUri, f.target.getName()));
+        control.apply(f.workspace);
+        control.discoverSchema(SOURCE, "mysql", source);
+        return source;
+    }
+
+    @Test
     void replicaResumesAfterConfirmedCatchUpWithoutReopeningTheScan() throws Exception {
         DockerGate.require();
         RealConnectorGate.require("mongodb");

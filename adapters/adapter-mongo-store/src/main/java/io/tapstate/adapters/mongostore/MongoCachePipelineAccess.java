@@ -31,6 +31,11 @@ final class MongoCachePipelineAccess {
     private static final String CLAIM_SCOPE_UNREADABLE = "pipeline-claim-scope";
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder()
             .readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
+    boolean sameWriter(MongoCachePipelineAccess peer) {
+        return client == peer.client && database.getName().equals(peer.database.getName())
+                && original != null && original.equals(peer.original);
+    }
+
     final MongoDatabase database;
     final PipelineIntentScope scope;
     private final MongoClient client;
@@ -450,7 +455,9 @@ final class MongoCachePipelineAccess {
                 && database.getName().equals(target.getName()) && MongoBindingReadFacts.supported(client);
         Function<ClientSession, T> write = session -> {
             if (unpreparedModels) {
-                if (table != SystemCollections.CACHE_DERIVED_SCHEMAS || !database.getName().equals(target.getName())) throw fenced();
+                if ((table != SystemCollections.CACHE_DERIVED_SCHEMAS
+                        && (table != SystemCollections.CACHE_JOIN_TARGET_OWNERS || authoringModels == null))
+                        || !database.getName().equals(target.getName())) throw fenced();
                 requireUnpreparedModels(session);
                 if (mutation) {
                     if (originalNode == null) throw fenced();

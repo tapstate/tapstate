@@ -123,7 +123,7 @@ class LeaseValidationFencingIT {
             var store = f.writer(); store.saveAll(f.at.mapName(), keys("a", 10));
             long revision = SystemCollections.CACHE_OPERATOR_CLEANUP.on(f.database).find().first().getLong("revision");
             var sibling = new OperatorPlacement(SCOPE, f.database.getName(), OperatorPlacement.Resource.JOIN_FACTS, "step", "root", "sibling");
-            f.domain.operatorState(sibling, WorkloadClaimFence.from(f.claim), ACTIVE).save(sibling.mapName(), "s", new byte[]{1});
+            f.domain.operatorState(sibling, WorkloadClaimFence.from(f.claim), ACTIVE).save(sibling.mapName(), "s", MongoJoinStateFixture.fact(1));
             assertThat(SystemCollections.CACHE_OPERATOR_CLEANUP.on(f.database).find().first().getLong("revision")).isGreaterThan(revision);
             store.saveAll(f.at.mapName(), keys("b", GROUP));
             assertThat(f.stored()).isEqualTo(10 + GROUP);

@@ -997,14 +997,14 @@ class PipelineFirstStatePreparerIT {
                     registry.install(originals);
                     for (var binding : originals) {
                         var map = member.<Object, Object>getMap(binding.mapName());
-                        map.set("key", operatorState(binding, "generation-one")); map.evict("key");
-                        assertThat(stateValue(map.get("key"))).isEqualTo("generation-one");
+                        map.set("key", operatorValue(binding, 1)); map.evict("key");
+                        assertThat(stateValue(map.get("key"))).isEqualTo(stateValue(operatorValue(binding, 1)));
                     }
                     var pending = new ArrayList<java.util.concurrent.Future<?>>();
                     try {
                         for (var binding : originals) {
                             for (var action : List.<java.util.function.Consumer<com.hazelcast.map.MapStore<Object, Object>>>of(
-                                    callbacks -> callbacks.store("key", operatorState(binding, "late")), callbacks -> callbacks.storeAll(Map.of("key", operatorState(binding, "late"))),
+                                    callbacks -> callbacks.store("key", operatorValue(binding, 3)), callbacks -> callbacks.storeAll(Map.of("key", operatorValue(binding, 3))),
                                     callbacks -> callbacks.delete("key"), callbacks -> callbacks.deleteAll(List.of("key")))) {
                                 // Independent loaders let every callback cross the original guard. Calls on one
                                 // Nest loader intentionally queue behind its in-flight backend write.
@@ -1047,7 +1047,7 @@ class PipelineFirstStatePreparerIT {
                         successors.forEach(binding -> member.getConfig().addMapConfig(scopedMapConfiguration(binding))); registry.install(successors);
                         for (var binding : successors) {
                             assertThat(originals).noneMatch(old -> old.mapName().equals(binding.mapName()));
-                            var map = member.<Object, Object>getMap(binding.mapName()); assertThat(map.get("key")).isNull(); map.set("key", operatorState(binding, "generation-two"));
+                            var map = member.<Object, Object>getMap(binding.mapName()); assertThat(map.get("key")).isNull(); map.set("key", operatorValue(binding, 2));
                         }
                         var successorState = f.state(); var successorClaim = f.claim();
                         release.countDown();
@@ -1056,7 +1056,7 @@ class PipelineFirstStatePreparerIT {
                         assertThat(registry.originals(scope)).containsExactlyInAnyOrderElementsOf(successors);
                         for (var binding : successors) {
                             var map = member.<Object, Object>getMap(binding.mapName()); assertThat(map.localKeySet()).contains("key");
-                            assertThat(stateValue(map.get("key"))).isEqualTo("generation-two"); map.evict("key"); assertThat(stateValue(map.get("key"))).isEqualTo("generation-two");
+                            assertThat(stateValue(map.get("key"))).isEqualTo(stateValue(operatorValue(binding, 2))); map.evict("key"); assertThat(stateValue(map.get("key"))).isEqualTo(stateValue(operatorValue(binding, 2)));
                         }
                         for (String table : List.of("nest_state", "join_facts", "join_dimensions", "join_indexes", "join_writers"))
                             assertThat(f.cacheDatabase.getCollection(table).countDocuments()).as(table).isOne();
@@ -1066,6 +1066,15 @@ class PipelineFirstStatePreparerIT {
                 }
             } finally { release.countDown(); member.shutdown(); }
         });
+    }
+
+    private static Object operatorValue(io.tapstate.runtime.engine.OperatorMapBinding binding, int version) {
+        return switch (binding.placement().resource()) {
+            case NEST_STATE -> rootState("generation-" + version);
+            case JOIN_INDEXES -> new io.tapstate.runtime.engine.join.ReverseBucket(List.of("key"), version);
+            case JOIN_WRITERS -> (long) version;
+            default -> Map.of("id", version);
+        };
     }
 
     private static com.hazelcast.config.MapConfig scopedMapConfiguration(io.tapstate.runtime.engine.OperatorMapBinding binding) {
@@ -1523,11 +1532,6 @@ class PipelineFirstStatePreparerIT {
         var tables = Map.of("customer",new io.tapstate.runtime.engine.nest.NestTable("customers",List.of("customer_id")),
                 "policy",new io.tapstate.runtime.engine.nest.NestTable("policies",List.of("policy_id")),"claim",new io.tapstate.runtime.engine.nest.NestTable("claims",List.of("claim_id")));
         return io.tapstate.runtime.engine.nest.NestTopology.compile("flow","step",tree,tables::get);
-    }
-
-    private static Object operatorState(io.tapstate.runtime.engine.OperatorMapBinding binding, String value) {
-        return binding.placement().resource() == io.tapstate.spi.store.OperatorPlacement.Resource.NEST_STATE
-                ? rootState(value) : value;
     }
 
     private static io.tapstate.runtime.engine.nest.RootAssembly rootState(String value) {

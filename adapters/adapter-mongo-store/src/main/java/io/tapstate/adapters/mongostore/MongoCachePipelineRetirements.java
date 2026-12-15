@@ -20,6 +20,13 @@ final class MongoCachePipelineRetirements implements PipelineCacheRetirements {
     private static final TransactionOptions TRANSACTION=TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
     private final MongoClient client;private final MongoDatabase database;private final CacheBusinessScope business;private final Runnable active;
     MongoCachePipelineRetirements(MongoClient client,MongoDatabase database,CacheBusinessScope business,Runnable active) {
+        this(client, database, business, active, null);
+    }
+    private final java.util.function.Function<String, java.security.PublicKey> joinTrust;
+
+    MongoCachePipelineRetirements(MongoClient client, MongoDatabase database, CacheBusinessScope business,
+            Runnable active, java.util.function.Function<String, java.security.PublicKey> joinTrust) {
+        this.joinTrust = joinTrust;
         this.client=Objects.requireNonNull(client);this.database=Objects.requireNonNull(database);this.business=Objects.requireNonNull(business);this.active=Objects.requireNonNull(active);
     }
     @Override public PipelineRetirementReceipt retire(PipelineRetirementPreparation original,WorkloadClaimFence currentNode) {
@@ -60,6 +67,7 @@ final class MongoCachePipelineRetirements implements PipelineCacheRetirements {
             MongoPipelineSourcePreparations.retained(session,database,scope);
             var retiredClaim=new WorkloadClaimFence(claim.key(),currentNode.owner(),claim.claimGeneration()+1,claim.executionGeneration(),claim.topologyRevision());
             long epoch=state.getLong("epoch")+1,write=state.getLong("runtimeWriteFence")+1;
+            MongoJoinResultStore.retirement(session, database, scope, joinTrust, true);
             String hash=MongoOperatorInventory.retireDeletion(session,database,original,retiredClaim,epoch,write);
             var retired=new PipelineRetiredState(scope,original.request().operationId(),retiredClaim,epoch,write,original.previousPreparation().preparationId(),hash);
             var expected=WorkloadClaimDocuments.live(request.claim());expected.remove("$expr");

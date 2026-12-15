@@ -31,7 +31,7 @@ record PipelineCaptureBindings(ExecutionFence original,Map<String,LoggedSource> 
         this(original,logged,Map.of(),Map.of(),freshFullLoad);
     }
     record LoggedSource(SrsConsumerRun run,long snapshotEpoch,Map<String,Long> recoveryAfter,
-            String canonicalChainId, String captureId) {
+            String canonicalChainId, String captureId) implements java.io.Serializable {
         LoggedSource(SrsConsumerRun run,long snapshotEpoch,Map<String,Long> recoveryAfter,String canonicalChainId) {
             this(run,snapshotEpoch,recoveryAfter,canonicalChainId,
                     io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(run.miningChainId()));

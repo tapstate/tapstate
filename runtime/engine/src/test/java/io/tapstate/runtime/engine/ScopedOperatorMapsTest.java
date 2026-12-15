@@ -30,7 +30,7 @@ class ScopedOperatorMapsTest {
         return new OperatorPlacement(scope,"cache",kind,"step","root","state");
     }
     private static Object value(OperatorMapBinding binding, String text) {
-        return binding.placement().resource() == OperatorPlacement.Resource.NEST_STATE ? Map.of("value", text) : text;
+        return binding.placement().resource() == OperatorPlacement.Resource.NEST_STATE ? Map.of("value", text) : Map.of("id", text);
     }
     private static OperatorMapBinding binding(OperatorPlacement placement,int attempt) { return new OperatorMapBinding(placement,"attempt-"+attempt,String.format("%064x",attempt)); }
     private static Object key(OperatorPlacement.Resource kind) { return kind == OperatorPlacement.Resource.NEST_STATE ? List.of("key") : "key"; }

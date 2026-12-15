@@ -50,6 +50,42 @@ import org.junit.jupiter.params.provider.CsvSource;
 class JoinOutputTargetTest {
 
     @Test
+    void replicaKeysFollowCardinalityAndSavedSelectionsOnTheFinalTable() {
+        String many = DIMENSION_KEY_PUBLISHED_PIPELINE.replace("LEFT JOIN", "JOIN");
+        assertThat(replicaTarget(many).writeKey()).containsExactly("order_id", "customer_id");
+        assertThat(replicaTarget(many.replace("c.cust_ref", "c.id")).writeKey()).containsExactly("order_id");
+        assertThat(replicaTarget(DIMENSION_KEY_PUBLISHED_PIPELINE).writeKey()).isEmpty();
+        assertThat(replicaTarget(JOIN_PIPELINE.replace("c.cust_ref", "c.id OR o.id = c.id")).writeKey()).isEmpty();
+        assertThat(replicaTarget(JOIN_PIPELINE).writeKey()).isEmpty();
+        assertThat(replicaTarget(many.replace("source: orders_dest }",
+                "source: orders_dest, match_fields: [order_id, customer_id] }")).writeKey())
+                .containsExactly("order_id", "customer_id");
+        String manual = many.replace("source: orders_dest }",
+                "source: orders_dest, match_fields: [customer_name], match_fields_by_table: { orders: [customer_id, order_id] } }");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            var table = replicaTarget(manual);
+            assertThat(table.writeKey()).containsExactly("customer_id", "order_id");
+            assertThat(table.matchOriginHash()).isNotBlank();
+        }
+    }
+
+    private static TargetTable replicaTarget(String yaml) {
+        var store = validated(ORDERS_SRC, CUSTOMERS_SRC, TARGET, yaml);
+        discovered(store, "orders_src", "orders", List.of("id"),
+                new SourceField("id", "bigint", TapstateType.INT64),
+                new SourceField("customer_ref", "bigint", TapstateType.INT64));
+        discovered(store, "customers_src", "customers", List.of("id"),
+                new SourceField("id", "bigint", TapstateType.INT64),
+                new SourceField("cust_ref", "bigint", TapstateType.INT64),
+                new SourceField("name", "varchar", TapstateType.STRING));
+        var dag = new StoreBackedDagSource(store, capturing(new LinkedHashMap<>()));
+        var targets = new ArrayList<TargetTable>();
+        dag.replicaWriteTargets((io.tapstate.core.model.PipelineResource) new DslParser().parse(yaml),
+                (coordinate, stream, table) -> targets.add(table));
+        return targets.getFirst();
+    }
+
+    @Test
     void temporaryDiscoveryReadFailuresReachTheWorkerRetryLoop() {
         var store = new InMemoryStorePort();
         var parser = new DslParser();

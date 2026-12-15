@@ -903,8 +903,10 @@ public final class MongoSrsLogStore implements SrsLogStore {
         }
         if (record.rowDelta() != null) {
             var delta = record.rowDelta();
-            document.append("rowDelta", new Document("key", delta.stableKey())
-                    .append("set", delta.assignments()).append("unset", delta.removals()));
+            var evidence = new Document("key", delta.stableKey())
+                    .append("set", delta.assignments()).append("unset", delta.removals());
+            if (delta.completeImages()) evidence.append("completeImages", true);
+            document.append("rowDelta", evidence);
         }
         return document;
     }
@@ -929,7 +931,8 @@ public final class MongoSrsLogStore implements SrsLogStore {
 
     private static RowDelta readRowDelta(Document document) {
         return document == null ? null : new RowDelta(document.getString("key"),
-                document.getList("set", String.class), document.getList("unset", String.class));
+                document.getList("set", String.class), document.getList("unset", String.class),
+                document.getBoolean("completeImages", false));
     }
 
     private static Map<String, Object> rowImage(Document document, String field) {

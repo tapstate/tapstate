@@ -22,6 +22,21 @@ class SrsReplicaRowsTest {
     private static final long GENERATION = 3;
     private static final long SEQUENCE = 18;
 
+    @Test void aStableSourceKeyCanDifferFromThePhysicalReplicaIdentity() {
+        var rows = new SrsReplicaRows(TARGET, List.of("id"), ID, PRESERVED);
+        var original = Map.<String, Object>of("id", 2, "name", "bo");
+        var predecessor = rows.snapshot(Envelope.read(1, "customers", original, null)).after();
+        var delta = new io.tapstate.core.event.RowDelta("id", List.of("name"), List.of());
+        var event = Envelope.update(2, "customers", original, Map.of("id", 2, "name", "bea"), null);
+        assertThat(rows.acceptsSelectedDelta(event, delta)).isTrue();
+        var keys = rows.selectedDeltaKeys(event, delta);
+        var writes = rows.replaySelectedDelta(event, delta, keys, predecessor, true, GENERATION, SEQUENCE);
+        assertThat(writes).singleElement().satisfies(write ->
+                assertThat(rows.restore(write.after())).containsEntry("name", "bea").containsEntry("id", 2));
+        assertThatThrownBy(() -> rows.replaySelectedDelta(event, delta, keys, null, false, GENERATION, SEQUENCE))
+                .isInstanceOf(SrsReplicaRows.Failure.class);
+    }
+
     @Test
     void lookupOfTheEscapedSourceIdentityUsesItsPhysicalField() {
         SrsReplicaRows rows = new SrsReplicaRows(TARGET, List.of("order"), ID, PRESERVED);

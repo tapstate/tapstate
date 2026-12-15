@@ -347,7 +347,8 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
                     if (ringTail.nest() != null && delta != null) {
                         pending.add(SrsProjection.nestUpdate(row, delta, ringTail.nest()));
                     } else {
-                        pending.add(copyDeltaAllowed && delta != null && !delta.removals().isEmpty()
+                        pending.add(delta != null && (copyDeltaAllowed && !delta.removals().isEmpty()
+                                || changeGuard != null && changeGuard.needsUpdateEvidence())
                                 ? row.withRowDelta(delta) : row);
                     }
                     read = order;

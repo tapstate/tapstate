@@ -35,7 +35,9 @@ class SrsItemTest {
         var evidence = new RowDelta("_id", List.of("value"), List.of("retired"));
         var update = new SrsItem(null, Op.UPDATE, 2, before, after, 0, null, 0, evidence);
         var last = new SrsItem(POS, Op.DELETE, 3, after, null, 1, null, 2);
-        var items = List.of(insert, insert, update, last);
+        var complete = new SrsItem(POS, Op.UPDATE, 2, Map.of("_id", 7, "value", 5), after, 0, null, 2,
+                new RowDelta("_id", List.of("value"), List.of(), true));
+        var items = List.of(insert, insert, update, complete, last);
 
         var out = service.createObjectDataOutput();
         for (var item : items) {
@@ -47,6 +49,16 @@ class SrsItemTest {
             assertThat(decoded).isEqualTo(item);
         }
         assertThat(in.position()).isEqualTo(out.position());
+    }
+
+    @Test
+    void aCompleteUpdateMustStillHaveTheAttestedImages() {
+        var delta = new RowDelta("id", List.of("qty"), List.of(), true);
+        var before = Map.<String, Object>of("id", 7, "qty", 9);
+        for (var after : List.<Map<String, Object>>of(Map.of("id", 7), Map.of("id", 8, "qty", 5))) {
+            assertThatThrownBy(() -> new SrsItem(POS, Op.UPDATE, 1, before, after, 0, null, 2, delta))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
     }
 
     @Test

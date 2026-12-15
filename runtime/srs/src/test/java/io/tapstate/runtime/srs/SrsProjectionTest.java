@@ -38,6 +38,15 @@ class SrsProjectionTest {
     }
 
     @Test
+    void nestAcceptsOnlyAttestedFullImagesWithoutAPreImageSetting() {
+        var row = Envelope.update(1, "items", Map.of("id", 7, "qty", 9), Map.of("id", 7, "qty", 2), null)
+                .withOrder(new SourceOrder(1, 5));
+        var input = new SrsSourceProcessor.NestInput("source", "items", false);
+        var complete = new io.tapstate.core.event.RowDelta("id", java.util.List.of("qty"), java.util.List.of(), true);
+        assertThat(SrsProjection.nestUpdate(row, complete, input)).isSameAs(row);
+    }
+
+    @Test
     void nestRefusesUnprovenPredecessorsOrMissingAssignmentsBeforeAdmission() {
         var row = Envelope.update(1, "items", Map.of("id", 7, "qty", 9), Map.of("id", 7, "qty", 2), null)
                 .withOrder(new SourceOrder(1, 5));

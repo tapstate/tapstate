@@ -19,6 +19,7 @@ import io.tapstate.spi.store.SrsReplicaControl;
 import io.tapstate.spi.store.SrsReplicaControlStore;
 import io.tapstate.spi.store.SrsReplicaId;
 import io.tapstate.spi.store.SrsReplicaLookup;
+import io.tapstate.spi.store.SrsReplicaScan;
 import io.tapstate.spi.store.SrsTableCheckpoint;
 import org.bson.Document;
 import org.bson.RawBsonDocument;
@@ -29,11 +30,12 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
 /** The mapping and write authority compete on the same original table record. */
-final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsReplicaLookup.Bounded {
+final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsReplicaLookup.Bounded, SrsReplicaScan {
     private static final String ID = "_id";
     private static final String COLLECTION = "collection";
     private static final String REVISION = "revision";
@@ -148,6 +150,99 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
             if (empty.test(rows) && !MongoStructureInspection.replicaNamespaceExists(table)) return Optional.empty();
             return Optional.of(rows);
         }));
+    }
+
+    private static Document keys(Index index) {
+        var keys = new Document();
+        index.fields().forEach(field -> keys.append(field, 1));
+        return keys.append(ID, 1);
+    }
+
+    @Override public boolean prepare(Index index) {
+        return StoreIo.call(() -> {
+            var table = index.table();
+            var held = load(table.id()).orElse(null);
+            if (!table.readable(held)) return false;
+            var rows = SystemCollections.replicaRowsOn(database, held);
+            if (!MongoStructureInspection.replicaNamespaceExists(rows)) return false;
+            requireActive.run();
+            var keys = keys(index);
+            if (keys.size() > 1) rows.createIndex(keys);
+            return table.readable(load(table.id()).orElse(null));
+        });
+    }
+
+    @Override public boolean snapshot(Set<Index> indexes, Consumer<View> read) {
+        var declared = Set.copyOf(indexes);
+        var tables = declared.stream().map(Index::table).distinct().toList();
+        var ids = tables.stream().map(Table::id).distinct().toList();
+        if (ids.isEmpty()) throw new IllegalArgumentException("missing replica scan tables");
+        for (var id : ids) {
+            if (!scope.equals(id.scope())) throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+        }
+        return StoreIo.call(() -> {
+            requireActive.run();
+            // Do not use withTransaction: an implicit retry could deliver a partial result twice.
+            try (var session = client.startSession()) {
+                session.startTransaction(TRANSACTION);
+                new MongoCacheBusinessIdentity(database, scope).requireReady(session);
+                var held = new java.util.HashMap<SrsReplicaId, SrsReplicaControl>();
+                for (var table : tables) {
+                    var control = held.computeIfAbsent(table.id(), id -> load(session, id));
+                    if (!table.readable(control)) return false;
+                    if (!MongoStructureInspection.replicaNamespaceExists(
+                            SystemCollections.replicaRowsOn(database, control))) return false;
+                }
+                read.accept((index, equality, budget, pages) -> {
+                    if (!declared.contains(index) || !Set.copyOf(index.fields()).equals(equality.keySet())) {
+                        throw new IllegalArgumentException("undeclared replica scan");
+                    }
+                    scan(session, held.get(index.table().id()), index, equality, budget, pages);
+                });
+                session.commitTransaction();
+            }
+            // Later same-generation changes belong to the retained log, never to a second page.
+            var after = loadAll(ids);
+            return tables.stream().allMatch(table -> table.readable(after.get(table.id())));
+        });
+    }
+
+    private void scan(ClientSession session, SrsReplicaControl held, Index index, Map<String, Object> equality,
+            Budget budget, Consumer<Page> pages) {
+        requireActive.run();
+        var filter = new Document();
+        for (String field : index.fields()) {
+            var value = equality.get(field);
+            var test = new Document("$eq", SrsReplicaBson.queryValue(value));
+            if (value == null) test.append("$exists", true);
+            filter.append(field, test);
+        }
+        var rows = SystemCollections.replicaRowsOn(database, held);
+        var codec = database.getCodecRegistry().get(Document.class);
+        // BSON size is unknown until delivery. Permit only one raw lookahead per open cursor.
+        var query = rows.withDocumentClass(org.bson.RawBsonDocument.class).find(session, filter)
+                .hint(keys(index)).sort(new Document(ID, 1)).batchSize(1);
+        var page = new java.util.ArrayList<Map<String, Object>>();
+        long bytes = 0;
+        try (var cursor = query.iterator()) {
+            while (cursor.hasNext()) {
+                var raw = cursor.next();
+                int size = raw.getByteBuffer().remaining();
+                if (size > budget.bytes()) {
+                    throw new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", held.collection()), null);
+                }
+                if (page.size() == budget.rows() || size > budget.bytes() - bytes) {
+                    requireActive.run();
+                    pages.accept(new Page(page, bytes));
+                    page.clear();
+                    bytes = 0;
+                }
+                page.add(SrsReplicaBson.row(raw.decode(codec)));
+                bytes += size;
+            }
+            requireActive.run();
+            if (!page.isEmpty()) pages.accept(new Page(page, bytes));
+        }
     }
 
     @Override

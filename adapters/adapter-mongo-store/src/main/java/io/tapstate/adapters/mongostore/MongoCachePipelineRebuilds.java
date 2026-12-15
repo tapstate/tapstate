@@ -66,6 +66,14 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
     }
     MongoCachePipelineRebuilds(MongoClient client, MongoDatabase database, CacheBusinessScope business, Runnable active, Duration retention,
                               OperatorDatabaseBinding operatorDatabases) {
+        this(client, database, business, active, retention, operatorDatabases, null);
+    }
+    private final java.util.function.Function<String, java.security.PublicKey> joinTrust;
+
+    MongoCachePipelineRebuilds(MongoClient client, MongoDatabase database, CacheBusinessScope business,
+            Runnable active, Duration retention, OperatorDatabaseBinding operatorDatabases,
+            java.util.function.Function<String, java.security.PublicKey> joinTrust) {
+        this.joinTrust = joinTrust;
         this.operatorDatabases=operatorDatabases;
         this.client = Objects.requireNonNull(client, "client"); this.database = Objects.requireNonNull(database, "database");
         this.business = Objects.requireNonNull(business, "business"); this.requireActive = Objects.requireNonNull(active, "requireActive");
@@ -253,6 +261,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         long writeFence = state.getLong(RUNTIME_WRITE_FENCE) + 1;
         var receipt = new Receipt(this, original, ctx.currentNode(), nextClaim, epoch, writeFence);
         new MongoCacheDerivedSchemaStore(stores.access()).retireInTransaction(session, false);
+        MongoJoinResultStore.retirement(session, database, old, joinTrust, true);
         MongoOperatorInventory.retire(session, database, original);
         Document expected = new Document(snapshot.filter()).append(PIPELINE_SCOPE, MongoPipelinePreparationFacts.scope(old))
                 .append(PIPELINE_PREPARATION, snapshot.row().get(PIPELINE_PREPARATION));

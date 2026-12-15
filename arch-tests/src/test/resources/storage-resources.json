@@ -154,6 +154,16 @@
         "Encrypted definitions and keys belong to the same backup; partial or unknown facts remain refused."
       ]
     },
+    "join-state-v2": {
+      "goal": "Resume the original Join epoch without losing a match, reusing a target key or recounting a replayed contribution. A state reset does not erase target rows.",
+      "entry": "Validate scope and versions before startup, takeover and cold reads. Reopen the unfinished fact table at its original handoff, settle inherited effects before normal CDC, then resume each pinned consumer after its durable contiguous position.",
+      "prerequisites": [
+        "Require the original CACHE identity, placement, generation, model and complete control and payload records. Preserve the operator key and distinguish an ordinary miss from missing required state. Recognized legacy Java rows require explicit stopped clear and full rebuild. Unknown versions or malformed state fail closed without deletion.",
+        "For replica reads require the original capture binding, qualified table, key version, replica generation, declared index and applied floor. A changed or incomplete read cannot authorize a negative match. Retain log coverage from each original consumer position.",
+        "Before a current-result write prove target identity, effective saved mode and ordered fields, exclusive write authority and retirement of earlier writes. Reconcile each pending effect, including zero counts and absent facts. Preserve evidence and stop at the last safe position if ownership, coverage or outcome cannot be resolved.",
+        "Reconstruction requires explicit recovery with prior writers isolated, complete source inputs, a compatible prepared target with stale effects removed and a new generation. Never infer authority from missing CACHE data or reset another consumer or the shared replica."
+      ]
+    },
     "runtime-state": {
       "goal": "Continue only from complete original durable state; otherwise require explicitly scoped recovery.",
       "entry": "Original runtime restart, or storage.recovery.plan/confirm for an admitted pending recovery.",
@@ -1634,6 +1644,10 @@
     "config": {
       "atomicDomain": "CONFIG",
       "fencing": "Same CONFIG client/session with resource revision/CAS, original scope and configuration_version where applicable; never a runtime lease mirror."
+    },
+    "join-state-v2": {
+      "atomicDomain": "CACHE",
+      "fencing": "Guard each mutation with original scope, live claim, generation and revision in the same CACHE client/session transaction. Register pending fragments and their inventory before dispatch. Serialize overlapping effects from first target read through commit or proven abort. PDK commits and CONFIG guards are separate. Confirm private state and all target effects before advancing a contiguous checkpoint or CDC ACK. Cleanup verifies durable settlement or handoff and the covered prefix."
     },
     "cache": {
       "atomicDomain": "CACHE",
@@ -3715,14 +3729,14 @@
     {
       "id": "mongo.config.pipeline_key_move_windows",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "pipeline_key_move_windows"
       ],
-      "responsibility": "Hold one unresolved key-move interval per pipeline with the original generation and source bounds. Stores no business images or target commit receipts. Verify the fresh-install capability before the first admission. A legacy installation can read an empty interval without creating the collection, and refuses moves before dispatch. A missing collection on an enabled installation stops recovery.",
+      "responsibility": "Hold one unresolved key-move interval per pipeline with the original generation and source bounds. Stores no business images or target commit receipts. Verify the fresh-install capability before the first admission. A legacy installation can read an empty interval without creating the collection, and refuses moves before dispatch. A missing collection on an enabled installation stops recovery. For a signed single-writer replica Join, a dimension association change with proven unchanged source and replica row identities belongs to the Join event journal. Never bypass an existing interval or an unproven move.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoKeyMoveWindowStore"
       ],
@@ -3733,20 +3747,21 @@
       "consistency": "pipeline-key-move-window",
       "growth": "At most one unresolved document per pipeline; bounds are coalesced per participating source chain, independent of event count. Remove after safe recovery coverage.",
       "evidence": [
+        "e2e/src/test/java/io/tapstate/e2e/AStoppedPipelineLetsGoOfItsJoinStateIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoPipelineIntentStoreIT.java"
       ]
     },
     {
       "id": "mongo.cache.srs_events",
       "resourceVersion": 2,
-      "proposalVersion": 4,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_events"
       ],
-      "responsibility": "Durable ordered shared source events with validated source event time, optional proven update assignments and removals, and table-prefix retention.",
+      "responsibility": "Durable ordered shared source events with validated source event time, optional proven full update images or sparse assignments and removals, and table-prefix retention.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsLogStore"
       ],
@@ -3755,10 +3770,14 @@
       ],
       "recovery": "srs-log-retention",
       "consistency": "srs-log-retention",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing (ring, seq) identity and ts field remain. Hard expiry uses source event time and trims in bounded table-prefix slices. Verified updates may carry two small lists of field names, committed with their original row images. Legacy records have no update evidence. Replay only interprets the lists for the same retained record and valid replica predecessor. Readers lacking this evidence stop before applying that update. No new identity, query, retention field or index.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing (ring, seq) identity and ts field remain. Hard expiry uses source event time and trims in bounded table-prefix slices. Verified updates may carry two small lists of field names, committed with their original row images. The original stable source key can differ from the physical replica identity. An optional completeImages flag on update evidence attests that both images belong to this log event and contain all columns with an unchanged source key. Check that key and the column set before replay. Only these complete images permit replay without a stored predecessor. Unmarked assignments and removals retain the original predecessor requirement. Older records without evidence remain unproved. No new identity, query, retention field or index.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
+        "runtime/srs/src/test/java/io/tapstate/runtime/srs/SrsReplicaRowsTest.java",
+        "runtime/srs/src/test/java/io/tapstate/runtime/srs/SrsItemTest.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSplitSrsLogStoreIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/AStoppedPipelineLetsGoOfItsJoinStateIT.java",
         "e2e/src/test/java/io/tapstate/e2e/SrsReplicaCatchUpRecoveryIT.java"
       ]
     },
@@ -4423,98 +4442,204 @@
     },
     {
       "id": "mongo.cache.join_facts",
-      "resourceVersion": 1,
-      "proposalVersion": 1,
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_facts"
       ],
-      "responsibility": "Join fact mirror.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Fact identity and typed fields for matching, projection, reverse maintenance and replay. Keep writer and batch stamps outside the business row.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
-      "recovery": "runtime-state",
-      "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One live fact per placement and retained fact identity. Project only fields required for recomputation after switching to replica reads.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinDriverTest.java"
       ]
     },
     {
       "id": "mongo.cache.join_dimensions",
-      "resourceVersion": 1,
-      "proposalVersion": 1,
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_dimensions"
       ],
-      "responsibility": "Join dimension mirror.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Private dimension match row with its ordered retained identity and typed values. Retire private rows after the replica cutover by scoped reset, never clear shared rows.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
-      "recovery": "runtime-state",
-      "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One row per private dimension lookup key during the private-read stage. No second complete mirror in replica mode.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinStateMapStoreTest.java"
       ]
     },
     {
       "id": "mongo.cache.join_indexes",
-      "resourceVersion": 1,
-      "proposalVersion": 1,
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_indexes"
       ],
-      "responsibility": "Join lookup indexes.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Reverse bucket keyed by alias, predicate branch, normalized non-null equality tuple and page. Keep ordered fact handles and the head page hint. Recheck the current fact on lookup.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
-      "recovery": "runtime-state",
-      "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One reference per participating fact and matchable branch, including misses. Split on 1000 handles or 1 MiB of encoded page data, whichever comes first.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/ReverseIndexTest.java"
       ]
     },
     {
       "id": "mongo.cache.join_writers",
-      "resourceVersion": 1,
-      "proposalVersion": 1,
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_writers"
       ],
-      "responsibility": "Join writer participation.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Last fully indexed batch number per participating fact writer. Preserve the batch stamp relation across restart. This is not a target receipt or a consumer ACK.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
-      "recovery": "runtime-state",
-      "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One high-water mark per referenced writer in an operator generation. Retain while a fact stamp may need it.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinDriverTest.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.join_results",
+      "resourceVersion": 1,
+      "proposalVersion": 4,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "join_results"
+      ],
+      "responsibility": "Versioned current contributions by scoped fact incarnation, physical target and match identity. Store the resolved retractable key or exact typed projection, multiplicity and revision. Index by target and value for ordered ownership checks and cross-fact totals. Verify actual values after digest lookup. Keep a coverage entry for each current fact even when the Join produced zero rows. Retain the optional original table, capture epoch and insert sequence of a replacement fact on its coverage entry. A prior marker without that position still denotes the pinned snapshot. For a matching live projection, tag one contribution with the operation, observed count and expected cross-fact total. Validate totals before mutation. Remove only the tags on verification or replay. Untagged contributions remain valid. Keep independent bounded preimages for other peers.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "Scales with live fact contributions and old/new revisions under reconciliation. Page reads and replacements by both count and encoded bytes. Reclaim superseded contributions only after confirmed replacement or retraction. At most one fixed-size marker per live peer projection. Independent temporary peer rows share the pipeline replay budget.",
+      "evidence": [
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinDriverTest.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.join_progress",
+      "resourceVersion": 1,
+      "proposalVersion": 5,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "join_progress"
+      ],
+      "responsibility": "Versioned Join settlement frontier per step, generation and snapshot or CDC epoch. Pin per-table capture anchors, target contracts, fragment cursor, pending identities and digests, separate receipts, contiguous prefix and cleanup accounting. Keep one bounded replay input (typed snapshot fact or proven retraction) with the open head until private confirmation so recovery can settle it before rescanning from the original consumer position. After scan completion retain one original in-flight change coordinate and the last fully settled position per input stream. Resume the open change against the retained log before allowing replay from the original consumer. Older completed scans without change positions start at their original anchors. For multiple destinations a single ordered writer stages one traversal, settles the followers before the leading target and advances the shared input only after every destination confirms. The leading target retains the open fact and original event across partial completion. For signed direct replica Joins this event also covers dimension association changes when the pinned source and replica identities are proven unchanged. Recheck key binding and original log position under the new target allocation before settlement.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One control per active epoch plus one position per input and bounded pending descriptors. Cap pending and cleanup debt together at 16384 items or 64 MiB per pipeline generation. Reserve head and cleanup capacity before admitting later work.",
+      "evidence": [
+        "e2e/src/test/java/io/tapstate/e2e/AStoppedPipelineLetsGoOfItsJoinStateIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.join_replay",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "join_replay"
+      ],
+      "responsibility": "Independently addressable versioned write intent per batch or source position, fragment and target effect. Include original writer, fact incarnation, old/new contributions or keys, projection including zero totals, operation revision and receipts. A rescan cannot erase missing facts.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "Charge encoded pending and retired but undeleted fragments against the progress window. Limit each ordinary fragment to 256 items and 1 MiB. Release staging only after both confirmations and durable cursor handoff. Drain retired records in bounded batches.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCachePipelineRebuildsIT.java",
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.join_target_owners",
+      "resourceVersion": 1,
+      "proposalVersion": 4,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "join_target_owners"
+      ],
+      "responsibility": "Exclusive current-result admission receipt keyed by canonical physical destination across tasks and aliases. Bind pipeline generation, step, target proof, writer epoch, outstanding operation and revision. Require independently established destination exclusion and drained earlier writes. Persist a single offline application bound to the previous dispatch, destination and scoped contract before startup. A pending application suspends dispatch. Before first start only the stopped authoring scope and its node fence may persist the application and signature. A prepared scope requires the original pipeline claim. Index pending receipts by scope, step and resolved target contract. Verify the signature against installation trust both on submission and on consumption. Consume the verified receipt and install its writer atomically with the protected progress record. CACHE alone cannot fence external transactions. A separate signed retirement contract binds the prior owner and generation. Explicit clearing must verify all retired destinations with no open effects before releasing their reservations. An admission receipt cannot authorize retirement.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One receipt and at most one expiring pending application per reserved physical target, with one active serialized operation. Retain through stop and recovery. Release only after retirement, settlement and verified writer exit.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java",
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java"
       ]
     },
     {
@@ -4597,14 +4722,14 @@
     {
       "id": "mongo.cache.sink_preparations",
       "resourceVersion": 2,
-      "proposalVersion": 5,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "sink_preparations"
       ],
-      "responsibility": "Original target preparation operation and READY/unknown outcome. The original input binds ordered matchFields when configured. Missing fields select the legacy inferred key. A different selection cannot reuse a READY receipt. Explicit fields bind a v1 SHA-256 digest of ordered source resource, binding, table and column tuples. Missing or changed origin proof cannot reuse a READY receipt. A stopped selection change requires the complete verified original roster, matching model bodies and source preparation, and an atomic change of the READY inputs with the claim roster and private successor windows. Verify an exact committed batch on retry.",
+      "responsibility": "Original target preparation operation and READY/unknown outcome. The original input binds ordered matchFields when configured. Missing fields select the legacy inferred key. A different selection cannot reuse a READY receipt. Explicit fields bind a v1 SHA-256 digest of ordered source resource, binding, table and column tuples. Missing or changed origin proof cannot reuse a READY receipt. A stopped selection change requires the complete verified original roster, matching model bodies and source preparation, and an atomic change of the READY inputs with the claim roster and private successor windows. Verify an exact committed batch on retry. Only a retired predecessor plus a fresh signed allocation and an observed empty prepared table for each current Join target may satisfy replacement without issuing a physical clear. Preserve append history, the original claim and all normal key-move guards.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSinkPreparationStore"
       ],

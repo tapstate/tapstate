@@ -15,7 +15,12 @@ import java.util.concurrent.TimeUnit;
 
 /** Resolves the configuration interlock and source progress on the member owning the CDC reader. */
 record ScopedKeyMoveGuard(ExecutionFence fence, List<String> keys,
-        PipelineKeyMoveWindows.Stream stream) implements SourceChangeGuard.Factory {
+        PipelineKeyMoveWindows.Stream stream, JoinReplicaPreparation.DimensionKey replayKey)
+        implements SourceChangeGuard.Factory {
+    ScopedKeyMoveGuard(ExecutionFence fence, List<String> keys, PipelineKeyMoveWindows.Stream stream) {
+        this(fence, keys, stream, null);
+    }
+
     static final String STORE_KEY = ScopedKeyMoveGuard.class.getName();
 
     ScopedKeyMoveGuard {
@@ -60,12 +65,15 @@ record ScopedKeyMoveGuard(ExecutionFence fence, List<String> keys,
                 throw PipelineKeyMoveWindows.unresolved(fence.pipelineId());
         }
 
+        @Override public boolean needsUpdateEvidence() { return replayKey != null; }
+
         @Override public void beforeBatch(Iterable<Envelope> rows) {
             PipelineKeyMoveWindows.Range changes = null;
             for (var row : rows) {
                 boolean sourceCandidate = mayMove(row, keys);
                 if (preflight == null && sourceCandidate) throw PipelineKeyMoveWindows.unresolved(fence.pipelineId());
-                if (preflight == null || !preflight.prepare(row, sourceCandidate)) continue;
+                if (preflight == null || !preflight.prepare(row,
+                        sourceCandidate && !journaledAssociation(row, keys, replayKey))) continue;
                 var position = row.position();
                 if (position == null || position.order() == null || position.order().seq() < 0)
                     throw PipelineKeyMoveWindows.unresolved(fence.pipelineId());
@@ -106,6 +114,21 @@ record ScopedKeyMoveGuard(ExecutionFence fence, List<String> keys,
             var views = (SrsStoreViews) member.getUserContext().get(SrsStoreViews.USER_CONTEXT_KEY);
             if (KeyMoveRecovery.retireLive(windows, open, views, () -> authorization.require(fence))) open = null;
         }
+    }
+
+    static boolean journaledAssociation(Envelope row, List<String> keys, JoinReplicaPreparation.DimensionKey key) {
+        var delta = row.rowDelta();
+        if (key == null || delta == null || row.op() != Op.UPDATE || !key.field().equals(delta.stableKey())
+                || row.before() == null || row.after() == null || row.before().get(key.field()) == null
+                || !Objects.deepEquals(row.before().get(key.field()), row.after().get(key.field()))
+                || !row.before().keySet().containsAll(keys) || !row.after().keySet().containsAll(keys)) return false;
+        // Sparse updates may carry values from a later lookup. Only attested assignments
+        // can move the association under the ordered Join event instead of a CONFIG window.
+        for (String field : keys) {
+            if (!Objects.deepEquals(row.before().get(field), row.after().get(field))
+                    && !delta.assignments().contains(field)) return false;
+        }
+        return true;
     }
 
     static boolean mayMove(Envelope row, List<String> keys) {

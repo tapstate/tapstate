@@ -72,6 +72,7 @@ final class PdkConnector implements AutoCloseable {
     private final Runnable driveGuard;
     private final String specification;
     private final boolean sharedMongoUpdateEvidence;
+    private final String sharedArtifact;
     private final boolean verifiedMongoArtifact;
     private PdkRuntimeDiagnostic runtimeDiagnostic;
 
@@ -79,7 +80,8 @@ final class PdkConnector implements AutoCloseable {
                          ConnectorFunctions functions, TapConnectorContext context,
                          TapCodecsRegistry codecs, String stateNamespace, String pipelineId, long logStateGeneration,
                          Runnable closeNotes, Runnable driveGuard, ConnectorTrustMaterial trust,
-                         String specification, boolean sharedMongoUpdateEvidence, boolean verifiedMongoArtifact) {
+                         String specification, boolean sharedMongoUpdateEvidence, boolean verifiedMongoArtifact, String sharedArtifact) {
+        this.sharedArtifact = sharedArtifact;
         this.specification=specification;
         this.verifiedMongoArtifact = verifiedMongoArtifact;
         this.sharedMongoUpdateEvidence = sharedMongoUpdateEvidence;
@@ -326,7 +328,7 @@ final class PdkConnector implements AutoCloseable {
                     connectorId, loaderUse, connector, functions, context, codecs, stateNamespace, pipelineId, logGeneration,
                     () -> notesActive.set(false), driveGuard, material, ref.spec(),
                     notes != null && MongoUpdateEvidence.usesMongoEvents(connectorId, ref),
-                    MongoUpdateEvidence.isVerifiedArtifact(connectorId, ref));
+                    MongoUpdateEvidence.isVerifiedArtifact(connectorId, ref), notes == null ? null : ref.contentHash());
             result.runtimeDiagnostic = PdkRuntimeDiagnostic.bind(connectorId, ref, settings, node, purpose, connector.getClass().getClassLoader());
             try {
                 result.requireActive();
@@ -347,6 +349,8 @@ final class PdkConnector implements AutoCloseable {
             }
         }
     }
+
+    String sharedArtifact() { return sharedArtifact; }
 
     boolean sharedMongoUpdateEvidence() {
         return sharedMongoUpdateEvidence;

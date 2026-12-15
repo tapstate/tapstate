@@ -29,6 +29,68 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class JoinStateMapStoreTest {
 
     @Test
+    void versionedPayloadsKeepJoinTypesOrderAndWriterStamp() {
+        var row = new LinkedHashMap<String, Object>();
+        row.put("nullable", null);
+        row.put("$numberInt", 7);
+        row.put("a.b", 7L);
+        row.put("amount", new java.math.BigDecimal("1234.500"));
+        row.put("when", java.time.Instant.parse("2026-12-10T01:02:03.123456789Z"));
+        row.put("nested", List.of(Map.of("type", new io.tapstate.core.event.ConvertedValue(
+                new io.tapstate.core.event.Bytes((byte) 0x80, new byte[]{1, 2}), "binary", "bytes", "type", null))));
+        row.put(JoinDriver.WRITTEN_IN, "writer:42");
+        byte[] bytes = JoinStateEncoding.encode("facts", row);
+        assertThat(new String(bytes, java.nio.charset.StandardCharsets.UTF_8)).contains("writer", "batch").doesNotContain("writtenIn");
+        var restored = (Map<?, ?>) JoinStateEncoding.decode("facts", bytes);
+        assertThat(restored).isEqualTo(row);
+        assertThat(new ArrayList<>(restored.keySet())).isEqualTo(new ArrayList<>(row.keySet()));
+        for (Object value : List.of(Map.of("id", 3L), new ReverseBucket(List.of("b", "a", "b"), 2), 42L))
+            assertThat(JoinStateEncoding.decode("join", JoinStateEncoding.encode("join", value))).isEqualTo(value);
+    }
+
+    @Test
+    void aBinaryResultHasStableIdentityBytesAcrossWriters() {
+        var payload = new io.tapstate.core.event.Bytes((byte) 0x80, new byte[]{1, 2});
+        var image = Map.<String, Object>of("payload", List.of(payload));
+        String canonical = """
+                {"fields":[["payload",[{"type":"bytes","value":{"$binary":{"base64":"AQI=","subType":"80"}}}]]]}""";
+        String alternate = """
+                {"fields":[["payload",[{"value":{"$binary":{"subType":"80","base64":"AQI="}},"type":"bytes"}]]]}""";
+        assertThat(JoinStateEncoding.decodeRow(alternate.getBytes(java.nio.charset.StandardCharsets.UTF_8))).isEqualTo(image);
+        assertThat(JoinStateEncoding.encodeRow(image)).isEqualTo(canonical.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void nestedMapsRemainReadableAtTheEventDepthLimit() {
+        Map<String, Object> row = Map.of("id", 7L);
+        for (int i = 0; i < 127; i++) row = Map.of("level", row);
+        io.tapstate.core.event.EventJsonValues.normalize(row);
+        assertThat(JoinStateEncoding.decode("facts", JoinStateEncoding.encode("facts", row))).isEqualTo(row);
+    }
+
+    @Test
+    void typedCollectionsDoNotBecomeListsDuringAColdRead() {
+        for (Object original : List.of(new int[]{1, 2}, new String[]{"a", null}, java.util.Set.of("a", "b"),
+                new int[][]{{1}, {2}}, new byte[][]{{1, 2}}, new java.time.Instant[]{java.time.Instant.EPOCH},
+                new io.tapstate.core.event.Bytes[]{new io.tapstate.core.event.Bytes((byte) 0, new byte[]{3})},
+                new Map<?, ?>[]{Map.of("id", 1)})) {
+            var encoded = JoinStateEncoding.encode("dimension", Map.of("values", original));
+            var row = (Map<?, ?>) JoinStateEncoding.decode("dimension", encoded);
+            assertThat(row.get("values")).isEqualTo(original);
+        }
+    }
+
+    @Test
+    void corruptJoinPayloadsFailWithoutReturningPartialRows() {
+        for (String bad : List.of("{}", "{\"fields\":[[\"id\",null],[\"id\",true]]}",
+                "{\"fields\":[],\"writer\":\"orphan\"}", "{\"factKeys\":[]}", "{\"batch\":{\"$numberInt\":\"1\"}}")) {
+            assertThatThrownBy(() -> JoinStateEncoding.decode("join", bad.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE));
+        }
+    }
+
+    @Test
     void aBatchIsAskedOfTheLayerBeneathAsOneBatch() {
         RecordingStore store = new RecordingStore();
         store.put("ns", "kO1", "state of O1");

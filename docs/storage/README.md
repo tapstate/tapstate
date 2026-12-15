@@ -356,6 +356,13 @@ first clearing Stop setting. Restart with the upgraded binaries once the command
 Older binaries refuse to open CONFIG version 5. Rollback requires another full stop and restoration
 of the paired pre-upgrade backup. Verify restored positions and target effects before restarting work.
 
+### Upgrade a Join with private state
+
+Follow the [Join target preparation and upgrade steps](../join/README.md#prepare-and-upgrade-a-current-result-target)
+before rebuilding an incompatible Join. Preserve the old checkpoint until the
+former writer has exited and the destination is ready. A clearing stop retires
+private state only. The target administrator handles existing output rows.
+
 ### Prepare validation alerts on an existing installation
 
 Use the candidate server binary with the original installation settings. On-premises deployments

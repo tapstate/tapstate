@@ -199,6 +199,14 @@ class ApiExceptionHandlerTest {
         }
     }
 
+    @Test void joinUpgradeExplainsTheExplicitRecoveryWithoutChangingTheTarget() {
+        var response = handler.handle(new TapstateException(IoError.JOIN_STATE_REBUILD_REQUIRED, Map.of("pipeline", "flow"), null));
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(response.getBody().code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED.code());
+        assertThat(response.getBody().message()).contains("flow", "Join", "older format");
+        assertThat(response.getBody().solution()).contains("Stop", "clear", "full load", "keeps target data");
+    }
+
     @Test void aKnownPipelineRequiringAnExplicitStateRebuildIsAStateConflict() {
         var response=handler.handle(new TapstateException(IoError.PIPELINE_STATE_REBUILD_REQUIRED,Map.of("pipeline","flow"),null));
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);

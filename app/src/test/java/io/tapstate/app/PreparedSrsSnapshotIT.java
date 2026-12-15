@@ -11,6 +11,7 @@ import io.tapstate.adapters.pdk.PdkCapturePort;
 import io.tapstate.app.fixture.PreparedPinnedSnapshotSource;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
@@ -58,6 +59,166 @@ import static org.assertj.core.api.Assertions.*;
 @RequiresDocker
 class PreparedSrsSnapshotIT {
     @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"));
+    @Test void replicaJoinHoldsItsSnapshotUntilTargetAndPrivateReceiptsAndSettlesAbsentFacts() throws Exception {
+        withFixture(f -> {
+            var run = f.run;
+            var cache = run.cacheScope();
+            var keys = new LinkedHashMap<String, SrsModelKey>();
+            for (String name : List.of("t1", "t2")) {
+                var key = new SrsModelKey(f.chain(), name, cache.cacheIncarnation(), 1, 0);
+                var table = new SourceTable(name, List.of(new SourceField("id", "integer"),
+                        new SourceField("code", "integer")), List.of("id"), List.of());
+                f.stores.models().publish(new SrsModel(key, SrsRingbuffer.ringName(f.chain(), name), table, 0), f.capture);
+                keys.put(name, key);
+            }
+            var consumers = f.stores.consumers();
+            var before = consumers.progress(run.context()).orElseThrow();
+            assertThat(consumers.pinSnapshot(run.context(), run.membershipRevision(), before.revision(),
+                    new SrsSnapshotPin(1, "snapshot-seam", keys), run.originalClaim())).isTrue();
+            var pinned = consumers.progress(run.context()).orElseThrow();
+            var source = new SourceResource("source", null, "fixture", Map.of(), null, null, null, null);
+            var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("t1", -1L, "t2", -1L));
+            var inputs = Map.of("o", new JoinReplicaPreparation.Input(binding, source, "t1", "t1"),
+                    "c", new JoinReplicaPreparation.Input(binding, source, "t2", "t2"));
+            var capture = f.stores.chains().load(f.chain()).orElseThrow().captureId();
+            var identity = NativeSrsManagement.identity(source, capture, "t2");
+            var settings = org.mockito.Mockito.mock(SrsReplicaSettingsStore.class);
+            var key = new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.SELECTED, List.of("id"));
+            org.mockito.Mockito.when(settings.get(identity)).thenReturn(
+                    Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
+            var id = new SrsReplicaId(cache, "source", capture, "", "", "t2");
+            var controls = f.domain.srsReplicaControls(cache, () -> {});
+            var reserved = controls.reserveFirst(id, 1);
+            var point = new SrsTableCheckpoint(keys.get("t2"), -1);
+            var building = reserved.startBuild("job", 1, point);
+            assertThat(controls.replace(reserved, building)).isTrue();
+            var columns = List.of(new io.tapstate.core.sql.SourceColumn("code",
+                    io.tapstate.core.common.TapstateType.INT64, false));
+            var plan = io.tapstate.core.sql.SqlFrontEnd.derive("SELECT o.code FROM t1 o JOIN t2 c ON o.code=c.code",
+                    List.of(new io.tapstate.core.sql.SourceTable("t1", columns), new io.tapstate.core.sql.SourceTable("t2", columns)));
+            var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+            var authority = new io.tapstate.adapters.mongostore.JoinTargetAllocation(issuer.getPublic(), "principal");
+            var target = org.mockito.Mockito.mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
+            var totals = new ArrayList<Long>();
+            org.mockito.Mockito.doAnswer(invocation -> {
+                invocation.getArgument(3, Runnable.class).run();
+                totals.add(invocation.getArgument(1, Long.class));
+                return null;
+            }).when(target).reconcile(org.mockito.ArgumentMatchers.anyMap(), org.mockito.ArgumentMatchers.anyLong(),
+                    org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+            java.util.function.Supplier<Optional<JoinReplicaPreparation>> open = () ->
+                    JoinReplicaPreparation.prepare(f.domain, settings, "join", plan, inputs, "physical", authority, () -> {});
+            assertThat(open.get()).isEmpty();
+            f.database.getCollection(reserved.collection()).insertMany(List.of(
+                    new org.bson.Document("_id", 1).append("code", 7),
+                    new org.bson.Document("_id", 2).append("code", 7)));
+            var caught = building.finishScan("job", point);
+            assertThat(controls.replace(building, caught)).isTrue();
+            assertThat(controls.replace(caught, caught.publishReady("job"))).isTrue();
+            var preparing = open.get().orElseThrow();
+            var requestStore = preparing.results();
+            var challenge = requestStore.challenge();
+            long expires = Instant.now().plusSeconds(120).getEpochSecond();
+            var signer = java.security.Signature.getInstance("Ed25519");
+            signer.initSign(issuer.getPrivate());
+            var table = new io.tapstate.spi.sink.TargetTable("physical", List.of(
+                    new io.tapstate.spi.sink.TargetField("code", "integer", false)));
+            var config = new io.tapstate.spi.sink.SinkConfig("test", Map.of(), io.tapstate.spi.sink.WriteMode.UPSERT,
+                    io.tapstate.spi.sink.DdlPolicy.IGNORE, table);
+            var destination = new JoinReplicaPreparation.Target(config, table, "binding");
+            var sinks = org.mockito.Mockito.mock(io.tapstate.adapters.pdk.PdkSinkPort.class);
+            org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, List.of())).thenReturn(target);
+            var pending = requestStore.request(challenge, destination.contract(), "allocation", expires);
+            signer.update(pending);
+            java.util.function.Supplier<JoinReplicaPreparation.Authorized> submitted = () ->
+                    JoinReplicaPreparation.submitted(f.domain, settings, "join", plan, inputs, destination,
+                            issuer.getPublic(), () -> {}).orElseThrow();
+            assertThatThrownBy(submitted::get).isInstanceOf(TapstateException.class);
+            var signature = signer.sign();
+            requestStore.submit(destination.contract(), signature);
+            var admission = submitted.get();
+            var prepared = admission.prepared();
+            var results = prepared.results();
+            assertThat(results.pendingRequest().orElseThrow()).isEqualTo(pending);
+            assertThat(results.challenge()).isEqualTo(challenge);
+            var receipt = new io.tapstate.adapters.mongostore.JoinTargetAllocation.Receipt("allocation", expires, signature);
+            var cleanup = new ArrayList<Runnable>();
+            var privateState = org.mockito.Mockito.spy(new io.tapstate.runtime.engine.join.MapJoinStores());
+            var load = admission.open(sinks, cleanup::add, privateState);
+            assertThat(results.pendingRequest()).isEmpty();
+            assertThatThrownBy(() -> preparing.open(challenge, receipt, destination, sinks, cleanup::add, privateState))
+                    .isInstanceOf(TapstateException.class);
+            org.mockito.Mockito.verify(sinks).openPreparedJoin(config, table, List.of());
+            long scan = load.beginScan();
+            var fact = Map.<String, Object>of("code", 7);
+            org.mockito.Mockito.doThrow(new IllegalStateException("interrupt")).doCallRealMethod()
+                    .when(privateState).putFact("41", fact);
+            assertThatThrownBy(() -> load.fact("41", fact))
+                    .hasMessage("interrupt");
+            assertThatThrownBy(() -> results.finishScan(scan)).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> prepared.acknowledge(scan, (chain, position) -> {}))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(consumers.progress(run.context())).contains(pinned);
+            assertThat(io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(results.recoveryInput("41")))
+                    .isEqualTo(fact);
+            assertThat(load.beginScan()).isGreaterThan(scan);
+            assertThat(privateState.fact("41")).isEqualTo(fact);
+            assertThat(load.fact("41", fact)).isTrue();
+            assertThat(load.fact("42", fact)).isTrue();
+            assertThat(load.fact("43", Map.of("code", 99))).isTrue();
+            var reverse = prepared.matches().references(Map.of("code", 7.0), true).get("c");
+            var miss = prepared.matches().references(Map.of("code", 99L), true).get("c");
+            assertThat(privateState.indexPage("c", reverse, 0)).containsExactly("41", "42");
+            assertThat(privateState.indexPage("c", miss, 0)).containsExactly("43");
+            long next = results.startScan().scan();
+            assertThat(load.fact("42", fact)).isTrue();
+            load.covered(next);
+            assertThat(privateState.fact("41")).isNull();
+            assertThat(privateState.fact("43")).isNull();
+            assertThat(privateState.fact("42")).isEqualTo(fact);
+            assertThat(privateState.indexPage("c", reverse, 0)).containsExactly("42");
+            assertThat(privateState.indexPage("c", miss, 0)).isEmpty();
+            assertThat(totals).containsExactly(2L, 2L, 2L, 4L, 4L, 2L);
+            assertThat(consumers.progress(run.context())).contains(pinned);
+            var runId = "join-load";
+            assertThat(consumers.beginWriterRun(run.context(), run.membershipRevision(), runId,
+                    Map.of("t1", List.of("writer"), "t2", List.of("writer")), run.originalClaim())).isTrue();
+            var ack = new io.tapstate.runtime.engine.SinkAck() {
+                @Override public void advance(String chainName, ChainPosition position) {
+                    throw new AssertionError("unexpected CDC progress");
+                }
+
+                @Override public void bounded(String stream, SourceOrder order, WorkloadClaimFence claim) {
+                    assertThat(claim).isEqualTo(run.originalClaim());
+                    assertThat(consumers.advanceWriter(run.context(), run.membershipRevision(), runId, stream,
+                            "writer", new WriterProgress(order, null), claim)).isTrue();
+                }
+            };
+            prepared.acknowledge(next, ack);
+            assertThat(consumers.progress(run.context()).orElseThrow().cursor().snapshotCompletedTables())
+                    .containsExactlyInAnyOrder("t1", "t2");
+            load.close();
+            assertThat(cleanup).hasSize(1);
+            // Lose the first process after publishing the bound, before its cleanup can run.
+            var replay = io.tapstate.adapters.mongostore.SystemCollections.CACHE_JOIN_REPLAY.on(f.database);
+            assertThat(replay.countDocuments()).isPositive();
+            var renewed = open.get().orElseThrow().results();
+            signer.initSign(issuer.getPrivate());
+            signer.update(renewed.prepare(destination.contract(), "allocation", expires));
+            renewed.submit(destination.contract(), signer.sign());
+            var restart = submitted.get();
+            var resumedCleanup = new ArrayList<Runnable>();
+            try (var resumed = restart.open(sinks, resumedCleanup::add, privateState)) {
+                assertThat(resumed.beginScan()).isEqualTo(next);
+                resumedCleanup.forEach(Runnable::run);
+                assertThat(replay.countDocuments()).isZero();
+                assertThat(restart.prepared().results().checkpoint().complete()).isTrue();
+                assertThat(restart.prepared().results().reclaim()).isZero();
+                assertThat(privateState.fact("42")).isEqualTo(fact);
+            }
+        });
+    }
+
     @Test void aFreshArrivalReceiptSkipsItsDuplicateReadAndStillPinsBeforeRows() throws Exception {
         withFixture(f -> {
             var runtime = f.domain.runtimeSrs(f.run.cacheScope(), () -> {});

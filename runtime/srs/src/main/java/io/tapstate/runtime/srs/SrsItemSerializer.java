@@ -51,6 +51,8 @@ public final class SrsItemSerializer implements StreamSerializer<SrsItem> {
         out.writeLong(delta == null ? item.epoch() : ~item.epoch());
         if (delta != null) {
             out.writeString(delta.stableKey());
+            // A negative count was invalid in the original sparse format.
+            if (delta.completeImages()) out.writeInt(ABSENT);
             writeFields(out, delta.assignments());
             writeFields(out, delta.removals());
         }
@@ -75,7 +77,11 @@ public final class SrsItemSerializer implements StreamSerializer<SrsItem> {
         if (epoch >= 0) {
             return new SrsItem(srcPos, op, ts, before, after, schemaVer, fence, epoch);
         }
-        var delta = new RowDelta(in.readString(), readFields(in), readFields(in));
+        var key = in.readString();
+        int count = in.readInt();
+        boolean complete = count == ABSENT;
+        var assignments = readFields(in, complete ? in.readInt() : count);
+        var delta = new RowDelta(key, assignments, readFields(in, in.readInt()), complete);
         return new SrsItem(srcPos, op, ts, before, after, schemaVer, fence, ~epoch, delta);
     }
 
@@ -84,8 +90,7 @@ public final class SrsItemSerializer implements StreamSerializer<SrsItem> {
         for (String field : fields) out.writeString(field);
     }
 
-    private static List<String> readFields(ObjectDataInput in) throws IOException {
-        int size = in.readInt();
+    private static List<String> readFields(ObjectDataInput in, int size) throws IOException {
         if (size < 0) throw new IOException("negative update evidence field count");
         var fields = new ArrayList<String>();
         for (int i = 0; i < size; i++) fields.add(in.readString());

@@ -852,7 +852,7 @@ class MongoCacheOperatorStateStoreIT {
                     new Document("shapes",List.of(new Document("database",f.database.getName()).append("stepId","bad!"))),
                     new Document("placements",List.of(new Document("database","private-sentinel"))))) {
                 table.updateOne(new Document(),new Document("$set",mutation)); var before = f.snapshot();
-                code(() -> f.writer(at).save(at.mapName(),"key",new byte[]{1}),IoError.DOCUMENT_UNREADABLE);
+                code(() -> f.writer(at).save(at.mapName(),"key",MongoJoinStateFixture.payload(at.resource(), 1)),IoError.DOCUMENT_UNREADABLE);
                 code(() -> f.writer(at).load(at.mapName(),"key"),IoError.DOCUMENT_UNREADABLE);
                 assertThat(f.snapshot()).isEqualTo(before); table.replaceOne(new Document(),saved);
             }
@@ -862,10 +862,10 @@ class MongoCacheOperatorStateStoreIT {
     @Test void aLegalOlderInventoryCannotMakeUnregisteredColdBytesReadable() {
         withFixture(f -> {
             var table = SystemCollections.CACHE_OPERATOR_CLEANUP.on(f.database); Document original = table.find().first();
-            var at = f.at(OperatorPlacement.Resource.JOIN_FACTS); var writer = f.writer(at); writer.save(at.mapName(),"key",new byte[]{1});
+            var at = f.at(OperatorPlacement.Resource.JOIN_FACTS); var writer = f.writer(at); writer.save(at.mapName(),"key",MongoJoinStateFixture.payload(at.resource(), 1));
             table.replaceOne(new Document(),original); var before = f.snapshot();
             // Reads are not fenced within a lease: the writer still reads back its own bytes until its next proof.
-            assertThat(writer.load(at.mapName(),"key")).hasValue(new byte[]{1});
+            assertThat(writer.load(at.mapName(),"key")).hasValue(MongoJoinStateFixture.payload(at.resource(), 1));
             ((LeasedStateStore) writer).dropLease();
             code(() -> writer.load(at.mapName(),"key"),IoError.DOCUMENT_UNREADABLE);
             code(() -> writer.loadAll(at.mapName(),List.of("key")),IoError.DOCUMENT_UNREADABLE);
@@ -879,10 +879,10 @@ class MongoCacheOperatorStateStoreIT {
     @Test void aLegalOlderInventoryCannotAdoptUnregisteredColdBytesThroughANewWrite() {
         withFixture(f -> {
             var table = SystemCollections.CACHE_OPERATOR_CLEANUP.on(f.database); Document original = table.find().first();
-            var at = f.at(OperatorPlacement.Resource.JOIN_FACTS); var writer = f.writer(at); writer.save(at.mapName(),"key",new byte[]{1});
+            var at = f.at(OperatorPlacement.Resource.JOIN_FACTS); var writer = f.writer(at); writer.save(at.mapName(),"key",MongoJoinStateFixture.payload(at.resource(), 1));
             table.replaceOne(new Document(),original); var before = f.snapshot();
-            code(() -> writer.save(at.mapName(),"key",new byte[]{2}),IoError.DOCUMENT_UNREADABLE);
-            code(() -> writer.saveIfAbsent(at.mapName(),"other",new byte[]{2}),IoError.DOCUMENT_UNREADABLE);
+            code(() -> writer.save(at.mapName(),"key",MongoJoinStateFixture.payload(at.resource(), 2)),IoError.DOCUMENT_UNREADABLE);
+            code(() -> writer.saveIfAbsent(at.mapName(),"other",MongoJoinStateFixture.payload(at.resource(), 2)),IoError.DOCUMENT_UNREADABLE);
             code(() -> writer.delete(at.mapName(),"key"),IoError.DOCUMENT_UNREADABLE);
             assertThat(f.snapshot()).isEqualTo(before);
         });
@@ -968,6 +968,45 @@ class MongoCacheOperatorStateStoreIT {
         });
     }
 
+    @Test void joinDocumentsPreserveVersionedStateAndRefuseLegacyWithoutChangingProgress() {
+        withFixture(f -> {
+            var at = f.at(OperatorPlacement.Resource.JOIN_FACTS);
+            var writer = f.writer(at);
+            var name = at.mapName();
+            writer.saveAll(name, Map.of("first", MongoJoinStateFixture.fact(42), "second", MongoJoinStateFixture.fact(43)));
+            var table = SystemCollections.CACHE_JOIN_FACTS.on(f.database);
+            var saved = table.find().first();
+            assertThat(saved.get("formatVersion")).isEqualTo(3);
+            assertThat(saved.get("state", Document.class)).containsEntry("kind", "fact").containsEntry("payloadVersion", 1);
+            f.domain.requireCompatibleJoin(SCOPE, ACTIVE);
+            assertThat(writer.loadAll(name, List.of("first", "second", "absent"))).containsOnlyKeys("first", "second");
+            assertThat(writer.load(name, "absent")).isEmpty();
+
+            var stream = new java.io.ByteArrayOutputStream();
+            try (var out = new java.io.ObjectOutputStream(stream)) { out.writeObject(Map.of("id", 42)); }
+            table.updateMany(new Document(), new Document("$set", new Document("formatVersion", 1)
+                    .append("state", new Binary(stream.toByteArray()))));
+            var before = f.snapshot();
+            code(() -> f.domain.requireCompatibleJoin(SCOPE, ACTIVE), IoError.JOIN_STATE_REBUILD_REQUIRED);
+            code(() -> writer.load(name, "first"), IoError.JOIN_STATE_REBUILD_REQUIRED);
+            code(() -> writer.loadAll(name, List.of("first", "second")), IoError.JOIN_STATE_REBUILD_REQUIRED);
+            assertThat(f.snapshot()).isEqualTo(before);
+            assertThat(table.countDocuments(new Document("formatVersion", 1))).isEqualTo(2);
+
+            for (var change : List.of(new Document("formatVersion", 12), new Document("state.payloadVersion", 99),
+                    new Document("state.kind", "dimension"), new Document("state.payload", "bad"))) {
+                table.updateMany(new Document(), new Document("$set", new Document("formatVersion", 3)
+                        .append("state", saved.get("state"))));
+                table.updateMany(new Document(), new Document("$set", change));
+                code(() -> f.domain.requireCompatibleJoin(SCOPE, ACTIVE), IoError.DOCUMENT_UNREADABLE);
+                code(() -> writer.loadAll(name, List.of("first")), IoError.DOCUMENT_UNREADABLE);
+            }
+            table.updateMany(new Document(), new Document("$set", new Document("formatVersion", 1)
+                    .append("state", new Binary(new byte[]{1, 2}))));
+            code(() -> f.domain.requireCompatibleJoin(SCOPE, ACTIVE), IoError.DOCUMENT_UNREADABLE);
+        });
+    }
+
     @Test void resourceTypesUseIndependentCollectionsAndKeyedBatches() {
         withFixture(f -> {
             for (var kind : OperatorPlacement.Resource.values()) {
@@ -1007,8 +1046,8 @@ class MongoCacheOperatorStateStoreIT {
     @Test void readOnlyViewsCannotMutateAndAnActiveWriterCannotPerformRetirement() {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.JOIN_FACTS); var store = f.domain.operatorState(at); var before = f.snapshot();
-            code(() -> store.save(at.mapName(), "key", new byte[]{1}), IoError.CACHE_BUSINESS_FENCED);
-            code(() -> store.saveIfAbsent(at.mapName(), "key", new byte[]{1}), IoError.CACHE_BUSINESS_FENCED);
+            code(() -> store.save(at.mapName(), "key", MongoJoinStateFixture.payload(at.resource(), 1)), IoError.CACHE_BUSINESS_FENCED);
+            code(() -> store.saveIfAbsent(at.mapName(), "key", MongoJoinStateFixture.payload(at.resource(), 1)), IoError.CACHE_BUSINESS_FENCED);
             code(() -> store.delete(at.mapName(), "key"), IoError.CACHE_BUSINESS_FENCED);
             code(() -> f.writer(at).dropNamespace(at.mapName()), IoError.WORKLOAD_CLAIM_FENCED);
             code(() -> store.load("join.orders.step.fact", "key"), IoError.CACHE_BUSINESS_FENCED);
@@ -1029,13 +1068,13 @@ class MongoCacheOperatorStateStoreIT {
 
     @Test void anOldExecutionCannotWriteDeleteOrAllocateWithTheAdvancedClaim() {
         withFixture(f -> {
-            var at = f.at(OperatorPlacement.Resource.JOIN_WRITERS); var old = f.writer(at); old.save(at.mapName(), "key", new byte[]{1});
+            var at = f.at(OperatorPlacement.Resource.JOIN_WRITERS); var old = f.writer(at); old.save(at.mapName(), "key", MongoJoinStateFixture.payload(at.resource(), 1));
             var advanced = f.domain.workloadClaims(BUSINESS).advanceExecution(f.claim,1,Set.of(OWNER.nodeId())).orElseThrow(); var before = f.snapshot();
-            code(() -> old.save(at.mapName(), "key", new byte[]{2}), IoError.WORKLOAD_CLAIM_FENCED);
-            code(() -> old.saveIfAbsent(at.mapName(), "new", new byte[]{2}), IoError.WORKLOAD_CLAIM_FENCED);
+            code(() -> old.save(at.mapName(), "key", MongoJoinStateFixture.payload(at.resource(), 2)), IoError.WORKLOAD_CLAIM_FENCED);
+            code(() -> old.saveIfAbsent(at.mapName(), "new", MongoJoinStateFixture.payload(at.resource(), 2)), IoError.WORKLOAD_CLAIM_FENCED);
             code(() -> old.delete(at.mapName(), "key"), IoError.WORKLOAD_CLAIM_FENCED); assertThat(f.snapshot()).isEqualTo(before);
-            var current = f.domain.operatorState(at,WorkloadClaimFence.from(advanced),ACTIVE); current.save(at.mapName(), "key", new byte[]{3});
-            assertThat(current.load(at.mapName(), "key")).hasValue(new byte[]{3});
+            var current = f.domain.operatorState(at,WorkloadClaimFence.from(advanced),ACTIVE); current.save(at.mapName(), "key", MongoJoinStateFixture.payload(at.resource(), 3));
+            assertThat(current.load(at.mapName(), "key")).hasValue(MongoJoinStateFixture.payload(at.resource(), 3));
         });
     }
 
@@ -1090,7 +1129,7 @@ class MongoCacheOperatorStateStoreIT {
 
     @Test void damagedOpaqueRecordsAreNotConvertedToAnEmptyMapOrLeakedThroughCauses() {
         withFixture(f -> {
-            var at = f.at(OperatorPlacement.Resource.JOIN_DIMENSIONS); var writer = f.writer(at); writer.save(at.mapName(),"key",new byte[]{1});
+            var at = f.at(OperatorPlacement.Resource.JOIN_DIMENSIONS); var writer = f.writer(at); writer.save(at.mapName(),"key",MongoJoinStateFixture.payload(at.resource(), 1));
             var table = MongoCacheOperatorStateStore.table(at.resource()).on(f.database); var saved = table.find().first();
             for (var mutation : List.of(new Document("formatVersion",1L),new Document("state","private-sentinel"),new Document("state",new Binary((byte)0x80,new byte[]{1})))) {
                 table.updateOne(new Document(),new Document("$set",mutation));
@@ -1112,7 +1151,7 @@ class MongoCacheOperatorStateStoreIT {
                     if (lost.get()) throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED,Map.of(),null);
                 }),at);
                 writer.openLease(); var before = f.snapshot();
-                code(() -> writer.save(at.mapName(),"key",new byte[]{1}),IoError.WORKLOAD_CLAIM_FENCED);
+                code(() -> writer.save(at.mapName(),"key",MongoJoinStateFixture.payload(at.resource(), 1)),IoError.WORKLOAD_CLAIM_FENCED);
                 assertThat(lost).isTrue(); assertThat(f.snapshot()).isEqualTo(before);
             }
         });
@@ -1143,12 +1182,12 @@ class MongoCacheOperatorStateStoreIT {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.JOIN_WRITERS); var gate = new CountDownLatch(1);
             try (var other = MongoCacheDomain.connect(f.binding,Duration.ofSeconds(5),"other"); var workers = Executors.newFixedThreadPool(2)) {
-                var one = workers.submit(() -> { await(gate); return f.writer(at).saveIfAbsent(at.mapName(),"key",new byte[]{1}); });
-                var two = workers.submit(() -> { await(gate); return other.operatorState(at,WorkloadClaimFence.from(f.claim),ACTIVE).saveIfAbsent(at.mapName(),"key",new byte[]{2}); });
+                var one = workers.submit(() -> { await(gate); return f.writer(at).saveIfAbsent(at.mapName(),"key",MongoJoinStateFixture.payload(at.resource(), 1)); });
+                var two = workers.submit(() -> { await(gate); return other.operatorState(at,WorkloadClaimFence.from(f.claim),ACTIVE).saveIfAbsent(at.mapName(),"key",MongoJoinStateFixture.payload(at.resource(), 2)); });
                 gate.countDown(); var first = one.get(15,TimeUnit.SECONDS); var second = two.get(15,TimeUnit.SECONDS);
                 assertThat(List.of(first,second).stream().filter(Optional::isEmpty).count()).isOne();
                 byte[] actual = f.writer(at).load(at.mapName(),"key").orElseThrow();
-                assertThat(first.orElse(new byte[]{1})).isEqualTo(actual); assertThat(second.orElse(new byte[]{2})).isEqualTo(actual);
+                assertThat(first.orElse(MongoJoinStateFixture.payload(at.resource(), 1))).isEqualTo(actual); assertThat(second.orElse(MongoJoinStateFixture.payload(at.resource(), 2))).isEqualTo(actual);
                 assertThat(f.writer(at).count(at.mapName())).isOne();
             }
         });
@@ -1498,7 +1537,7 @@ class MongoCacheOperatorStateStoreIT {
 
 
     private static byte[] state(OperatorPlacement.Resource resource, int value) {
-        return resource == OperatorPlacement.Resource.NEST_STATE ? nestState(value) : new byte[]{(byte) value};
+        return resource == OperatorPlacement.Resource.NEST_STATE ? nestState(value) : MongoJoinStateFixture.payload(resource, value);
     }
 
     private static MongoClient observed(CommandListener listener) { return MongoClients.create(MongoClientSettings.builder()

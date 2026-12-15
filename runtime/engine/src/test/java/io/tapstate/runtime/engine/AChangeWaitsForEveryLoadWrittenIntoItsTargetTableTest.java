@@ -10,6 +10,10 @@ import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.processor.Processors;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.lifecycle.AwaitedLoad;
+import io.tapstate.core.sql.JoinTree;
+import io.tapstate.runtime.engine.join.JoinBinding;
+import io.tapstate.runtime.engine.join.JoinStoresBinding;
+import io.tapstate.runtime.engine.join.ReplicaSnapshotInputs;
 import io.tapstate.core.lifecycle.NodeParallelism;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
@@ -137,6 +141,33 @@ class AChangeWaitsForEveryLoadWrittenIntoItsTargetTableTest {
             } else {
                 assertThat(dag.getVertex(source).getMetaSupplier()).as(source).isNotInstanceOf(LoadGatedSource.class);
             }
+        }
+    }
+
+    @Test
+    void aReplicaJoinHoldsBothChangeStreamsForTheCompleteSnapshotEvenWithOneWriter() {
+        var graph = new JoinTree.Join(new JoinTree.Source("o", "orders"), new JoinTree.Source("c", "customers"),
+                io.tapstate.core.sql.JoinKind.INNER, List.of(new JoinTree.KeyPair(new JoinTree.ColumnRef("o", "customer"),
+                        new JoinTree.ColumnRef("c", "id"))), false);
+        var plan = new io.tapstate.core.sql.JoinPlan(List.of(), graph, Map.of());
+        var input = new ReplicaSnapshotInputs(JoinStoresBinding.onTheCluster(), Map.of("orders", 1L, "customers", 1L));
+        var join = new JoinBinding(step -> plan, step -> List.of("id"), input);
+        var from = FromClause.aliases(Map.of("o", FromRef.literal("orders"), "c", FromRef.literal("customers")));
+        var body = new TransformBody.Join(io.tapstate.core.model.JoinEngine.BUILTIN,
+                "SELECT o.id FROM o JOIN c ON o.customer=c.id");
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("orders"), SourceRef.bare("customers")),
+                List.of(Step.inline("joined", from, body, null)), null,
+                new ServeBlock.Inline("serve", FromRef.literal("joined"),
+                        List.of(new SyncElement("s", "dest", null, null, null)), null, null), null, null);
+        var bindings = new DagBindings(source -> ProcessorMetaSupplier.of(Processors.mapP(FunctionEx.identity())),
+                step -> (SupplierEx<TransformPort>) () -> event -> List.of(event),
+                element -> (SupplierEx<SinkWriter>) SettlingWriter::new, ref -> List.of(((FromRef.Literal) ref).ref()));
+        var dag = PipelineDagBuilder.build(pipeline, bindings.withJoin(join), new NoAcks(),
+                new FrontierBinding(Map.of("customers", "customers", "orders", "orders")), ExecutionShape.totalOne());
+        for (var source : List.of("customers", "orders")) {
+            assertThat(awaitedBy(dag, source)).containsExactlyInAnyOrder(
+                    new AwaitedLoad("serve.s", "orders", List.of("serve.s#0")),
+                    new AwaitedLoad("serve.s", "customers", List.of("serve.s#0")));
         }
     }
 

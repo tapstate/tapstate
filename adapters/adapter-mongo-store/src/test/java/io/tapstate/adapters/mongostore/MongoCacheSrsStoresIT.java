@@ -293,6 +293,474 @@ class MongoCacheSrsStoresIT {
         });
     }
 
+    @Test void bothJoinDestinationsKeepTheSameInputUntilTheLastTargetConfirms() throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            java.util.function.Function<String, MongoJoinResultStore> acquire = destination -> {
+                var authority = new JoinTargetAllocation(issuer.getPublic(), destination);
+                var store = f.domain.joinResults(pipeline.scope(), pipeline.fence(), "join", destination, authority, ACTIVE);
+                try {
+                    var signer = java.security.Signature.getInstance("Ed25519");
+                    signer.initSign(issuer.getPrivate());
+                    long until = Instant.now().plusSeconds(120).getEpochSecond();
+                    signer.update(store.prepare(destination, "grant", until));
+                    store.admit(store.challenge(), new JoinTargetAllocation.Receipt("grant", until, signer.sign()),
+                            destination, Map.of("orders", "chain/1/10"));
+                } catch (java.security.GeneralSecurityException failed) { throw new AssertionError(failed); }
+                return store;
+            };
+            var leader = acquire.apply("orders");
+            var other = acquire.apply("copy");
+            leader.coordinate(List.of(other));
+            long scan = leader.startScan().scan();
+            var row = new byte[]{1};
+            leader.beginFact("41", row);
+            var change = new MongoJoinResultStore.Change("41", "shared", row, 1, true);
+            var first = leader.dispatch(change);
+            leader.committed(first.operation());
+            leader.settle(first.operation());
+            var pending = other.dispatch(change);
+            code(() -> leader.confirmPrivate("41", true), IoError.JOIN_TARGET_UNPROVEN);
+            assertThat(leader.checkpoint().prefix()).isZero();
+            assertThat(other.checkpoint()).isEqualTo(leader.checkpoint());
+            var resumed = acquire.apply("orders");
+            var copy = acquire.apply("copy");
+            resumed.coordinate(List.of(copy));
+            assertThat(copy.pending().orElseThrow().operation()).isEqualTo(pending.operation());
+            copy.committed(pending.operation());
+            copy.settle(pending.operation());
+            resumed.confirmPrivate("41", true);
+            resumed.finishScan(scan);
+            assertThat(copy.checkpoint()).isEqualTo(resumed.checkpoint());
+            var event = new MongoJoinResultStore.Event("orders", 1, 11);
+            assertThat(resumed.beginEvent(event, 10)).isTrue();
+            resumed.beginFact("42", row);
+            var conflict = new MongoJoinResultStore.Change("42", "shared", row, 1, true);
+            code(() -> copy.dispatch(conflict), IoError.JOIN_RESULT_KEY_CONFLICT);
+            assertThat(copy.pending()).isEmpty();
+            code(() -> resumed.finishEvent(event), IoError.JOIN_TARGET_UNPROVEN);
+            assertThat(copy.openEvent()).contains(event);
+            assertThat(resumed.openEvent()).contains(event);
+            assertThat(copy.checkpoint().prefix()).isOne();
+        });
+    }
+
+    @Test void livePeersSurviveAFullWindowAndLostTargetReceipt() throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            java.util.function.Supplier<MongoJoinResultStore> acquire = () -> {
+                var store = f.domain.joinResults(pipeline.scope(), pipeline.fence(), "join", "physical", authority, ACTIVE);
+                try {
+                    var signer = java.security.Signature.getInstance("Ed25519");
+                    signer.initSign(issuer.getPrivate());
+                    long until = Instant.now().plusSeconds(120).getEpochSecond();
+                    signer.update(store.prepare("contract", "grant", until));
+                    store.admit(store.challenge(), new JoinTargetAllocation.Receipt("grant", until, signer.sign()),
+                            "contract", Map.of("orders", "chain/1/10"));
+                } catch (java.security.GeneralSecurityException failed) { throw new AssertionError(failed); }
+                return store;
+            };
+            var first = acquire.get();
+            first.startScan();
+            for (int i = 0; i < 12; i++) {
+                String fact = "order-" + i;
+                first.beginFact(fact);
+                int index = i % 11;
+                var effect = first.dispatch(new MongoJoinResultStore.Change(fact, "peer-" + index,
+                        new byte[]{(byte) index}, 1, false));
+                first.committed(effect.operation());
+                first.settle(effect.operation());
+                first.confirmPrivate(fact, true);
+            }
+            assertThat(first.reclaim()).isZero();
+            first.beginFact("new");
+            var op = first.dispatch(new MongoJoinResultStore.Change("new", "other", new byte[]{42}, 1, false)).operation();
+            var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
+            var head = progress.find().first();
+            long bytes = head.getLong("bytes");
+            // The outstanding effect uses the final slot. No separate peer copy can fit.
+            var sibling = new Document(head).append("_id", new Document(head.get("_id", Document.class))
+                    .append("destination", "sibling")).append("items", 16_383L);
+            progress.insertOne(sibling);
+            var results = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+            var live = new Document("active", true);
+            var original = results.find(live).into(new java.util.ArrayList<>());
+            assertThat(first.countedImages(op, null)).extracting(MongoJoinResultStore.Peer::identity)
+                    .containsExactly("peer-0", "peer-1", "peer-10", "peer-2", "peer-3", "peer-4",
+                            "peer-5", "peer-6", "peer-7", "peer-8", "peer-9");
+            assertThat(first.countedImages(op, "peer-8")).singleElement()
+                    .satisfies(peer -> assertThat(peer.before()).containsExactly((byte) 9));
+            assertThat(first.countedImages(op, "peer-9")).isEmpty();
+            assertThatThrownBy(() -> first.countedImages("other", null)).isInstanceOf(TapstateException.class);
+            first.peer(op, "peer-0", new byte[]{0}, false);
+            assertThatThrownBy(() -> first.validatePeers(op)).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
+            assertThatThrownBy(() -> first.committed(op)).isInstanceOf(TapstateException.class);
+            var recovered = acquire.get();
+            assertThat(recovered.pending().orElseThrow().operation()).isEqualTo(op);
+            assertThatThrownBy(() -> first.countedImages(op, null)).isInstanceOf(TapstateException.class);
+            recovered.clearPeers(op);
+            assertThat(results.find(live).into(new java.util.ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
+            for (int i = 0; i < 12; i++) {
+                int index = i % 11;
+                recovered.peer(op, "peer-" + index, new byte[]{(byte) index}, false);
+            }
+            recovered.validatePeers(op);
+            assertThatThrownBy(() -> recovered.peer(op, "peer-0", new byte[]{33}, false))
+                    .isInstanceOf(TapstateException.class);
+            var counts = new java.util.LinkedHashMap<String, Long>();
+            for (var peer = recovered.nextPeer(op, null); peer.isPresent(); peer = recovered.nextPeer(op, peer.get().identity())) {
+                var row = peer.orElseThrow();
+                assertThat(row.identity()).isEqualTo("peer-" + row.before()[0]);
+                counts.put(row.identity(), row.count());
+            }
+            assertThat(counts).hasSize(11).containsEntry("peer-0", 2L);
+            assertThat(counts.values().stream().mapToLong(Long::longValue).sum()).isEqualTo(12);
+            assertThat(progress.find(new Document("_id", head.get("_id"))).first())
+                    .containsEntry("items", 1L).containsEntry("bytes", bytes);
+            for (int i = 11; i >= 0; i--) {
+                int index = i % 11;
+                recovered.peer(op, "peer-" + index, new byte[]{(byte) index}, true);
+            }
+            assertThat(recovered.nextPeer(op, null)).isEmpty();
+            assertThat(results.find(live).into(new java.util.ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
+            recovered.committed(op);
+            recovered.settle(op);
+            recovered.confirmPrivate("new", true);
+            assertThat(recovered.reclaim()).isZero();
+            recovered.beginFact("paging");
+            var pending = recovered.dispatch(new MongoJoinResultStore.Change("paging", "z9999",
+                    new byte[]{1}, 1, false)).operation();
+            // The same image straddles the document limit. The next two distinct
+            // images fit individually but not together under the byte limit.
+            var extra = new ArrayList<Document>();
+            for (int i = 0; i < 259; i++) {
+                String identity = "z" + (1000 + (i <= 255 ? i : i - 1));
+                String fact = "page-" + i;
+                var key = new Document("run", head.get("_id")).append("fact", fact).append("value", identity);
+                extra.add(new Document(original.getFirst()).append("_id", key).append("fact", fact)
+                        .append("value", identity).append("row", new org.bson.types.Binary(new byte[i < 257 ? 1 : 524289])));
+            }
+            results.insertMany(extra);
+            var page = recovered.countedImages(pending, "peer-9");
+            assertThat(page).hasSize(256).extracting(MongoJoinResultStore.Peer::identity).doesNotHaveDuplicates();
+            assertThat(page.getLast().identity()).isEqualTo("z1255");
+            assertThat(recovered.countedImages(pending, "z1255")).extracting(MongoJoinResultStore.Peer::identity)
+                    .containsExactly("z1256");
+            assertThat(recovered.countedImages(pending, "z1256")).extracting(MongoJoinResultStore.Peer::identity)
+                    .containsExactly("z1257");
+            assertThat(recovered.countedImages(pending, "z1257")).isEmpty();
+        });
+    }
+
+    @Test void joinSettlementSurvivesLostReceiptAndRejectsUnprovenTakeover() throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            var scope = pipeline.scope();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            var anchors = Map.of("orders", "chain/1/10", "customers", "chain/1/20");
+            java.util.function.Supplier<MongoJoinResultStore> open = () -> f.domain.joinResults(scope,
+                    pipeline.fence(), "join", "physical-target", authority, ACTIVE);
+            java.util.function.Function<MongoJoinResultStore.Challenge, JoinTargetAllocation.Receipt> sign = challenge -> {
+                try {
+                    long until = Instant.now().plusSeconds(90).getEpochSecond();
+                    var signer = java.security.Signature.getInstance("Ed25519");
+                    signer.initSign(issuer.getPrivate());
+                    signer.update(authority.statement(scope, "join", challenge, "contract", "lease", until));
+                    return new JoinTargetAllocation.Receipt("lease", until, signer.sign());
+                } catch (java.security.GeneralSecurityException failure) { throw new AssertionError(failure); }
+            };
+            var preparing = open.get();
+            var initialChallenge = preparing.challenge();
+            var initial = sign.apply(initialChallenge);
+            var request = preparing.request(initialChallenge, "contract", initial.allocation(), initial.expiresAt());
+            var first = open.get();
+            assertThat(first.challenge()).isEqualTo(initialChallenge);
+            assertThat(first.pendingRequest().orElseThrow()).isEqualTo(request);
+            assertThatThrownBy(() -> first.startScan()).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> first.admit(initialChallenge, initial, "changed", anchors))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(first.pendingRequest().orElseThrow()).isEqualTo(request);
+            assertThat(preparing.prepare("contract", "lease", initial.expiresAt() + 100)).isEqualTo(request);
+            assertThatThrownBy(() -> preparing.prepare("other", "lease", initial.expiresAt()))
+                    .isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> preparing.submit("contract", new byte[64])).isInstanceOf(TapstateException.class);
+            java.util.function.Supplier<MongoJoinResultStore.Submission> submitted = () -> f.domain.submittedJoinTarget(
+                    scope, pipeline.fence(), "join", "contract", issuer.getPublic(), ACTIVE);
+            assertThatThrownBy(submitted::get).isInstanceOf(TapstateException.class);
+            preparing.submit("contract", initial.signature());
+            assertThatThrownBy(() -> preparing.submit("contract", new byte[64])).isInstanceOf(TapstateException.class);
+            var signed = submitted.get();
+            assertThat(signed.challenge()).isEqualTo(initialChallenge);
+            assertThat(signed.receipt().signature()).isEqualTo(initial.signature());
+            first.admit(signed.challenge(), signed.receipt(), "contract", anchors);
+            assertThatThrownBy(submitted::get).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> preparing.submit("contract", initial.signature())).isInstanceOf(TapstateException.class);
+            assertThat(first.pendingRequest()).isEmpty();
+            assertThatThrownBy(() -> preparing.admit(initialChallenge, initial, "contract", anchors))
+                    .isInstanceOf(TapstateException.class);
+            assertThatThrownBy(preparing::checkpoint).isInstanceOf(TapstateException.class);
+            first.startScan();
+            byte[] row = {1, 2};
+            first.beginFact("42@1");
+            var other = first.dispatch(new MongoJoinResultStore.Change("42@1", "same", row, 1, false));
+            assertThat(other.desired()).isOne();
+            var progress = f.database.getCollection("join_progress");
+            long initialBytes = progress.find().first().getLong("bytes");
+            for (int attempt = 0; attempt < 2; attempt++) {
+                first.peer(other.operation(), "neighbor", row, false);
+                var current = progress.find().first();
+                assertThat(current.getLong("items")).isEqualTo(2);
+                assertThat(current.getLong("bytes")).isGreaterThan(initialBytes + row.length);
+                assertThatThrownBy(() -> first.committed(other.operation())).isInstanceOf(TapstateException.class);
+                if (attempt == 0) first.clearPeers(other.operation());
+                else first.peer(other.operation(), "neighbor", row, true);
+                assertThat(progress.find().first().getLong("bytes")).isEqualTo(initialBytes);
+            }
+            assertThatThrownBy(() -> first.peer(other.operation(), "large", new byte[1024 * 1024], false))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(IoError.DOCUMENT_TOO_LARGE));
+            var secondTarget = progress.find().first();
+            var secondId = secondTarget.get("_id", Document.class).append("destination", "second-target");
+            // Simulate debt left behind by a different physical target in the same Pipeline.
+            for (var occupancy : List.of(new long[]{16_383, 8_000_000}, new long[]{80, 64L * 1024 * 1024 - initialBytes})) {
+                secondTarget.put("items", occupancy[0]);
+                secondTarget.put("bytes", occupancy[1]);
+                progress.insertOne(secondTarget);
+                assertThatThrownBy(() -> first.peer(other.operation(), "neighbor", row, false))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(IoError.JOIN_STAGING_CAPACITY));
+                assertThat(first.nextPeer(other.operation(), null)).isEmpty();
+                progress.deleteOne(new Document("_id", secondId));
+            }
+            first.committed(other.operation());
+            first.settle(other.operation());
+            assertThat(first.confirmPrivate("42@1", true).prefix()).isOne();
+            first.beginFact("41@1");
+            first.stage(new MongoJoinResultStore.Change("41@1", "same", row, 1, false));
+            first.stage(new MongoJoinResultStore.Change("41@1", "same", row, 1, false));
+            assertThat(first.staged().orElseThrow().count()).isEqualTo(2);
+            var interrupted = first.dispatch(first.staged().orElseThrow());
+            assertThat(interrupted.desired()).isEqualTo(3);
+            assertThatThrownBy(() -> first.settle(interrupted.operation())).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> first.confirmPrivate("41@1", true)).isInstanceOf(TapstateException.class);
+            assertThat(first.reclaim()).isOne();
+            code(() -> open.get().prepare(MongoJoinResultStore.retirementContract("out"), "lease",
+                    Instant.now().plusSeconds(90).getEpochSecond()), IoError.JOIN_TARGET_UNPROVEN);
+            var nextRequest = open.get();
+            var takeover = nextRequest.challenge();
+            var renewed = sign.apply(takeover);
+            nextRequest.request(takeover, "contract", renewed.allocation(), renewed.expiresAt());
+            assertThatThrownBy(() -> first.committed(interrupted.operation())).isInstanceOf(TapstateException.class);
+            var second = open.get();
+            assertThat(second.challenge()).isEqualTo(takeover);
+            assertThat(takeover.pending()).isEqualTo(interrupted.operation());
+            assertThatThrownBy(() -> second.admit(takeover, initial, "contract", anchors))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            e -> assertThat(e.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
+            assertThatThrownBy(() -> second.admit(takeover, renewed, "contract", Map.of("orders", "new")))
+                    .isInstanceOf(TapstateException.class);
+            var state = second.admit(takeover, renewed, "contract", anchors);
+            assertThat(state.prefix()).isOne();
+            assertThatThrownBy(() -> first.committed(interrupted.operation())).isInstanceOf(TapstateException.class);
+            var replayed = second.pending().orElseThrow();
+            assertThat(replayed.desired()).isEqualTo(3);
+            second.committed(replayed.operation());
+            second.settle(replayed.operation());
+            second.confirmPrivate("41@1", true);
+            long scan = second.startScan().scan();
+            second.beginFact("42@1");
+            var existing = second.dispatch(new MongoJoinResultStore.Change("42@1", "same", row, 1, false));
+            second.committed(existing.operation());
+            second.settle(existing.operation());
+            second.confirmPrivate("42@1", true);
+            assertThatThrownBy(() -> second.finishScan(scan)).isInstanceOf(TapstateException.class);
+            String absent = second.unseen().orElseThrow();
+            assertThat(absent).isEqualTo("41@1");
+            second.beginFact(absent);
+            var retract = second.dispatch(second.stale().orElseThrow());
+            assertThat(retract.desired()).isOne();
+            second.committed(retract.operation());
+            second.settle(retract.operation());
+            assertThat(second.confirmPrivate(absent, false).prefix()).isEqualTo(4);
+            second.beginFact("41@2");
+            var keyed = new MongoJoinResultStore.Change("41@2", "new-key", new byte[]{3}, 1, true);
+            second.stage(keyed);
+            assertThatThrownBy(() -> second.stage(keyed)).isInstanceOf(TapstateException.class);
+            second.restartFact("41@2");
+            assertThat(second.staged()).isEmpty();
+            second.stage(keyed);
+            var inserted = second.dispatch(second.staged().orElseThrow());
+            second.committed(inserted.operation());
+            second.settle(inserted.operation());
+            second.restartFact("41@2");
+            var staleKey = second.dispatch(second.stale().orElseThrow());
+            assertThat(staleKey.desired()).isZero();
+            second.committed(staleKey.operation());
+            second.settle(staleKey.operation());
+            second.confirmPrivate("41@2", true);
+            assertThat(second.finishScan(scan).complete()).isTrue();
+            assertThat(second.reclaim()).isZero();
+            assertThat(second.reclaim()).isZero();
+            assertThat(second.completedAnchors()).isEqualTo(anchors);
+            var order = new MongoJoinResultStore.Event("orders", 2, 11);
+            var dimension = new MongoJoinResultStore.Event("customers", 2, 21);
+            assertThat(second.beginEvent(order, 10)).isTrue();
+            second.beginFact("41@2", row, order);
+            var write = second.dispatch(new MongoJoinResultStore.Change("41@2", "same", row, 1, false));
+            assertThat(write.desired()).isEqualTo(2);
+            assertThatThrownBy(() -> second.finishEvent(order)).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> second.beginEvent(dimension, 20)).isInstanceOf(TapstateException.class);
+            assertThat(second.reclaimPage()).isFalse();
+            var third = open.get();
+            var nextWriter = third.challenge();
+            var signedAgain = sign.apply(nextWriter);
+            third.request(nextWriter, "contract", signedAgain.allocation(), signedAgain.expiresAt());
+            third.admit(nextWriter, signedAgain, "contract", anchors);
+            assertThat(third.openEvent()).contains(order);
+            assertThat(third.pending().orElseThrow().operation()).isEqualTo(write.operation());
+            assertThatThrownBy(() -> second.committed(write.operation())).isInstanceOf(TapstateException.class);
+            third.committed(write.operation());
+            third.settle(write.operation());
+            assertThatThrownBy(() -> third.finishEvent(order)).isInstanceOf(TapstateException.class);
+            third.confirmPrivate("41@2", true);
+            assertThat(third.origin("41@2")).contains(order);
+            third.finishEvent(order);
+            assertThat(third.openEvent()).isEmpty();
+            assertThat(third.beginEvent(order, 10)).isFalse();
+            assertThatThrownBy(() -> third.beginEvent(new MongoJoinResultStore.Event("orders", 2, 13), 10))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(third.beginEvent(dimension, 20)).isTrue();
+            third.beginFact("41@2", row);
+            var refreshed = third.dispatch(new MongoJoinResultStore.Change("41@2", "same", row, 1, false));
+            third.committed(refreshed.operation());
+            third.settle(refreshed.operation());
+            third.confirmPrivate("41@2", true);
+            third.finishEvent(dimension);
+            assertThat(third.origin("41@2")).contains(order);
+            assertThat(third.beginEvent(dimension, 20)).isFalse();
+            for (long sequence = 12; sequence <= 13; sequence++) {
+                var update = new MongoJoinResultStore.Event("orders", 2, sequence);
+                assertThat(third.beginEvent(update, 10)).isTrue();
+                third.beginFact("41@2", row);
+                var same = third.dispatch(new MongoJoinResultStore.Change("41@2", "same", row, 1, false));
+                assertThat(third.history(same.operation(), "orders").occurrences()).as("unchanged projection at %s", sequence).isOne();
+                third.committed(same.operation());
+                third.settle(same.operation());
+                third.confirmPrivate("41@2", true);
+                third.finishEvent(update);
+            }
+            assertThat(third.reclaim()).isZero();
+            f.domain.joinTrust(id -> issuer.getPublic());
+            code(() -> f.domain.requireJoinRetirement(scope, ACTIVE), IoError.JOIN_TARGET_UNPROVEN);
+            var retire = open.get();
+            var purpose = MongoJoinResultStore.retirementContract("out");
+            var statement = retire.prepare(purpose, "lease", Instant.now().plusSeconds(90).getEpochSecond());
+            try {
+                var signer = java.security.Signature.getInstance("Ed25519");
+                signer.initSign(issuer.getPrivate());
+                signer.update(statement);
+                var signature = signer.sign();
+                code(() -> retire.submit("contract", signature), IoError.JOIN_TARGET_UNPROVEN);
+                retire.submit(purpose, signature);
+            } catch (java.security.GeneralSecurityException failure) { throw new AssertionError(failure); }
+            f.domain.requireJoinRetirement(scope, ACTIVE);
+            code(third::checkpoint, IoError.JOIN_TARGET_UNPROVEN);
+            assertThat(f.domain.hasJoinTarget(scope, ACTIVE)).isTrue();
+            try (var observer = MongoClients.create(MONGO.getReplicaSetUrl()); var session = observer.startSession()) {
+                var database = observer.getDatabase(f.database.getName());
+                session.startTransaction();
+                MongoJoinResultStore.retirement(session, database, scope, id -> issuer.getPublic(), true);
+                session.abortTransaction();
+                assertThat(f.domain.hasJoinTarget(scope, ACTIVE)).isTrue();
+                session.startTransaction();
+                MongoJoinResultStore.retirement(session, database, scope, id -> issuer.getPublic(), true);
+                session.commitTransaction();
+                assertThat(f.domain.hasJoinTarget(scope, ACTIVE)).isFalse();
+            }
+        });
+    }
+
+    @Test void pagedReplicaScanFencesTheWholeSnapshotAndCountsRawBson() {
+        withFixture(f -> {
+            var store = f.domain.srsReplicaControls(f.scope, ACTIVE);
+            var lookup = (SrsReplicaScan) f.domain.srsReplicaLookup(f.scope, ACTIVE);
+            var id = new SrsReplicaId(f.scope, "source", CHAIN, "sales", "", "orders");
+            var point = new SrsTableCheckpoint(new SrsModelKey(CHAIN, "orders", f.scope.cacheIncarnation(), 1, 0), -1);
+            var reserved = store.reserveFirst(id, 1);
+            var building = reserved.startBuild("job", 1, point);
+            assertThat(store.replace(reserved, building)).isTrue();
+            var index = new SrsReplicaScan.Index(new SrsReplicaScan.Table(id, 1, 1, -1), List.of("category"));
+            var physical = f.database.getCollection(reserved.collection());
+            physical.insertMany(java.util.stream.IntStream.range(0, 129)
+                    .mapToObj(i -> new Document("_id", i).append("category", 7).append("body", "x".repeat(1024)))
+                    .toList());
+            assertThat(lookup.prepare(index)).isFalse();
+            var caught = building.finishScan("job", point);
+            assertThat(store.replace(building, caught)).isTrue();
+            var ready = caught.publishReady("job");
+            assertThat(store.replace(caught, ready)).isTrue();
+            assertThat(lookup.prepare(index)).isTrue();
+            assertThat(physical.listIndexes().map(doc -> doc.get("key")).into(new ArrayList<>()))
+                    .contains(new Document("category", 1).append("_id", 1));
+            f.database.runCommand(new Document("profile", 2));
+            var budget = new SrsReplicaScan.Budget(8, 4096);
+            var found = new ArrayList<Integer>();
+            var write = new SrsReplicaControl.Write("delete-last", 0);
+            var pending = ready.beginWrite("job", write);
+            var applied = pending.confirmWrite("job", write);
+            assertThat(lookup.snapshot(Set.of(index), view -> view.scan(index, Map.of("category", 7), budget, page -> {
+                assertThat(page.rows()).hasSizeLessThanOrEqualTo(3);
+                assertThat(page.bsonBytes()).isBetween(1024L, 4096L);
+                if (found.isEmpty()) {
+                    assertThat(store.replace(ready, pending)).isTrue();
+                    assertThat(lookup.snapshot(Set.of(index), ignored -> fail("pending write"))).isFalse();
+                    physical.deleteOne(new Document("_id", 128));
+                    assertThat(store.replace(pending, applied)).isTrue();
+                }
+                page.rows().forEach(row -> found.add((Integer) row.get("_id")));
+            }))).isTrue();
+            assertThat(found).containsExactlyElementsOf(java.util.stream.IntStream.range(0, 129).boxed().toList());
+            f.database.runCommand(new Document("profile", 0));
+            var reads = f.database.getCollection("system.profile").find(new Document("ns", physical.getNamespace().getFullName())
+                    .append("op", new Document("$in", List.of("query", "getmore"))))
+                    .projection(new Document("nreturned", 1)).into(new ArrayList<>());
+            assertThat(reads).isNotEmpty().allSatisfy(read ->
+                    assertThat(((Number) read.get("nreturned")).intValue()).isLessThanOrEqualTo(1));
+            found.clear();
+            assertThat(lookup.snapshot(Set.of(index), view -> {
+                view.scan(index, Map.of("category", 7), new SrsReplicaScan.Budget(2, 4096), page -> {
+                    assertThat(page.rows()).hasSize(2);
+                    page.rows().forEach(row -> found.add((Integer) row.get("_id")));
+                });
+                view.scan(index, Map.of("category", 9), budget, page -> fail("proved empty"));
+            })).isTrue();
+            assertThat(found).hasSize(128).doesNotContain(128);
+            for (var table : List.of(new SrsReplicaScan.Table(id, 2, 1, -1),
+                    new SrsReplicaScan.Table(id, 1, 2, -1), new SrsReplicaScan.Table(id, 1, 1, 1))) {
+                var stale = new SrsReplicaScan.Index(table, index.fields());
+                assertThat(lookup.snapshot(Set.of(stale), ignored -> fail("stale read"))).isFalse();
+            }
+            assertThatThrownBy(() -> lookup.snapshot(Set.of(index), view -> view.scan(index,
+                    Map.of("category", 7), new SrsReplicaScan.Budget(8, 128), page -> fail("oversized row"))))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            e -> assertThat(e.code()).isEqualTo(IoError.DOCUMENT_TOO_LARGE));
+            var next = applied.release("job").startBuild("next", 2, point);
+            assertThat(lookup.snapshot(Set.of(index), view -> {
+                var released = applied.release("job");
+                assertThat(store.replace(applied, released)).isTrue();
+                assertThat(store.replace(released, next)).isTrue();
+            })).isFalse();
+        });
+    }
+
     @Test void replicaLookupUsesOriginalGenerationAndAllIndexedMatches() {
         withFixture(f -> {
             var store = f.domain.srsReplicaControls(f.scope, ACTIVE);

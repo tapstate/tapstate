@@ -45,6 +45,7 @@ final class SrsProjection {
 
     static Envelope nestUpdate(Envelope row, RowDelta delta, SrsSourceProcessor.NestInput input) {
         try {
+            if (delta.completeImages()) return row;
             var after = SrsReplicaRows.afterDelta(row, delta, input.preImage());
             return new Envelope(row.op(), row.ts(), row.src(), row.before(), after, row.schema(), row.positions());
         } catch (SrsReplicaRows.Failure failure) {

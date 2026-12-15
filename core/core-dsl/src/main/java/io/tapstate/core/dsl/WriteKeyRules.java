@@ -46,15 +46,22 @@ public final class WriteKeyRules {
     /** Refuses any upsert in {@code batch} that writes a table its source declared no key for. */
     public static void validate(
             Collection<Resource> batch, Map<String, List<DiscoveredTable>> tablesBySource) {
+        validate(batch, tablesBySource, (pipeline, definitions) -> false);
+    }
+
+    /** Only a proved output model may replace the direct source-key check. */
+    public static void validate(Collection<Resource> batch, Map<String, List<DiscoveredTable>> tablesBySource,
+            java.util.function.BiPredicate<PipelineResource, Map<String, Resource>> verifiedJoin) {
         WriteKeyRules rules = new WriteKeyRules(batch, tablesBySource);
         for (Resource r : batch) {
             if (r instanceof PipelineResource p) {
-                rules.validatePipeline(p);
+                rules.validatePipeline(p, verifiedJoin);
             }
         }
     }
 
-    private void validatePipeline(PipelineResource p) {
+    private void validatePipeline(PipelineResource p,
+            java.util.function.BiPredicate<PipelineResource, Map<String, Resource>> verifiedJoin) {
         boolean matchesOnAKey = false;
         for (SyncElement sync : syncElements(p.serve())) {
             // An explicit match and its per-table fallbacks are judged against each final stream at publication.
@@ -76,6 +83,7 @@ public final class WriteKeyRules {
             // discover before applying is a separate rule's to enforce.
             for (DiscoveredTable table : tablesBySource.getOrDefault(up.source(), List.of())) {
                 if (table.name().equals(up.table()) && table.primaryKey().isEmpty()) {
+                    if (verifiedJoin.test(p, byId)) return;
                     throw noKey(table.name(), up.source());
                 }
             }

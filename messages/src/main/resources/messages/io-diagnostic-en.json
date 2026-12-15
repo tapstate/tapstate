@@ -278,5 +278,21 @@
   "TS0480069": {
     "message": "Pipeline {pipeline} source {source} needs {table} sequence {sequence}; the first retained shared sequence is {firstRetained}.",
     "solution": "Restore the direct read mode and resume from its retained checkpoint."
+  },
+  "TS0480070": {
+    "message": "Pipeline {pipeline} cannot resume because its saved Join state uses an older format.",
+    "solution": "Stop the pipeline and verify that previous writes have finished. Prepare a compatible target, clear the pipeline state and run a full load. Clearing state keeps target data."
+  },
+  "TS0480071": {
+    "message": "Pipeline {pipeline} cannot verify exclusive access to the Join target or confirm that earlier writes have ended.",
+    "solution": "Verify the physical target and its exclusive allocation. Confirm that earlier transactions have committed or rolled back and that their writers have closed before resuming."
+  },
+  "TS0480072": {
+    "message": "Pipeline {pipeline} has no remaining space in its Join replay window.",
+    "solution": "Keep the checkpoint and replay records. Resume after earlier writes settle and cleanup releases space. If a single comparison group still exceeds the limit, review the target matching rules."
+  },
+  "TS0480073": {
+    "message": "Pipeline {pipeline} cannot distinguish Join results using the selected target key.",
+    "solution": "Choose non-null fields that distinguish every result, or prepare a compatible table for repeated rows. Verify existing results before rebuilding."
   }
 }

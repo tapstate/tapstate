@@ -54,6 +54,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
     private final SystemCollections table;
     private final Document address;
     private final String mapName;
+    private final String joinKind;
     private final long addressBytes;
     private final Validation validation;
     private final AtomicReference<Lease> lease = new AtomicReference<>();
@@ -95,6 +96,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         this.access = Objects.requireNonNull(access, "access"); this.placement = Objects.requireNonNull(placement, "placement");
         if (!access.scope.equals(placement.scope())) throw MongoCachePipelineAccess.fenced();
         target = access.operatorDatabase(placement.database(), placement.resource());
+        joinKind = MongoJoinStateDocument.kind(placement.resource());
         table = table(placement.resource()); mapName = placement.mapName();
         address = new Document("scope", MongoPipelinePreparationFacts.scope(placement.scope()))
                 .append("database", placement.database()).append("resource", placement.resource().name())
@@ -158,7 +160,9 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
             Document id = id(entry.getKey());
             byte[] captured = Objects.requireNonNull(entry.getValue(), STATE_FIELD).clone();
             var replacement = row(id, captured);
-            long weight = 2 * (addressBytes + 3L * entry.getKey().length()) + stateBytes(replacement);
+            long payloadBytes = joinKind == null ? stateBytes(replacement)
+                    : replacement.get(STATE_FIELD, Document.class).get("payload", org.bson.RawBsonDocument.class).getByteLength() + 128L;
+            long weight = 2 * (addressBytes + 3L * entry.getKey().length()) + payloadBytes;
             if (!batch.isEmpty() && (batch.size() == BATCH_KEYS || bytes + weight > BATCH_BYTES)) {
                 writeBatch(batch);
                 batch.clear();
@@ -605,6 +609,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
     private Document id(String key) { return new Document("placement", address).append("key", OperatorStateText.encode(Objects.requireNonNull(key, "key"))); }
 
     private Document row(Document id, byte[] value) {
+        if (joinKind != null) return MongoJoinStateDocument.write(access, id, joinKind, value);
         return table == SystemCollections.CACHE_NEST_STATE
                 ? MongoNestStateDocument.write(access, id, value)
                 : new Document("_id", id).append(FORMAT_VERSION_FIELD, 1).append(STATE_FIELD, new Binary(value));
@@ -616,6 +621,27 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
             case Binary binary -> binary.getData().length;
             default -> throw new IllegalStateException("missing state payload");
         };
+    }
+
+    void requireCompatibleJoin(ClientSession session) {
+        // A generation has one writer format. Probe one indexed header per registered placement.
+        // Each actual load, including a batched one, still validates its full payload.
+        var first = rows().find(session, new Document("_id.placement", address)).hintString("operator_placement")
+                .projection(new Document(FORMAT_VERSION_FIELD, 1).append("state.kind", 1)
+                        .append("state.payloadVersion", 1).append("payloadType", new Document("$type", "$state.payload")))
+                .first();
+        if (first == null) return;
+        if (Integer.valueOf(MongoJoinStateDocument.FORMAT).equals(first.get(FORMAT_VERSION_FIELD))) {
+            if (!(first.get(STATE_FIELD) instanceof Document state) || !joinKind.equals(state.get("kind"))
+                    || !Integer.valueOf(1).equals(state.get("payloadVersion")) || !"object".equals(first.get("payloadType"))) {
+                throw access.unreadable("join-state-version");
+            }
+            return;
+        }
+        var id = first.get("_id", Document.class);
+        var row = rows().find(session, new Document("_id", id)).first();
+        if (row == null) throw access.unreadable("join-state");
+        decode(row, id);
     }
 
     void requireCompatibleNest(ClientSession session) {
@@ -655,6 +681,10 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
 
     private byte[] decode(Document row, Document id) {
         if (!id.equals(row.get("_id"))) throw access.unreadable("operator-identity");
+        if (joinKind != null) {
+            if (row.containsKey("pendingRelease") || row.containsKey("releaseKey")) throw access.unreadable("join-state");
+            return MongoJoinStateDocument.read(access, joinKind, row);
+        }
         if (row.containsKey("pendingRelease") || row.containsKey("releaseKey")) {
             if (table != SystemCollections.CACHE_NEST_STATE || !Boolean.TRUE.equals(row.get("pendingRelease"))
                     || !(row.get("releaseKey") instanceof Binary key) || key.getType() != 0)
