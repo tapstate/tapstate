@@ -113,6 +113,7 @@ jobs:
     concurrency:
       group: pipeline-performance-result-delivery
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
