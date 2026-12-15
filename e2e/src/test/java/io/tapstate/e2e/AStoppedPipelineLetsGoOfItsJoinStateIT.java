@@ -386,6 +386,12 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
+    @Test void aDelayedDeleteAndInterruptedMoveAgreeWithUninterruptedDelivery() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("move")) {
+            fixture.verifyDelayedMove();
+        }
+    }
+
     private enum Restart { NONE, DELETED, REINSERTED, MIXED, MANUAL }
 
     private static void verifySignedSnapshot(boolean keyed, Restart restart) throws Exception {
@@ -702,12 +708,26 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
     static Map<String, Object> joinChecks(ControlPlane control) {
         // Cold connector initialization can outlast the check budget. Only a transient
         // timeout may be retried, and it must keep the pipeline blocked throughout.
-        return Await.answered("a completed Join catalog check", Duration.ofSeconds(20), () -> {
+        return Await.answered("a completed Join catalog check", Duration.ofSeconds(90), () -> {
             var report = control.startChecks("replica_load");
-            if (!report.get("findings").toString().contains("did not answer during")) return java.util.Optional.of(report);
-            assertThat(report.get("outcome")).isEqualTo("BLOCKED");
-            return java.util.Optional.empty();
+            return onlyJoinDeadline(report) ? java.util.Optional.empty() : java.util.Optional.of(report);
         });
+    }
+
+    static boolean onlyJoinDeadline(Map<String, Object> report) {
+        if (!"BLOCKED".equals(report.get("outcome")) || !(report.get("findings") instanceof java.util.List<?> findings))
+            return false;
+        boolean timedOut = false;
+        for (var item : findings) {
+            if (!(item instanceof Map<?, ?> finding)) return false;
+            if (!"BLOCK".equals(finding.get("behavior"))) continue;
+            if (!"join-target-identity".equals(finding.get("check")) || !"TS0290010".equals(finding.get("code"))
+                    || !(finding.get("params") instanceof Map<?, ?> params) || params.containsKey("reasonCode")
+                    || !(params.get("reason") instanceof String reason) || !reason.startsWith("it did not answer during "))
+                return false;
+            timedOut = true;
+        }
+        return timedOut;
     }
 
     static void awaitJoinAck(ControlPlane control, MongoDatabase cache, String table, long sequence) {

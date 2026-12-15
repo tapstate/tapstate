@@ -281,7 +281,7 @@ final class ReplicaJoinFixture implements AutoCloseable {
                 false, ", match_fields: [customer_name]");
         launch();
         if (duringLoad) {
-            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            requestStart();
         } else {
             start();
             compare(-1, List.of(List.of(101, "Alice"), List.of(102, "Bob")));
@@ -301,10 +301,12 @@ final class ReplicaJoinFixture implements AutoCloseable {
     }
 
     private void launch() {
-        server = RealProcessServer.startPreparedInJvm(storage.configurationUri(), List.of("-Xmx768m",
+        server = RealProcessServer.launchingPreparedInJvm(storage.configurationUri(), List.of("-Xmx768m",
                 "-XX:ActiveProcessorCount=2", "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0"),
                 storage.connectorDirectory(), port -> List.of(trust, "--tapstate.cluster.id=" + storage.clusterId(),
                         "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2"));
+        // A listening HTTP port can precede installation recovery and login admission.
+        server.awaitReady();
         control = new ControlPlane(server.baseUrl());
         storage.loginAndAwaitBusiness(control);
         System.out.println("Join process " + server.pid() + " log " + server.output());
@@ -336,8 +338,18 @@ final class ReplicaJoinFixture implements AutoCloseable {
                 .findFirst().orElse(-1L);
     }
 
+    private void requestStart() {
+        var answer = Await.answered("a definitive start response", WAIT, () -> {
+            var result = control.start(PIPELINE, List.of(), null);
+            if (result.status() == 409 && "TS0280007".equals(result.body().get("code"))
+                    && onlyJoinDeadline(result.startChecks())) return java.util.Optional.empty();
+            return java.util.Optional.of(result);
+        });
+        assertThat(answer.status()).as("start response %s", answer.body()).isEqualTo(200);
+    }
+
     private void start() {
-        control.lifecycle(PIPELINE, LifecycleVerb.START);
+        requestStart();
         Await.until("the durable Join snapshot and both consumer bounds", WAIT, () -> {
             if (control.failureCode(PIPELINE).isPresent())
                 throw new AssertionError("Join failed " + control.failure(PIPELINE));
@@ -548,7 +560,11 @@ final class ReplicaJoinFixture implements AutoCloseable {
     }
 
     private com.sun.jdi.event.EventSet hold(String name, int count, Action action) throws Exception {
-        var vm = server.attachDebugger();
+        return hold(server.attachDebugger(), name, count, action);
+    }
+
+    private static com.sun.jdi.event.EventSet hold(com.sun.jdi.VirtualMachine vm, String name,
+            int count, Action action) throws Exception {
         var method = vm.classesByName("io.tapstate.adapters.mongostore.MongoJoinResultStore")
                 .getFirst().methodsByName(name).getFirst();
         var point = vm.eventRequestManager().createBreakpointRequest(method.location());
@@ -566,12 +582,80 @@ final class ReplicaJoinFixture implements AutoCloseable {
         }
     }
 
+    /** Compare the same changes twice, once without interference and once with the original ACK held. */
+    void verifyDelayedMove() throws Exception {
+        seed("(7,'C7',0,'Alice'),(8,'B',7,'Bob'),(9,'C7',7,'Carol')");
+        execute(mysql, "INSERT INTO orders VALUES(102,'B',8,50)");
+        prepare("SELECT o.id AS order_id, c.id AS customer_id FROM o JOIN c ON o.code=c.code");
+        launch();
+        start();
+        List<List<Object>> initial = List.of(List.of(101, 7), List.of(101, 9), List.of(102, 8));
+        List<List<Object>> deleted = List.of(List.of(101, 7), List.of(102, 8));
+        List<List<Object>> moved = List.of(List.of(102, 7), List.of(102, 8));
+        compare(-1, initial);
+        String delete = "DELETE FROM customers WHERE id=9";
+        String move = "UPDATE customers SET code='B' WHERE id=7";
+        execute(mysql, delete);
+        compare(0, deleted);
+        var afterDelete = activeKeys();
+        execute(mysql, move);
+        compare(1, moved);
+        var afterMove = activeKeys();
+        execute(mysql, "UPDATE customers SET code='C7' WHERE id=7");
+        execute(mysql, "INSERT INTO customers VALUES(9,'C7',7,'Carol')");
+        compare(3, initial);
+        var held = hold("beginEvent", 1, () -> execute(mysql, delete));
+        try {
+            Await.until("replica ahead of delayed consumer", WAIT,
+                    () -> replica("customers").getLong("acknowledgedThrough") == 4,
+                    () -> "replica=" + replica("customers"));
+            assertThat(ack("customers")).isEqualTo(3);
+            assertThat(orders.countDocuments()).isEqualTo(3);
+        } finally {
+            held.resume();
+        }
+        compare(4, deleted);
+        assertThat(activeKeys()).isEqualTo(afterDelete);
+        hold(held.virtualMachine(), "committed", 1, () -> execute(mysql, move));
+        assertThat(ack("customers")).isEqualTo(4);
+        assertThat(head()).containsKeys("pending", "event", "fact");
+        assertThat(orders.countDocuments(new Document("order_id", 101))).isZero();
+        var windows = PIPELINE_KEY_MOVE_WINDOWS.on(reader.getDatabase(storage.configurationDatabase()));
+        var window = windows.find(new Document("_id", PIPELINE)).first();
+        System.out.println("Join at interrupted move " + window + " event=" + head().get("event") + " ACK=" + ack("customers"));
+        server.kill();
+        server.close();
+        launch();
+        Await.until("interrupted move to require withdrawal of the old writer", WAIT,
+                () -> control.failureCode(PIPELINE).isPresent(), () -> control.state(PIPELINE).toString());
+        System.out.println("Join at restart " + control.failureCode(PIPELINE) + " window="
+                + windows.find(new Document("_id", PIPELINE)).first() + " event=" + head().get("event") + " ACK=" + ack("customers"));
+        assertThat(control.failureCode(PIPELINE)).contains(IoError.JOIN_TARGET_UNPROVEN.code());
+        stop();
+        signTarget(control, keys, out);
+        start();
+        awaitJoinAck(control, cache, "customers", 5);
+        long through = tail("customers");
+        compare(through, moved);
+        assertThat(activeKeys()).isEqualTo(afterMove);
+    }
+
+    private List<String> activeKeys() {
+        var results = CACHE_JOIN_RESULTS.on(cache);
+        var keys = results.find(new Document("active", true)).map(row -> {
+            assertThat(row).containsEntry("keyed", true).containsEntry("count", 1L);
+            return row.getString("value");
+        }).into(new ArrayList<>());
+        assertThat(keys).hasSize(2).doesNotHaveDuplicates();
+        return keys.stream().sorted().toList();
+    }
+
     void verifyInterruptedDimension() throws Exception {
         seed("(7,'C7',0,'Alice'),(8,'C7',7,'Bob')");
         prepare("SELECT o.id AS order_id, c.id AS customer_id FROM o JOIN c ON o.code=c.code");
         launch();
         assertThat(joinChecks(control).get("outcome")).isNotEqualTo("BLOCKED");
-        interruptCommit(2, () -> control.lifecycle(PIPELINE, LifecycleVerb.START));
+        interruptCommit(2, this::requestStart);
         var interrupted = head();
         assertThat(interrupted).containsEntry("prefix", 0L).containsKeys("pending", "fact");
         assertThat(orders.countDocuments()).isEqualTo(2);
@@ -593,7 +677,7 @@ final class ReplicaJoinFixture implements AutoCloseable {
         assertThat(ack("customers")).isEqualTo(-1);
         signTarget(control, keys, out);
         // Pause the asynchronous reclaimer. A settled scan may publish its bounds and open CDC.
-        var cleanup = hold("reclaimPage", 1, () -> control.lifecycle(PIPELINE, LifecycleVerb.START));
+        var cleanup = hold("reclaimPage", 1, this::requestStart);
         try {
             assertThat(head()).containsEntry("complete", true);
             assertThat(head().getLong("items")).isPositive();
@@ -640,7 +724,7 @@ final class ReplicaJoinFixture implements AutoCloseable {
         try (var writes = orders.watch().maxAwaitTime(250, java.util.concurrent.TimeUnit.MILLISECONDS).cursor();
                 var updates = progress.watch(List.of(new Document("$match",
                 new Document("documentKey._id.step", "widen")))).maxAwaitTime(250, java.util.concurrent.TimeUnit.MILLISECONDS).cursor()) {
-            interruptCommit(2, () -> control.lifecycle(PIPELINE, LifecycleVerb.START));
+            interruptCommit(2, this::requestStart);
             var interrupted = head();
             assertThat(interrupted).containsEntry("fragment", 1L).containsEntry("prefix", 0L)
                     .containsEntry("complete", false).containsKeys("pending", "fact");
@@ -769,7 +853,7 @@ final class ReplicaJoinFixture implements AutoCloseable {
         assertThat(orders.deleteMany(new Document()).getDeletedCount()).isEqualTo(3);
         signTarget(control, keys, out);
         assertThat(joinChecks(control).get("outcome")).isNotEqualTo("BLOCKED");
-        interruptCommit(2, () -> control.lifecycle(PIPELINE, LifecycleVerb.START));
+        interruptCommit(2, this::requestStart);
         var checkpoint = head();
         assertThat(checkpoint).containsEntry("complete", false).containsEntry("prefix", 1L).containsKey("pending");
         assertThat(checkpoint.get("_id", Document.class).get("scope")).isEqualTo(NativePipelineScopes.document(next));
@@ -858,7 +942,7 @@ final class ReplicaJoinFixture implements AutoCloseable {
             var chain = SRS_CHAINS.on(cache).find(new Document("captureId", capture)).first();
             return chain != null && chain.get("checkpoint") != null;
         }, () -> capture);
-        interruptCommit(keyed ? 2 : 1, () -> control.lifecycle(PIPELINE, LifecycleVerb.START));
+        interruptCommit(keyed ? 2 : 1, this::requestStart);
         var interrupted = head();
         assertThat(interrupted).containsEntry("prefix", 0L).containsEntry("complete", false).containsKeys("pending", "fact");
         assertThat(orders.countDocuments()).isEqualTo(2);
@@ -885,7 +969,7 @@ final class ReplicaJoinFixture implements AutoCloseable {
         assertThat(orders.countDocuments()).isEqualTo(2);
         assertThat(ack("orders")).isEqualTo(-1);
         signTarget(control, keys, out);
-        var held = hold("finishScan", 1, () -> control.lifecycle(PIPELINE, LifecycleVerb.START));
+        var held = hold("finishScan", 1, this::requestStart);
         var expected = new ArrayList<List<Object>>();
         expected.add(keyed ? List.of(42, 9, 45) : List.of(45));
         if (reinsert) expected.add(keyed ? List.of(41, 9, 91) : List.of(91));
