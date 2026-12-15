@@ -344,6 +344,10 @@ public final class McpOperationExecutor {
             String message = nonBlankString(payload.get("reason"), "The pipeline preview failed.");
             body.put("code", code);
             body.put("message", message);
+            String solution = nonBlankString(payload.get("solution"), null);
+            if (solution != null) {
+                body.put("solution", solution);
+            }
             body.put("params", payload.get("params") instanceof Map<?, ?> params ? stringKeyMap(params) : Map.of());
             if (runId != null) {
                 body.put("runId", runId);

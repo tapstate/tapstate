@@ -1,6 +1,5 @@
 package io.tapstate.control.restapi;
 
-import io.tapstate.core.common.ActuationErrorDefinitions;
 import io.tapstate.control.core.ArtifactDraft;
 import io.tapstate.control.core.PipelinePreviewEvent;
 import io.tapstate.control.core.PipelinePreviewCommand;
@@ -292,37 +291,42 @@ class PipelinePreviewController {
         }
     }
 
-    private static final java.util.List<io.tapstate.core.common.ProductErrorDefinition> LOCALIZED_FAILURES = java.util.List.of(
-            ActuationErrorDefinitions.PREVIEW_ASSOCIATION_KEY_DROPPED,
-            io.tapstate.core.common.PipelineDraftErrorDefinitions.REVISION_CONFLICT,
-            io.tapstate.core.common.PipelineDraftErrorDefinitions.NOT_FOUND);
+    private static final MessageCatalog MESSAGES = MessageCatalog.bundled();
 
     private static PipelinePreviewEvent localizeFailure(PipelinePreviewEvent event, Locale locale) {
         var payload = event.payload();
-        if (!"run.failed".equals(event.kind()) || !(payload.get("params") instanceof Map<?, ?> rawParameters)) {
+        if (!"run.failed".equals(event.kind())
+                || !(payload.get("code") instanceof String code)
+                || !(payload.get("params") instanceof Map<?, ?> rawParameters)) {
             return event;
         }
-        io.tapstate.core.common.ProductErrorDefinition definition = null;
-        for (var candidate : LOCALIZED_FAILURES) {
-            if (candidate.code().equals(payload.get("code"))) {
-                definition = candidate;
-                break;
-            }
-        }
-        if (definition == null) {
+        Map<String, Object> parameters = extractParameters(rawParameters);
+        if (parameters == null || MESSAGES.renderComplete(code, parameters).isEmpty()) {
             return event;
         }
-        Map<String, Object> parameters = new LinkedHashMap<>();
-        for (String name : definition.parameters()) {
-            if (!(rawParameters.get(name) instanceof String value)) {
-                return event;
-            }
-            parameters.put(name, value);
-        }
+        MessageCatalog.Rendered rendered = MESSAGES.render(code, parameters, locale);
         var localized = new LinkedHashMap<>(payload);
-        localized.put("reason", MessageCatalog.bundled().render(definition.code(), parameters, locale).message());
+        localized.put("reason", rendered.message());
+        if (rendered.solution() != null && !rendered.solution().isBlank()) {
+            localized.put("solution", rendered.solution());
+        }
         return new PipelinePreviewEvent(event.runId(), event.candidateHash(), event.seq(), event.kind(),
                 event.at(), localized);
+    }
+
+    private static Map<String, Object> extractParameters(Map<?, ?> rawParameters) {
+        Map<String, Object> parameters = new LinkedHashMap<>();
+        for (var entry : rawParameters.entrySet()) {
+            if (!(entry.getKey() instanceof String name) || !isSafeScalar(entry.getValue())) {
+                return null;
+            }
+            parameters.put(name, entry.getValue());
+        }
+        return parameters;
+    }
+
+    private static boolean isSafeScalar(Object value) {
+        return value instanceof String || value instanceof Number || value instanceof Boolean;
     }
 
     private static final class SerializationOutputStream extends OutputStream {

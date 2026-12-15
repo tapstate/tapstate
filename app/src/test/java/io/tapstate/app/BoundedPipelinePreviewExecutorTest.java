@@ -426,6 +426,296 @@ class BoundedPipelinePreviewExecutorTest {
     }
 
     @Test
+    void failurePayloadRendersCodedDiagnosticsSolutionsAndRedactsCredentials() throws Exception {
+        HazelcastInstance member = member("preview-executor-coded-diagnostics");
+        BoundedPipelinePreviewExecutor executor = executor(member);
+        try {
+            Object stream = stream(executor);
+            Map<String, Object> nestParams = Map.of(
+                    "embedPath", "orders",
+                    "fields", "case_no",
+                    "parentKey", "hospital_code, case_no");
+            Map<String, Object> nestFailure = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new TapstateException(io.tapstate.runtime.engine.nest.NestError.EMBED_TARGET_NOT_PARENT_KEY,
+                            nestParams, null));
+            var expectedNest = io.tapstate.messages.MessageCatalog.bundled()
+                    .render(io.tapstate.runtime.engine.nest.NestError.EMBED_TARGET_NOT_PARENT_KEY, nestParams);
+            assertThat(nestFailure)
+                    .containsEntry("code", "TS0490002")
+                    .containsEntry("reason", expectedNest.message())
+                    .containsEntry("solution", expectedNest.solution())
+                    .containsEntry("params", nestParams);
+
+            Map<String, Object> numericParams = Map.of("vertices", 33, "limit", 32);
+            Map<String, Object> numericFailure = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new TapstateException(io.tapstate.runtime.engine.nest.NestError.RESOLVER_VERTEX_LIMIT_EXCEEDED,
+                            numericParams, null));
+            var expectedNumeric = io.tapstate.messages.MessageCatalog.bundled()
+                    .render(io.tapstate.runtime.engine.nest.NestError.RESOLVER_VERTEX_LIMIT_EXCEEDED,
+                            Map.of("vertices", "33", "limit", "32"));
+            assertThat(numericFailure)
+                    .containsEntry("code", "TS0490010")
+                    .containsEntry("reason", expectedNumeric.message())
+                    .containsEntry("solution", expectedNumeric.solution())
+                    .containsEntry("params", Map.of("vertices", "33", "limit", "32"));
+
+            Map<String, Object> wrapped = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new IllegalStateException("wrapper",
+                            new TapstateException(io.tapstate.core.dsl.aggregate.AggregateError.KEY_REQUIRED,
+                                    Map.of("step", "totals", "from", "orders"), null)));
+            var expectedAggregate = io.tapstate.messages.MessageCatalog.bundled()
+                    .render(io.tapstate.core.dsl.aggregate.AggregateError.KEY_REQUIRED,
+                            Map.of("step", "totals", "from", "orders"));
+            assertThat(wrapped)
+                    .containsEntry("code", "TS0500003")
+                    .containsEntry("reason", expectedAggregate.message())
+                    .containsEntry("solution", expectedAggregate.solution())
+                    .containsEntry("params", Map.of("step", "totals", "from", "orders"));
+
+            Map<String, Object> redacted = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new TapstateException(io.tapstate.adapters.pdk.ConnectorError.READ_FAILED,
+                            Map.of("connector", "mongodb",
+                                    "detail", "failed on mongodb://admin:supersecret@db.internal:27017/app\n\tat Driver.read(Driver.java:10)"),
+                            null));
+            assertThat(redacted).containsEntry("code", "TS0060028");
+            assertThat(String.valueOf(redacted.get("reason")))
+                    .doesNotContain("supersecret")
+                    .doesNotContain("Driver.read")
+                    .contains("<redacted>");
+            assertThat(String.valueOf(redacted.get("params")))
+                    .doesNotContain("supersecret")
+                    .doesNotContain("Driver.read");
+            assertThat(redacted).containsKey("solution");
+
+            Map<String, Object> refusedWithSecret = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new TapstateException(ActuationError.PREVIEW_REFUSED,
+                            Map.of("reason", "cannot reach mongodb://admin:topsecret@db.internal:27017/app\nstack"), null));
+            assertThat(refusedWithSecret)
+                    .containsEntry("code", ActuationError.PREVIEW_REFUSED.code())
+                    .doesNotContainKey("params");
+            assertThat(String.valueOf(refusedWithSecret.get("reason")))
+                    .doesNotContain("topsecret")
+                    .doesNotContain("stack")
+                    .contains("<redacted>");
+
+            Map<String, Object> refusedBlank = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new TapstateException(ActuationError.PREVIEW_REFUSED, Map.of("reason", "   "), null));
+            assertThat(refusedBlank)
+                    .containsEntry("code", ActuationError.PREVIEW_REFUSED.code())
+                    .containsEntry("reason", "the preview could not be completed safely");
+
+            Map<String, Object> zeroParams = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new TapstateException(io.tapstate.control.core.ControlError.PREVIEW_OVERLOADED, Map.of(), null));
+            var expectedZero = io.tapstate.messages.MessageCatalog.bundled()
+                    .render(io.tapstate.control.core.ControlError.PREVIEW_OVERLOADED, Map.of());
+            assertThat(zeroParams)
+                    .containsEntry("code", io.tapstate.control.core.ControlError.PREVIEW_OVERLOADED.code())
+                    .containsEntry("reason", expectedZero.message())
+                    .containsEntry("solution", expectedZero.solution())
+                    .containsEntry("params", Map.of());
+
+            Map<String, Object> incompletePlaceholders = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new TapstateException(io.tapstate.runtime.engine.nest.NestError.EMBED_TARGET_NOT_PARENT_KEY,
+                            Map.of("embedPath", "orders"), null));
+            assertThat(incompletePlaceholders)
+                    .containsEntry("code", "TS0490002")
+                    .containsEntry("reason", "the preview could not be completed safely")
+                    .doesNotContainKey("params");
+
+            String overlong = "jdbc:mysql://root:dbsecret@10.0.0.1:3306/his " + "a".repeat(600) + "\r\nsecond-line";
+            Map<String, Object> sanitizedJdbc = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new TapstateException(ActuationError.PREVIEW_REFUSED, Map.of("reason", overlong), null));
+            assertThat(String.valueOf(sanitizedJdbc.get("reason")))
+                    .doesNotContain("dbsecret")
+                    .doesNotContain("second-line")
+                    .contains("jdbc:mysql://<redacted>@10.0.0.1:3306/his")
+                    .endsWith(" ...");
+
+            Map<String, Object> carriageReturnOnly = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new TapstateException(ActuationError.PREVIEW_REFUSED,
+                            Map.of("reason", "first line\rsecond line"), null));
+            assertThat(carriageReturnOnly)
+                    .containsEntry("reason", "first line ...");
+
+            Map<String, Object> singleLineOverlong = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new TapstateException(ActuationError.PREVIEW_REFUSED,
+                            Map.of("reason", "x".repeat(600)), null));
+            assertThat(String.valueOf(singleLineOverlong.get("reason")))
+                    .hasSize(516)
+                    .endsWith(" ...");
+        } finally {
+            executor.close();
+            member.shutdown();
+        }
+    }
+
+    @Test
+    void invalidNestTopologyFailsBeforeSourceSamplingWithCodedReasonAndSolution() throws Exception {
+        HazelcastInstance member = member("preview-executor-nest-preflight");
+        InMemoryStorePort store = new InMemoryStorePort();
+        store.artifacts().save(new io.tapstate.core.model.SourceResource("his_src", null, "mysql", Map.of("host", "h"),
+                io.tapstate.core.model.SourceMode.CDC,
+                List.of(io.tapstate.core.model.TableRef.literal("cases"),
+                        io.tapstate.core.model.TableRef.literal("items")),
+                null, null));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("his_src", "mysql", 1L,
+                new io.tapstate.spi.store.SourceModel(List.of(
+                        new io.tapstate.spi.store.SourceTable("cases", List.of(
+                                new io.tapstate.spi.store.SourceField("hospital_code", "varchar", io.tapstate.core.common.TapstateType.STRING),
+                                new io.tapstate.spi.store.SourceField("case_no", "varchar", io.tapstate.core.common.TapstateType.STRING)),
+                                List.of("hospital_code", "case_no"), List.of()),
+                        new io.tapstate.spi.store.SourceTable("items", List.of(
+                                new io.tapstate.spi.store.SourceField("id", "bigint", io.tapstate.core.common.TapstateType.INT64),
+                                new io.tapstate.spi.store.SourceField("case_no", "varchar", io.tapstate.core.common.TapstateType.STRING)),
+                                List.of("id"), List.of())))));
+        io.tapstate.core.model.Embed childEmbed = new io.tapstate.core.model.Embed(
+                "i", Map.of("case_no", "case_no"), io.tapstate.core.model.EmbedAs.ARRAY,
+                "items", null, null, null, null, null);
+        Step nestStep = Step.inline("case_tree",
+                FromClause.aliases(Map.of("c", FromRef.literal("his_src.cases"), "i", FromRef.literal("his_src.items"))),
+                new TransformBody.Nest(null, null, new io.tapstate.core.model.NestRoot(
+                        "c", List.of("hospital_code", "case_no"), null, null, List.of(childEmbed))),
+                null);
+        PipelineResource pipeline = new PipelineResource("his_pipeline", null,
+                List.of(SourceRef.spec("his_src", true)), List.of(nestStep),
+                new ViewBlock.Inline("case_view", FromRef.literal("case_tree"), "case_no", null),
+                null, null, null);
+        String canonical = new io.tapstate.core.model.canonical.CanonicalWriter().write(pipeline);
+
+        var connectorCalls = new java.util.concurrent.atomic.AtomicInteger();
+        ConnectorProvisioner countingProvisioner = connectorId -> {
+            connectorCalls.incrementAndGet();
+            throw new AssertionError("source connector must not be opened before topology validation");
+        };
+        io.tapstate.spi.capture.BoundedSnapshotQueryPort snapshotQueries =
+                mock(io.tapstate.spi.capture.BoundedSnapshotQueryPort.class);
+        BoundedPipelinePreviewExecutor executor = new BoundedPipelinePreviewExecutor(
+                store, countingProvisioner, member, NestSettings.defaults(), java.time.Clock.systemUTC(),
+                snapshotQueries);
+        try {
+            var stream = executor.preview(new PipelinePreviewRequest(
+                    "run-invalid-nest", "author", "his_pipeline", "case_view", 5, "sample-invalid-nest",
+                    "candidate-hash", List.of(canonical), Instant.now().plusSeconds(10)));
+
+            PipelinePreviewEvent failed = stream.next();
+            assertThat(failed).isNotNull();
+            assertThat(failed.kind()).isEqualTo("run.failed");
+            Map<String, Object> expectedParams = Map.of(
+                    "embedPath", "items",
+                    "fields", "case_no",
+                    "parentKey", "hospital_code, case_no");
+            var expected = io.tapstate.messages.MessageCatalog.bundled()
+                    .render(io.tapstate.runtime.engine.nest.NestError.EMBED_TARGET_NOT_PARENT_KEY, expectedParams);
+            assertThat(failed.payload())
+                    .containsEntry("code", "TS0490002")
+                    .containsEntry("reason", expected.message())
+                    .containsEntry("solution", expected.solution())
+                    .containsEntry("params", expectedParams);
+            assertThat(stream.next()).isNull();
+            assertThat(connectorCalls).hasValue(0);
+            verifyNoInteractions(snapshotQueries);
+            Map<String, String> leases = member.getMap(BoundedPipelinePreviewExecutor.LEASE_MAP);
+            assertThat(leases).isEmpty();
+        } finally {
+            executor.close();
+            member.shutdown();
+        }
+    }
+
+    @Test
+    void validCompositeKeyNestPreviewCompletesAfterPreSampleTopologyValidation() throws Exception {
+        HazelcastInstance member = member("preview-executor-nest-happy");
+        InMemoryStorePort store = new InMemoryStorePort();
+        store.artifacts().save(new io.tapstate.core.model.SourceResource("his_src", null, "mysql", Map.of("host", "h"),
+                io.tapstate.core.model.SourceMode.CDC,
+                List.of(io.tapstate.core.model.TableRef.literal("cases"),
+                        io.tapstate.core.model.TableRef.literal("items")),
+                null, null));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("his_src", "mysql", 1L,
+                new io.tapstate.spi.store.SourceModel(List.of(
+                        new io.tapstate.spi.store.SourceTable("cases", List.of(
+                                new io.tapstate.spi.store.SourceField("hospital_code", "varchar", io.tapstate.core.common.TapstateType.STRING),
+                                new io.tapstate.spi.store.SourceField("case_no", "varchar", io.tapstate.core.common.TapstateType.STRING),
+                                new io.tapstate.spi.store.SourceField("patient", "varchar", io.tapstate.core.common.TapstateType.STRING)),
+                                List.of("hospital_code", "case_no"), List.of()),
+                        new io.tapstate.spi.store.SourceTable("items", List.of(
+                                new io.tapstate.spi.store.SourceField("id", "bigint", io.tapstate.core.common.TapstateType.INT64),
+                                new io.tapstate.spi.store.SourceField("hospital_code", "varchar", io.tapstate.core.common.TapstateType.STRING),
+                                new io.tapstate.spi.store.SourceField("case_no", "varchar", io.tapstate.core.common.TapstateType.STRING),
+                                new io.tapstate.spi.store.SourceField("sku", "varchar", io.tapstate.core.common.TapstateType.STRING)),
+                                List.of("id"), List.of())))));
+        Map<String, String> fullJoin = new java.util.LinkedHashMap<>();
+        fullJoin.put("hospital_code", "hospital_code");
+        fullJoin.put("case_no", "case_no");
+        io.tapstate.core.model.Embed childEmbed = new io.tapstate.core.model.Embed(
+                "i", fullJoin, io.tapstate.core.model.EmbedAs.ARRAY,
+                "items", null, null, null, null, null);
+        Step nestStep = Step.inline("case_tree",
+                FromClause.aliases(Map.of("c", FromRef.literal("his_src.cases"), "i", FromRef.literal("his_src.items"))),
+                new TransformBody.Nest(null, null, new io.tapstate.core.model.NestRoot(
+                        "c", List.of("hospital_code", "case_no"), null, null, List.of(childEmbed))),
+                null);
+        PipelineResource pipeline = new PipelineResource("his_pipeline", null,
+                List.of(SourceRef.spec("his_src", true)), List.of(nestStep),
+                new ViewBlock.Inline("case_view", FromRef.literal("case_tree"), "case_no", null),
+                null, null, null);
+        String canonical = new io.tapstate.core.model.canonical.CanonicalWriter().write(pipeline);
+
+        io.tapstate.spi.capture.BoundedSnapshotQueryPort stubQueries = new io.tapstate.spi.capture.BoundedSnapshotQueryPort() {
+            @Override
+            public String cacheIdentity(io.tapstate.spi.capture.BoundedSnapshotQueryRequest request) {
+                return "stub-mysql";
+            }
+
+            @Override
+            public io.tapstate.spi.capture.BoundedSnapshotQueryResult query(
+                    io.tapstate.spi.capture.BoundedSnapshotQueryRequest request) {
+                if ("cases".equals(request.table().name())) {
+                    return new io.tapstate.spi.capture.BoundedSnapshotQueryResult(
+                            List.of(Envelope.read(1L, "cases",
+                                    Map.of("hospital_code", "h1", "case_no", "c1", "patient", "Alice"), Map.of())),
+                            true, false, true, 1, Instant.EPOCH);
+                }
+                return new io.tapstate.spi.capture.BoundedSnapshotQueryResult(
+                        List.of(Envelope.read(2L, "items",
+                                Map.of("id", 10L, "hospital_code", "h1", "case_no", "c1", "sku", "sku-a"), Map.of())),
+                        true, false, true, 1, Instant.EPOCH);
+            }
+        };
+        BoundedPipelinePreviewExecutor executor = new BoundedPipelinePreviewExecutor(
+                store, connectorId -> null, member, NestSettings.defaults(), java.time.Clock.systemUTC(),
+                stubQueries);
+        try {
+            var stream = executor.preview(new PipelinePreviewRequest(
+                    "run-valid-nest", "author", "his_pipeline", "case_view", 5, null,
+                    "candidate-hash", List.of(canonical), Instant.now().plusSeconds(30)));
+
+            List<PipelinePreviewEvent> events = new java.util.ArrayList<>();
+            PipelinePreviewEvent event;
+            while ((event = stream.next()) != null) {
+                events.add(event);
+            }
+            assertThat(events).extracting(PipelinePreviewEvent::kind)
+                    .startsWith("sample.completed", "step.completed")
+                    .endsWith("result.completed", "run.completed");
+            PipelinePreviewEvent result = events.stream()
+                    .filter(e -> "result.completed".equals(e.kind())).findFirst().orElseThrow();
+            assertThat(result.payload()).containsEntry("rowCount", 1).containsEntry("rootRows", 1);
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> docs = (List<Map<String, Object>>) result.payload().get("documents");
+            assertThat(docs).singleElement().satisfies(doc -> {
+                assertThat(doc).containsEntry("hospital_code", "h1").containsEntry("case_no", "c1");
+                assertThat((List<?>) doc.get("items")).hasSize(1);
+            });
+            Map<String, String> leases = member.getMap(BoundedPipelinePreviewExecutor.LEASE_MAP);
+            assertThat(leases).isEmpty();
+        } finally {
+            executor.close();
+            member.shutdown();
+        }
+    }
+
+    @Test
     void decodesTraceForFilterUnwindAndJsAndIgnoresMalformedFields() throws Exception {
         HazelcastInstance member = member("preview-executor-trace-shapes");
         BoundedPipelinePreviewExecutor executor = executor(member);

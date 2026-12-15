@@ -458,6 +458,108 @@ class BoundedPipelinePreviewIT {
         }
     }
 
+    @Test
+    void reportsInvalidNestTopologyBeforeSamplingWithLocalizedGuidance(@TempDir Path directory) throws Exception {
+        try (var storage = PreparedNativeStore.create(); ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+            ControlPlane control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            Path source = Files.createDirectory(directory.resolve("source"));
+            Files.writeString(source.resolve("cases.csv"), """
+                    hospital_code,case_no,patient_name
+                    h1,c1,Alice
+                    """);
+            Files.writeString(source.resolve("items.csv"), """
+                    id,hospital_code,case_no,sku
+                    item-1,h1,c1,sku-a
+                    """);
+            control.discoverSchema(SOURCE_ID, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+
+            Path unreachable = directory.resolve("missing-source");
+            Path target = source.resolve("preview-target");
+            Map<String, Object> expectedParams = Map.of(
+                    "embedPath", "items",
+                    "fields", "case_no",
+                    "parentKey", "hospital_code, case_no");
+
+            List<Map<String, Object>> englishEvents = previewCompositeNest(
+                    control, unreachable, target, "case_no: case_no", "en");
+            assertThat(englishEvents).extracting(event -> event.get("kind"))
+                    .as("invalid nest topology events: %s", englishEvents)
+                    .containsExactly("run.accepted", "compile.completed", "run.failed");
+            Map<String, Object> english = payload(englishEvents, "run.failed");
+            assertThat(english)
+                    .containsEntry("code", "TS0490002")
+                    .containsEntry("params", expectedParams);
+            assertThat((String) english.get("reason"))
+                    .contains("items", "case_no", "hospital_code, case_no")
+                    .doesNotContain("the preview could not be completed safely");
+            assertThat((String) english.get("solution"))
+                    .contains("Join on the parent's key.");
+
+            Map<String, Object> simplified = payload(
+                    previewCompositeNest(control, unreachable, target, "case_no: case_no", "zh-CN"), "run.failed");
+            Map<String, Object> traditional = payload(
+                    previewCompositeNest(control, unreachable, target, "case_no: case_no", "zh-TW"), "run.failed");
+            assertThat(simplified).containsEntry("code", "TS0490002").containsEntry("params", expectedParams);
+            assertThat(traditional).containsEntry("code", "TS0490002").containsEntry("params", expectedParams);
+            assertThat((String) simplified.get("reason")).contains("\u7236\u952e\u4e3a hospital_code, case_no");
+            assertThat((String) simplified.get("solution")).contains("\u4f7f\u7528\u7236\u952e\u5173\u8054");
+            assertThat((String) traditional.get("reason")).contains("\u7236\u9375\u70ba hospital_code, case_no");
+            assertThat((String) traditional.get("solution")).contains("\u4f7f\u7528\u7236\u9375\u95dc\u806f");
+
+            List<Map<String, Object>> repaired = previewCompositeNest(
+                    control, source, target, "hospital_code: hospital_code, case_no: case_no", "en");
+            assertThat(repaired).extracting(event -> event.get("kind"))
+                    .as("repaired nest preview events: %s", repaired)
+                    .startsWith("run.accepted", "compile.completed", "sample.completed")
+                    .endsWith("result.completed", "run.completed");
+            Map<?, ?> caseDoc = documentBy(documents(payload(repaired, "result.completed")), "case_no", "c1");
+            assertThat((List<?>) caseDoc.get("items")).hasSize(1);
+            assertThat(target).doesNotExist();
+        }
+    }
+
+    private static List<Map<String, Object>> previewCompositeNest(
+            ControlPlane control, Path source, Path target, String joinOn, String language) {
+        String sourceDraft = """
+                version: tapstate/v1
+                kind: source
+                id: preview_source
+                connector: e2e_file
+                config: { uri: "%s" }
+                mode: cdc
+                tables: [ cases, items ]
+                """.formatted(source);
+        String pipeline = """
+                version: tapstate/v1
+                kind: pipeline
+                id: preview_pipeline
+                source: preview_source
+                transforms:
+                  - id: case_tree
+                    type: nest
+                    from: { c: cases, i: items }
+                    root:
+                      from: c
+                      key: [ hospital_code, case_no ]
+                      embed:
+                        - from: i
+                          on: { %s }
+                          as: array
+                          path: items
+                serve:
+                  from: case_tree
+                  sync:
+                    - { id: preview_sync, source: preview_target }
+                """.formatted(joinOn);
+        return control.preview(PIPELINE_ID, "preview_sync", 5, SAMPLE_ID + "-composite-nest",
+                List.of(new ControlPlane.PreviewDraft("source.tap.yml", sourceDraft),
+                        new ControlPlane.PreviewDraft("pipeline.tap.yml", pipeline),
+                        new ControlPlane.PreviewDraft("target.tap.yml", targetYaml(target))), language);
+    }
+
     private static List<Map<String, Object>> previewCompositeAssociation(
             ControlPlane control, Path source, String fields, String language) {
         String sourceDraft = """
