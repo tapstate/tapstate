@@ -996,6 +996,45 @@ class OpenAiCompatibleClientTest {
                 assertThat(received.get()).as("fix request with lastValidationDiagnostics must force tool_choice: %s", fixPrompt)
                         .containsKey("tool_choice");
             }
+            localClient().propose(settings, List.of(Map.of("role", "user", "content", "Create a pipeline")),
+                    withLastDiagnostics, ignored -> { });
+            assertThat(received.get()).as("unrelated new request after prior diagnostics must not force tool_choice")
+                    .doesNotContainKey("tool_choice");
+
+            for (String question : List.of(
+                    "Can you show the map transform?",
+                    "How does the join work?",
+                    "What are the output fields?")) {
+                localClient().propose(settings, List.of(Map.of("role", "user", "content", question)),
+                        Map.of("proposalEnabled", true, "inputSelectionPending", false), ignored -> { });
+                assertThat(received.get()).as("question must not force tool_choice: %s", question)
+                        .doesNotContainKey("tool_choice");
+            }
+
+            Map<String, Object> multiSourceOverlap = Map.of(
+                    "proposalEnabled", true,
+                    "inputSelectionPending", true,
+                    "sources", List.of(
+                            Map.of("sourceId", "mysql", "connector", "mysql",
+                                    "tables", List.of(Map.of("name", "orders"), Map.of("name", "customers"))),
+                            Map.of("sourceId", "pg", "connector", "postgres",
+                                    "tables", List.of(Map.of("name", "orders")))));
+            localClient().propose(settings, List.of(Map.of("role", "user", "content", "Create a pipeline from orders")),
+                    multiSourceOverlap, ignored -> { });
+            assertThat(received.get()).as("ambiguous table across sources must not force tool_choice")
+                    .doesNotContainKey("tool_choice");
+            localClient().propose(settings, List.of(Map.of("role", "user", "content", "Create a pipeline from mysql.orders")),
+                    multiSourceOverlap, ignored -> { });
+            assertThat(received.get()).as("source-qualified table must force tool_choice")
+                    .containsKey("tool_choice");
+            localClient().propose(settings,
+                    List.of(Map.of("role", "user", "content", "Create a pipeline from orders or customers")),
+                    Map.of("proposalEnabled", true, "inputSelectionPending", true,
+                            "sources", List.of(Map.of("sourceId", "mysql", "connector", "mysql",
+                                    "tables", List.of(Map.of("name", "orders"), Map.of("name", "customers"))))),
+                    ignored -> { });
+            assertThat(received.get()).as("alternative root tables must not force tool_choice")
+                    .doesNotContainKey("tool_choice");
 
             localClient().propose(settings, List.of(Map.of("role", "user", "content", "Create a pipeline")),
                     sourcesInventory, ignored -> { });
@@ -1071,6 +1110,71 @@ class OpenAiCompatibleClientTest {
                     .contains("sub_array", "sub_doc", "flatten");
             assertThat(String.valueOf(((Map<String, Object>) relationProps.get("id")).get("description")))
                     .containsIgnoringCase("unique");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test void chunksOversizedReasoningDeltasHandlesLengthWithoutDoneAndStreamsNonStreamingReasoning() throws Exception {
+        String hugeReasoning = "r".repeat(70_000);
+        var mode = new AtomicReference<>("chunked");
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/chat/completions", exchange -> {
+            byte[] response = switch (mode.get()) {
+                case "chunked" -> (chunk(Map.of("reasoning_content", hugeReasoning), null)
+                        + chunk(Map.of("content", "Done"), "stop") + "data: [DONE]\n\n").getBytes(StandardCharsets.UTF_8);
+                case "length-no-done" -> chunk(Map.of("content", "Truncated"), "length").getBytes(StandardCharsets.UTF_8);
+                case "non-stream" -> {
+                    String req = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                    if (req.contains("\"stream\":true")) {
+                        yield "data: {\"error\":{\"type\":\"upstream_error\"}}\n\n".getBytes(StandardCharsets.UTF_8);
+                    }
+                    yield JsonWriter.write(Map.of("choices", List.of(Map.of("message", Map.of(
+                            "reasoning_content", "Fallback thought.",
+                            "content", "Fallback answer."))))).getBytes(StandardCharsets.UTF_8);
+                }
+                default -> throw new AssertionError(mode.get());
+            };
+            exchange.sendResponseHeaders(200, response.length);
+            try (var output = exchange.getResponseBody()) { output.write(response); }
+        });
+        server.start();
+        try {
+            var settings = new AiProviderSettings("openai-compatible",
+                    "http://127.0.0.1:" + server.getAddress().getPort(), "test", "sk-test");
+            List<AiProviderClient.Reasoning> parts = new ArrayList<>();
+            localClient().propose(settings, List.of(Map.of("role", "user", "content", "Explain")),
+                    Map.of("proposalEnabled", false), new AiProviderClient.Output() {
+                        @Override public void accept(String delta) { }
+                        @Override public void reasoning(AiProviderClient.Reasoning part) { parts.add(part); }
+                    });
+            List<AiProviderClient.Reasoning> deltas = parts.stream()
+                    .filter(p -> p.phase() == AiProviderClient.Reasoning.Phase.DELTA).toList();
+            assertThat(deltas.size()).isGreaterThan(1);
+            assertThat(deltas).allSatisfy(p -> assertThat(p.text().length()).isLessThanOrEqualTo(65_536));
+            assertThat(deltas.stream().map(AiProviderClient.Reasoning::text).reduce("", String::concat))
+                    .isEqualTo(hugeReasoning);
+
+            mode.set("length-no-done");
+            assertThatThrownBy(() -> localClient().propose(settings,
+                    List.of(Map.of("role", "user", "content", "Explain")),
+                    Map.of("proposalEnabled", false), ignored -> { }))
+                    .isInstanceOf(TapstateException.class)
+                    .extracting(e -> ((TapstateException) e).code())
+                    .isEqualTo(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
+
+            mode.set("non-stream");
+            List<AiProviderClient.Reasoning> fallbackReasoning = new ArrayList<>();
+            List<String> fallbackText = new ArrayList<>();
+            localClient().propose(settings, List.of(Map.of("role", "user", "content", "Explain")),
+                    Map.of("proposalEnabled", false), new AiProviderClient.Output() {
+                        @Override public void accept(String delta) { fallbackText.add(delta); }
+                        @Override public void reasoning(AiProviderClient.Reasoning part) { fallbackReasoning.add(part); }
+                    });
+            assertThat(fallbackReasoning.stream()
+                    .filter(p -> p.phase() == AiProviderClient.Reasoning.Phase.DELTA)
+                    .map(AiProviderClient.Reasoning::text).toList()).containsExactly("Fallback thought.");
+            assertThat(String.join("", fallbackText)).isEqualTo("Fallback answer.");
         } finally {
             server.stop(0);
         }

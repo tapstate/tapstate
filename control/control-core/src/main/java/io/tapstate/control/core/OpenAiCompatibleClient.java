@@ -27,6 +27,7 @@ import java.util.function.Function;
 public final class OpenAiCompatibleClient implements AiProviderClient {
     private static final int MAX_BYTES = 524288;
     private static final int MAX_STREAM_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_REASONING_DELTA_CHARS = 65_536;
     private static final int MANAGED_REQUEST_MAX_BYTES = 128 * 1024;
     private static final int STREAM_ATTEMPTS = 2;
     private static final int CHECK_RETRY_MAX_TOKENS = 8192;
@@ -64,7 +65,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     private static final java.util.regex.Pattern ENGLISH_REFUSAL_PATTERN = java.util.regex.Pattern.compile(
             "\\b(?:do\\s+not\\s+propose|don't\\s+propose|no\\s+proposal)\\b");
     private static final java.util.regex.Pattern ENGLISH_QUESTION_PATTERN = java.util.regex.Pattern.compile(
-            "\\b(?:explain|describe|summarize|why|how\\s+(?:do|can|to)|what\\s+(?:is|does)|should\\s+i|do\\s+i)\\b");
+            "\\b(?:explain|describe|summarize|why|how\\s+(?:do|does|did|can|could|should|would|to)|what\\s+(?:is|are|does|do)|(?:can|could|would)\\s+you\\s+(?:explain|describe|show|tell|list|summarize)|should\\s+i|do\\s+i|does\\s+(?:it|this))\\b");
     private static final List<String> CHINESE_EDIT_KEYWORDS = List.of(
             "\u53ea\u4fdd\u7559", "\u4ec5\u4fdd\u7559", "\u4fdd\u7559", "\u8fc7\u6ee4", "\u7b5b\u9009",
             "\u5220\u9664", "\u79fb\u9664", "\u6dfb\u52a0", "\u65b0\u589e", "\u4fee\u6539",
@@ -72,12 +73,17 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             "\u6539\u540d", "\u91cd\u547d\u540d", "\u6362\u6210", "\u66ff\u6362", "\u53bb\u6389",
             "\u53d6\u6d88", "\u5d4c\u5957", "\u5173\u8054", "\u6620\u5c04", "\u914d\u7f6e",
             "\u66f4\u65b0", "\u8bbe\u7f6e", "\u52a0\u4e0a", "\u5408\u5e76", "\u5c55\u5f00",
-            "\u805a\u5408", "\u8f93\u51fa", "\u5199\u5165", "\u540c\u6b65",
+            "\u805a\u5408", "\u5199\u5165", "\u540c\u6b65",
             "\u4fee\u590d", "\u4fee\u6b63", "\u66f4\u6b63", "\u8865\u5168", "\u5efa\u6a21");
+    private static final List<String> CHINESE_REPAIR_KEYWORDS = List.of(
+            "\u4fee\u590d", "\u4fee\u6b63", "\u66f4\u6b63", "\u8865\u5168",
+            "\u91cd\u65b0\u751f\u6210", "\u6821\u9a8c\u9519\u8bef");
     private static final java.util.Set<String> ENGLISH_EDIT_WORDS = java.util.Set.of(
             "keep", "preserve", TRANSFORM_FILTER, "remove", "delete", "drop", "add", "change", "modify", "rename",
-            "create", "update", "set", "nest", "embed", "join", "map", "replace", "configure", "generate",
-            "build", "switch", "move", "propose", "fix", "repair", "correct", "resolve");
+            "create", "update", "nest", "embed", "replace", "configure", "generate",
+            "propose", "fix", "repair", "correct", "resolve");
+    private static final java.util.Set<String> ENGLISH_REPAIR_WORDS = java.util.Set.of(
+            "fix", "repair", "correct", "resolve", "retry");
     private static final java.util.Set<String> NON_DISCRIMINATING_TABLE_NAMES = java.util.Set.of(
             "pipeline", "pipelines", WIZARD_TABLE, "tables", WIZARD_SOURCE, "sources",
             "destination", "destinations", "target", "targets", "draft", "drafts", "sync",
@@ -304,10 +310,12 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         if (responses(settings)) requestBody.put(JSON_REASONING, Map.of("summary", "concise"));
         if (proposalEnabled) {
             requestBody.put("tools", List.of(tool));
+            boolean validationRepair = context.containsKey("lastValidationDiagnostics")
+                    && isValidationRepairRequest(messages);
             if (isConcreteEditRequest(messages)
                     && (!Boolean.TRUE.equals(context.get("inputSelectionPending"))
                             || context.containsKey("workingWizard")
-                            || context.containsKey("lastValidationDiagnostics")
+                            || validationRepair
                             || mentionsExplicitSourceTable(messages, context))) {
                 requestBody.put("tool_choice", Map.of(JSON_TYPE, JSON_FUNCTION,
                         JSON_FUNCTION, Map.of("name", PROPOSE_PIPELINE)));
@@ -405,7 +413,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                     + "If the desired output entity or relationships are ambiguous, list the plausible input tables and ask the user to choose before proposing. Never pick the first table by default. "
                     + "For a concrete request to create or change the pipeline, return a proposal by calling propose_pipeline. "
                     + "Copy the complete currentWizard (or workingWizard when present in context, which represents the latest unapplied proposal from this conversation) and change only the requested fields. Preserve existing IDs, root source, table, keys, relations, transforms, and an unfinished destination unless the user asks to change them. "
-                    + "When lastValidationDiagnostics is present in context, call propose_pipeline directly to fix each reported validation error in workingWizard (or candidateWizard); do not reply with prose alone. "
+                    + "When lastValidationDiagnostics is present in context and the user asks to fix or revise the previous proposal, call propose_pipeline directly to fix each reported validation error in workingWizard (or candidateWizard); if the user starts an unrelated request or still needs to choose a root table, follow the latest user request instead. "
                     + "candidateWizard must use the complete Builder view shape: root, relations, transforms, destinationSourceId, destinationTable, and destinationWriteMode. "
                     + "Each relation is a nested Builder relation node with id (globally unique non-blank ID distinct from root and all other relations, with no '.' characters), source, table, type (flatten, sub_array, sub_doc, or existing sub_rollup), targetField (required non-blank output field name for sub_array and sub_doc; omit or leave empty for flatten and sub_rollup; never use DSL path), primaryKey (the canonical child row key fields; required on every relation, non-empty for new sub_array and sub_doc relations, and may be an empty array for flatten; preserve existing relations' type, primaryKey, and arrayKey untouched unless editing that relation), conditions (one childKey/parentKey pair per join key), transforms, and children. Do not set legacy arrayKey for new relations. "
                     + "Use type sub_array for one-to-many relationships; put the complete composite relationship in conditions, pairing every child field with its parent field. Put further related tables in children under their actual parent relation. "
@@ -431,11 +439,22 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         if (messages.isEmpty()) return false;
         String request = messages.getLast().getOrDefault(JSON_CONTENT, "").toLowerCase(java.util.Locale.ROOT);
         boolean edit = containsAny(request, CHINESE_EDIT_KEYWORDS) || containsWord(request, ENGLISH_EDIT_WORDS);
+        return edit && !isQuestionOrRefusal(request);
+    }
+
+    private static boolean isValidationRepairRequest(List<Map<String, String>> messages) {
+        if (messages.isEmpty()) return false;
+        String request = messages.getLast().getOrDefault(JSON_CONTENT, "").toLowerCase(java.util.Locale.ROOT);
+        boolean repair = containsAny(request, CHINESE_REPAIR_KEYWORDS) || containsWord(request, ENGLISH_REPAIR_WORDS);
+        return repair && !isQuestionOrRefusal(request);
+    }
+
+    private static boolean isQuestionOrRefusal(String request) {
         boolean refusal = containsAny(request, CHINESE_REFUSAL_KEYWORDS)
                 || ENGLISH_REFUSAL_PATTERN.matcher(request).find();
         boolean question = containsAny(request, CHINESE_QUESTION_KEYWORDS)
                 || ENGLISH_QUESTION_PATTERN.matcher(request).find();
-        return edit && !question && !refusal;
+        return question || refusal;
     }
 
     private static boolean containsAny(String text, List<String> terms) {
@@ -453,27 +472,77 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         return false;
     }
 
+    private record MatchedTable(String tableName, boolean qualified) { }
+
     private static boolean mentionsExplicitSourceTable(List<Map<String, String>> messages, Map<String, Object> context) {
         if (messages.isEmpty() || !(context.get("sources") instanceof List<?> sources)) return false;
         String request = messages.getLast().getOrDefault(JSON_CONTENT, "").toLowerCase(java.util.Locale.ROOT);
         if (request.isBlank()) return false;
+        Map<String, Integer> tableSourceCounts = countTableSources(sources);
+        List<MatchedTable> matches = new ArrayList<>();
         for (Object rawSource : sources) {
-            if (sourceMentionsTable(rawSource, request)) return true;
+            collectMatchedTables(rawSource, request, matches);
+        }
+        if (matches.isEmpty()) return false;
+        java.util.Set<String> matchedTables = new java.util.LinkedHashSet<>();
+        java.util.Set<String> qualifiedTables = new java.util.HashSet<>();
+        for (MatchedTable match : matches) {
+            matchedTables.add(match.tableName());
+            if (match.qualified()) qualifiedTables.add(match.tableName());
+        }
+        for (String tableName : matchedTables) {
+            if (!qualifiedTables.contains(tableName) && tableSourceCounts.getOrDefault(tableName, 0) > 1) return false;
+        }
+        return matchedTables.size() <= 1 || !offersAlternativeTables(request, matchedTables);
+    }
+
+    private static Map<String, Integer> countTableSources(List<?> sources) {
+        Map<String, Integer> counts = new java.util.LinkedHashMap<>();
+        for (Object rawSource : sources) {
+            if (!(rawSource instanceof Map<?, ?> source) || !(source.get("tables") instanceof List<?> tables)) continue;
+            java.util.Set<String> seenInSource = new java.util.HashSet<>();
+            for (Object rawTable : tables) {
+                if (rawTable instanceof Map<?, ?> table && table.get("name") instanceof String name && !name.isBlank()) {
+                    String lower = name.toLowerCase(java.util.Locale.ROOT);
+                    if (seenInSource.add(lower)) counts.merge(lower, 1, Integer::sum);
+                }
+            }
+        }
+        return counts;
+    }
+
+    private static void collectMatchedTables(Object rawSource, String request, List<MatchedTable> matches) {
+        if (!(rawSource instanceof Map<?, ?> source) || !(source.get("tables") instanceof List<?> tables)) return;
+        String sourceId = source.get("sourceId") instanceof String id ? id.toLowerCase(java.util.Locale.ROOT) : "";
+        for (Object rawTable : tables) {
+            if (rawTable instanceof Map<?, ?> table && table.get("name") instanceof String name && !name.isBlank()) {
+                String lower = name.toLowerCase(java.util.Locale.ROOT);
+                if (matchesTableReference(request, sourceId, lower)) {
+                    boolean qualified = !sourceId.isBlank() && containsIdentifier(request, sourceId + "." + lower);
+                    matches.add(new MatchedTable(lower, qualified));
+                }
+            }
+        }
+    }
+
+    private static boolean offersAlternativeTables(String request, java.util.Set<String> matchedTables) {
+        List<String> names = List.copyOf(matchedTables);
+        for (int i = 0; i < names.size(); i++) {
+            for (int j = i + 1; j < names.size(); j++) {
+                if (hasAlternativeBetween(request, names.get(i), names.get(j))
+                        || hasAlternativeBetween(request, names.get(j), names.get(i))) {
+                    return true;
+                }
+            }
         }
         return false;
     }
 
-    private static boolean sourceMentionsTable(Object rawSource, String request) {
-        if (!(rawSource instanceof Map<?, ?> source) || !(source.get("tables") instanceof List<?> tables)) return false;
-        String sourceId = source.get("sourceId") instanceof String id ? id.toLowerCase(java.util.Locale.ROOT) : "";
-        for (Object rawTable : tables) {
-            if (rawTable instanceof Map<?, ?> table && table.get("name") instanceof String name
-                    && !name.isBlank()
-                    && matchesTableReference(request, sourceId, name.toLowerCase(java.util.Locale.ROOT))) {
-                return true;
-            }
-        }
-        return false;
+    private static boolean hasAlternativeBetween(String request, String first, String second) {
+        String connector = "(?:\\s+or\\s+|\\s*(?:\\x{6216}\\x{8005}|\\x{8fd8}\\x{662f}|\\x{6216})\\s*)";
+        String regex = "(?<![a-z0-9_])[\"'`]?" + java.util.regex.Pattern.quote(first) + "[\"'`]?"
+                + connector + "[\"'`]?" + java.util.regex.Pattern.quote(second) + "[\"'`]?(?![a-z0-9_])";
+        return java.util.regex.Pattern.compile(regex).matcher(request).find();
     }
 
     private static boolean matchesTableReference(String request, String sourceId, String lowerTable) {
@@ -751,7 +820,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     }
 
     private Optional<Map<String, Object>> readNonStreaming(AiProviderSettings settings, Map<String, Object> body,
-            Consumer<String> text, boolean proposalEnabled) {
+            AiProviderClient.Output output, boolean proposalEnabled) {
         Map<String, Object> fallback = new java.util.LinkedHashMap<>(body);
         fallback.put("stream", false);
         long deadline = System.nanoTime() + responseTimeout.toNanos();
@@ -759,10 +828,10 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             var response = send(settings, fallback);
             try (var input = response.body(); var bounded = new ResponseDeadline(input, deadline)) {
                 requireSuccessfulResponse(response.statusCode(), false);
-                byte[] bytes = input.readNBytes(MAX_BYTES + 1);
-                if (System.nanoTime() >= deadline || bytes.length > MAX_BYTES) throw failed();
+                byte[] bytes = input.readNBytes(MAX_STREAM_BYTES + 1);
+                if (System.nanoTime() >= deadline || bytes.length > MAX_STREAM_BYTES) throw failed();
                 Map<String, Object> envelope = object(JsonReader.parse(new String(bytes, StandardCharsets.UTF_8)));
-                return parseNonStreamingEnvelope(envelope, text, proposalEnabled);
+                return parseNonStreamingEnvelope(envelope, output, proposalEnabled);
             }
         } catch (java.io.IOException | InterruptedException error) {
             if (error instanceof InterruptedException) Thread.currentThread().interrupt();
@@ -771,17 +840,23 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     }
 
     private static Optional<Map<String, Object>> parseNonStreamingEnvelope(Map<String, Object> envelope,
-            Consumer<String> text, boolean proposalEnabled) {
+            AiProviderClient.Output output, boolean proposalEnabled) {
         if (!(envelope.get(JSON_CHOICES) instanceof List<?> choices) || choices.isEmpty()) throw invalid();
         Map<String, Object> message = object(object(choices.getFirst()).get("message"));
+        String reasoning = reasoningDelta(message);
+        if (reasoning != null) {
+            output.reasoning(new AiProviderClient.Reasoning(StreamState.REASONING_ID, AiProviderClient.Reasoning.Phase.START, ""));
+            emitReasoningChunks(output, StreamState.REASONING_ID, reasoning);
+            output.reasoning(new AiProviderClient.Reasoning(StreamState.REASONING_ID, AiProviderClient.Reasoning.Phase.END, ""));
+        }
         boolean hasText = message.get(JSON_CONTENT) instanceof String content && !content.isEmpty();
-        if (hasText) text.accept((String) message.get(JSON_CONTENT));
+        if (hasText) output.accept((String) message.get(JSON_CONTENT));
         if (!(message.get(TOOL_CALLS) instanceof List<?> calls) || calls.isEmpty()) {
             if (!hasText) throw invalid();
             return Optional.empty();
         }
         if (!proposalEnabled || calls.size() != 1) throw invalid();
-        return extractNonStreamingProposal(calls.getFirst(), text, hasText);
+        return extractNonStreamingProposal(calls.getFirst(), output, hasText);
     }
 
     private static Optional<Map<String, Object>> extractNonStreamingProposal(Object rawCall, Consumer<String> text,
@@ -820,10 +895,10 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     }
 
     private static Optional<Map<String, Object>> streamCandidate(StreamState state, boolean proposalEnabled, boolean managed) {
-        if (!state.done) throw invalid();
         if ("length".equals(state.finish)) {
             throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
         }
+        if (!state.done) throw invalid();
         if (!state.toolCallStarted) {
             if (managed && !completedFinish(state.finish)) throw invalid();
             return Optional.empty();
@@ -876,7 +951,15 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             state.reasoningOpen = true;
             output.reasoning(new AiProviderClient.Reasoning(StreamState.REASONING_ID, AiProviderClient.Reasoning.Phase.START, ""));
         }
-        output.reasoning(new AiProviderClient.Reasoning(StreamState.REASONING_ID, AiProviderClient.Reasoning.Phase.DELTA, delta));
+        emitReasoningChunks(output, StreamState.REASONING_ID, delta);
+    }
+
+    private static void emitReasoningChunks(AiProviderClient.Output output, String id, String delta) {
+        for (int offset = 0; offset < delta.length(); offset += MAX_REASONING_DELTA_CHARS) {
+            int end = Math.min(delta.length(), offset + MAX_REASONING_DELTA_CHARS);
+            output.reasoning(new AiProviderClient.Reasoning(id, AiProviderClient.Reasoning.Phase.DELTA,
+                    delta.substring(offset, end)));
+        }
     }
 
     private static void closeReasoning(StreamState state, AiProviderClient.Output output) {

@@ -287,9 +287,19 @@ public final class PipelineDraftCompiler {
     private static String wizardRelationTransformPath(PipelineDraft.Wizard wizard, String relationId) {
         PipelineDraft.Root root = wizard.root();
         if (root != null && root.id().equals(relationId)) return PATH_ROOT_TRANSFORMS;
-        if (root == null) return PATH_RELATIONS + TRANSFORMS_SUFFIX;
-        String relationPath = relationPaths(root.id(), groupRelatedByParent(wizard.related())).get(relationId);
-        return (relationPath == null ? PATH_RELATIONS : relationPath) + TRANSFORMS_SUFFIX;
+        if (root != null) {
+            String relationPath = relationPaths(root.id(), groupRelatedByParent(wizard.related())).get(relationId);
+            if (relationPath != null) return relationPath + TRANSFORMS_SUFFIX;
+        }
+        int index = relationIndex(wizard.related(), relationId);
+        return (index >= 0 ? PATH_RELATIONS + "[" + index + "]" : PATH_RELATIONS) + TRANSFORMS_SUFFIX;
+    }
+
+    private static int relationIndex(List<PipelineDraft.Related> related, String relationId) {
+        for (int index = 0; index < related.size(); index++) {
+            if (related.get(index).id().equals(relationId)) return index;
+        }
+        return -1;
     }
 
     private static void compileRelatedBranches(
@@ -305,7 +315,9 @@ public final class PipelineDraftCompiler {
                         PATH_RELATIONS, "missing-relation-parent", "related table parent does not exist");
             }
             branches.children().computeIfAbsent(related.parentId(), ignored -> new ArrayList<>()).add(related);
-            String relationPath = relationPaths.getOrDefault(related.id(), PATH_RELATIONS);
+            int fallbackIndex = relationIndex(wizard.related(), related.id());
+            String fallbackPath = fallbackIndex >= 0 ? PATH_RELATIONS + "[" + fallbackIndex + "]" : PATH_RELATIONS;
+            String relationPath = relationPaths.getOrDefault(related.id(), fallbackPath);
             branches.outputAliases().put(related.id(), compileBranch(related.id(),
                     bindings.get(related.id()).binding() + "." + related.table(), related.preTransforms(),
                     branches.aliases(), branches.steps(), currentInputs, relationPath + TRANSFORMS_SUFFIX));

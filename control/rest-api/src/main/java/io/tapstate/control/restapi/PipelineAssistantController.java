@@ -248,7 +248,11 @@ class PipelineAssistantController {
             List<Map<String, Object>> changes = new ArrayList<>();
             diff(WIZARD, before, wizard(candidate), changes);
             current(id, revision);
-            return Map.of(VALID, true, "candidateWizard", AssistantWizardJson.candidateView(wizard(candidate)),
+            Map<String, Object> candidateView = AssistantWizardJson.candidateView(wizard(candidate));
+            if (JsonWriter.write(candidateView).getBytes(StandardCharsets.UTF_8).length > MAX_WORKING_WIZARD_BYTES) {
+                return invalid(List.of(diagnosticEntry(ControlError.AI_INVALID_PROPOSAL, Map.of(), null, null, id, locale)));
+            }
+            return Map.of(VALID, true, "candidateWizard", candidateView,
                     VALIDATION, Map.of(VALID, true, DIAGNOSTICS, List.of()),
                     "diff", Map.of("before", beforeDsl, "after", afterDsl, "changes", changes));
         } catch (AssistantWizardJson.InvalidField invalid) {
@@ -316,9 +320,8 @@ class PipelineAssistantController {
         if (selection.sourceIds().isEmpty() && sourceIds.size() > MAX_AUTO_SOURCES) {
             Map<String, Object> scoped = new LinkedHashMap<>();
             requireSourceSelection(scoped, sourceIds);
-            ValidatedWorkingWizard workingWizard = validateWorkingWizard(base, rawWorkingWizard, scoped);
             Map<String, Object> result = assembleContext(scoped, currentWizard, inputSelectionPending,
-                    workingWizard.view(), lastValidationDiagnostics, focus);
+                    Map.of(), lastValidationDiagnostics, focus);
             if (!fitsContext(result, fitsRequest)) {
                 return omitOversizedSchema(scoped, List.of(), currentWizard, inputSelectionPending,
                         lastValidationDiagnostics, focus, fitsRequest);
@@ -327,14 +330,13 @@ class PipelineAssistantController {
         }
         List<SourceSchemaInventory> discovered = discoverSchemas(sourceIds);
         long tableCount = discovered.stream().mapToLong(source -> source.schema().tables().size()).sum();
-        long selectedTableCount = selection.tables().values().stream().mapToLong(Set::size).sum();
+        long selectedTableCount = countSelectedTables(selection.tables());
         if (selectedTableCount > MAX_AUTO_TABLES
                 || (inputSelectionPending && tableCount > MAX_AUTO_TABLES)) {
             Map<String, Object> scoped = new LinkedHashMap<>();
             requireSourceSelection(scoped, discovered);
-            ValidatedWorkingWizard workingWizard = validateWorkingWizard(base, rawWorkingWizard, scoped);
             Map<String, Object> result = assembleContext(scoped, currentWizard, inputSelectionPending,
-                    workingWizard.view(), lastValidationDiagnostics, focus);
+                    Map.of(), lastValidationDiagnostics, focus);
             if (!fitsContext(result, fitsRequest)) {
                 return omitOversizedSchema(scoped, discovered, currentWizard, inputSelectionPending,
                         lastValidationDiagnostics, focus, fitsRequest);
@@ -342,17 +344,25 @@ class PipelineAssistantController {
             return result;
         }
         boolean selectedOnly = tableCount > MAX_AUTO_TABLES;
-        List<Map<String, Object>> inventory = sourceInventory(discovered, selection.tables(), selectedOnly);
+        ValidatedWorkingWizard workingWizard = discovered.isEmpty()
+                ? ValidatedWorkingWizard.EMPTY
+                : validateWorkingWizard(base, rawWorkingWizard, Map.of(
+                        SOURCES, sourceInventory(discovered, Map.of(), false),
+                        PROPOSAL_ENABLED, true));
+        Map<String, Set<String>> activeTables = mergeSelectedTables(selection.tables(), workingWizard.tables());
+        if (selectedOnly && countSelectedTables(activeTables) > MAX_AUTO_TABLES) {
+            activeTables = selection.tables();
+            workingWizard = ValidatedWorkingWizard.EMPTY;
+        }
+        List<Map<String, Object>> inventory = sourceInventory(discovered, activeTables, selectedOnly);
         Map<String, Object> scoped = new LinkedHashMap<>();
         scoped.put(SOURCES, inventory);
         scoped.put(PROPOSAL_ENABLED, !inventory.isEmpty());
-        ValidatedWorkingWizard workingWizard = validateWorkingWizard(base, rawWorkingWizard, scoped);
         Map<String, Object> result = assembleContext(scoped, currentWizard, inputSelectionPending,
                 workingWizard.view(), lastValidationDiagnostics, focus);
         if (fitsContext(result, fitsRequest)) return result;
-        Map<String, Set<String>> reducedTables = mergeSelectedTables(selection.tables(), workingWizard.tables());
-        if (!selectedOnly && !reducedTables.isEmpty()) {
-            inventory = sourceInventory(discovered, reducedTables, true);
+        if (!selectedOnly && !activeTables.isEmpty() && countSelectedTables(activeTables) <= MAX_AUTO_TABLES) {
+            inventory = sourceInventory(discovered, activeTables, true);
             scoped.put(SOURCES, inventory);
             scoped.put(PROPOSAL_ENABLED, !inventory.isEmpty());
             result = assembleContext(scoped, currentWizard, inputSelectionPending,
@@ -361,6 +371,10 @@ class PipelineAssistantController {
         }
         return omitOversizedSchema(scoped, discovered, currentWizard, inputSelectionPending,
                 lastValidationDiagnostics, focus, fitsRequest);
+    }
+
+    private static long countSelectedTables(Map<String, Set<String>> tables) {
+        return tables.values().stream().mapToLong(Set::size).sum();
     }
 
     /** Stable schema/draft fields come first so prefix prompt caches survive volatile per-turn edits. */
@@ -402,10 +416,15 @@ class PipelineAssistantController {
             Map<String, Object> wire = AssistantWizardJson.wire(candidate, wizard(base));
             enforceScope(base, wire, scopeContext);
             return new ValidatedWorkingWizard(AssistantWizardJson.candidateView(wire), wireSelectedTables(wire));
+        } catch (AssistantWizardJson.InvalidField invalid) {
+            throw malformed("workingWizard: " + invalid.safeReason());
         } catch (IllegalArgumentException invalid) {
             throw malformed("workingWizard has an invalid shape");
         } catch (TapstateException invalid) {
-            if (invalid.code() == ControlError.MALFORMED_REQUEST) throw invalid;
+            if (invalid.code() == ControlError.MALFORMED_REQUEST
+                    && invalid.args().get(REASON) instanceof String reason) {
+                throw malformed(reason.replace("candidate ", "workingWizard "));
+            }
             throw malformed("workingWizard references invalid or out-of-scope inputs");
         }
     }

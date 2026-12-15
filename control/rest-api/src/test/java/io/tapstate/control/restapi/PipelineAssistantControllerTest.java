@@ -2132,6 +2132,57 @@ class PipelineAssistantControllerTest {
                 .containsKey("schemaUnavailable")
                 .doesNotContainKey("workingWizard");
         assertThat(oversizedOut.toString(StandardCharsets.UTF_8)).doesNotContain("data-proposal");
+
+        // Crossing >40 discovered tables (selectedOnly) must still validate workingWizard against discovered tables.
+        List<io.tapstate.spi.store.SourceTable> manyTables = new java.util.ArrayList<>();
+        manyTables.add(new io.tapstate.spi.store.SourceTable("orders",
+                List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of()));
+        manyTables.add(new io.tapstate.spi.store.SourceTable("order_items",
+                List.of(new io.tapstate.spi.store.SourceField("item_id", "integer"),
+                        new io.tapstate.spi.store.SourceField("order_id", "integer")),
+                List.of("item_id"), List.of()));
+        for (int i = 0; i < 40; i++) {
+            manyTables.add(new io.tapstate.spi.store.SourceTable("extra_" + i,
+                    List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of()));
+        }
+        var largeSchema = new DiscoveredSourceModel("mysql", "mysql", 2, new io.tapstate.spi.store.SourceModel(manyTables));
+        SchemaStore largeSchemaStore = new SchemaStore() {
+            public void save(DiscoveredSourceModel ignored) { throw new AssertionError("must not write schema"); }
+            public Optional<DiscoveredSourceModel> get(String id) { return "mysql".equals(id) ? Optional.of(largeSchema) : Optional.empty(); }
+        };
+        var largeBeans = new DefaultListableBeanFactory();
+        largeBeans.registerSingleton("drafts", new PipelineDraftService(store,
+                services.artifactQueryService(artifacts), audit,
+                new ApplyService(TapstateCatalog::load, artifacts, audit, largeSchemaStore,
+                        PlanAdvisories.none(), SchemaDerivation.none())));
+        largeBeans.registerSingleton("sources", new SourceProjectionService(
+                new ApplyService(TapstateCatalog::load, artifacts, audit, largeSchemaStore,
+                        PlanAdvisories.none(), SchemaDerivation.none()),
+                services.artifactQueryService(artifacts), services.artifactMutationService(artifacts, audit),
+                new SourceRepresentation(TapstateCatalog::load)));
+        largeBeans.registerSingleton("schemas", new io.tapstate.control.core.SourceSchemaQueryService(artifacts, largeSchemaStore));
+        allowReducedInventory.set(true);
+        var largeController = new PipelineAssistantController(largeBeans.getBeanProvider(PipelineDraftService.class),
+                largeBeans.getBeanProvider(SourceProjectionService.class),
+                largeBeans.getBeanProvider(io.tapstate.control.core.SourceSchemaQueryService.class),
+                providerController(stub), stub, mapper);
+        var selectedOnlyOut = new ByteArrayOutputStream();
+        largeController.assistant("orders", Map.of("revision", 1,
+                        "messages", List.of(Map.of("role", "user", "text", "Rename output")),
+                        "workingWizard", workingWithItems),
+                new MockHttpServletRequest("POST", "/pipelines/orders/draft:assistant"),
+                new MockHttpServletResponse()).getBody().writeTo(selectedOnlyOut);
+        assertThat(selectedOnlyOut.toString(StandardCharsets.UTF_8)).contains("data-proposal");
+        assertThat(capturedContext.get()).containsKey("workingWizard");
+        assertThat(capturedContext.get().get("sources").toString()).contains("orders", "order_items").doesNotContain("extra_0");
+
+        // Oversized candidateWizard (>32 KiB) must be rejected on output so replay contract always holds.
+        Map<String, Object> oversizedCandidate = new java.util.LinkedHashMap<>(workingWithItems);
+        oversizedCandidate.put("transforms", List.of(Map.of(
+                "id", "js-huge", "name", "js", "type", "js", "enabled", true,
+                "config", Map.of("js", Map.of("script",
+                        "function process(record, ctx) { /* " + "x".repeat(33_000) + " */ return record; }")))));
+        assertThat(controller.validate("orders", 1, oversizedCandidate)).containsEntry("valid", false);
     }
 
     @Test void lastValidationDiagnosticsRetainsParamsReasonFromReturnedValidationDiagnostics() throws Exception {
