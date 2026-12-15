@@ -1,5 +1,6 @@
 package io.tapstate.control.restapi;
 
+import io.tapstate.control.core.AnalyticsContext;
 import io.tapstate.control.core.ConnectionTestResultQueryService;
 import io.tapstate.control.core.ConnectionTestService;
 import io.tapstate.control.core.SchemaDiscoveryService;
@@ -58,7 +59,8 @@ class ConnectionController {
         MalformedRequest.requireText(body.connectorId(), "a `connectorId` is required");
         try {
             var report = testService.testDataSource(body.id(), body.connectorId(), body.settings(),
-                    AuthenticatedCaller.subject(), AnalyticsRetryHeaders.read(http));
+                    AuthenticatedCaller.subject(),
+                    AnalyticsContext.of(AnalyticsRetryHeaders.read(http), CloudAnalyticsActor.resolve(http)));
             return ConnectionTestResponse.from(report, catalog, ApiExceptionHandler.requestLocale());
         }
         catch (io.tapstate.core.common.TapstateException failure) {

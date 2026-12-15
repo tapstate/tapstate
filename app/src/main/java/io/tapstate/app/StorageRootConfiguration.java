@@ -25,6 +25,11 @@ class StorageRootConfiguration {
         return settings.cloud() ? new CloudProductOutcomes(settings) : null;
     }
 
+    @Bean
+    CloudAnalyticsConfigProvider cloudAnalyticsConfigProvider(CloudRuntimeSettings settings, Clock clock) {
+        return settings.cloud() ? new CachedCloudAnalyticsConfigProvider(settings, clock) : CloudAnalyticsConfigProvider.NONE;
+    }
+
     @Bean io.tapstate.core.validation.ValidationMetadataBudget validationMetadataBudget(){return new io.tapstate.core.validation.ValidationMetadataBudget();}
     @Bean(destroyMethod = "close") ValidationMemberResources validationMemberResources(io.tapstate.core.validation.ValidationMetadataBudget budget) { return new ValidationMemberResources(budget); }
     @Bean MemoryValidationSchedules memoryValidationSchedules(){return new MemoryValidationSchedules();}
@@ -53,7 +58,8 @@ class StorageRootConfiguration {
             ObjectProvider<CloudSdkBridge> bridge, BootId boot, MetricsHistoryProperties history,
             TokenSecrets secrets, Clock clock, ControlPlaneConfiguration.SigningSecret signing,
             ObjectProvider<InstallationFiles> installationFiles, Environment environment,
-            java.util.Optional<InstallationFiles.RuntimeOwner> installationOwner) {
+            java.util.Optional<InstallationFiles.RuntimeOwner> installationOwner,
+            ObjectProvider<CloudAnalyticsConfigProvider> analyticsConfig) {
         installationOwner.ifPresent(InstallationFiles.RuntimeOwner::requireActive);
         var files = installationFiles.getIfAvailable();
         if (files != null) {
@@ -69,7 +75,10 @@ class StorageRootConfiguration {
                     && !stage.configurationHash().equals(OnPremInstallation.configurationHash(OnPremInstallation.connection(files)))) throw InstallationFiles.refused();
         }
         return new StorageRoot(mongo, cloud, bridge.getIfAvailable(), boot, history, secrets, clock, signing.bytes(),
-                () -> installationOwner.ifPresent(InstallationFiles.RuntimeOwner::requireActive));
+                () -> installationOwner.ifPresent(InstallationFiles.RuntimeOwner::requireActive),
+                analyticsConfig.getIfAvailable(() -> cloud.cloud()
+                        ? new CachedCloudAnalyticsConfigProvider(cloud, clock)
+                        : CloudAnalyticsConfigProvider.NONE));
     }
     @Bean org.springframework.context.ApplicationListener<org.springframework.context.event.ContextClosedEvent> alertNodeOrderlyStop(
             StorageRoot root,org.springframework.context.ApplicationContext owner) {

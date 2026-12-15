@@ -29,7 +29,7 @@ import java.util.function.Function;
 public final class ConnectionTestService {
 
     private java.util.function.Consumer<ConnectionTestResult> publishedResult = ignored -> {};
-    private java.util.function.BiFunction<String, AnalyticsRetry, RequestedTest> requestedTest;
+    private java.util.function.BiFunction<String, AnalyticsContext, RequestedTest> requestedTest;
 
     public ConnectionTestService onPublishedResult(java.util.function.Consumer<ConnectionTestResult> listener) {
         publishedResult = Objects.requireNonNull(listener);
@@ -37,6 +37,13 @@ public final class ConnectionTestService {
     }
 
     public ConnectionTestService onRequestedTest(java.util.function.BiFunction<String, AnalyticsRetry, RequestedTest> observer) {
+        Objects.requireNonNull(observer);
+        requestedTest = (connectorId, context) -> observer.apply(connectorId, context == null ? null : context.retry());
+        return this;
+    }
+
+    public ConnectionTestService onRequestedTestWithContext(
+            java.util.function.BiFunction<String, AnalyticsContext, RequestedTest> observer) {
         requestedTest = Objects.requireNonNull(observer);
         return this;
     }
@@ -130,20 +137,25 @@ public final class ConnectionTestService {
 
     /** The explicit connection-test verb counts a published result once, including when it joins an internal probe. */
     public ConnectionTestReport testDataSource(String connectionId, String connectorId, Map<String, Object> settings, String principal) {
-        return testDataSource(connectionId, connectorId, settings, principal, null);
+        return testDataSource(connectionId, connectorId, settings, principal, (AnalyticsContext) null);
     }
 
     public ConnectionTestReport testDataSource(String connectionId, String connectorId, Map<String, Object> settings,
             String principal, AnalyticsRetry retry) {
-        return test(connectionId, connectorId, settings, principal, true, retry);
+        return testDataSource(connectionId, connectorId, settings, principal, AnalyticsContext.of(retry, null));
+    }
+
+    public ConnectionTestReport testDataSource(String connectionId, String connectorId, Map<String, Object> settings,
+            String principal, AnalyticsContext context) {
+        return test(connectionId, connectorId, settings, principal, true, context);
     }
 
     private ConnectionTestReport test(String connectionId, String connectorId, Map<String, Object> settings,
-            String principal, boolean userRequested, AnalyticsRetry retry) {
+            String principal, boolean userRequested, AnalyticsContext context) {
         var resolved = sourceConnections.resolveWithSecrets(connectionId, connectorId, settings);
         var config = resolved.config();
         if (!observer.manages(config)) {
-            var requested = userRequested && requestedTest != null ? requestedTest.apply(config.connectorId(), retry) : null;
+            var requested = userRequested && requestedTest != null ? requestedTest.apply(config.connectorId(), context) : null;
             ConnectionTestResult result;
             try {
                 result = execute(resolved, principal);
@@ -165,7 +177,7 @@ public final class ConnectionTestService {
         }
         try {
             if (userRequested && requestedTest != null && captured.counted().compareAndSet(false, true)) {
-                var requested = requestedTest.apply(config.connectorId(), retry);
+                var requested = requestedTest.apply(config.connectorId(), context);
                 captured.result().whenComplete((result, failure) -> reportRequestedTest(requested, result, failure));
             }
             if (owner) captured.result().complete(execute(resolved, principal));
