@@ -70,6 +70,24 @@ class JoinReplicaMatchesTest {
         assertThat(rows).hasSize(2).extracting(r -> r.projection().get("state_name")).containsOnly("both");
     }
 
+    @Test void aDirectDocumentKeepsNestedOriginsWhileExpressionsUseLogicalValues() {
+        var fields = new ArrayList<>(COLUMNS);
+        fields.add(new SourceColumn("payload", TapstateType.MAP, true));
+        var plan = SqlFrontEnd.derive("SELECT o.payload AS detail, UPPER(o.label) AS display_label "
+                + "FROM orders o JOIN customers c ON o.code=c.code",
+                List.of(new SourceTable("orders", fields), new SourceTable("customers", COLUMNS)));
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        assertThat(matches.prepare()).isTrue();
+        var identity = new ConvertedValue("0123456789abcdef01234567", "OBJECT_ID");
+        var document = Map.of("nested", List.of(identity, identity.value()));
+        var rows = new ArrayList<JoinReplicaMatches.Result>();
+        assertThat(matches.enumerate(Map.of("code", "C8", "label", new ConvertedValue("alice", "varchar"),
+                "payload", new ConvertedValue(document, "OBJECT")), rows::add)).isTrue();
+        assertThat(rows).singleElement().satisfies(row -> assertThat(row.projection())
+                .containsEntry("detail", document).containsEntry("display_label", "ALICE"));
+    }
+
     @Test void targetPeerUsesTheProjectedNumericCarrierOnlyWhenLossless() {
         var plan = SqlFrontEnd.derive("SELECT o.id, c.hub FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),

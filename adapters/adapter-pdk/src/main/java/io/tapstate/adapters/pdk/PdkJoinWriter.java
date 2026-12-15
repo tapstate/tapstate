@@ -148,13 +148,24 @@ public final class PdkJoinWriter implements AutoCloseable {
             for (var raw : result.getResults()) {
                 if (!raw.keySet().containsAll(fields)) throw refused("incomplete target image");
                 var stored = new LinkedHashMap<String, Object>();
+                boolean structuresMatch = true;
                 for (String field : fields) {
                     var value = raw.get(field);
-                    if (projection.get(field) instanceof Instant && value instanceof java.util.Date date
+                    var expected = projection.get(field);
+                    if (expected instanceof Map<?, ?> || expected instanceof List<?>) {
+                        // Decoding without the source schema can collapse a native identifier and
+                        // its text. Compare the actual driver values before retaining a preimage.
+                        if (same(encoded.get(field), value)) {
+                            stored.put(field, expected);
+                            continue;
+                        }
+                        structuresMatch = false;
+                    }
+                    if (expected instanceof Instant && value instanceof java.util.Date date
                             && (date.getClass() == java.util.Date.class || date instanceof java.sql.Timestamp)) {
                         value = date.toInstant();
-                    } else if (value != null && (projection.get(field) instanceof Bytes
-                            || projection.get(field) instanceof Map<?, ?> || projection.get(field) instanceof List<?>)) {
+                    } else if (value != null && (expected instanceof Bytes
+                            || expected instanceof Map<?, ?> || expected instanceof List<?>)) {
                         var decoded = TapEventCodec.row(Map.of(field, value), connector.conversions(), PdkRowSchema.EMPTY);
                         value = ConvertedValue.unwrap(decoded.get(field));
                     }
@@ -163,8 +174,14 @@ public final class PdkJoinWriter implements AutoCloseable {
                 if (predicate.stream().anyMatch(field -> projection.get(field) == null && stored.get(field) != null))
                     continue;
                 group.total++;
-                if (fields.stream().allMatch(field -> same(stored.get(field), projection.get(field)))) group.exact++;
-                else if (keys.isEmpty()) {
+                if (structuresMatch && fields.stream().allMatch(field -> same(stored.get(field), projection.get(field)))) {
+                    group.exact++;
+                } else if (keys.isEmpty()) {
+                    if (!structuresMatch) {
+                        var restored = targetRow(stored);
+                        if (fields.stream().anyMatch(field -> !same(restored.get(field), raw.get(field))))
+                            throw refused("unconfirmed target peer image");
+                    }
                     peers.record(stored, verify);
                 } else if (keys.stream().anyMatch(field -> !same(stored.get(field), projection.get(field)))) {
                     throw refused("target key equivalence conflict");
@@ -176,7 +193,7 @@ public final class PdkJoinWriter implements AutoCloseable {
         return group;
     }
 
-    /** SQL has unwrapped the source carriers. Each destination must encode the same
+    /** SQL can unwrap binary values. Each destination must encode the same
      * portable binary leaves with its own codecs, including in append history. */
     public static Map<String, Object> withBinaryCarriers(Map<String, Object> projection) {
         var values = new LinkedHashMap<String, Object>();

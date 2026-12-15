@@ -216,6 +216,37 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void aCountedJoinRefusesALossyNestedPeerBeforeBeginningTheTransaction(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var calls = new java.util.ArrayList<String>();
+        var id = new org.bson.types.ObjectId();
+        try (var connector = PdkConnector.open("demo", ref, Map.of())) {
+            connector.codecs().registerToTapValue(org.bson.types.ObjectId.class, (value, type) ->
+                    new io.tapdata.entity.schema.value.TapStringValue(((org.bson.types.ObjectId) value).toHexString()));
+            connector.functions().supportTransactionBeginFunction(ctx -> calls.add("begin"))
+                    .supportTransactionCommitFunction(ctx -> calls.add("commit"))
+                    .supportTransactionRollbackFunction(ctx -> calls.add("rollback"))
+                    .supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
+                        var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                        response.setResults(List.of(Map.of("payload", Map.of("value", id))));
+                        calls.add("lookup");
+                        consumer.accept(response);
+                    });
+            var peers = org.mockito.Mockito.mock(PdkJoinWriter.Peers.class);
+            try (var writer = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
+                    List.of("payload"), List.of(), () -> {})) {
+                assertThatThrownBy(() -> writer.reconcile(Map.of("payload", Map.of("value", id.toHexString())),
+                        0, peers, () -> {})).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                            assertThat(failure.args()).containsEntry("detail", "unconfirmed target peer image");
+                        });
+            }
+            org.mockito.Mockito.verifyNoInteractions(peers);
+            assertThat(calls).containsExactly("lookup");
+        }
+    }
+
+    @Test
     void deleteReplayChecksOwnershipAndAddsAnAtomicPredicateOnlyForThatWrite(@TempDir Path dir) throws Exception {
         var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
         var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());

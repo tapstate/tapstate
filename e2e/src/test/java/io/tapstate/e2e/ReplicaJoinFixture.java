@@ -1089,29 +1089,44 @@ final class ReplicaJoinFixture implements AutoCloseable {
     }
 
     void verifyBinaryHistory(BinaryShape shape) throws Exception {
+        verifyProjectedHistory(List.of(shape.payload((byte) 0x80), shape.payload((byte) 0x81)));
+    }
+
+    void verifyObjectIdHistory() throws Exception {
+        var first = new org.bson.types.ObjectId();
+        var next = new org.bson.types.ObjectId();
+        var original = new Document("value", first).append("literal", first.toHexString());
+        var changed = new Document("value", next).append("literal", next.toHexString());
+        // Only the BSON type changes on the last update.
+        var text = new Document(changed).append("value", next.toHexString());
+        verifyProjectedHistory(List.of(original, changed, text));
+    }
+
+    private void verifyProjectedHistory(List<Object> values) throws Exception {
         var source = out + "_input";
         var input = reader.getDatabase(source);
         var facts = input.getCollection("orders");
         reader.getDatabase(out).createCollection("history_orders");
         var history = reader.getDatabase(out).getCollection("history_orders");
-        var original = shape.payload((byte) 0x80);
-        var changed = shape.payload((byte) 0x81);
         var order = new Document("order_id", 101);
         facts.insertOne(new Document("_id", 101).append("id", 101).append("code", "C7")
-                .append("hub", 7).append("amount", 45).append("payload", original));
+                .append("hub", 7).append("amount", 45).append("payload", values.getFirst()));
         input.getCollection("customers").insertOne(new Document("_id", 7).append("code", "C7"));
         prepareMongo(source, "SELECT o.id AS order_id, o.payload AS payload FROM o JOIN c ON o.code=c.code",
                 ", match_fields: [order_id] }, { id: history, source: join_output, write_mode: append, rename: { prefix: history_ }");
         start();
-        assertThat(orders.find(order).first().get("payload")).isEqualTo(original);
-        assertThat(history.find(order).first().get("payload")).isEqualTo(original);
-        assertThat(facts.updateOne(new Document("_id", 101),
-                new Document("$set", new Document("payload", changed))).getModifiedCount()).isOne();
-        awaitJoinAck(control, cache, "orders", 0);
-        assertThat(orders.find(order).into(new ArrayList<>())).singleElement()
-                .satisfies(row -> assertThat(row.get("payload")).isEqualTo(changed));
-        assertThat(history.find(order).map(row -> row.get("payload")).into(new ArrayList<>()))
-                .containsExactlyInAnyOrder(original, changed);
+        for (int i = 0; i < values.size(); i++) {
+            var expected = values.get(i);
+            if (i > 0) {
+                assertThat(facts.updateOne(new Document("_id", 101),
+                        new Document("$set", new Document("payload", expected))).getModifiedCount()).isOne();
+                awaitJoinAck(control, cache, "orders", i - 1);
+            }
+            assertThat(orders.find(order).into(new ArrayList<>())).singleElement()
+                    .satisfies(row -> assertThat(row.get("payload")).isEqualTo(expected));
+            assertThat(history.find(order).map(row -> row.get("payload")).into(new ArrayList<>()))
+                    .containsExactlyInAnyOrderElementsOf(values.subList(0, i + 1));
+        }
     }
 
     void verifyMongoSource() throws Exception {

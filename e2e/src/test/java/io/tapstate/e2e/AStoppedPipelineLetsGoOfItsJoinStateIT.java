@@ -374,6 +374,12 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
+    @Test void aSignedJoinKeepsNestedObjectIdsDistinctFromTheirText() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("object_id")) {
+            fixture.verifyObjectIdHistory();
+        }
+    }
+
     @Test void mongoSourceAndTargetMatchSqlAcrossAColdProcess() throws Exception {
         try (var fixture = new ReplicaJoinFixture("mongo")) {
             fixture.verifyMongoSource();

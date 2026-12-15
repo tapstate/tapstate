@@ -3,6 +3,7 @@ package io.tapstate.app;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
+import io.tapstate.core.sql.Expr;
 import io.tapstate.core.sql.Expressions;
 import io.tapstate.core.sql.JoinKind;
 import io.tapstate.core.sql.JoinPlan;
@@ -238,7 +239,7 @@ final class JoinReplicaMatches {
 
     boolean enumerate(Map<String, Object> fact, Consumer<Result> stage) {
         var sources = new LinkedHashMap<String, Map<String, Object>>();
-        sources.put(plan.factSource().name(), unwrap(fact));
+        sources.put(plan.factSource().name(), fact);
         if (shared == null) return store.snapshot(indexes, view -> expand(view, fact, sources, new ArrayList<>(), stage));
         // Sample before opening the snapshot. A newer revision cannot be assigned to an older page.
         var table = aliases.getFirst().dimension().table();
@@ -255,8 +256,18 @@ final class JoinReplicaMatches {
             Map<String, Map<String, Object>> sources, List<Match> path, Consumer<Result> stage) {
         if (path.size() == aliases.size()) {
             var row = new LinkedHashMap<String, Object>();
+            Map<String, Map<String, Object>> logical = null;
             for (var field : plan.outputFields()) {
-                row.put(field.name(), Expressions.coerce(Expressions.evaluate(field.from(), sources), field.type()));
+                Object value;
+                if (field.from() instanceof Expr.Column) {
+                    // A direct projection must keep the origin of each nested value for the sink.
+                    value = Expressions.evaluate(field.from(), sources);
+                    if (value instanceof ConvertedValue carrier) value = carrier.value();
+                } else {
+                    if (logical == null) logical = logicalRows(sources);
+                    value = Expressions.evaluate(field.from(), logical);
+                }
+                row.put(field.name(), Expressions.coerce(value, field.type()));
             }
             stage.accept(new Result(List.copyOf(path), Collections.unmodifiableMap(row)));
             return;
@@ -277,7 +288,7 @@ final class JoinReplicaMatches {
                     found[0] = true;
                     var id = Collections.singletonMap("id", stored.get(dimension.rows().identityField()));
                     path.add(new Match(alias.name(), new Bytes((byte) 0, RowKeyV1.encode(id))));
-                    sources.put(branch.name(), unwrap(row));
+                    sources.put(branch.name(), row);
                     expand(view, fact, sources, path, stage);
                     sources.remove(branch.name());
                     path.removeLast();
@@ -318,9 +329,9 @@ final class JoinReplicaMatches {
         return value;
     }
 
-    private static Map<String, Object> unwrap(Map<String, Object> row) {
-        var result = new LinkedHashMap<String, Object>();
-        row.forEach((key, value) -> result.put(key, ConvertedValue.unwrap(value)));
+    private static Map<String, Map<String, Object>> logicalRows(Map<String, Map<String, Object>> sources) {
+        var result = new LinkedHashMap<String, Map<String, Object>>();
+        sources.forEach((alias, row) -> result.put(alias, ConvertedValue.unwrapRow(row)));
         return result;
     }
 }
