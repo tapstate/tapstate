@@ -56,7 +56,7 @@ final class ValidationDerivedRows implements ValidationRowCursor {
                 last=key.key();
                 physical=new ValidationPhysicalIdentity(table.sourceId(),table.database(),table.schema(),table.table(),
                         source.components().stream().map(ValidationKeyBinding.Component::path).toList(),last);
-                var children = replay.apply(parent);
+                var children = replay.applyForPairing(parent);
                 // The element key need not increase with array position. Reuse this parent's
                 // bounded replay list only after all position-sensitive operations have run.
                 if (replay.pairsByElementKey() && children.size() > 1) {

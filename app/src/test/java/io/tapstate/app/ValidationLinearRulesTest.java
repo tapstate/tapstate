@@ -81,15 +81,7 @@ class ValidationLinearRulesTest {
                   - {id: expanded, from: src.orders, type: unwind, path: items, element_key: sku, include_array_index: pos}
                 serve: {from: expanded, sync: [{id: output, source: target}]}
                 """);
-        var table = new ValidationTaskSpec.Table("src", "src", null, null, "orders", "model", "codec");
-        var pk = binding(List.of("id")).components();
-        var result = List.of(pk.getFirst(), binding(List.of("sku")).components().getFirst());
-        var operator = new ValidationOperatorBinding(
-                new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN, pk, "1".repeat(64), "2".repeat(64)),
-                new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN, result, "1".repeat(64), "2".repeat(64)),
-                result.stream().map(field -> new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.FIELD, null, field)).toList(),
-                List.of(), List.of());
-        var mapping = new ValidationTaskSpec.Mapping("mapping", ValidationTaskSpec.OutputKind.SYNC, "output", table, table, null, operator);
+        var mapping = elementMapping();
         var first = row(Map.of("id", 7L, "items", List.of(Map.of("sku", 40L), Map.of("sku", 30L), Map.of("sku", 50L))));
         var second = row(Map.of("id", 8L, "items", List.of(Map.of("sku", 30L))));
         try (var replay = new ValidationReplay(definition, List.of("id"), "orders", () -> {});
@@ -112,6 +104,77 @@ class ValidationLinearRulesTest {
             expanded.next().orElseThrow().close();
             assertThatThrownBy(expanded::next).isInstanceOfSatisfying(TapstateException.class,
                     error -> assertThat(error.code()).isEqualTo(ValidationError.READ_PROTOCOL_VIOLATION));
+        }
+    }
+
+    private static ValidationTaskSpec.Mapping elementMapping() {
+        var table = new ValidationTaskSpec.Table("src", "src", null, null, "orders", "model", "codec");
+        var pk = binding(List.of("id")).components();
+        var result = List.of(pk.getFirst(), binding(List.of("sku")).components().getFirst());
+        var operator = new ValidationOperatorBinding(
+                new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN, pk, "1".repeat(64), "2".repeat(64)),
+                new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN, result, "1".repeat(64), "2".repeat(64)),
+                result.stream().map(field -> new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.FIELD, null, field)).toList(),
+                List.of(), List.of());
+        return new ValidationTaskSpec.Mapping("mapping", ValidationTaskSpec.OutputKind.SYNC, "output", table, table, null, operator);
+    }
+
+    @Test
+    void repeatedElementsReachTheRootCheckWithoutLettingCountsPickAWinner() {
+        var definition = declarations("""
+                transforms:
+                  - {id: expanded, from: src.orders, type: unwind, path: items, element_key: sku, include_array_index: pos}
+                serve: {from: expanded, sync: [{id: output, source: target}]}
+                """);
+        var mapping = elementMapping();
+        var second = row(Map.of("id", 8L, "items", List.of(Map.of("sku", 30L))));
+        var repeated = row(Map.of("id", 7L, "items", List.of(Map.of("sku", 30L), Map.of("sku", 40L), Map.of("sku", 30L))));
+        try (var replay = new ValidationReplay(definition, List.of("id"), "orders", () -> {});
+             var expanded = new ValidationDerivedRows(new Cursor(List.of(repeated, second)), mapping, replay, () -> {});
+             var groups = new ValidationOrderedGroups("expanded", expanded, expanded::key, ROW.bytes())) {
+            assertThatThrownBy(() -> replay.apply(repeated)).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.args()).containsEntry("field", "validation.replayIdentity"));
+            try (var group = groups.next().orElseThrow()) {
+                assertThat(group.key().comparison().parts()).containsExactly(ValidationKey.Part.number(7), ValidationKey.Part.number(30));
+                assertThat(group.occurrences()).isEqualTo(2);
+                assertThat(group.key().original()).isSameAs(repeated);
+            }
+            try (var group = groups.next().orElseThrow()) {
+                assertThat(group.key().comparison().parts().getLast()).isEqualTo(ValidationKey.Part.number(40));
+                assertThat(group.occurrences()).isOne();
+            }
+            try (var group = groups.next().orElseThrow()) {
+                assertThat(group.key().original()).isSameAs(second);
+                assertThat(group.occurrences()).isOne();
+            }
+            assertThat(groups.next()).isEmpty();
+        }
+    }
+
+    @Test
+    void missingAndRewrittenElementKeysStillFailDuringPairing() {
+        var missing = row(Map.of("id", 7L, "items", List.of(Map.of("other", 1L))));
+        var valid = row(Map.of("id", 7L, "items", List.of(Map.of("sku", 1L), Map.of("sku", 2L))));
+        var definition = declarations("""
+                transforms:
+                  - {id: expanded, from: src.orders, type: unwind, path: items, element_key: sku}
+                serve: {from: expanded, sync: [{id: output, source: target}]}
+                """);
+        try (var replay = new ValidationReplay(definition, List.of("id"), "orders", () -> {})) {
+            assertThatThrownBy(() -> replay.applyForPairing(missing)).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.args()).containsEntry("field", "validation.replayIdentity"));
+        }
+        for (String rewrite : List.of("sku: 1", "sku: '=after.id'", "id: 8")) {
+            var rewritten = declarations("""
+                    transforms:
+                      - {id: expanded, from: src.orders, type: unwind, path: items, element_key: sku}
+                      - {id: replaced, from: expanded, type: map, fields: {%s}}
+                    serve: {from: replaced, sync: [{id: output, source: target}]}
+                    """.formatted(rewrite));
+            try (var replay = new ValidationReplay(rewritten, List.of("id"), "orders", () -> {})) {
+                assertThatThrownBy(() -> replay.applyForPairing(valid)).isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.args()).containsEntry("field", "validation.replayIdentity"));
+            }
         }
     }
 

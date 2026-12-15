@@ -25,6 +25,7 @@ final class ValidationReplay implements AutoCloseable {
     private final List<String> outputFields;
     private final boolean append;
     private final boolean pairByElementKey;
+    private final boolean reportElementDuplicates;
     private final Runnable guard;
 
     private record Operation(TransformBody body, boolean jsonArray, java.util.function.Function<Envelope,List<Envelope>> apply) {}
@@ -89,6 +90,11 @@ final class ValidationReplay implements AutoCloseable {
             projectedParentFields = List.copyOf(keys.subList(0, primary.size()));
             pairByElementKey = !append && steps.stream().anyMatch(step -> step.body() instanceof TransformBody.Unwind unwind
                     && unwind.elementKey() != null && outputFields.contains(unwind.elementKey()));
+            reportElementDuplicates = pairByElementKey && outputFields.equals(keys) && keys.size() == primary.size() + 1
+                    && steps.stream().allMatch(step -> step.body() instanceof TransformBody.Unwind
+                            || step.body() instanceof TransformBody.Filter
+                            || ValidationSelectedDeclarations.staticMap(step)
+                            && !((TransformBody.MapProjection) step.body()).fields().containsKey(keys.getLast()));
             if(!append && (outputFields.size()<primary.size() || !outputFields.subList(0,primary.size()).equals(projectedParentFields)))
                 throw identity();
         }catch(RuntimeException|Error failed){close();throw failed;}
@@ -137,6 +143,15 @@ final class ValidationReplay implements AutoCloseable {
     }
 
     List<ValidationValues.Row> apply(ValidationValues.Row row) {
+        return apply(row, false);
+    }
+
+    List<ValidationValues.Row> applyForPairing(ValidationValues.Row row) {
+        // The ordered root check needs every occurrence. A count cannot choose an upsert winner.
+        return apply(row, reportElementDuplicates);
+    }
+
+    private List<ValidationValues.Row> apply(ValidationValues.Row row, boolean retainDuplicates) {
         guard.run();
         var carriers=new IdentityHashMap<ConvertedValue,ValidationValues.Typed>();
         var batch=List.of(Envelope.read(0,source,carry(row.fields(),carriers),null));
@@ -180,7 +195,7 @@ final class ValidationReplay implements AutoCloseable {
                             || !sameParentKey(original, row.fields().get(original), output.fields().get(projected))) throw identity();
                 }
                 var key=outputFields.stream().map(name->plainValue(output.fields().get(name))).toList();
-                if(key.stream().anyMatch(Objects::isNull) || !seen.add(key))throw identity();
+                if (key.stream().anyMatch(Objects::isNull) || !retainDuplicates && !seen.add(key)) throw identity();
             }
             result.add(output);
         }
