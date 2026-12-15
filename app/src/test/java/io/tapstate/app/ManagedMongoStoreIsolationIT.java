@@ -1416,7 +1416,10 @@ class ManagedMongoStoreIsolationIT {
         try (MongoClient admin=MongoClients.create(uri("root","admin"))) {
             createUser(admin,configUser,List.of(configDb)); createUser(admin,customerUser,List.of(cacheDb,masterDb));
             var settings=new io.tapstate.adapters.mongostore.MongoConnectionSettings(uri(configUser,configDb),null,Duration.ofSeconds(5));
-            try (var ignored=io.tapstate.adapters.mongostore.MongoConfigurationBootstrap.prepare(settings,cluster,"installation","setup",1)) { }
+            var alertScope = new io.tapstate.core.alerting.AlarmKey.Scope(sdk.currentEgressAddress().organizationId(), cluster);
+            try (var ignored = io.tapstate.adapters.mongostore.MongoConfigurationBootstrap.prepareWithAlerts(
+                    settings, cluster, "installation", "setup", 1, alertScope,
+                    io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED)) { }
             try (var application=cloudRecoveryRoot(settings.uri(),sdk,CloudConnectorTestInputs.seedDirectory(),seeds,context -> {
                 // Tomcat also uses this timeout for blocking socket writes.
                 context.getEnvironment().getPropertySources().addFirst(new org.springframework.core.env.MapPropertySource(
