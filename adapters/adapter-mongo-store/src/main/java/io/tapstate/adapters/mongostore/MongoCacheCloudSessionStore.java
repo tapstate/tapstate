@@ -67,13 +67,37 @@ final class MongoCacheCloudSessionStore implements CloudSessionStore {
 
     @Override public Optional<CloudSessionRecord> authenticate(CloudSessionIdentity identity, String jwtId, String hash, Instant now, Instant idleExpiresAt) {
         requireMutation(hash, now); Objects.requireNonNull(idleExpiresAt, "idleExpiresAt"); key(identity, jwtId);
-        if (budget != null) return authenticateRequest(identity, jwtId, hash, now, idleExpiresAt);
+        if (budget != null) return authenticateRequest(identity, jwtId, hash, now, idleExpiresAt, null);
         return transaction(session -> {
             facts.fence(session);
             if (!local(identity) || denied(session, identity, jwtId)) return Optional.empty();
             Document filter = context(identity, jwtId).append("secretHash", hash).append("revoked", false)
                     .append("idleExpiresAt", new Document("$gt", now.toEpochMilli()));
             Document update = new Document("$max", new Document("lastUsedAt", now.toEpochMilli()).append("idleExpiresAt", idleExpiresAt.toEpochMilli()));
+            return Optional.ofNullable(sessions.findOneAndUpdate(session, filter, update, AFTER)).map(row -> decode(identity, jwtId, row));
+        });
+    }
+
+    @Override public Optional<CloudSessionRecord> authenticate(CloudSessionIdentity identity, String jwtId, String hash,
+            Instant now, Instant idleExpiresAt, Instant createdAfter) {
+        requireMutation(hash, now); Objects.requireNonNull(idleExpiresAt, "idleExpiresAt");
+        Objects.requireNonNull(createdAfter, "createdAfter"); key(identity, jwtId);
+        if (!createdAfter.isBefore(now)) return Optional.empty();
+        if (budget != null) return authenticateRequest(identity, jwtId, hash, now, idleExpiresAt, createdAfter);
+        long nowMillis = now.toEpochMilli();
+        long createdAfterMillis = createdAfter.toEpochMilli();
+        long absoluteTtlMillis = Math.subtractExact(nowMillis, createdAfterMillis);
+        return transaction(session -> {
+            facts.fence(session);
+            if (!local(identity) || denied(session, identity, jwtId)) return Optional.empty();
+            Document filter = context(identity, jwtId).append("secretHash", hash).append("revoked", false)
+                    .append("idleExpiresAt", new Document("$gt", nowMillis))
+                    .append("createdAt", new Document("$gt", createdAfterMillis));
+            List<Document> update = List.of(new Document("$set", new Document()
+                    .append("lastUsedAt", new Document("$max", List.of("$lastUsedAt", nowMillis)))
+                    .append("idleExpiresAt", new Document("$min", List.of(
+                            new Document("$max", List.of("$idleExpiresAt", idleExpiresAt.toEpochMilli())),
+                            new Document("$add", List.of("$createdAt", absoluteTtlMillis)))))));
             return Optional.ofNullable(sessions.findOneAndUpdate(session, filter, update, AFTER)).map(row -> decode(identity, jwtId, row));
         });
     }
@@ -85,7 +109,7 @@ final class MongoCacheCloudSessionStore implements CloudSessionStore {
 
     /** Read-only identity check plus per-session touch; concurrent requests never contend on cache_identity. */
     private Optional<CloudSessionRecord> authenticateRequest(CloudSessionIdentity identity, String jwtId,
-            String hash, Instant now, Instant expires) {
+            String hash, Instant now, Instant expires, Instant createdAfter) {
         return transaction(session -> {
             if (!local(identity)) {
                 facts.requireReady(session);
@@ -109,10 +133,18 @@ final class MongoCacheCloudSessionStore implements CloudSessionStore {
                     schema.size() == 1 ? schema.getFirst() : null);
             var denial = joined.getList("requestRevocation", Document.class);
             if (!denial.isEmpty() && denied(denial.getFirst(), identity, jwtId)) return Optional.empty();
-            decode(identity, jwtId, joined.get("record", Document.class));
+            CloudSessionRecord existing = decode(identity, jwtId, joined.get("record", Document.class));
             Document filter = context(identity, jwtId).append("secretHash", hash).append("revoked", false)
                     .append("idleExpiresAt", new Document("$gt", now.toEpochMilli()));
-            Document update = new Document("$max", new Document("lastUsedAt", now.toEpochMilli()).append("idleExpiresAt", expires.toEpochMilli()));
+            Instant effectiveExpires = expires;
+            if (createdAfter != null) {
+                if (!existing.createdAt().isAfter(createdAfter)) return Optional.empty();
+                filter.append("createdAt", new Document("$gt", createdAfter.toEpochMilli()));
+                long absoluteTtlMillis = Math.subtractExact(now.toEpochMilli(), createdAfter.toEpochMilli());
+                Instant absoluteExpires = Instant.ofEpochMilli(Math.addExact(existing.createdAt().toEpochMilli(), absoluteTtlMillis));
+                if (effectiveExpires.isAfter(absoluteExpires)) effectiveExpires = absoluteExpires;
+            }
+            Document update = new Document("$max", new Document("lastUsedAt", now.toEpochMilli()).append("idleExpiresAt", effectiveExpires.toEpochMilli()));
             return Optional.ofNullable(sessions.findOneAndUpdate(session, filter, update, AFTER)).map(row -> decode(identity, jwtId, row));
         });
     }

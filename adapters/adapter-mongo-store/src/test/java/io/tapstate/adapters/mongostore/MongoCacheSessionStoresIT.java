@@ -261,6 +261,44 @@ class MongoCacheSessionStoresIT {
     }
 
     @Test
+    void cloudRequestAdmissionEnforcesAbsoluteCreationFloorInThreeCommands() {
+        withCache(StorageBinding.Mode.CLOUD, (root, database, binding, scope) -> {
+            var management = root.cloudSessions(scope);
+            assertThat(management.create(cloud("bounded-request"))).isTrue();
+            assertThat(management.create(cloud("bounded-direct"))).isTrue();
+            Duration absolute = Duration.ofSeconds(45);
+
+            Instant t1 = CREATED.plusSeconds(20);
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThat(root.cloudSessions(scope, new MongoReadBudget(Duration.ofSeconds(5)))
+                        .authenticate(CLOUD, "bounded-request", HASH, t1, t1.plusSeconds(30), t1.minus(absolute)))
+                        .get().satisfies(record -> {
+                            assertThat(record.lastUsedAt()).isEqualTo(t1);
+                            assertThat(record.idleExpiresAt()).isEqualTo(CREATED.plus(absolute));
+                        });
+                assertThat(((Number) ((Map<?, ?>) diagnostics.snapshot().get("mongo")).get("started")).intValue())
+                        .isEqualTo(3);
+            }
+            Instant atAbsolute = CREATED.plus(absolute);
+            assertThat(root.cloudSessions(scope, new MongoReadBudget(Duration.ofSeconds(5)))
+                    .authenticate(CLOUD, "bounded-request", HASH, atAbsolute, atAbsolute.plusSeconds(30),
+                            atAbsolute.minus(absolute))).isEmpty();
+
+            assertThat(management.authenticate(CLOUD, "bounded-direct", HASH, t1, t1.plusSeconds(30),
+                    t1.minus(absolute)))
+                    .get().satisfies(record -> {
+                        assertThat(record.lastUsedAt()).isEqualTo(t1);
+                        assertThat(record.idleExpiresAt()).isEqualTo(CREATED.plus(absolute));
+                    });
+            assertThat(management.authenticate(CLOUD, "bounded-direct", HASH, atAbsolute, atAbsolute.plusSeconds(30),
+                    atAbsolute.minus(absolute))).isEmpty();
+            Document raw = SystemCollections.CLOUD_SESSIONS.on(database).find().first();
+            assertThat(raw).isNotNull();
+            assertThat(raw.toJson()).doesNotContain("absoluteExpiresAt");
+        });
+    }
+
+    @Test
     void revokeFirstCreatesOnlyADenialAndCannotBeReplacedByALateLogin() {
         withCache(StorageBinding.Mode.CLOUD, (root, database, binding, scope) -> {
             var sessions = root.cloudSessions(scope);

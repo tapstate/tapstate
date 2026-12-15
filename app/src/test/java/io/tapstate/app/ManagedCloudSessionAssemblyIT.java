@@ -93,13 +93,17 @@ class ManagedCloudSessionAssemblyIT {
             RestClient client = RestClient.builder().baseUrl("http://127.0.0.1:" + port)
                     .requestFactory(new JdkClientHttpRequestFactory(HttpClient.newBuilder()
                             .followRedirects(HttpClient.Redirect.NEVER).build())).build();
-            String header = client.get().uri("/auth/exchange?code=controlled-code")
+            String header = client.get().uri(builder -> builder.path("/auth/exchange")
+                            .queryParam("code", "controlled-code")
+                            .queryParam("next", "/pipelines?status=running").build())
                     .exchange((request, response) -> {
                         assertThat(response.getStatusCode().value()).isEqualTo(302);
-                        assertThat(response.getHeaders().getFirst(HttpHeaders.LOCATION)).isEqualTo("/");
+                        assertThat(response.getHeaders().getFirst(HttpHeaders.LOCATION))
+                                .isEqualTo("/pipelines?status=running");
                         return response.getHeaders().getFirst(HttpHeaders.SET_COOKIE);
                     });
-            assertThat(header).contains("Secure", "HttpOnly", "SameSite=Lax").doesNotContain("controlled-raw-jwt");
+            assertThat(header).contains("Max-Age=604800", "Secure", "HttpOnly", "SameSite=Lax")
+                    .doesNotContain("controlled-raw-jwt");
             String cookie = header.substring(0, header.indexOf(';'));
             assertThat(cookie).startsWith(COOKIE + "=tcs_");
             String source = """

@@ -25,6 +25,7 @@ final class StorageAuthentication implements AutoCloseable {
     private final CloudSdkBridge bridge;
     private final TokenSecrets secrets;
     private final Clock clock;
+    private final ControlAuthProperties.CloudSessionLifetimes cloudSessionLifetimes;
     private final CloudClusterEgressAddressProvider egressAddresses;
     private final byte[] signingKey;
     private final AtomicReference<Epoch> current = new AtomicReference<>();
@@ -34,15 +35,32 @@ final class StorageAuthentication implements AutoCloseable {
 
     StorageAuthentication(MongoConfigurationDomain configuration, CloudRuntimeSettings cloud, CloudSdkBridge bridge,
             TokenSecrets secrets, Clock clock, byte[] signingKey) {
-        this(configuration, cloud, bridge, secrets, clock, signingKey, new PendingAuthenticationCohorts<>());
+        this(configuration, cloud, bridge, secrets, clock, signingKey,
+                new PendingAuthenticationCohorts<>(), ControlAuthProperties.CloudSessionLifetimes.DEFAULT);
     }
 
     StorageAuthentication(MongoConfigurationDomain configuration, CloudRuntimeSettings cloud, CloudSdkBridge bridge,
             TokenSecrets secrets, Clock clock, byte[] signingKey,
             PendingAuthenticationCohorts<Optional<CredentialAuthentication>> pending) {
+        this(configuration, cloud, bridge, secrets, clock, signingKey,
+                pending, ControlAuthProperties.CloudSessionLifetimes.DEFAULT);
+    }
+
+    StorageAuthentication(MongoConfigurationDomain configuration, CloudRuntimeSettings cloud, CloudSdkBridge bridge,
+            TokenSecrets secrets, Clock clock, byte[] signingKey,
+            ControlAuthProperties.CloudSessionLifetimes cloudSessionLifetimes) {
+        this(configuration, cloud, bridge, secrets, clock, signingKey,
+                new PendingAuthenticationCohorts<>(), cloudSessionLifetimes);
+    }
+
+    StorageAuthentication(MongoConfigurationDomain configuration, CloudRuntimeSettings cloud, CloudSdkBridge bridge,
+            TokenSecrets secrets, Clock clock, byte[] signingKey,
+            PendingAuthenticationCohorts<Optional<CredentialAuthentication>> pending,
+            ControlAuthProperties.CloudSessionLifetimes cloudSessionLifetimes) {
         this.pending = Objects.requireNonNull(pending);
         this.configuration = configuration; this.cloud = Objects.requireNonNull(cloud);
         this.bridge = bridge; this.secrets = Objects.requireNonNull(secrets); this.clock = Objects.requireNonNull(clock);
+        this.cloudSessionLifetimes = Objects.requireNonNull(cloudSessionLifetimes);
         this.egressAddresses = bridge == null ? (organizationId, clusterId) -> Optional.empty()
                 : new CachedCloudClusterEgressAddressProvider(bridge, clock);
         this.signingKey = signingKey.clone();
@@ -204,7 +222,9 @@ final class StorageAuthentication implements AutoCloseable {
             sessions = new BootstrapCloudSessions(identity, this::requireActive);
             var observer = CloudRuntimeConfiguration.authenticationObserver();
             managed = new CloudAuthenticationService(bridge, bridge,
-                    new CloudSessionService(sessions, identity, secrets, clock, observer), observer, egressAddresses);
+                    new CloudSessionService(sessions, identity, secrets, clock, observer,
+                            cloudSessionLifetimes.idleTtl(), cloudSessionLifetimes.absoluteTtl()),
+                    observer, egressAddresses);
         }
         boolean incomplete() {
             return incomplete(setupView());
@@ -269,7 +289,9 @@ final class StorageAuthentication implements AutoCloseable {
                 var identity = new CloudSessionIdentity(cloud.baseUrl().toString(), CloudSdkBridge.DEPLOYMENT_ORGANIZATION, cloud.clusterId());
                 var observer = CloudRuntimeConfiguration.authenticationObserver();
                 managed = new CloudAuthenticationService(bridge, bridge,
-                        new CloudSessionService(bound.cache().cloudSessions(scope), identity, secrets, clock, observer), observer, egressAddresses);
+                        new CloudSessionService(bound.cache().cloudSessions(scope), identity, secrets, clock, observer,
+                                cloudSessionLifetimes.idleTtl(), cloudSessionLifetimes.absoluteTtl()),
+                        observer, egressAddresses);
             } else {
                 managed = null;
                 signer = new HmacTokenSigner(signingKey, HmacTokenSigner.DEFAULT_TTL, clock, scope);
@@ -283,7 +305,9 @@ final class StorageAuthentication implements AutoCloseable {
             var observer = CloudRuntimeConfiguration.authenticationObserver();
             return new CloudAuthenticationService(bridge, bridge,
                     new CloudSessionService(bound.cache().cloudSessions(bound.preparation().authScope(), budget),
-                            managed.identity(), secrets, clock, observer), observer, egressAddresses);
+                            managed.identity(), secrets, clock, observer,
+                            cloudSessionLifetimes.idleTtl(), cloudSessionLifetimes.absoluteTtl()),
+                    observer, egressAddresses);
         }
         Optional<AuthenticatedIdentity> authenticateTagged(String presented, MongoReadBudget budget, Request request) {
             requireActive(budget, request != Request.ORDINARY);

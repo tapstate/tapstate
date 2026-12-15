@@ -52,9 +52,11 @@ class StorageRootConfiguration {
     @Bean(destroyMethod = "close") StorageRoot storageRoot(MongoProperties mongo, CloudRuntimeSettings cloud,
             ObjectProvider<CloudSdkBridge> bridge, BootId boot, MetricsHistoryProperties history,
             TokenSecrets secrets, Clock clock, ControlPlaneConfiguration.SigningSecret signing,
+            ControlAuthProperties authProperties,
             ObjectProvider<InstallationFiles> installationFiles, Environment environment,
             java.util.Optional<InstallationFiles.RuntimeOwner> installationOwner) {
         installationOwner.ifPresent(InstallationFiles.RuntimeOwner::requireActive);
+        var cloudSessionLifetimes = authProperties.resolveCloudSessionLifetimes();
         var files = installationFiles.getIfAvailable();
         if (files != null) {
             if (cloud.cloud() || !mongo.isEnabled()) throw InstallationFiles.refused();
@@ -69,7 +71,7 @@ class StorageRootConfiguration {
                     && !stage.configurationHash().equals(OnPremInstallation.configurationHash(OnPremInstallation.connection(files)))) throw InstallationFiles.refused();
         }
         return new StorageRoot(mongo, cloud, bridge.getIfAvailable(), boot, history, secrets, clock, signing.bytes(),
-                () -> installationOwner.ifPresent(InstallationFiles.RuntimeOwner::requireActive));
+                () -> installationOwner.ifPresent(InstallationFiles.RuntimeOwner::requireActive), cloudSessionLifetimes);
     }
     @Bean org.springframework.context.ApplicationListener<org.springframework.context.event.ContextClosedEvent> alertNodeOrderlyStop(
             StorageRoot root,org.springframework.context.ApplicationContext owner) {
