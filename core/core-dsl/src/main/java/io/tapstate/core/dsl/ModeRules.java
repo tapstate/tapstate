@@ -4,7 +4,9 @@ import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.ReadMode;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.SourceMode;
+import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.StartFromResolution;
 
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -91,9 +93,36 @@ final class ModeRules {
         boolean hasIncrementalTail = referencesStream
                 || (referencesCdc && readMode != ReadMode.SNAPSHOT_ONLY);
 
-        // start_from positions a consumer cursor into an incremental tail; without a tail it is meaningless.
-        if (startFrom(p) != null && !hasIncrementalTail) {
-            throw modeMismatch("start_from", "settings.start_from", boundednessReason(p, sources, readMode));
+        // start_from positions a consumer cursor into an incremental tail; check syntax and tail presence.
+        String pipelineStartFrom = startFrom(p);
+        if (pipelineStartFrom != null) {
+            if (!StartFromResolution.isValidSyntax(pipelineStartFrom)) {
+                throw illegalStartFrom("settings.start_from", pipelineStartFrom);
+            }
+            if (!hasIncrementalTail) {
+                throw modeMismatch("start_from", "settings.start_from", boundednessReason(p, sources, readMode));
+            }
+        }
+
+        // Per-source start_from must be syntactically valid and target a source with an incremental tail.
+        for (SourceRef ref : p.sources()) {
+            String sourceStartFrom = ref.startFrom();
+            if (sourceStartFrom == null) {
+                continue;
+            }
+            String path = "source[" + ref.binding() + "].start_from";
+            if (!StartFromResolution.isValidSyntax(sourceStartFrom)) {
+                throw illegalStartFrom(path, sourceStartFrom);
+            }
+            SourceResource source = sources.get(ref.id());
+            boolean sourceHasTail = source != null && (source.mode() == SourceMode.STREAM
+                    || (source.mode() == SourceMode.CDC && readMode != ReadMode.SNAPSHOT_ONLY));
+            if (!sourceHasTail) {
+                String reason = source != null && source.mode() == SourceMode.CDC && readMode == ReadMode.SNAPSHOT_ONLY
+                        ? ReadMode.SNAPSHOT_ONLY.yaml()
+                        : (source == null || source.mode() == null ? "(bounded)" : source.mode().yaml());
+                throw modeMismatch("start_from", path, reason);
+            }
         }
 
         // schedule re-runs the whole pipeline; a read with a tail never terminates, so it has no re-run.
@@ -174,5 +203,10 @@ final class ModeRules {
     private static DslException modeMismatch(String field, String path, String mode) {
         return new DslException(DslError.MODE_MISMATCH, path, 0, 0, null,
                 Map.of("field", field, "mode", mode));
+    }
+
+    private static DslException illegalStartFrom(String path, String value) {
+        return new DslException(DslError.ILLEGAL_VALUE, path, 0, 0, null,
+                Map.of("value", value, "expected", StartFromResolution.EXPECTED_FORMAT));
     }
 }
