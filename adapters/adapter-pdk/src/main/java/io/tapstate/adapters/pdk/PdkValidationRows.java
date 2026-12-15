@@ -52,11 +52,17 @@ final class PdkValidationRows implements PdkValidationCursor.Decoder {
     private final Rules rules;
     private final ValidationValues.Limits limits;
     private final boolean bsonEpochDates;
+    private final boolean declaredStructure;
 
     PdkValidationRows(TapTable table, PdkValidationCodecs codecs, Rules rules, ValidationValues.Limits limits) {
         this(table,codecs,rules,limits,false);
     }
     PdkValidationRows(TapTable table, PdkValidationCodecs codecs, Rules rules, ValidationValues.Limits limits,boolean bsonEpochDates) {
+        this(table, codecs, rules, limits, bsonEpochDates, PdkValidationReads.ModelScope.LEGACY);
+    }
+    PdkValidationRows(TapTable table, PdkValidationCodecs codecs, Rules rules, ValidationValues.Limits limits,
+            boolean bsonEpochDates, PdkValidationReads.ModelScope scope) {
+        this.declaredStructure = scope == PdkValidationReads.ModelScope.SAVED_STRUCTURAL;
         this.codecs = Objects.requireNonNull(codecs, "codecs");
         this.rules = Objects.requireNonNull(rules, "rules");
         this.limits = Objects.requireNonNull(limits, "limits");
@@ -100,6 +106,15 @@ final class PdkValidationRows implements PdkValidationCursor.Decoder {
         var selected = rawValue ? codecs.select(field, raw, fieldModel == null ? null : fieldModel.type())
                 : new PdkValidationCodecs.Selected(raw, PdkValidationCodecs.Origin.ALREADY_CONVERTED, codecs.binding());
         Rule rule = Objects.requireNonNull(rules.at(List.copyOf(path)), "admitted field rule");
+        // A bare float cannot prove the original value of a declared fixed-point column.
+        // Sampled fields and codec-selected interpretations have separate contracts.
+        if (declaredStructure && path.size() == 1 && rule.shape() == Shape.AUTO
+                && selected.origin() == PdkValidationCodecs.Origin.BUILTIN
+                && (raw instanceof Float || raw instanceof Double)
+                && fieldModel != null && fieldModel.type() instanceof TapNumber number
+                && Boolean.TRUE.equals(number.getFixed())) {
+            throw codecs.unavailable(field);
+        }
         boolean bsonDate=bsonInstant!=null;
         if(bsonDate){
             // This document protocol's DateCodec supplies epoch milliseconds. The selected codec

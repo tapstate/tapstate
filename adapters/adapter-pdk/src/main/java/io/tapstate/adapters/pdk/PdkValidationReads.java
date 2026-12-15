@@ -484,7 +484,7 @@ public final class PdkValidationReads {
         }
         var decoder=new PdkValidationRows(model,codecs,path->path.size()==1&&portableTextFields.contains(path.getFirst())
                 ?PdkValidationRows.Rule.PORTABLE_TEXT:PdkValidationRows.Rule.AUTO,rowLimits,
-                PdkBsonDecimal.usesBsonModel(artifact.className()));
+                PdkBsonDecimal.usesBsonModel(artifact.className()), ModelScope.forSavedVersion(expected.modelVersion()));
         String currentModel=PdkValidationModelVersion.of(model,artifact);
         return raw->{
             requireCurrentModel(model,artifact,currentModel,"beforeRow");

@@ -137,7 +137,14 @@ import java.util.concurrent.TimeoutException;
                             Map<String, Object> row = new java.util.LinkedHashMap<>();
                             row.put("id", 7);
                             row.put("nullable", null);
-                            row.put("opaque", new Object());
+                            if (mode(c).startsWith("number-")) {
+                                row.put("amount", switch (mode(c)) {
+                                    case "number-float" -> Float.valueOf("9007199254740993");
+                                    case "number-exact" -> new java.math.BigDecimal("9007199254740993");
+                                    case "number-custom" -> Integer.valueOf(7);
+                                    default -> Double.valueOf("9007199254740993");
+                                });
+                            } else row.put("opaque", new Object());
                             result.setResults(mode(c).equals("filtered-rows")
                                     ? List.of(Map.of("id",1), Map.of("id",7), Map.of("id",8), Map.of("id",9)) : List.of(row));
                             if (mode(c).equals("callback-thread")) {
@@ -205,7 +212,11 @@ import java.util.concurrent.TimeoutException;
                         table.add(new TapField("id", "integer").tapType(new TapNumber()));
                         table.add(new TapField("nullable", "unknown"));
                         table.add(new TapField("absent", "unknown"));
-                        table.add(new TapField("opaque", "unavailable-driver-type"));
+                        if (mode(c).startsWith("number-")) {
+                            boolean fixed = !mode(c).equals("number-approximate");
+                            table.add(new TapField("amount", fixed ? "decimal(34,9)" : "double")
+                                    .tapType(new TapNumber().fixed(fixed).precision(34).scale(9)));
+                        } else table.add(new TapField("opaque", "unavailable-driver-type"));
                         consumer.accept(List.of(table));
                         if (mode(c).equals("duplicate-model")) {
                             try { consumer.accept(List.of(table)); } catch (RuntimeException ignored) {}
@@ -363,6 +374,47 @@ import java.util.concurrent.TimeoutException;
             assertThat(probe.inits).hasValue(0);
             assertThat(probe.queries).hasValue(0);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"number-float", "number-double", "number-exact", "number-approximate",
+            "number-custom", "number-legacy"})
+    void declaredExactColumnsCannotSilentlyCompareRoundedDriverValues(String mode) throws Exception {
+        var probe = new Probe("native", mode);
+        var connection = new io.tapstate.spi.store.ConnectionConfig("input", "fixture", probe.settings());
+        var retained = hashedArtifact();
+        var scope = mode.equals("number-legacy") ? PdkValidationReads.ModelScope.LEGACY
+                : PdkValidationReads.ModelScope.STRUCTURAL;
+        var keys = List.of(new ValidationKeyBinding.Component(List.of("id"), ValidationKey.Kind.EXACT_NUMBER,
+                java.util.Set.of("exact-number")));
+        try (var io = Executors.newSingleThreadExecutor()) {
+            PdkValidationReads.Binding binding;
+            try (var metadata = PdkValidationReads.inspect(connection, retained, "c".repeat(64), "records",
+                    List.of(), scope, () -> {}, io, decodeIo, LIMITS)) {
+                binding = metadata.result().binding();
+            }
+            assertThat(probe.queries).hasValue(0);
+            try (var scan = PdkValidationReads.scan(connection, retained, "c".repeat(64), "records", binding,
+                    keys, true, () -> {}, io, decodeIo, 2, LIMITS)) {
+                if (mode.equals("number-float") || mode.equals("number-double")) {
+                    assertThatThrownBy(scan::next).isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(ValidationError.CODEC_VALUE_UNAVAILABLE);
+                        assertThat(error.args()).containsEntry("field", "amount").containsEntry("connector", "fixture");
+                    });
+                } else {
+                    try (var row = scan.next().orElseThrow()) {
+                        var amount = (ValidationValues.Typed) row.values().fields().get("amount");
+                        switch (mode) {
+                            case "number-exact" -> assertThat(amount.value()).isEqualTo(new java.math.BigDecimal("9007199254740993"));
+                            case "number-custom" -> assertThat(amount.value()).isEqualTo("native:7");
+                            default -> assertThat(amount.logicalType()).isEqualTo("float64");
+                        }
+                    }
+                    assertThat(scan.next()).isEmpty();
+                }
+            }
+        }
+        assertThat(probe.queries).hasValue(1);
     }
 
     @Test void aSavedModelMismatchIsRejectedBeforeAnyBusinessQuery() throws Exception {
