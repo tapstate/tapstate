@@ -387,6 +387,62 @@ class RootStateBatchTest {
         });
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void stoppedMatchChangesKeepCompactChildrenAndUseOnlyConfirmedKeys(boolean explicit) throws Exception {
+        var topology = NestTopology.compile("p", "doc", nest("customer", List.of("customer_id"),
+                embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no"))), tables());
+        var rows = preparedReads(topology, new ArrayList<>());
+        var root = Envelope.read(1, "customer", row("customer_id", "C1", "number", 102), null).withOrder(SNAPSHOT);
+        var detail = Envelope.read(1, "policy", row("customer_id", "C1", "policy_id", "P1",
+                "policy_no", 7, "amount", 42), null).withOrder(SNAPSHOT);
+        var old = new NestBinding.OutputTarget("sink", "orders", "old", List.of("customer_id"), List.of("number"));
+        var next = new NestBinding.OutputTarget("sink", "orders", "new", List.of("number"), List.of("customer_id"));
+        var store = new HeapNestStore<RootAssembly>();
+        var assembler = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "doc")
+                .withReplicaSnapshotRows(rows);
+        if (explicit) assembler.withOutputTargets(List.of(old));
+        var out = new TestOutbox(4);
+        assembler.init(out, new TestProcessorContext());
+        var wave = NestSnapshotProcessor.assemble(topology, List.of(root),
+                List.of(new NestBinding.SnapshotChild(1, detail)), rows);
+        assembler.process(0, new TestInbox(wave.roots()));
+        assertThat(assembler.complete()).isTrue();
+        assertThat(((Envelope) out.queue(0).element()).after()).containsEntry("policies", List.of(detail.after()));
+        var key = List.of("C1");
+        var address = NestStateKeys.nameOf(key);
+        var bytes = NestStateEncoding.encode(store.load(key));
+        assertThat(new String(bytes, java.nio.charset.StandardCharsets.UTF_8)).contains("replicaKey").doesNotContain("amount");
+        var at = new ChainPosition(SNAPSHOT, "cut");
+        var cutoff = new NestOutputReplay.InferredCutoff(
+                new NestBinding.CompiledStep(topology, NestSettings.defaults(), List.of(old), List.of()),
+                Map.of("customer", "customer", "policy", "policy"), Map.of("customer", at, "policy", at));
+        var stored = explicit ? NestOutputReplay.readStored(address, bytes, topology, "doc", List.of())
+                : cutoff.candidate(address, bytes, "doc", List.of());
+        var prepared = stored.prepare(List.of(next));
+        assertThat(new String(prepared, java.nio.charset.StandardCharsets.UTF_8)).contains("replicaKey").doesNotContain("amount");
+        var restored = (RootAssembly) NestStateEncoding.decode("root", prepared);
+        var last = restored.outputHistory().outputs().get(next);
+        assertThat(last.values()).containsExactlyInAnyOrderEntriesOf(Map.of("number", 102, "customer_id", "C1"));
+        assertThat(last.positions()).isEqualTo(stored.replay().positions());
+        assertThat(NestStateEncoding.encode(store.load(key))).isEqualTo(bytes);
+        if (explicit) {
+            var mapped = new NestBinding.OutputTarget("sink", "orders", "mapped", List.of("alias"), List.of("customer_id"));
+            io.tapstate.spi.transform.TransformPort rename = event -> List.of(Envelope.insert(event.ts(), event.src(),
+                    Map.of("alias", event.after().get("number"), "customer_id", event.after().get("customer_id")), null));
+            var candidate = NestOutputReplay.readStored(address, bytes, topology, "doc", List.of(rename), true);
+            assertThat(candidate.candidateImage().orElseThrow()).containsEntry("alias", 102);
+            var mappedBytes = candidate.prepare(List.of(mapped));
+            var mappedRoot = (RootAssembly) NestStateEncoding.decode("root", mappedBytes);
+            assertThat(mappedRoot.outputHistory().outputs().get(mapped).values()).containsEntry("alias", 102);
+        }
+        if (!explicit) {
+            assertThatThrownBy(() -> cutoff.candidate(address, bytes, "doc",
+                    List.of(event -> { throw new AssertionError("cannot filter on an unavailable child"); })))
+                    .isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        }
+    }
+
     @Test
     void aLateParentDiscoversExistingChildrenWithoutClaimingAnotherSnapshotPosition() throws Exception {
         var topology = NestTopology.compile("pipeline", "doc", nest("customer", List.of("customer_id"),

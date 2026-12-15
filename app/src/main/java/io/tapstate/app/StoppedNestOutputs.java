@@ -18,7 +18,7 @@ import java.util.function.BiConsumer;
 /** Replay one root at a time with the same target identities and projection factories as the original DAG. */
 record StoppedNestOutputs(PipelineIntentScope scope, OperatorCoordinatePlan coordinates, String step,
         NestBinding.CompiledStep compiled, Map<String, ChainPosition> confirmations,
-        List<SinkPreparationStore.Input> preparations, NestOutputReplay.InferredCutoff baseline) {
+        List<SinkPreparationStore.Input> preparations, NestOutputReplay.InferredCutoff baseline, boolean rootOnlyStages) {
     @Override public String toString() {
         return "StoppedNestOutputs[step=" + step + ", inputs=" + confirmations.size() + "]";
     }
@@ -28,7 +28,7 @@ record StoppedNestOutputs(PipelineIntentScope scope, OperatorCoordinatePlan coor
         if (baseline != null) throw ThreeLayerStorePort.refused();
         var expected = Set.copyOf(compiled.outputs());
         return visitRoots(scan, (key, bytes, stages) -> {
-            var stored = NestOutputReplay.readStored(key, bytes, compiled.topology(), step, stages);
+            var stored = NestOutputReplay.readStored(key, bytes, compiled.topology(), step, stages, rootOnlyStages);
             var replay = stored.replay();
             if (!expected.equals(replay.targets())) throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
             replay.positions().forEach((stream, point) ->

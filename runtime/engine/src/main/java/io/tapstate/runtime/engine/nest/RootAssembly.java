@@ -469,6 +469,11 @@ public final class RootAssembly implements Serializable {
         return !key.contains(null) && NestStateKeys.nameOf(key).equals(stateKey);
     }
 
+    /** A cold compact row has identities for routing, but no historical child image. */
+    boolean hasCompactChildren() {
+        return children.values().stream().flatMap(slot -> slot.values().stream()).anyMatch(node -> node.replicaKey);
+    }
+
     boolean hasUnreleasedOutput() {
         return holdsAnything() || (rootPresent && missingObjectReferences == null);
     }

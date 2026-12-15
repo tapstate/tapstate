@@ -552,6 +552,9 @@ final class StoreBackedDagSource implements DagSource {
 
         var verified = validateMatchFields(pipeline, artifacts(), DraftModelInputs.forStart(artifacts(), modelInputs),
                 retainedTargets);
+        if (!retainedTargets.isEmpty() && startsWithNest(pipeline) && supportsSelectedKeys(pipeline, serve)) {
+            verified = retainedNestModel(pipeline, verified, retainedTargets);
+        }
         var element = selection.orElseThrow();
         if (!verified.hasUniqueKeys()) {
             requireNoPendingFullReplacement(pipeline, serve, pass, element);
@@ -3323,6 +3326,7 @@ final class StoreBackedDagSource implements DagSource {
         boolean inferred = ((ServeBlock.Inline) expanded.serve()).sync().stream().noneMatch(SyncElement::hasMatchFields);
         var verified = validateMatchFields(candidate, artifacts(), inputs, List.of(), inferred);
         var owners = sourceIdByTable(expanded, source.sourceVertices(expanded));
+        verified = source.retainedNestModel(expanded, verified, plan.preparations());
         var tables = stoppedNestTables(plan.scope(), expanded, plan.step(), verified, owners, inferred);
         for (var previous : plan.preparations()) {
             var table = tables.get(previous.key().nodeId());
@@ -3557,6 +3561,60 @@ final class StoreBackedDagSource implements DagSource {
                 pipeline.view(), stripped, pipeline.settings(), pipeline.experimental());
     }
 
+    // Inferred writers may have prepared the original root model without the derived
+    // embed columns. Select that model only if it reproduces every retained receipt.
+    private VerifiedMatchPlan retainedNestModel(PipelineResource pipeline, VerifiedMatchPlan verified,
+            List<SinkPreparationStore.Input> retained) {
+        var step = pipeline.transforms().getFirst().id();
+        var serve = (ServeBlock.Inline) pipeline.serve();
+        var vertices = sourceVertices(pipeline);
+        var owners = sourceIdByTable(pipeline, vertices);
+        if (matchesNestModel(verified.streams().get(step), step, serve, owners, retained)) return verified;
+        var sources = sourceTargets(vertices);
+        var assembled = assembledTargets(pipeline, sources, vertices, Map.of());
+        var original = terminalTargets(pipeline.id(), pipeline, serve.from(), sources, assembled, vertices,
+                this::discoveredColumns, Map.of()).targets().get(step);
+        if (!matchesNestModel(original, step, serve, owners, retained)) return verified;
+        return new VerifiedMatchPlan(Map.of(step, original), verified.keys(), verified.sourceColumns(), verified.coordinated());
+    }
+
+    private static boolean matchesNestModel(TargetTable model, String step, ServeBlock.Inline serve,
+            Map<String, String> owners, List<SinkPreparationStore.Input> retained) {
+        if (model == null || retained.size() != serve.sync().size()) return false;
+        for (var sync : serve.sync()) {
+            var physical = TargetModelResolver.renameForStream(step, model, sync.rename(), owners);
+            var hash = io.tapstate.adapters.pdk.PdkSinkPreparations.modelHash(physical);
+            if (retained.stream().noneMatch(input -> input.key().nodeId().equals(syncNodeId(sync))
+                    && input.key().target().equals(physical.name()) && input.modelHash().equals(hash))) return false;
+        }
+        return true;
+    }
+
+    // A stopped replica cannot reconstruct a previous value of a child-dependent expression.
+    private static boolean rootOnlyProjection(PipelineResource pipeline, io.tapstate.runtime.engine.nest.NestTopology topology) {
+        var embedded = new HashSet<String>();
+        for (var slot : topology.slots()) {
+            if (slot.path() == null || !slot.rollups().isEmpty()) return false;
+            embedded.add(slot.path());
+        }
+        for (var step : pipeline.transforms().subList(1, pipeline.transforms().size())) {
+            if (!(step instanceof Step.Inline inline)) return false;
+            if (inline.body() instanceof TransformBody.Filter filter) {
+                var inputs = RowExpressions.rowInputs(filter.expr());
+                if (!inputs.supportsFilterReplay() || !java.util.Collections.disjoint(inputs.columns(), embedded)) return false;
+            } else if (inline.body() instanceof TransformBody.MapProjection map) {
+                for (var rule : map.fields().values()) {
+                    if (rule instanceof FieldRule.Rename rename && embedded.contains(rename.sourceField())) return false;
+                    if (rule instanceof FieldRule.Computed computed) {
+                        var inputs = RowExpressions.rowInputs(computed.celExpr());
+                        if (inputs.requiresOriginalContext() || !java.util.Collections.disjoint(inputs.columns(), embedded)) return false;
+                    }
+                }
+            } else return false;
+        }
+        return true;
+    }
+
     StoppedNestOutputs stoppedNestOutputs(io.tapstate.spi.store.PipelineIntentScope scope, PipelineResource pipeline,
             SourceModelSnapshot models, List<SinkPreparationStore.Input> targets, String database,
             StoppedWriterCoverage coverage) {
@@ -3571,6 +3629,7 @@ final class StoreBackedDagSource implements DagSource {
         var inputs = DraftModelInputs.forStart(artifacts(), models::modelForBinding);
         var source = forModelInputs(artifacts(), inputs);
         var verified = source.validateMatchFields(pipeline, artifacts(), inputs, inferred ? List.of() : targets, inferred);
+        verified = source.retainedNestModel(pipeline, verified, targets);
         var vertices = source.sourceVertices(pipeline);
         var tables = source.nestTablesByAlias(pipeline, sourceTablesByName(vertices));
         var coordinates = OperatorCoordinatePlan.compile(scope, pipeline, database, tables::get, Map.of(), nestSettings);
@@ -3592,10 +3651,11 @@ final class StoreBackedDagSource implements DagSource {
         }
         var chainsByAlias = new LinkedHashMap<String, String>();
         if (inferred) tables.forEach((alias, table) -> chainsByAlias.put(alias, table.name()));
+        boolean rootOnly = rootOnlyProjection(pipeline, compiled.topology());
         var baseline = inferred ? new io.tapstate.runtime.engine.nest.NestOutputReplay.InferredCutoff(
-                compiled, chainsByAlias, confirmations) : null;
+                compiled, chainsByAlias, confirmations, rootOnly) : null;
         return new StoppedNestOutputs(scope, coordinates, step, compiled, Map.copyOf(confirmations),
-                List.copyOf(targets), baseline);
+                List.copyOf(targets), baseline, rootOnly);
     }
 
     static Map<String, NestBinding.CompiledStep> bindNestOutputs(

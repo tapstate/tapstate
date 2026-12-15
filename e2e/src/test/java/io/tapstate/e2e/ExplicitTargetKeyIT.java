@@ -646,11 +646,21 @@ class ExplicitTargetKeyIT {
         }, () -> "expected keep decisions for both existing targets, last findings=" + lastFindings.get());
     }
 
-    private enum NestSelection { EXPLICIT, INFERRED_PEER, INFERRED }
+    @Test
+    void aStoppedNestUsesTheNewKeyWithASurvivingCompactChild() throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mysql", "mongodb-atlas", "mongodb");
+        String database = "nest_" + UUID.randomUUID().toString().replace("-", "");
+        try (var target = NetworkedMongo.start()) {
+            verifyNestedOrders(database, target.uriForThisHost(database), true, true, NestSelection.RESELECT, true);
+        }
+    }
+
+    private enum NestSelection { EXPLICIT, RESELECT, INFERRED_PEER, INFERRED }
 
     private static void verifyNestedOrders(String database, String targetUri, boolean projected, boolean shared,
             NestSelection selection, boolean liveInspection) throws Exception {
-        boolean inferredPeer = selection != NestSelection.EXPLICIT;
+        boolean inferredPeer = selection == NestSelection.INFERRED_PEER || selection == NestSelection.INFERRED;
         boolean inferred = selection == NestSelection.INFERRED;
         var tier = liveInspection ? Tiers.IN_PROCESS : Tiers.REAL_PROCESS;
         var mysql = SharedMySql.settings(database);
@@ -681,6 +691,7 @@ class ExplicitTargetKeyIT {
             storage.loginAndAwaitBusiness(control);
             control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
             control.registerConnector("mongodb-atlas", ConnectorJars.bytesFor("mongodb-atlas"));
+            if (shared) control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
             var workspace = new LinkedHashMap<String, String>();
             workspace.put("source.tap.yml", """
                     version: tapstate/v1
@@ -762,10 +773,34 @@ class ExplicitTargetKeyIT {
             }, () -> control.pipelineStatus(PIPELINE).toString());
             assertThat(rows.countDocuments()).isEqualTo(2);
             assertThat(peer.countDocuments()).isEqualTo(2);
+            if (selection == NestSelection.RESELECT) {
+                stopAfterConfirmedMoves(control, storage);
+                // The target still has the correct new tuple but its previous ID has been edited.
+                peer.createIndex(new Document("TENANT", 1).append("NUMBER", 1), new IndexOptions().unique(true));
+                assertThat(peer.updateOne(new Document("ID", 1), new Document("$set", new Document("ID", 99L)))
+                        .getModifiedCount()).isOne();
+                assertThat(peer.updateOne(new Document("ID", 2), new Document("$set", new Document("ID", 98L)))
+                        .getModifiedCount()).isOne();
+                workspace.put("orders.tap.yml", pipeline.replace("match_fields: [ID]", "match_fields: [TENANT, NUMBER]"));
+                control.apply(workspace);
+                sql.executeUpdate("DELETE FROM ORDERS WHERE ID=1");
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                Await.until("queued deletion by the new key on both writers", BOUND, () -> {
+                    assertThat(control.failure(PIPELINE)).isEmpty();
+                    return rows.countDocuments() == 1 && rows.countDocuments(new Document("ID", 2)) == 1
+                            && peer.countDocuments() == 1 && peer.countDocuments(new Document("ID", 98)
+                                    .append("TENANT", 20).append("NUMBER", 100)) == 1;
+                }, () -> control.pipelineStatus(PIPELINE).toString());
+                stopAndSettle(control);
+                return;
+            }
             if (inferred) {
                 stopAfterConfirmedMoves(control, storage);
                 sql.executeUpdate("UPDATE ORDERS SET ORDER_NO=999 WHERE ID=1");
                 verifyInferredNest((InProcessServer) server, storage, rows, proposed, shared);
+                // A separate edit on an untouched order must neither veto the switch nor be repaired by it.
+                assertThat(rows.updateOne(new Document("_id", "b"), new Document("$set", new Document(number, 888L)))
+                        .getModifiedCount()).isOne();
                 workspace.put("orders.tap.yml", proposed);
                 control.apply(workspace);
                 interruptAndRetrySwitch(storage, control, shared, rows, peer, true, () -> {});
@@ -781,7 +816,7 @@ class ExplicitTargetKeyIT {
                 Await.until("the next start deletes by the persisted output keys", BOUND, () -> {
                     assertThat(control.failure(PIPELINE)).isEmpty();
                     return rows.countDocuments() == 1 && peer.countDocuments() == 1
-                            && rows.countDocuments(new Document("_id", "b")) == 1
+                            && rows.countDocuments(new Document("_id", "b").append(number, 888L)) == 1
                             && peer.countDocuments(new Document("ID", 2)) == 1;
                 }, () -> control.pipelineStatus(PIPELINE).toString());
                 stopAndSettle(control);
@@ -921,9 +956,7 @@ class ExplicitTargetKeyIT {
             Map<String, String> workspace, MongoCollection<Document> rows, MongoCollection<Document> peer,
             boolean projected, boolean shared, String number) throws Exception {
         var peerId = peer.find(new Document("ID", 2)).first().get("_id");
-        if (projected) {
-            verifyRejectedNestChange(control, storage, workspace, rows, peer, shared);
-        }
+        boolean byNumber = projected && publishNestChangeWithExternalEdit(control, storage, workspace, rows, peer, shared);
         control.lifecycle(PIPELINE, LifecycleVerb.START);
         int remainingNumber = projected ? 107 : 100;
         var remaining = new Document("ID", 2).append("TENANT", 20).append(number, remainingNumber)
@@ -932,7 +965,8 @@ class ExplicitTargetKeyIT {
             assertThat(control.failure(PIPELINE)).isEmpty();
             return rows.countDocuments() == 1 && peer.countDocuments() == 1
                     && rows.countDocuments(projected ? remaining : new Document(remaining).append("_id", "b")) == 1
-                    && peer.countDocuments(new Document(remaining).append("_id", peerId)) == 1;
+                    && peer.countDocuments(new Document(remaining).append("_id",
+                            byNumber ? new Document("$ne", peerId) : peerId)) == 1;
         }, () -> control.pipelineStatus(PIPELINE).toString());
         stopAndSettle(control);
     }
@@ -1171,17 +1205,20 @@ class ExplicitTargetKeyIT {
         stopAndSettle(control);
     }
 
-    private static void verifyRejectedNestChange(ControlPlane control, PreparedNativeStore storage,
+    private static boolean publishNestChangeWithExternalEdit(ControlPlane control, PreparedNativeStore storage,
             Map<String, String> workspace, MongoCollection<Document> rows, MongoCollection<Document> peer,
             boolean shared) throws Exception {
         var pipeline = workspace.get("orders.tap.yml");
         // Only the second target changes. Neither writer may consume the queued move or deletion.
         peer.createIndex(new Document("TENANT", 1).append("NUMBER", 1), new IndexOptions().unique(true));
         var businessBefore = rows.find().into(new ArrayList<>());
-        var peerBefore = peer.find().into(new ArrayList<>());
         var saved = peer.find(new Document("ID", 2)).first();
         var identity = new Document("_id", saved.get("_id"));
-        peer.updateOne(identity, new Document("$set", new Document("ID", 99)));
+        boolean byNumber = shared && pipeline.contains("      match_fields: [ID]\n");
+        // Alter the former key or a conflict column, leaving the newly selected key intact.
+        var external = byNumber ? new Document("ID", 99L) : new Document("NUMBER", 888L);
+        assertThat(peer.updateOne(identity, new Document("$set", external)).getModifiedCount()).isOne();
+        var peerBefore = peer.find().into(new ArrayList<>());
         try (var cache = MongoClients.create(storage.cacheUri())) {
             var db = cache.getDatabase(storage.cacheDatabase());
             var roots = db.getCollection("nest_state");
@@ -1203,24 +1240,15 @@ class ExplicitTargetKeyIT {
             else edited = pipeline.replace("match_fields: [ID]", "match_fields: [TENANT, NUMBER]");
             workspace.put("orders.tap.yml", edited);
             control.apply(workspace);
-            control.lifecycle(PIPELINE, LifecycleVerb.START);
-            Await.until("changing one Nest target requires verified output history", BOUND,
-                    () -> control.failure(PIPELINE).isPresent(), () -> control.pipelineStatus(PIPELINE).toString());
-            var failure = control.failure(PIPELINE).orElseThrow();
-            assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED.code());
-            assertThat(failure.params()).containsEntry("table", "by_id_ORDERS");
-            stopAndSettle(control);
             assertThat(progress.equals(sourceProgress(storage, shared))).as("capture progress").isTrue();
             assertThat(history.equals(roots.find(scope).sort(order).into(new ArrayList<>())))
                     .as("retained Nest roots and output history").isTrue();
             assertThat(receipts.find().sort(order).into(new ArrayList<>())).isEqualTo(prepared);
-            assertThat(peer.countDocuments(new Document(identity).append("ID", 99))).isOne();
-        } finally {
-            peer.replaceOne(identity, saved);
+            assertThat(peer.countDocuments(external)).isOne();
         }
         assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(businessBefore);
         assertThat(peer.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(peerBefore);
-        // Retry the same published selection after repairing the mismatched target.
+        return byNumber;
     }
 
     private static List<NestOutputReplay> onlineStoppedRoots(InProcessServer server, PreparedNativeStore storage,
