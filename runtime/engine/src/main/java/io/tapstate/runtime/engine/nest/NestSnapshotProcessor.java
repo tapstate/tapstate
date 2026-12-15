@@ -9,6 +9,7 @@ import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.PayloadBytes;
+import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.lifecycle.Stage;
 import io.tapstate.core.lifecycle.Staged;
 import java.io.Serializable;
@@ -34,7 +35,7 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
             Map<String, ChainPosition> rootPositions) implements Serializable {}
     record Delivery(RootMoveAcks.Ticket ticket, Registration registration) implements Serializable {}
     record Send(int ordinal, Registration registration) {}
-    private record Parent(Envelope event, Tree tree) {}
+    private record Parent(Envelope event, Tree tree, boolean snapshot) {}
     record Wave(List<Tuple2<Envelope, Tree>> roots, List<Send> registrations) {}
 
     private final NestTopology topology;
@@ -129,7 +130,7 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
         var wave = UUID.randomUUID();
         for (var root : roots) {
             var tree = new Tree(wave, root.positions());
-            parents.add(new Parent(root, tree));
+            parents.add(new Parent(root, tree, NestKeys.orderOf(root).seq() == SourceOrder.SNAPSHOT_SEQ));
             trees.add(Tuple2.tuple2(root, tree));
         }
         levels.put(List.of(), parents);
@@ -165,8 +166,11 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
             var element = NestKeys.valuesOf(row, edge.elementKey(), namespace);
             if (!seen.add(new ElementRef(edge.pathId(), key, element, null))) continue;
             var ref = new ElementRef(edge.pathId(), edge.pathId().size() == 1 ? null : key, element, identity);
-            parent.tree().elements().add(new NestElement(ref, row, NestKeys.orderOf(match), match.positions()));
-            next.add(new Parent(match, parent.tree()));
+            // A late CDC parent needs existing children and their routes. Discovery did not
+            // consume another event on the child stream, so only a full load covers that position.
+            parent.tree().elements().add(new NestElement(ref, row, NestKeys.orderOf(match),
+                    parent.snapshot() ? match.positions() : Map.of()));
+            next.add(new Parent(match, parent.tree(), parent.snapshot()));
             if (identity != null) registrations.add(new Send(output,
                     new Registration(identity, key, match.src(), match.position(), Map.of(), List.of(),
                             parent.tree().rootPositions())));

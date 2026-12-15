@@ -85,6 +85,9 @@ public record NestBinding(
     }
 
     public interface SnapshotWrites {
+        /** Only documents the bound writer can confirm may leave before state persistence. */
+        default boolean covers(Envelope document) { return true; }
+
         /** Register all effects durably before returning the state receipt callback. */
         Runnable protect(List<Envelope> documents);
     }

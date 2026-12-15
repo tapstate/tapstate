@@ -1394,8 +1394,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             consumed++;
         }
         if (first.op() == Op.READ) {
-            var writes = new RootWrites(true, false, replicaSnapshotRows.writes() == null ? null : new ArrayList<>());
-            writes.replicaReceipts = replicaSnapshotRows.writes();
+            var writes = new RootWrites(replicaSnapshotRows.writes());
             settle(wave, true, true, resolved, false, writes);
         } else {
             settle(wave);
@@ -1433,10 +1432,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         if (receipts == null) {
             settle(wave, false, false, null, true);
         } else {
-            var staged = new ArrayList<Envelope>();
-            var writes = new RootWrites(true, false, staged);
-            writes.replicaReceipts = receipts;
-            settle(wave, false, false, null, false, writes);
+            settle(wave, false, false, null, false, new RootWrites(receipts));
         }
         removeAcknowledgedSnapshotRows(inbox, roots.values());
     }
@@ -2355,6 +2351,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 ? resolveReferences(touched) : snapshots;
         touched.forEach((key, document) -> {
             document.emissionBytes = -1;
+            document.snapshotOutput = null;
             recentReferenceStates.remove(key);
             document.assembly.reconcileMissingObjects(slots);
             document.assembly.render(slots, resolved, String.valueOf(key), store::folded).ifPresentOrElse(
@@ -2372,6 +2369,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 if (batchLeaf) rootBatch.flush();
                 saveRoot(key, document);
                 weighStoredRoot(key, document);
+                if (document.snapshotOutput != null) outgoing.add(document.snapshotOutput);
             }
         });
         writes.flush();
@@ -2430,7 +2428,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         if (mayGoOutNow(key, unsent)) {
             var output = recordOutput(document.assembly, emission);
             if (output == null) SettledPositions.fold(settledAhead, emission.positions());
-            else writes.emit(output);
+            else writes.emit(document, output);
             rememberOutputReferences(document.assembly, resolved);
             documentSent(key, document.assembly);
         } else {
@@ -2498,7 +2496,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private Envelope replayDeletion(Object key, Touched document, Map<String, Object> before,
             Map<String, ChainPosition> covered) {
-        if (!outputStages.isEmpty() || !key.equals(NestKeys.valuesOf(before, vertex.partitionKey()))
+        if (!outputStages.isEmpty() || vertex.partitionKey().stream().anyMatch(field -> before.get(field) == null)
+                || !key.equals(NestKeys.valuesOf(before, vertex.partitionKey()))
                 || initialOutputs.outputs().keySet().stream().anyMatch(target ->
                         target.key().stream().anyMatch(field -> before.get(field) == null))) {
             throw RootMoveAcks.unconfirmed(vertex);
@@ -2533,7 +2532,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     /** Bounded replacement writes for independent roots ready to be saved together. */
     private final class RootWrites {
-        private NestBinding.SnapshotWrites replicaReceipts;
+        private final NestBinding.SnapshotWrites replicaReceipts;
         private static final int KEYS = NestSnapshotBatch.MAX_ROOTS;
         private static final long BYTES = 8L * 1024 * 1024;
         private final Map<Object, Touched> pending = new LinkedHashMap<>();
@@ -2544,15 +2543,24 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         private final long byteLimit;
         private long pendingBytes;
 
+        RootWrites(NestBinding.SnapshotWrites receipts) {
+            this(true, false, null, receipts);
+        }
         RootWrites(boolean ownedSnapshot) { this(ownedSnapshot, false); }
         RootWrites(boolean ownedSnapshot, boolean expiringWindows) {
             this(ownedSnapshot, expiringWindows, null);
         }
         RootWrites(boolean ownedSnapshot, boolean expiringWindows, List<Envelope> stagedOutputs) {
+            this(ownedSnapshot, expiringWindows, stagedOutputs, null);
+        }
+        RootWrites(boolean ownedSnapshot, boolean expiringWindows, List<Envelope> stagedOutputs,
+                NestBinding.SnapshotWrites receipts) {
+            this.replicaReceipts = receipts;
             this.ownedSnapshot = ownedSnapshot;
             this.stagedOutputs = stagedOutputs;
             this.expiredOwnedWindow = expiringWindows && rootBatch != null && !referenceOnly;
-            this.byteLimit = expiredOwnedWindow || stagedOutputs != null ? RootStateBatch.MAX_BYTES : BYTES;
+            this.byteLimit = expiredOwnedWindow || stagedOutputs != null || receipts != null
+                    ? RootStateBatch.MAX_BYTES : BYTES;
         }
 
         void weigh(Touched document, Envelope emission) {
@@ -2564,13 +2572,18 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             }
         }
 
-        void emit(Envelope emission) {
-            if (stagedOutputs == null) outgoing.add(emission);
+        void emit(Touched document, Envelope emission) {
+            if (replicaReceipts != null) document.snapshotOutput = emission;
+            else if (stagedOutputs == null) outgoing.add(emission);
             else stagedOutputs.add(emission);
         }
 
         boolean canGroup(Object key, Touched document) {
             if (replicaReceipts != null) {
+                // A filtered or waiting root has only state to save. Mixed coverage also needs
+                // state first because it cannot receive a full-load target acknowledgement.
+                var output = document.snapshotOutput;
+                if (output == null || !replicaReceipts.covers(output)) return false;
                 if (document.emissionBytes < 0 || document.rootDeleted || document.handover != null) {
                     throw RootMoveAcks.unconfirmed(vertex);
                 }
@@ -2600,8 +2613,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         void flush() {
             if (pending.isEmpty()) return;
             if (replicaReceipts != null) {
-                if (pending.size() > stagedOutputs.size()) throw RootMoveAcks.unconfirmed(vertex);
-                var documents = List.copyOf(stagedOutputs.subList(0, pending.size()));
+                var documents = pending.values().stream().map(document -> document.snapshotOutput).toList();
                 var states = new LinkedHashMap<Object, RootAssembly>();
                 var encoded = new LinkedHashMap<Object, byte[]>();
                 var first = new LinkedHashSet<Object>();
@@ -2628,7 +2640,6 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 }, task -> Thread.ofVirtual().name("nest-snapshot-state").start(task));
                 pendingSnapshots.addLast(new PendingSnapshot(Set.copyOf(states.keySet()), saved, publish));
                 outgoing.addAll(documents);
-                stagedOutputs.subList(0, documents.size()).clear();
                 pending.clear();
                 pendingBytes = 0;
                 return;
@@ -3139,6 +3150,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
         private boolean rootDeleted;
         private RootAssembly.PendingDelete replayedDelete;
+        private Envelope snapshotOutput;
         private boolean rootDeparture;
         private RootMoveAcks.Ticket moveTicket;
         private RootMoveAcks.Ticket handover;

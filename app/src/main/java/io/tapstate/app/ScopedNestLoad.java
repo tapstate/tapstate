@@ -45,8 +45,18 @@ record ScopedNestLoad(SrsConsumerRun run, String step, String owner, String root
             return Base64.getEncoder().encodeToString(RowKeyV1.encode(Map.of(field, value)));
         }
 
+        @Override public boolean covers(Envelope document) {
+            return document.positions().containsKey(root) && document.positions().values().stream()
+                    .allMatch(p -> p.order() != null && p.order().seq() == SourceOrder.SNAPSHOT_SEQ);
+        }
+
+        private List<String> snapshotKeys(List<Envelope> documents) {
+            return documents.stream().filter(this::covers).map(this::key).toList();
+        }
+
         @Override public Runnable protect(List<Envelope> documents) {
-            var keys = documents.stream().map(this::key).toList();
+            var keys = snapshotKeys(documents);
+            if (keys.isEmpty()) return () -> {};
             for (;;) {
                 current.run();
                 long registered = store.register(target, field, keys);
@@ -61,16 +71,12 @@ record ScopedNestLoad(SrsConsumerRun run, String step, String owner, String root
         }
 
         Runnable dispatch(List<Envelope> documents) {
-            var keys = documents.stream().filter(row -> {
-                var position = row.positions().get(root);
-                return position != null && position.order().seq() == SourceOrder.SNAPSHOT_SEQ
-                        && row.positions().values().stream().allMatch(p -> p.order().seq() == SourceOrder.SNAPSHOT_SEQ);
-            }).map(this::key).toList();
+            var keys = snapshotKeys(documents);
             var changes = new java.util.LinkedHashMap<String, Long>();
             if (!inherited.isEmpty()) {
                 for (var row : documents) {
                     var at = row.positions().get(root);
-                    if (at == null || at.order().seq() < 0) continue;
+                    if (at == null || at.order() == null || at.order().seq() < 0) continue;
                     var key = key(row);
                     if (inherited.contains(key)) changes.merge(key, at.order().seq(), Math::max);
                 }

@@ -53,6 +53,7 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
     static SupplierEx<? extends SinkWriter> heldTo(
             SupplierEx<? extends SinkWriter> factory, ExecutionFence fence, ScopedNestLoad delivery) {
         if (fence == null) {
+            if (delivery != null) throw new IllegalArgumentException("Snapshot delivery requires an execution fence");
             return factory;
         }
         FencedSinkWriterFactory writers = new FencedSinkWriterFactory(factory, fence, delivery);

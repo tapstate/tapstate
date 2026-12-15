@@ -154,6 +154,26 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
     }
 
     @Test
+    void aNullRootComponentSurvivesTheDeleteReceipt() throws Exception {
+        var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of("customer_id"));
+        var processor = throttled(0).withOutputTargets(List.of(target));
+        var key = java.util.Collections.singletonList(null);
+        feed(processor, ROOT_ROWS, customer(1, null, "101"));
+        var deletion = customerGone(2, null).withSrcPos("delete-2");
+        assertThat(feed(processor, ROOT_ROWS, deletion)).singleElement()
+                .satisfies(event -> assertThat(event.before()).containsEntry("name", "101"));
+        var bytes = NestStateEncoding.encode(store.load(key));
+        var restored = (RootAssembly) NestStateEncoding.decode("root", bytes);
+        assertThat(restored.pendingDelete().root()).isEqualTo(key);
+        store.save(key, restored);
+        var resumed = throttled(0).withOutputTargets(List.of(target));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> feed(resumed, ROOT_ROWS, deletion))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
+        assertThat(outbox.queue(0)).isEmpty();
+    }
+
+    @Test
     void unconfirmedDeleteReplaysItsOriginalKeyAfterColdRead() throws Exception {
         var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of("customer_id"));
         var processor = throttled(0).withOutputTargets(List.of(target));

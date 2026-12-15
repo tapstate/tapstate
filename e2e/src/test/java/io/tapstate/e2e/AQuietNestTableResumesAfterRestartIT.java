@@ -737,10 +737,12 @@ class AQuietNestTableResumesAfterRestartIT {
             mongo.seed(input, "orders", List.of(Map.of("_id", 1, "id", 1), Map.of("_id", 2, "id", 2)));
             mongo.seed(input, "items", List.of(
                     Map.of("_id", 41, "id", 41, "order_id", 1, "product_id", 9, "sku", "one"),
-                    Map.of("_id", 42, "id", 42, "order_id", 2, "product_id", 9, "sku", "two")));
+                    Map.of("_id", 42, "id", 42, "order_id", 2, "product_id", 9, "sku", "two"),
+                    Map.of("_id", 43, "id", 43, "order_id", 3, "product_id", 9, "sku", "early")));
             mongo.seed(input, "discounts", List.of(
                     Map.of("_id", 61, "id", 61, "item_id", 41, "line", 1, "amount", 7),
-                    Map.of("_id", 62, "id", 62, "item_id", 42, "line", 1, "amount", 8)));
+                    Map.of("_id", 62, "id", 62, "item_id", 42, "line", 1, "amount", 8),
+                    Map.of("_id", 63, "id", 63, "item_id", 43, "line", 1, "amount", 9)));
             mongo.seed(input, "products", List.of(Map.of("_id", 9, "id", 9, "name", "apple"),
                     Map.of("_id", 10, "id", 10, "name", "grape")));
             control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
@@ -830,6 +832,37 @@ class AQuietNestTableResumesAfterRestartIT {
                 assertThat(productOf(mongo, target, 2L)).isEqualTo("pear");
                 assertThat(state.find(new Document("state.kind", "lookup")).into(new java.util.ArrayList<>()))
                         .hasSize(2).allSatisfy(row -> assertThat(row.toJson()).doesNotContain("apple", "pear", "grape", "plum"));
+                // A new root needs rows that existed before the original scan, including their routes.
+                var delivery = SystemCollections.CACHE_NEST_FULL_LOAD_PROGRESS.on(cache);
+                var beforeInsert = delivery.find().first();
+                mongo.insert(input, "orders", List.of(Map.of("_id", 3, "id", 3)));
+                Await.until("late order with its earlier item and current product", WAIT,
+                        () -> "pear".equals(productOf(mongo, target, 3L))
+                                && offsets.find().first().getList("ringDoneThrough", Document.class).stream()
+                                        .anyMatch(entry -> "orders".equals(entry.getString("table")) && entry.getLong("sequence") >= 0),
+                        () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+                assertThat(delivery.find().first().getLong("registered")).isEqualTo(beforeInsert.getLong("registered"));
+                mongo.update(input, "discounts", Map.of("id", 63), Map.of("amount", 19));
+                Await.until("discount update routed to the late order", WAIT, () ->
+                        mongo.documents(target, VIEW).stream().anyMatch(order -> Long.valueOf(3).equals(order.get("id"))
+                                && order.getList("items", Document.class).getFirst().getList("discounts", Document.class, List.of())
+                                        .stream().anyMatch(d -> d.get("amount", Number.class).longValue() == 19)),
+                        () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+
+                // A readable miss after the full load must not hold the order until a product exists.
+                mongo.update(input, "items", Map.of("id", 42), Map.of("product_id", 11));
+                Await.until("order to settle without the missing product", WAIT, () ->
+                        tableEntry(offsets.find().first(), "ringDoneThrough").getLong("sequence") >= 1
+                                && mongo.documents(target, VIEW).stream().anyMatch(order -> Long.valueOf(2).equals(order.get("id"))
+                                        && order.getList("items", Document.class).stream().anyMatch(line ->
+                                                Long.valueOf(11).equals(line.get("product_id")) && !line.containsKey("product"))),
+                        () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+                mongo.insert(input, "products", List.of(Map.of("_id", 11, "id", 11, "name", "mango")));
+                Await.until("product arrival alone to complete the order", WAIT,
+                        () -> "mango".equals(productOf(mongo, target, 2L)),
+                        () -> control.failure(PIPELINE) + " " + mongo.documents(target, VIEW));
+                assertThat(productOf(mongo, target, 1L)).isEqualTo("plum");
+                assertThat(productOf(mongo, target, 3L)).isEqualTo("pear");
                 control.stop(PIPELINE, false);
                 Await.until("nested pipeline to stop", WAIT,
                         () -> control.state(PIPELINE).orElse(null) == PipelineState.STOPPED,

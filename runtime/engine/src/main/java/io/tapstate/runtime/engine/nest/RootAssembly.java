@@ -115,7 +115,7 @@ public final class RootAssembly implements Serializable {
     record PendingDelete(List<Object> root, Map<String, Object> before,
             Map<String, ChainPosition> covered) implements Serializable {
         PendingDelete {
-            root = List.copyOf(root);
+            root = Collections.unmodifiableList(new ArrayList<>(root));
             before = Collections.unmodifiableMap(new LinkedHashMap<>(before));
             covered = Map.copyOf(covered);
         }
