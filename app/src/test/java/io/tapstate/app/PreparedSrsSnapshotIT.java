@@ -91,7 +91,7 @@ class PreparedSrsSnapshotIT {
 
     @ParameterizedTest @ValueSource(strings = {"progress", "membership", "expired", "owner"})
     void aChangedSuppliedArrivalCannotReadRowsOrPublishItsPin(String change) throws Exception {
-        withFixture(f -> {
+        withFixture(change.equals("owner"), f -> {
             var runtime = f.domain.runtimeSrs(f.run.cacheScope(), () -> {});
             SrsStoreViews views = (scope, guard) -> { guard.run(); return runtime; };
             var observed = runtime.consumers().progress(f.run.context()).orElseThrow();
@@ -458,7 +458,9 @@ class PreparedSrsSnapshotIT {
                 .setTypeClass(io.tapstate.runtime.srs.SrsItem.class).setImplementation(new io.tapstate.runtime.srs.SrsItemSerializer()));
         return com.hazelcast.core.Hazelcast.newHazelcastInstance(config);
     }
-    private static void withFixture(Scenario scenario) throws Exception {
+    private static void withFixture(Scenario scenario) throws Exception { withFixture(false, scenario); }
+
+    private static void withFixture(boolean publishClusterHistory, Scenario scenario) throws Exception {
         var state = new ConcurrentHashMap<String,Object>();
         for (String key : List.of("reads","earlyReads","inits","discoveries","stops","streams")) state.put(key,new AtomicInteger());
         state.put("streamEnded",new java.util.concurrent.CountDownLatch(1)); state.put("streamOffset",new AtomicReference<>());
@@ -472,6 +474,10 @@ class PreparedSrsSnapshotIT {
                 var target = new SourceResource(StorageBinding.defaultSourceId(StorageBinding.Mode.OP),null,"mongodb",Map.of("uri","mongodb://master.invalid/master"),null,null,null,null);
                 var binding = configuration.bindings().commitWithFirstCache(new StorageSetupScope("cluster","installation","setup",1),StorageBinding.Mode.OP,endpoint,target);
                 domain.prepareFirstAuth(binding.firstCreation().orElseThrow()); var scope = domain.prepareInitialBusiness(binding.preparation(),() -> {});
+                if (publishClusterHistory) {
+                    configuration.bindings().complete(binding.binding().setup());
+                    configuration.prepareClusterRecoveryStorage(binding.preparation(), domain, () -> {});
+                }
                 var claims = domain.workloadClaims(scope); var owner = new WorkloadOwner("node","boot");
                 var node = WorkloadClaimFence.from(claims.acquire(new WorkloadClaimKey("cluster",WorkloadClaimType.NODE_SESSION,"node"),owner,1,Duration.ofMinutes(2)).claim());
                 var source = new SourceResource("source",null,"fixture",Map.of(),io.tapstate.core.model.SourceMode.CDC,

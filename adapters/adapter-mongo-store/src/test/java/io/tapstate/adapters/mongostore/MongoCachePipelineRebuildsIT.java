@@ -203,8 +203,10 @@ class MongoCachePipelineRebuildsIT {
         withFixture(true, f -> {
             var shared = preparedSharedFull(f);
             var frozen = shared.consumers.inspectFreshFull(shared.full, shared.run, 0, f.node, shared.capture);
-            f.initialSharedSource("other"); var fence = f.advance("other");
+            f.initialSharedSource("other");
             var other = new PipelineIntentScope(f.business.clusterId(), f.business.bindingVersion(), f.business.cacheIncarnation(), "other", 1);
+            MongoPreparedPipelineHistoryFixture.seed(f.cacheClient, f.cache, other);
+            var fence = f.advance("other");
             assertThat(f.configuration.capturePreparations().issueFirstCreate(new CapturePreparationRequest(other, fence, f.node, "input", f.sharedInputs(other))))
                     .isInstanceOf(CaptureCreationResult.AlreadyIssued.class);
             shared.consumers.attach(new SrsConsumerContext(new SrsConsumerKey(shared.chain, "other", "input"), 1),
@@ -1800,6 +1802,7 @@ class MongoCachePipelineRebuildsIT {
     }
     @Test void sameScopeExecutionChangeRequiresAFreshFixedIsolationCandidate() {
         withFixture(f -> {
+            MongoPreparedPipelineHistoryFixture.seed(f.cacheClient, f.cache, f.scope);
             var pipeline=f.configuration.artifacts().get("flow").orElseThrow();var original=f.advance("flow");
             var request=new PipelineRetirementRequest("delete-inflight-start",f.scope,CanonicalHash.of(pipeline),java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(original,0)));
             var pending=f.configuration.retirements().begin(request);
