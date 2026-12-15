@@ -55,23 +55,34 @@ final class Wiring {
         this.writeKeyOnly = writeKeyOnly;
         this.pipeline = pipeline;
         this.byId = byId;
-        if (inspection != null) {
-            int steps = pipeline.transforms() == null ? 0 : pipeline.transforms().size();
-            if (pipeline.sources().size() + (long)steps + (pipeline.view() == null ? 0 : 1) > inspection.limits.nodes()) throw inspection.limit("nodes");
-        }
-        if (inspection != null) {
-            for (var source : pipeline.sources()) inspection.charge(128L + 2L * source.id().length());
-        }
+        chargeInspection(pipeline, inspection);
         this.allSources = new LinkedHashSet<>(pipeline.sourceBindings());
-        if (pipeline.transforms() != null) {
-            for (Step step : pipeline.transforms()) {
-                if (inspection != null) inspection.nodeDeclaration(step.id(), nodeFrom.containsKey(step.id()) || allSources.contains(step.id()));
-                nodeFrom.put(step.id(), step.from());
-                stepsById.put(step.id(), step);
-            }
-        }
+        indexTransforms(pipeline);
         indexView(pipeline.view());
-        if (inspection == null) for (String sourceId : allSources) indexSource(sourceId);
+        if (inspection == null) {
+            for (String sourceId : allSources) indexSource(sourceId);
+        }
+    }
+
+    private static void chargeInspection(PipelineResource pipeline, InspectionBudget inspection) {
+        if (inspection == null) return;
+        int steps = pipeline.transforms() == null ? 0 : pipeline.transforms().size();
+        int viewCount = pipeline.view() == null ? 0 : 1;
+        if (pipeline.sources().size() + (long) steps + viewCount > inspection.limits.nodes()) {
+            throw inspection.limit("nodes");
+        }
+        for (var source : pipeline.sources()) inspection.charge(128L + 2L * source.id().length());
+    }
+
+    private void indexTransforms(PipelineResource pipeline) {
+        if (pipeline.transforms() == null) return;
+        for (Step step : pipeline.transforms()) {
+            if (inspection != null) {
+                inspection.nodeDeclaration(step.id(), nodeFrom.containsKey(step.id()) || allSources.contains(step.id()));
+            }
+            nodeFrom.put(step.id(), step.from());
+            stepsById.put(step.id(), step);
+        }
     }
 
     private void indexView(ViewBlock view) {
