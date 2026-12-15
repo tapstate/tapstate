@@ -126,5 +126,9 @@
   "TS0300032": {
     "message": "Node {node} requires {required} {resource} for this validation. The limit is {limit}.",
     "solution": "Reduce the number of branches merged at once or choose an available method, then check again."
+  },
+  "TS0300033": {
+    "message": "Filter {node} uses {field} to select rows, but Nest does not define the order of array members.",
+    "solution": "Use a condition that does not depend on position, such as checking whether any member matches, then check again."
   }
 }

@@ -92,6 +92,8 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 var inputs=scope.inputs(mapping.mappingId());
                 var evidence=scope.relations(mapping.mappingId());
                 if (request.inspectMetadata() && compiled == null) {
+                    if (evidence != null && evidence.findings().stream().anyMatch(finding ->
+                            ValidationError.FULL_MEMBER_ORDER_UNAVAILABLE.code().equals(finding.code()))) unavailable = true;
                     var history = ValidationHistoryInput.inspect(output);
                     var confirmed = confirmations.get(mapping.mappingId());
                     if (history != null && history.required(scope, mapping, confirmed)) {

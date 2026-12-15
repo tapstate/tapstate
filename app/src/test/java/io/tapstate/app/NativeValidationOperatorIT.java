@@ -312,4 +312,56 @@ class NativeValidationOperatorIT {
             });
         }
     }
+
+    @Test @Timeout(90)
+    void anIndexedMemberFilterNeedsOrderEvenWhenBothAliasesReadTheSameTable() throws Exception {
+        var artifact = artifact("mongodb");
+        ConnectorProvisioner provisioner = id -> artifact;
+        try (var f = new NativeValidationOwnerReservationsIT.Fixture();
+             var permit = io.tapstate.adapters.mongostore.IsolatedValidationWrites.open(MONGO, f.suffix, f.configuration, f.cache)) {
+            var source = "tree_source_" + f.suffix;
+            var target = "tree_target_" + f.suffix;
+            var input = new SourceResource("input", null, "mongodb", Map.of("uri", MONGO.getReplicaSetUrl(source),
+                    "isUri", true), SourceMode.SNAPSHOT, List.of(TableRef.literal("orders")), null, null);
+            var dest = new SourceResource("dest", null, "mongodb", Map.of("uri", MONGO.getReplicaSetUrl(target),
+                    "isUri", true), null, null, null, null);
+            f.raw.getDatabase(source).getCollection("orders").insertMany(List.of(
+                    new Document("_id", 1L).append("owner", 0L).append("amount", 1L),
+                    new Document("_id", 11L).append("owner", 1L).append("amount", 2L),
+                    new Document("_id", 12L).append("owner", 1L).append("amount", 7L)));
+            f.raw.getDatabase(target).getCollection("orders").insertOne(new Document("_id", 1L));
+            var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: input
+                    transforms:
+                      - id: assembled
+                        type: nest
+                        from: {o: input.orders, i: input.orders}
+                        root:
+                          from: o
+                          key: [_id]
+                          embed: [{from: i, key: [_id], on: {owner: _id}, as: array, path: items, arrayKey: [_id]}]
+                      - {id: chosen, type: filter, from: assembled, expr: 'after.items[0].amount >= 5'}
+                    serve: {from: chosen, sync: [{id: out, source: dest}]}
+                    """);
+            var service = configuration(f, input, dest, pipeline, artifact, provisioner);
+            var choices = List.of(new ValidationConfigurationService.Choice("orders", "out", "input", "orders"));
+            var keys = Map.of("orders", new ValidationConfigurationService.Confirmation(UUID.randomUUID().toString(),
+                    List.of(new ValidationConfigurationService.Pair("_id", "_id"))));
+            var expected = new ValidationConfigurationService.Finding(ValidationError.FULL_MEMBER_ORDER_UNAVAILABLE.code(),
+                    Map.of("node", "chosen", "field", "items[0].amount"));
+            for (var method : ValidationMethod.values()) {
+                var request = new ValidationConfigurationService.Input("flow", "task", f.task.generation().toString(),
+                        "1", method.name(), choices, method == ValidationMethod.COUNT ? Map.of() : keys);
+                try (var evaluation = service.evaluate(request)) {
+                    assertThat(evaluation.view().fingerprint()).isNull();
+                    var mapping = evaluation.view().mappings().getFirst();
+                    assertThat(mapping.readiness()).isEqualTo("UNAVAILABLE");
+                    assertThat(mapping.findings()).containsExactly(expected);
+                }
+            }
+        }
+    }
 }

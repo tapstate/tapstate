@@ -234,7 +234,7 @@ final class NativeValidationMetadata {
                     var declared=nest.orElseThrow();
                     var inputs=observations(declared.inputs(),shared);
                     if (inputs.size() == declared.inputs().size()) {
-                        var inspected = ValidationNestPreflight.inspect(declared, inputs, method);
+                        var inspected = ValidationNestPreflight.inspect(declared, inputs, method, inputs(mapping.mappingId()));
                         retainRelations(mapping.mappingId(), inspected.evidence());
                         nestContributions.put(mapping.mappingId(), inspected.contributions());
                     } else {

@@ -81,6 +81,9 @@ public final class ValidationErrorDefinitions {
     public static final ProductErrorDefinition FULL_RESOURCE_PLAN_UNAVAILABLE =
             DEFINITIONS.define(32, Severity.ERROR, Set.of("node", "resource", "required", "limit"));
 
+    public static final ProductErrorDefinition FULL_MEMBER_ORDER_UNAVAILABLE =
+            DEFINITIONS.define(33, Severity.ERROR, Set.of("node", "field"));
+
     private ValidationErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

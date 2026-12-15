@@ -132,7 +132,8 @@ final class ValidationNestPreflight {
         }
     }
 
-    static Inspection inspect(Declaration declaration, Map<String, NativeValidationMetadata.Side> observed, ValidationMethod method) {
+    static Inspection inspect(Declaration declaration, Map<String, NativeValidationMetadata.Side> observed,
+                              ValidationMethod method, List<ValidationEvaluation.Input> inputs) {
         var node = declaration.step().id();
         var models = new LinkedHashMap<String, SourceTable>();
         var constraints = new LinkedHashMap<String, ValidationNestRelations.Metadata>();
@@ -203,7 +204,8 @@ final class ValidationNestPreflight {
                 }
             } catch (TapstateException unsupported) {
                 if (unsupported.code() != ValidationError.RULE_UNSUPPORTED) throw unsupported;
-                findings.add(unverified(node, "nest.filterExpression"));
+                var order = findings.isEmpty() ? ValidationMemberOrder.inspect(declaration, plan, observed, inputs) : null;
+                findings.add(order != null ? order : unverified(node, "nest.filterExpression"));
             }
         }
         var contributions = new LinkedHashMap<List<String>, ValidationNestTree.Contribution>();

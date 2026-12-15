@@ -727,6 +727,60 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void onlyDirectPositionTestsOnUnorderedMembersProveAnOrderDependency() {
+        var keys = List.of(new ValidationEvaluation.Index(List.of("id"), true));
+        for (var method : ValidationMethod.values()) {
+            for (var predicate : List.of("after.items[0].amount >= 5", "5 <= after.items[0].amount")) {
+                assertThat(memberFindings(predicate, method, keys)).containsExactly(new ValidationEvaluation.Finding(
+                        ValidationError.FULL_MEMBER_ORDER_UNAVAILABLE.code(), Map.of("node", "chosen", "field", "items[0].amount")));
+            }
+            assertThat(memberFindings("after.items.exists(x, x.amount >= 5)", method, keys)).isEmpty();
+            assertThat(memberFindings("after.id == 1", method, keys)).isEmpty();
+        }
+        for (var expression : List.of("after.tags[0].amount >= 5", "after.items[0].owner == 1",
+                "after.items[0].unknown == 1", "after.items[after.id].amount > 1", "true || after.items[0].amount > 1",
+                "after.items[0].amount > after.id", "after.items[0].amount + 1 > 5")) {
+            assertThat(memberFindings(expression, ValidationMethod.COUNT, keys))
+                    .extracting(ValidationEvaluation.Finding::code).containsExactly(ValidationError.FULL_BINDING_UNVERIFIED.code());
+        }
+        var single = List.of(keys.getFirst(), new ValidationEvaluation.Index(List.of("owner"), false));
+        for (var observed : List.of(single, List.<ValidationEvaluation.Index>of())) {
+            assertThat(memberFindings("after.items[0].amount >= 5", ValidationMethod.COUNT, observed))
+                    .extracting(ValidationEvaluation.Finding::code).containsExactly(ValidationError.FULL_BINDING_UNVERIFIED.code());
+        }
+    }
+
+    private static List<ValidationEvaluation.Finding> memberFindings(String predicate, ValidationMethod method,
+                                                                   List<ValidationEvaluation.Index> keys) {
+        var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from: {o: input.orders, i: input.items}
+                    root:
+                      from: o
+                      key: [id]
+                      embed: [{from: i, key: [id], on: {owner: id}, as: array, path: items, arrayKey: [id]}]
+                  - {id: chosen, type: filter, from: assembled, expr: '%s'}
+                serve: {from: chosen, sync: [{id: out, source: target}]}
+                """.formatted(predicate), false), List.of(choice("orders")));
+        var draft = selected.operatorMappings().getFirst();
+        var declaration = ValidationNestPreflight.declare(selected.mapping(draft.mappingId()), draft, selected.artifacts()).orElseThrow();
+        var models = new LinkedHashMap<String, NativeValidationMetadata.Side>();
+        declaration.inputs().forEach((alias, table) -> {
+            var names = alias.equals("i") ? List.of("id", "owner", "amount") : List.of("id", "tags");
+            var fields = names.stream().map(name -> new io.tapstate.spi.store.SourceField(name, "BIGINT",
+                    io.tapstate.core.common.TapstateType.INT64)).toList();
+            var model = new io.tapstate.spi.store.SourceTable(table.table(), fields, List.of("id"), List.of());
+            var metadata = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
+                    new io.tapstate.adapters.pdk.PdkValidationReads.Binding("current", "codec"));
+            models.put(alias, new NativeValidationMetadata.Side(metadata, null, "a".repeat(64)));
+        });
+        var input = new ValidationEvaluation.Input("DEPENDENCY", "input", "source_db", "source_schema", "items",
+                "a".repeat(64), true, true, true, true, true, true, keys, "LOOKUP");
+        return ValidationNestPreflight.inspect(declaration, models, method, List.of(input)).evidence().findings();
+    }
+
     @Test void anUnboundPresentationFieldDoesNotBlockAssociationKeys() {
         var selected = mixed("after.sessions.filter(e, e.shard == 's1' && e.id == 7).map(e, e.note)");
         var declaration = ValidationNestPreflight.declare(selected.mapping(selected.operatorMappings().getFirst().mappingId()),selected.operatorMappings().getFirst(),
@@ -740,10 +794,10 @@ class ValidationSelectedDeclarationsTest {
                     new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound","codec"));
             models.put(alias,new NativeValidationMetadata.Side(metadata,null,"a".repeat(64)));
         });
-        var keys = ValidationNestPreflight.inspect(declaration,models,io.tapstate.core.validation.ValidationMethod.UNIQUE_KEY);
+        var keys = ValidationNestPreflight.inspect(declaration, models, ValidationMethod.UNIQUE_KEY, List.of());
         assertThat(keys.evidence().relations()).hasSize(4);
         assertThat(keys.evidence().findings()).isEmpty();
-        var full = ValidationNestPreflight.inspect(declaration,models,io.tapstate.core.validation.ValidationMethod.FULL_COLUMN);
+        var full = ValidationNestPreflight.inspect(declaration, models, ValidationMethod.FULL_COLUMN, List.of());
         assertThat(full.evidence().findings()).allMatch(reason -> reason.params().get("field").endsWith("/note")).hasSize(2);
     }
 
