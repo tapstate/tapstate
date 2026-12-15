@@ -1,18 +1,18 @@
 {
   "repository": "https://github.com/tapstate/tapstate-skills",
-  "revision": "fe1b025b500fa71f24fc3e20176ff132ffe4f8ee",
+  "revision": "1611589e00a745ce09fdf0a830fe9f433c2ee10b",
   "files": {
     "pipeline-semantics.txt": {
       "source": "skills/dsl-authoring/references/pipeline-semantics.md",
-      "sha256": "b1f88c8cb59266a722c981aa1b2ee72965fc09d3c20be9201a0787f41e3f9d43"
+      "sha256": "f442df8e1892d34ece31b1f7f020a648b276b140bfc014abda8cb23b6c473be1"
     },
     "runtime-support.txt": {
       "source": "skills/dsl-authoring/references/runtime-support.md",
-      "sha256": "79c2dae2a4b653cab1f97efeeb506c8c699c1e9a2f45ac370900e29e190b4110"
+      "sha256": "27bebdd8a5e04ebb121bda138263f7cbfca876460a17037e4ad8158aa55260db"
     },
     "tapstate-v1.schema.json": {
       "source": "skills/dsl-authoring/references/tapstate-v1.schema.json",
-      "sha256": "7809b65ec7f8e3c0ad04608bd9f40dc995df7794f4b5d00b7f2082ff49adc6e3"
+      "sha256": "50d44d57c4bc7b462b8abb7e6f13e06b005fded7013b85d957db972236011321"
     },
     "LICENSE.txt": {
       "source": "LICENSE",
