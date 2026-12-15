@@ -65,8 +65,14 @@ final class ReplicaJoinFixture implements AutoCloseable {
     }
 
     private String destination() {
-        return relationalTarget == null ? targetYaml(uri, out)
-                : sourceYaml(relationalTarget).replace("id: shop_db", "id: join_output").split("mode: cdc")[0];
+        if (relationalTarget == null) return targetYaml(uri, out);
+        return """
+                version: tapstate/v1
+                kind: source
+                id: join_output
+                connector: mysql
+                config: %s
+                """.formatted(io.tapstate.core.common.JsonWriter.write(relationalTarget));
     }
 
     private void prepare(String query, boolean selected, String output) throws Exception {
@@ -909,13 +915,14 @@ final class ReplicaJoinFixture implements AutoCloseable {
     }
 
     private void prepareMongo(String source, String query, String output) throws Exception {
-        // MySQL is solely the independent reference for the observed MongoDB input.
+        // Keep the SQL reference separate from any relational destination.
         reader.getDatabase(out).createCollection("orders");
         execute(mysql, "CREATE TABLE orders (id INT PRIMARY KEY, code VARCHAR(16), hub INT, amount INT)");
         execute(mysql, "CREATE TABLE customers (id INT PRIMARY KEY, code VARCHAR(16), hub INT, name VARCHAR(64))");
         copyFacts(reader.getDatabase(source).getCollection("orders"));
         launch();
         control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+        if (relationalTarget != null) control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
         sql = query;
         var definitions = new LinkedHashMap<>(workspace(sql, output));
         var sourceUri = SharedMongo.replicaSetUrl(source);
@@ -1300,6 +1307,48 @@ final class ReplicaJoinFixture implements AutoCloseable {
         compare(-1, 0, java.util.Collections.nCopies(copies, changed));
         execute(mysql, "DELETE FROM customers WHERE id=7");
         compare(0, 0, java.util.Collections.nCopies(copies - 1, changed));
+    }
+
+    void verifyDateTimeTarget(boolean keyed, String zone) throws Exception {
+        var source = out + "_input";
+        var input = reader.getDatabase(source);
+        var facts = input.getCollection("orders");
+        var instant = java.time.Instant.parse("2026-12-15T10:22:33.123Z");
+        facts.insertOne(new Document("_id", 101).append("id", 101).append("code", "C7")
+                .append("hub", 7).append("amount", 45).append("created_at", java.util.Date.from(instant)));
+        var customers = input.getCollection("customers");
+        customers.insertOne(new Document("_id", 7).append("code", "C7"));
+        if (!keyed) customers.insertOne(new Document("_id", 8).append("code", "C7"));
+        relationalTarget = SharedMySql.settings(out);
+        relationalTarget.put("timezone", zone);
+        execute(relationalTarget, "CREATE TABLE orders (order_id INT " + (keyed ? "PRIMARY KEY" : "NOT NULL")
+                + ", created_at DATETIME(6) NULL)");
+        prepareMongo(source, "SELECT o.id AS order_id, o.created_at AS created_at FROM o JOIN c ON o.code=c.code",
+                keyed ? ", match_fields: [order_id]" : "");
+        start();
+        int copies = keyed ? 1 : 2;
+        var local = java.time.LocalDateTime.ofInstant(instant, java.time.ZoneOffset.of(zone));
+        assertThat(targetDateTimes()).containsExactlyElementsOf(java.util.Collections.nCopies(copies, local));
+        assertThat(facts.updateOne(new Document("_id", 101), new Document("$set",
+                new Document("created_at", java.util.Date.from(instant.plusMillis(1))))).getModifiedCount()).isOne();
+        awaitJoinAck(control, cache, "orders", 0);
+        var changed = local.plusNanos(1_000_000);
+        assertThat(targetDateTimes()).containsExactlyElementsOf(java.util.Collections.nCopies(copies, changed));
+        assertThat(customers.deleteOne(new Document("_id", 7)).getDeletedCount()).isOne();
+        awaitJoinAck(control, cache, "customers", 0);
+        assertThat(targetDateTimes()).containsExactlyElementsOf(java.util.Collections.nCopies(copies - 1, changed));
+    }
+
+    private List<java.time.LocalDateTime> targetDateTimes() throws Exception {
+        try (var connection = SharedMySql.connect(relationalTarget); var statement = connection.createStatement();
+                var rows = statement.executeQuery("SELECT order_id, created_at FROM orders")) {
+            var times = new ArrayList<java.time.LocalDateTime>();
+            while (rows.next()) {
+                assertThat(rows.getInt(1)).isEqualTo(101);
+                times.add(rows.getObject(2, java.time.LocalDateTime.class));
+            }
+            return times;
+        }
     }
 
     void verifyRelationalTarget() throws Exception {

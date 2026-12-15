@@ -382,6 +382,14 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"true,+00:00", "false,+00:00", "true,+08:00", "false,+08:00"})
+    void aSignedJoinConfirmsLocalDateTimesUsingTheDestinationOffset(boolean keyed, String zone) throws Exception {
+        try (var fixture = new ReplicaJoinFixture("datetime_" + keyed + "_" + zone.substring(1, 3))) {
+            fixture.verifyDateTimeTarget(keyed, zone);
+        }
+    }
+
     @Test void aSignedJoinRejectsLossyTimestampsBeforeWriting() throws Exception {
         try (var fixture = new ReplicaJoinFixture("micros")) {
             fixture.verifyTimeLoss();

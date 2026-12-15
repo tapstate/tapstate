@@ -217,9 +217,18 @@ class PdkSinkPortTest {
 
     @Test
     void aJoinRecognizesAnAlreadyCommittedZonedTimestamp(@TempDir Path dir) throws Exception {
-        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
         var instant = java.time.Instant.parse("2026-12-15T10:22:33.123456Z");
-        var stored = instant.atZone(java.time.ZoneId.of("Asia/Shanghai"));
+        confirmExistingTimestamp(dir, instant, instant.atZone(java.time.ZoneId.of("Asia/Shanghai")));
+    }
+
+    @Test
+    void aJoinRecognizesAnAlreadyCommittedLocalDateTime(@TempDir Path dir) throws Exception {
+        var instant = java.time.Instant.parse("2026-12-15T10:22:33.123456Z");
+        confirmExistingTimestamp(dir, instant, java.time.LocalDateTime.parse("2026-12-15T10:22:33.123456"));
+    }
+
+    private void confirmExistingTimestamp(Path dir, java.time.Instant instant, Object stored) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
         var calls = new java.util.ArrayList<String>();
         try (var connector = PdkConnector.open("demo", ref, Map.of())) {
             connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapDateTimeValue.class,

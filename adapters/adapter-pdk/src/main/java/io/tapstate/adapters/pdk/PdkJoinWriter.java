@@ -170,7 +170,10 @@ public final class PdkJoinWriter implements AutoCloseable {
                         }
                     }
                     if (expected instanceof Instant) {
-                        value = timestampValue(value);
+                        // The lookup already applied the destination offset. Interpret its
+                        // local carrier through the PDK without applying a second zone.
+                        value = value instanceof java.time.LocalDateTime local
+                                ? new DateTime(local).toInstant() : timestampValue(value);
                     } else if (value != null && (expected instanceof Bytes
                             || expected instanceof Map<?, ?> || expected instanceof List<?>)) {
                         var decoded = TapEventCodec.row(Map.of(field, value), connector.conversions(), PdkRowSchema.EMPTY);
