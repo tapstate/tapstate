@@ -160,6 +160,10 @@ public final class PdkJoinWriter implements AutoCloseable {
                             continue;
                         }
                         structuresMatch = false;
+                        if (keys.isEmpty() && value != null) {
+                            stored.put(field, peerValue(field, value, expected, encoded.get(field)));
+                            continue;
+                        }
                     }
                     if (expected instanceof Instant && value instanceof java.util.Date date
                             && (date.getClass() == java.util.Date.class || date instanceof java.sql.Timestamp)) {
@@ -191,6 +195,35 @@ public final class PdkJoinWriter implements AutoCloseable {
         connector.requireActive();
         if (!connector.isAlive()) throw refused("target lookup interrupted");
         return group;
+    }
+
+    // A lookup can also match a containing array. Keep its own shape and nested
+    // carriers. The full native row must still round-trip before any deletion.
+    private Object peerValue(String field, Object raw, Object projected, Object encoded) {
+        var origins = new LinkedHashMap<Class<?>, String>();
+        collectOrigins(projected, encoded, origins);
+        var decoded = connector.conversions().read(Map.of(field, raw), PdkRowSchema.EMPTY,
+                (value, path) -> origins.get(value.getClass()), TapEventCodec::portable).orElseThrow().get(field);
+        return decoded instanceof ConvertedValue carrier ? carrier.value() : decoded;
+    }
+
+    // Use only unambiguous origin names observed on this field under this target codec.
+    private static void collectOrigins(Object projected, Object encoded, Map<Class<?>, String> origins) {
+        if (projected instanceof ConvertedValue carrier) {
+            projected = carrier.value();
+            if (encoded != null && carrier.originType() != null
+                    && !(projected instanceof Map<?, ?>) && !(projected instanceof List<?>)) {
+                var type = encoded.getClass();
+                if (!origins.containsKey(type)) origins.put(type, carrier.originType());
+                else if (!carrier.originType().equals(origins.get(type))) origins.put(type, null);
+            }
+        }
+        if (projected instanceof List<?> values && encoded instanceof List<?> nativeValues
+                && values.size() == nativeValues.size()) {
+            for (int i = 0; i < values.size(); i++) collectOrigins(values.get(i), nativeValues.get(i), origins);
+        } else if (projected instanceof Map<?, ?> values && encoded instanceof Map<?, ?> nativeValues) {
+            values.forEach((key, value) -> collectOrigins(value, nativeValues.get(key), origins));
+        }
     }
 
     /** SQL can unwrap binary values. Each destination must encode the same

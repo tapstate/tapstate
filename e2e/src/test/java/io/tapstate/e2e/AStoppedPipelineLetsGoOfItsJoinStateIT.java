@@ -380,6 +380,14 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aCountedJoinKeepsDistinctArrayShapes(boolean nativeId) throws Exception {
+        try (var fixture = new ReplicaJoinFixture("arrays_" + nativeId)) {
+            fixture.verifyArrayShapes(nativeId);
+        }
+    }
+
     @Test void mongoSourceAndTargetMatchSqlAcrossAColdProcess() throws Exception {
         try (var fixture = new ReplicaJoinFixture("mongo")) {
             fixture.verifyMongoSource();

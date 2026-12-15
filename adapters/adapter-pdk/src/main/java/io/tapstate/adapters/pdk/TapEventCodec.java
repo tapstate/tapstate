@@ -475,7 +475,7 @@ public final class TapEventCodec {
      * narrowed to a double, and the known MongoDB timestamp result whose seconds were interpreted as
      * milliseconds.
      */
-    private static Object portable(Object source, Object value) {
+    static Object portable(Object source, Object value) {
         var exactDecimal = PdkBsonDecimal.fromNarrowed(source, value);
         if (exactDecimal != null) return exactDecimal;
         if (BSON_TIMESTAMP.equals(source.getClass().getName()) && value instanceof DateTime timestamp) {

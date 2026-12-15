@@ -1129,6 +1129,40 @@ final class ReplicaJoinFixture implements AutoCloseable {
         }
     }
 
+    void verifyArrayShapes(boolean nativeId) throws Exception {
+        var source = out + "_input";
+        var input = reader.getDatabase(source);
+        var facts = input.getCollection("orders");
+        var id = new org.bson.types.ObjectId();
+        Object value = nativeId ? id : id.toHexString();
+        var inner = List.of(value);
+        var outer = List.of(inner);
+        var fact = new Document("_id", 101).append("id", 101).append("code", "C7")
+                .append("hub", 7).append("amount", 45).append("sample", id).append("payload", outer);
+        facts.insertOne(fact);
+        input.getCollection("customers").insertOne(new Document("_id", 7).append("code", "C7"));
+        prepareMongo(source, "SELECT o.payload AS payload FROM o JOIN c ON o.code=c.code", "");
+        start();
+        assertThat(orders.find().first().get("payload")).isEqualTo(outer);
+        assertThat(orders.countDocuments(new Document("payload", inner))).isOne();
+        facts.insertOne(new Document(fact).append("_id", 102).append("id", 102).append("payload", inner));
+        awaitJoinAck(control, cache, "orders", 0);
+        assertThat(orders.find().map(row -> row.get("payload")).into(new ArrayList<>()))
+                .containsExactlyInAnyOrder(outer, inner);
+        if (nativeId) {
+            stop();
+            signTarget(control, keys, out);
+            server.close();
+            launch();
+            start();
+            assertThat(ack("orders")).isZero();
+        }
+        assertThat(facts.deleteOne(new Document("_id", 102)).getDeletedCount()).isOne();
+        awaitJoinAck(control, cache, "orders", 1);
+        assertThat(orders.find().map(row -> row.get("payload")).into(new ArrayList<>()))
+                .containsExactly(outer);
+    }
+
     void verifyMongoSource() throws Exception {
         String source = out + "_input";
         var input = reader.getDatabase(source);
