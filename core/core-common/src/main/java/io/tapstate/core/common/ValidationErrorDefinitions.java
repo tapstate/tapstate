@@ -78,6 +78,9 @@ public final class ValidationErrorDefinitions {
     public static final ProductErrorDefinition FULL_OUTPUT_IDENTITY_UNAVAILABLE =
             DEFINITIONS.define(31, Severity.ERROR, Set.of("node", "field"));
 
+    public static final ProductErrorDefinition FULL_RESOURCE_PLAN_UNAVAILABLE =
+            DEFINITIONS.define(32, Severity.ERROR, Set.of("node", "resource", "required", "limit"));
+
     private ValidationErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

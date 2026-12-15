@@ -122,5 +122,9 @@
   "TS0300031": {
     "message": "Node {node} removes the required write key field {field}. Full validation cannot identify the output records.",
     "solution": "Keep this field in the output or configure a complete write key, then check again."
+  },
+  "TS0300032": {
+    "message": "Node {node} requires {required} {resource} for this validation. The limit is {limit}.",
+    "solution": "Reduce the number of branches merged at once or choose an available method, then check again."
   }
 }

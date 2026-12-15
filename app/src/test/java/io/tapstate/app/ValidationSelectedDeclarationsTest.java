@@ -114,6 +114,103 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void unionCapacityUsesTheRequiredPlanAndNeverInfersContentionFromBranchCountAlone() {
+        for (var method : List.of(ValidationMethod.UNIQUE_KEY, ValidationMethod.FULL_COLUMN)) {
+            var excess = unionPreflight(8, method, "upsert", true);
+            assertThat(excess.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
+            assertThat(excess.findings()).containsExactly(new ValidationEvaluation.Finding(ValidationError.FULL_RESOURCE_PLAN_UNAVAILABLE.code(),
+                    Map.of("node", "merged", "resource", "connections", "required", "9", "limit", "8")));
+            assertThat(unionPreflight(7, method, "upsert", true).readiness()).isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+            assertThat(unionPreflight(8, method, "upsert", false).readiness()).isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+        }
+        var unique = unionPreflight(8, ValidationMethod.FULL_COLUMN, "upsert", true, "unique");
+        assertThat(unique.findings()).extracting(ValidationEvaluation.Finding::code)
+                .containsExactly(ValidationError.FULL_RESOURCE_PLAN_UNAVAILABLE.code());
+        var count = unionPreflight(16, ValidationMethod.COUNT, "upsert", true);
+        assertThat(count.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
+        assertThat(count.findings()).containsExactly(new ValidationEvaluation.Finding(ValidationError.FULL_RESOURCE_PLAN_UNAVAILABLE.code(),
+                Map.of("node", "merged", "resource", "MiB", "required", "272", "limit", "256")));
+        assertThat(unionPreflight(15, ValidationMethod.COUNT, "upsert", true).readiness()).isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+        assertThat(unionPreflight(16, ValidationMethod.COUNT, "append", true).readiness()).isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+        assertThat(unionPreflight(16, ValidationMethod.COUNT, "upsert", false).readiness()).isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+    }
+
+    private static ValidationEvaluation.Mapping unionPreflight(int branches, ValidationMethod method, String mode, boolean complete) {
+        return unionPreflight(branches, method, mode, complete, "current");
+    }
+
+    @Test void aMissingModelChangedArtifactOrIncompatibleKeyCannotProveAnOrderedMerge() {
+        for (var method : List.of(ValidationMethod.COUNT, ValidationMethod.UNIQUE_KEY, ValidationMethod.FULL_COLUMN)) {
+            for (var fault : List.of("missing", "text", "otherBinding")) {
+                var unknown = unionPreflight(16, method, "upsert", true, fault);
+                assertThat(unknown.readiness()).isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+                assertThat(unknown.findings()).extracting(ValidationEvaluation.Finding::code)
+                        .containsExactly(ValidationError.FULL_BINDING_UNVERIFIED.code());
+            }
+        }
+    }
+
+    private static ValidationEvaluation.Mapping unionPreflight(int branches, ValidationMethod method, String mode,
+                                                                boolean complete, String fault) {
+        var names = java.util.stream.IntStream.range(0, branches).mapToObj(i -> i == 0 ? "orders" : "s" + i).toList();
+        var sources = String.join(", ", names.stream().map(name -> "input." + name).toList());
+        var rename = String.join(", ", names.stream().skip(1).map(name -> name + ": orders").toList());
+        var declaration = inputs("""
+                transforms: [{id: merged, type: union, from: [%s]}]
+                serve: {from: merged, sync: [{id: out, source: target, write_mode: %s, rename: {map: {%s}}}]}
+                """.formatted(sources, mode, rename), false, names.stream().map(TableRef::literal).map(TableRef.class::cast).toList());
+        var choice = choice("orders");
+        var selected = ValidationSelectedDeclarations.preflight(declaration, List.of(choice));
+        var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        org.mockito.Mockito.when(scope.method()).thenReturn(method);
+        org.mockito.Mockito.when(scope.writesEnabled()).thenReturn(true);
+        var field = new io.tapstate.spi.store.SourceField("id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+        var model = new io.tapstate.spi.store.SourceTable("orders", List.of(field), List.of("id"), List.of());
+        var observation = org.mockito.Mockito.mock(io.tapstate.spi.store.SchemaStore.TableObservation.class);
+        org.mockito.Mockito.when(observation.table()).thenReturn(model);
+        org.mockito.Mockito.when(observation.modelVersion()).thenReturn("current");
+        org.mockito.Mockito.when(scope.modelFor(org.mockito.ArgumentMatchers.any())).thenReturn(Optional.of(observation));
+        org.mockito.Mockito.when(scope.operatorModel(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> {
+            ValidationTaskSpec.Table table = call.getArgument(0);
+            boolean altered = table.table().equals("s2");
+            if (altered && fault.equals("missing")) return null;
+            var key = altered && fault.equals("text")
+                    ? new io.tapstate.spi.store.SourceField("id", "TEXT", io.tapstate.core.common.TapstateType.STRING) : field;
+            var physical = new io.tapstate.spi.store.SourceTable(table.table(), List.of(key), List.of("id"), List.of());
+            var metadata = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(physical,
+                    new io.tapstate.adapters.pdk.PdkValidationReads.Binding("current", "codec"));
+            return new NativeValidationMetadata.Side(metadata, null, (altered && fault.equals("otherBinding") ? "c"
+                    : table.sourceId().equals("target") ? "b" : "a").repeat(64));
+        });
+        var indexes = List.of(new ValidationEvaluation.Index(List.of("id"), !fault.equals("unique")));
+        var inputs = new ArrayList<ValidationEvaluation.Input>();
+        for (var name : names) {
+            boolean root = name.equals("orders");
+            inputs.add(new ValidationEvaluation.Input(root ? "SOURCE" : "DEPENDENCY", "input", "source_db", "source_schema",
+                    name, "a".repeat(64), complete || !name.equals("s2") ? Boolean.TRUE : null,
+                    true, true, true, true, true, indexes, root ? method == ValidationMethod.COUNT ? "BATCH_SCAN" : "ORDERED_SCAN" : "LOOKUP"));
+        }
+        inputs.add(new ValidationEvaluation.Input("TARGET", "target", "target_db", null, "orders",
+                "b".repeat(64), true, true, true, true, true, true, indexes, method == ValidationMethod.COUNT ? "NATIVE_COUNT" : "ORDERED_SCAN"));
+        org.mockito.Mockito.when(scope.inputs(choice.mappingId())).thenReturn(inputs);
+        var reader = org.mockito.Mockito.mock(NativeValidationMetadata.class);
+        var deadline = java.time.Instant.now().plusSeconds(5);
+        var projection = method == ValidationMethod.UNIQUE_KEY
+                ? Map.of(choice.mappingId(), new NativeValidationMetadata.Projection(List.of("id"), List.of("id")))
+                : Map.<String,NativeValidationMetadata.Projection>of();
+        org.mockito.Mockito.when(reader.inspect(declaration.selection(), List.of(choice), method, projection, deadline, true)).thenReturn(scope);
+        var confirmations = method == ValidationMethod.COUNT ? Map.<String, ValidationEvaluation.Confirmation>of()
+                : Map.of(choice.mappingId(), new ValidationEvaluation.Confirmation(UUID.randomUUID(), List.of(new ValidationEvaluation.Pair("id", "id"))));
+        var selection = new ValidationEvaluation.Choice(choice.mappingId(), "out", "input", "orders");
+        try (var evaluated = new NativeValidationEvaluation(reader).evaluate(new ValidationEvaluation.Request(
+                declaration.selection(), List.of(selection), method, confirmations, null, deadline))) {
+            assertThat(evaluated.comparison()).isEmpty();
+            assertThat(evaluated.view().fingerprint()).isNull();
+            return evaluated.view().mappings().getFirst();
+        }
+    }
+
     @Test void innerCountRequiresAReadableDimensionOnlyWhenItsIdentityIsKnown() {
         var missing = countJoin("INNER", true, true, false);
         assertThat(missing.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
@@ -652,8 +749,11 @@ class ValidationSelectedDeclarationsTest {
 
     private static ValidationSelectedDeclarations.Choice choice(String table){return new ValidationSelectedDeclarations.Choice("mapping_"+table,"out","input",table);}
     private static ValidationTaskStore.DeclarationInputs inputs(String body,boolean extra){
+        return inputs(body, extra, List.of(TableRef.literal("orders"),TableRef.literal("items"),TableRef.literal("more"),TableRef.literal("s0"),TableRef.literal("s1")));
+    }
+    private static ValidationTaskStore.DeclarationInputs inputs(String body,boolean extra,List<TableRef> tables){
         var input=new SourceResource("input",null,"fixture",Map.of("database","source_db","schema","source_schema","password","source-secret"),
-                SourceMode.CDC,List.of(TableRef.literal("orders"),TableRef.literal("items"),TableRef.literal("more"),TableRef.literal("s0"),TableRef.literal("s1")),null,null);
+                SourceMode.CDC,tables,null,null);
         var target=new SourceResource("target",null,"fixture",Map.of("database","target_db","password","target-secret"),null,null,null,null);
         var resources=new ArrayList<Resource>(List.of(input,target,new DslParser().parse("version: tapstate/v1\nkind: pipeline\nid: flow\nsource: [input]\n"+body+"\n")));
         if(extra)resources.add(new SourceResource("unrelated",null,"fixture",Map.of("password","unrelated-secret"),null,null,null,null));

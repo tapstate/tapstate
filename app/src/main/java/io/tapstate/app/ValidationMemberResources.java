@@ -19,6 +19,7 @@ final class ValidationMemberResources implements AutoCloseable {
 
     static final long EXECUTOR_TASK_BYTES = 1024L;
     private static final ValidationLocalBudget.Amount CAPACITY = new ValidationLocalBudget.Amount(256L * 1024 * 1024, 64, 16, 16);
+    static long processByteLimit() { return CAPACITY.bytes(); }
     private record Key(String cluster, String node, String boot) {}
     record Snapshot(ValidationLocalBudget.Snapshot data, ValidationLocalBudget.Amount processReserved, int processors, int processorCapacity, int metadataFrames) {}
     private final io.tapstate.core.validation.ValidationMetadataBudget metadata;

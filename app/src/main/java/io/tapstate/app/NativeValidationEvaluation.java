@@ -113,6 +113,11 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                             }
                         }
                     }
+                    var capacity = enabled ? ValidationInputPlan.unionCapacity(scope, output, mapping, confirmed, inputs) : null;
+                    if (capacity != null) {
+                        findings.add(capacity);
+                        unavailable = true;
+                    }
                     if (!unavailable) findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
                             Map.of("node", output.output().id(), "field", "output")));
                 }

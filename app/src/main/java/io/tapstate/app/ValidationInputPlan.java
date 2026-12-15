@@ -1,9 +1,17 @@
 package io.tapstate.app;
 
 import io.tapstate.adapters.pdk.PdkValidationCounts;
+import io.tapstate.core.dsl.ValidationDeclarations;
+import io.tapstate.core.model.TableRename;
+import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.model.WriteMode;
 import io.tapstate.core.validation.ValidationError;
+import io.tapstate.core.validation.ValidationTaskSpec;
 import io.tapstate.core.validation.ValidationMethod;
+import io.tapstate.core.validation.ValidationOperatorBinding;
 import io.tapstate.runtime.probe.ValidationEvaluation;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -51,6 +59,43 @@ final class ValidationInputPlan {
             }
         }
         return null;
+    }
+
+    /** A lower bound on the simultaneous readers for a single physical Union, independent of current load. */
+    static ValidationEvaluation.Finding unionCapacity(NativeValidationMetadata.Scope scope, ValidationDeclarations.Inspection output,
+            ValidationTaskSpec.Mapping mapping, ValidationTaskCompiler.Confirmation confirmed,
+            List<ValidationEvaluation.Input> inputs) {
+        int branches = output.routes().size();
+        boolean count = scope.method() == ValidationMethod.COUNT;
+        if (output.sync() == null || branches < 2 || branches > ValidationOperatorBinding.MAX_RELATIONS + 1
+                || inputs.size() != branches + 1) return null;
+        long required = count ? NativeValidationOwnerReservations.scanCountBytes(branches) / (1024 * 1024) : branches + 1L;
+        long limit = count ? ValidationMemberResources.processByteLimit() / (1024 * 1024)
+                : NativeValidationOwnerReservations.ROW_CONNECTIONS_PER_TABLE;
+        if (required <= limit || count && output.sync().writeMode() == WriteMode.APPEND) return null;
+        var step = ValidationSelectedDeclarations.singleOperator(output).orElse(null);
+        if (step == null || !(step.body() instanceof TransformBody.Union)) return null;
+
+        var target = inputs.getLast();
+        if (!"TARGET".equals(target.role()) || !Boolean.TRUE.equals(target.present())
+                || !target.sourceId().equals(mapping.target().sourceId()) || !target.table().equals(mapping.target().table())) return null;
+        if (count && !target.partitionCount() && !target.batchCount()) return null;
+        if (!count && confirmed == null) return null;
+
+        var sources = new HashSet<List<String>>();
+        for (var route : output.routes()) {
+            if (route.table() == null || route.steps().size() != 1 || !route.steps().getFirst().id().equals(step.id())
+                    || !TableRename.apply(route.table(), output.sync().rename()).equals(target.table())
+                    || !sources.add(List.of(route.source(), route.table()))) return null;
+        }
+        for (var input : inputs.subList(0, branches)) {
+            if (!sources.remove(List.of(input.sourceId(), input.table()))) return null;
+        }
+        var ordered = inputs.subList(0, count ? branches : inputs.size());
+        if (!ValidationOperatorCompiler.hasOrderedUnionInputs(scope, ordered, output, confirmed)) return null;
+        return new ValidationEvaluation.Finding(ValidationError.FULL_RESOURCE_PLAN_UNAVAILABLE.code(),
+                Map.of("node", step.id(), "resource", count ? "MiB" : "connections",
+                        "required", Long.toString(required), "limit", Long.toString(limit)));
     }
 
     static long bytes(ValidationEvaluation.Input input) {

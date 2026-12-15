@@ -672,6 +672,12 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         return executionBudget(spec, tables);
     }
 
+    static final int ROW_CONNECTIONS_PER_TABLE = 8;
+
+    static long scanCountBytes(int cursors) {
+        return (16L + 16L * cursors) * 1024 * 1024;
+    }
+
     static ValidationLocalBudget.Amount executionBudget(ValidationRunSpec spec, int tables) {
         boolean count = spec.method() == ValidationMethod.COUNT;
         if (count) {
@@ -694,13 +700,13 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
             if (cursors > 0) {
                 // Each reader retains two worker slots and dispatches a query and a decoder.
                 int slots = Math.multiplyExact(Math.max(2,cursors),tables);
-                return new ValidationLocalBudget.Amount(Math.multiplyExact((16L + 16L * cursors) * 1024 * 1024, tables),
+                return new ValidationLocalBudget.Amount(Math.multiplyExact(scanCountBytes(cursors), tables),
                         Math.multiplyExact(3 + 4 * cursors,tables),slots,slots);
             }
         }
         // Scalar plans still retain their fixed metadata and independently admitted connector buffers.
         return new ValidationLocalBudget.Amount(Math.multiplyExact(count ? 32L * 1024 * 1024 : 64L * 1024 * 1024, tables),
-                Math.multiplyExact(count ? 3 : 20, tables), Math.multiplyExact(count ? 2 : 8, tables), Math.multiplyExact(count ? 2 : 8, tables));
+                Math.multiplyExact(count ? 3 : 20, tables), Math.multiplyExact(count ? 2 : ROW_CONNECTIONS_PER_TABLE, tables), Math.multiplyExact(count ? 2 : 8, tables));
     }
     void expire() {
         long now = handoffClock.getAsLong();

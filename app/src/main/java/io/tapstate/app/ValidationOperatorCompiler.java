@@ -318,6 +318,33 @@ final class ValidationOperatorCompiler {
                 CanonicalHash.ofText(ValidationOperatorProgram.RANGE_VERSION + "/" + field)));
     }
 
+    /** Check only the metadata for a necessary merge. Never construct or authorize a wider executable Union. */
+    static boolean hasOrderedUnionInputs(NativeValidationMetadata.Scope scope, List<ValidationEvaluation.Input> inputs,
+            ValidationDeclarations.Inspection output, ValidationTaskCompiler.Confirmation confirmed) {
+        List<ValidationKeyBinding.Component> expected = null;
+        for (var input : inputs) {
+            if (!Boolean.TRUE.equals(input.present()) || !input.advancedQuery() || !input.indexQuery()
+                    || input.declaredKeys().isEmpty()) return false;
+            scope.require();
+            var table = new ValidationTaskSpec.Table(input.sourceId(), input.sourceId(), input.database(), input.schema(),
+                    input.table(), null, null);
+            var model = scope.operatorModel(table);
+            if (model == null || !model.artifactHash().equals(input.artifactHash())) return false;
+            var keys = model.model().model().primaryKey();
+            if (keys.isEmpty()) return false;
+            if (expected == null) {
+                var target = io.tapstate.core.model.TableRename.apply(input.table(), output.sync().rename());
+                if (!keys.equals(output.sync().matchFieldsForTable(target).orElse(keys))) return false;
+                if (confirmed != null && (!keys.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList())
+                        || !keys.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList()))) return false;
+            }
+            var selected = orderedSide(scope, table, input, keys, false, false, model);
+            if (selected == null || expected != null && !expected.equals(selected.binding.physicalKey())) return false;
+            expected = selected.binding.physicalKey();
+        }
+        return true;
+    }
+
     private static Side side(NativeValidationMetadata.Scope scope, ValidationTaskSpec.Table table,
                              ValidationEvaluation.Input input, boolean nativeAllowed, List<String> confirmed) {
         return side(scope,table,input,nativeAllowed,confirmed,false,false);
@@ -332,7 +359,12 @@ final class ValidationOperatorCompiler {
             return new Side(table,new ValidationOperatorBinding.Side(NATIVE_COUNT,List.of(),input.artifactHash(),
                     CanonicalHash.ofText("partition-count-v1")));
         if (!input.advancedQuery() || !input.indexQuery()) return null;
-        var observed = scope.operatorModel(table);
+        return orderedSide(scope, table, input, confirmed, ordinalWrite, allowText, scope.operatorModel(table));
+    }
+
+    private static Side orderedSide(NativeValidationMetadata.Scope scope, ValidationTaskSpec.Table table,
+            ValidationEvaluation.Input input, List<String> confirmed, boolean ordinalWrite, boolean allowText,
+            NativeValidationMetadata.Side observed) {
         if (observed == null) return null;
         var model = observed.model().model();
         var index = input.declaredKeys().stream().filter(key -> confirmed == null || confirmed.equals(key.fields()))
