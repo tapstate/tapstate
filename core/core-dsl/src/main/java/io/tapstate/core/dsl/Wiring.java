@@ -46,11 +46,13 @@ final class Wiring {
     private final Set<String> openSources = new LinkedHashSet<>();
     private final Set<String> indexedSources = new HashSet<>();
     private final InspectionBudget inspection;
+    private final boolean writeKeyOnly;
 
-    Wiring(PipelineResource pipeline, Map<String, Resource> byId) { this(pipeline, byId, null); }
+    Wiring(PipelineResource pipeline, Map<String, Resource> byId) { this(pipeline, byId, null, false); }
 
-    private Wiring(PipelineResource pipeline, Map<String, Resource> byId, InspectionBudget inspection) {
+    private Wiring(PipelineResource pipeline, Map<String, Resource> byId, InspectionBudget inspection, boolean writeKeyOnly) {
         this.inspection = inspection;
+        this.writeKeyOnly = writeKeyOnly;
         this.pipeline = pipeline;
         this.byId = byId;
         if (inspection != null) {
@@ -127,18 +129,17 @@ final class Wiring {
 
     /**
      * Source tables whose discovered primary keys supply the write key for rows arriving at
-     * {@code from}.
-     *
-     * <p>Unlike {@link #reaching(FromClause)}, this follows only inputs that supply target upsert
-     * identity: a {@code nest} with an explicit {@code root.key} or an {@code aggregate} keys its
-     * own output and requires no source key; a {@code nest} without {@code root.key} follows only
-     * its root branch; a {@code join} follows only its driving (fact) table.
+     * {@code from}. Follows only inputs that determine target upsert identity: an {@code aggregate}
+     * or a {@code nest} with an explicit {@code root.key} keys its own output, a {@code nest}
+     * without {@code root.key} follows only its root branch, and a {@code join} follows only its
+     * driving (fact) table.
      */
-    Set<Upstream> writeKeySources(FromClause from) {
+    static Set<Upstream> writeKeySources(PipelineResource pipeline, Map<String, Resource> byId, FromClause from) {
+        Wiring wiring = new Wiring(pipeline, byId, null, true);
         Set<Upstream> reached = new LinkedHashSet<>();
-        collectWriteKeySources(from, reached, new HashSet<>());
+        wiring.collect(from, reached, new HashSet<>(), null, List.of());
         return reached.stream()
-                .map(this::physicalUpstream)
+                .map(wiring::physicalUpstream)
                 .collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
     }
 
@@ -184,13 +185,12 @@ final class Wiring {
         if (byTable != null) {
             return byTable;
         }
-        for (Map.Entry<String, FromRef> entry : map.entrySet()) {
-            if (entry.getKey().equalsIgnoreCase(fact.declared())
-                    || entry.getKey().equalsIgnoreCase(fact.table())) {
-                return entry.getValue();
-            }
-        }
-        return null;
+        return map.entrySet().stream()
+                .filter(entry -> entry.getKey().equalsIgnoreCase(fact.declared())
+                        || entry.getKey().equalsIgnoreCase(fact.table()))
+                .map(Map.Entry::getValue)
+                .findFirst()
+                .orElse(null);
     }
 
     private static List<FromRef> refsOf(FromClause from) {
@@ -201,72 +201,14 @@ final class Wiring {
         };
     }
 
-    private void collectWriteKeySources(FromClause from, Set<Upstream> reached, Set<String> visiting) {
-        for (FromRef ref : refsOf(from)) {
-            collectWriteKeySources(ref, reached, visiting);
-        }
-    }
-
-    private void collectWriteKeySources(FromRef ref, Set<Upstream> reached, Set<String> visiting) {
-        if (ref instanceof FromRef.Regex regex) {
-            reached.addAll(whole(allSources));
-            java.util.regex.Pattern pattern;
-            try {
-                pattern = java.util.regex.Pattern.compile(regex.pattern());
-            } catch (java.util.regex.PatternSyntaxException invalid) {
-                pattern = null;
-            }
-            for (String stepId : stepsById.keySet()) {
-                if (pattern == null || pattern.matcher(stepId).matches()) {
-                    followWriteKeyNode(stepId, reached, visiting);
-                }
-            }
-            return;
-        }
-        String token = ((FromRef.Literal) ref).ref();
-        int dot = token.indexOf('.');
-        if (dot >= 0) {
-            String prefix = token.substring(0, dot);
-            String table = token.substring(dot + 1);
-            if (allSources.contains(prefix)) {
-                reached.add(new Upstream(prefix, table));
-            } else {
-                reached.addAll(whole(allSources));
-            }
-            return;
-        }
-        if (nodeFrom.containsKey(token)) {
-            followWriteKeyNode(token, reached, visiting);
-            return;
-        }
-        Set<String> supplying = new LinkedHashSet<>(openSources);
-        for (var entry : tablesBySelector.entrySet()) {
-            if (entry.getValue().contains(token)) {
-                supplying.add(entry.getKey());
-            }
-        }
-        for (String sourceId : supplying.isEmpty() ? allSources : supplying) {
-            reached.add(new Upstream(sourceId, token));
-        }
-    }
-
-    private void followWriteKeyNode(String token, Set<Upstream> reached, Set<String> visiting) {
-        if (!visiting.add(token)) {
-            return;
-        }
-        Step step = stepsById.get(token);
-        if (step == null) {
-            collectWriteKeySources(nodeFrom.get(token), reached, visiting);
-            return;
-        }
+    private FromClause writeKeyClause(Step step) {
         TransformBody body = switch (step) {
             case Step.Inline inline -> inline.body();
             case Step.Use use -> byId.get(use.use()) instanceof TransformResource definition
                     ? definition.body() : null;
         };
-        for (FromRef input : writeKeyInputs(step.from(), body)) {
-            collectWriteKeySources(input, reached, visiting);
-        }
+        List<FromRef> inputs = writeKeyInputs(step.from(), body);
+        return inputs.isEmpty() ? null : new FromClause.Flow(inputs);
     }
 
     /** One source-table path, with its transforms in the order rows encounter them. */
@@ -322,7 +264,7 @@ final class Wiring {
         Objects.requireNonNull(pipeline, "pipeline"); Objects.requireNonNull(byId, "byId");
         Objects.requireNonNull(selected, "selected");
         var budget = new InspectionBudget(Objects.requireNonNull(limits, "limits"));
-        new Wiring(pipeline, byId, budget).routesReaching(selected);
+        new Wiring(pipeline, byId, budget, false).routesReaching(selected);
         return new Inspection(budget.routes, budget.nodes, budget.sourceDeclarations, budget.pending, budget.bytes);
     }
 
@@ -470,7 +412,8 @@ final class Wiring {
         if (trackStep) {
             steps.add(step);
         }
-        collect(nodeFrom.get(token), reached, visiting, routes, steps);
+        FromClause upstream = writeKeyOnly && step != null ? writeKeyClause(step) : nodeFrom.get(token);
+        collect(upstream, reached, visiting, routes, steps);
         if (routes != null) {
             if (trackStep) {
                 steps.removeLast();

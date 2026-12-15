@@ -90,11 +90,10 @@ public final class WriteKeyRules {
      * the target's upsert key.
      */
     private Set<Upstream> servedTables(PipelineResource p) {
-        Wiring wiring = new Wiring(p, byId);
         return switch (p.serve()) {
             case null -> Set.of();
-            case ServeBlock.Inline inline -> wiring.writeKeySources(inline.from());
-            case ServeBlock.Use use -> wiring.writeKeySources(use.from());
+            case ServeBlock.Inline inline -> Wiring.writeKeySources(p, byId, inline.from());
+            case ServeBlock.Use use -> Wiring.writeKeySources(p, byId, use.from());
         };
     }
 

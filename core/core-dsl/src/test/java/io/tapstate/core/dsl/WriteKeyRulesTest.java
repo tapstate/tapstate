@@ -435,11 +435,34 @@ class WriteKeyRulesTest {
                   sync: [ { id: out, source: HPI, write_mode: upsert } ]
                 """;
 
+        String upperCaseJoin = """
+                version: tapstate/v1
+                kind: pipeline
+                id: case_upper_join
+                source: HPI
+                transforms:
+                  - id: joined
+                    type: join
+                    from:
+                      c: HPI.cpi_case
+                      d: HPI.discharge_information
+                    engine: builtin
+                    sql: |
+                      SELECT C.hospital_code, C.case_no, D.specialty
+                      FROM C LEFT JOIN D
+                        ON C.hospital_code = D.hospital_code AND C.case_no = D.case_no
+                serve:
+                  from: joined
+                  sync: [ { id: out, source: HPI, write_mode: upsert } ]
+                """;
+
         Map<String, List<DiscoveredTable>> keyedFact =
                 hospitalModel(List.of("hospital_code", "case_no"), List.of());
         assertThatCode(() -> WriteKeyRules.validate(hospitalBatch(leftJoin), keyedFact))
                 .doesNotThrowAnyException();
         assertThatCode(() -> WriteKeyRules.validate(hospitalBatch(rightJoin), keyedFact))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> WriteKeyRules.validate(hospitalBatch(upperCaseJoin), keyedFact))
                 .doesNotThrowAnyException();
     }
 

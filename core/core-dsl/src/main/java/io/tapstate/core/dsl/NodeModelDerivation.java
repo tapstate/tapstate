@@ -396,17 +396,10 @@ public final class NodeModelDerivation {
                 if (!seen.add(id)) continue;
                 if (graph.vertices().containsKey(id)) {
                     found.add(id);
-                    continue;
-                }
-                Step step = stepOf(pipeline, id);
-                if (step instanceof Step.Inline inline) {
+                } else if (stepOf(pipeline, id) instanceof Step.Inline inline) {
                     for (FromRef input : Wiring.writeKeyInputs(inline.from(), inline.body())) {
                         pending.addAll(producers(input));
                     }
-                    continue;
-                }
-                if (pipeline.view() instanceof ViewBlock.Inline view && view.id().equals(id)) {
-                    pending.addAll(producers(view.from()));
                 }
             }
             return Collections.unmodifiableSet(found);
