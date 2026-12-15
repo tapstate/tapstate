@@ -390,6 +390,12 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
+    @Test void aJoinRefusesFractionalMySqlOffsetsAtPublication() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("fractional_offsets")) {
+            fixture.verifyFractionalOffsetsRefused();
+        }
+    }
+
     @Test void aSignedJoinRejectsLossyTimestampsBeforeWriting() throws Exception {
         try (var fixture = new ReplicaJoinFixture("micros")) {
             fixture.verifyTimeLoss();

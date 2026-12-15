@@ -133,6 +133,10 @@ checkpoint. For example, MongoDB can store `10:22:33.123` exactly, but a value o
 `10:22:33.123456` triggers `TS0060003`. Use a destination that preserves the
 required precision.
 
+For MySQL targets, choose a `timezone` listed by the connector. The current
+catalog offers whole-hour offsets. Applying a target with `+05:30` or `-03:30`
+returns `TS0010016` on `config.timezone` before the Join can start.
+
 ## Prepare and upgrade a current-result target
 
 1. Stop the old writers, revoke their access, close their sessions and check that

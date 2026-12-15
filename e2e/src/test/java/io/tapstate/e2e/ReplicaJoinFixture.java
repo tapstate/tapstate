@@ -926,7 +926,16 @@ final class ReplicaJoinFixture implements AutoCloseable {
         sql = query;
         var definitions = new LinkedHashMap<>(workspace(sql, output));
         var sourceUri = SharedMongo.replicaSetUrl(source);
-        definitions.put("shop_db.tap.yml", """
+        definitions.put("shop_db.tap.yml", mongoSourceYaml(source, sourceUri));
+        control.apply(Map.of("shop_db.tap.yml", definitions.get("shop_db.tap.yml"), "join_output.tap.yml", destination()));
+        control.discoverSchema("shop_db", "mongodb", Map.of("uri", sourceUri, "database", source, "preImage", false));
+        control.apply(definitions);
+        capture = (String) control.srsDetails("shop_db", "").get("capture");
+        signTarget(control, keys, out);
+    }
+
+    private static String mongoSourceYaml(String source, String sourceUri) {
+        return """
                 version: tapstate/v1
                 kind: source
                 id: shop_db
@@ -934,12 +943,7 @@ final class ReplicaJoinFixture implements AutoCloseable {
                 config: { uri: "%s", database: %s, preImage: false }
                 mode: cdc
                 tables: [orders, customers]
-                """.formatted(sourceUri, source));
-        control.apply(Map.of("shop_db.tap.yml", definitions.get("shop_db.tap.yml"), "join_output.tap.yml", destination()));
-        control.discoverSchema("shop_db", "mongodb", Map.of("uri", sourceUri, "database", source, "preImage", false));
-        control.apply(definitions);
-        capture = (String) control.srsDetails("shop_db", "").get("capture");
-        signTarget(control, keys, out);
+                """.formatted(sourceUri, source);
     }
 
     private void copyFacts(MongoCollection<Document> facts) throws Exception {
@@ -1307,6 +1311,36 @@ final class ReplicaJoinFixture implements AutoCloseable {
         compare(-1, 0, java.util.Collections.nCopies(copies, changed));
         execute(mysql, "DELETE FROM customers WHERE id=7");
         compare(0, 0, java.util.Collections.nCopies(copies - 1, changed));
+    }
+
+    void verifyFractionalOffsetsRefused() throws Exception {
+        relationalTarget = SharedMySql.settings(out);
+        execute(relationalTarget, "CREATE TABLE orders (order_id INT NOT NULL, created_at DATETIME(6) NULL)");
+        launch();
+        control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
+        control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+        var source = out + "_input";
+        var input = mongoSourceYaml(source, SharedMongo.replicaSetUrl(source));
+        var query = "SELECT o.id AS order_id, o.created_at AS created_at FROM o JOIN c ON o.code=c.code";
+        for (var zone : List.of("+05:30", "-03:30")) {
+            relationalTarget.put("timezone", zone);
+            for (var output : List.of(", match_fields: [order_id]", "")) {
+                var definitions = new LinkedHashMap<>(workspace(query, output));
+                definitions.put("shop_db.tap.yml", input);
+                var refusal = control.applyExpectingRefusal(definitions);
+                assertThat(refusal.status()).isEqualTo(400);
+                assertThat(refusal.code()).isEqualTo("TS0010016");
+                assertThat(refusal.params()).containsEntry("connector", "mysql")
+                        .containsEntry("path", "config.timezone").containsEntry("value", zone);
+                assertThat(control.artifactIds()).doesNotContain("shop_db", "join_output", PIPELINE);
+                assertThat(head()).isNull();
+                assertThat(offset()).isNull();
+                assertThat(targetDateTimes()).isEmpty();
+            }
+        }
+        relationalTarget.put("timezone", "+08:00");
+        control.apply(Map.of("join_output.tap.yml", destination()));
+        assertThat(control.artifactIds()).contains("join_output");
     }
 
     void verifyDateTimeTarget(boolean keyed, String zone) throws Exception {
