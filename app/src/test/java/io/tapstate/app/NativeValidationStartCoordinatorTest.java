@@ -360,16 +360,22 @@ class NativeValidationStartCoordinatorTest {
         }finally{release.countDown();}
     }
     @Test @Timeout(30) void aStopDuringScheduledReservationSendsOnlyTheOriginalOwnerStop()throws Exception{
+        var passiveStatus=new CountDownLatch(1);
+        var expectedStop=new AtomicReference<ValidationOwnerRouter.Command>();
         var entered=new CountDownLatch(1);var release=new CountDownLatch(1);var commands=new java.util.concurrent.CopyOnWriteArrayList<ValidationOwnerRouter.Command>();
         try(var routing=new ValidationOwnerRouterTest.Fixture(Duration.ofSeconds(5),1);var process=new ValidationMemberResources();var caller=Executors.newSingleThreadExecutor()){
             var resources=process.bind("cluster","a","boot-a",2,()->{});
             for(var node:List.of("a","b")){
-                routing.behaviors.put(node,request->{entered.countDown();
+                routing.behaviors.put(node,request->{
+                    var owner=new ValidationOwner("cluster","flow",node,"boot-"+node,3,4,1);
+                    expectedStop.set(ValidationOwnerRouter.Command.of(ValidationOwnerRouter.Action.STOP,request,owner));
+                    entered.countDown();
                     try{if(!release.await(5,TimeUnit.SECONDS))throw new AssertionError("scheduled reserve barrier timeout");}
                     catch(InterruptedException interrupted){throw new AssertionError(interrupted);}
-                    return new ValidationOwnerRouter.Result(ValidationOwnerRouter.Outcome.ACCEPTED,new ValidationOwner("cluster","flow",node,"boot-"+node,3,4,1),null);
+                    return new ValidationOwnerRouter.Result(ValidationOwnerRouter.Outcome.ACCEPTED,owner,null);
                 });
                 routing.commands.put(node,command->{commands.add(command);
+                    if(command.action()==ValidationOwnerRouter.Action.STATUS)passiveStatus.countDown();
                     return new ValidationOwnerRouter.CommandReply(ValidationOwnerRouter.Outcome.ACCEPTED,command,"STOPPED",false,false,false,true,true,null);});
             }
             try(var coordinator=new NativeValidationStartCoordinator(routing.a,configuration(),routing.left,resources,process,()->{})){
@@ -380,9 +386,21 @@ class NativeValidationStartCoordinatorTest {
                     assertThat(entered.await(2,TimeUnit.SECONDS)).isTrue();
                     try(var stop=coordinator.stop(op)){assertThat(stop.value().original()).isEqualTo(op);}
                     release.countDown();assertThat(answer.get(3,TimeUnit.SECONDS).outcome()).isEqualTo(ValidationOperation.Outcome.ACCEPTED);
+                    // Reproduce a paused assertion thread while the real maintenance timer keeps running.
+                    if(Boolean.getBoolean("tapstate.test.observePassiveStatus"))assertThat(passiveStatus.await(1,TimeUnit.SECONDS))
+                            .as("The background STATUS reached the original owner").isTrue();
+                    var stop=expectedStop.get();
+                    assertThat(stop.request().command()).isEqualTo(op.command());
+                    assertThat(stop.request().startSequence()).isEqualTo(op.sequence());
+                    var observed=List.copyOf(commands);
+                    assertThat(observed).isNotEmpty();
+                    assertThat(observed.getFirst()).isEqualTo(stop);
+                    assertThat(observed).allSatisfy(command->{
+                        assertThat(command.action()).isIn(ValidationOwnerRouter.Action.STOP,ValidationOwnerRouter.Action.STATUS);
+                        assertThat(command.request()).isEqualTo(stop.request());
+                        assertThat(command.owner()).isEqualTo(stop.owner());
+                    });
                     assertThat(routing.calls.values().stream().mapToInt(AtomicInteger::get).sum()).isOne();
-                    assertThat(commands).isNotEmpty().allSatisfy(command->{assertThat(command.action()).isEqualTo(ValidationOwnerRouter.Action.STOP);
-                        assertThat(command.request().command()).isEqualTo(op.command());assertThat(command.request().startSequence()).isEqualTo(op.sequence());});
                 }finally{release.countDown();}
             }
         }finally{release.countDown();}
@@ -479,13 +497,14 @@ class NativeValidationStartCoordinatorTest {
             }
         }finally{release.countDown();}
     }
-    @Test @Timeout(30) void anotherMemberCannotDropTheKnownOriginalEntryReceiverPin(){
+    @Test @Timeout(30) void anotherMemberCannotDropTheKnownOriginalEntryReceiverPin()throws Exception{
         try(var routing=new ValidationOwnerRouterTest.Fixture(Duration.ofSeconds(5),1);var process=new ValidationMemberResources()){
             var aResources=process.bind("cluster","a","boot-a",2,()->{});var bResources=process.bind("cluster","b","boot-b",2,()->{});var configuration=configuration();
             var saved=snapshot("flow","task");var current=new AtomicReference<>(saved);var original=new AtomicReference<ValidationOperation>();var replacedCommands=new AtomicInteger();
             when(configuration.validationTasks(()->{}).read("flow","task")).thenAnswer(ignored->Optional.of(current.get()));
             routing.behaviors.put("b",request->ValidationOwnerRouter.Result.capacity());
             routing.commands.put("a",command->{
+                assertThat(command.action()).isEqualTo(ValidationOwnerRouter.Action.ACTIVATE);
                 var op=original.get();var spec=new ValidationRunSpec(saved.comparison(),ValidationMode.FULL,ValidationMethod.COUNT);
                 var identity=new ValidationRunIdentity(command.owner(),"task",NativeValidationStartCoordinator.runId(op),ValidationMode.FULL,spec.fingerprint(),1,"direct-full-v1");
                 var start=new ValidationReportAdmission.Start(saved.task(),1,1,op.command().toString(),identity);
@@ -495,14 +514,27 @@ class NativeValidationStartCoordinatorTest {
             });
             try(var a=new NativeValidationStartCoordinator(routing.a,configuration,routing.left,aResources,process,()->{});
                     var b=new NativeValidationStartCoordinator(routing.b,configuration,routing.right,bResources,process,()->{})){
+                // Passive STATUS can borrow the same frames. Drive maintenance after the foreground checks.
+                for(var coordinator:List.of(a,b))((ScheduledFuture<?>)org.springframework.test.util.ReflectionTestUtils.getField(coordinator,"stops")).cancel(false);
+                ((ScheduledThreadPoolExecutor)org.springframework.test.util.ReflectionTestUtils.getField(process,"controlTicks")).submit(()->{}).get(5,TimeUnit.SECONDS);
+                var baseline=aResources.snapshot().processReserved();
+                java.util.concurrent.Callable<Boolean> resourcesReturned=()->{
+                    var resources=aResources.snapshot();
+                    return resources.metadataFrames()==0&&resources.processReserved().equals(baseline);
+                };
                 var op=operation(a.context());original.set(op);try(var response=b.start(op)){assertThat(response.value().original()).isEqualTo(op);}
-                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3)).until(()->current.get()!=saved&&aResources.snapshot().metadataFrames()==0);
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3)).until(()->{
+                    var permission=current.get().full().permission();
+                    return permission!=null&&permission.phase()==ValidationTaskStore.Phase.OPEN&&resourcesReturned.call();
+                });
                 int reservations=routing.calls.values().stream().mapToInt(AtomicInteger::get).sum();routing.left.close();
                 routing.commands.put("a",command->{replacedCommands.incrementAndGet();return new ValidationOwnerRouter.CommandReply(ValidationOwnerRouter.Outcome.ACCEPTED,command,"STOPPED",false,false,false,true,true,null);});
                 try(var replacement=routing.router(routing.a,routing.ga,"a",Duration.ofSeconds(5))){
                     try(var response=b.stop(op)){assertThat(response.value().original()).isEqualTo(op);}
                     try(var response=b.start(op)){assertThat(response.value().original()).isEqualTo(op);}
-                    org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3)).until(()->aResources.snapshot().metadataFrames()==0);
+                    org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3)).until(resourcesReturned);
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(a,"dispatchStops");
+                    org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3)).until(resourcesReturned);
                     assertThat(replacedCommands).hasValue(0);assertThat(routing.calls.values().stream().mapToInt(AtomicInteger::get).sum()).isEqualTo(reservations);
                 }
             }

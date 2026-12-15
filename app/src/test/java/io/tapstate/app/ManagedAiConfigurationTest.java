@@ -30,6 +30,18 @@ class ManagedAiConfigurationTest {
                     configuration.managedAiProvider(credentials, "ap-southeast-1", "", 30));
             assertThatIllegalArgumentException().isThrownBy(() ->
                     configuration.managedAiProvider(credentials, "ap-southeast-1", "model", 0));
+
+            var configured = configuration.managedAiProvider(credentials, "ap-southeast-1",
+                    "global.moonshotai.kimi-k3", 30, "high", 16384);
+            assertThat(configured.settings().model()).isEqualTo("global.moonshotai.kimi-k3");
+            assertThatIllegalArgumentException().isThrownBy(() ->
+                    configuration.managedAiProvider(credentials, "ap-southeast-1", "model", 30, "ultra", 12288));
+            assertThatIllegalArgumentException().isThrownBy(() ->
+                    configuration.managedAiProvider(credentials, "ap-southeast-1", "model", 30, "", 12288));
+            assertThatIllegalArgumentException().isThrownBy(() ->
+                    configuration.managedAiProvider(credentials, "ap-southeast-1", "model", 30, "medium", 512));
+            assertThatIllegalArgumentException().isThrownBy(() ->
+                    configuration.managedAiProvider(credentials, "ap-southeast-1", "model", 30, "medium", 65536));
         }
     }
 

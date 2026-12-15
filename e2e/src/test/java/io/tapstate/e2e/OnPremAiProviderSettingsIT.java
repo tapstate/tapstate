@@ -363,10 +363,19 @@ class OnPremAiProviderSettingsIT {
         var result = (Map<?, ?>) JsonReader.parse(body);
         assertThat(result.get("valid")).isEqualTo(false);
         assertThat(result.containsKey("candidateWizard")).isFalse();
-        assertThat(((Map<?, ?>) result.get("validation")).get("diagnostics")).isEqualTo(List.of(
-                Map.of("code", ControlError.AI_INVALID_PROPOSAL.code(), "params", Map.of()),
-                Map.of("code", ControlError.MALFORMED_REQUEST.code(), "params", Map.of("reason", reason),
-                        "path", path, "reasonId", reasonId)));
+        var diagnostics = (List<?>) ((Map<?, ?>) result.get("validation")).get("diagnostics");
+        assertThat(diagnostics).hasSize(2);
+        var first = new java.util.LinkedHashMap<Object, Object>((Map<?, ?>) diagnostics.getFirst());
+        assertThat(first)
+                .containsEntry("code", ControlError.AI_INVALID_PROPOSAL.code())
+                .containsEntry("params", Map.of());
+        var second = new java.util.LinkedHashMap<Object, Object>((Map<?, ?>) diagnostics.get(1));
+        assertThat(second)
+                .containsEntry("code", ControlError.MALFORMED_REQUEST.code())
+                .containsEntry("params", Map.of("reason", reason))
+                .containsEntry("path", path)
+                .containsEntry("reasonId", reasonId);
+        assertThat(String.valueOf(second.get("message"))).contains(reason);
         assertThat(body).doesNotContain("private-policy-value", "private-field-value");
     }
 

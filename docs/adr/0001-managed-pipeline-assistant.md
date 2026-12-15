@@ -43,12 +43,15 @@ has reached the user. A partial response, access denial or exhausted allowance
 ends the request. An attempted request never transfers prompts or billing to a
 second provider automatically.
 
-Set a managed input and output limit, a low reasoning default and bounded
-admission per serving process. Record attempt completion, duration, known token
-usage and errors without prompts, tool arguments or secrets. These safeguards
-are operational limits. Commercial entitlements and shared billing policy are
-tracked in #773. Verify customer access, workload identity, model access and
-credit attribution separately before a production rollout.
+Set a managed input and output limit, a configurable reasoning default (default
+`medium`) and bounded admission per serving process. Forward Chat Completions
+reasoning deltas (`reasoning_content` or `reasoning`) as assistant reasoning
+events so users see live progress before the answer or proposal streams. Record
+attempt completion, duration, known token usage and errors without prompts, tool
+arguments or secrets. These safeguards are operational limits. Commercial
+entitlements and shared billing policy are tracked in #773. Verify customer
+access, workload identity, model access and credit attribution separately before
+a production rollout.
 
 ## Acceptance
 
@@ -70,14 +73,17 @@ separately from tests against a simulated provider.
 Set `TAPSTATE_AI_BEDROCK_ENABLED=true` on a Cloud deployment with a verified
 workload identity. Defaults for `TAPSTATE_AI_BEDROCK_REGION` and
 `TAPSTATE_AI_BEDROCK_MODEL` are the Singapore endpoint and K3 Global profile
-above. `TAPSTATE_AI_BEDROCK_REQUESTS_PER_MINUTE` defaults to 30 upstream
-attempts per server process. Each process allows four concurrent managed
-streams. A managed request sends up to 128 KiB of JSON, including conversation,
-schema, guidance and tool definitions, and requests at most 4,096 completion
-tokens. For large schemas, the assistant first tries the selected tables and
-then offers guidance without a proposal if their schema still exceeds the
-request budget. The workload's AWS policy must permit the Bedrock
-streaming action for the selected profile and its routing destinations.
+above. `TAPSTATE_AI_BEDROCK_REQUESTS_PER_MINUTE` defaults to 30 upstream attempts per
+server process. `TAPSTATE_AI_BEDROCK_REASONING_EFFORT` defaults to `medium`
+(accepted values: `none`, `low`, `medium`, `high`, `xhigh`, `max`) and
+`TAPSTATE_AI_BEDROCK_MAX_COMPLETION_TOKENS` defaults to `12288` (valid range:
+`1024` to `32768`). Each process allows four concurrent managed streams. A
+managed request sends up to 128 KiB of JSON, including conversation, schema,
+guidance and tool definitions, and accepts up to 2 MiB of streamed SSE frames.
+For large schemas, the assistant first tries the selected tables and then offers
+guidance without a proposal if their schema still exceeds the request budget.
+The workload's AWS policy must permit the Bedrock streaming action for the
+selected profile and its routing destinations.
 
 Set `TAPSTATE_AI_BEDROCK_PROVIDER_MANAGERS` to the comma-separated verified Cloud
 user IDs allowed to edit and activate the workspace route on that deployment.
