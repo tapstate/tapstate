@@ -64,8 +64,10 @@ class LastIncrementalEventWatermarkIT {
             endpoints.seed(EndpointAddress.uri(srcBDir.toString()), "orders_b", SeedRows.generated(2));
 
             Map<String, String> resources = new LinkedHashMap<>();
-            resources.put("src_a.tap.yml", Workspaces.cdcSourceYaml("src_a", srcADir, List.of("orders_a"), Map.of()));
-            resources.put("src_b.tap.yml", Workspaces.cdcSourceYaml("src_b", srcBDir, List.of("orders_b"), Map.of()));
+            resources.put("src_a.tap.yml", Workspaces.cdcSourceYaml("src_a", srcADir, List.of("orders_a"),
+                    Map.of("start_after_existing_rows", "true")));
+            resources.put("src_b.tap.yml", Workspaces.cdcSourceYaml("src_b", srcBDir, List.of("orders_b"),
+                    Map.of("start_after_existing_rows", "true")));
             resources.put("dst.tap.yml", Workspaces.targetYaml("dst", dstDir));
             resources.put("multi.tap.yml", Workspaces.pipelineYaml(
                     "multi_watermark", List.of("src_a", "src_b"), "dst", List.of("orders_a", "orders_b")));

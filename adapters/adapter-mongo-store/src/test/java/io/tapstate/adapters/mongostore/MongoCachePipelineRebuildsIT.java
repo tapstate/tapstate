@@ -3033,14 +3033,17 @@ class MongoCachePipelineRebuildsIT {
             Instant t1 = Instant.parse("2026-12-14T10:00:00Z");
             Instant t2 = Instant.parse("2026-12-14T10:05:00Z");
             var watermark = io.tapstate.core.lifecycle.LastIncrementalEvent.of(Map.of("src_a", t1, "src_b", t2));
+            f.states().updateOne(new Document("_id", "flow"),
+                    new Document("$set", new Document("stateJson", "STOPPED")));
+            long initialEpoch = f.state().getLong("epoch");
             var initialClaim = WorkloadClaimFence.from(f.domain.workloadClaims(f.business).readPipeline(f.scope).orElseThrow().claim());
             var gen1Obs = f.domain.pipelineObservations(f.scope, initialClaim, ACTIVE);
             gen1Obs.save(new Observation("flow", PipelineState.STOPPED, Map.of(), Map.of(), Map.of(), null,
-                    AT, List.of(), null, watermark), 0L);
+                    AT, List.of(), null, watermark), initialEpoch);
             assertThat(gen1Obs.read("flow").orElseThrow().lastIncrementalEvent()).isEqualTo(watermark);
 
             // Clearing stop rebuild transitions gen 1 -> gen 2 and reaps gen 1 observations; watermark must survive.
-            var pending = f.pending(0);
+            var pending = f.pending(initialEpoch);
             var receipt = f.rebuilds().prepare(pending, f.node, TTL, AT.plusSeconds(5));
             f.configuration.rebuilds().complete(receipt);
 
@@ -3061,8 +3064,7 @@ class MongoCachePipelineRebuildsIT {
                     "delete-after-clear", nextScope, CanonicalHash.of(pipeline), java.util.Optional.of(originalCache)));
             f.configuration.retirements().complete(f.domain.pipelineRetirements(f.business, ACTIVE).retire(retirement, f.node));
 
-            assertThat(gen2Obs.read("flow")).isEmpty();
-            assertThat(gen2Obs.latestIncrementalEvent("flow")).isEmpty();
+            assertThat(f.configuration.artifacts().get("flow")).isEmpty();
             assertThat(SystemCollections.CACHE_PIPELINE_OBSERVATION.on(f.cache)
                     .countDocuments(new Document("pipelineId", "flow"))).isZero();
         });
