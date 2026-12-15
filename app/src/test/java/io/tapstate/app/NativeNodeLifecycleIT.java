@@ -10,8 +10,10 @@ import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.alerting.AlarmKey;
+import io.tapstate.core.alerting.AlertSnapshot;
 import io.tapstate.core.alerting.CacheRtt;
 import io.tapstate.spi.store.AlertNodeLifecycleStore;
+import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -20,6 +22,7 @@ import io.tapstate.testsupport.RequiresDocker;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -52,10 +55,12 @@ class NativeNodeLifecycleIT {
             try {
                 var historical = seedLegacyBoot(storage, settings, failClosed);
                 var scope = historical.registration().key().scope();
+                var cache = historical.registration().cache();
                 Document retained = rows.find().first();
                 assertThat(retained).isNotNull();
                 assertThat(rows.find()).containsExactly(retained);
                 assertThat(SystemCollections.ALERT_RULES.on(db).find()).as("rules before startup").isEmpty();
+                assertThat(SystemCollections.ALERT_INSTANCES.on(db).find()).as("alert states before startup").isEmpty();
                 AlertNodeLifecycleStore.Key currentBoot;
                 List<Document> retainedRows;
                 try (var application = new SpringApplicationBuilder(Bootstrap.class)
@@ -83,17 +88,17 @@ class NativeNodeLifecycleIT {
                     retainedRows = List.of(retained, current);
                     await().atMost(Duration.ofSeconds(15)).until(() -> owner.alertHealth()
                             .map(health -> health.maintenance().get("lastSuccess") != null).orElse(false));
-                    assertStoredState(db, scope, retainedRows, "after startup");
+                    assertStoredState(db, scope, cache, retainedRows, "after startup");
                     if (failClosed) {
                         owner.close();
-                        assertStoredState(db, scope, retainedRows, "after failed owner close");
+                        assertStoredState(db, scope, cache, retainedRows, "after failed owner close");
                     }
                 }
-                assertStoredState(db, scope, retainedRows, "after application close");
+                assertStoredState(db, scope, cache, retainedRows, "after application close");
                 try (var reopened = MongoConfigurationDomain.open(settings, storage.clusterId())) {
                     var setup = historical.registration().setup();
                     var lifecycle = reopened.alertNodeLifecycles(scope, setup, () -> {});
-                    assertStoredState(db, scope, retainedRows, "after storage reopen");
+                    assertStoredState(db, scope, cache, retainedRows, "after storage reopen");
                     var reopenedRows = lifecycle.list();
                     assertThat(reopenedRows).contains(historical)
                             .extracting(row -> row.registration().key())
@@ -107,7 +112,8 @@ class NativeNodeLifecycleIT {
         }
     }
 
-    private static void assertStoredState(MongoDatabase db, AlarmKey.Scope scope, List<Document> retainedRows, String phase) {
+    private static void assertStoredState(MongoDatabase db, AlarmKey.Scope scope, CacheAuthScope cache,
+            List<Document> retainedRows, String phase) {
         assertThat(SystemCollections.ALERT_NODE_LIFECYCLES.on(db).find())
                 .as("retained lifecycle rows %s", phase).containsExactlyInAnyOrderElementsOf(retainedRows);
 
@@ -115,11 +121,28 @@ class NativeNodeLifecycleIT {
         // Read all rule identities so a write under any other scope or ID still fails the lifecycle test.
         var ruleId = new Document("authorityId", scope.authorityId())
                 .append("clusterId", scope.clusterId()).append("id", CacheRtt.DEFAULT_RULE_ID);
-        var defaultRule = new Document("_id", ruleId).append("body", new Document("typeId", CacheRtt.TYPE));
-        assertThat(SystemCollections.ALERT_RULES.on(db).find().projection(include("_id", "body.typeId")))
-                .as("alert rule identities and types %s", phase).containsExactly(defaultRule);
-        assertThat(SystemCollections.ALERT_INSTANCES.on(db).countDocuments())
-                .as("alert instances %s", phase).isZero();
+        var rules = SystemCollections.ALERT_RULES.on(db).find()
+                .projection(include("_id", "body.typeId", "incarnation")).limit(2).into(new ArrayList<>());
+        assertThat(rules).as("alert rule identities and types %s", phase).singleElement().satisfies(rule -> {
+            assertThat(rule.get("_id")).isEqualTo(ruleId);
+            assertThat(rule.get("body", Document.class)).isEqualTo(new Document("typeId", CacheRtt.TYPE));
+            assertThat(rule.getString("incarnation")).isNotBlank();
+        });
+
+        // A sampling tick may persist a clear evaluation for this binding before or after the first observation.
+        var cacheStateId = new Document("authorityId", scope.authorityId()).append("clusterId", scope.clusterId())
+                .append("resourceKind", "cluster-storage").append("resourceId", "cache")
+                .append("resourceIncarnation", cache.cacheIncarnation() + ":" + cache.bindingVersion())
+                .append("typeId", CacheRtt.TYPE).append("qualifier", rules.getFirst().getString("incarnation"));
+        var clearCacheState = new Document("_id", cacheStateId).append("status", AlertSnapshot.Status.CLEAR.name())
+                .append("episodeSequence", 0L).append("episodeNumber", null)
+                .append("pendingSince", null).append("recoverySince", null);
+        assertThat(SystemCollections.ALERT_INSTANCES.on(db).find()
+                .projection(include("_id", "status", "episodeSequence", "episodeNumber", "pendingSince", "recoverySince"))
+                .limit(2)).as("only a clear CACHE RTT evaluation may be stored %s", phase)
+                .hasSizeLessThanOrEqualTo(1).allSatisfy(state -> assertThat(state).isEqualTo(clearCacheState));
+        assertThat(SystemCollections.ALERT_EPISODES.on(db).find())
+                .as("alert episodes %s", phase).isEmpty();
     }
 
     private static AlertNodeLifecycleStore.Row seedLegacyBoot(NativeAppStorage storage,
