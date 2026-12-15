@@ -114,6 +114,72 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void innerCountRequiresAReadableDimensionOnlyWhenItsIdentityIsKnown() {
+        var missing = countJoin("INNER", true, true, false);
+        assertThat(missing.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
+        assertThat(missing.findings()).containsExactly(new ValidationEvaluation.Finding(
+                ValidationError.FULL_RELATION_READ_INCOMPLETE.code(), Map.of("node", "assembled", "table", "items")));
+        var left = countJoin("LEFT", true, true, false);
+        assertThat(left.readiness()).isEqualTo(ValidationEvaluation.Readiness.AVAILABLE);
+        assertThat(left.findings()).isEmpty();
+        for (var other : List.of(countJoin("INNER", true, true, true), countJoin("INNER", true, null, false),
+                countJoin("INNER", false, true, false))) {
+            assertThat(other.readiness()).isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+            assertThat(other.findings()).allMatch(finding ->
+                    finding.code().equals(ValidationError.FULL_BINDING_UNVERIFIED.code()));
+        }
+    }
+
+    private static ValidationEvaluation.Mapping countJoin(String kind, boolean current, Boolean present, boolean batch) {
+        var declaration = inputs("""
+                transforms: [{id: assembled, from: {o: input.orders, i: input.items}, type: join, engine: builtin,
+                              sql: 'SELECT o.id FROM o %s JOIN i ON o.id = i.order_id'}]
+                serve: {from: assembled, sync: [{id: out, source: target}]}
+                """.formatted(kind), false);
+        var choice = choice("orders");
+        var selected = ValidationSelectedDeclarations.preflight(declaration, List.of(choice));
+        var draft = selected.operatorMappings().getFirst();
+        var output = selected.mapping(draft.mappingId());
+        var step = ValidationSelectedDeclarations.singleOperator(output).orElseThrow();
+        var tables = ValidationSelectedDeclarations.physicalAliases(output, step, selected.artifacts()).orElseThrow();
+        var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        org.mockito.Mockito.when(scope.method()).thenReturn(ValidationMethod.COUNT);
+        org.mockito.Mockito.when(scope.writesEnabled()).thenReturn(true);
+        var observed = new HashMap<String, ValidationJoinPreflight.Model>();
+        var fields = List.of("id", "order_id").stream().map(name -> new io.tapstate.spi.store.SourceField(name,
+                "BIGINT", io.tapstate.core.common.TapstateType.INT64)).toList();
+        tables.forEach((alias, table) -> {
+            var model = new io.tapstate.spi.store.SourceTable(table.table(), fields, List.of("id"), List.of());
+            observed.put(alias, new ValidationJoinPreflight.Model(model, "version", "codec", "a".repeat(64), current));
+        });
+        var evidence = ValidationJoinPreflight.inspect(step, draft, tables, observed,
+                plan -> org.mockito.Mockito.when(scope.join(draft.mappingId())).thenReturn(plan));
+        org.mockito.Mockito.when(scope.relations(draft.mappingId())).thenReturn(evidence);
+        var fact = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(observed.get("o").table(),
+                new io.tapstate.adapters.pdk.PdkValidationReads.Binding("version", "codec"));
+        org.mockito.Mockito.when(scope.operatorModel(draft.source())).thenReturn(
+                new NativeValidationMetadata.Side(fact, null, "a".repeat(64)));
+        var primary = new ValidationEvaluation.Index(List.of("id"), true);
+        var dependency = new ValidationEvaluation.Input("DEPENDENCY", "input", "source_db", "source_schema", "items",
+                "a".repeat(64), present, true, true, batch, false, true, List.of(), null);
+        var source = new ValidationEvaluation.Input("SOURCE", "input", "source_db", "source_schema", "orders",
+                "a".repeat(64), true, true, true, true, true, true, List.of(primary), "ORDERED_SCAN");
+        var target = new ValidationEvaluation.Input("TARGET", "target", "target_db", null, "orders",
+                "b".repeat(64), true, true, true, true, true, true, List.of(), "NATIVE_COUNT");
+        org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(List.of(source, dependency, target));
+        var reader = org.mockito.Mockito.mock(NativeValidationMetadata.class);
+        var deadline = java.time.Instant.now().plusSeconds(5);
+        org.mockito.Mockito.when(reader.inspect(declaration.selection(), List.of(choice), ValidationMethod.COUNT,
+                Map.of(), deadline, true)).thenReturn(scope);
+        var selection = new ValidationEvaluation.Choice(draft.mappingId(), "out", "input", "orders");
+        var request = new ValidationEvaluation.Request(declaration.selection(), List.of(selection), ValidationMethod.COUNT,
+                Map.of(), null, deadline);
+        try (var evaluated = new NativeValidationEvaluation(reader).evaluate(request)) {
+            return evaluated.view().mappings().getFirst();
+        }
+    }
+
     @Test void previousRowRequirementsAreBoundToTheActualExpressionAndWriteKey() {
         for (var expression : List.of("before.price >= 10", "10 < before.price", "after.name == 'before.price'", "after.before == 10")) {
             var selected = ValidationSelectedDeclarations.preflight(inputs("""
@@ -176,11 +242,38 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void operatorKeyPriorityIsIndependentOfIndexDiscoveryOrder() {
+        var primary = new ValidationEvaluation.Index(List.of("id"), true);
+        var single = new ValidationEvaluation.Index(List.of("amount"), false);
+        var compound = new ValidationEvaluation.Index(List.of("amount", "id"), false);
+        var physical = List.of(
+                new ValidationEvaluation.Candidate("PRIMARY_KEY", primary.fields(), List.of()),
+                new ValidationEvaluation.Candidate("UNIQUE_INDEX", single.fields(), List.of("INDEX_COVERAGE_REQUIRED")),
+                new ValidationEvaluation.Candidate("UNIQUE_INDEX", compound.fields(), List.of("INDEX_COVERAGE_REQUIRED")));
+        var target = new ArrayList<>(physical);
+        target.addFirst(new ValidationEvaluation.Candidate("PIPELINE_WRITE", primary.fields(), List.of()));
+        for (var method : List.of(ValidationMethod.UNIQUE_KEY, ValidationMethod.FULL_COLUMN)) {
+            for (var indexes : List.of(List.of(compound, single, primary), List.of(primary, single, compound))) {
+                var mapping = preflightRule("type: map, fields: {label: fixed}", method, ", match_fields: [id]", indexes, indexes);
+                assertThat(mapping.readiness()).isEqualTo(ValidationEvaluation.Readiness.AVAILABLE);
+                assertThat(mapping.source().candidates()).containsExactlyElementsOf(physical);
+                assertThat(mapping.target().candidates()).containsExactlyElementsOf(target);
+                assertThat(mapping.inputs()).allSatisfy(input -> assertThat(input.declaredKeys()).isEqualTo(indexes));
+            }
+        }
+    }
+
     private static ValidationEvaluation.Mapping preflightRule(String rule, ValidationMethod method, boolean currentIndex) {
         return preflightRule(rule, method, currentIndex, ", match_fields: [id]");
     }
 
     private static ValidationEvaluation.Mapping preflightRule(String rule, ValidationMethod method, boolean currentIndex, String match) {
+        var keys = List.of(new ValidationEvaluation.Index(List.of("id"), true));
+        return preflightRule(rule, method, match, keys, currentIndex ? keys : List.of());
+    }
+
+    private static ValidationEvaluation.Mapping preflightRule(String rule, ValidationMethod method, String match,
+            List<ValidationEvaluation.Index> sourceIndexes, List<ValidationEvaluation.Index> targetIndexes) {
         var declaration = inputs("transforms: [{id: projected, from: input.orders, " + rule
                 + "}]\nserve: {from: projected, sync: [{id: out, source: target" + match + "}]}", false);
         var choice = choice("orders");
@@ -190,11 +283,10 @@ class ValidationSelectedDeclarationsTest {
         org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
         org.mockito.Mockito.when(scope.method()).thenReturn(method);
         org.mockito.Mockito.when(scope.writesEnabled()).thenReturn(true);
-        var key = new ValidationEvaluation.Index(List.of("id"), true);
         var source = new ValidationEvaluation.Input("SOURCE", "input", "source_db", "source_schema", "orders",
-                "a".repeat(64), true, true, false, false, true, true, List.of(key), "ORDERED_SCAN");
+                "a".repeat(64), true, true, false, false, true, true, sourceIndexes, "ORDERED_SCAN");
         var target = new ValidationEvaluation.Input("TARGET", "target", "target_db", null, "orders",
-                "b".repeat(64), true, true, false, false, true, true, currentIndex ? List.of(key) : List.of(), "ORDERED_SCAN");
+                "b".repeat(64), true, true, false, false, true, true, targetIndexes, "ORDERED_SCAN");
         org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(List.of(source, target));
         var fields = List.of("id", "amount").stream().map(name -> new io.tapstate.spi.store.SourceField(name,
                 "BIGINT", io.tapstate.core.common.TapstateType.INT64)).toList();

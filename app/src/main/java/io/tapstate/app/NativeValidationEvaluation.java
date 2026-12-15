@@ -85,6 +85,8 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 var replayRules = request.inspectMetadata() ? replayRules(output, findings, rejectedScripts, enabled)
                         : List.<ValidationEvaluation.ReplayRule>of();
                 boolean unavailable = replayRules.stream().anyMatch(rule -> rejectedScripts.contains(rule.node()));
+                var inputs=scope.inputs(mapping.mappingId());
+                var evidence=scope.relations(mapping.mappingId());
                 if (request.inspectMetadata() && compiled == null) {
                     var history = ValidationHistoryInput.inspect(output);
                     var confirmed = confirmations.get(mapping.mappingId());
@@ -98,10 +100,18 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                         findings.add(lost.orElseThrow());
                         unavailable = true;
                     }
+                    if (request.method() == ValidationMethod.COUNT && scope.join(mapping.mappingId()) != null) {
+                        for (var input : inputs) {
+                            var missing = ValidationInputPlan.missingInnerRead(input, evidence);
+                            if (missing != null) {
+                                findings.add(missing);
+                                unavailable = true;
+                            }
+                        }
+                    }
                     if (!unavailable) findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
                             Map.of("node", output.output().id(), "field", "output")));
                 }
-                var inputs=scope.inputs(mapping.mappingId());
                 var bound=pinned.get(mapping.mappingId());
                 if (bound!=null && !inputs.isEmpty()) {
                     var verified=new ArrayList<ValidationEvaluation.Input>();
@@ -138,7 +148,6 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                         unavailable = true;
                     }
                 }
-                var evidence=scope.relations(mapping.mappingId());
                 var relations=evidence==null?List.<ValidationEvaluation.Relation>of():evidence.relations();
                 projected+=replayRules.stream().mapToLong(rule->256L+2L*(rule.node().length()+rule.kind().length()+rule.digest().length())).sum();
                 projected+=projectionBytes(source)+projectionBytes(target);
@@ -290,7 +299,11 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 && input.declaredKeys().stream().anyMatch(index -> index.primary() && index.fields().equals(writeKey));
         if (knownWriteKey) candidates.add(new ValidationEvaluation.Candidate(
                 ValidationKeyRecommendations.Origin.PIPELINE_WRITE.name(), writeKey, List.of()));
-        for (var index : input.declaredKeys()) {
+        // Rank the projection only. Preserve the physical evidence and each index's component order.
+        var indexes = new ArrayList<>(input.declaredKeys());
+        indexes.sort(Comparator.comparing(ValidationEvaluation.Index::primary).reversed()
+                .thenComparing(ValidationEvaluation.Index::fields, NativeValidationEvaluation::compareFields));
+        for (var index : indexes) {
             var issues = new ArrayList<String>();
             if (!index.primary()) issues.add(ValidationKeyRecommendations.Issue.INDEX_COVERAGE_REQUIRED.name());
             if (!rules.fields().keySet().containsAll(index.fields())) issues.add(ValidationKeyRecommendations.Issue.KEY_RULE_REQUIRED.name());
@@ -298,6 +311,13 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
         }
         return new ValidationEvaluation.Side(table.nodeId(),table.sourceId(),table.database(),table.schema(),table.table(),
                 table.modelVersion()==null ? "discovery:" + discovery.generation() : table.modelVersion(),table.codecBinding(),null,fields,candidates,!source && !knownWriteKey);
+    }
+    private static int compareFields(List<String> left, List<String> right) {
+        for (int i = 0; i < Math.min(left.size(), right.size()); i++) {
+            int order = left.get(i).compareTo(right.get(i));
+            if (order != 0) return order;
+        }
+        return Integer.compare(left.size(), right.size());
     }
     private static ValidationEvaluation.Side side(ValidationTaskSpec.Table table,NativeValidationMetadata.Side observed,boolean source){
         if (observed == null) return new ValidationEvaluation.Side(table.nodeId(), table.sourceId(), table.database(), table.schema(),
