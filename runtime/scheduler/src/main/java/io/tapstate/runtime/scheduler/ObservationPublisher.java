@@ -896,7 +896,7 @@ public final class ObservationPublisher {
             delivered.start().ifPresent(start -> starts.put(Producer.OUT, start.toEpochMilli()));
             stages.start().ifPresent(start -> starts.put(Producer.STAGE, start.toEpochMilli()));
             return new NativeSample(jobId, nativeFacts(pipelineId, at, captured, delivered, stages), starts,
-                    delivered.lastIncrementalEventBySource());
+                    delivered == null ? Map.of() : delivered.lastIncrementalEventBySource());
         }
     }
 
@@ -1274,7 +1274,7 @@ public final class ObservationPublisher {
         String pipelineId = checkpoint.pipelineId();
         var delivery = stoppedDelivery == null ? deliveries.apply(pipelineId) : stoppedDelivery;
         return new Movement(nativeFacts(pipelineId, at, captures.apply(pipelineId), delivery, stages.apply(pipelineId)),
-                delivery, null, delivery.lastIncrementalEventBySource());
+                delivery, null, delivery == null ? Map.of() : delivery.lastIncrementalEventBySource());
     }
 
     private static Movement ordinaryMovement(OrdinarySample ordinary) {

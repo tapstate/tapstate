@@ -3036,7 +3036,7 @@ class MongoCachePipelineRebuildsIT {
             var initialClaim = WorkloadClaimFence.from(f.domain.workloadClaims(f.business).readPipeline(f.scope).orElseThrow().claim());
             var gen1Obs = f.domain.pipelineObservations(f.scope, initialClaim, ACTIVE);
             gen1Obs.save(new Observation("flow", PipelineState.STOPPED, Map.of(), Map.of(), Map.of(), null,
-                    AT, List.of(), null, watermark));
+                    AT, List.of(), null, watermark), 0L);
             assertThat(gen1Obs.read("flow").orElseThrow().lastIncrementalEvent()).isEqualTo(watermark);
 
             // Clearing stop rebuild transitions gen 1 -> gen 2 and reaps gen 1 observations; watermark must survive.
@@ -3055,7 +3055,8 @@ class MongoCachePipelineRebuildsIT {
             // Pipeline deletion/retirement must reclaim the observation and its lastIncrementalEvent.
             var pipeline = f.configuration.artifacts().get("flow").orElseThrow();
             var claim = f.domain.workloadClaims(f.business).readPipeline(nextScope).orElseThrow().claim();
-            var originalCache = new PipelineRetirementRequest.CacheOriginal(WorkloadClaimFence.from(claim), 0L);
+            var originalCache = new PipelineRetirementRequest.CacheOriginal(
+                    WorkloadClaimFence.from(claim), f.state().getLong("epoch"));
             var retirement = f.configuration.retirements().begin(new PipelineRetirementRequest(
                     "delete-after-clear", nextScope, CanonicalHash.of(pipeline), java.util.Optional.of(originalCache)));
             f.configuration.retirements().complete(f.domain.pipelineRetirements(f.business, ACTIVE).retire(retirement, f.node));

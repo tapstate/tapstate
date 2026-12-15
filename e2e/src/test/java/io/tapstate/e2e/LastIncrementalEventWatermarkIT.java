@@ -1,8 +1,6 @@
 package io.tapstate.e2e;
 
-import io.tapstate.adapters.mongostore.MongoCacheDomain;
-import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
-import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.lifecycle.LifecycleVerb;
@@ -92,12 +90,25 @@ class LastIncrementalEventWatermarkIT {
                     SystemCollections.CACHE_PIPELINE_OBSERVATION.collectionName());
             long baselineTotalCommands = totalCommands(baselineReading);
 
-            // Drive CDC inserts on src_a first, then slightly later on src_b.
+            // Drive CDC inserts on src_a first and wait until src_a is observed before driving src_b.
             endpoints.cdc(EndpointAddress.uri(srcADir.toString()), "orders_a", CdcOp.INSERT, 1);
             Await.until("orders_a CDC settled",
                     () -> endpoints.count(EndpointAddress.uri(dstDir.toString()), "orders_a") >= 3,
                     () -> "orders_a=" + endpoints.count(EndpointAddress.uri(dstDir.toString()), "orders_a"));
-            Thread.sleep(50L);
+            Await.answered("src_a present in lastIncrementalEvent",
+                    Duration.ofSeconds(15), () -> {
+                        Map<String, Object> status = control.pipelineStatus("multi_watermark");
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> lastInc = (Map<String, Object>) status.get("lastIncrementalEvent");
+                        if (lastInc == null) {
+                            return Optional.empty();
+                        }
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> bySource = (Map<String, Object>) lastInc.get("bySource");
+                        return bySource != null && bySource.containsKey("src_a")
+                                ? Optional.of(lastInc)
+                                : Optional.empty();
+                    });
             endpoints.cdc(EndpointAddress.uri(srcBDir.toString()), "orders_b", CdcOp.INSERT, 1);
             Await.until("orders_b CDC settled",
                     () -> endpoints.count(EndpointAddress.uri(dstDir.toString()), "orders_b") >= 3,
@@ -172,17 +183,12 @@ class LastIncrementalEventWatermarkIT {
 
             // Deleting the pipeline reclaims its CACHE observation and lastIncrementalEvent.
             control.deleteArtifact("multi_watermark", control.contentHash("multi_watermark"));
-            try (var configuration = MongoConfigurationDomain.openExisting(
-                    new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)));
-                 var cache = MongoCacheDomain.connect(configuration.bindings().load().orElseThrow().cache(),
-                         Duration.ofSeconds(5), "watermark-delete-check")) {
-                var scope = configuration.bindings().cachePreparation().orElseThrow().businessScope();
-                for (long gen = 1; gen <= 3; gen++) {
-                    var intentScope = new io.tapstate.spi.store.PipelineIntentScope(
-                            scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation(), "multi_watermark", gen);
-                    assertThat(cache.pipelineObservations(intentScope).read("multi_watermark")).isEmpty();
-                    assertThat(cache.pipelineObservations(intentScope).latestIncrementalEvent("multi_watermark")).isEmpty();
-                }
+            try (var cacheClient = MongoClients.create(storage.cacheUri())) {
+                var obsCollection = SystemCollections.CACHE_PIPELINE_OBSERVATION
+                        .on(cacheClient.getDatabase(storage.cacheDatabase()));
+                assertThat(obsCollection.countDocuments(new Document("pipelineId", "multi_watermark")))
+                        .as("deleting the pipeline must reclaim all CACHE observation documents and watermarks")
+                        .isZero();
             }
         } finally {
             READINGS.clear();
