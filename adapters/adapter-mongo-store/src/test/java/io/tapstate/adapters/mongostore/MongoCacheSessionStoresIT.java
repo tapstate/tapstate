@@ -265,6 +265,8 @@ class MongoCacheSessionStoresIT {
         withCache(StorageBinding.Mode.CLOUD, (root, database, binding, scope) -> {
             var management = root.cloudSessions(scope);
             assertThat(management.create(cloud("bounded-request"))).isTrue();
+            assertThat(management.create(new CloudSessionRecord(CLOUD, "clamped-request", HASH, "user-a", "WRITE",
+                    false, CREATED, CREATED, CREATED.plusSeconds(120)))).isTrue();
             assertThat(management.create(cloud("bounded-direct"))).isTrue();
             Duration absolute = Duration.ofSeconds(45);
 
@@ -279,6 +281,18 @@ class MongoCacheSessionStoresIT {
                 assertThat(((Number) ((Map<?, ?>) diagnostics.snapshot().get("mongo")).get("started")).intValue())
                         .isEqualTo(3);
             }
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThat(root.cloudSessions(scope, new MongoReadBudget(Duration.ofSeconds(5)))
+                        .authenticate(CLOUD, "clamped-request", HASH, t1, t1.plusSeconds(30), t1.minus(absolute)))
+                        .get().satisfies(record -> {
+                            assertThat(record.lastUsedAt()).isEqualTo(t1);
+                            assertThat(record.idleExpiresAt()).isEqualTo(CREATED.plus(absolute));
+                        });
+                assertThat(((Number) ((Map<?, ?>) diagnostics.snapshot().get("mongo")).get("started")).intValue())
+                        .isEqualTo(3);
+            }
+            assertThat(management.find(CLOUD, "clamped-request")).get().satisfies(record ->
+                    assertThat(record.idleExpiresAt()).isEqualTo(CREATED.plus(absolute)));
             Instant atAbsolute = CREATED.plus(absolute);
             assertThat(root.cloudSessions(scope, new MongoReadBudget(Duration.ofSeconds(5)))
                     .authenticate(CLOUD, "bounded-request", HASH, atAbsolute, atAbsolute.plusSeconds(30),

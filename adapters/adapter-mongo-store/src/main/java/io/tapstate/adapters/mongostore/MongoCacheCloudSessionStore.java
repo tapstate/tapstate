@@ -93,11 +93,7 @@ final class MongoCacheCloudSessionStore implements CloudSessionStore {
             Document filter = context(identity, jwtId).append("secretHash", hash).append("revoked", false)
                     .append("idleExpiresAt", new Document("$gt", nowMillis))
                     .append("createdAt", new Document("$gt", createdAfterMillis));
-            List<Document> update = List.of(new Document("$set", new Document()
-                    .append("lastUsedAt", new Document("$max", List.of("$lastUsedAt", nowMillis)))
-                    .append("idleExpiresAt", new Document("$min", List.of(
-                            new Document("$max", List.of("$idleExpiresAt", idleExpiresAt.toEpochMilli())),
-                            new Document("$add", List.of("$createdAt", absoluteTtlMillis)))))));
+            List<Document> update = absoluteBoundedUpdate(nowMillis, idleExpiresAt, absoluteTtlMillis);
             return Optional.ofNullable(sessions.findOneAndUpdate(session, filter, update, AFTER)).map(row -> decode(identity, jwtId, row));
         });
     }
@@ -134,19 +130,33 @@ final class MongoCacheCloudSessionStore implements CloudSessionStore {
             var denial = joined.getList("requestRevocation", Document.class);
             if (!denial.isEmpty() && denied(denial.getFirst(), identity, jwtId)) return Optional.empty();
             CloudSessionRecord existing = decode(identity, jwtId, joined.get("record", Document.class));
+            long nowMillis = now.toEpochMilli();
             Document filter = context(identity, jwtId).append("secretHash", hash).append("revoked", false)
-                    .append("idleExpiresAt", new Document("$gt", now.toEpochMilli()));
-            Instant effectiveExpires = expires;
+                    .append("idleExpiresAt", new Document("$gt", nowMillis));
+            Document updated;
             if (createdAfter != null) {
                 if (!existing.createdAt().isAfter(createdAfter)) return Optional.empty();
-                filter.append("createdAt", new Document("$gt", createdAfter.toEpochMilli()));
-                long absoluteTtlMillis = Math.subtractExact(now.toEpochMilli(), createdAfter.toEpochMilli());
-                Instant absoluteExpires = Instant.ofEpochMilli(Math.addExact(existing.createdAt().toEpochMilli(), absoluteTtlMillis));
-                if (effectiveExpires.isAfter(absoluteExpires)) effectiveExpires = absoluteExpires;
+                long createdAfterMillis = createdAfter.toEpochMilli();
+                filter.append("createdAt", new Document("$gt", createdAfterMillis));
+                long absoluteTtlMillis = Math.subtractExact(nowMillis, createdAfterMillis);
+                // Clamp idleExpiresAt to createdAt + absoluteTtl even when the stored value was higher.
+                updated = sessions.findOneAndUpdate(session, filter,
+                        absoluteBoundedUpdate(nowMillis, expires, absoluteTtlMillis), AFTER);
+            } else {
+                Document update = new Document("$max", new Document("lastUsedAt", nowMillis)
+                        .append("idleExpiresAt", expires.toEpochMilli()));
+                updated = sessions.findOneAndUpdate(session, filter, update, AFTER);
             }
-            Document update = new Document("$max", new Document("lastUsedAt", now.toEpochMilli()).append("idleExpiresAt", effectiveExpires.toEpochMilli()));
-            return Optional.ofNullable(sessions.findOneAndUpdate(session, filter, update, AFTER)).map(row -> decode(identity, jwtId, row));
+            return Optional.ofNullable(updated).map(row -> decode(identity, jwtId, row));
         });
+    }
+
+    private static List<Document> absoluteBoundedUpdate(long nowMillis, Instant idleExpiresAt, long absoluteTtlMillis) {
+        return List.of(new Document("$set", new Document()
+                .append("lastUsedAt", new Document("$max", List.of("$lastUsedAt", nowMillis)))
+                .append("idleExpiresAt", new Document("$min", List.of(
+                        new Document("$max", List.of("$idleExpiresAt", idleExpiresAt.toEpochMilli())),
+                        new Document("$add", List.of("$createdAt", absoluteTtlMillis)))))));
     }
 
     private static Document lookupOne(String collection, String id, String alias, int limit) {

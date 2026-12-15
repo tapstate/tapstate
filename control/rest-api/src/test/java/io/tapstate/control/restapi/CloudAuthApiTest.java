@@ -210,9 +210,14 @@ class CloudAuthApiTest {
         assertThat(response.getHeader(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
         assertThat(response.getHeader("Referrer-Policy")).isEqualTo("no-referrer");
         String cookie = response.getHeader(HttpHeaders.SET_COOKIE);
-        assertThat(cookie).contains(CloudSessionCookies.NAME + "=tcs_", "Path=/", "Max-Age=604800",
-                        "Secure", "HttpOnly", "SameSite=Lax")
-                .doesNotContain("Domain=", "raw-cloud-jwt-sentinel", "short-code");
+        assertThat(cookie).isNotNull().doesNotContain("Domain=", "raw-cloud-jwt-sentinel", "short-code");
+        String[] parts = cookie.split(";\\s*");
+        assertThat(parts[0]).startsWith(CloudSessionCookies.NAME + "=tcs_");
+        var attributes = java.util.Arrays.asList(java.util.Arrays.copyOfRange(parts, 1, parts.length));
+        assertThat(attributes.stream().filter(attr -> !attr.startsWith("Expires=")).toList())
+                .containsExactlyInAnyOrder("Path=/", "Max-Age=604800", "Secure", "HttpOnly", "SameSite=Lax");
+        assertThat(attributes.stream().filter(attr -> attr.startsWith("Expires=")).toList())
+                .singleElement().asString().endsWith(" GMT");
         assertThat(response.getContentAsString()).isEmpty();
         clock.now = NOW.plusSeconds(20 * 60);
         assertThat(authentication.authenticate(cookieValue(cookie))).isPresent();

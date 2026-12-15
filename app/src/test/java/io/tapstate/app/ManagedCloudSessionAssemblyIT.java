@@ -471,10 +471,13 @@ class ManagedCloudSessionAssemblyIT {
                     assertThat(response.bodyTo(String.class)).isNullOrEmpty();
                     return response.getHeaders().getFirst(HttpHeaders.SET_COOKIE);
                 });
-        assertThat(header).isNotNull().doesNotContain(login.jwt(), login.code());
+        assertThat(header).isNotNull().doesNotContain(login.jwt(), login.code(), "Domain=");
         String[] parts = header.split(";\\s*");
-        assertThat(Arrays.copyOfRange(parts, 1, parts.length))
-                .containsExactlyInAnyOrder("Path=/", "Secure", "HttpOnly", "SameSite=Lax");
+        List<String> attributes = Arrays.asList(Arrays.copyOfRange(parts, 1, parts.length));
+        assertThat(attributes.stream().filter(attr -> !attr.startsWith("Expires=")).toList())
+                .containsExactlyInAnyOrder("Path=/", "Max-Age=604800", "Secure", "HttpOnly", "SameSite=Lax");
+        assertThat(attributes.stream().filter(attr -> attr.startsWith("Expires=")).toList())
+                .singleElement().asString().endsWith(" GMT");
         assertThat(parts[0]).startsWith(COOKIE + "=tcs_");
         return parts[0];
     }
