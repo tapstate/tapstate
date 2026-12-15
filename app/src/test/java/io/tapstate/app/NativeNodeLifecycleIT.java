@@ -1,13 +1,16 @@
 package io.tapstate.app;
 
+import static com.mongodb.client.model.Projections.include;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoDatabase;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.alerting.AlarmKey;
+import io.tapstate.core.alerting.CacheRtt;
 import io.tapstate.spi.store.AlertNodeLifecycleStore;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
@@ -46,8 +49,10 @@ class NativeNodeLifecycleIT {
             var rows = SystemCollections.ALERT_NODE_LIFECYCLES.on(db);
             try {
                 var historical = seedLegacyBoot(storage, settings, failClosed);
+                var scope = historical.registration().key().scope();
                 Document retained = rows.find().first();
                 assertThat(retained).isNotNull();
+                assertThat(SystemCollections.ALERT_RULES.on(db).find()).as("rules before startup").isEmpty();
                 try (var application = new SpringApplicationBuilder(Bootstrap.class)
                         .environment(CloudFixtureEnvironment.isolated()).run(
                                 "--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR",
@@ -65,20 +70,18 @@ class NativeNodeLifecycleIT {
                     });
                     await().atMost(Duration.ofSeconds(15)).until(() -> owner.alertHealth()
                             .map(health -> health.maintenance().get("lastSuccess") != null).orElse(false));
-                    assertThat(rows.find()).containsExactly(retained);
-                    assertThat(SystemCollections.ALERT_RULES.on(db).countDocuments()).isZero();
-                    assertThat(SystemCollections.ALERT_INSTANCES.on(db).countDocuments()).isZero();
+                    assertStoredState(db, scope, retained, "after startup");
                     if (failClosed) {
                         owner.close();
-                        assertThat(rows.find()).containsExactly(retained);
+                        assertStoredState(db, scope, retained, "after failed owner close");
                     }
                 }
-                assertThat(rows.find()).containsExactly(retained);
+                assertStoredState(db, scope, retained, "after application close");
                 try (var reopened = MongoConfigurationDomain.open(settings, storage.clusterId())) {
                     var setup = historical.registration().setup();
-                    var lifecycle = reopened.alertNodeLifecycles(historical.registration().key().scope(), setup, () -> {});
+                    var lifecycle = reopened.alertNodeLifecycles(scope, setup, () -> {});
+                    assertStoredState(db, scope, retained, "after storage reopen");
                     assertThat(lifecycle.list()).containsExactly(historical);
-                    assertThat(rows.find()).containsExactly(retained);
                 }
             } finally {
                 db.drop();
@@ -87,6 +90,22 @@ class NativeNodeLifecycleIT {
             }
         }
     }
+
+    private static void assertStoredState(MongoDatabase db, AlarmKey.Scope scope, Document retained, String phase) {
+        assertThat(SystemCollections.ALERT_NODE_LIFECYCLES.on(db).find())
+                .as("historical lifecycle rows %s", phase).containsExactly(retained);
+
+        // The bound runtime provisions this rule. Its configuration is covered by AlertEvaluationHostIT.
+        // Read all rule identities so a write under any other scope or ID still fails the lifecycle test.
+        var ruleId = new Document("authorityId", scope.authorityId())
+                .append("clusterId", scope.clusterId()).append("id", CacheRtt.DEFAULT_RULE_ID);
+        var defaultRule = new Document("_id", ruleId).append("body", new Document("typeId", CacheRtt.TYPE));
+        assertThat(SystemCollections.ALERT_RULES.on(db).find().projection(include("_id", "body.typeId")))
+                .as("alert rule identities and types %s", phase).containsExactly(defaultRule);
+        assertThat(SystemCollections.ALERT_INSTANCES.on(db).countDocuments())
+                .as("alert instances %s", phase).isZero();
+    }
+
     private static AlertNodeLifecycleStore.Row seedLegacyBoot(NativeAppStorage storage,
             MongoConnectionSettings settings, boolean leaveExpected) {
         try (var domain = MongoConfigurationDomain.open(settings, storage.clusterId())) {
