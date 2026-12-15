@@ -88,6 +88,7 @@ public record ValidationNestFilter(List<ValidationPredicate> predicates, Set<Lis
         switch (expression) {
             case ValidationPredicate.Field field -> field(step, field.binding(), field.path(), aliases, parent, children);
             case ValidationPredicate.Present present -> field(step, present.binding(), present.path(), aliases, parent, children);
+            case ValidationPredicate.ArrayElement ignored -> throw unsupported(step);
             case ValidationPredicate.ArraySize size -> {
                 String name = array(step, size.array());
                 children.computeIfAbsent(name, ignored -> new LinkedHashSet<>());

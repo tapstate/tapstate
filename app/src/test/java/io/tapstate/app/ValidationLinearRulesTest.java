@@ -478,6 +478,38 @@ class ValidationLinearRulesTest {
     }
 
     @Test
+    void arrayPositionsCountTheSelectedRowsAndKeepUnavailableMembersAsSourceProblems() {
+        var rules = compile("""
+                transforms: [{id: chosen, from: src.orders, type: filter, expr: 'after.items[0] >= 5'}]
+                serve: {from: chosen, sync: [{id: output, source: target}]}
+                """);
+        var included = row(Map.of("id", 2, "items", List.of(8L, 3L)));
+        var excluded = row(Map.of("id", 1, "items", List.of(3L, 8L)));
+        var key = binding(List.of("id"));
+        var rows = new Cursor(List.of(excluded, included));
+        assertThat(ValidationOperatorScan.count(rows, key, rules, "orders", () -> {})).isOne();
+        assertThat(rows.closedRows).isEqualTo(2);
+        for (var items : List.of(List.of(), List.of("8"))) {
+            var invalid = row(Map.of("id", 7, "items", items));
+            var stream = new Cursor(List.of(excluded, included, invalid));
+            assertThatThrownBy(() -> ValidationOperatorScan.count(stream, key, rules, "orders", () -> {}))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(ValidationError.READ_FAILED));
+            assertThat(stream.closedRows).isEqualTo(3);
+            for (var method : List.of(ValidationMethod.UNIQUE_KEY, ValidationMethod.FULL_COLUMN)) {
+                var observation = ordered(rules, List.of(invalid), List.of(), method);
+                var expected = items.isEmpty() ? ValidationRootCheck.Kind.SOURCE_FIELD_MISSING : ValidationRootCheck.Kind.SOURCE_FIELD_INVALID;
+                assertThat(observation.counts()).containsExactly(Map.entry(expected, 1L));
+                assertThat(observation.findings().keySet()).singleElement().satisfies(finding ->
+                        assertThat(finding.location().fieldPath()).containsExactly("items", 0));
+                assertThat(observation.notCompared()).extracting(ValidationRootCheck.Blocked::check)
+                        .contains(ValidationRootCheck.Check.PARTICIPATION, ValidationRootCheck.Check.STRUCTURE);
+                if (method == ValidationMethod.FULL_COLUMN)
+                    assertThat(observation.notCompared()).extracting(ValidationRootCheck.Blocked::check).contains(ValidationRootCheck.Check.VALUES);
+            }
+        }
+    }
+
+    @Test
     void scanCountsOnlyIncludedRowsAndRejectsReplayMissingFactsAndOverflow() {
         var rules = compile(CHAIN);
         var key = binding(List.of("id"));
@@ -534,6 +566,11 @@ class ValidationLinearRulesTest {
 
     private static ValidationRootCheck ordered(ValidationLinearRules rules, List<ValidationValues.Row> source,
                                                 List<ValidationValues.Row> target) {
+        return ordered(rules, source, target, ValidationMethod.FULL_COLUMN);
+    }
+
+    private static ValidationRootCheck ordered(ValidationLinearRules rules, List<ValidationValues.Row> source,
+                                                List<ValidationValues.Row> target, ValidationMethod method) {
         var observation = observation();
         var key = binding(List.of("id"));
         var identity = new ValidationLinearRules.Identity(observation.run(), "mapping", "output", key, key);
@@ -541,7 +578,7 @@ class ValidationLinearRulesTest {
                 new ValidationOrderedGroups("source", new Cursor(source), row -> new ValidationOrderedGroups.Key(key(), identity("src")), ROW.bytes()),
                 new ValidationOrderedGroups("target", new Cursor(target), row -> new ValidationOrderedGroups.Key(key(), identity("target")), ROW.bytes()));
              var pair = merge.next().orElseThrow()) {
-            return ValidationOperatorScan.check(observation, ValidationMethod.FULL_COLUMN, pair,
+            return ValidationOperatorScan.check(observation, method, pair,
                     new ValidationRootCheck.Limits(1048576, 100, 100, 20, 2), rules, identity, () -> {},
                     (values, root) -> ValidationFieldCheck.check(observation, List.of(), values.source().working(), values.target().working(),
                             values.sourceSample(), values.targetSample(), Optional.empty(), String::equals,

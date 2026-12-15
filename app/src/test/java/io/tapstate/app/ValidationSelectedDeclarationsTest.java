@@ -463,6 +463,30 @@ class ValidationSelectedDeclarationsTest {
                   - {id: expanded, from: projected, type: unwind, path: %s, include_array_index: seq}
                 serve: {from: expanded, sync: [{id: out, source: target, match_fields: [id, seq]}]}
                 """.formatted(earlier, earlierRule == null ? "input.orders" : "earlier", rule, path), false);
+        return arrayEvaluation(method, declarations, type, saved, List.of("id", "seq"));
+    }
+
+    @Test void positionComparisonRequiresAnOrderedArrayModelAndScansTheSource() {
+        var declarations = inputs("""
+                transforms: [{id: eligible, type: filter, from: input.orders, expr: 'after.items[0] >= 5'}]
+                serve: {from: eligible, sync: [{id: out, source: target}]}
+                """, false);
+        for (var method : ValidationMethod.values()) {
+            var ready = arrayEvaluation(method, declarations, io.tapstate.core.common.TapstateType.ARRAY, false, List.of("id"));
+            assertThat(ready.readiness()).isEqualTo(ValidationEvaluation.Readiness.AVAILABLE);
+            assertThat(ready.inputs().getFirst().readCandidate()).isEqualTo("ORDERED_SCAN");
+            if (method == ValidationMethod.COUNT) assertThat(ready.inputs().getLast().readCandidate()).isEqualTo("NATIVE_COUNT");
+            for (var other : List.of(io.tapstate.core.common.TapstateType.STRING, io.tapstate.core.common.TapstateType.JSON,
+                    io.tapstate.core.common.TapstateType.UNKNOWN)) {
+                var notProven = arrayEvaluation(method, declarations, other, false, List.of("id"));
+                assertThat(notProven.readiness()).isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+            }
+        }
+    }
+
+    private static ValidationEvaluation.Mapping arrayEvaluation(ValidationMethod method,
+            ValidationTaskStore.DeclarationInputs declarations, io.tapstate.core.common.TapstateType type,
+            boolean saved, List<String> keys) {
         var selected = ValidationSelectedDeclarations.preflight(declarations, List.of(choice("orders")));
         var draft = selected.operatorMappings().getFirst();
         var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
@@ -474,7 +498,7 @@ class ValidationSelectedDeclarationsTest {
                 List.of(new ValidationEvaluation.Index(List.of("id"), true)), "ORDERED_SCAN");
         var target = new ValidationEvaluation.Input("TARGET", "target", "target_db", null, "orders",
                 "b".repeat(64), true, true, true, true, true, true,
-                List.of(new ValidationEvaluation.Index(List.of("id", "seq"), true)), "ORDERED_SCAN");
+                List.of(new ValidationEvaluation.Index(keys, true)), "ORDERED_SCAN");
         org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(List.of(source, target));
         for (var input : List.of(source, target)) {
             var table = input == source ? draft.source() : draft.target();
@@ -500,7 +524,6 @@ class ValidationSelectedDeclarationsTest {
                 org.mockito.ArgumentMatchers.eq(method), org.mockito.ArgumentMatchers.anyMap(),
                 org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq(true))).thenReturn(scope);
         var id = UUID.randomUUID();
-        var keys = List.of("id", "seq");
         var confirmations = method == ValidationMethod.COUNT ? Map.<String, ValidationEvaluation.Confirmation>of()
                 : Map.of(draft.mappingId(), new ValidationEvaluation.Confirmation(id,
                         keys.stream().map(name -> new ValidationEvaluation.Pair(name, name)).toList()));

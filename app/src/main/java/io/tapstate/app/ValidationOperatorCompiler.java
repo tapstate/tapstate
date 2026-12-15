@@ -80,7 +80,14 @@ final class ValidationOperatorCompiler {
             if(output.sync()==null && replay)return null;
             if (linear && aggregate==null && !replay && history==null && output.steps().values().stream().anyMatch(step -> !(step.body() instanceof TransformBody.MapProjection
                     || step.body() instanceof TransformBody.Filter))) return null;
-            if (linear && aggregate==null && !replay && history==null) ValidationLinearRules.compile(output,ValidationOperatorProgram.LIMITS);
+            String indexedArray = linear && aggregate == null && !replay && history == null
+                    ? ValidationLinearRules.compile(output, ValidationOperatorProgram.LIMITS).indexedArray() : null;
+            if (indexedArray != null) {
+                var observed = scope.operatorModel(draft.source());
+                if (observed == null || !observed.artifactHash().equals(inputs.getFirst().artifactHash())
+                        || observed.model().model().fields().stream().noneMatch(field -> field.name().equals(indexedArray)
+                        && field.type() == io.tapstate.core.common.TapstateType.ARRAY)) return null;
+            }
             var confirmed = confirmations.get(draft.mappingId());
             if (aggregate==null && !replay && !preservesIdentity(scope,output,draft,inputs.getFirst(),confirmed)) return null;
             List<String> physicalFields=null;
@@ -131,7 +138,7 @@ final class ValidationOperatorCompiler {
                 if (confirmed!=null && confirmed.fields().stream().anyMatch(pair->!pair.target().equals(join.publishedAs(fact.name(),pair.source()))))return null;
                 preservesRoots=scope.relations(draft.mappingId()).relations().stream().allMatch(rel->"LEFT".equals(rel.direction()));
             }
-            var range = count && !preservesRoots && !savedScans.contains(draft.mappingId())
+            var range = count && indexedArray == null && !preservesRoots && !savedScans.contains(draft.mappingId())
                     && inputs.getFirst().partitionCount() && (linear && !replay || nest != null)
                     ? ValidationOperatorProgram.range(output) : null;
             var rangeSide = range == null ? null : nativeRange(scope, draft.source(), inputs.getFirst(), range.field(),
