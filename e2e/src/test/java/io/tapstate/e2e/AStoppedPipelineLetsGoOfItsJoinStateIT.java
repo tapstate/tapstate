@@ -284,10 +284,15 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         verifySignedSnapshot(true, Restart.MIXED);
     }
 
-    private enum Restart { NONE, DELETED, REINSERTED, MIXED }
+    @Test void anExplicitProjectedKeyOnTheOnlyDestinationIsAppliedAfterJoinProjection() throws Exception {
+        verifySignedSnapshot(true, Restart.MANUAL);
+    }
+
+    private enum Restart { NONE, DELETED, REINSERTED, MIXED, MANUAL }
 
     private static void verifySignedSnapshot(boolean keyed, Restart restart) throws Exception {
         boolean mixed = restart == Restart.MIXED;
+        boolean manual = restart == Restart.MANUAL;
         boolean interrupt = restart == Restart.DELETED || restart == Restart.REINSERTED;
         long originalRows = keyed ? 1 : 2;
         var mysql = SharedMySql.settings("join_" + restart.name().toLowerCase(java.util.Locale.ROOT)
@@ -322,8 +327,8 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                 control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
                 execute(mysql, "ALTER TABLE customers ADD COLUMN match_id INT");
                 execute(mysql, "UPDATE customers SET match_id = IF(id = 3, 1, id)");
-                if (mixed) {
-                    execute(mysql, "ALTER TABLE orders ADD COLUMN detail INT");
+                if (mixed || manual) {
+                    if (mixed) execute(mysql, "ALTER TABLE orders ADD COLUMN detail INT");
                     control.apply(Map.of("shop_db.tap.yml", sourceYaml(mysql), "join_output.tap.yml", targetYaml(uri, out)));
                     control.discoverSchema("shop_db", "mysql", mysql);
                 }
@@ -351,8 +356,9 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                                                 + "{ id: out, source: join_output }, "
                                                 + "{ id: duplicate, source: join_output, rename: { prefix: copy_ }, "
                                                 + "match_fields: [order_id], match_fields_by_table: { copy_orders: [customer_name] } }]"
+                                                : manual ? "[{ id: out, source: join_output, match_fields: [order_id] }]"
                                                 : "[{ id: out, source: join_output }]")));
-                if (!mixed) control.discoverSchema("shop_db", "mysql", mysql);
+                if (!mixed && !manual) control.discoverSchema("shop_db", "mysql", mysql);
                 signTarget(control, keys, out);
                 if (mixed) signTarget(control, keys, out, "duplicate", "copy_orders", false);
                 // Shut down the setup server only after the independent shared origin has

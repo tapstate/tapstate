@@ -195,6 +195,10 @@ final class ExecutionShapes {
                     batchOf(sink.execution()).effectiveMaxRecords(), 0);
             NodeParallelism parallelism = planned(pipelineId, ParallelismPlanner.plan(request, members, budget));
             nodes.put(sink.vertex(), parallelism);
+            // This vertex receives raw Join inputs. Its single writer verifies the selected
+            // output key against each signed destination after projection. Applying the
+            // generic lane check here would ask the input for a projected column.
+            if (orderedJoin) continue;
             if (parallelism.scope() == NodeParallelism.Scope.NATIVE) {
                 sinkTargets.put(sink.vertex(), sink.targets());
             } else {
