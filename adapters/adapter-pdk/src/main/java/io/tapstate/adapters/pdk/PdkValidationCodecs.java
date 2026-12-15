@@ -113,7 +113,7 @@ final class PdkValidationCodecs {
                 try { kind = converted.tapTypeClass(); }
                 catch (RuntimeException failure) { throw failed(field, failure); }
                 if (kind != TapNumber.class) throw unavailable(field);
-                try { value = converted.getValue(); }
+                try { value = payloadValue(converted); }
                 catch (RuntimeException failure) { throw failed(field, failure); }
             } else if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long
                     || value.getClass() == BigInteger.class || value.getClass() == BigDecimal.class) {
@@ -216,6 +216,12 @@ final class PdkValidationCodecs {
         return PdkValidationTemporal.decode(connectorId, binding, field, selected, kind, legacyEncoding);
     }
 
+    static Object payloadValue(TapValue<?, ?> converted) {
+        // The standard numeric wrapper also exposes a legacy Double view of exact payloads.
+        return converted.getClass() == TapNumberValue.class
+                ? ((TapNumberValue) converted).numberValue() : converted.getValue();
+    }
+
     private Selected converted(String field, Object value, TapType modelType,
             ToTapValueCodec<?> codec, Origin origin) {
         TapValue<?, ?> converted;
@@ -227,7 +233,7 @@ final class PdkValidationCodecs {
         if (bsonDecimals && modelType instanceof TapNumber
                 && origin == Origin.CUSTOM && converted.getClass() == TapNumberValue.class
                 && PdkBsonDecimal.isNative(value)) {
-            var exact = PdkBsonDecimal.fromNarrowed(value, converted.getValue());
+            var exact = PdkBsonDecimal.fromNarrowed(value, payloadValue(converted));
             if (exact != null) return new Selected(exact, origin, binding);
         }
         return new Selected(converted, origin, binding);

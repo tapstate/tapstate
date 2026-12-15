@@ -221,7 +221,7 @@ final class PdkValidationRows implements PdkValidationCursor.Decoder {
                 catch (RuntimeException failure) { throw codecs.failed(field, failure); }
                 if (!supportedWrapper(next) || wrapper != null && wrapper != next
                         || rule.shape() != Shape.AUTO && !wrapperMatches(rule.shape(), next)) throw codecs.unavailable(field);
-                try { value = converted.getValue(); }
+                try { value = PdkValidationCodecs.payloadValue(converted); }
                 catch (RuntimeException failure) { throw codecs.failed(field, failure); }
                 wrapper = next;
                 rawChildren = false;

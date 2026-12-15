@@ -164,6 +164,28 @@ class PdkValidationRowsTest {
         assertThat(typed(output.getFirst()).logicalType()).isEqualTo("float64");
     }
 
+    @Test void exactNumberCarriersReachTheComparisonWithoutNarrowingOrRecoding() {
+        var registry = new TapCodecsRegistry();
+        var calls = new AtomicInteger();
+        registry.registerToTapValue(DriverText.class, (raw, type) -> {
+            calls.incrementAndGet();
+            return TapNumberValue.ofNumber(new BigDecimal(((DriverText)raw).value()));
+        });
+        var reader = decoder(registry);
+        var left = reader.decode(Map.of("amount", TapNumberValue.ofNumber(9007199254740992L)));
+        var right = reader.decode(Map.of("amount", TapNumberValue.ofNumber(9007199254740993L)));
+        assertThat(ValidationValueComparison.compare(left, right).orElseThrow().path()).containsExactly("amount");
+        var integer = new BigInteger("18446744073709551615");
+        var row = reader.decode(Map.of("id", TapNumberValue.ofNumber(integer),
+                "amount", new DriverText("1.234567890123456789")));
+        assertThat(typed(row.fields().get("id")).value()).isEqualTo(integer);
+        var amount = typed(row.fields().get("amount"));
+        assertThat(amount.value()).isEqualTo(new BigDecimal("1.234567890123456789"));
+        assertThat(amount.conversionOrigin()).isEqualTo("custom");
+        assertThat(calls).hasValue(1);
+        assertUnavailable(() -> reader.decode(Map.of("amount", new TapNumberValue(9007199254740992d))));
+    }
+
     @Test void exactNumbersAndExplicitFloatWidthsNeverUseTruncationOrTextParsing() {
         var reader = decoder(new TapCodecsRegistry());
         var row = reader.decode(Map.of("big", new BigInteger("18446744073709551615"), "decimal", new BigDecimal("1.2300"),
