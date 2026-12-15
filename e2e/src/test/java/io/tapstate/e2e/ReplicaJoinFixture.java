@@ -1280,6 +1280,28 @@ final class ReplicaJoinFixture implements AutoCloseable {
         assertThat(facts.find().into(new ArrayList<>())).containsExactly(fact);
     }
 
+    void verifyMySqlTimestamps(boolean keyed) throws Exception {
+        seed(keyed ? "(7,'C7',0,'Alice')" : "(7,'C7',0,'Alice'),(8,'C7',7,'Bob')");
+        execute(mysql, "ALTER TABLE orders ADD created_at TIMESTAMP(6) NULL");
+        execute(mysql, "UPDATE orders SET created_at='2026-12-15 10:22:33.123456'");
+        relationalTarget = SharedMySql.settings(out);
+        execute(relationalTarget, "CREATE TABLE orders (order_id INT " + (keyed ? "PRIMARY KEY" : "NOT NULL")
+                + ", created_at TIMESTAMP(6) NULL)");
+        prepare("SELECT o.id AS order_id, o.created_at AS created_at FROM o JOIN c ON o.code=c.code",
+                false, keyed ? ", match_fields: [order_id]" : "");
+        launch();
+        start();
+        int copies = keyed ? 1 : 2;
+        compare(-1, java.util.Collections.nCopies(copies,
+                List.of(101, java.sql.Timestamp.valueOf("2026-12-15 10:22:33.123456"))));
+        execute(mysql, "UPDATE orders SET created_at='2026-12-15 10:22:33.123457'");
+        awaitJoinAck(control, cache, "orders", 0);
+        var changed = List.<Object>of(101, java.sql.Timestamp.valueOf("2026-12-15 10:22:33.123457"));
+        compare(-1, 0, java.util.Collections.nCopies(copies, changed));
+        execute(mysql, "DELETE FROM customers WHERE id=7");
+        compare(0, 0, java.util.Collections.nCopies(copies - 1, changed));
+    }
+
     void verifyRelationalTarget() throws Exception {
         seed("(7,'C7',0,'A001'),(8,'C7',7,'a001')");
         relationalTarget = SharedMySql.settings(out);

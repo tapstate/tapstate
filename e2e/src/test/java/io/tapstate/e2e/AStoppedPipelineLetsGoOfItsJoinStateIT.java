@@ -374,6 +374,14 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aSignedJoinConfirmsMySqlTimestampsAtMicrosecondPrecision(boolean keyed) throws Exception {
+        try (var fixture = new ReplicaJoinFixture("mysql_timestamp_" + keyed)) {
+            fixture.verifyMySqlTimestamps(keyed);
+        }
+    }
+
     @Test void aSignedJoinRejectsLossyTimestampsBeforeWriting() throws Exception {
         try (var fixture = new ReplicaJoinFixture("micros")) {
             fixture.verifyTimeLoss();

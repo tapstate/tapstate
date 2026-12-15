@@ -216,6 +216,36 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void aJoinRecognizesAnAlreadyCommittedZonedTimestamp(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var instant = java.time.Instant.parse("2026-12-15T10:22:33.123456Z");
+        var stored = instant.atZone(java.time.ZoneId.of("Asia/Shanghai"));
+        var calls = new java.util.ArrayList<String>();
+        try (var connector = PdkConnector.open("demo", ref, Map.of())) {
+            connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapDateTimeValue.class,
+                    value -> java.sql.Timestamp.from(value.getValue().toInstant()));
+            connector.functions().supportTransactionBeginFunction(ctx -> calls.add("begin"))
+                    .supportTransactionCommitFunction(ctx -> calls.add("commit"))
+                    .supportTransactionRollbackFunction(ctx -> calls.add("rollback"))
+                    .supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
+                        calls.add("lookup");
+                        var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                        response.setResults(List.of(Map.of("id", 101, "created_at", stored)));
+                        consumer.accept(response);
+                    });
+            for (var keys : List.of(List.of("id"), List.<String>of())) {
+                try (var writer = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
+                        List.of("id", "created_at"), keys, () -> {})) {
+                    var peers = org.mockito.Mockito.mock(PdkJoinWriter.Peers.class);
+                    writer.reconcile(Map.of("id", 101, "created_at", instant), 1, peers, () -> {});
+                    org.mockito.Mockito.verifyNoInteractions(peers);
+                }
+            }
+            assertThat(calls).containsExactly("lookup", "lookup");
+        }
+    }
+
+    @Test
     void aLossyJoinTimestampCannotReachTheTarget(@TempDir Path dir) throws Exception {
         var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
         var calls = new java.util.ArrayList<String>();
