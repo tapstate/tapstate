@@ -45,6 +45,8 @@ class ScopedSrsSinkAckFactoryIT {
                 var target = new SourceResource(StorageBinding.defaultSourceId(StorageBinding.Mode.OP),null,"mongodb",Map.of("uri","mongodb://master.invalid/master"),null,null,null,null);
                 var committed = configuration.bindings().commitWithFirstCache(new StorageSetupScope("cluster","installation","setup",1),StorageBinding.Mode.OP,endpoint,target);
                 cache.prepareFirstAuth(committed.firstCreation().orElseThrow()); var business = cache.prepareInitialBusiness(committed.preparation(),() -> {});
+                configuration.bindings().complete(committed.binding().setup());
+                configuration.prepareClusterRecoveryStorage(committed.preparation(), cache, () -> {});
                 var claims = (DeadlineWorkloadClaimStore) cache.workloadClaims(business); var owner = new WorkloadOwner("node","boot");
                 var node = claims.acquire(new WorkloadClaimKey("cluster",WorkloadClaimType.NODE_SESSION,"node"),owner,1,Duration.ofMinutes(2)).claim();
                 var source = new SourceResource("source",null,"fixture",Map.of(),io.tapstate.core.model.SourceMode.CDC,
