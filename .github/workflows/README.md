@@ -10,8 +10,11 @@ trigger policy or test ownership must retain those regressions.
 Pull requests and pushes to `main` run all discovered unit and architecture
 tests plus the integration methods, examples, and classes in
 [`ci-fast-integration.json`](../ci-fast-integration.json). New integration
-tests join full regression automatically. Manual CI and `v*` tags run the
-full reactor. Automatic feature-branch testing runs on pull request creation
+tests join full regression automatically. Release SonarQube dispatches on
+version tags use the same test selection as pushes to `main`. The workflow
+builds coverage at the tagged commit and checks the quality gate for that
+version. Ordinary manual CI runs the full reactor, including on tags.
+Automatic feature-branch testing runs on pull request creation
 and updates.
 This avoids a second suite both when a pull request already exists and when it
 is opened after a branch push. Before opening a pull request, explicitly run

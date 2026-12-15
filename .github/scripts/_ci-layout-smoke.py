@@ -213,15 +213,24 @@ with tempfile.TemporaryDirectory(prefix='ci-layout-controls-') as temporary:
         'if [[ "$1" == "matrix" ]]; then printf \'%s\\n\' \'' + expected + '\'; exit 0; fi\n'
         '[[ "$1" == "plan" ]]\n'
         'printf "%s\\n" "$@" > "$RUNNER_TEMP/plan-args"\n')
-    for event, ref, expected_fast in (('pull_request', 'refs/pull/1/merge', True),
-                                     ('push', 'refs/heads/main', True),
-                                     ('push', 'refs/tags/v1.0.0', False),
-                                     ('workflow_dispatch', 'refs/heads/main', False)):
+    for event, ref, release_sonar, expected_fast in (
+        ('pull_request', 'refs/pull/1/merge', '', True),
+        ('push', 'refs/heads/main', '', True),
+        ('push', 'refs/heads/maintenance/1.0', '', True),
+        ('push', 'refs/tags/v1.0.0', '', False),
+        ('workflow_dispatch', 'refs/heads/main', 'false', False),
+        ('workflow_dispatch', 'refs/heads/main', 'true', False),
+        ('workflow_dispatch', 'refs/tags/v1.0.0', 'false', False),
+        ('workflow_dispatch', 'refs/tags/v1.0.0', 'true', True),
+    ):
         result = subprocess.run(['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', command], cwd=root,
             env={**os.environ, 'RUNNER_TEMP': str(root), 'GITHUB_OUTPUT': str(output),
-                 'GITHUB_EVENT_NAME': event, 'GITHUB_REF': ref}, capture_output=True, text=True)
+                 'GITHUB_EVENT_NAME': event, 'GITHUB_REF': ref, 'RELEASE_SONAR': release_sonar},
+            capture_output=True, text=True)
         check(result.returncode == 0 and ('--fast' in (root / 'plan-args').read_text().splitlines()) == expected_fast,
-              'the workflow selects the proper suite for ' + event + ' ' + ref)
+              f'the workflow selects the proper suite for {event} {ref} release-sonar={release_sonar}')
+    check('          RELEASE_SONAR: ${{ inputs.release-sonar }}' in step.splitlines(),
+          'the planner receives the release analysis input')
     output.write_text('prior=unchanged\n')
     result = subprocess.run(['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', command], cwd=root,
         env={**os.environ, 'RUNNER_TEMP': str(root), 'GITHUB_OUTPUT': str(output),
