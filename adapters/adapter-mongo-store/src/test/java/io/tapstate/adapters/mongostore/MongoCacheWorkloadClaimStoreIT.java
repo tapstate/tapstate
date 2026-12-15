@@ -1526,7 +1526,7 @@ class MongoCacheWorkloadClaimStoreIT {
             var failed = claims.recordExecutionFailure(run, false).orElseThrow();
             assertThat(claims.release(failed)).isTrue();
             var next = nextScope();
-            replacePreparedScope(f, next);
+            replacePreparedScope(f, next, true);
             var taken = claims.acquirePipeline(next, OWNER, 1, TTL).claim();
             assertThat(taken.claimGeneration()).isEqualTo(run.claimGeneration() + 1);
             assertThat(taken.executionGeneration()).isEqualTo(run.executionGeneration());
@@ -1628,7 +1628,7 @@ class MongoCacheWorkloadClaimStoreIT {
             var run = claims.advanceExecution(claims.acquirePipeline(PIPELINE, OWNER, 1, TTL).claim(), 1, Set.of("node-a")).orElseThrow();
             assertThat(claims.release(run)).isTrue();
             var next = nextScope();
-            replacePreparedScope(f, next);
+            replacePreparedScope(f, next, true);
             claims.acquirePipeline(next, OWNER, 1, TTL);
             SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()).updateOne(new Document(), new Document("$set",
                     new Document("claimGeneration", run.claimGeneration()).append("executionGeneration", run.executionGeneration())));
@@ -1773,6 +1773,10 @@ class MongoCacheWorkloadClaimStoreIT {
 
     private static PipelineIntentScope nextScope() { return new PipelineIntentScope("cluster-a", 1, "incarnation-a", "orders", 2); }
     private static void replacePreparedScope(Fixture f, PipelineIntentScope next) {
+        replacePreparedScope(f, next, false);
+    }
+
+    private static void replacePreparedScope(Fixture f, PipelineIntentScope next, boolean prepareHistory) {
         String preparationId = UUID.randomUUID().toString();
         try (var session = f.admin().startSession()) {
             session.withTransaction(() -> {
@@ -1782,6 +1786,7 @@ class MongoCacheWorkloadClaimStoreIT {
                                 MongoCachePipelinePreparations.marker(preparationId, io.tapstate.spi.store.PipelineCachePreparations.Phase.PREPARED))
                                 .append("contextExecutionGeneration", 0L).append("executionClaimGeneration", 0L).append("executionNodeIds", List.of())
                                 .append("failureClaimGeneration", 0L).append("failureAfterMemberLoss", false)));
+                if (prepareHistory) new MongoCacheClusterHistory(f.database()).seedPipeline(session, next, preparationId);
                 return null;
             });
         }
