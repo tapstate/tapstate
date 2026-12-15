@@ -374,6 +374,18 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
+    @Test void aSignedJoinRejectsLossyTimestampsBeforeWriting() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("micros")) {
+            fixture.verifyTimeLoss();
+        }
+    }
+
+    @Test void aSignedJoinConfirmsNonFiniteDoubles() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("special")) {
+            fixture.verifySpecialDoubles();
+        }
+    }
+
     @Test void aCountedJoinIgnoresUnprojectedBinarySamples() throws Exception {
         try (var fixture = new ReplicaJoinFixture("counted_binary")) {
             fixture.verifyCountedBinary();

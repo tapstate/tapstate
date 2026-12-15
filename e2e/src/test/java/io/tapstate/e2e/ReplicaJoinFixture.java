@@ -1015,6 +1015,46 @@ final class ReplicaJoinFixture implements AutoCloseable {
         assertThat(orders.find(new Document("amount", 91)).first()).isEqualTo(replacement);
     }
 
+    void verifyTimeLoss() throws Exception {
+        seed("(7,'C7',0,'Alice')");
+        execute(mysql, "ALTER TABLE orders ADD created_at TIMESTAMP(6) NULL");
+        execute(mysql, "UPDATE orders SET created_at='2026-12-15 10:22:33.123456'");
+        prepare("SELECT o.id AS order_id, o.created_at AS created_at FROM o JOIN c ON o.code=c.code",
+                false, ", match_fields: [order_id]");
+        launch();
+        requestStart();
+        Await.until("the Join target to refuse a lossy timestamp", WAIT,
+                () -> control.failureCode(PIPELINE).isPresent(), () -> "state=" + control.state(PIPELINE) + " head=" + head());
+        var failure = control.failure(PIPELINE).orElseThrow();
+        assertThat(failure.code()).isEqualTo("TS0440008");
+        assertThat(failure.params().get("cause").toString()).contains("TS0060003", "loses timestamp precision");
+        assertThat(orders.countDocuments()).isZero();
+        assertThat(head()).containsEntry("prefix", 0L).containsEntry("complete", false);
+        assertThat(ack("orders")).isEqualTo(-1);
+    }
+
+    void verifySpecialDoubles() throws Exception {
+        var source = out + "_input";
+        var input = reader.getDatabase(source);
+        var facts = input.getCollection("orders");
+        var fact = new Document("_id", 101).append("id", 101).append("code", "C7")
+                .append("hub", 7).append("amount", 45).append("reading", 42.5);
+        facts.insertOne(fact);
+        input.getCollection("customers").insertOne(new Document("_id", 7).append("code", "C7"));
+        prepareMongo(source, "SELECT o.id AS order_id, o.reading AS reading FROM o JOIN c ON o.code=c.code",
+                ", match_fields: [order_id]");
+        start();
+        assertThat(orders.find().first().getDouble("reading")).isEqualTo(42.5);
+        int seq = 0;
+        for (double reading : new double[] {Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, 42.5}) {
+            assertThat(facts.updateOne(new Document("_id", 101),
+                    new Document("$set", new Document("reading", reading))).getModifiedCount()).isOne();
+            awaitJoinAck(control, cache, "orders", seq++);
+            assertThat(orders.find().map(row -> row.getDouble("reading")).into(new ArrayList<>()))
+                    .containsExactly(reading);
+        }
+    }
+
     void verifyTimestamps(boolean keyed) throws Exception {
         String source = out + "_input";
         var input = reader.getDatabase(source);

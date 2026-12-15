@@ -98,6 +98,18 @@ class JoinReplicaMatchesTest {
         assertThat(matches.peerImage(Map.of("id", fraction))).containsEntry("id", fraction);
     }
 
+    @Test void targetPeersRetainNonFiniteDoubles() {
+        var fields = new ArrayList<>(COLUMNS);
+        fields.add(new SourceColumn("reading", TapstateType.DOUBLE, true));
+        var plan = SqlFrontEnd.derive("SELECT o.reading FROM orders o JOIN customers c ON o.code=c.code",
+                List.of(new SourceTable("orders", fields), new SourceTable("customers", COLUMNS)));
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        for (double value : new double[] {42.5, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            assertThat(matches.peerImage(Map.of("reading", value))).containsEntry("reading", value);
+        }
+    }
+
     @Test void equalResultsAcrossPagesUseOneCountButStillCheckEveryConfiguredKey() {
         var plan = SqlFrontEnd.derive("SELECT o.id FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),

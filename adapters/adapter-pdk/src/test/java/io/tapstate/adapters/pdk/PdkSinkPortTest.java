@@ -216,6 +216,42 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void aLossyJoinTimestampCannotReachTheTarget(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var calls = new java.util.ArrayList<String>();
+        try (var connector = PdkConnector.open("demo", ref, Map.of())) {
+            connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapDateTimeValue.class,
+                    value -> java.util.Date.from(value.getValue().toInstant()));
+            connector.functions().supportTransactionBeginFunction(ctx -> calls.add("begin"))
+                    .supportTransactionCommitFunction(ctx -> calls.add("commit"))
+                    .supportTransactionRollbackFunction(ctx -> calls.add("rollback"))
+                    .supportWriteRecord((ctx, events, table, result) -> {
+                        calls.add("write");
+                        result.accept(new WriteListResult<>(1L, 0L, 0L));
+                    })
+                    .supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
+                        calls.add("lookup");
+                        var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                        response.setResults(List.of());
+                        consumer.accept(response);
+                    });
+            var row = Map.<String, Object>of("id", 1, "created_at", java.time.Instant.parse("2026-12-15T10:22:33.123456Z"));
+            for (var keys : List.of(List.of("id"), List.<String>of())) {
+                try (var writer = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
+                        List.of("id", "created_at"), keys, () -> {})) {
+                    var peers = org.mockito.Mockito.mock(PdkJoinWriter.Peers.class);
+                    assertThatThrownBy(() -> writer.reconcile(row, 1, peers, () -> {}))
+                            .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                                assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                                assertThat(failure.args()).containsEntry("detail", "Join target loses timestamp precision for created_at");
+                            });
+                    assertThat(calls).isEmpty();
+                }
+            }
+        }
+    }
+
+    @Test
     void aCountedJoinRefusesALossyNestedPeerBeforeBeginningTheTransaction(@TempDir Path dir) throws Exception {
         var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
         var calls = new java.util.ArrayList<String>();

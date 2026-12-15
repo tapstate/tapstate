@@ -127,6 +127,12 @@ Directly projected source columns retain their declared types. Computed columns 
 is not supplied to the target model rely on connector inference; verify the resulting target
 schema for your connector before deployment.
 
+When a signed current-result target encodes a timestamp as a date with lower
+precision, Join refuses the affected write before the transaction and keeps the
+checkpoint. For example, MongoDB can store `10:22:33.123` exactly, but a value of
+`10:22:33.123456` triggers `TS0060003`. Use a destination that preserves the
+required precision.
+
 ## Prepare and upgrade a current-result target
 
 1. Stop the old writers, revoke their access, close their sessions and check that

@@ -169,9 +169,8 @@ public final class PdkJoinWriter implements AutoCloseable {
                             continue;
                         }
                     }
-                    if (expected instanceof Instant && value instanceof java.util.Date date
-                            && (date.getClass() == java.util.Date.class || date instanceof java.sql.Timestamp)) {
-                        value = date.toInstant();
+                    if (expected instanceof Instant) {
+                        value = timestampValue(value);
                     } else if (value != null && (expected instanceof Bytes
                             || expected instanceof Map<?, ?> || expected instanceof List<?>)) {
                         var decoded = TapEventCodec.row(Map.of(field, value), connector.conversions(), PdkRowSchema.EMPTY);
@@ -272,12 +271,36 @@ public final class PdkJoinWriter implements AutoCloseable {
         var values = withBinaryCarriers(row);
         values.replaceAll((field, value) -> value instanceof Instant instant
                 ? new TapDateTimeValue(new DateTime(instant)) : value);
-        return TapEventCodec.mutable(values, connector.conversions(), table.getNameFieldMap());
+        var encoded = TapEventCodec.mutable(values, connector.conversions(), table.getNameFieldMap());
+        // Check the actual destination codec before even looking up the affected group.
+        row.forEach((field, value) -> {
+            if (value instanceof Instant expected && timestampValue(encoded.get(field)) instanceof Instant actual
+                    && !expected.equals(actual)) {
+                throw refused("Join target loses timestamp precision for " + field);
+            }
+        });
+        return encoded;
+    }
+
+    private static Object timestampValue(Object value) {
+        if (value instanceof java.util.Date date
+                && (date.getClass() == java.util.Date.class || date instanceof java.sql.Timestamp))
+            return date.toInstant();
+        return value;
+    }
+
+    private static boolean nonFinite(Number number) {
+        return number instanceof Double d && !Double.isFinite(d) || number instanceof Float f && !Float.isFinite(f);
     }
 
     private static boolean same(Object left, Object right) {
-        if (left instanceof Number && right instanceof Number)
-            return new BigDecimal(left.toString()).compareTo(new BigDecimal(right.toString())) == 0;
+        if (left instanceof Number a && right instanceof Number b) {
+            boolean specialA = nonFinite(a);
+            boolean specialB = nonFinite(b);
+            if (specialA || specialB)
+                return specialA && specialB && Double.compare(a.doubleValue(), b.doubleValue()) == 0;
+            return new BigDecimal(a.toString()).compareTo(new BigDecimal(b.toString())) == 0;
+        }
         return Objects.deepEquals(left, right);
     }
 

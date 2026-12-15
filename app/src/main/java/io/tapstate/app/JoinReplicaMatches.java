@@ -230,6 +230,7 @@ final class JoinReplicaMatches {
         for (var field : plan.outputFields()) {
             if (stored.get(field.name()) instanceof Number original
                     && Expressions.coerce(original, field.type()) instanceof Number converted
+                    && !original.equals(converted)
                     && new BigDecimal(original.toString()).compareTo(new BigDecimal(converted.toString())) == 0) {
                 image.put(field.name(), converted);
             }
