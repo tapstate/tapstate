@@ -2,6 +2,7 @@ package io.tapstate.hostedmcp;
 
 import io.tapstate.control.core.ControlError;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.spi.store.PipelineDraft;
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -25,6 +26,7 @@ final class HostedMcpDraftJson {
     private static final String DESCRIPTION = "description";
     private static final String GRAPH = "graph";
     private static final String WIZARD = "wizard";
+    private static final String SETTINGS = "settings";
     private static final String BASE_ARTIFACT_HASH = "baseArtifactHash";
     private static final String VIEWPORT = "viewport";
     private static final String RELATED = "related";
@@ -33,9 +35,9 @@ final class HostedMcpDraftJson {
     private static final String OR_ON = "orOn";
     private static final Pattern EMPTY_MARKER = Pattern.compile("[\\p{Zs}\\u0009-\\u000D\\u2028\\u2029\\uFEFF]*");
     private static final Set<String> CREATE_KEYS = Set.of(
-            PIPELINE_ID, SCHEMA_VERSION, MODE, NAME, DESCRIPTION, GRAPH, WIZARD, BASE_ARTIFACT_HASH);
+            PIPELINE_ID, SCHEMA_VERSION, MODE, NAME, DESCRIPTION, GRAPH, WIZARD, SETTINGS, BASE_ARTIFACT_HASH);
     private static final Set<String> REPLACE_KEYS = Set.of(
-            PIPELINE_ID, "expectedRevision", SCHEMA_VERSION, MODE, NAME, DESCRIPTION, GRAPH, WIZARD,
+            PIPELINE_ID, "expectedRevision", SCHEMA_VERSION, MODE, NAME, DESCRIPTION, GRAPH, WIZARD, SETTINGS,
             BASE_ARTIFACT_HASH);
 
     private HostedMcpDraftJson() {
@@ -79,6 +81,10 @@ final class HostedMcpDraftJson {
             if (baseHashValue != null && !(baseHashValue instanceof String)) {
                 throw new IllegalArgumentException("baseArtifactHash must be a string or null");
             }
+            PipelineDraft.Settings settingsModel = readSettings(body.get(SETTINGS));
+            if (settingsModel == null && wizardModel != null && wizardModel.readMode() != null) {
+                settingsModel = new PipelineDraft.Settings(wizardModel.readMode(), null, Map.of());
+            }
             return new PipelineDraft(
                     id,
                     schemaVersion,
@@ -93,7 +99,8 @@ final class HostedMcpDraftJson {
                     null,
                     Instant.EPOCH,
                     Instant.EPOCH,
-                    requireActor(updatedBy));
+                    requireActor(updatedBy),
+                    settingsModel);
         } catch (TapstateException failure) {
             throw failure;
         } catch (RuntimeException invalid) {
@@ -112,12 +119,66 @@ final class HostedMcpDraftJson {
         result.put(GRAPH, draft.graph() == null ? null : json.convertValue(draft.graph(), Map.class));
         result.put(WIZARD, draft.wizard() == null ? null
                 : normalizeWizardForWire(json.convertValue(draft.wizard(), Map.class)));
+        PipelineDraft.Settings effective = draft.effectiveSettings();
+        if (effective != null) {
+            result.put(SETTINGS, writeSettings(effective));
+        }
         result.put(BASE_ARTIFACT_HASH, draft.baseArtifactHash());
         result.put("publishedDraftRevision", draft.publishedDraftRevision());
         result.put("publishedArtifactHash", draft.publishedArtifactHash());
         result.put("createdAt", draft.createdAt().toString());
         result.put("updatedAt", draft.updatedAt().toString());
         result.put("updatedBy", draft.updatedBy());
+        return result;
+    }
+
+    private static PipelineDraft.Settings readSettings(Object raw) {
+        if (raw == null) return null;
+        Map<String, Object> map = requireObject(raw, SETTINGS);
+        rejectUnknownKeys(map, Set.of("readMode", "startFrom", "sourceStartFrom"));
+        ReadMode readMode = null;
+        Object rawReadMode = map.get("readMode");
+        if (rawReadMode != null) {
+            if (!(rawReadMode instanceof String value)) {
+                throw new IllegalArgumentException("settings.readMode must be a string");
+            }
+            for (ReadMode candidate : ReadMode.values()) {
+                if (candidate.yaml().equals(value)) {
+                    readMode = candidate;
+                    break;
+                }
+            }
+            if (readMode == null) {
+                throw new IllegalArgumentException("unsupported settings.readMode: " + value);
+            }
+        }
+        String startFrom = textOrNull(map.get("startFrom"));
+        Map<String, String> sourceStartFrom = new LinkedHashMap<>();
+        Object rawSources = map.get("sourceStartFrom");
+        if (rawSources != null) {
+            Map<String, Object> sources = requireObject(rawSources, "settings.sourceStartFrom");
+            sources.forEach((binding, value) -> {
+                if (binding == null || binding.isBlank()) {
+                    throw new IllegalArgumentException("settings.sourceStartFrom keys must be non-blank strings");
+                }
+                if (value != null && !(value instanceof String)) {
+                    throw new IllegalArgumentException("settings.sourceStartFrom values must be strings");
+                }
+                if (value instanceof String text && !text.isBlank()) {
+                    sourceStartFrom.put(binding, text);
+                }
+            });
+        }
+        return PipelineDraft.Settings.normalize(new PipelineDraft.Settings(readMode, startFrom, sourceStartFrom));
+    }
+
+    private static Map<String, Object> writeSettings(PipelineDraft.Settings settings) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        if (settings.readMode() != null) result.put("readMode", settings.readMode().yaml());
+        if (settings.startFrom() != null) result.put("startFrom", settings.startFrom());
+        if (!settings.sourceStartFrom().isEmpty()) {
+            result.put("sourceStartFrom", new LinkedHashMap<>(settings.sourceStartFrom()));
+        }
         return result;
     }
 
