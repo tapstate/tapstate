@@ -1090,6 +1090,20 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     /** Checks captured producer evidence before a definition is written; target constraints belong to start. */
+    boolean writesJoinOutput(PipelineResource pipeline, io.tapstate.control.core.SchemaDerivation.PublishedInputs capture) {
+        if (!signedJoin(pipeline)) return false;
+        var serve = (ServeBlock.Inline) pipeline.serve();
+        var step = pipeline.transforms().getFirst();
+        if (!(serve.from() instanceof FromClause.Flow flow) || !flow.refs().equals(List.of(FromRef.literal(step.id())))
+                || serve.sync().stream().anyMatch(sync -> onFullLoad(sync.onFullLoad()) == OnFullLoad.CLEAR)) return false;
+        // Reuse the publication's discovery. Compilation requires the driving key. Dimensions
+        // are read through SRS, whose admission still requires their actual saved row keys.
+        var inputs = new DraftModelInputs(capturedDefinitions(capture),
+                id -> capture.models().getOrDefault(id, Optional.empty()));
+        var compiled = forDraftModels(inputs).previewCompiledJoins(pipeline).get(step.id());
+        return compiled != null && !compiled.factKeyColumns().isEmpty();
+    }
+
     void validateMatchFields(PipelineResource pipeline, io.tapstate.control.core.SchemaDerivation.PublishedInputs capture) {
         var definitions = capturedDefinitions(capture);
         validateMatchFields(pipeline, definitions, new DraftModelInputs(definitions,

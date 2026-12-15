@@ -71,6 +71,10 @@ public interface SchemaDerivation {
         return false;
     }
 
+    default boolean writesJoinOutput(PipelineResource pipeline, PublishedInputs inputs) {
+        return false;
+    }
+
     default void validateMatchFields(PipelineResource pipeline, PublishedInputs inputs) {
         throw new TapstateException(ControlError.MALFORMED_REQUEST,
                 Map.of("reason", "target match-field verification unavailable for " + pipeline.id()), null);
