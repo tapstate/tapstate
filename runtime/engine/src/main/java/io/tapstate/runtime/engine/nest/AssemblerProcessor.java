@@ -1,6 +1,10 @@
 package io.tapstate.runtime.engine.nest;
 
 import io.tapstate.runtime.engine.StageTimer;
+import io.tapstate.runtime.engine.NodeFlowObservation;
+import com.hazelcast.internal.metrics.DynamicMetricsProvider;
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
 import com.hazelcast.jet.datamodel.Tuple2;
 import com.hazelcast.jet.core.AbstractProcessor;
 import com.hazelcast.jet.core.Inbox;
@@ -52,7 +56,15 @@ import java.util.function.Function;
  * nothing later removes. A root that is deleted is the one thing that still goes out, because the sink
  * has a document to remove; it carries the key and nothing else, and is not an assembled document.
  */
-public final class AssemblerProcessor extends AbstractProcessor implements Staged {
+public final class AssemblerProcessor extends AbstractProcessor implements Staged, DynamicMetricsProvider {
+    private String logicalNode;
+    private final java.util.concurrent.atomic.AtomicReference<NodeFlowObservation> observation =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+    AssemblerProcessor withLogicalNode(String node) {
+        logicalNode = vertex.pathId().isEmpty() ? node : null;
+        return this;
+    }
 
     @Override
     public Stage stage() {
@@ -642,17 +654,71 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         this.failures = NestFailureRecording.of(context);
         this.timer = StageTimer.of(stage(), context);
         this.logger = context.logger();
+        observation.set(NodeFlowObservation.forNest(context, logicalNode));
+        for (var stage : outputStages) stage.init(context);
+    }
+
+    @Override
+    public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
+        NodeFlowObservation measured = observation.get();
+        if (measured != null) measured.collect(descriptor, context);
+        for (var stage : outputStages) stage.collect(descriptor, context);
     }
 
     private NestOutputHistory initialOutputs;
-    private final List<TransformPort> outputStages = new ArrayList<>();
+    private final List<MeasuredOutputStage> outputStages = new ArrayList<>();
+    private long outputStageNanos;
 
     AssemblerProcessor withOutputStages(List<NestBinding.OutputStage> stages) {
-        for (var stage : stages) outputStages.add(stage.factory().get());
+        for (var stage : stages) outputStages.add(new MeasuredOutputStage(stage.node(), stage.factory().get()));
         return this;
     }
 
+    private final class MeasuredOutputStage implements TransformPort {
+        private final String node;
+        private final TransformPort port;
+        private final java.util.concurrent.atomic.AtomicReference<NodeFlowObservation> observation =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+        MeasuredOutputStage(String node, TransformPort port) {
+            this.node = node;
+            this.port = port;
+        }
+
+        void init(Processor.Context context) {
+            observation.set(NodeFlowObservation.forTransform(context, node));
+        }
+
+        @Override
+        public List<Envelope> transform(Envelope row) {
+            var measured = observation.get();
+            if (measured == null || row.op() == Op.DDL) return port.transform(row);
+            long started = System.nanoTime();
+            List<Envelope> result = null;
+            try {
+                result = port.transform(row);
+                return result;
+            } finally {
+                long finished = System.nanoTime();
+                outputStageNanos += finished - started;
+                measured.recordTransform(started, finished, result != null, result == null ? 0 : result.size());
+            }
+        }
+
+        void collect(MetricDescriptor descriptor, MetricsCollectionContext context) {
+            var measured = observation.get();
+            if (measured != null) measured.collect(descriptor, context);
+        }
+
+        @Override
+        public void close() {
+            if (observation.get() != null) observation.get().stop();
+            port.close();
+        }
+    }
+
     @Override public void close() {
+        if (observation.get() != null) observation.get().stop();
         outputStages.forEach(TransformPort::close);
     }
 
@@ -1946,6 +2012,28 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private void settle(Map<Object, Touched> touched, boolean allowMissingReferences, boolean allowMissingObjects,
             Map<String, Map<Object, Map<String, Object>>> snapshots, boolean batchLeaf, RootWrites writes) {
+        if (observation.get() == null || touched.isEmpty()) {
+            settleRoots(touched, allowMissingReferences, allowMissingObjects, snapshots, batchLeaf, writes);
+            return;
+        }
+        long started = System.nanoTime();
+        long priorOutputStages = outputStageNanos;
+        boolean settled = false;
+        try {
+            settleRoots(touched, allowMissingReferences, allowMissingObjects, snapshots, batchLeaf, writes);
+            settled = true;
+        } finally {
+            recordAssembly(started, priorOutputStages, settled);
+        }
+    }
+
+    private void recordAssembly(long started, long priorOutputStages, boolean succeeded) {
+        // Fused transforms publish their own durations, so exclude their work from the assembly time.
+        observation.get().recordWork(System.nanoTime() - started - (outputStageNanos - priorOutputStages), succeeded, 0);
+    }
+
+    private void settleRoots(Map<Object, Touched> touched, boolean allowMissingReferences, boolean allowMissingObjects,
+            Map<String, Map<Object, Map<String, Object>>> snapshots, boolean batchLeaf, RootWrites writes) {
         Map<String, Map<Object, Map<String, Object>>> resolved = snapshots == null
                 ? resolveReferences(touched) : snapshots;
         touched.forEach((key, document) -> {
@@ -2311,20 +2399,33 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         boolean letGo = false;
         RootWrites writes = new RootWrites(false, onlyWhatHasRunOut);
         Iterator<Map.Entry<Object, Window>> open = windows.entrySet().iterator();
-        while (open.hasNext()) {
-            Map.Entry<Object, Window> entry = open.next();
-            Window window = entry.getValue();
-            if (!onlyWhatHasRunOut || now - window.openedAt >= sending.windowMillis()) {
-                if (window.unsent == null) {
-                    open.remove();
-                } else if (!isOwedAHandOver(entry.getKey()) && !waiting.contains(entry.getKey())) {
-                    // Neither an owed subtree nor a known missing reference is released on a clock.
-                    // Skipping known waits before reading also prevents repeated cold misses on idle turns.
-                    letGo = sendWindow(entry, open, now, allowMissingObjects, writes) || letGo;
+        boolean measured = false;
+        long started = 0;
+        long priorOutputStages = outputStageNanos;
+        boolean succeeded = false;
+        try {
+            while (open.hasNext()) {
+                Map.Entry<Object, Window> entry = open.next();
+                Window window = entry.getValue();
+                if (!onlyWhatHasRunOut || now - window.openedAt >= sending.windowMillis()) {
+                    if (window.unsent == null) {
+                        open.remove();
+                    } else if (!isOwedAHandOver(entry.getKey()) && !waiting.contains(entry.getKey())) {
+                        // Neither an owed subtree nor a known missing reference is released on a clock.
+                        // Skipping known waits before reading also prevents repeated cold misses on idle turns.
+                        if (!measured && observation.get() != null) {
+                            started = System.nanoTime();
+                            measured = true;
+                        }
+                        letGo = sendWindow(entry, open, now, allowMissingObjects, writes) || letGo;
+                    }
                 }
             }
+            writes.flush();
+            succeeded = true;
+        } finally {
+            if (measured) recordAssembly(started, priorOutputStages, succeeded);
         }
-        writes.flush();
         if (!flush()) return false;
         // A bound follows the actual output; queued documents must never be overtaken.
         return !letGo || bounds == null || bounds.release(this::tryEmit);
@@ -2598,7 +2699,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         long rendered = 0;
         while (!outgoing.isEmpty()) {
             Object next = outgoing.peek();
-            if (!tryEmit(next)) break;
+            boolean accepted = tryEmit(next);
+            if (observation.get() != null && next instanceof Envelope row) observation.get().offered(row, accepted);
+            if (!accepted) break;
             if (vertex.pathId().isEmpty() && next instanceof Envelope document && document.op() == io.tapstate.core.event.Op.INSERT) {
                 rendered++;
             }

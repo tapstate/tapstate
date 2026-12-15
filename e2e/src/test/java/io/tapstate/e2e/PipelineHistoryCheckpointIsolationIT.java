@@ -72,11 +72,16 @@ class PipelineHistoryCheckpointIsolationIT {
             var history = SystemCollections.CACHE_PIPELINE_RATE_HISTORY.on(cache);
             var filter = new Document("pipelineId", PIPELINE);
             var landed = configClient.getDatabase(masterDb).getCollection("order_history_view");
-            Await.until("a landed order and the first history sample", Duration.ofSeconds(70),
-                    () -> landed.countDocuments() == 1 && history.countDocuments(filter) > 0, () -> control.logs(PIPELINE));
+            // Rate history and the current observation are published independently.
+            var initial = new java.util.concurrent.atomic.AtomicReference<Instant>();
+            Await.until("a landed order, history sample and initial observation", Duration.ofSeconds(70), () -> {
+                if (landed.countDocuments() != 1 || history.countDocuments(filter) == 0) return false;
+                control.observedAt(PIPELINE).ifPresent(initial::set);
+                return initial.get() != null;
+            }, () -> "initial observation=" + initial.get() + ", logs=" + control.logs(PIPELINE));
+            Instant initialObservation = initial.get();
 
             var checkpoints = SystemCollections.CACHE_PIPELINE_STATE.on(cache);
-            var initialObservation = control.observedAt(PIPELINE).orElseThrow();
             try (var holder = cacheClient.startSession()) {
                 Await.until("an independent transaction to acquire the checkpoint write lock", Duration.ofSeconds(6), () -> {
                     holder.startTransaction();
