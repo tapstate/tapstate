@@ -1,6 +1,15 @@
 {
   "schemaVersion": 1,
   "recoveryProfiles": {
+    "cache-pipeline-node-metrics-v1": {
+      "goal": "Retain node observations and the logical graph of each observed execution across process restart in the same admitted CACHE. Loss of the CACHE or of unsealed observations results in visible gaps.",
+      "entry": "Prepare both optional collections in the controlled CACHE DDL transaction under the active cluster fence. Read retained graphs and sealed minutes within the original Pipeline scope. Resume collection from the live Job identity and original execution graph. Expose missing observations without reconstructing old samples or changing checkpoint state.",
+      "prerequisites": [
+        "The original cluster, binding, CACHE incarnation, Pipeline and state generation are admitted. The writer proves its current claim in the same CACHE transaction as the write.",
+        "The graph and minute documents contain only logical node and execution evidence. No configuration values, row data, credentials, business stream names or event identifiers are copied.",
+        "Activate only after structure verification. A deployment missing this optional facet keeps existing lifecycle and rate history functional. Earlier binaries continue to use their existing collections."
+      ]
+    },
     "cluster-recovery-preparation": {
       "goal": "Preserve the original business and Pipeline scope and refuse missing required recovery facts after preparation.",
       "entry": "Initial business preparation, original Pipeline preparation, or the controlled stopped upgrade of a verified CACHE business version 1 or 2. A separately confirmed Cluster history reset creates the new roots only with the authorized new scope.",
@@ -1476,6 +1485,10 @@
     }
   },
   "consistencyProfiles": {
+    "cache-pipeline-node-metrics-v1": {
+      "atomicDomain": "CACHE",
+      "fencing": "Verify the active CACHE and original Pipeline claim before committing each bounded telemetry batch. A graph and its first related minute facts are readable from one committed state. Bind immutable graph identity and minute keys to the actual execution attempt. Identical repeats are idempotent and cannot advance the observation or replace a different payload. TTL and retention reads use absolute UTC time. Metrics publication and failure are outside checkpoint, terminal publication and release barriers."
+    },
     "cluster-recovery-preparation": {
       "atomicDomain": "CACHE",
       "fencing": "The original CACHE client and session own the marker, roots and receipts. CONFIG checks are separate. Upgrade steps compare the original operation, CACHE scope and step before writing. Each batch writes at most 100 Pipeline pairs and its cursor in one CACHE transaction. First Pipeline state creation and explicit generation replacement seed both Pipeline roots in the transaction that establishes their original preparation. Every reset clear and seal writes the original CACHE identity in the same transaction as its protected CACHE changes. Late steps cannot match the replacement scope."
@@ -1806,6 +1819,57 @@
     }
   },
   "resources": [
+    {
+      "id": "mongo.cache.pipeline_node_minutes",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore"
+      ],
+      "recovery": "cache-pipeline-node-metrics-v1",
+      "consistency": "cache-pipeline-node-metrics-v1",
+      "physicalNames": [
+        "pipeline_node_minutes"
+      ],
+      "responsibility": "Sealed minutes of independently observed logical node work, with execution and collector provenance and explicit measurement units.",
+      "growth": "Retain 15 days, at most 21,600 minute positions per continuously observed logical node and collector. Use one bounded record per execution, minute, node and collector with closed metric dimensions. Reads constrain Pipeline scope, execution, node and window before keyset pagination.",
+      "evidence": [
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/NodeMinuteTimerTest.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheRateHistoryStoreIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.pipeline_execution_graphs",
+      "resourceVersion": 1,
+      "proposalVersion": 2,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoCacheNodeMetricsStore"
+      ],
+      "recovery": "cache-pipeline-node-metrics-v1",
+      "consistency": "cache-pipeline-node-metrics-v1",
+      "physicalNames": [
+        "pipeline_execution_graphs"
+      ],
+      "responsibility": "A bounded logical graph and its covered lifetime for one concrete execution attempt, with optional expected collector counts fixed by its admitted topology. Older graphs without this evidence remain readable with uncertain collector coverage.",
+      "growth": "One graph per retained execution attempt. Graph structure is bounded by its admitted logical nodes and edges, with at most one expected collector count per logical node. Expiration follows the newest retained observation from that execution so the graph remains available while its minutes are retained.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/SystemCollectionsReconciliationIT.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/TransformDagRunTest.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheRateHistoryStoreIT.java"
+      ]
+    },
   {
     "id": "mongo.cache.pipeline_run_progress",
     "resourceVersion": 1,
