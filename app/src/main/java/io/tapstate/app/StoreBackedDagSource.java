@@ -823,7 +823,7 @@ final class StoreBackedDagSource implements DagSource {
             List<FieldSchema> fields = table.fields().stream()
                     .map(field -> new FieldSchema(field.name(), field.dataType())).toList();
             var capture = vertex.resolution().config();
-            selected.add(new PreviewSourceTable(entry.getKey(), source.id(), source.connector(),
+            selected.add(new PreviewSourceTable(entry.getKey(), vertex.sourceId(), source.id(), source.connector(),
                     capture.settings(), new TableSchema(table.name(), fields), table, capture.nodeConfig()));
         }
         return List.copyOf(selected);
@@ -5694,21 +5694,18 @@ final class StoreBackedDagSource implements DagSource {
     record CdcStartInput(CdcUnwindRequirements.Subject requirement, String table, SourceCaptureResolution selection,
             SourceResource source) {}
 
+    private record CdcStartContext(PipelineResource expanded, List<Step> transforms,
+            Function<FromRef, List<String>> producers, Map<String, SourceVertex> vertices, Set<String> steps,
+            List<CdcUnwindRequirements.Subject> requirements) {}
+
     List<CdcStartInput> cdcStartInputs(PipelineResource definition, ArtifactStore captured,
             Function<SourceResource, SourceModel> models, PipelineIntentScope scope) {
         var expanded = PipelineInlining.inline(definition, captured);
         var transforms = expanded.transforms() == null ? List.<Step>of() : expanded.transforms();
         var serve = expanded.serve() instanceof ServeBlock.Inline inlineServe ? inlineServe : null;
         boolean explicitMatch = serve != null && serve.sync() != null && serve.sync().stream().anyMatch(SyncElement::hasMatchFields);
-        boolean keyedSync = serve != null && serve.sync() != null
-                && serve.sync().stream().anyMatch(sink -> writeMode(sink.writeMode()) == WriteMode.UPSERT);
-        if (expanded.view() == null && !keyedSync && transforms.stream().noneMatch(step ->
-                step instanceof Step.Inline inline && (inline.body() instanceof TransformBody.Unwind
-                        || inline.body() instanceof TransformBody.Nest
-                        || inline.body() instanceof TransformBody.Aggregate
-                        || inline.body() instanceof TransformBody.Join
-                        || inline.body() instanceof TransformBody.Filter
-                        || inline.body() instanceof TransformBody.MapProjection))) return List.of();
+        boolean keyedSync = hasKeyedSync(serve);
+        if (!hasCdcRequirementSource(expanded, transforms, keyedSync)) return List.of();
         var read = new StoreBackedDagSource(storePort, sinkWriterBinder, nestSettings, storeReachability,
                 sourcePlacement, captured, requireMarkedStore, members, parallelismBudget, modelRecords, models);
         var vertices = read.sourceVertices(expanded);
@@ -5716,89 +5713,31 @@ final class StoreBackedDagSource implements DagSource {
         var keysBySource = sourceKeysById(vertices);
         var steps = stepIds(expanded);
         Function<FromRef, List<String>> producers = ref -> upstreams(ref, keysByTable, keysBySource, vertices, steps);
-        var roots = new LinkedHashSet<String>();
-        if (expanded.view() instanceof ViewBlock.Inline view) roots.addAll(producers.apply(view.from()));
-        if (serve != null) {
-            refsOf(serve.from()).forEach(ref -> roots.addAll(producers.apply(ref)));
-        }
+        var roots = cdcStartRoots(expanded, serve, producers);
         var requirements = new ArrayList<>(CdcUnwindRequirements.compile(
-                transforms, roots, producers, (stream, step) -> {
-                    var vertex = vertices.get(stream);
-                    SourceTable table = vertex == null ? null : read.tableForVertex(vertex);
-                    return table != null && !table.primaryKey().isEmpty()
-                            && table.requiredUniqueKeys().stream().anyMatch(key -> !table.primaryKey().containsAll(key));
-                }));
-        if (expanded.view() instanceof ViewBlock.Inline view && writeMode(view.writeMode()) == WriteMode.UPSERT) {
-            var feed = producers.apply(view.from());
-            if (!feed.isEmpty() && feed.stream().allMatch(vertices::containsKey)) {
-                boolean alternate = requireKeyIsTheFeedIdentity(expanded, view, read.sourceTargets(vertices), sourceStreamsById(vertices));
-                for (String stream : feed) {
-                    var table = read.tableForVertex(vertices.get(stream));
-                    if (table == null || view.primaryKey() == null) continue;
-                    var key = List.of(view.primaryKey());
-                    if (alternate || table.primaryKey().equals(key)) {
-                        requirements.add(oldColumns(stream, view.id(), Op.DELETE, key, true));
-                    }
-                    if (alternate) requirements.add(oldColumns(stream, view.id(), Op.UPDATE, key, true));
-                }
-            }
-        }
+                transforms, roots, producers, (stream, step) -> read.hasNonPrimaryUniqueKey(vertices, stream)));
+        var ctx = new CdcStartContext(expanded, transforms, producers, vertices, steps, requirements);
+        read.addViewCdcRequirements(ctx);
         var inline = inlineStepsById(expanded);
-        var reachable = new LinkedHashSet<String>();
-        var pending = new java.util.ArrayDeque<>(roots);
-        while (!pending.isEmpty()) {
-            var node = inline.get(pending.removeFirst());
-            if (node != null && reachable.add(node.id())) {
-                refsOf(node.from()).forEach(ref -> pending.addAll(producers.apply(ref)));
-            }
-        }
-        var match = explicitMatch && supportsSelectedKeys(expanded, serve)
-                && (scope.stateGeneration() == 1 || replacesPreviousTargets(expanded, serve))
-                ? read.startVerifiedMatchFields(expanded, captured) : VerifiedMatchPlan.EMPTY;
+        var reachable = reachableInlineSteps(roots, inline, producers);
+        var match = resolveStartMatchPlan(read, expanded, serve, captured, scope, explicitMatch);
         if (keyedSync) {
             read.addDirectSinkRequirements(expanded, serve, producers, vertices, match, requirements);
         }
         boolean rootHistory = startsWithNest(expanded) && !match.keys().isEmpty();
-        var retractingRoots = new LinkedHashSet<String>();
-        if (serve != null && serve.sync() != null
-                && serve.sync().stream().anyMatch(sink -> writeMode(sink.writeMode()) == WriteMode.UPSERT)) {
-            refsOf(serve.from()).forEach(ref -> retractingRoots.addAll(producers.apply(ref)));
-        }
-        if (expanded.view() instanceof ViewBlock.Inline view && writeMode(view.writeMode()) == WriteMode.UPSERT) {
-            retractingRoots.addAll(producers.apply(view.from()));
-        }
-        Map<String, NestTable> nestTables = null;
+        var retractingRoots = retractingRoots(expanded, serve, keyedSync, producers);
+        var nestTables = new java.util.concurrent.atomic.AtomicReference<Map<String, NestTable>>();
+        Supplier<Map<String, NestTable>> nestTablesByAlias = () -> {
+            var resolved = nestTables.get();
+            if (resolved == null) {
+                resolved = read.nestTablesByAlias(expanded, sourceTablesByName(vertices));
+                nestTables.set(resolved);
+            }
+            return resolved;
+        };
         for (String id : reachable) {
-            var step = inline.get(id);
-            if (step.body() instanceof TransformBody.Aggregate aggregate) {
-                for (var ref : refsOf(step.from())) {
-                    for (String stream : producers.apply(ref)) {
-                        var vertex = vertices.get(stream);
-                        if (vertex == null) continue;
-                        var table = read.tableForVertex(vertex);
-                        var key = aggregate.key() == null && table != null ? table.primaryKey() : aggregate.key();
-                        if (key != null && !key.isEmpty()) {
-                            boolean complete = table != null && table.primaryKey().containsAll(key);
-                            requirements.add(oldColumns(stream, step.id(), Op.DELETE, key, complete));
-                            requirements.add(oldColumnsIfKeyMoves(stream, step.id(), key, complete));
-                        }
-                    }
-                }
-            }
-            if (step.body() instanceof TransformBody.Join join) {
-                read.addJoinRequirements(step, join, producers, vertices, steps, requirements);
-            }
-            if (retractingRoots.contains(id)) {
-                read.addDirectRetractionRequirements(step, producers, vertices, requirements, match.streams().keySet());
-            }
-            if (!(step.body() instanceof TransformBody.Nest nest)) continue;
-            if (nestTables == null) nestTables = read.nestTablesByAlias(expanded, vertices);
-            var topology = NestTopology.compile(expanded.id(), id, nest, nestTables::get);
-            CdcNestRequirements.compile(step, topology, transforms, producers, rootHistory, (stream, columns) -> {
-                var vertex = vertices.get(stream);
-                SourceTable table = vertex == null ? null : read.tableForVertex(vertex);
-                return table != null && table.primaryKey().containsAll(columns);
-            }).stream().map(CdcNestRequirements.Required::subject).forEach(requirements::add);
+            read.addStepCdcRequirements(ctx, inline.get(id), retractingRoots.contains(id), rootHistory,
+                    match.streams().keySet(), nestTablesByAlias);
         }
         return requirements.stream().distinct().filter(subject -> vertices.containsKey(subject.stream()))
                 .map(subject -> {
@@ -5807,6 +5746,135 @@ final class StoreBackedDagSource implements DagSource {
                             StoredArtifacts.requireSource(captured, vertex.artifactId()));
                 })
                 .toList();
+    }
+
+    private static boolean hasKeyedSync(ServeBlock.Inline serve) {
+        return serve != null && serve.sync() != null
+                && serve.sync().stream().anyMatch(sink -> writeMode(sink.writeMode()) == WriteMode.UPSERT);
+    }
+
+    private static boolean hasCdcRequirementSource(PipelineResource expanded, List<Step> transforms, boolean keyedSync) {
+        return expanded.view() != null || keyedSync || transforms.stream().anyMatch(StoreBackedDagSource::tracksCdcInput);
+    }
+
+    private static boolean tracksCdcInput(Step step) {
+        return step instanceof Step.Inline inline && (inline.body() instanceof TransformBody.Unwind
+                || inline.body() instanceof TransformBody.Nest
+                || inline.body() instanceof TransformBody.Aggregate
+                || inline.body() instanceof TransformBody.Join
+                || inline.body() instanceof TransformBody.Filter
+                || inline.body() instanceof TransformBody.MapProjection);
+    }
+
+    private static Set<String> cdcStartRoots(PipelineResource expanded, ServeBlock.Inline serve,
+            Function<FromRef, List<String>> producers) {
+        var roots = new LinkedHashSet<String>();
+        if (expanded.view() instanceof ViewBlock.Inline view) roots.addAll(producers.apply(view.from()));
+        if (serve != null) refsOf(serve.from()).forEach(ref -> roots.addAll(producers.apply(ref)));
+        return roots;
+    }
+
+    private static Set<String> reachableInlineSteps(Set<String> roots, Map<String, Step.Inline> inline,
+            Function<FromRef, List<String>> producers) {
+        var reachable = new LinkedHashSet<String>();
+        var pending = new java.util.ArrayDeque<>(roots);
+        while (!pending.isEmpty()) {
+            var node = inline.get(pending.removeFirst());
+            if (node != null && reachable.add(node.id())) {
+                refsOf(node.from()).forEach(ref -> pending.addAll(producers.apply(ref)));
+            }
+        }
+        return reachable;
+    }
+
+    private static Set<String> retractingRoots(PipelineResource expanded, ServeBlock.Inline serve,
+            boolean keyedSync, Function<FromRef, List<String>> producers) {
+        var retractingRoots = new LinkedHashSet<String>();
+        if (keyedSync) refsOf(serve.from()).forEach(ref -> retractingRoots.addAll(producers.apply(ref)));
+        if (expanded.view() instanceof ViewBlock.Inline view && writeMode(view.writeMode()) == WriteMode.UPSERT) {
+            retractingRoots.addAll(producers.apply(view.from()));
+        }
+        return retractingRoots;
+    }
+
+    private VerifiedMatchPlan resolveStartMatchPlan(StoreBackedDagSource read, PipelineResource expanded,
+            ServeBlock.Inline serve, ArtifactStore captured, PipelineIntentScope scope, boolean explicitMatch) {
+        if (!explicitMatch || !supportsSelectedKeys(expanded, serve)) return VerifiedMatchPlan.EMPTY;
+        if (scope.stateGeneration() != 1 && !replacesPreviousTargets(expanded, serve)) return VerifiedMatchPlan.EMPTY;
+        return read.startVerifiedMatchFields(expanded, captured);
+    }
+
+    private boolean hasNonPrimaryUniqueKey(Map<String, SourceVertex> vertices, String stream) {
+        var vertex = vertices.get(stream);
+        SourceTable table = vertex == null ? null : tableForVertex(vertex);
+        return table != null && !table.primaryKey().isEmpty()
+                && table.requiredUniqueKeys().stream().anyMatch(key -> !table.primaryKey().containsAll(key));
+    }
+
+    private void addViewCdcRequirements(CdcStartContext ctx) {
+        if (!(ctx.expanded().view() instanceof ViewBlock.Inline view) || writeMode(view.writeMode()) != WriteMode.UPSERT) {
+            return;
+        }
+        var feed = ctx.producers().apply(view.from());
+        if (feed.isEmpty() || !feed.stream().allMatch(ctx.vertices()::containsKey)) return;
+        boolean alternate = requireKeyIsTheFeedIdentity(ctx.expanded(), view,
+                sourceTargets(ctx.vertices()), sourceStreamsById(ctx.vertices()));
+        if (view.primaryKey() == null) return;
+        var key = List.of(view.primaryKey());
+        for (String stream : feed) {
+            var table = tableForVertex(ctx.vertices().get(stream));
+            if (table == null) continue;
+            if (alternate || table.primaryKey().equals(key)) {
+                ctx.requirements().add(oldColumns(stream, view.id(), Op.DELETE, key, true));
+            }
+            if (alternate) ctx.requirements().add(oldColumns(stream, view.id(), Op.UPDATE, key, true));
+        }
+    }
+
+    private void addStepCdcRequirements(CdcStartContext ctx, Step.Inline step, boolean retracting,
+            boolean rootHistory, Set<String> matchStreams, Supplier<Map<String, NestTable>> nestTablesByAlias) {
+        if (step.body() instanceof TransformBody.Aggregate aggregate) {
+            addAggregateCdcRequirements(ctx, step, aggregate);
+        }
+        if (step.body() instanceof TransformBody.Join join) {
+            addJoinRequirements(step, join, ctx.producers(), ctx.vertices(), ctx.steps(), ctx.requirements());
+        }
+        if (retracting) {
+            addDirectRetractionRequirements(step, ctx.producers(), ctx.vertices(), ctx.requirements(), matchStreams);
+        }
+        if (step.body() instanceof TransformBody.Nest nest) {
+            addNestCdcRequirements(ctx, step, nest, rootHistory, nestTablesByAlias.get());
+        }
+    }
+
+    private void addAggregateCdcRequirements(CdcStartContext ctx, Step.Inline step, TransformBody.Aggregate aggregate) {
+        for (var ref : refsOf(step.from())) {
+            for (String stream : ctx.producers().apply(ref)) {
+                addAggregateStreamRequirements(ctx, step.id(), aggregate, stream);
+            }
+        }
+    }
+
+    private void addAggregateStreamRequirements(CdcStartContext ctx, String stepId,
+            TransformBody.Aggregate aggregate, String stream) {
+        var vertex = ctx.vertices().get(stream);
+        if (vertex == null) return;
+        var table = tableForVertex(vertex);
+        var key = aggregate.key() == null && table != null ? table.primaryKey() : aggregate.key();
+        if (key == null || key.isEmpty()) return;
+        boolean complete = table != null && table.primaryKey().containsAll(key);
+        ctx.requirements().add(oldColumns(stream, stepId, Op.DELETE, key, complete));
+        ctx.requirements().add(oldColumnsIfKeyMoves(stream, stepId, key, complete));
+    }
+
+    private void addNestCdcRequirements(CdcStartContext ctx, Step.Inline step, TransformBody.Nest nest,
+            boolean rootHistory, Map<String, NestTable> nestTables) {
+        var topology = NestTopology.compile(ctx.expanded().id(), step.id(), nest, nestTables::get);
+        CdcNestRequirements.compile(step, topology, ctx.transforms(), ctx.producers(), rootHistory, (stream, columns) -> {
+            var vertex = ctx.vertices().get(stream);
+            SourceTable table = vertex == null ? null : tableForVertex(vertex);
+            return table != null && table.primaryKey().containsAll(columns);
+        }).stream().map(CdcNestRequirements.Required::subject).forEach(ctx.requirements()::add);
     }
 
     private VerifiedMatchPlan startVerifiedMatchFields(PipelineResource pipeline, ArtifactStore captured) {
