@@ -129,26 +129,55 @@ class ValidationLinearRulesTest {
         var mapping = elementMapping();
         var second = row(Map.of("id", 8L, "items", List.of(Map.of("sku", 30L))));
         var repeated = row(Map.of("id", 7L, "items", List.of(Map.of("sku", 30L), Map.of("sku", 40L), Map.of("sku", 30L))));
-        try (var replay = new ValidationReplay(definition, List.of("id"), "orders", () -> {});
-             var expanded = new ValidationDerivedRows(new Cursor(List.of(repeated, second)), mapping, replay, () -> {});
-             var groups = new ValidationOrderedGroups("expanded", expanded, expanded::key, ROW.bytes())) {
-            assertThatThrownBy(() -> replay.apply(repeated)).isInstanceOfSatisfying(TapstateException.class,
-                    error -> assertThat(error.args()).containsEntry("field", "validation.replayIdentity"));
-            try (var group = groups.next().orElseThrow()) {
-                assertThat(group.key().comparison().parts()).containsExactly(ValidationKey.Part.number(7), ValidationKey.Part.number(30));
-                assertThat(group.occurrences()).isEqualTo(2);
-                assertThat(group.key().original()).isSameAs(repeated);
+        for (var method : List.of(ValidationMethod.UNIQUE_KEY, ValidationMethod.FULL_COLUMN)) {
+            try (var replay = new ValidationReplay(definition, List.of("id"), "orders", () -> {});
+                 var expanded = new ValidationDerivedRows(new Cursor(List.of(repeated, second)), mapping, replay, () -> {});
+                 var merge = new ValidationOrderedMerge(
+                         new ValidationOrderedGroups("expanded", expanded, expanded::key, ROW.bytes()),
+                         new ValidationOrderedGroups("target", new Cursor(List.of()), row -> {
+                             throw new AssertionError("The target is empty");
+                         }, ROW.bytes()))) {
+                assertThatThrownBy(() -> replay.apply(repeated)).isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.args()).containsEntry("field", "validation.replayIdentity"));
+                try (var pair = merge.next().orElseThrow()) {
+                    var group = pair.source().orElseThrow();
+                    assertThat(group.key().comparison().parts()).containsExactly(ValidationKey.Part.number(7), ValidationKey.Part.number(30));
+                    assertThat(group.occurrences()).isEqualTo(2);
+                    assertThat(group.key().original()).isSameAs(repeated);
+                    var result = checkExpandedRoot(method, pair);
+                    assertThat(result.counts()).containsExactly(Map.entry(ValidationRootCheck.Kind.SOURCE_DUPLICATE, 1L));
+                    assertThat(result.findings().keySet()).singleElement().satisfies(finding ->
+                            assertThat(finding.multiplicity()).contains(new ValidationRootCheck.Multiplicity(2, true)));
+                    var blocked = java.util.EnumSet.of(ValidationRootCheck.Check.IDENTITY,
+                            ValidationRootCheck.Check.PARTICIPATION, ValidationRootCheck.Check.STRUCTURE);
+                    if (method == ValidationMethod.FULL_COLUMN) blocked.add(ValidationRootCheck.Check.VALUES);
+                    assertThat(result.notCompared()).extracting(ValidationRootCheck.Blocked::check).containsExactlyInAnyOrderElementsOf(blocked);
+                }
+                try (var pair = merge.next().orElseThrow()) {
+                    var group = pair.source().orElseThrow();
+                    assertThat(group.key().comparison().parts().getLast()).isEqualTo(ValidationKey.Part.number(40));
+                    assertThat(group.occurrences()).isOne();
+                    assertThat(checkExpandedRoot(method, pair).counts()).containsExactly(Map.entry(ValidationRootCheck.Kind.TARGET_MISSING, 1L));
+                }
+                try (var pair = merge.next().orElseThrow()) {
+                    var group = pair.source().orElseThrow();
+                    assertThat(group.key().original()).isSameAs(second);
+                    assertThat(group.occurrences()).isOne();
+                    assertThat(checkExpandedRoot(method, pair).counts()).containsExactly(Map.entry(ValidationRootCheck.Kind.TARGET_MISSING, 1L));
+                }
+                assertThat(merge.next()).isEmpty();
             }
-            try (var group = groups.next().orElseThrow()) {
-                assertThat(group.key().comparison().parts().getLast()).isEqualTo(ValidationKey.Part.number(40));
-                assertThat(group.occurrences()).isOne();
-            }
-            try (var group = groups.next().orElseThrow()) {
-                assertThat(group.key().original()).isSameAs(second);
-                assertThat(group.occurrences()).isOne();
-            }
-            assertThat(groups.next()).isEmpty();
         }
+    }
+
+    private static ValidationRootCheck checkExpandedRoot(ValidationMethod method, ValidationOrderedMerge.Pair pair) {
+        var key = pair.source().orElseThrow().key().comparison();
+        var observed = new ValidationObservation(observation().run(), new ValidationRoot("mapping", "output", key, List.of()), 1);
+        return ValidationOperatorScan.check(observed, method, pair,
+                new ValidationRootCheck.Limits(1048576, 100, 100, 20, 2), source -> new ValidationRootReader.Source(
+                        new io.tapstate.runtime.engine.validation.ValidationRelationReader.Evaluation(ValidationRelationRows.Disposition.INCLUDED,
+                                source.sampleValues(), Optional.of(source.key().physical())), List.of()), () -> {},
+                (values, root) -> { throw new AssertionError("No root has comparable target content"); });
     }
 
     @Test
