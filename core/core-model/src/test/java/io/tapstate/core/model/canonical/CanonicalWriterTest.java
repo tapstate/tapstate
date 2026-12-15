@@ -811,4 +811,52 @@ class CanonicalWriterTest {
                 .tree(new SourceResource("orders", null, "postgres", Map.of(), null, null, null, tooBig)))
                 .isInstanceOf(ArithmeticException.class);
     }
+
+    @Test
+    void writesPerSourceStartFromInCanonicalOrderAndNeverOmitsExplicitLatest() {
+        PipelineResource pipeline = new PipelineResource(
+                "multi_start",
+                null,
+                List.of(
+                        SourceRef.of("src_a", true, Map.of("batch", 10), null, "latest"),
+                        SourceRef.of("src_a", false, Map.of(), "src_a_hist", "2026-12-14T10:00:00+08:00"),
+                        SourceRef.bare("src_b")),
+                null,
+                null,
+                null,
+                new Settings(null, null, null, null, ReadMode.CDC_ONLY, "2026-12-14T08:00:00Z"),
+                null);
+
+        assertThat(writer.write(pipeline)).isEqualTo("""
+                version: tapstate/v1
+                kind: pipeline
+                id: multi_start
+                source:
+                  - id: src_a
+                    srs: true
+                    start_from: latest
+                    nodeConfig:
+                      batch: 10
+                  - id: src_a
+                    as: src_a_hist
+                    srs: false
+                    start_from: 2026-12-14T10:00:00+08:00
+                  - src_b
+                settings:
+                  read_mode: cdc_only
+                  start_from: 2026-12-14T08:00:00Z
+                """);
+
+        assertThat(io.tapstate.core.model.StartFromResolution.resolveRaw(pipeline, pipeline.sources().get(0)))
+                .isEqualTo("latest");
+        assertThat(io.tapstate.core.model.StartFromResolution.resolveRaw(pipeline, pipeline.sources().get(1)))
+                .isEqualTo("2026-12-14T10:00:00+08:00");
+        assertThat(io.tapstate.core.model.StartFromResolution.resolveRaw(pipeline, pipeline.sources().get(2)))
+                .isEqualTo("2026-12-14T08:00:00Z");
+        assertThat(io.tapstate.core.model.StartFromResolution.isValidSyntax("earliest")).isTrue();
+        assertThat(io.tapstate.core.model.StartFromResolution.isValidSyntax("latest")).isTrue();
+        assertThat(io.tapstate.core.model.StartFromResolution.isValidSyntax("2026-12-14T10:00:00+08:00")).isTrue();
+        assertThat(io.tapstate.core.model.StartFromResolution.isValidSyntax("yesterday")).isFalse();
+        assertThat(io.tapstate.core.model.StartFromResolution.isValidSyntax("2026-12-14T10:00:00")).isFalse();
+    }
 }
