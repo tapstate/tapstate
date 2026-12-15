@@ -116,8 +116,10 @@ public final class JoinStateEncoding {
     }
 
     private static Object binary(byte subtype, byte[] data) {
-        return Map.of("$binary", Map.of("base64", Base64.getEncoder().encodeToString(data),
-                "subType", HexFormat.of().toHexDigits(subtype)));
+        var binary = new LinkedHashMap<String, Object>();
+        binary.put("base64", Base64.getEncoder().encodeToString(data));
+        binary.put("subType", HexFormat.of().toHexDigits(subtype));
+        return Map.of("$binary", binary);
     }
 
     private static Bytes bytes(Object raw) {
@@ -126,7 +128,13 @@ public final class JoinStateEncoding {
                 Base64.getDecoder().decode(string(data.get("base64"))));
     }
 
-    private static Object tag(String type, Object value) { return Map.of("type", type, "value", value); }
+    // Result identities hash the encoded bytes. Map.of iteration order can change across JVMs.
+    private static Map<String, Object> tag(String type, Object value) {
+        var tag = new LinkedHashMap<String, Object>();
+        tag.put("type", type);
+        tag.put("value", value);
+        return tag;
+    }
 
     private static Object value(Object item, int depth) {
         // A nested map adds three BSON levels. Bound each segment, retaining the same typed
@@ -204,7 +212,9 @@ public final class JoinStateEncoding {
         int length = Array.getLength(item);
         var values = new ArrayList<>(length);
         for (int i = 0; i < length; i++) values.add(value(Array.get(item, i), depth + 1));
-        return Map.of("type", "array", "component", component.getTypeName(), "value", values);
+        var array = tag("array", values);
+        array.put("component", component.getTypeName());
+        return array;
     }
 
     private static Object read(Object item) {

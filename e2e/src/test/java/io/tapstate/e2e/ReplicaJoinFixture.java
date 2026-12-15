@@ -1129,6 +1129,49 @@ final class ReplicaJoinFixture implements AutoCloseable {
         }
     }
 
+    void verifyCountedBinary() throws Exception {
+        var source = out + "_input";
+        var input = reader.getDatabase(source);
+        var facts = input.getCollection("orders");
+        var binary = new org.bson.types.Binary((byte) 0x80, new byte[] {0, 1, 127, -1});
+        var payload = List.of(binary);
+        var fact = new Document("_id", 101).append("id", 101).append("code", "C7")
+                .append("hub", 7).append("amount", 45).append("payload", payload);
+        facts.insertOne(new Document(fact).append("sample", binary));
+        input.getCollection("customers").insertOne(new Document("_id", 7).append("code", "C7"));
+        prepareMongo(source, "SELECT o.payload AS payload FROM o JOIN c ON o.code=c.code", "");
+        start();
+        assertThat(projectedPayloads()).containsExactly(payload);
+        facts.insertOne(new Document(fact).append("_id", 102).append("id", 102));
+        awaitJoinAck(control, cache, "orders", 0);
+        assertThat(projectedPayloads()).containsExactly(payload, payload);
+        facts.insertOne(new Document(fact).append("_id", 103).append("id", 103).append("sample", binary));
+        awaitJoinAck(control, cache, "orders", 1);
+        assertThat(projectedPayloads()).containsExactly(payload, payload, payload);
+        assertThat(facts.deleteOne(new Document("_id", 102)).getDeletedCount()).isOne();
+        awaitJoinAck(control, cache, "orders", 2);
+        assertThat(projectedPayloads()).containsExactly(payload, payload);
+
+        stop();
+        signTarget(control, keys, out);
+        server.close();
+        launch();
+        start();
+        assertThat(ack("orders")).isEqualTo(2);
+        facts.insertOne(new Document(fact).append("_id", 104).append("id", 104));
+        awaitJoinAck(control, cache, "orders", 3);
+        assertThat(projectedPayloads()).containsExactly(payload, payload, payload);
+        var other = List.of(new org.bson.types.Binary((byte) 0x81, binary.getData()));
+        assertThat(facts.updateOne(new Document("_id", 104),
+                new Document("$set", new Document("payload", other))).getModifiedCount()).isOne();
+        awaitJoinAck(control, cache, "orders", 4);
+        assertThat(projectedPayloads()).containsExactlyInAnyOrder(payload, payload, other);
+    }
+
+    private List<Object> projectedPayloads() {
+        return orders.find().map(row -> row.get("payload")).into(new ArrayList<>());
+    }
+
     void verifyArrayShapes(boolean nativeId) throws Exception {
         var id = new org.bson.types.ObjectId();
         var inner = List.of(nativeId ? id : id.toHexString());

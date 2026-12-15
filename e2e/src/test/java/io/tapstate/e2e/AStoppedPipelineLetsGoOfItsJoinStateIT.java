@@ -374,6 +374,12 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
+    @Test void aCountedJoinIgnoresUnprojectedBinarySamples() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("counted_binary")) {
+            fixture.verifyCountedBinary();
+        }
+    }
+
     @Test void aSignedJoinKeepsNestedObjectIdsDistinctFromTheirText() throws Exception {
         try (var fixture = new ReplicaJoinFixture("object_id")) {
             fixture.verifyObjectIdHistory();

@@ -242,15 +242,28 @@ public final class PdkJoinWriter implements AutoCloseable {
      * portable binary leaves with its own codecs, including in append history. */
     public static Map<String, Object> withBinaryCarriers(Map<String, Object> projection) {
         var values = new LinkedHashMap<String, Object>();
-        projection.forEach((field, value) -> values.put(field, carryBinary(value)));
+        projection.forEach((field, value) -> values.put(field, carryBinary(value, false)));
         return values;
     }
 
-    private static Object carryBinary(Object value) {
+    // A nested binary can borrow its source type from an unrelated field.
+    // Its bytes and subtype are sufficient. Scalar projections already use Bytes.
+    public static Object countedValue(Object value) {
+        return value instanceof Map<?, ?> || value instanceof List<?> ? carryBinary(value, true) : value;
+    }
+
+    private static Object carryBinary(Object value, boolean counted) {
         return switch (value) {
             case Bytes bytes -> new ConvertedValue(bytes, null, "TapBinaryValue", null, null);
-            case Map<?, ?> map -> PdkContainerValues.map(map, (key, index, child) -> carryBinary(child));
-            case List<?> list -> PdkContainerValues.collection(list, (key, index, child) -> carryBinary(child));
+            case ConvertedValue c when counted -> {
+                if (c.value() instanceof Bytes bytes) yield carryBinary(bytes, true);
+                // Preserve origins needed to restore other native types, including nested identifiers.
+                var inner = countedValue(c.value());
+                yield inner == c.value() ? c : new ConvertedValue(inner, c.originType(), c.valueKind(),
+                        c.typeDescription(), c.temporalDescription());
+            }
+            case Map<?, ?> map -> PdkContainerValues.map(map, (key, index, child) -> carryBinary(child, counted));
+            case List<?> list -> PdkContainerValues.collection(list, (key, index, child) -> carryBinary(child, counted));
             case null, default -> value;
         };
     }

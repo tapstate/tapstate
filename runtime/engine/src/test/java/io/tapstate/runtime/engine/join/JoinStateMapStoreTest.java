@@ -49,6 +49,18 @@ class JoinStateMapStoreTest {
     }
 
     @Test
+    void aBinaryResultHasStableIdentityBytesAcrossWriters() {
+        var payload = new io.tapstate.core.event.Bytes((byte) 0x80, new byte[]{1, 2});
+        var image = Map.<String, Object>of("payload", List.of(payload));
+        String canonical = """
+                {"fields":[["payload",[{"type":"bytes","value":{"$binary":{"base64":"AQI=","subType":"80"}}}]]]}""";
+        String alternate = """
+                {"fields":[["payload",[{"value":{"$binary":{"subType":"80","base64":"AQI="}},"type":"bytes"}]]]}""";
+        assertThat(JoinStateEncoding.decodeRow(alternate.getBytes(java.nio.charset.StandardCharsets.UTF_8))).isEqualTo(image);
+        assertThat(JoinStateEncoding.encodeRow(image)).isEqualTo(canonical.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    @Test
     void nestedMapsRemainReadableAtTheEventDepthLimit() {
         Map<String, Object> row = Map.of("id", 7L);
         for (int i = 0; i < 127; i++) row = Map.of("level", row);
