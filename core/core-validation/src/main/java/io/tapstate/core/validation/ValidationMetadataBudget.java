@@ -35,10 +35,13 @@ public final class ValidationMetadataBudget {
                 long observed;synchronized(this){observed=wakeGeneration;}
                 active.run();
                 synchronized(this){
-                    if(System.nanoTime()-deadline>=0)throw new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,Map.of("limit","validation.metadataFrames"),null);
+                    if(System.nanoTime()-deadline>=0)throw frameLimit();
                     if(observed!=wakeGeneration)continue;
-                    try{return acquire(owner,Kind.RETAINED,frames,pending);}
-                    catch(TapstateException refused){
+                    try {
+                        // A first pair also needs a work frame for its native preflight.
+                        if (frames == 2 && maintenanceFrames > 0) throw frameLimit();
+                        return acquire(owner,Kind.RETAINED,frames,pending);
+                    } catch(TapstateException refused){
                         if(!transientControlsOnly(refused,pending))throw refused;
                         long remaining=deadline-System.nanoTime();if(remaining<=0)throw refused;
                         pendingBundleFrames=frames;pending=true;
@@ -47,6 +50,9 @@ public final class ValidationMetadataBudget {
                 }
             }
         }finally{if(pending)synchronized(this){pendingBundleFrames=0;notifyAll();}}
+    }
+    private static TapstateException frameLimit() {
+        return new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED, Map.of("limit", "validation.metadataFrames"), null);
     }
     private synchronized boolean transientControlsOnly(TapstateException refused,boolean pending){
         return refused.code()==ValidationError.VALUE_LIMIT_EXCEEDED&&retainedFrames==0&&workFrames==maintenanceFrames
@@ -62,7 +68,7 @@ public final class ValidationMetadataBudget {
         if((pendingBundleFrames!=0&&!pending&&(kind!=Kind.CONTROL||slots.availablePermits()<=pendingBundleFrames))
                 ||(retained&&retainedFrames>FRAMES-1-frames)||(work&&workFrames>FRAMES-1-frames)
                 ||(kind==Kind.MAINTENANCE&&slots.availablePermits()<3)||!slots.tryAcquire(frames))
-            throw new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,Map.of("limit","validation.metadataFrames"),null);
+            throw frameLimit();
         if(retained)retainedFrames+=frames;if(work)workFrames+=frames;if(kind==Kind.MAINTENANCE)maintenanceFrames+=frames;
         var leases=new ArrayList<Lease>(frames);for(int index=0;index<frames;index++)leases.add(new Lease(owner,kind));
         return List.copyOf(leases);

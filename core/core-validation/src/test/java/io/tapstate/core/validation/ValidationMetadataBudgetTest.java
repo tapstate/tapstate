@@ -109,6 +109,43 @@ class ValidationMetadataBudgetTest {
         finally{held.forEach(ValidationMetadataBudget.Lease::close);}
         assertThat(budget.inUse()).isZero();
     }
+    @Test void aFirstPairWaitsForMaintenanceWhileKeepingOneSlotForTheNativeProbe() throws Exception {
+        var budget = new ValidationMetadataBudget();
+        var owner = new Object();
+        try (var control = budget.acquire(owner); var maintenance = budget.acquireMaintenance(owner)) {
+            var result = new FutureTask<>(() -> budget.acquireRetainedBundleAfterControls(
+                    owner, 2, TimeUnit.SECONDS.toNanos(3), () -> {}));
+            var waiter = Thread.ofPlatform().daemon().start(result);
+            try {
+                awaitMetadataWait(waiter);
+                assertThat(budget.inUse()).isEqualTo(2);
+                assertThatThrownBy(() -> budget.acquireMaintenance(owner)).isInstanceOf(TapstateException.class);
+                maintenance.close();
+                var pair = result.get(2, TimeUnit.SECONDS);
+                try (var probe = budget.acquireWork(owner)) {
+                    assertThat(budget.inUse()).isEqualTo(4);
+                    control.requireRetained(owner);
+                    probe.requireRetained(owner);
+                } finally { pair.forEach(ValidationMetadataBudget.Lease::close); }
+            } finally { waiter.interrupt(); waiter.join(2000); }
+        }
+        assertFourControlsFit(budget);
+    }
+
+    @Test @org.junit.jupiter.api.Timeout(3)
+    void aSingleRetainedFrameCanStillShareThePoolWithMaintenance() throws Exception {
+        var budget = new ValidationMetadataBudget();
+        var owner = new Object();
+        try (var control = budget.acquire(owner); var maintenance = budget.acquireMaintenance(owner);
+             var single = budget.acquireRetainedBundleAfterControls(owner, 1, TimeUnit.SECONDS.toNanos(30), () -> {}).getFirst();
+             var probe = budget.acquireWork(owner)) {
+            assertThat(budget.inUse()).isEqualTo(4);
+            single.requireRetained(owner);
+            probe.requireRetained(owner);
+        }
+        assertFourControlsFit(budget);
+    }
+
     @Test void onePendingBundleSurvivesDiscoveryAndPollingWithoutWaitingForItsOwnControl()throws Exception{
         var budget=new ValidationMetadataBudget();var owner=new Object();
         try(var start=budget.acquire(owner);var maintenance=budget.acquireMaintenance(owner);var progress=budget.acquire(owner)){
