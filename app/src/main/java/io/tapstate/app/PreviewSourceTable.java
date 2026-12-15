@@ -15,11 +15,6 @@ record PreviewSourceTable(
         SourceTable model,
         Map<String, Object> nodeConfig) {
     PreviewSourceTable(String sourceKey, String sourceId, String connectorId, Map<String, Object> settings,
-            TableSchema schema, SourceTable model, Map<String, Object> nodeConfig) {
-        this(sourceKey, sourceId, sourceId, connectorId, settings, schema, model, nodeConfig);
-    }
-
-    PreviewSourceTable(String sourceKey, String sourceId, String connectorId, Map<String, Object> settings,
             TableSchema schema, SourceTable model) {
         this(sourceKey, sourceId, sourceId, connectorId, settings, schema, model, Map.of());
     }
