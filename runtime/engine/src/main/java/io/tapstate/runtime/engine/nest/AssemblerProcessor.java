@@ -722,9 +722,6 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     }
 
     AssemblerProcessor withReplicaSnapshotRows(NestBinding.ReplicaSnapshotRows snapshotRows) {
-        if (snapshotRows != null && !sending.foldingAllowed()) {
-            throw new IllegalArgumentException("append needs its private snapshot rows");
-        }
         replicaSnapshotRows = snapshotRows;
         snapshotBranches = snapshotRows == null ? List.of() : snapshotRows.branches();
         retainedChildKeys.clear();

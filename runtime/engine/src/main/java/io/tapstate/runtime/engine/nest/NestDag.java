@@ -166,9 +166,13 @@ public final class NestDag {
         String name = root.name() + ":snapshot-lookup";
         long timeout = settings.migrationProtectionIn(root.mapName());
         boolean singleOwner = !width.isNative() || width.local() == 1 && width.plannedMembers() == 1;
-        boolean groupReads = width.batch() == null && root.inbound().stream()
-                .noneMatch(edge -> edge.pathId().isEmpty() && edge.tracksKeyChanges());
-        var independent = new NodeWidth(width.node(), lanes, width.plannedMembers(), null, width.drawn());
+        boolean tracked = root.inbound().stream()
+                .anyMatch(edge -> edge.pathId().isEmpty() && edge.tracksKeyChanges());
+        boolean groupReads = width.batch() == null && !tracked;
+        // A rename can cross partitions. The dispatcher can order it only after the earlier
+        // insert has completed discovery, so keep one ordered input across the cluster.
+        var independent = tracked ? NodeWidth.totalOne(width.node(), null).drawingInto(width.drawn())
+                : new NodeWidth(width.node(), lanes, width.plannedMembers(), null, width.drawn());
         var stage = independent.sized(dag.newVertex(name, independent.metaSupplier(name,
                 ProcessorSupplier.of(() -> new NestSnapshotProcessor(topology, replicas, timeout, groupReads, singleOwner)))));
         independent.buffer(stage, new io.tapstate.runtime.engine.VertexBufferBound(
@@ -733,7 +737,8 @@ public final class NestDag {
             boundDeadLetter = deadLetter.bind(context.hazelcastInstance());
             readers = new LinkedHashMap<>();
             if (spec.isAssembler()) {
-                if (sending.foldingAllowed()) snapshotRows = replicas.bindSnapshot(member, spec);
+                // Eligibility follows the compiled root mode. A zero send window only disables folding.
+                snapshotRows = replicas.bindSnapshot(member, spec);
                 for (NestLookup lookup : lookups) {
                     var reader = replicas.bind(member, lookup);
                     if (reader != null) readers.put(lookup.mapName(), reader);
