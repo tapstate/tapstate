@@ -1,6 +1,7 @@
 package io.tapstate.control.restapi;
 
 import io.tapstate.control.core.AuthenticationMode;
+import io.tapstate.control.core.CloudAnalyticsConfigProvider;
 import io.tapstate.control.core.CloudAuthenticationService;
 import io.tapstate.control.core.CloudClusterEgressAddress;
 import io.tapstate.control.core.CloudClusterEgressAddressProvider;
@@ -85,12 +86,14 @@ class ClusterContextApiTest {
             if (includeEgress) {
                 assertThat(body).containsEntry("ec2PublicIp", CURRENT_ADDRESS.ec2PublicIp());
                 assertThat(body).containsEntry("egressAddressStatus", CURRENT_ADDRESS.egressAddressStatus());
+                assertThat(body).containsEntry("amplitudeApiKey", "abcdef0123456789abcdef0123456789");
             } else {
                 assertThat(body).containsEntry("ec2PublicIp", null);
                 assertThat(body).containsEntry("egressAddressStatus", null);
+                assertThat(body).containsEntry("amplitudeApiKey", null);
             }
             assertThat(body.keySet().stream().map(Object::toString).toList()).containsExactlyInAnyOrder("organizationId", "organizationName", "clusterId",
-                    "clusterName", "region", "clusterState", "ec2PublicIp", "egressAddressStatus", "userEmail");
+                    "clusterName", "region", "clusterState", "ec2PublicIp", "egressAddressStatus", "userEmail", "amplitudeApiKey");
             // The workspace client accepts a null or string state and rejects an absent property.
             assertThat(body).as("workspace context contains its nullable state")
                     .containsKey("clusterState")
@@ -153,11 +156,14 @@ class ClusterContextApiTest {
             CloudClusterEgressAddressProvider addressProvider = includeEgress
                     ? (organizationId, clusterId) -> Optional.of(CURRENT_ADDRESS)
                     : (organizationId, clusterId) -> Optional.empty();
+            CloudAnalyticsConfigProvider analyticsProvider = includeEgress
+                    ? () -> Optional.of("abcdef0123456789abcdef0123456789")
+                    : CloudAnalyticsConfigProvider.NONE;
             return new CloudAuthenticationService((code, cluster) -> {
                 throw new IllegalStateException("context read must not call Cloud");
             }, (jwt, identity, audience) -> {
                 throw new IllegalStateException("context read must not verify a JWT");
-            }, sessions, io.tapstate.control.core.CloudAuthenticationObserver.NONE, addressProvider);
+            }, sessions, io.tapstate.control.core.CloudAuthenticationObserver.NONE, addressProvider, analyticsProvider);
         }
 
         @Bean
