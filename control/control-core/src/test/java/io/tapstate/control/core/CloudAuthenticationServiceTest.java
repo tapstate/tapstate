@@ -207,7 +207,9 @@ class CloudAuthenticationServiceTest {
         CreatedCloudSession created = authentication.exchangeCode("short-code", AUDIENCE);
 
         assertThat(order).containsExactly("exchange", "sdk-verify");
-        assertThat(created.idleExpiresAt()).isEqualTo(NOW.plusSeconds(1800));
+        assertThat(created.idleExpiresAt()).isEqualTo(NOW.plus(CloudSessionService.IDLE_TTL));
+        assertThat(created.absoluteExpiresAt()).isEqualTo(NOW.plus(CloudSessionService.ABSOLUTE_TTL));
+        assertThat(created.cookieMaxAge()).isEqualTo(CloudSessionService.ABSOLUTE_TTL);
         assertThat(created.token()).startsWith("tcs_").doesNotContain("raw-cloud-jwt-sentinel");
         assertThat(created.toString()).doesNotContain(created.token());
         CloudSessionRecord saved = store.records.get(new Key(DEPLOYMENT, "jti-a"));
@@ -297,11 +299,13 @@ class CloudAuthenticationServiceTest {
 
         clock.now = NOW.plusSeconds(16 * 60);
         assertThat(authentication.authenticate(cookie)).contains(new VerifiedToken("stable-user-a", Scope.WRITE));
-        assertThat(store.find(DEPLOYMENT, "jti-a").orElseThrow().idleExpiresAt()).isEqualTo(NOW.plusSeconds(46 * 60));
-        clock.now = NOW.plusSeconds(45 * 60);
+        assertThat(store.find(DEPLOYMENT, "jti-a").orElseThrow().idleExpiresAt())
+                .isEqualTo(NOW.plus(CloudSessionService.ABSOLUTE_TTL));
+        clock.now = NOW.plus(java.time.Duration.ofDays(6));
         assertThat(authentication.authenticate(cookie)).isPresent();
-        assertThat(store.find(DEPLOYMENT, "jti-a").orElseThrow().idleExpiresAt()).isEqualTo(NOW.plusSeconds(75 * 60));
-        clock.now = NOW.plusSeconds(75 * 60);
+        assertThat(store.find(DEPLOYMENT, "jti-a").orElseThrow().idleExpiresAt())
+                .isEqualTo(NOW.plus(CloudSessionService.ABSOLUTE_TTL));
+        clock.now = NOW.plus(CloudSessionService.ABSOLUTE_TTL);
         assertThat(authentication.authenticate(cookie)).isEmpty();
         assertThat(exchanges.get()).isEqualTo(1);
         assertThat(validations.get()).isEqualTo(1);
@@ -324,14 +328,66 @@ class CloudAuthenticationServiceTest {
     }
 
     @Test
-    void exactlyThirtyMinutesIdleExpiresAndFailureDoesNotReviveOrExtendIt() {
+    void exactlySevenDaysIdleExpiresAndFailureDoesNotReviveOrExtendIt() {
         String cookie = sessions.create(login("jti-a", NOW.plusSeconds(900))).orElseThrow().token();
-        clock.now = NOW.plusSeconds(1800);
+        clock.now = NOW.plus(CloudSessionService.IDLE_TTL);
 
         assertThat(sessions.authenticate(cookie)).isEmpty();
-        clock.now = NOW.plusSeconds(1801);
+        clock.now = NOW.plus(CloudSessionService.IDLE_TTL).plusSeconds(1);
         assertThat(sessions.authenticate(cookie)).isEmpty();
         assertThat(store.find(DEPLOYMENT, "jti-a").orElseThrow().lastUsedAt()).isEqualTo(NOW);
+    }
+
+    @Test
+    void configuredIdleAndAbsoluteLifetimesEnforceBothSlidingExtensionAndAbsoluteCeiling() {
+        CloudSessionService bounded = new CloudSessionService(store, DEPLOYMENT, new TokenSecrets() {
+            @Override public GeneratedSecret generate() { return new GeneratedSecret("unused", "secret", "hash-secret"); }
+            @Override public String hash(String raw) { return "hash-" + raw; }
+            @Override public boolean matches(String raw, String hash) { return hash(raw).equals(hash); }
+        }, clock, CloudAuthenticationObserver.NONE, java.time.Duration.ofHours(2), java.time.Duration.ofHours(5));
+
+        CreatedCloudSession created = bounded.create(login("jti-bounded", NOW.plusSeconds(900))).orElseThrow();
+        assertThat(created.idleExpiresAt()).isEqualTo(NOW.plus(java.time.Duration.ofHours(2)));
+        assertThat(created.absoluteExpiresAt()).isEqualTo(NOW.plus(java.time.Duration.ofHours(5)));
+        assertThat(created.cookieMaxAge()).isEqualTo(java.time.Duration.ofHours(5));
+
+        clock.now = NOW.plus(java.time.Duration.ofMinutes(90));
+        assertThat(bounded.authenticate(created.token())).isPresent();
+        assertThat(store.find(DEPLOYMENT, "jti-bounded").orElseThrow().idleExpiresAt())
+                .isEqualTo(NOW.plus(java.time.Duration.ofMinutes(210)));
+
+        clock.now = NOW.plus(java.time.Duration.ofMinutes(200));
+        assertThat(bounded.authenticate(created.token())).isPresent();
+        assertThat(store.find(DEPLOYMENT, "jti-bounded").orElseThrow().idleExpiresAt())
+                .isEqualTo(NOW.plus(java.time.Duration.ofHours(5)));
+
+        clock.now = NOW.plus(java.time.Duration.ofMinutes(299));
+        assertThat(bounded.authenticate(created.token())).isPresent();
+        assertThat(store.find(DEPLOYMENT, "jti-bounded").orElseThrow().idleExpiresAt())
+                .isEqualTo(NOW.plus(java.time.Duration.ofHours(5)));
+
+        clock.now = NOW.plus(java.time.Duration.ofHours(5));
+        assertThat(bounded.authenticate(created.token())).isEmpty();
+        assertThat(store.find(DEPLOYMENT, "jti-bounded").orElseThrow().lastUsedAt())
+                .isEqualTo(NOW.plus(java.time.Duration.ofMinutes(299)));
+    }
+
+    @Test
+    void invalidCloudSessionLifetimesFailClosed() {
+        TokenSecrets secrets = new TokenSecrets() {
+            @Override public GeneratedSecret generate() { return new GeneratedSecret("unused", "secret", "hash-secret"); }
+            @Override public String hash(String raw) { return "hash-" + raw; }
+            @Override public boolean matches(String raw, String hash) { return hash(raw).equals(hash); }
+        };
+        assertThatThrownBy(() -> new CloudSessionService(store, DEPLOYMENT, secrets, clock,
+                CloudAuthenticationObserver.NONE, java.time.Duration.ZERO, java.time.Duration.ofDays(7)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new CloudSessionService(store, DEPLOYMENT, secrets, clock,
+                CloudAuthenticationObserver.NONE, java.time.Duration.ofDays(7), java.time.Duration.ofSeconds(-1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new CloudSessionService(store, DEPLOYMENT, secrets, clock,
+                CloudAuthenticationObserver.NONE, java.time.Duration.ofDays(8), java.time.Duration.ofDays(7)))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -419,6 +475,10 @@ class CloudAuthenticationServiceTest {
         }
         @Override public Optional<CloudSessionRecord> authenticate(CloudSessionIdentity identity, String jti,
                 String hash, Instant now, Instant expiry) {
+            return authenticate(identity, jti, hash, now, expiry, null);
+        }
+        @Override public Optional<CloudSessionRecord> authenticate(CloudSessionIdentity identity, String jti,
+                String hash, Instant now, Instant expiry, Instant createdAfter) {
             authentications++;
             Key key = new Key(identity, jti);
             CloudSessionRecord existing = records.get(key);
@@ -426,8 +486,28 @@ class CloudAuthenticationServiceTest {
                     || !existing.idleExpiresAt().isAfter(now)) {
                 return Optional.empty();
             }
+            Instant nextExpiry = expiry;
+            if (createdAfter != null) {
+                if (!createdAfter.isBefore(now) || !existing.createdAt().isAfter(createdAfter)) {
+                    return Optional.empty();
+                }
+                Instant absoluteExpires = existing.createdAt().plus(java.time.Duration.between(createdAfter, now));
+                if (nextExpiry.isAfter(absoluteExpires)) {
+                    nextExpiry = absoluteExpires;
+                }
+            }
+            if (existing.idleExpiresAt().isAfter(nextExpiry)) {
+                nextExpiry = existing.idleExpiresAt();
+            }
+            if (createdAfter != null) {
+                Instant absoluteExpires = existing.createdAt().plus(java.time.Duration.between(createdAfter, now));
+                if (nextExpiry.isAfter(absoluteExpires)) {
+                    nextExpiry = absoluteExpires;
+                }
+            }
+            Instant nextUsed = now.isAfter(existing.lastUsedAt()) ? now : existing.lastUsedAt();
             CloudSessionRecord touched = new CloudSessionRecord(identity, jti, hash, existing.userId(), existing.scope(),
-                    false, existing.createdAt(), now, expiry, existing.clusterContext());
+                    false, existing.createdAt(), nextUsed, nextExpiry, existing.clusterContext());
             records.put(key, touched);
             return Optional.of(touched);
         }

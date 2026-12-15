@@ -212,7 +212,7 @@ class StorageAuthenticationTest {
         when(cache.cloudSessions(eq(scope), any(io.tapstate.adapters.mongostore.MongoReadBudget.class))).thenReturn(sessions);
         var identity = new CloudSessionIdentity("https://cloud.example", CloudSdkBridge.DEPLOYMENT_ORGANIZATION, "cluster");
         var context = new CloudSessionContext("organization", "cluster", "Org", "Cluster", "region");
-        when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any()))
+        when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any()))
                 .thenReturn(Optional.of(new CloudSessionRecord(identity, "jti", "hash", "user", "WRITE", false,
                         clock.instant(), clock.instant(), clock.instant().plusSeconds(600), context)));
         try (var authentication = new StorageAuthentication(configuration, CloudRuntimeSettings.resolve(properties),
@@ -230,17 +230,17 @@ class StorageAuthenticationTest {
             }));
             assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue(); start.countDown();
             for (var request : requests) assertThat(request.get(5, TimeUnit.SECONDS).organizationId()).contains("organization");
-            verify(sessions, times(1)).authenticate(eq(identity), eq("jti"), anyString(), any(), any());
+            verify(sessions, times(1)).authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any());
             var checks = new ArrayList<Future<?>>();
             for (var request : requests) checks.add(executor.submit(() -> { request.get().requireActive().run(); return null; }));
             for (var check : checks) check.get(5, TimeUnit.SECONDS);
-            verify(sessions, times(2)).authenticate(eq(identity), eq("jti"), anyString(), any(), any());
+            verify(sessions, times(2)).authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any());
             var mixed = new ArrayList<Future<?>>();
             for (int i = 0; i < 3; i++) mixed.add(executor.submit(() -> authentication.credentials().authenticateContext(cookie).orElseThrow()));
             for (int i = 0; i < 3; i++) mixed.add(executor.submit(() -> { requests.getFirst().get().requireActive().run(); return null; }));
             for (var check : mixed) check.get(5, TimeUnit.SECONDS);
-            verify(sessions, times(3)).authenticate(eq(identity), eq("jti"), anyString(), any(), any());
-            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any()))
+            verify(sessions, times(3)).authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any());
+            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any()))
                     .thenReturn(Optional.of(new CloudSessionRecord(identity, "jti", "hash", "different-user", "WRITE", false,
                             clock.instant(), clock.instant(), clock.instant().plusSeconds(600), context)));
             var changed = new ArrayList<Future<?>>();
@@ -248,14 +248,14 @@ class StorageAuthenticationTest {
             for (var check : changed) assertThatThrownBy(() -> check.get(5, TimeUnit.SECONDS))
                     .isInstanceOf(ExecutionException.class).cause().isInstanceOfSatisfying(TapstateException.class,
                             failure -> assertThat(failure.code()).isEqualTo(ControlError.UNAUTHENTICATED));
-            verify(sessions, times(4)).authenticate(eq(identity), eq("jti"), anyString(), any(), any());
+            verify(sessions, times(4)).authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any());
             // A subsequent request must observe durable revocation, even for the identical cookie.
-            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any())).thenReturn(Optional.empty());
+            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any())).thenReturn(Optional.empty());
             // Fill a new cohort without relying on scheduler timing or a completed result cache.
             var revoked = new ArrayList<Future<java.util.Optional<CredentialAuthentication>>>();
             for (int i = 0; i < 6; i++) revoked.add(executor.submit(() -> authentication.credentials().authenticateContext(cookie)));
             for (var request : revoked) assertThat(request.get(5, TimeUnit.SECONDS)).isEmpty();
-            verify(sessions, times(5)).authenticate(eq(identity), eq("jti"), anyString(), any(), any());
+            verify(sessions, times(5)).authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any());
         }
     }
 
@@ -283,7 +283,7 @@ class StorageAuthenticationTest {
         when(cache.cloudSessions(eq(scope), any(io.tapstate.adapters.mongostore.MongoReadBudget.class))).thenReturn(sessions);
         var identity = new CloudSessionIdentity("https://cloud.example", CloudSdkBridge.DEPLOYMENT_ORGANIZATION, "cluster");
         var context = new CloudSessionContext("organization", "cluster", "Org", "Cluster", "region");
-        when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any()))
+        when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any()))
                 .thenReturn(Optional.of(new CloudSessionRecord(identity, "jti", "hash", "user", "WRITE", false,
                         clock.instant(), clock.instant(), clock.instant().plusSeconds(600), context)));
         try (var authentication = new StorageAuthentication(configuration, cloud, mock(CloudSdkBridge.class),
@@ -294,7 +294,7 @@ class StorageAuthenticationTest {
             assertThat(proof.organizationId()).contains("organization");
             assertThat(proof.storageScope()).contains(scope);
             assertThat(proof.setupScope()).contains(currentSetup);
-            verify(sessions, times(1)).authenticate(eq(identity), eq("jti"), anyString(), any(), any());
+            verify(sessions, times(1)).authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any());
             var budgets = org.mockito.ArgumentCaptor.forClass(io.tapstate.adapters.mongostore.MongoReadBudget.class);
             verify(cache, times(1)).cloudSessions(eq(scope), budgets.capture());
             assertThat(budgets.getAllValues()).hasSize(1);
@@ -309,12 +309,12 @@ class StorageAuthenticationTest {
                     () -> { throw new AssertionError("validated setup scope must be reused"); },
                     TapstatePrincipal.cloudSession(proof.token()), proof);
             assertThat(caller.setup()).isEqualTo(currentSetup);
-            verify(sessions).authenticate(eq(identity), eq("jti"), anyString(), any(), any());
-            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any()))
+            verify(sessions).authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any());
+            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any()))
                     .thenThrow(new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "timeout"), null));
             assertThatThrownBy(proof.requireActive()::run).isInstanceOfSatisfying(TapstateException.class,
                     failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
-            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any())).thenReturn(Optional.empty());
+            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any())).thenReturn(Optional.empty());
             doThrow(StorageRuntime.unavailable()).when(configuration)
                     .requestAuthenticationSetup(eq(preparation), any(io.tapstate.adapters.mongostore.MongoReadBudget.class));
             assertThatThrownBy(proof.requireActive()::run).isInstanceOfSatisfying(TapstateException.class,
@@ -368,14 +368,14 @@ class StorageAuthenticationTest {
             assertThat(proof.setupScope()).contains(scope);
             assertThat(proof.storageScope()).isEmpty();
             assertThat(proof.organizationId()).contains("organization");
-            verify(counted, times(1)).authenticate(any(), anyString(), anyString(), any(), any());
+            verify(counted, times(1)).authenticate(any(), anyString(), anyString(), any(), any(), any());
             var evidence = proof.evidence().orElseThrow();
             clearInvocations(configuration, states);
             evidence.requireLocallyActive().run();
             verifyNoInteractions(configuration, states);
             clearInvocations(counted);
             proof.requireActive().run();
-            verify(counted, times(1)).authenticate(any(), anyString(), anyString(), any(), any());
+            verify(counted, times(1)).authenticate(any(), anyString(), anyString(), any(), any(), any());
             var recovered = new CachePreparation(scope.operationId(),
                     new CacheAuthScope(scope.clusterId(), 1, StorageBinding.Mode.CLOUD, "recovered-incarnation", 2));
             doReturn(new StorageSetupStateStore.View(
