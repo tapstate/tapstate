@@ -980,6 +980,23 @@ class OpenAiCompatibleClientTest {
                     withWorkingWizard, ignored -> { });
             assertThat(received.get()).containsKey("tool_choice");
 
+            Map<String, Object> withLastDiagnostics = Map.of(
+                    "proposalEnabled", true,
+                    "inputSelectionPending", true,
+                    "lastValidationDiagnostics", List.of(Map.of(
+                            "code", "TS0250005",
+                            "path", "relations[0].targetField",
+                            "reasonId", "missing-target-field")));
+            for (String fixPrompt : List.of(
+                    "\u8bf7\u6839\u636e\u4ee5\u4e0a\u6821\u9a8c\u9519\u8bef\u4fee\u590d\u4e0a\u4e00\u4e2a\u65b9\u6848\uff0c\u5e76\u91cd\u65b0\u751f\u6210\u6709\u6548\u7684\u6d41\u6c34\u7ebf\u914d\u7f6e\u63d0\u6848\u3002",
+                    "\u4fee\u590d\u8fd9\u4e2a\u9519\u8bef",
+                    "Fix the validation error")) {
+                localClient().propose(settings, List.of(Map.of("role", "user", "content", fixPrompt)),
+                        withLastDiagnostics, ignored -> { });
+                assertThat(received.get()).as("fix request with lastValidationDiagnostics must force tool_choice: %s", fixPrompt)
+                        .containsKey("tool_choice");
+            }
+
             localClient().propose(settings, List.of(Map.of("role", "user", "content", "Create a pipeline")),
                     sourcesInventory, ignored -> { });
             assertThat(received.get()).as("vague blank-input prompt must still allow clarification")
@@ -1048,6 +1065,7 @@ class OpenAiCompatibleClientTest {
 
             Map<String, Object> relation = (Map<String, Object>)
                     ((Map<String, Object>) properties.get("relations")).get("items");
+            assertThat((List<String>) relation.get("required")).contains("id", "targetField");
             Map<String, Object> relationProps = (Map<String, Object>) relation.get("properties");
             assertThat(String.valueOf(((Map<String, Object>) relationProps.get("targetField")).get("description")))
                     .contains("sub_array", "sub_doc", "flatten");

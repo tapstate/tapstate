@@ -59,6 +59,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     private static final String WIZARD_FIELDS = "fields";
     private static final String WIZARD_COLUMNS = "columns";
     private static final String WIZARD_CONFIG = "config";
+    private static final String WIZARD_TARGET_FIELD = "targetField";
     private static final java.util.regex.Pattern WORD_TOKEN_PATTERN = java.util.regex.Pattern.compile("[a-z0-9_]+");
     private static final java.util.regex.Pattern ENGLISH_REFUSAL_PATTERN = java.util.regex.Pattern.compile(
             "\\b(?:do\\s+not\\s+propose|don't\\s+propose|no\\s+proposal)\\b");
@@ -71,11 +72,12 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             "\u6539\u540d", "\u91cd\u547d\u540d", "\u6362\u6210", "\u66ff\u6362", "\u53bb\u6389",
             "\u53d6\u6d88", "\u5d4c\u5957", "\u5173\u8054", "\u6620\u5c04", "\u914d\u7f6e",
             "\u66f4\u65b0", "\u8bbe\u7f6e", "\u52a0\u4e0a", "\u5408\u5e76", "\u5c55\u5f00",
-            "\u805a\u5408", "\u8f93\u51fa", "\u5199\u5165", "\u540c\u6b65");
+            "\u805a\u5408", "\u8f93\u51fa", "\u5199\u5165", "\u540c\u6b65",
+            "\u4fee\u590d", "\u4fee\u6b63", "\u66f4\u6b63", "\u8865\u5168", "\u5efa\u6a21");
     private static final java.util.Set<String> ENGLISH_EDIT_WORDS = java.util.Set.of(
             "keep", "preserve", TRANSFORM_FILTER, "remove", "delete", "drop", "add", "change", "modify", "rename",
             "create", "update", "set", "nest", "embed", "join", "map", "replace", "configure", "generate",
-            "build", "switch", "move", "propose");
+            "build", "switch", "move", "propose", "fix", "repair", "correct", "resolve");
     private static final java.util.Set<String> NON_DISCRIMINATING_TABLE_NAMES = java.util.Set.of(
             "pipeline", "pipelines", WIZARD_TABLE, "tables", WIZARD_SOURCE, "sources",
             "destination", "destinations", "target", "targets", "draft", "drafts", "sync",
@@ -305,6 +307,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             if (isConcreteEditRequest(messages)
                     && (!Boolean.TRUE.equals(context.get("inputSelectionPending"))
                             || context.containsKey("workingWizard")
+                            || context.containsKey("lastValidationDiagnostics")
                             || mentionsExplicitSourceTable(messages, context))) {
                 requestBody.put("tool_choice", Map.of(JSON_TYPE, JSON_FUNCTION,
                         JSON_FUNCTION, Map.of("name", PROPOSE_PIPELINE)));
@@ -402,7 +405,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                     + "If the desired output entity or relationships are ambiguous, list the plausible input tables and ask the user to choose before proposing. Never pick the first table by default. "
                     + "For a concrete request to create or change the pipeline, return a proposal by calling propose_pipeline. "
                     + "Copy the complete currentWizard (or workingWizard when present in context, which represents the latest unapplied proposal from this conversation) and change only the requested fields. Preserve existing IDs, root source, table, keys, relations, transforms, and an unfinished destination unless the user asks to change them. "
-                    + "When lastValidationDiagnostics is present in context, fix each reported validation error directly in the next candidateWizard. "
+                    + "When lastValidationDiagnostics is present in context, call propose_pipeline directly to fix each reported validation error in workingWizard (or candidateWizard); do not reply with prose alone. "
                     + "candidateWizard must use the complete Builder view shape: root, relations, transforms, destinationSourceId, destinationTable, and destinationWriteMode. "
                     + "Each relation is a nested Builder relation node with id (globally unique non-blank ID distinct from root and all other relations, with no '.' characters), source, table, type (flatten, sub_array, sub_doc, or existing sub_rollup), targetField (required non-blank output field name for sub_array and sub_doc; omit or leave empty for flatten and sub_rollup; never use DSL path), primaryKey (the canonical child row key fields; required on every relation, non-empty for new sub_array and sub_doc relations, and may be an empty array for flatten; preserve existing relations' type, primaryKey, and arrayKey untouched unless editing that relation), conditions (one childKey/parentKey pair per join key), transforms, and children. Do not set legacy arrayKey for new relations. "
                     + "Use type sub_array for one-to-many relationships; put the complete composite relationship in conditions, pairing every child field with its parent field. Put further related tables in children under their actual parent relation. "
@@ -600,8 +603,8 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                 "Canonical child row key fields (compiles to embed[].key). Required on every relation; provide the child table's key fields for new sub_array and sub_doc relations, or an empty array for flatten. Preserve existing relations' primaryKey (including [] on flatten, sub_rollup, or legacy arrayKey-only relations) unless editing that relation."));
         properties.put("arrayKey", schemaArray(string,
                 "Deprecated legacy array identity fields. Omit for new relations and use primaryKey instead; preserve existing arrayKey on unchanged relations, or set an empty array to clear it when primaryKey is set."));
-        properties.put("targetField", Map.of(JSON_TYPE, JSON_STRING,
-                JSON_DESCRIPTION, "Required non-blank output field name for sub_array and sub_doc; omit or leave empty for flatten and sub_rollup. Do not use DSL path."));
+        properties.put(WIZARD_TARGET_FIELD, Map.of(JSON_TYPE, JSON_STRING,
+                JSON_DESCRIPTION, "Required: output field name for sub_array/sub_doc; '' for flatten/sub_rollup; never DSL path."));
         properties.put("key", Map.of(JSON_TYPE, JSON_STRING,
                 JSON_DESCRIPTION, "Deprecated legacy single-key fallback; populate conditions with {childKey, parentKey} pairs instead."));
         properties.put(WIZARD_PARENT_KEY, Map.of(JSON_TYPE, JSON_STRING,
@@ -614,8 +617,8 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         } else {
             properties.put(WIZARD_CHILDREN, schemaArray(relationSchema(string, conditionArray, transformArray, depth + 1)));
         }
-        return schemaObject(properties, List.of(WIZARD_SOURCE, WIZARD_TABLE, "type", WIZARD_PRIMARY_KEY,
-                "conditions", WIZARD_TRANSFORMS, WIZARD_CHILDREN));
+        return schemaObject(properties, List.of("id", WIZARD_SOURCE, WIZARD_TABLE, "type", WIZARD_TARGET_FIELD,
+                WIZARD_PRIMARY_KEY, "conditions", WIZARD_TRANSFORMS, WIZARD_CHILDREN));
     }
 
     private static Map<String, Object> schemaObject(Map<String, Object> properties, List<String> required) {
