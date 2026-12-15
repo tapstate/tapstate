@@ -492,6 +492,48 @@ class ValidationLinearRulesTest {
     }
 
     @Test
+    void directIntegerKeyProjectionKeepsTheExactPhysicalIdentity() {
+        var definition = declarations("""
+                transforms: [{ id: copied, from: src.orders, type: map, fields: { id: '=after.id' } }]
+                serve: { from: copied, sync: [{ id: output, source: target, match_fields: [id] }] }
+                """);
+        try (var program = new ValidationReplay(definition, List.of("id"), "orders", () -> {})) {
+            for (Number key : List.of(Byte.MIN_VALUE, Short.MAX_VALUE, Integer.MIN_VALUE, 9007199254740993L, Long.MIN_VALUE, Long.MAX_VALUE)) {
+                var typed = new ValidationValues.Typed("exact-number", "integer", "binding", "builtin", key);
+                var source = row(Map.of("id", typed));
+                assertThat(program.apply(source).getFirst().fields()).containsEntry("id", key.longValue());
+                assertThat(source.fields()).containsEntry("id", typed);
+            }
+            var integer = new ValidationValues.Typed("exact-number", "int", "binding", "builtin", 7);
+            var wrapped = new ValidationValues.Typed("exact-number", "integer", "binding", "builtin", integer);
+            assertThat(program.apply(row(Map.of("id", wrapped))).getFirst().fields()).containsEntry("id", 7L);
+            var text = new ValidationValues.Typed("text", "varchar", "binding", "builtin", "7");
+            assertThatThrownBy(() -> program.apply(row(Map.of("id", text)))).isInstanceOf(TapstateException.class);
+        }
+    }
+
+    @Test
+    void unrelatedOrChainedCalculationsDoNotAuthorizeAParentKeyReplacement() {
+        var typed = new ValidationValues.Typed("exact-number", "bigint", "binding", "builtin", 7L);
+        var input = row(Map.of("id", typed, "other", 7L));
+        for (String steps : List.of(
+                "{ id: mapped, from: src.orders, type: map, fields: { id: '=after.other' } }",
+                "{ id: mapped, from: src.orders, type: map, fields: { id: '=after.id + 1' } }",
+                "{ id: mapped, from: src.orders, type: map, fields: { id: '=after.id + 0' } }",
+                "{ id: first, from: src.orders, type: filter, expr: 'after.other == 7' }, "
+                        + "{ id: mapped, from: first, type: map, fields: { id: '=after.id' } }")) {
+            var definition = declarations("""
+                    transforms: [%s]
+                    serve: { from: mapped, sync: [{ id: output, source: target, match_fields: [id] }] }
+                    """.formatted(steps));
+            try (var program = new ValidationReplay(definition, List.of("id"), "orders", () -> {})) {
+                assertThatThrownBy(() -> program.apply(input)).isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.args()).containsEntry("field", "validation.replayIdentity"));
+            }
+        }
+    }
+
+    @Test
     void changingParentKeysCannotCertifyAReplayCount() {
         var script=declarations("""
                 transforms: [{ id: constant, from: src.orders, type: js, script: 'function process(r){r.after.id=1;return r;}' }]

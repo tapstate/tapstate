@@ -21,6 +21,7 @@ final class ValidationReplay implements AutoCloseable {
     private final String source;
     private final List<String> parentFields;
     private final List<String> projectedParentFields;
+    private final Set<String> directKeyCopies = new HashSet<>();
     private final List<String> outputFields;
     private final boolean append;
     private final Runnable guard;
@@ -68,6 +69,13 @@ final class ValidationReplay implements AutoCloseable {
                     }
                     case TransformBody.MapProjection map -> {
                         if (expansion && !unwound && !append) renameKeys(keys, map);
+                        if (steps.size() == 1 && map.softDelete() == null) {
+                            for (String key : parentFields) {
+                                if (map.fields().get(key) instanceof FieldRule.Computed copy
+                                        && key.matches("[a-zA-Z_][a-zA-Z_0-9]*") && copy.celExpr().equals("after." + key))
+                                    directKeyCopies.add(key);
+                            }
+                        }
                         yield StatelessTransforms.map(MapSpec.from(map));
                     }
                     case TransformBody.Filter filter -> StatelessTransforms.filter(filter.expr());
@@ -162,7 +170,7 @@ final class ValidationReplay implements AutoCloseable {
                     String original = parentFields.get(i);
                     String projected = projectedParentFields.get(i);
                     if (!row.fields().containsKey(original) || !output.fields().containsKey(projected)
-                            || !Objects.equals(row.fields().get(original), output.fields().get(projected))) throw identity();
+                            || !sameParentKey(original, row.fields().get(original), output.fields().get(projected))) throw identity();
                 }
                 var key=outputFields.stream().map(name->plainValue(output.fields().get(name))).toList();
                 if(key.stream().anyMatch(Objects::isNull) || !seen.add(key))throw identity();
@@ -170,6 +178,18 @@ final class ValidationReplay implements AutoCloseable {
             result.add(output);
         }
         return result;
+    }
+
+    private boolean sameParentKey(String field, Object input, Object output) {
+        if (Objects.equals(input, output)) return true;
+        // A direct CEL read returns the widened integer without its physical codec wrapper.
+        if (!directKeyCopies.contains(field) || !(output instanceof Long) || !(input instanceof ValidationValues.Typed))
+            return false;
+        while (input instanceof ValidationValues.Typed typed) {
+            if (!typed.logicalType().equals("exact-number")) return false;
+            input = typed.value();
+        }
+        return output.equals(expressionScalar(input));
     }
 
     private static TapstateException identity() {
