@@ -21,6 +21,30 @@ class OperatorCoordinatePlanTest {
             "claim",new NestTable("claims",List.of("claim_id")),
             "country",new NestTable("countries",List.of("country_id")));
 
+    @Test void snapshotQueriesShrinkBeforeRejectingAnExhaustedProcessorBudget() {
+        var budget = io.tapstate.core.lifecycle.ParallelismBudget.DEFAULTS;
+        assertThat(OperatorCoordinatePlan.snapshotWidth("p", "doc", 3, 16, 1, budget)).isEqualTo(2);
+        var lastSlot = new io.tapstate.core.lifecycle.ParallelismBudget(16, 8, 262144L, 49);
+        assertThat(OperatorCoordinatePlan.snapshotWidth("p", "doc", 3, 16, 1, lastSlot)).isOne();
+        assertThatThrownBy(() -> OperatorCoordinatePlan.snapshotWidth("p", "doc", 8, 16, 1, budget))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(ActuationError.NO_SAFE_PARALLELISM));
+    }
+
+    @Test void snapshotBranchesShareOneWidthPerNestWithinThatNodesMemberBudget() {
+        var plan = plan();
+        var doc = plan.nests().get("doc").topology().assembler().name();
+        var other = plan.nests().get("other").topology().assembler().name();
+        var prepared = plan.withSnapshotChildren(List.of(
+                new OperatorCoordinatePlan.SnapshotChild("doc", doc, "src", "customers", "policy", "policies", 1, List.of("customer_id"), 10),
+                new OperatorCoordinatePlan.SnapshotChild("doc", doc, "src", "customers", "claim", "claims", 2, List.of("policy_id"), 10),
+                new OperatorCoordinatePlan.SnapshotChild("other", other, "src", "customers", "policy", "policies", 1, List.of("customer_id"), 10)));
+        var shape = io.tapstate.runtime.engine.ExecutionShape.totalOne();
+        var budget = new io.tapstate.core.lifecycle.ParallelismBudget(16, 8, 262144L, 4);
+        // The first node has three blocking vertices and the second has one.
+        assertThat(prepared.snapshotWidths("p", shape, budget)).containsExactlyInAnyOrderEntriesOf(Map.of(doc, 1, other, 2));
+    }
+
     @Test void compiledRolesCoverLiteralRootEmbedsLookupsReferencesAndEveryJoinResource() {
         var plan = plan(); var nest = plan.nests().get("doc");
         assertThat(nest.topology().vertices()).hasSize(2);

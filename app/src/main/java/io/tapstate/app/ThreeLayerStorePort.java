@@ -113,6 +113,12 @@ final class ThreeLayerStorePort implements StorePort {
         active();
         return bound.cache().srsReplicaLookup(business(), this::active);
     }
+    Map<SrsReplicaSettingsStore.Identity, SrsReplicaSettingsStore.Settings> replicaSettings(
+            List<SrsReplicaSettingsStore.Identity> identities) {
+        active();
+        return configuration.srsReplicaSettings().getAll(identities);
+    }
+
     private record Control(PipelineIntentScope scope, WorkloadClaimFence claim, Runnable active,
             MongoConfigurationDomain.AuthoringModels models) {}
 
@@ -598,7 +604,12 @@ final class ThreeLayerStorePort implements StorePort {
             var desired = current.filter(valueAtStart -> !valueAtStart.deleted()).map(PipelineIntentSnapshot::desired);
             var intent = new StartIntent(desired, Optional.of(original), current.map(PipelineIntentSnapshot::intentRevision).orElse(0L));
             var checkpoint = desired.isPresent() && value.preparation().phase() == PipelinePreparation.Phase.COMPLETE
-                    ? Optional.of(bound.cache().startCheckpoint(original, ThreeLayerStorePort.this::active)) : Optional.<CheckpointDoc>empty();
+                    ? Optional.of(bound.cache().startCheckpoint(original, ThreeLayerStorePort.this::active,
+                            value.pipeline().transforms() != null && value.pipeline().transforms().stream().anyMatch(step ->
+                                    step instanceof io.tapstate.core.model.Step.Use
+                                    || step instanceof io.tapstate.core.model.Step.Inline inline
+                                    && inline.body() instanceof io.tapstate.core.model.TransformBody.Nest)))
+                    : Optional.<CheckpointDoc>empty();
             active();
             if (checkpoint.isPresent()) requireCompatibleJoin(original, value.pipeline());
             return new StartEntry(value.pipeline(), intent, checkpoint);

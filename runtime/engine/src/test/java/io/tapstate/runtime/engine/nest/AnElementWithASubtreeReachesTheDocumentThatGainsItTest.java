@@ -53,6 +53,42 @@ class AnElementWithASubtreeReachesTheDocumentThatGainsItTest {
     private final TestOutbox assemblerOut = new TestOutbox(256);
 
     @Test
+    void replicaMoveReadsTheCompactDescendantAndCarriesItToTheNewRoot() throws Exception {
+        var policies = policies();
+        int policyOrdinal = TOPOLOGY.snapshotBranches().stream().filter(branch -> branch.edge().alias().equals("policy"))
+                .findFirst().orElseThrow().ordinal();
+        var reads = new ArrayList<String>();
+        var claim = claim(3, "K1", "P1");
+        var policy = policy(2, "P1", "C1");
+        var assembler = assembler().withReplicaSnapshotRows(new NestBinding.ReplicaSnapshotRows() {
+            @Override public List<NestTopology.Branch> branches() { return TOPOLOGY.snapshotBranches(); }
+            @Override public List<String> rowKey(int ordinal) { return List.of(ordinal == policyOrdinal ? "policy_id" : "claim_id"); }
+            @Override public java.util.Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                throw new AssertionError("unexpected discovery");
+            }
+            @Override public Map<Object, Map<String, Object>> selected(int ordinal, Map<Object, Map<String, Object>> keys) {
+                var event = ordinal == policyOrdinal ? policy : claim;
+                reads.add(event.src());
+                return Map.of(keys.keySet().iterator().next(), event.after());
+            }
+        });
+        root(assembler, "C1");
+        root(assembler, "C2");
+        upward(assembler, through(policies, OWN_ROWS, policy));
+        upward(assembler, through(policies, CLAIMS, claim));
+        reads.clear();
+        var inbox = new TestInbox();
+        inbox.queue().addAll(through(policies, OWN_ROWS, policyMoved(4, "P1", "C1", "C2")));
+        assembler.process(FROM_POLICIES, inbox);
+        var emitted = assemblerOut.queue(0).stream().map(Envelope.class::cast).map(Envelope::after).toList();
+        assertThat(emitted).hasSize(2);
+        assertThat(emitted.getFirst()).containsEntry("customer_id", "C1").containsEntry("policies", List.of());
+        assertThat(emitted.getLast()).containsEntry("customer_id", "C2").containsEntry("policies", List.of(
+                row("policy_id", "P1", "customer_id", "C2", "policy_no", "PN-P1", "claims", List.of(claim.after()))));
+        assertThat(reads).containsExactly("claim");
+    }
+
+    @Test
     void theClaimsUnderAMovedPolicyArriveWithIt() throws Exception {
         ResolverProcessor policies = policies();
         AssemblerProcessor assembler = assembler();

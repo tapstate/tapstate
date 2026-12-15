@@ -1072,6 +1072,15 @@
         "Old documents without initialLoad remain readable as unknown progress. Rebuild derives a new projection from current facts; no legacy import, automatic migration or previous-run counter adoption is permitted."
       ]
     },
+    "cache-nest-full-load-replay-v1": {
+      "goal": "Recover possible target effects and the contiguous full-load checkpoint from the same admitted CACHE generation.",
+      "entry": "Reopen the original pipeline, NEST step and snapshot epoch under a current claim. Validate the registered batch identities and digests and the retained per-table capture handoff before scan or replay. Missing required state follows explicit CACHE recovery and target preparation.",
+      "prerequisites": [
+        "Fix the per-table capture binding, ring epoch, model and committed cutoff before scanning. Skip completed tables. Reopen an incomplete table from its beginning under the original snapshot epoch, with the original CDC handoff and validated target replay.",
+        "Install and verify both namespaces and their indexes during managed CACHE preparation. A missing expected progress row, registered batch or retained log interval does not grant initialization rights.",
+        "A possible target effect is settled only by verified target ownership and result, the matching state effect, and its durable progress. A target key alone does not prove ownership. Isolate older target requests before permitting overlapping replay."
+      ]
+    },
     "cache-nest-missing-objects-v1": {
       "goal": "Continue only from complete original durable Nest state, including responsibility for missing object references; otherwise require explicitly scoped recovery.",
       "entry": "Original runtime restart using its stored RootAssembly, matching lookup rows, reverse references and original source positions in the same admitted CACHE placement; for explicit keys verify original scheme and covered positions, including unfinished handovers. Unknown historical keys require verified common-cutoff initialization or a separate full rebuild. Keep unresolved CONFIG intervals protected regardless of CACHE success. Storage recovery via storage.recovery.plan/confirm remains the only admitted rebuild entry.",
@@ -1831,6 +1840,10 @@
     "cache-initial-load-projection-v2": {
       "atomicDomain": "CACHE",
       "fencing": "Keep the exact clusterId/bindingVersion/cacheIncarnation/pipelineId/stateGeneration scope and the original full PIPELINE_ACTUATION claim fence. Prove live ownership and current scope/epoch in the same CACHE transaction; old scope, execution or revoked guard cannot publish. CONFIG is not a CACHE fence. Read-only views cannot mutate."
+    },
+    "cache-nest-full-load-replay-v1": {
+      "atomicDomain": "CACHE",
+      "fencing": "Use the original CACHE client and one session to condition registration, receipt publication and retirement on the live pipeline claim, state generation, exact placement and progress revision. Register the immutable batch and expected digest atomically before any protected target call. Target I/O and assembly writes use their existing independent boundaries. Advance the protected settlement prefix only through consecutive batches with both confirmations. A batch ordinal is not a connector position. Only publish table completion after the reader ends and both confirmation paths settle for that table. Remove a settled entry and update its expected digest set in the same CACHE transaction. Check older target effects separately before replay or removal."
     },
     "cache-nest-single-root-v1": {
       "atomicDomain": "CACHE",
@@ -4344,15 +4357,15 @@
     },
     {
       "id": "mongo.cache.nest_state",
-      "resourceVersion": 1,
-      "proposalVersion": 4,
+      "resourceVersion": 2,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "nest_state"
       ],
-      "responsibility": "Write-through Nest payload state including pending parents and a v1 sparse set of slot paths, lookup namespaces and composite keys absent from the last emitted root document. Optional v1 per-target visibility, typed ordered keys, conflict values, plan identity and covered source positions travel with RootAssembly and the first parked root handover chunk. Root records encode this optional history as a versioned compact extension, sharing equal source vectors within one root. Readers also accept the original UID 2 roots and the earlier object-valued v1 history. An absent history never establishes a prior target identity.",
+      "responsibility": "Write-through Nest payload state. Outer format 3 retains the existing placement and key identity and carries a state document with kind, payloadVersion and payload. Supported shapes are root assembly, resolver state, parked subtree fragments, lookup rows and reverse-reference buckets. Preserve release routing, pending markers and target output history. Keep an optional versioned delete receipt on a root tombstone for explicit unique outputs. Persist the original projected key and owner values with the original root order and covered positions before dispatch. An exact unconfirmed replay must check its target binding and owner. Refuse ambiguous or missing evidence without acknowledging the event. Retire the receipt with the tombstone or on replacement of the root. The first BSON stage preserves full private images and ordered append assembly. Proven legacy state is retained for explicit reset and full rebuild; absence, corruption and unsupported formats are distinct.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4361,13 +4374,67 @@
       ],
       "recovery": "cache-nest-missing-objects-v1",
       "consistency": "cache-nest-single-root-v1",
-      "growth": "Existing Nest state growth and storage limits are retained. Bound one current output entry per explicit physical target and root by key widths and contributing source count. Omit history payloads for inferred keys. Retain complete typed values, original target identity and lossless source tokens. Count encoded history against root, handover and batch limits before release. The added set is proportional to currently missing references of each root, contains identities rather than copied customer rows, and is cleared or recomputed after completion, retargeting, deletion or subsequent root output; no extra per-event or per-run history.",
+      "growth": "Existing Nest state growth and storage limits are retained. Bound one current output entry per explicit physical target and root by key widths and contributing source count. Omit history payloads for inferred keys. Retain complete typed values, original target identity and lossless source tokens. Count encoded history against root, handover and batch limits before release. The added set is proportional to currently missing references of each root, contains identities rather than copied customer rows, and is cleared or recomputed after completion, retargeting, deletion or subsequent root output; no extra per-event or per-run history. Count BSON payloads including at most one outstanding deletion image per deleted root against the same root, handover and batch bounds. Remove redundant images only where the deployed replica read path proves it can recover them.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
         "runtime/engine/src/main/java/io/tapstate/runtime/engine/nest/RootAssembly.java",
         "runtime/engine/src/main/java/io/tapstate/runtime/engine/nest/AssemblerProcessor.java",
         "runtime/engine/src/test/java/io/tapstate/runtime/engine/nest/AMissingObjectReferenceKeepsTheRootDocumentTest.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/nest/ADocumentGoesOutAtOnceAndThenOnceAWindowTest.java",
+        "e2e/src/test/java/io/tapstate/e2e/DefaultKeyMoveRecoveryIT.java",
         "arch-tests/src/test/java/io/tapstate/archtests/NestStateSerialFormGatesTest.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.nest_full_load_progress",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "nest_full_load_progress"
+      ],
+      "responsibility": "Hold the root table full-load settlement prefix and batch inventory. One versioned record per pipeline state generation, NEST step, snapshot epoch and source-qualified root table retains the capture bindings and table cutoffs, registered and settled batch ordinals, bounded pending batch identities and digests, and revision. The replay record uses the same identity prefix followed by a monotonic ordinal. The coordinator publishes table completion through the existing snapshot boundary after the table read ends and all confirmations settle.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoNestFullLoadStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoNestFullLoadStore"
+      ],
+      "recovery": "cache-nest-full-load-replay-v1",
+      "consistency": "cache-nest-full-load-replay-v1",
+      "growth": "Scoped to active root tables and their configured bounded number of unsettled batches. Account for expected digest entries. Compact completed tables to their final progress and use existing generation retirement.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoDirectChannelStoreIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/AQuietNestTableResumesAfterRestartIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.nest_full_load_replay",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "nest_full_load_replay"
+      ],
+      "responsibility": "Retain possible target effects independently of root assembly state. The versioned batch record binds the source-qualified root table, original snapshot epoch and batch ordinal, claim, covered source coordinates, root identities, physical target, resolved action and ordered typed match values. Track target and state receipts separately. Recover old, isolated effects even when the source root is absent.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoNestFullLoadStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoNestFullLoadStore"
+      ],
+      "recovery": "cache-nest-full-load-replay-v1",
+      "consistency": "cache-nest-full-load-replay-v1",
+      "growth": "Bound encoded bytes and fan-out of a batch and count and encoded bytes of unsettled and awaiting-removal batches per pipeline. Backpressure new dispatch while existing receipts and cleanup advance. Retain unresolved effects across attempts and with no time-based expiry; preserve the safe checkpoint when the applicable limit prevents safe progress.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoDirectChannelStoreIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java"
       ]
     },
     {

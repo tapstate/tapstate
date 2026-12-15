@@ -2,6 +2,8 @@ package io.tapstate.app;
 
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConfigurationBootstrap;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.pdk.ConnectorRef;
@@ -10,6 +12,16 @@ import io.tapstate.app.fixture.PreparedPinnedSnapshotSource;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.Envelope;
+import io.tapstate.core.model.Embed;
+import io.tapstate.core.model.EmbedAs;
+import io.tapstate.core.model.NestRoot;
+import io.tapstate.core.model.TransformBody;
+import io.tapstate.runtime.engine.nest.NestTopology;
+import io.tapstate.runtime.engine.nest.NestTable;
+import io.tapstate.runtime.engine.nest.RootAssembly;
+import io.tapstate.runtime.engine.nest.ElementRef;
+import org.bson.Document;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.PipelineState;
@@ -252,7 +264,7 @@ class PreparedSrsSnapshotIT {
 
     @ParameterizedTest @ValueSource(strings = {"progress", "membership", "expired", "owner"})
     void aChangedSuppliedArrivalCannotReadRowsOrPublishItsPin(String change) throws Exception {
-        withFixture(f -> {
+        withFixture(-1L, change.equals("owner"), f -> {
             var runtime = f.domain.runtimeSrs(f.run.cacheScope(), () -> {});
             SrsStoreViews views = (scope, guard) -> { guard.run(); return runtime; };
             var observed = runtime.consumers().progress(f.run.context()).orElseThrow();
@@ -468,6 +480,182 @@ class PreparedSrsSnapshotIT {
         });
     }
 
+    @Test void expiryAfterAnotherConsumerAdvancesRefusesTheOriginalWindowWithoutRetiringEvidence() throws Exception {
+        withFixture(f -> {
+            var run = f.run;
+            var cache = run.cacheScope();
+            f.domain.prepareSrsLogManagement(cache, () -> {});
+            var stores = f.domain.runtimeSrs(cache, () -> {});
+            var consumers = stores.consumers();
+            var table = "t2";
+            var ring = SrsRingbuffer.ringName(f.chain(), table);
+            var tables = Set.of("t1", table);
+            var models = new LinkedHashMap<String, SrsModelKey>();
+            stores.chains().requestTables(f.chain(), tables, f.capture);
+            for (var name : tables) {
+                var model = new SrsModelKey(f.chain(), name, cache.cacheIncarnation(), 1, 0);
+                var shape = new SourceTable(name, List.of(new SourceField("id", "integer")), List.of("id"), List.of());
+                stores.models().publish(new SrsModel(model, SrsRingbuffer.ringName(f.chain(), name), shape, 0), f.capture);
+                models.put(name, model);
+            }
+            assertThat(stores.chains().publishServingTables(f.chain(), 1, tables, f.capture)).isTrue();
+            assertThat(consumers.pinSnapshot(run.context(), run.membershipRevision(),
+                    consumers.progress(run.context()).orElseThrow().revision(),
+                    new SrsSnapshotPin(1, "seam", models), run.originalClaim())).isTrue();
+            var original = consumers.progress(run.context()).orElseThrow();
+            var holder = f.domain.nestFullLoad(run, "step", "t1", () -> {});
+            holder.pin("capture", original, Map.of(table, new io.tapstate.adapters.mongostore.MongoNestFullLoadStore.Replica(1, 1)));
+            var keys = List.of("A");
+            var ordinal = holder.register("view", "id", keys);
+            holder.dispatch("view", "id", keys);
+            holder.targetConfirmed("view", "id", keys);
+            var inventory = SystemCollections.CACHE_NEST_FULL_LOAD_PROGRESS.on(f.database);
+            var batches = SystemCollections.CACHE_NEST_FULL_LOAD_REPLAY.on(f.database);
+            var evidence = new Document("_id.ordinal", ordinal);
+            var pending = batches.find(evidence).first();
+            var before = inventory.find().first();
+            assertThat(before).containsEntry("settled", 0L);
+            assertThat(pending).containsEntry("state", false).containsEntry("confirmed", keys);
+            var peer = f.peer();
+            var now = Instant.parse("2026-12-13T08:00:00Z");
+            var log = stores.log();
+            log.storeAll(ring, 0, List.of(
+                    new SrsLogRecord("old", Op.INSERT, now.minus(Duration.ofDays(2)).toEpochMilli(),
+                            null, Map.of("id", 42), 0, f.capture, 1),
+                    new SrsLogRecord("current", Op.INSERT, now.toEpochMilli(),
+                            null, Map.of("id", 43), 0, f.capture, 1)));
+            assertThat(consumers.beginWriterRun(peer.context(), peer.membershipRevision(), "peer-run",
+                    Map.of(table, List.of("target-b")), peer.originalClaim())).isTrue();
+            var ack = new io.tapstate.core.event.ChainPosition(new SourceOrder(1, 1), "current");
+            assertThat(consumers.advanceWriter(peer.context(), peer.membershipRevision(), "peer-run", table, "target-b",
+                    new WriterProgress(ack.order(), ack), peer.originalClaim())).isTrue();
+            var peerPosition = consumers.progress(peer.context()).orElseThrow();
+            assertThat(peerPosition.ringDoneThrough()).containsEntry(table, 1L);
+            log.trim(ring, 1, f.capture);
+            assertThat(log.bounds(ring).trimmedThrough()).isEqualTo(-1);
+            ScopedPipelineCaptureCoordinator.requireLoadWindow(log, ring, -1);
+            var policy = stores.chains().setRetentionPolicy(f.chain(), 0, Map.of("t1", 1, table, 1), false, f.capture).orElseThrow();
+            log.trimExpired(f.chain(), ring, table, policy.revision(), now, f.capture);
+            try (var cold = MongoCacheDomain.connect(f.endpoint, Duration.ofSeconds(5), "cold-nest-window")) {
+                var reopened = cold.runtimeSrs(cache, () -> {});
+                assertThat(reopened.log().bounds(ring).trimmedThrough()).isZero();
+                assertThat(reopened.log().load(ring, 1)).isPresent();
+                var through = reopened.consumers().progress(run.context()).orElseThrow().ringDoneThrough().get(table);
+                assertThatThrownBy(() -> ScopedPipelineCaptureCoordinator.requireLoadWindow(reopened.log(), ring, through))
+                        .isInstanceOfSatisfying(TapstateException.class, error -> {
+                            assertThat(error.code()).isEqualTo(io.tapstate.runtime.srs.CaptureError.SRS_RESUME_WINDOW_EXPIRED);
+                            assertThat(error.args()).containsEntry("sequence", 0L).containsEntry("trimmedThrough", 0L);
+                        });
+                assertThat(reopened.consumers().progress(run.context())).contains(original);
+                assertThat(reopened.consumers().progress(peer.context())).contains(peerPosition);
+                assertThat(inventory.find().first()).isEqualTo(before);
+                assertThat(batches.find(evidence).first()).isEqualTo(pending);
+            }
+        });
+    }
+
+    @Test void aReadyChildAtNinetyCannotSupplyTheRootPinnedAtOneHundred() throws Exception {
+        withFixture(100L, false, f -> {
+            var run = f.run;
+            var cache = run.cacheScope();
+            var consumers = f.stores.consumers();
+            var table = "t2";
+            String ring = SrsRingbuffer.ringName(f.chain(), table);
+            var models = new LinkedHashMap<String, SrsModelKey>();
+            for (String name : List.of("t1", table)) {
+                var key = new SrsModelKey(f.chain(), name, cache.cacheIncarnation(), 1, 0);
+                var shape = new SourceTable(name, List.of(new SourceField("_id", "integer")), List.of("_id"), List.of());
+                f.stores.models().publish(new SrsModel(key, SrsRingbuffer.ringName(f.chain(), name), shape, 0), f.capture);
+                models.put(name, key);
+            }
+            var initial = consumers.progress(run.context()).orElseThrow();
+            assertThat(initial.ringDoneThrough()).containsEntry(table, 100L);
+            assertThat(consumers.pinSnapshot(run.context(), run.membershipRevision(), initial.revision(),
+                    new SrsSnapshotPin(1, "seam", models), run.originalClaim())).isTrue();
+            var controls = f.domain.srsReplicaControls(cache, () -> {});
+            var input = new ScopedNestReplicaLookups.Input(run, "source", f.chain(), "sales", "", table,
+                    initial.ringDoneThrough().get(table), 1, List.of("_id"), "_original_id");
+            var id = input.id();
+            var anchor = new SrsTableCheckpoint(models.get(table), 90);
+            var reserved = controls.reserveFirst(id, 1);
+            var build = reserved.startBuild("job", 1, anchor);
+            assertThat(controls.replace(reserved, build)).isTrue();
+            var rows = f.database.getCollection(reserved.collection());
+            rows.createIndex(new Document("order_id", 1));
+            rows.insertOne(new Document("_id", 42).append("order_id", 101).append("qty", 1));
+            var chasing = build.finishScan("job", anchor);
+            assertThat(controls.replace(build, chasing)).isTrue();
+            var ready = chasing.publishReady("job");
+            assertThat(controls.replace(chasing, ready)).isTrue();
+            var log = f.stores.log();
+            var updated = Map.<String, Object>of("_id", 42, "order_id", 101, "qty", 2);
+            log.storeAll(ring, 91, java.util.stream.IntStream.rangeClosed(91, 100).mapToObj(seq ->
+                    new SrsLogRecord("event-" + seq, seq == 95 ? Op.UPDATE : Op.INSERT, seq,
+                            seq == 95 ? Map.<String, Object>of("_id", 42, "order_id", 101, "qty", 1) : null,
+                            seq == 95 ? updated : Map.<String, Object>of("_id", seq, "order_id", 102, "qty", 1),
+                            0, f.capture, 1)).toList());
+            ScopedPipelineCaptureCoordinator.requireLoadWindow(log, ring, 100);
+            var child = new Embed("t2", Map.of("order_id", "_id"), EmbedAs.ARRAY, "items", List.of("_id"), null, null, null);
+            var spec = new TransformBody.Nest(null, null, new NestRoot("t1", List.of("_id"), null, null, List.of(child)));
+            var tree = NestTopology.compile("pipeline", "step", spec, name -> new NestTable(name, List.of("_id")));
+            String owner = tree.assembler().name();
+            var selection = new ScopedNestReplicaLookups.SnapshotInput(input, 1, table, ready.generation(), 1, 16, 8192);
+            var lookups = new ScopedNestReplicaLookups(Map.of(), Map.of(owner, List.of(selection)), null,
+                    Map.of(owner, tree.snapshotBranches()), Map.of(owner, 1));
+            var attempts = new java.util.concurrent.CountDownLatch(2);
+            var observed = org.mockito.Mockito.mock(SrsReplicaControlStore.class);
+            org.mockito.Mockito.when(observed.load(id)).thenAnswer(invocation -> {
+                var current = controls.load(id);
+                if (current.orElseThrow().acknowledgedThrough() == 90) attempts.countDown();
+                return current;
+            });
+            var hz = member(log);
+            try (var authorization = ExecutionAuthorization.scoped(cache, f.domain.workloadClaims(cache), Duration.ofSeconds(2),
+                    System::nanoTime, () -> true)) {
+                hz.getUserContext().put(ExecutionAuthorization.USER_CONTEXT_KEY, authorization);
+                hz.getUserContext().put(SrsStoreViews.USER_CONTEXT_KEY, f.domain);
+                hz.getUserContext().put(ScopedNestReplicaLookups.STORES, (ScopedNestReplicaLookups.OpenStores)
+                        (scope, active) -> new ScopedNestReplicaLookups.Stores(observed, f.domain.srsReplicaLookup(scope, active)));
+                var reader = lookups.bindSnapshot(hz, tree.assembler());
+                var root = Envelope.read(1, "t1", Map.of("_id", 101), null).withOrder(SourceOrder.snapshotRow(1));
+                var read = new java.util.concurrent.FutureTask<>(() -> reader.read(List.of(root)).orElseThrow());
+                Thread.ofVirtual().start(read);
+                try {
+                    assertThat(attempts.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                    assertThat(read.isDone()).isFalse();
+                    var write = new SrsReplicaControl.Write("apply-through-100", 100);
+                    var pending = ready.beginWrite("job", write);
+                    assertThat(controls.replace(ready, pending)).isTrue();
+                    for (long seq = 91; seq <= 100; seq++) {
+                        var image = new Document(log.load(ring, seq).orElseThrow().after());
+                        if (seq == 95) assertThat(rows.replaceOne(new Document("_id", 42), image).getModifiedCount()).isOne();
+                        else rows.insertOne(image);
+                    }
+                    assertThat(read.isDone()).isFalse();
+                    assertThat(controls.replace(pending, pending.confirmWrite("job", write))).isTrue();
+                    var batch = read.get(10, java.util.concurrent.TimeUnit.SECONDS);
+                    assertThat(batch).singleElement().satisfies(item -> assertThat(item.row().after()).isEqualTo(updated));
+                    var assembly = new RootAssembly();
+                    assembly.applyRoot(root.after(), SourceOrder.snapshotRow(1));
+                    assembly.applyElement(new ElementRef(List.of("items"), null, List.of(42), null),
+                            batch.getFirst().row().after(), SourceOrder.snapshotRow(1), batch.getFirst().row().positions());
+                    assertThat(assembly.render(tree.slots())).contains(Map.of("_id", 101, "items", List.of(updated)));
+                } finally {
+                    read.cancel(true);
+                }
+            } finally {
+                hz.shutdown();
+            }
+            assertThat(consumers.beginWriterRun(run.context(), run.membershipRevision(), "writer",
+                    Map.of("t1", List.of("target"), table, List.of("target")), run.originalClaim())).isTrue();
+            for (String name : List.of("t1", table)) assertThat(consumers.advanceWriter(run.context(), run.membershipRevision(),
+                    "writer", name, "target", new WriterProgress(SourceOrder.snapshotRow(1), null), run.originalClaim())).isTrue();
+            assertThat(consumers.progress(run.context()).orElseThrow().cursor().snapshotCompletedTables())
+                    .containsExactlyInAnyOrder("t1", table);
+            assertThat(nextSequenceAfterRestart(f, table)).isEqualTo(101);
+        });
+    }
+
     @Test void aNestWatermarkDoesNotPreventRecoveryOfAnEmptyTableLog() throws Exception {
         withFixture(f -> {
             String chain = f.chain();
@@ -620,6 +808,9 @@ class PreparedSrsSnapshotIT {
         return com.hazelcast.core.Hazelcast.newHazelcastInstance(config);
     }
     private static void withFixture(Scenario scenario) throws Exception {
+        withFixture(-1L, false, scenario);
+    }
+    private static void withFixture(long childThrough, boolean transferOwner, Scenario scenario) throws Exception {
         var state = new ConcurrentHashMap<String,Object>();
         for (String key : List.of("reads","earlyReads","inits","discoveries","stops","streams")) state.put(key,new AtomicInteger());
         state.put("streamEnded",new java.util.concurrent.CountDownLatch(1)); state.put("streamOffset",new AtomicReference<>());
@@ -631,8 +822,16 @@ class PreparedSrsSnapshotIT {
             try (var configuration = MongoConfigurationBootstrap.prepare(settings,"cluster","installation","setup",1);
                  var domain = MongoCacheDomain.connect(endpoint,Duration.ofSeconds(5),"pdk-prepared-it")) {
                 var target = new SourceResource(StorageBinding.defaultSourceId(StorageBinding.Mode.OP),null,"mongodb",Map.of("uri","mongodb://master.invalid/master"),null,null,null,null);
-                var binding = configuration.bindings().commitWithFirstCache(new StorageSetupScope("cluster","installation","setup",1),StorageBinding.Mode.OP,endpoint,target);
+                var setup = new StorageSetupScope("cluster","installation","setup",1);
+                var binding = configuration.bindings().commitWithFirstCache(setup,StorageBinding.Mode.OP,endpoint,target);
                 domain.prepareFirstAuth(binding.firstCreation().orElseThrow()); var scope = domain.prepareInitialBusiness(binding.preparation(),() -> {});
+                if (transferOwner) {
+                    // Releasing an executed claim records its final authorization in the prepared capacity ledger.
+                    configuration.bindings().complete(setup);
+                    configuration.firstAdmin().create(configuration.firstAdmin().load().orElseThrow().scope(),
+                            new User("admin", "fixture-hash", "admin"));
+                    configuration.prepareClusterRecoveryStorage(binding.preparation(), domain, () -> {});
+                }
                 var claims = domain.workloadClaims(scope); var owner = new WorkloadOwner("node","boot");
                 var node = WorkloadClaimFence.from(claims.acquire(new WorkloadClaimKey("cluster",WorkloadClaimType.NODE_SESSION,"node"),owner,1,Duration.ofMinutes(2)).claim());
                 var source = new SourceResource("source",null,"fixture",Map.of(),io.tapstate.core.model.SourceMode.CDC,
@@ -660,13 +859,34 @@ class PreparedSrsSnapshotIT {
                 var context = new SrsConsumerContext(new SrsConsumerKey(chain,"pipeline","source"),1);
                 var member = stores.consumers().attach(context,0,Set.of("t1","t2"),pipelineFence).orElseThrow();
                 stores.consumers().startReadingAfter(context,member.revision(),0,"t1",-1,pipelineFence);
-                stores.consumers().startReadingAfter(context,member.revision(),1,"t2",-1,pipelineFence);
-                scenario.run(new Fixture(domain,stores,SrsConsumerRun.of(physical,member),capture,state,observer.getDatabase(cache)));
+                stores.consumers().startReadingAfter(context,member.revision(),1,"t2",childThrough,pipelineFence);
+                scenario.run(new Fixture(domain,stores,SrsConsumerRun.of(physical,member),capture,state,observer.getDatabase(cache), configuration, node, source, endpoint));
                 assertThat(observer.getDatabase(config).listCollectionNames()).doesNotContain("srs_models","srs_consumer_offsets");
             } finally { observer.getDatabase(cache).drop(); observer.getDatabase(config).drop(); }
         } finally { System.getProperties().remove(PreparedPinnedSnapshotSource.STATE); }
     }
-    private record Fixture(MongoCacheDomain domain,SrsStores stores,SrsConsumerRun run,WorkloadClaimFence capture,Map<String,Object> state,com.mongodb.client.MongoDatabase database) {
+    private record Fixture(MongoCacheDomain domain,SrsStores stores,SrsConsumerRun run,WorkloadClaimFence capture,Map<String,Object> state,com.mongodb.client.MongoDatabase database,
+            MongoConfigurationDomain configuration, WorkloadClaimFence node, SourceResource source, StorageBinding.Connection endpoint) {
+        SrsConsumerRun peer() {
+            var cache = run.cacheScope();
+            var peer = new PipelineResource("peer", null, List.of(io.tapstate.core.model.SourceRef.spec("source", true)),
+                    null, null, null, null, null);
+            configuration.artifacts().create(peer);
+            var scope = new PipelineIntentScope("cluster", cache.bindingVersion(), cache.cacheIncarnation(), "peer", 1);
+            configuration.intents().compareAndSet(scope, 0, new DesiredState("peer", PipelineState.RUNNING, CanonicalHash.of(peer), false));
+            var inputs = PipelinePreparationInputs.of(scope, peer, Map.of("source", source), Map.of("source", Set.of("t2")));
+            var grant = ((FirstPipelineCreationResult.Issued) configuration.preparations().issueFirstCreate(scope, node, inputs)).creation();
+            var preparations = domain.pipelinePreparations(cache, () -> {});
+            var receipt = preparations.seed(preparations.reserveFirst(grant, Duration.ofMinutes(2)),
+                    configuration.preparations(), Instant.parse("2026-10-19T00:00:00Z"));
+            configuration.preparations().complete(receipt);
+            var claims = domain.workloadClaims(cache);
+            var held = claims.acquirePipeline(scope, node.owner(), 1, Duration.ofMinutes(2)).claim();
+            var fence = WorkloadClaimFence.from(claims.advanceExecution(held, 1, Set.of(node.owner().nodeId())).orElseThrow());
+            var context = new SrsConsumerContext(new SrsConsumerKey(chain(), "peer", "source"), 1);
+            return SrsConsumerRun.of(scope, stores.consumers().attach(context, 0, Set.of("t2"), fence).orElseThrow());
+        }
+
         String chain() { return run.miningChainId(); }
         SrsSnapshotPreparation owner() { return new SrsSnapshotPreparation(domain,run,Map.of("t1","ring-t1","t2","ring-t2"),7,() -> {}); }
         CaptureConfig config() { return new CaptureConfig("prepared-native",Map.of(),List.of("t1","t2")).at(new PipelineNode("pipeline","source")); }

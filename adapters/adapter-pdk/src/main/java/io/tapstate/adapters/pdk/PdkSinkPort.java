@@ -75,12 +75,12 @@ public final class PdkSinkPort implements SinkPort {
                 Objects.requireNonNull(execution,"execution"),Objects.requireNonNull(preparations,"preparations"));
     }
 
-    /** For the drives that keep nothing: no store, so nothing a connector writes is filed anywhere. */
-    /** The unchanged key of a target artifact verified to apply exact field removals. */
+    /** Exact Copy requires a bound target. The loader owns compatibility across builds. */
     public static String verifiedFieldRemovalKey(String connector, String artifactHash) {
-        return MongoUpdateEvidence.removalWriteKey(connector, artifactHash);
+        return artifactHash == null || artifactHash.isBlank() ? null : MongoUpdateEvidence.removalWriteKey(connector);
     }
 
+    /** For drives with no persistent connector notes. */
     public PdkSinkPort(ConnectorProvisioner provisioner) {
         this(provisioner, null);
     }

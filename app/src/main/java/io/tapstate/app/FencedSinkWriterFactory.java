@@ -36,7 +36,10 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
     private final SupplierEx<? extends SinkWriter> delegate;
     private final ExecutionFence fence;
 
-    private FencedSinkWriterFactory(SupplierEx<? extends SinkWriter> delegate, ExecutionFence fence) {
+    private final ScopedNestLoad delivery;
+
+    private FencedSinkWriterFactory(SupplierEx<? extends SinkWriter> delegate, ExecutionFence fence, ScopedNestLoad delivery) {
+        this.delivery = delivery;
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.fence = Objects.requireNonNull(fence, "fence");
     }
@@ -44,10 +47,16 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
     /** {@code factory} held to {@code fence}'s run, or {@code factory} itself where there is none. */
     static SupplierEx<? extends SinkWriter> heldTo(
             SupplierEx<? extends SinkWriter> factory, ExecutionFence fence) {
+        return heldTo(factory, fence, null);
+    }
+
+    static SupplierEx<? extends SinkWriter> heldTo(
+            SupplierEx<? extends SinkWriter> factory, ExecutionFence fence, ScopedNestLoad delivery) {
         if (fence == null) {
+            if (delivery != null) throw new IllegalArgumentException("Snapshot delivery requires an execution fence");
             return factory;
         }
-        FencedSinkWriterFactory writers = new FencedSinkWriterFactory(factory, fence);
+        FencedSinkWriterFactory writers = new FencedSinkWriterFactory(factory, fence, delivery);
         return factory instanceof PreparesTargets targets ? new Preparing(writers, targets, fence) : writers;
     }
 
@@ -74,7 +83,8 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
         try {
             authorization.require(fence);
             boolean checkBatch = !(delegate instanceof PdkSinkWriterFactory pdk && pdk.guardsWritesFor(fence));
-            return new FencedSinkWriter(opened, fence, authorization, checkBatch);
+            return new FencedSinkWriter(opened, fence, authorization, checkBatch,
+                    delivery == null ? null : delivery.bind(PdkSinkWriterFactory.localMember()));
         } catch (RuntimeException | Error failure) {
             try {
                 opened.close();
@@ -88,7 +98,7 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
     /** {@code writer}, asking {@code authorization} for {@code fence}'s run before each batch. */
     static SinkWriter guarded(
             SinkWriter writer, ExecutionFence fence, ExecutionAuthorization authorization) {
-        return new FencedSinkWriter(writer, fence, authorization, true);
+        return new FencedSinkWriter(writer, fence, authorization, true, null);
     }
 
     /** Writers held to the run, over tables whose preparing is held to it too. */
@@ -165,6 +175,7 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
         private final ExecutionFence fence;
         private final ExecutionAuthorization authorization;
         private final boolean checkBatch;
+        private final ScopedNestLoad.Bound delivery;
         /**
          * Set as closing starts, before the delegate is let go. A write still under way then is ended by the
          * closing - a connector let go under a write fails it - and the run is closing because something
@@ -175,7 +186,8 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
         private volatile boolean closing;
 
         private FencedSinkWriter(SinkWriter delegate, ExecutionFence fence, ExecutionAuthorization authorization,
-                boolean checkBatch) {
+                boolean checkBatch, ScopedNestLoad.Bound delivery) {
+            this.delivery = delivery;
             this.delegate = delegate;
             this.fence = fence;
             this.authorization = authorization;
@@ -186,7 +198,14 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
         public CompletionStage<WriteResult> write(List<Envelope> records) {
             if (checkBatch) authorization.require(fence);
             try {
-                return delegate.write(records).whenComplete((ignored, failure) -> fileIfTheSinks(failure));
+                var confirm = delivery == null ? null : delivery.dispatch(records);
+                var written = delegate.write(records).whenComplete((ignored, failure) -> fileIfTheSinks(failure));
+                if (confirm == null) return written;
+                int expected = records.size();
+                return written.thenApply(result -> {
+                    if (result != null && result.acknowledgedRows() == expected) confirm.run();
+                    return result;
+                });
             } catch (RuntimeException failure) {
                 fileIfTheSinks(failure);
                 throw failure;

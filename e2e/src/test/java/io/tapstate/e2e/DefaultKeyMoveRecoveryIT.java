@@ -49,6 +49,272 @@ class DefaultKeyMoveRecoveryIT {
     }
 
     @Test
+    void aDistinctBusinessKeyWaitsForStateAndRefusesAnUnconfirmedMove() throws Exception {
+        businessKeyRecovery(false, null);
+    }
+
+    @Test
+    void aConfirmedSourceKeyMoveRetiresBeforeTheNextBusinessKeyDelete() throws Exception {
+        businessKeyRecovery(true, null);
+    }
+
+    private enum DeleteGap { BEFORE_WRITE, AFTER_WRITE, REUSED_KEY }
+
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(DeleteGap.class)
+    void onlyTheUnconfirmedDeleteOfTheOriginalOwnerCanBeReplayed(DeleteGap gap) throws Exception {
+        businessKeyRecovery(true, gap);
+    }
+
+    private static void businessKeyRecovery(boolean confirmed, DeleteGap gap) throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mysql", "mongodb", "mongodb-atlas");
+        String database = "nest_business_" + UUID.randomUUID().toString().replace("-", "");
+        var mysql = SharedMySql.settings(database);
+        try (var db = new org.testcontainers.containers.MongoDBContainer(SharedMongo.IMAGE)
+                .withTmpFs(Map.of("/data/db", "rw,size=1g", "/data/configdb", "rw,size=16m"))
+                .withCommand("--replSet", "docker-rs", "--bind_ip_all", "--setParameter", "enableTestCommands=1")) {
+            db.start();
+            verifyBusinessKeyDelivery(db, database, mysql, confirmed, gap);
+        }
+    }
+
+    private static void verifyBusinessKeyDelivery(org.testcontainers.containers.MongoDBContainer db,
+            String database, Map<String, Object> mysql, boolean confirmed, DeleteGap gap) throws Exception {
+        try (var connection = SharedMySql.connect(mysql); var sql = connection.createStatement();
+                var storage = PreparedNativeStore.createOn(db).retainingConnectorDirectory();
+                var client = MongoClients.create(storage.cacheUri());
+                var documents = new NativeSrsDocuments(storage);
+                var server = (RealProcessServer) Tiers.REAL_PROCESS.launch(storage)) {
+            sql.execute("CREATE TABLE MOVE_RECOVERY (ID INT NOT NULL UNIQUE, VAL INT, ROW_ID INT PRIMARY KEY)");
+            sql.execute("CREATE TABLE MOVE_ITEMS (ITEM_ID INT PRIMARY KEY, PARENT_ID INT NOT NULL)");
+            sql.executeUpdate("INSERT INTO MOVE_RECOVERY VALUES (101, 20, 41), (102, 30, 42)");
+            sql.executeUpdate("INSERT INTO MOVE_ITEMS VALUES (7, 41), (8, 42)");
+            var target = client.getDatabase(database);
+            prepareBusinessIndexes(target);
+            var rows = target.getCollection(TABLE);
+            var cache = client.getDatabase(storage.cacheDatabase());
+            var states = SystemCollections.CACHE_NEST_STATE.on(cache);
+            var roots = new Document("state.kind", "root");
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
+            control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
+            control.registerConnector("mongodb-atlas", ConnectorJars.bytesFor("mongodb-atlas"));
+            String application = "business-" + database;
+            var uri = db.getReplicaSetUrl(database);
+            var targetUri = uri + (uri.contains("?") ? "&" : "?") + "appName=" + application;
+            var definitions = new java.util.LinkedHashMap<>(workspace(mysql, targetUri,
+                    PIPELINE, "recovery-mongo", "mongodb-atlas", Crash.SHARED_NEST_CONFIRMED));
+            definitions.compute("pipeline.tap.yml", (name, yaml) -> yaml.replace("type: nest",
+                    "type: nest\n    execution: { parallelism: 1 }").replace("key: [ROW_ID]",
+                    "key: [ROW_ID]\n      trackKeyChanges: true"));
+            control.apply(Map.of("source.tap.yml", definitions.get("source.tap.yml"), "target.tap.yml", definitions.get("target.tap.yml")));
+            control.discoverSchema("recovery-mysql", "mysql", mysql);
+            control.apply(definitions);
+            var admin = client.getDatabase("admin");
+            target.runCommand(new Document("profile", 2));
+            var hold = admin.runCommand(new Document("configureFailPoint", "failCommand")
+                    .append("mode", new Document("times", 1))
+                    .append("data", new Document("failCommands", List.of("update"))
+                            .append("namespace", states.getNamespace().getFullName())
+                            .append("blockConnection", true).append("blockTimeMS", 12000)));
+            try (var targetChanges = rows.watch().maxAwaitTime(250, java.util.concurrent.TimeUnit.MILLISECONDS).cursor()) {
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                admin.runCommand(new Document("waitForFailPoint", "failCommand")
+                        .append("timesEntered", hold.get("count", Number.class).longValue() + 1).append("maxTimeMS", 60000));
+                assertThat(states.countDocuments(roots)).isZero();
+                long observeUntil = System.nanoTime() + Duration.ofSeconds(2).toNanos();
+                while (System.nanoTime() < observeUntil) {
+                    assertThat(targetChanges.tryNext()).as("no target dispatch during the suspended root write").isNull();
+                }
+                assertThat(SystemCollections.CACHE_NEST_FULL_LOAD_REPLAY.on(cache)
+                        .countDocuments(new Document("_id.ordinal", new Document("$gt", 0)))).isZero();
+                var membership = documents.pipelineMembership(PIPELINE, "recovery-mysql").get("_id", Document.class);
+                var offset = documents.consumerOffset(membership.getString("chain"), membership.getString("consumer"));
+                assertThat(offset.get("progress", Document.class).getList("snapshotCompletedTables", String.class))
+                        .doesNotContain(TABLE);
+                assertThat(states.countDocuments(roots)).isZero();
+                assertThat(rows.countDocuments()).isZero();
+                assertThat(target.getCollection("system.profile").countDocuments(new Document("ns", database + "." + TABLE)
+                        .append("op", new Document("$in", List.of("insert", "update", "remove"))))).isZero();
+            } finally {
+                admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+            }
+            Await.until("both distinct-key documents and their full-load confirmations", BOUND,
+                    () -> rows.countDocuments() == 2 && control.snapshotTables(PIPELINE).size() == 2
+                            && control.snapshotTables(PIPELINE).values().stream().allMatch(table -> table.landed()),
+                    () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
+            var durable = states.find(roots).into(new ArrayList<>());
+            assertThat(durable).hasSize(2).allSatisfy(root -> {
+                var payload = root.get("state", Document.class).get("payload", Document.class);
+                var outputs = payload.get("history", Document.class).getList("outputs", List.class);
+                assertThat(outputs).singleElement().satisfies(pair -> {
+                    assertThat((Document) pair.get(0)).containsEntry("key", List.of("ID"));
+                    assertThat((Document) pair.get(1)).containsEntry("visible", true);
+                });
+            });
+            var original = rows.find(new Document("ID", 101)).first();
+            var untouched = rows.find(new Document("ID", 102)).first();
+            assertThat(original).containsOnlyKeys("_id", "ID", "ROW_ID", "VAL", "items")
+                    .containsEntry("ROW_ID", 41L).containsEntry("VAL", 20L);
+            assertThat(original.getList("items", Document.class)).containsExactly(new Document("ITEM_ID", 7L).append("PARENT_ID", 41L));
+            assertThat(untouched).containsOnlyKeys("_id", "ID", "ROW_ID", "VAL", "items")
+                    .containsEntry("ROW_ID", 42L).containsEntry("VAL", 30L);
+            assertThat(untouched.getList("items", Document.class)).containsExactly(new Document("ITEM_ID", 8L).append("PARENT_ID", 42L));
+            var membership = documents.pipelineMembership(PIPELINE, "recovery-mysql").get("_id", Document.class);
+            var chain = membership.getString("chain");
+            var consumer = membership.getString("consumer");
+            var windows = client.getDatabase(storage.configurationDatabase()).getCollection("pipeline_key_move_windows");
+            var interval = new Document("_id", PIPELINE);
+            var expected = new Document(original).append("ROW_ID", 51L).append("VAL", 21L);
+            var profile = target.getCollection("system.profile");
+            var targetOperations = new Document("ns", database + "." + TABLE)
+                    .append("op", new Document("$in", List.of("insert", "update", "remove")));
+            var initialWrites = profile.find(targetOperations).into(new ArrayList<>());
+            assertThat(initialWrites).extracting(write -> write.get("command", Document.class).get("q"))
+                    .containsExactlyInAnyOrder(new Document("ID", 101L), new Document("ID", 102L));
+            if (gap != null) {
+                assertThat(sql.executeUpdate("UPDATE MOVE_RECOVERY SET ROW_ID=51, VAL=21 WHERE ROW_ID=41")).isOne();
+                Await.until("the source move to settle before the independent deletion", BOUND,
+                        () -> acknowledged(documents, chain, consumer) >= 0 && windows.countDocuments(interval) == 0
+                                && expected.equals(rows.find(new Document("ID", 101)).first()),
+                        () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
+                verifyInterruptedDeletion(gap, storage, server, sql, documents, cache, target, admin,
+                        chain, consumer, expected, untouched);
+                return;
+            }
+            long safe = acknowledged(documents, chain, consumer);
+            String fault = confirmed ? "failCommand" : HOLD;
+            var rule = confirmed
+                    ? new Document("failCommands", List.of("delete")).append("namespace", windows.getNamespace().getFullName())
+                            .append("blockConnection", true).append("blockTimeMS", 10000).append("errorCode", 13)
+                    : new Document("ns", database + "." + TABLE).append("commands", List.of("update"));
+            var response = admin.runCommand(new Document("configureFailPoint", fault).append("mode", "alwaysOn").append("data", rule));
+            String boot;
+            long event;
+            Document pending;
+            try {
+                assertThat(sql.executeUpdate("UPDATE MOVE_RECOVERY SET ROW_ID=51, VAL=21 WHERE ROW_ID=41")).isOne();
+                admin.runCommand(new Document("waitForFailPoint", fault)
+                        .append("timesEntered", response.get("count", Number.class).longValue() + 1).append("maxTimeMS", BOUND.toMillis()));
+                event = documents.largestSequence(chain, TABLE);
+                assertThat(event).isGreaterThan(safe);
+                assertThat(acknowledged(documents, chain, consumer)).isEqualTo(confirmed ? event : safe);
+                assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(expected, untouched);
+                pending = windows.find(interval).first();
+                assertThat(pending).isNotNull();
+                boot = originalBoot(storage, cache);
+                server.kill();
+            } finally {
+                admin.runCommand(new Document("configureFailPoint", fault).append("mode", "off"));
+            }
+            awaitOriginalBootExpired(storage, cache, boot);
+            assertThat(windows.find(interval).first()).isEqualTo(pending);
+            long beforeRestart = profile.countDocuments(targetOperations);
+            try (var replacement = Tiers.REAL_PROCESS.launch(storage)) {
+                var restarted = new ControlPlane(replacement.baseUrl());
+                storage.loginAndAwaitBusiness(restarted);
+                if (!confirmed) {
+                    Await.until("the new writer to reject the unresolved handover", BOUND,
+                            () -> restarted.failure(PIPELINE).filter(failure -> failure.code().equals(
+                                    io.tapstate.spi.store.IoError.KEY_MOVE_RECOVERY_UNCERTAIN.code())).isPresent(),
+                            () -> restarted.pipelineStatus(PIPELINE).toString());
+                    assertThat(acknowledged(documents, chain, consumer)).isEqualTo(safe);
+                    assertThat(windows.find(interval).first()).isEqualTo(pending);
+                    assertThat(profile.countDocuments(targetOperations)).isEqualTo(beforeRestart);
+                    assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(expected, untouched);
+                    return;
+                }
+                Await.until("retirement of the confirmed handover in the new process", BOUND,
+                        () -> windows.countDocuments(interval) == 0 && restarted.state(PIPELINE).orElse(null)
+                                == io.tapstate.core.lifecycle.PipelineState.RUNNING,
+                        () -> restarted.pipelineStatus(PIPELINE).toString());
+                assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrder(expected, untouched);
+                assertThat(sql.executeUpdate("DELETE FROM MOVE_RECOVERY WHERE ROW_ID=51")).isOne();
+                Await.until("the moved root to be deleted and durably confirmed", BOUND,
+                        () -> rows.countDocuments() == 1 && acknowledged(documents, chain, consumer) > event,
+                        () -> restarted.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
+                assertThat(rows.find().first()).isEqualTo(untouched);
+                assertThat(profile.find(new Document("ns", database + "." + TABLE).append("op", "remove"))
+                        .first().get("command", Document.class).get("q")).isEqualTo(new Document("ID", 101L));
+                restarted.stop(PIPELINE, false);
+                Await.until("the recovered pipeline to stop", BOUND,
+                        () -> restarted.state(PIPELINE).orElse(null) == io.tapstate.core.lifecycle.PipelineState.STOPPED,
+                        () -> restarted.pipelineStatus(PIPELINE).toString());
+            }
+        }
+    }
+
+    private static void verifyInterruptedDeletion(DeleteGap gap, PreparedNativeStore storage, RealProcessServer server,
+            Statement sql, NativeSrsDocuments documents, MongoDatabase cache, MongoDatabase target, MongoDatabase admin,
+            String chain, String consumer, Document expected, Document untouched) throws Exception {
+        var rows = target.getCollection(TABLE);
+        var states = SystemCollections.CACHE_NEST_STATE.on(cache);
+        var profile = target.getCollection("system.profile");
+        var removes = new Document("ns", rows.getNamespace().getFullName()).append("op", "remove");
+        long safe = acknowledged(documents, chain, consumer);
+        boolean beforeWrite = gap == DeleteGap.BEFORE_WRITE;
+        String fault = beforeWrite ? "failCommand" : HOLD;
+        var rule = beforeWrite
+                ? new Document("failCommands", List.of("delete")).append("namespace", rows.getNamespace().getFullName())
+                        .append("blockConnection", true).append("blockTimeMS", 15000).append("errorCode", 13)
+                : new Document("ns", rows.getNamespace().getFullName()).append("commands", List.of("delete"));
+        var armed = admin.runCommand(new Document("configureFailPoint", fault).append("mode", "alwaysOn").append("data", rule));
+        String boot;
+        long event;
+        var tombstone = new Document("state.kind", "root").append("state.payload.rootPresent", false);
+        try {
+            assertThat(sql.executeUpdate("DELETE FROM MOVE_RECOVERY WHERE ROW_ID=51")).isOne();
+            admin.runCommand(new Document("waitForFailPoint", fault)
+                    .append("timesEntered", armed.get("count", Number.class).longValue() + 1).append("maxTimeMS", BOUND.toMillis()));
+            event = documents.largestSequence(chain, TABLE);
+            assertThat(event).isGreaterThan(safe);
+            assertThat(acknowledged(documents, chain, consumer)).isEqualTo(safe);
+            assertThat(rows.find(new Document("ID", 101)).first()).isEqualTo(beforeWrite ? expected : null);
+            assertThat(rows.find(new Document("ID", 102)).first()).isEqualTo(untouched);
+            assertThat(states.countDocuments(new Document(tombstone).append("state.payload.pendingDelete.version", 1))).isOne();
+            boot = originalBoot(storage, cache);
+            server.kill();
+        } finally {
+            admin.runCommand(new Document("configureFailPoint", fault).append("mode", "off"));
+        }
+        awaitOriginalBootExpired(storage, cache, boot);
+        assertThat(acknowledged(documents, chain, consumer)).isEqualTo(safe);
+        if (gap == DeleteGap.REUSED_KEY) {
+            rows.insertOne(new Document("ID", 101L).append("ROW_ID", 52L).append("VAL", 99L));
+        }
+        var retained = rows.find().into(new ArrayList<>());
+        long originalRemoves = profile.countDocuments(removes);
+        try (var replacement = Tiers.REAL_PROCESS.launch(storage)) {
+            var control = new ControlPlane(replacement.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            Await.until("the exact pending delete to be confirmed or refused", BOUND,
+                    () -> acknowledged(documents, chain, consumer) >= event || control.failure(PIPELINE).isPresent(),
+                    () -> control.pipelineStatus(PIPELINE) + " " + rows.find().into(new ArrayList<>()));
+            if (gap == DeleteGap.REUSED_KEY) {
+                assertThat(control.failure(PIPELINE).orElseThrow().code()).isEqualTo("TS0060003");
+                assertThat(acknowledged(documents, chain, consumer)).isEqualTo(safe);
+                assertThat(rows.find().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(retained);
+                assertThat(profile.countDocuments(removes)).isEqualTo(originalRemoves);
+                return;
+            }
+            assertThat(control.failure(PIPELINE)).isEmpty();
+            assertThat(acknowledged(documents, chain, consumer)).isBetween(event, documents.largestSequence(chain, TABLE));
+            assertThat(rows.find().into(new ArrayList<>())).containsExactly(untouched);
+            assertThat(profile.countDocuments(removes)).isGreaterThan(originalRemoves);
+            var query = profile.find(removes).sort(new Document("$natural", -1)).first()
+                    .get("command", Document.class).get("q", Document.class);
+            assertThat(query).containsEntry("ID", 101L).containsEntry("ROW_ID", 51L);
+        }
+    }
+
+    private static long acknowledged(NativeSrsDocuments documents, String chain, String consumer) {
+        return documents.consumerOffset(chain, consumer).getList("ringDoneThrough", Document.class).stream()
+                .filter(entry -> TABLE.equals(entry.getString("table"))).findFirst().orElseThrow().getLong("sequence");
+    }
+
+    @Test
     void aCrashedMoveCannotReplayOverAnExternalReplacementAtItsOldKey() throws Exception {
         verifyRecovery(Crash.INFERRED_UNACKED);
     }

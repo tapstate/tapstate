@@ -454,7 +454,8 @@ public final class PipelineDagBuilder {
                             chains == null ? null : new NestFrontier(axes,
                                     alias -> chains.perProducer(
                                             aliasUpstream(inline.from(), alias, bindings))),
-                            shape.widthOf(step.id(), writtenBatch(step)).drawingInto(drawn),
+                            new NodeWidth(step.id(), shape.isNative(step.id()) ? shape.localOf(step.id()) : 0,
+                                    shape.plannedMembers(), writtenBatch(step), drawn),
                             // A nest that assembles nothing keeps no state to route by, so where it runs on
                             // every member its rows go by their own key, as they would into any step.
                             topology.isPassthrough() && shape.isNative(step.id())
@@ -596,7 +597,9 @@ public final class PipelineDagBuilder {
         if (sinkAck != null && chains != null && readsSnapshot) {
             boolean settlingJoin = bindings.join() != null
                     && bindings.join().stores() instanceof io.tapstate.runtime.engine.join.ReplicaSnapshotInputs;
-            Map<String, List<AwaitedLoad>> gates = loadGates(sinks, chains, shape, settlingJoin);
+            var covered = bindings.nest() == null ? Set.<String>of()
+                    : bindings.nest().replicaLookups().coveredSnapshotStreams();
+            Map<String, List<AwaitedLoad>> gates = loadGates(sinks, chains, shape, settlingJoin, covered);
             for (String sourceId : pipeline.sourceBindings()) {
                 for (String sourceKey : bindings.sourceKeys().apply(sourceId)) {
                     List<AwaitedLoad> awaited = gates.get(frontier.chainOf(sourceKey));
@@ -862,21 +865,24 @@ public final class PipelineDagBuilder {
      * are rows of their own, never load rows, and go to the writer their key belongs to like any change; a
      * table reaching a sink only through one of them waits for nothing there. Neither does a table with no key,
      * all of whose rows go to one writer in the order they were read, nor anything reaching a sink that runs
-     * one processor for the cluster.
+     * one processor for the cluster. A NEST snapshot assembled from replica-covered inputs uses
+     * the same durable gate for all its input chains, independently of sink parallelism.
      */
     private static Map<String, List<AwaitedLoad>> loadGates(List<SinkNode> sinks, PipelineChains chains,
-            ExecutionShape shape, boolean settlingJoin) {
+            ExecutionShape shape, boolean settlingJoin, Set<String> replicaCovered) {
         Map<String, Set<AwaitedLoad>> byChain = new LinkedHashMap<>();
         for (SinkNode sink : sinks) {
             if (settlingJoin) {
-                // The two input bounds close the scan. The writer still owes absent-fact
-                // retractions and durable receipts before either input may release CDC.
-                var sources = chains.union(sink.upstream());
-                var writers = writersOf(sink, shape);
-                var required = sources.stream().map(source -> new AwaitedLoad(sink.name(), source, writers)).toList();
-                for (var source : sources)
-                    byChain.computeIfAbsent(source, ignored -> new LinkedHashSet<>()).addAll(required);
+                // Both bounds must wait for missing-fact retractions and durable receipts.
+                waitForLoads(byChain, sink.name(), writersOf(sink, shape), List.copyOf(chains.union(sink.upstream())));
                 continue;
+            }
+            if (!replicaCovered.isEmpty()) {
+                for (var inputs : chains.assembledOutputs(sink.upstream()).values()) {
+                    if (inputs.stream().anyMatch(replicaCovered::contains)) {
+                        waitForLoads(byChain, sink.name(), writersOf(sink, shape), inputs);
+                    }
+                }
             }
             if (!shape.isNative(sink.name())) {
                 continue;
@@ -896,17 +902,20 @@ public final class PipelineDagBuilder {
                 }
             }
             for (List<String> loads : loadsByTarget.values()) {
-                for (String chain : loads) {
-                    Set<AwaitedLoad> awaited = byChain.computeIfAbsent(chain, ignored -> new LinkedHashSet<>());
-                    for (String load : loads) {
-                        awaited.add(new AwaitedLoad(sink.name(), load, writers));
-                    }
-                }
+                waitForLoads(byChain, sink.name(), writers, loads);
             }
         }
         Map<String, List<AwaitedLoad>> gates = new LinkedHashMap<>();
         byChain.forEach((chain, awaited) -> gates.put(chain, List.copyOf(awaited)));
         return gates;
+    }
+
+    private static void waitForLoads(Map<String, Set<AwaitedLoad>> byChain,
+            String sink, List<String> writers, List<String> loads) {
+        for (String chain : loads) {
+            Set<AwaitedLoad> awaited = byChain.computeIfAbsent(chain, ignored -> new LinkedHashSet<>());
+            for (String load : loads) awaited.add(new AwaitedLoad(sink, load, writers));
+        }
     }
 
     /** Jet initializes independent vertices concurrently. Verify every peer's selected key before a full-load clear. */

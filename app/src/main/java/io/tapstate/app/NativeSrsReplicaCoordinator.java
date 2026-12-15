@@ -58,6 +58,53 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         if (settings.compareAndSave(id, revision, true, key).isEmpty()) throw ThreeLayerStorePort.refused();
     }
 
+    Optional<java.util.function.BooleanSupplier> pinSnapshot(OperatorCoordinatePlan.SnapshotChild root, PipelineCaptureBindings.LoggedSource logged,
+            SrsConsumerProgress consumer, List<ScopedNestReplicaLookups.SnapshotInput> children, Runnable current, SrsConsumerStore consumers) {
+        var replicas = new TreeMap<String, io.tapstate.adapters.mongostore.MongoNestFullLoadStore.Replica>();
+        for (var child : children) {
+            replicas.put(child.replica().table(), new io.tapstate.adapters.mongostore.MongoNestFullLoadStore.Replica(
+                    child.generation(), child.replica().keyVersion()));
+        }
+        var store = bound.cache().nestFullLoad(logged.run(), root.step(), root.rootTable(), current);
+        if (!store.pin(logged.captureId(), consumer, replicas)) return Optional.empty();
+        return Optional.of(() -> store.retireChanges(consumers.progress(logged.run().context())
+                .orElseThrow(ThreeLayerStorePort::refused)));
+    }
+
+    ScopedNestReplicaLookups.SnapshotInput prepareSnapshot(OperatorCoordinatePlan.SnapshotChild child,
+            SourceResource source, SourceTable model, PipelineCaptureBindings.LoggedSource logged, Runnable current) {
+        var identity = NativeSrsManagement.identity(source, logged.captureId(), child.table());
+        var setting = configuration.srsReplicaSettings().get(identity).filter(SrsReplicaSettingsStore.Settings::enabled)
+                .orElseThrow(ThreeLayerStorePort::refused);
+        requireImageAdmission(identity, setting.rowKey());
+        var floor = logged.recoveryAfter().get(child.table());
+        if (floor == null) throw ThreeLayerStorePort.refused();
+        var input = new ScopedNestReplicaLookups.Input(logged.run(), identity.sourceId(), identity.binding(),
+                identity.database(), identity.schema(), identity.table(), floor, setting.keyVersion(),
+                setting.rowKey().fields(), replicaSourceIdField(model));
+        var controls = bound.cache().srsReplicaControls(input.run().cacheScope(), current);
+        for (;;) {
+            current.run();
+            var control = controls.load(input.id()).orElse(null);
+            if (control != null && control.canRead(control.generation(), input.keyVersion(), floor)) {
+                var projection = target(model, setting.rowKey(), control.collection());
+                var index = child.association().stream().map(projection.rows()::lookupField).toList();
+                if (!index.equals(List.of("_id")) && projection.model().indexes().stream().noneMatch(i -> i.fields().equals(index))) {
+                    bound.cache().prepareReplicaLookupIndex(control, index, floor, current);
+                }
+                return new ScopedNestReplicaLookups.SnapshotInput(input, child.ordinal(), child.stream(),
+                        control.generation(), logged.snapshotEpoch(), child.maxRows(), ScopedNestReplicaLookups.TREE_BYTES);
+            }
+            if (control != null && control.keyVersion() > input.keyVersion()) throw ThreeLayerStorePort.refused();
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                throw ThreeLayerStorePort.refused();
+            }
+        }
+    }
+
     synchronized void reconcile(SourceResource source, CapturePreparation capture, CaptureConfig config,
             SourceModel discovered, PdkCapturePort sourcePort, Runnable requireSource) {
         requireSource.run();
@@ -276,11 +323,15 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 SrsReplicaRows.KeyChange.UNKNOWN, null);
     }
 
-    static NativeSrsReplicaTable.PhysicalTarget target(SourceTable table, SrsReplicaSettingsStore.RowKey key, String name) {
+    static String replicaSourceIdField(SourceTable table) {
         var existing = table.fields().stream().map(SourceField::name).collect(java.util.stream.Collectors.toSet());
         String escape = "_srs_source_id";
         while (existing.contains(escape)) escape += "_";
-        var rows = new SrsReplicaRows(name, key.fields(), "_id", escape);
+        return escape;
+    }
+
+    static NativeSrsReplicaTable.PhysicalTarget target(SourceTable table, SrsReplicaSettingsStore.RowKey key, String name) {
+        var rows = new SrsReplicaRows(name, key.fields(), "_id", replicaSourceIdField(table));
         var fields = new ArrayList<TargetField>();
         if (!key.fields().equals(List.of("_id"))) fields.add(new TargetField("_id", null, true));
         for (var field : table.fields()) {

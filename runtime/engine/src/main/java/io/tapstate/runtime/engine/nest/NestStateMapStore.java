@@ -3,11 +3,9 @@ package io.tapstate.runtime.engine.nest;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.map.MapLoaderLifecycleSupport;
 import com.hazelcast.map.MapStore;
+import io.tapstate.runtime.engine.OperatorMapBindings;
 import io.tapstate.spi.store.KeyedStateStore;
-import java.io.ByteArrayInputStream;
-import java.io.IOException;
-import java.io.ObjectInputStream;
-import java.io.Serializable;
+import io.tapstate.spi.store.OperatorPlacement;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,6 +45,8 @@ final class NestStateMapStore implements MapStore<Object, Object>, MapLoaderLife
     private NestStateIo stateIo;
 
     private NestStateStats stats;
+    private OperatorMapBindings bindings;
+    private volatile Class<?> expectedState;
     private NestStateIo.Committed committed = NestStateIo.Committed.NONE;
 
     NestStateMapStore(String namespace) {
@@ -96,8 +96,9 @@ final class NestStateMapStore implements MapStore<Object, Object>, MapLoaderLife
         return writer;
     }
 
-    private void bindIo(HazelcastInstance member, io.tapstate.runtime.engine.OperatorMapBindings bindings) {
+    private void bindIo(HazelcastInstance member, OperatorMapBindings bindings) {
         this.stats = NestStateStats.of(member);
+        this.bindings = bindings;
         NestStateStats counted = this.stats;
         this.committed = new NestStateIo.Committed() {
             @Override
@@ -127,7 +128,7 @@ final class NestStateMapStore implements MapStore<Object, Object>, MapLoaderLife
         long began = System.nanoTime();
         String name = NestStateKeys.nameOf(key);
         byte[] bytes = stateIo.load(name);
-        Object state = bytes == null ? null : decodeState(namespace, bytes);
+        Object state = bytes == null ? null : decode(bytes);
         if (stats != null) {
             stats.backfill(namespace, System.nanoTime() - began);
             stats.coldKeys(namespace, 1);
@@ -164,7 +165,7 @@ final class NestStateMapStore implements MapStore<Object, Object>, MapLoaderLife
             stats.coldKeys(namespace, byName.size());
         }
         Map<Object, Object> loaded = new LinkedHashMap<>();
-        found.forEach((name, state) -> loaded.put(byName.get(name), decodeState(namespace, state)));
+        found.forEach((name, state) -> loaded.put(byName.get(name), decode(state)));
         return loaded;
     }
 
@@ -178,11 +179,11 @@ final class NestStateMapStore implements MapStore<Object, Object>, MapLoaderLife
     public void store(Object key, Object value) {
         if (store instanceof io.tapstate.spi.store.NestReleaseStore releases
                 && value instanceof ResolverState resolver) {
-            byte[] originalKey = resolver.releases().isEmpty() ? null : toBytes(key);
+            byte[] originalKey = resolver.releases().isEmpty() ? null : NestStateEncoding.encodeRoute(key);
             String storedKey = NestStateKeys.nameOf(key);
-            byte[] bytes = toBytes(value);
+            byte[] bytes = NestStateEncoding.encode(value);
             NestStateIo.commit(committed, List.of(bytes), () -> releases.saveWithRelease(namespace, storedKey, bytes, originalKey));
-        } else stateIo.saveAll(Map.of(NestStateKeys.nameOf(key), toBytes(value)));
+        } else stateIo.saveAll(Map.of(NestStateKeys.nameOf(key), NestStateEncoding.encode(value)));
     }
 
     @Override
@@ -203,7 +204,7 @@ final class NestStateMapStore implements MapStore<Object, Object>, MapLoaderLife
         Map<String, byte[]> states = new LinkedHashMap<>();
         map.forEach((key, value) -> {
             var bytes = encoded.get(key);
-            states.put(NestStateKeys.nameOf(key), bytes == null ? toBytes(value) : bytes);
+            states.put(NestStateKeys.nameOf(key), bytes == null ? NestStateEncoding.encode(value) : bytes);
         });
         stateIo.saveAll(states);
     }
@@ -214,8 +215,8 @@ final class NestStateMapStore implements MapStore<Object, Object>, MapLoaderLife
         var values = new java.util.ArrayList<byte[]>(states.size());
         states.forEach((key, state) -> {
             var resolver = (ResolverState) state;
-            byte[] bytes = toBytes(resolver);
-            byte[] route = resolver.releases().isEmpty() ? null : toBytes(key);
+            byte[] bytes = NestStateEncoding.encode(resolver);
+            byte[] route = resolver.releases().isEmpty() ? null : NestStateEncoding.encodeRoute(key);
             writes.put(NestStateKeys.nameOf(key), new io.tapstate.spi.store.NestReleaseStore.ReleaseWrite(bytes, route));
             values.add(bytes);
         });
@@ -233,43 +234,39 @@ final class NestStateMapStore implements MapStore<Object, Object>, MapLoaderLife
         keys.forEach(this::delete);
     }
 
-    /**
-     * The state as bytes. What is inside belongs to the operator that built it and is written the same
-     * way it already travels between members, so the cold layer introduces no second shape that has to
-     * be kept in step with the first. A state that cannot be written is a defect in the state class,
-     * not something a user did, so it crashes bare.
-     */
-    private static byte[] toBytes(Object value) {
-        if (!(value instanceof Serializable serializable)) {
-            throw new IllegalArgumentException("nest state of type " + value.getClass().getName()
-                    + " cannot be written to the state layer");
-        }
-        return StateWaveSize.encode(serializable);
-    }
 
     static Object releaseKey(io.tapstate.spi.store.NestReleaseStore.PendingKey pending) {
         try {
-            Object key = readObject(pending.routingKey());
+            Object key = NestStateEncoding.decodeRoute(pending.routingKey());
             if (NestStateKeys.nameOf(key).equals(pending.stateKey())) return key;
-        } catch (IOException | ClassNotFoundException | IllegalArgumentException malformed) {
-            // Stored recovery coordinates must be readable without exposing their payload as a cause.
+        } catch (IllegalArgumentException | ClassCastException | NullPointerException | java.time.DateTimeException malformed) {
+            // Keep malformed recovery coordinates out of the diagnostic.
         }
-        throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE,
-                Map.of("id", pending.stateKey(), "field", "operator-release-key"), null);
+        throw NestStateEncoding.unreadable(pending.stateKey(), "operator-release-key");
+    }
+
+    private Object decode(byte[] bytes) {
+        Object state = decodeState(namespace, bytes);
+        Class<?> type = expectedState;
+        if (type == null && bindings != null) {
+            // An initializing map may have opened before its retained binding became visible.
+            type = bindings.placementOf(namespace).map(NestStateMapStore::stateType).orElse(null);
+            expectedState = type;
+        }
+        if (type != null && !type.isInstance(state)) throw NestStateEncoding.unreadable(namespace, "operator-state-kind");
+        return state;
+    }
+
+    private static Class<?> stateType(OperatorPlacement placement) {
+        String namespace = placement.namespace();
+        if ("state".equals(namespace)) return "[]".equals(placement.pathId()) ? RootAssembly.class : ResolverState.class;
+        if ("parking".equals(namespace)) return ParkedSubtree.class;
+        if (namespace.startsWith("lookup:")) return Map.class;
+        if (namespace.startsWith("references:")) return java.util.Set.class;
+        return null;
     }
 
     static Object decodeState(String namespace, byte[] bytes) {
-        try { return readObject(bytes); }
-        catch (IOException | ClassNotFoundException malformed) {
-            throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE,
-                    Map.of("id",namespace,"field","operator-state"),null);
-        }
+        return NestStateEncoding.decode(namespace, bytes);
     }
-
-    private static Object readObject(byte[] bytes) throws IOException, ClassNotFoundException {
-        try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(bytes))) {
-            return in.readObject();
-        }
-    }
-
 }

@@ -91,12 +91,12 @@ class NestStateMapStoreReleaseTest {
         var state = new ResolverState();
         state.retainRelease(at(1), Map.of(), List.of(), 1);
         first.store(key, state);
-        first.store(anotherKey, "other state");
+        first.store(anotherKey, Map.of("other", "state"));
 
         var reopened = open(cold);
         assertThat(((ResolverState) reopened.load(key)).releases()).hasSize(1);
         assertThat(reopened.loadAll(List.of(key, anotherKey))).containsOnlyKeys(key, anotherKey)
-                .containsEntry(anotherKey, "other state");
+                .containsEntry(anotherKey, Map.of("other", "state"));
         assertThat(cold.pendingReleases("nest.release", null)).singleElement().satisfies(
                 pending -> assertThat(NestStateMapStore.releaseKey(pending)).isEqualTo(key));
     }
@@ -115,7 +115,7 @@ class NestStateMapStoreReleaseTest {
     }
 
     private static void replace(NestStateMapStore map, Object key, ResolverState state, boolean batch) {
-        if (batch) map.storeAll(Map.of(key, state, "ordinary", "opaque-state"));
+        if (batch) map.storeAll(Map.of(key, state, "ordinary", Map.of("opaque", "state")));
         else map.store(key, state);
     }
 

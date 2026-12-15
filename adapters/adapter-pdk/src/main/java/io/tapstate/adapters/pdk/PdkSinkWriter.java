@@ -378,10 +378,12 @@ final class PdkSinkWriter implements SinkWriter {
     private record PreparedRow(Envelope row, TargetIdentityPlan identity, TargetTable target,
             TapRecordEvent encoded, UniqueMove move) { }
 
-    private sealed interface BatchOp permits WriteChunk, MoveOp { }
+    private sealed interface BatchOp permits WriteChunk, MoveOp, GuardedDelete { }
 
     private record WriteChunk(String stream, TargetTable target, TapTable table,
             List<TapRecordEvent> rows, int logicalRows) implements BatchOp { }
+
+    private record GuardedDelete(WriteChunk chunk, TapTable lookup, Map<String, Object> before) implements BatchOp { }
 
     private record MoveOp(PreparedRow item, TapTable table, WriteChunk preFlush) implements BatchOp { }
 
@@ -419,6 +421,13 @@ final class PdkSinkWriter implements SinkWriter {
         Envelope row = identity == null ? env : TargetIdentityProjection.apply(identity, env);
         TargetTable target = projectedTarget(row.src(), targets.get(row.src()));
         PdkSinkKeyConstraints.validateMatchFieldNames(connector.connectorId(), target);
+        if (!env.deleteOwnerFields().isEmpty()) {
+            if (target == null) throw identityCheckFailed(env.src(), "delete replay requires a resolved target");
+            if (mode != WriteMode.UPSERT || !target.uniqueMatchKey() || row != env
+                    || connector.functions().getQueryByAdvanceFilterFunction() == null) {
+                throw identityCheckFailed(target, "delete replay requires a queryable unique direct upsert target");
+            }
+        }
         if (mode == WriteMode.APPEND) {
             TapRecordEvent encoded = encode(asInsert(row), target);
             verifyDocumentKeys(identity, row, encoded);
@@ -493,6 +502,12 @@ final class PdkSinkWriter implements SinkWriter {
         for (PreparedRow item : prepared) {
             Envelope row = item.row();
             String stream = row.src();
+            if (!row.deleteOwnerFields().isEmpty()) {
+                var previous = drainBufferedChunk(stream, bufferedTargets, rowsByTable, envelopesByTable);
+                if (previous != null) plan.add(previous);
+                plan.add(prepareGuardedDelete(item));
+                continue;
+            }
             if (item.move() != null) {
                 WriteChunk preFlush = drainBufferedChunk(stream, bufferedTargets, rowsByTable, envelopesByTable);
                 TapTable moveTable = prepareTargetTableForWrite(
@@ -524,6 +539,44 @@ final class PdkSinkWriter implements SinkWriter {
         return new WriteChunk(stream, target, table, buffered, envelopes.size());
     }
 
+    private GuardedDelete prepareGuardedDelete(PreparedRow item) throws Throwable {
+        var target = item.target();
+        var row = item.row();
+        var before = ((TapDeleteRecordEvent) item.encoded()).getBefore();
+        var names = new LinkedHashSet<>(target.matchFields());
+        names.addAll(row.deleteOwnerFields());
+        if (names.stream().anyMatch(field -> before.get(field) == null)
+                || !target.fields().stream().map(TargetField::name).toList().containsAll(names)) {
+            throw identityCheckFailed(target, "delete replay is missing key or owner fields");
+        }
+        var lookup = prepareTargetTableForWrite(row.src(), target, List.of(row));
+        // The read diagnoses reuse. The delete itself must still match the owner if it changes after the read.
+        // Keep the extra predicate local to this write, never on the cached table or the target schema.
+        var guarded = new TargetTable(target.name(), target.fields(), target.indexes(), target.unwindIdentity(),
+                List.copyOf(names), target.matchOriginHash(), true, false);
+        var table = TargetTapTable.buildForWrite(guarded);
+        connector.resolveTargetTypes(table);
+        table = PdkDeferredDecimal.writeTable(guarded, table, List.of(row), connector::resolveTargetTypes);
+        return new GuardedDelete(new WriteChunk(row.src(), target, table, List.of(item.encoded()), 1),
+                lookup, new LinkedHashMap<>(before));
+    }
+
+    private WriteResult executeGuardedDelete(GuardedDelete op) throws Throwable {
+        var target = op.chunk().target();
+        var query = connector.functions().getQueryByAdvanceFilterFunction();
+        var found = lookupStoredRows(op.lookup(), target.matchFields(), op.before(), query);
+        if (found.size() > 1 || !found.isEmpty()
+                && !sameMatchKey(List.copyOf(op.chunk().table().primaryKeys(true)), found.getFirst(), op.before())) {
+            throw identityCheckFailed(target, "delete replay cannot verify original owner");
+        }
+        WriteResult result = writeChunk(op.chunk(), false);
+        if (result.acknowledgedRows() != 1
+                || !lookupStoredRows(op.lookup(), target.matchFields(), op.before(), query).isEmpty()) {
+            throw identityCheckFailed(target, "delete replay could not confirm removal");
+        }
+        return result;
+    }
+
     private WriteResult executeBatchPlan(List<BatchOp> plan) throws Throwable {
         long written = 0;
         long acknowledgedRows = 0;
@@ -531,6 +584,7 @@ final class PdkSinkWriter implements SinkWriter {
             WriteResult step = switch (op) {
                 case WriteChunk chunk -> writeChunk(chunk, replicaWriteEvidence && plan.size() == 1);
                 case MoveOp move -> executeUniqueKeyMove(move);
+                case GuardedDelete deletion -> executeGuardedDelete(deletion);
             };
             written += step.written();
             acknowledgedRows += step.acknowledgedRows();
@@ -859,8 +913,12 @@ final class PdkSinkWriter implements SinkWriter {
     }
 
     private TapstateException identityCheckFailed(TargetTable target, String detail) {
+        return identityCheckFailed(target.name(), detail);
+    }
+
+    private TapstateException identityCheckFailed(String table, String detail) {
         return new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
-                Map.of(PARAM_CONNECTOR, connector.connectorId(), PARAM_TABLE, target.name(),
+                Map.of(PARAM_CONNECTOR, connector.connectorId(), PARAM_TABLE, table,
                         PARAM_DETAIL, detail), null);
     }
 

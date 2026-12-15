@@ -38,6 +38,16 @@ class AChangeSurvivesBeingWrittenForAnotherMemberTest {
                     .setImplementation(new EnvelopeSerializer())))
             .build();
 
+    @Test
+    void aReplayedDeleteKeepsItsOwnerAcrossMembersOnlyOnTheGuardedEvent() {
+        var original = Envelope.delete(7, "orders", row("id", 101, "tenant", "a", "source", 51), null);
+        var guarded = original.withDeleteOwnerFields(java.util.List.of("tenant", "source"))
+                .withOrder(new SourceOrder(1, 7)).withSrcPos("p").withRemoved(java.util.Set.of());
+        assertThat(roundTrip(guarded)).isEqualTo(guarded);
+        assertThat(roundTrip(guarded).deleteOwnerFields()).containsExactly("tenant", "source");
+        assertThat(roundTrip(original).deleteOwnerFields()).isEmpty();
+    }
+
     private Envelope roundTrip(Envelope envelope) {
         return serialization.toObject(serialization.toData(envelope));
     }

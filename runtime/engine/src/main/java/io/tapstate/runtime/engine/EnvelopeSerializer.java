@@ -10,6 +10,7 @@ import io.tapstate.core.event.SourceOrder;
 import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -39,6 +40,8 @@ public final class EnvelopeSerializer implements StreamSerializer<Envelope> {
     /** The type id for this serializer; must be unique across the platform's Hazelcast serialization config. */
     public static final int TYPE_ID = 10002;
 
+    // An older reader must reject a guarded delete instead of silently dropping its condition.
+    private static final String GUARDED_DELETE = "delete-with-owner";
     private static final int ABSENT = -1;
 
     @Override
@@ -48,7 +51,7 @@ public final class EnvelopeSerializer implements StreamSerializer<Envelope> {
 
     @Override
     public void write(ObjectDataOutput out, Envelope envelope) throws IOException {
-        out.writeString(envelope.op().symbol());
+        out.writeString(envelope.deleteOwnerFields().isEmpty() ? envelope.op().symbol() : GUARDED_DELETE);
         out.writeLong(envelope.ts());
         out.writeString(envelope.src());
         writeRow(out, envelope.before());
@@ -56,11 +59,16 @@ public final class EnvelopeSerializer implements StreamSerializer<Envelope> {
         writeRow(out, envelope.schema());
         writePositions(out, envelope.positions());
         writeNames(out, envelope.removed());
+        if (!envelope.deleteOwnerFields().isEmpty()) {
+            writeNames(out, new LinkedHashSet<>(envelope.deleteOwnerFields()));
+        }
     }
 
     @Override
     public Envelope read(ObjectDataInput in) throws IOException {
-        Op op = Op.fromSymbol(in.readString());
+        String symbol = in.readString();
+        boolean guarded = GUARDED_DELETE.equals(symbol);
+        Op op = guarded ? Op.DELETE : Op.fromSymbol(symbol);
         long ts = in.readLong();
         String src = in.readString();
         Map<String, Object> before = readRow(in);
@@ -68,7 +76,8 @@ public final class EnvelopeSerializer implements StreamSerializer<Envelope> {
         Map<String, Object> schema = readRow(in);
         Map<String, ChainPosition> positions = readPositions(in);
         Set<String> removed = readNames(in);
-        return new Envelope(op, ts, src, before, after, schema, positions, removed);
+        Envelope row = new Envelope(op, ts, src, before, after, schema, positions, removed);
+        return guarded ? row.withDeleteOwnerFields(List.copyOf(readNames(in))) : row;
     }
 
     /**
