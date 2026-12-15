@@ -53,9 +53,14 @@ final class AtlasRuntime implements AutoCloseable {
     private final Map<String, Object> rejectedRunTimes = new ConcurrentHashMap<>();
     private final Map<String, Object> acceptedRunTimes = new ConcurrentHashMap<>();
     private volatile boolean rejectSuccessfulRuns;
+    private volatile String userId = USER;
+    private volatile String amplitudeApiKey;
     private final AtomicInteger activationRequests = new AtomicInteger();
 
     int activationRequests() { return activationRequests.get(); }
+
+    void userId(String id) { this.userId = id; }
+    void amplitudeApiKey(String key) { this.amplitudeApiKey = key; }
 
     void rejectSuccessfulRuns(boolean reject) { rejectSuccessfulRuns = reject; }
     boolean sawRejectedRun() { return !rejectedRunTimes.isEmpty(); }
@@ -99,6 +104,18 @@ final class AtlasRuntime implements AutoCloseable {
                     "kty", "RSA", "kid", KID, "use", "sig", "alg", "RS256",
                     "n", base64(unsigned(key.getModulus().toByteArray())),
                     "e", base64(unsigned(key.getPublicExponent().toByteArray()))))));
+        });
+        cloud.createContext("/v1/api/analytics/config", exchange -> {
+            requests.incrementAndGet();
+            String key = this.amplitudeApiKey;
+            if (key == null) {
+                respond(exchange, 200, Map.of("code", "ok", "data", Map.of("enabled", false, "environment", "test")));
+                return;
+            }
+            respond(exchange, 200, Map.of("code", "ok", "data", Map.of(
+                    "enabled", true,
+                    "environment", "test",
+                    "amplitudeApiKey", key)));
         });
         cloud.createContext("/v1/api/clusters/" + clusterId + "/events", exchange -> {
             requests.incrementAndGet();
@@ -294,7 +311,7 @@ final class AtlasRuntime implements AutoCloseable {
         String payload = base64(JsonWriter.write(Map.of(
                 "iss", issuer, "sub", "atlas-user@example.test", "aud", List.of(audience),
                 "iat", Instant.now().getEpochSecond(), "exp", expires.getEpochSecond(), "jti", jti,
-                "user_id", USER, "org_id", "atlas-data-org", "cluster_id", clusterId,
+                "user_id", userId, "org_id", "atlas-data-org", "cluster_id", clusterId,
                 "scope", List.of("workload:read", "workload:write"))).getBytes(StandardCharsets.UTF_8));
         String unsigned = header + "." + payload;
         try {
