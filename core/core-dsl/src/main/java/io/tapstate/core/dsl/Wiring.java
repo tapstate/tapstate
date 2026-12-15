@@ -171,37 +171,37 @@ final class Wiring {
             }
             case TransformBody.Join join -> {
                 FromRef fact = joinFactRef(from, join.sql());
-                yield fact == null ? List.of() : List.of(fact);
+                yield fact == null ? refsOf(from) : List.of(fact);
             }
             case null, default -> refsOf(from);
         };
     }
 
+    /**
+     * Resolves a join's driving (fact) input using the exact alias contract enforced at join
+     * compilation: every SQL source must name a declared alias in the step's {@code from:} map.
+     * Returns {@code null} when the SQL cannot be parsed or references an undeclared alias, so
+     * callers fall back conservatively to all declared inputs instead of admitting joins that
+     * startup compilation rejects.
+     */
     private static FromRef joinFactRef(FromClause from, String sql) {
         if (!(from instanceof FromClause.Aliases aliases)) {
             return null;
         }
-        JoinTree.Source fact;
+        JoinTree tree;
         try {
-            fact = SqlFrontEnd.factSource(sql);
+            tree = SqlFrontEnd.fromTree(sql);
         } catch (SqlFrontEndException ignored) {
             return null;
         }
-        Map<String, FromRef> map = aliases.aliases();
-        FromRef direct = map.get(fact.declared());
-        if (direct != null) {
-            return direct;
+        Map<String, FromRef> declared = aliases.aliases();
+        List<JoinTree.Source> sources = tree.sources();
+        for (JoinTree.Source source : sources) {
+            if (!declared.containsKey(source.declared())) {
+                return null;
+            }
         }
-        FromRef byTable = map.get(fact.table());
-        if (byTable != null) {
-            return byTable;
-        }
-        return map.entrySet().stream()
-                .filter(entry -> entry.getKey().equalsIgnoreCase(fact.declared())
-                        || entry.getKey().equalsIgnoreCase(fact.table()))
-                .map(Map.Entry::getValue)
-                .findFirst()
-                .orElse(null);
+        return declared.get(sources.getFirst().declared());
     }
 
     private static List<FromRef> refsOf(FromClause from) {

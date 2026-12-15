@@ -6738,15 +6738,26 @@ final class StoreBackedDagSource implements DagSource {
             return aliases.aliases().get(nest.root().from());
         }
         if (inline.body() instanceof TransformBody.Join join) {
-            try {
-                String fact = io.tapstate.core.sql.SqlFrontEnd.factSource(join.sql()).name();
-                return aliases.aliases().getOrDefault(fact, FromRef.literal(fact));
-            } catch (io.tapstate.core.sql.SqlFrontEndException invalid) {
-                throw new TapstateException(ActuationError.JOIN_SQL_INVALID,
-                        Map.of("step", step.id(), "detail", diagnosis(invalid)), invalid);
-            }
+            return joinAssemblyRoot(step.id(), aliases, join);
         }
         return null;
+    }
+
+    private static FromRef joinAssemblyRoot(String stepId, FromClause.Aliases aliases, TransformBody.Join join) {
+        try {
+            io.tapstate.core.sql.JoinTree tree = io.tapstate.core.sql.SqlFrontEnd.fromTree(join.sql());
+            List<io.tapstate.core.sql.JoinTree.Source> sources = tree.sources();
+            for (io.tapstate.core.sql.JoinTree.Source source : sources) {
+                if (!aliases.aliases().containsKey(source.declared())) {
+                    throw new TapstateException(ActuationError.JOIN_SOURCE_NOT_DECLARED,
+                            Map.of("step", stepId, "name", source.declared()), null);
+                }
+            }
+            return aliases.aliases().get(sources.getFirst().declared());
+        } catch (io.tapstate.core.sql.SqlFrontEndException invalid) {
+            throw new TapstateException(ActuationError.JOIN_SQL_INVALID,
+                    Map.of("step", stepId, "detail", diagnosis(invalid)), invalid);
+        }
     }
 
     private static String outputIdentity(SyncElement sync, String stream, Map<String, TargetTable> names,

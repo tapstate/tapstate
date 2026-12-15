@@ -394,7 +394,7 @@ class WriteKeyRulesTest {
     @Test
     @DisplayName("join with a keyed driving table and a keyless dimension table is allowed on upsert")
     void joinWithKeyedFactAndKeylessDimensionIsAllowed() {
-        String leftJoin = """
+        String bareAliasJoin = """
                 version: tapstate/v1
                 kind: pipeline
                 id: case_join
@@ -408,8 +408,28 @@ class WriteKeyRulesTest {
                     engine: builtin
                     sql: |
                       SELECT c.hospital_code, c.case_no, d.specialty
-                      FROM c AS cs LEFT JOIN d AS ds
-                        ON cs.hospital_code = ds.hospital_code AND cs.case_no = ds.case_no
+                      FROM c LEFT JOIN d
+                        ON c.hospital_code = d.hospital_code AND c.case_no = d.case_no
+                serve:
+                  from: joined
+                  sync: [ { id: out, source: HPI, write_mode: upsert } ]
+                """;
+        String aliasedTableJoin = """
+                version: tapstate/v1
+                kind: pipeline
+                id: case_aliased_table_join
+                source: HPI
+                transforms:
+                  - id: joined
+                    type: join
+                    from:
+                      c: HPI.cpi_case
+                      d: HPI.discharge_information
+                    engine: builtin
+                    sql: |
+                      SELECT c.hospital_code, c.case_no, d.specialty
+                      FROM cpi_case AS c LEFT JOIN discharge_information AS d
+                        ON c.hospital_code = d.hospital_code AND c.case_no = d.case_no
                 serve:
                   from: joined
                   sync: [ { id: out, source: HPI, write_mode: upsert } ]
@@ -435,35 +455,76 @@ class WriteKeyRulesTest {
                   sync: [ { id: out, source: HPI, write_mode: upsert } ]
                 """;
 
-        String upperCaseJoin = """
-                version: tapstate/v1
-                kind: pipeline
-                id: case_upper_join
-                source: HPI
-                transforms:
-                  - id: joined
-                    type: join
-                    from:
-                      c: HPI.cpi_case
-                      d: HPI.discharge_information
-                    engine: builtin
-                    sql: |
-                      SELECT C.hospital_code, C.case_no, D.specialty
-                      FROM C LEFT JOIN D
-                        ON C.hospital_code = D.hospital_code AND C.case_no = D.case_no
-                serve:
-                  from: joined
-                  sync: [ { id: out, source: HPI, write_mode: upsert } ]
-                """;
-
         Map<String, List<DiscoveredTable>> keyedFact =
                 hospitalModel(List.of("hospital_code", "case_no"), List.of());
-        assertThatCode(() -> WriteKeyRules.validate(hospitalBatch(leftJoin), keyedFact))
+        assertThatCode(() -> WriteKeyRules.validate(hospitalBatch(bareAliasJoin), keyedFact))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> WriteKeyRules.validate(hospitalBatch(aliasedTableJoin), keyedFact))
                 .doesNotThrowAnyException();
         assertThatCode(() -> WriteKeyRules.validate(hospitalBatch(rightJoin), keyedFact))
                 .doesNotThrowAnyException();
-        assertThatCode(() -> WriteKeyRules.validate(hospitalBatch(upperCaseJoin), keyedFact))
-                .doesNotThrowAnyException();
+    }
+
+    @Test
+    @DisplayName("join naming an undeclared SQL alias does not narrow write-key checks past the keyless table")
+    void joinWithUndeclaredSqlAliasIsNotNarrowedToFactOnly() {
+        List<String> undeclaredSqls = List.of(
+                """
+                SELECT cs.hospital_code, cs.case_no, ds.specialty
+                FROM c AS cs LEFT JOIN d AS ds
+                  ON cs.hospital_code = ds.hospital_code AND cs.case_no = ds.case_no
+                """,
+                """
+                SELECT c.hospital_code, c.case_no, ds.specialty
+                FROM c LEFT JOIN d AS ds
+                  ON c.hospital_code = ds.hospital_code AND c.case_no = ds.case_no
+                """,
+                """
+                SELECT C.hospital_code, C.case_no, D.specialty
+                FROM C LEFT JOIN D
+                  ON C.hospital_code = D.hospital_code AND C.case_no = D.case_no
+                """);
+        Map<String, List<DiscoveredTable>> keyedFact =
+                hospitalModel(List.of("hospital_code", "case_no"), List.of());
+
+        for (String sql : undeclaredSqls) {
+            String pipelineYaml = """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: case_undeclared_join
+                    source: HPI
+                    transforms:
+                      - id: joined
+                        type: join
+                        from:
+                          c: HPI.cpi_case
+                          d: HPI.discharge_information
+                        engine: builtin
+                        sql: |
+                    %s
+                    serve:
+                      from: joined
+                      sync: [ { id: out, source: HPI, write_mode: upsert } ]
+                    """.formatted(sql.indent(10));
+
+            DslException thrown = catchThrowableOfType(DslException.class,
+                    () -> WriteKeyRules.validate(hospitalBatch(pipelineYaml), keyedFact));
+
+            assertThat(thrown).isNotNull();
+            assertThat(thrown.code()).isEqualTo(DslError.UPSERT_NEEDS_KEY);
+            assertThat(thrown.args()).containsEntry("table", "discharge_information");
+        }
+
+        io.tapstate.core.model.FromRef cRef = io.tapstate.core.model.FromRef.literal("HPI.cpi_case");
+        io.tapstate.core.model.FromRef dRef = io.tapstate.core.model.FromRef.literal("HPI.discharge_information");
+        io.tapstate.core.model.TransformBody.Join unparsable = new io.tapstate.core.model.TransformBody.Join(
+                io.tapstate.core.model.JoinEngine.BUILTIN, "NOT VALID SQL");
+        assertThat(Wiring.writeKeyInputs(
+                new io.tapstate.core.model.FromClause.Flow(List.of(cRef, dRef)), unparsable))
+                .containsExactly(cRef, dRef);
+        assertThat(Wiring.writeKeyInputs(
+                new io.tapstate.core.model.FromClause.Aliases(Map.of("c", cRef, "d", dRef)), unparsable))
+                .containsExactlyInAnyOrder(cRef, dRef);
     }
 
     @Test

@@ -136,6 +136,20 @@ public final class SqlFrontEnd {
     }
 
     /**
+     * Parses a join statement's {@code FROM} clause into a {@link JoinTree} without resolving its
+     * columns, including the rewrite of a right outer join.
+     */
+    public static JoinTree fromTree(String sql) {
+        SqlNode statement;
+        try {
+            statement = SqlParser.create(sql, PARSER).parseStmt();
+        } catch (SqlParseException e) {
+            throw new SqlFrontEndException(e.getMessage(), e);
+        }
+        return tree(selectOf(statement).getFrom());
+    }
+
+    /**
      * Returns the preserved, driving source of a join statement without resolving its columns.
      *
      * <p>This is the same leftmost source used by {@link JoinPlan#factSource()}, including the
@@ -143,13 +157,7 @@ public final class SqlFrontEnd {
      * discovered schemas should use {@link #derive(String, List)} instead.
      */
     public static JoinTree.Source factSource(String sql) {
-        SqlNode statement;
-        try {
-            statement = SqlParser.create(sql, PARSER).parseStmt();
-        } catch (SqlParseException e) {
-            throw new SqlFrontEndException(e.getMessage(), e);
-        }
-        JoinTree from = tree(selectOf(statement).getFrom());
+        JoinTree from = fromTree(sql);
         while (from instanceof JoinTree.Join join) {
             from = join.left();
         }
