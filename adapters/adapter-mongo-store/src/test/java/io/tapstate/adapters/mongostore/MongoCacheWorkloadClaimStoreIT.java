@@ -727,6 +727,7 @@ class MongoCacheWorkloadClaimStoreIT {
 
     @Test void normalTransitionsKeepOneAdmissionAndIgnoreIndependentAuthenticationReset() {
         withBusiness(f -> {
+            MongoPreparedPipelineHistoryFixture.seed(f.admin(), f.database(), PIPELINE);
             var claims = f.domain().workloadClaims(SCOPE);
             var original = claims.acquirePipeline(PIPELINE, OWNER, 1, TTL).claim();
             var run = claims.advanceExecution(original, 1, Set.of("node-a")).orElseThrow();
@@ -1497,6 +1498,7 @@ class MongoCacheWorkloadClaimStoreIT {
 
     @Test void pipelineScopeSurvivesTheOriginalTenureAndAuthorizationReadsAreReadOnly() {
         withBusiness(f -> {
+            MongoPreparedPipelineHistoryFixture.seed(f.admin(), f.database(), PIPELINE);
             var claims = f.domain().workloadClaims(SCOPE);
             var empty = snapshot(f.database());
             assertThat(claims.readPipeline(PIPELINE).orElseThrow().leased()).isFalse();
@@ -1518,6 +1520,7 @@ class MongoCacheWorkloadClaimStoreIT {
 
     @Test void aNewStateScopeTakesANewTenureAndDoesNotInheritItsOldRunContext() {
         withBusiness(f -> {
+            MongoPreparedPipelineHistoryFixture.seed(f.admin(), f.database(), PIPELINE);
             var claims = f.domain().workloadClaims(SCOPE);
             var run = claims.advanceExecution(claims.acquirePipeline(PIPELINE, OWNER, 1, TTL).claim(), 1, Set.of("node-a")).orElseThrow();
             var failed = claims.recordExecutionFailure(run, false).orElseThrow();
@@ -1620,6 +1623,7 @@ class MongoCacheWorkloadClaimStoreIT {
 
     @Test void matchingNumericTokensCannotMakeAnOldPhysicalScopeCurrentAgain() {
         withBusiness(f -> {
+            MongoPreparedPipelineHistoryFixture.seed(f.admin(), f.database(), PIPELINE);
             var claims = f.domain().workloadClaims(SCOPE);
             var run = claims.advanceExecution(claims.acquirePipeline(PIPELINE, OWNER, 1, TTL).claim(), 1, Set.of("node-a")).orElseThrow();
             assertThat(claims.release(run)).isTrue();
