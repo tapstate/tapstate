@@ -25,9 +25,29 @@ public record PipelineDraft(
         String publishedArtifactHash,
         Instant createdAt,
         Instant updatedAt,
-        String updatedBy) {
+        String updatedBy,
+        Settings settings) {
 
     public static final int CURRENT_SCHEMA_VERSION = 1;
+
+    public PipelineDraft(
+            String pipelineId,
+            int schemaVersion,
+            long revision,
+            Mode mode,
+            String name,
+            String description,
+            Graph graph,
+            Wizard wizard,
+            String baseArtifactHash,
+            Long publishedDraftRevision,
+            String publishedArtifactHash,
+            Instant createdAt,
+            Instant updatedAt,
+            String updatedBy) {
+        this(pipelineId, schemaVersion, revision, mode, name, description, graph, wizard,
+                baseArtifactHash, publishedDraftRevision, publishedArtifactHash, createdAt, updatedAt, updatedBy, null);
+    }
 
     public PipelineDraft {
         Objects.requireNonNull(pipelineId, "pipelineId");
@@ -55,6 +75,52 @@ public record PipelineDraft(
         }
         if (publishedDraftRevision != null && publishedDraftRevision > revision) {
             throw new IllegalArgumentException("published revision cannot exceed draft revision");
+        }
+        settings = Settings.normalize(settings);
+        if (settings == null && wizard != null && wizard.readMode() != null) {
+            settings = new Settings(wizard.readMode(), null, Map.of());
+        }
+    }
+
+    /** Returns top-level settings, falling back to legacy wizard.readMode when absent. */
+    public Settings effectiveSettings() {
+        if (settings != null) {
+            return settings;
+        }
+        if (wizard != null && wizard.readMode() != null) {
+            return new Settings(wizard.readMode(), null, Map.of());
+        }
+        return null;
+    }
+
+    /** Pipeline-level sync mode and incremental start-point settings shared by DAG and Wizard drafts. */
+    public record Settings(ReadMode readMode, String startFrom, Map<String, String> sourceStartFrom) {
+        public Settings(ReadMode readMode, String startFrom) {
+            this(readMode, startFrom, Map.of());
+        }
+
+        public Settings {
+            startFrom = startFrom == null || startFrom.isBlank() ? null : startFrom.trim();
+            if (sourceStartFrom == null || sourceStartFrom.isEmpty()) {
+                sourceStartFrom = Map.of();
+            } else {
+                Map<String, String> copy = new LinkedHashMap<>();
+                sourceStartFrom.forEach((binding, value) -> {
+                    requireText(binding, "sourceStartFrom binding");
+                    if (value != null && !value.isBlank()) {
+                        copy.put(binding, value.trim());
+                    }
+                });
+                sourceStartFrom = Collections.unmodifiableMap(copy);
+            }
+        }
+
+        public boolean isEmpty() {
+            return readMode == null && startFrom == null && sourceStartFrom.isEmpty();
+        }
+
+        public static Settings normalize(Settings settings) {
+            return settings == null || settings.isEmpty() ? null : settings;
         }
     }
 
@@ -118,9 +184,6 @@ public record PipelineDraft(
             related = List.copyOf(related);
             transforms = List.copyOf(transforms);
             sourceNodeConfigs = copySourceNodeConfigs(sourceNodeConfigs);
-            if (readMode != null && readMode != ReadMode.SNAPSHOT_ONLY) {
-                throw new IllegalArgumentException("wizard readMode only supports snapshot_only");
-            }
         }
     }
 

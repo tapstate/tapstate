@@ -1,6 +1,7 @@
 package io.tapstate.spi.store;
 
 import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.core.lifecycle.LastIncrementalEvent;
 import io.tapstate.core.lifecycle.Observation;
 import java.util.Optional;
 
@@ -42,6 +43,11 @@ public interface ObservationStore {
 
     /** Returns the current observation for a pipeline, or empty if none has been published. */
     Optional<Observation> read(String pipelineId);
+
+    /** Returns the newest persisted incremental event watermark for this pipeline scope, if any. */
+    default Optional<LastIncrementalEvent> latestIncrementalEvent(String pipelineId) {
+        return read(pipelineId).map(Observation::lastIncrementalEvent);
+    }
 
     /**
      * Refreshes only the lifecycle time of an exact measured terminal projection. A scoped store

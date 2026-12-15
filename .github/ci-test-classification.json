@@ -1396,6 +1396,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.PerSourceStartFromIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Multi-source and aliased per-source start_from resolution over shared SRS and direct capture paths, including snapshot-seam anchoring and retained-checkpoint precedence. sharedMultiSourceAndAliasedPipelineResolvesDistinctCursorsAndRetainedOutranksStartFrom, directMultiSourceAndAliasedPipelineUsesPerSourceStartFromAndSnapshotAndCdcRemainsSnapshotAnchored"
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.PipelineDirectPreparationIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. retainedSharedStartsResolveTheirOwnCursorAndRestartKeepsIt, nativeSharedRecoveryFinalizesTheEndedOriginalAndResumesItsExactAppliedReceipt"
@@ -2737,6 +2743,12 @@
       "class": "io.tapstate.e2e.KeylessTableIsRefusedAtApplyIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Covers implicit upsert keys, explicit selections after real index removal, and the discovery-to-publication contract. droppingOnlyTheSelectedUniqueIndexWithdrawsTheSavedCandidateAndRefusesPublication, aKeylessTableIsRefusedForUpsertAndAcceptedForAppend, aTableKeyedOnlyByAUniqueIndexIsRefusedForNow"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.LastIncrementalEventWatermarkIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Multi-source target-confirmed lastIncrementalEvent watermark persistence across retained and cleared stops, pipeline delete reclamation, and zero-extra-command status HTTP budget. multiSourceLastIncrementalEventSurvivesRetainedAndClearedStopsWithZeroExtraStatusCommands"
     },
     {
       "module": "e2e",

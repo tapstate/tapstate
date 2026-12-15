@@ -736,6 +736,36 @@ class MongoConfigurationDraftStoreIT {
         });
     }
 
+    @Test
+    void encryptsTopLevelSettingsAndLiftsLegacyWizardReadModeAcrossReopen() {
+        withConfiguration((domain, database) -> {
+            var settings = new PipelineDraft.Settings(
+                    io.tapstate.core.model.ReadMode.CDC_ONLY,
+                    "2026-12-14T08:00:00Z",
+                    Map.of("src_a", "latest", "src_a_alias", "2026-12-14T10:00:00+08:00"));
+            var dag = new PipelineDraft("dag-sync", 1, 1, PipelineDraft.Mode.DAG, "DAG Sync", "",
+                    new PipelineDraft.Graph(List.of(), List.of(), new PipelineDraft.Viewport(0, 0, 1)),
+                    null, null, null, null, NOW, NOW, "author", settings);
+            assertThat(domain.drafts().create(dag)).isEqualTo(PipelineDraftMutation.CREATED);
+
+            var wizardLegacy = new PipelineDraft("wiz-legacy", 1, 1, PipelineDraft.Mode.WIZARD, "Wizard", "",
+                    null, new PipelineDraft.Wizard(null, List.of(), List.of(), null, Map.of(),
+                            io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY),
+                    null, null, null, NOW, NOW, "author");
+            assertThat(domain.drafts().create(wizardLegacy)).isEqualTo(PipelineDraftMutation.CREATED);
+
+            var rawDag = SystemCollections.CONFIG_PIPELINE_DRAFTS.on(database).find(new Document("_id", "dag-sync")).first();
+            assertThat(rawDag.toJson()).doesNotContain("cdc_only", "2026-12-14T10:00:00+08:00", "src_a_alias");
+
+            try (var reopened = MongoConfigurationDomain.open(settings(database), "cluster-a")) {
+                assertThat(reopened.drafts().get("dag-sync")).contains(dag);
+                var restoredWizard = reopened.drafts().get("wiz-legacy").orElseThrow();
+                assertThat(restoredWizard.settings()).isEqualTo(
+                        new PipelineDraft.Settings(io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY, null, Map.of()));
+            }
+        });
+    }
+
     private static PipelineDraft.Publication publishedDefinition(MongoConfigurationDomain domain) {
         domain.drafts().create(draft("orders", 1, PipelineDraft.Mode.DAG, null, null, null));
         var publication = publication("orders", 1, null, Map.of());

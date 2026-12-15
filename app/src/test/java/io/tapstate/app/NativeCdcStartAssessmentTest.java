@@ -301,6 +301,68 @@ class NativeCdcStartAssessmentTest {
                 .startPlanningDirectNotes(scope, in.selection(), "bound");
     }
 
+    @Test
+    void directMultiSourceAndAliasedPipelineResolvesPerSourceStartFrom(@TempDir Path dir) {
+        var pipeline = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: pipeline
+                source:
+                  - { id: a, srs: false, start_from: earliest }
+                  - { id: a, as: a_live, srs: false, start_from: latest }
+                  - { id: b, srs: false }
+                settings: { read_mode: cdc_only, start_from: "2026-12-14T10:00:00Z" }
+                """);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 1);
+        var store = mock(ThreeLayerStorePort.class);
+        when(store.cdcStartAdmissionEnabled()).thenReturn(true);
+        var local = mock(LocalConnectorArtifacts.class);
+        String channelA = "cdc.direct.multi.a." + UUID.randomUUID();
+        String channelB = "cdc.direct.multi.b." + UUID.randomUUID();
+        var jarA = Synthetic.cdcCapabilityProbeSource(dir.resolve("a"), channelA);
+        var jarB = Synthetic.cdcCapabilityProbeSource(dir.resolve("b"), channelB);
+        var refA = new ConnectorRef(List.of(jarA), "synthetic.CapabilityProbe", "2.0.12", null, null, "hash-a", false);
+        var refB = new ConnectorRef(List.of(jarB), "synthetic.CapabilityProbe", "2.0.12", null, null, "hash-b", false);
+        when(local.resolve("conn_a")).thenReturn(refA);
+        when(local.resolve("conn_b")).thenReturn(refB);
+        var notes = mock(RequiredNoteStore.class);
+        when(notes.guardedBy(any())).thenReturn(notes);
+        var global = ThreeLayerStorePort.startGlobalNotes(scope);
+        when(notes.open(global)).thenReturn(new RequiredNoteScope(global, 1));
+        when(store.startPlanningNotes()).thenReturn(notes);
+        var clock = Clock.systemUTC();
+        try {
+            var inputA = inputFor("a", "a", "conn_a");
+            var inputAlias = inputFor("a_live", "a", "conn_a");
+            var inputB = inputFor("b", "b", "conn_b");
+
+            assertThat(new NativeCdcStartAssessment(store, pipeline, scope, () -> {}, local, () -> List.of(inputA))
+                    .evaluate(clock, clock.instant().plusSeconds(10), false)).isEmpty();
+            assertThat(System.getProperty(channelA)).startsWith("EARLIEST:null:");
+
+            assertThat(new NativeCdcStartAssessment(store, pipeline, scope, () -> {}, local, () -> List.of(inputAlias))
+                    .evaluate(clock, clock.instant().plusSeconds(10), false)).isEmpty();
+            assertThat(System.getProperty(channelA)).startsWith("LATEST:null:");
+
+            assertThat(new NativeCdcStartAssessment(store, pipeline, scope, () -> {}, local, () -> List.of(inputB))
+                    .evaluate(clock, clock.instant().plusSeconds(10), false)).isEmpty();
+            long expectedMillis = java.time.Instant.parse("2026-12-14T10:00:00Z").toEpochMilli();
+            assertThat(System.getProperty(channelB)).startsWith("TIMESTAMP:" + expectedMillis + ":");
+        } finally {
+            System.clearProperty(channelA);
+            System.clearProperty(channelB);
+        }
+    }
+
+    private static StoreBackedDagSource.CdcStartInput inputFor(String binding, String sourceId, String connectorId) {
+        var required = new CdcUnwindRequirements.Subject(binding, "expand", Op.UPDATE, "items",
+                Requirement.FULL_OLD_ROW, PathEvidence.AVAILABLE);
+        var selection = new SourceCaptureResolution(binding, new CaptureConfig(connectorId, Map.of(), List.of("orders")),
+                List.of("orders"), null, new MiningChainId(sourceId));
+        var source = new SourceResource(sourceId, null, connectorId, Map.of(), null, null, null, null);
+        return new StoreBackedDagSource.CdcStartInput(required, "orders", selection, source);
+    }
+
     private static StoreBackedDagSource.CdcStartInput input(String binding) {
         var required = new CdcUnwindRequirements.Subject(binding, "expand", Op.UPDATE, "items",
                 Requirement.FULL_OLD_ROW, PathEvidence.AVAILABLE);
