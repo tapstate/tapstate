@@ -594,7 +594,7 @@ jobs:
   deliver-published-result:
     # Bot-dispatched daily runs do not trigger the downstream workflow_run.
     if: >-
-      ${{ !cancelled() && github.event_name == 'workflow_dispatch' &&
+      ${{ !cancelled() && github.run_attempt == '1' && github.event_name == 'workflow_dispatch' &&
           needs.eligibility.outputs.scheduled == 'true' && needs.report.outputs.notification_ready == 'true' }}
     needs: [eligibility, report]
     concurrency:
