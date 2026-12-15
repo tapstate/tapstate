@@ -214,6 +214,8 @@ final class MongoCachePipelineRetirements implements PipelineCacheRetirements {
         checks.put(SystemCollections.CACHE_SNAPSHOT_ORDERS.collectionName(), new Document("_id.pipelineId", scope.pipelineId()));
         checks.put(SystemCollections.CACHE_SNAPSHOT_COUNTS.collectionName(), new Document("_id.scope.pipelineId", scope.pipelineId()));
         checks.put(SystemCollections.CACHE_PIPELINE_RATE_HISTORY.collectionName(), new Document("scope.pipelineId", scope.pipelineId()));
+        checks.put(SystemCollections.CACHE_PIPELINE_NODE_MINUTES.collectionName(), new Document("_id.scope.pipelineId", scope.pipelineId()));
+        checks.put(SystemCollections.CACHE_PIPELINE_EXECUTION_GRAPHS.collectionName(), new Document("_id.scope.pipelineId", scope.pipelineId()));
         checks.put(SystemCollections.CACHE_PIPELINE_OBSERVATION.collectionName(), MongoCachePipelineObservationStore.scopeFilter(scope));
         var stages = new ArrayList<Document>(checks.size() + 2);
         stages.add(new Document("$match", new Document("_id", "cluster")));
