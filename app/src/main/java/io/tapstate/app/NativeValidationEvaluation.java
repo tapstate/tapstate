@@ -50,6 +50,16 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 compiled=new ValidationTaskCompiler.Compiled(previous,ValidationTaskCompiler.fingerprint(previous,request.method(),List.of(),
                         scope.declarations().original().parentGeneration()),request.method());
             }
+            var lostArrays = new HashMap<String, ValidationEvaluation.Finding>();
+            if (enabled && request.inspectMetadata() && hasOperators
+                    && !(compiled != null && request.previousMethod() == request.method()
+                    && compiled.comparison().equals(request.previous()))) {
+                for (var mapping : scope.declarations().operatorMappings()) {
+                    var missing = lostArray(scope, mapping);
+                    if (missing != null) lostArrays.put(mapping.mappingId(), missing);
+                }
+                if (!lostArrays.isEmpty()) compiled = null;
+            }
             var pinned=new HashMap<String,ValidationTaskSpec.Mapping>();
             if(compiled!=null)for(var item:compiled.comparison().mappings())pinned.put(item.mappingId(),item);
             var mappings=new ArrayList<ValidationEvaluation.Mapping>();long projected=0;
@@ -94,6 +104,11 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 if (request.inspectMetadata() && compiled == null) {
                     if (evidence != null && evidence.findings().stream().anyMatch(finding ->
                             ValidationError.FULL_MEMBER_ORDER_UNAVAILABLE.code().equals(finding.code()))) unavailable = true;
+                    var lostArray = lostArrays.get(mapping.mappingId());
+                    if (lostArray != null) {
+                        findings.add(lostArray);
+                        unavailable = true;
+                    }
                     var history = ValidationHistoryInput.inspect(output);
                     var confirmed = confirmations.get(mapping.mappingId());
                     if (history != null && history.required(scope, mapping, confirmed)) {
@@ -145,7 +160,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                         : output.sync().matchFieldsForTable(targetTable.table()).orElse(List.of());
                 var target=operatorSide(scope,targetTable,inputs.isEmpty() ? null : inputs.getLast(),false,writeKey);
                 var confirmation = request.confirmations().get(mapping.mappingId());
-                if (confirmation != null && bound==null) {
+                if (confirmation != null && bound==null && !lostArrays.containsKey(mapping.mappingId())) {
                     for (var pair : confirmation.fields()) {
                         requireObservedField(source,pair.source(),findings);
                         requireObservedField(target,pair.target(),findings);
@@ -207,6 +222,42 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
             }
         }
         return true;
+    }
+
+    private static ValidationEvaluation.Finding lostArray(NativeValidationMetadata.Scope scope, ValidationTaskSpec.Mapping mapping) {
+        var output = scope.declarations().mapping(mapping.mappingId());
+        if (output.routes().size() != 1 || output.sync() == null) return null;
+        var steps = output.routes().getFirst().steps();
+        for (int index = 1; index < steps.size(); index++) {
+            if (!(steps.get(index).body() instanceof TransformBody.Unwind unwind)) continue;
+            var step = steps.get(index - 1);
+            if (!(step.body() instanceof TransformBody.MapProjection map) || !ValidationSelectedDeclarations.staticMap(step))
+                return null;
+            String field = unwind.path();
+            var rule = map.fields().get(field);
+            // A replacement under the original name is still an input, even if its old value was renamed.
+            if (!(rule instanceof FieldRule.Drop) && (rule != null || !renames(map, field))) return null;
+            for (var prior : steps.subList(0, index - 1)) {
+                if (prior.body() instanceof TransformBody.Filter) continue;
+                if (!(prior.body() instanceof TransformBody.MapProjection projection)
+                        || !ValidationSelectedDeclarations.staticMap(prior)
+                        || projection.fields().containsKey(field) || renames(projection, field)) return null;
+            }
+            var inputs = scope.inputs(mapping.mappingId());
+            if (inputs.isEmpty() || !Boolean.TRUE.equals(inputs.getFirst().present())) return null;
+            var source = scope.operatorModel(mapping.source());
+            if (source == null || !source.artifactHash().equals(inputs.getFirst().artifactHash())
+                    || source.model().model().fields().stream().noneMatch(column -> column.name().equals(field)
+                    && column.type() == io.tapstate.core.common.TapstateType.ARRAY)) return null;
+            return new ValidationEvaluation.Finding(ValidationError.FULL_ARRAY_SHAPE_UNAVAILABLE.code(),
+                    Map.of("node", steps.get(index).id(), "field", field));
+        }
+        return null;
+    }
+
+    private static boolean renames(TransformBody.MapProjection map, String field) {
+        return map.fields().values().stream().anyMatch(value -> value instanceof FieldRule.Rename rename
+                && rename.sourceField().equals(field));
     }
 
     /** Only an explicit, unchanged write identity can prove a drop is fatal for this mapping. */

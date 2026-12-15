@@ -418,6 +418,106 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void aStaticMapRemovingTheDeclaredArrayBlocksOnlyNewUsesOfItsOldName() {
+        var array = io.tapstate.core.common.TapstateType.ARRAY;
+        for (var method : ValidationMethod.values()) {
+            for (var rule : List.of("items: false", "archived: $items")) {
+                var denied = arrayPreflight(method, rule, "items", array, false);
+                assertThat(denied.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
+                assertThat(denied.findings()).singleElement().satisfies(finding -> {
+                    assertThat(finding.code()).isEqualTo(ValidationError.FULL_ARRAY_SHAPE_UNAVAILABLE.code());
+                    assertThat(finding.params()).isEqualTo(Map.of("node", "expanded", "field", "items"));
+                });
+                assertThat(arrayPreflight(method, rule, "items", array, false, "amount: false").findings())
+                        .isEqualTo(denied.findings());
+                assertThat(arrayPreflight(method, rule, "items", array, false, "items: 1").findings())
+                        .noneMatch(finding -> finding.code().equals(ValidationError.FULL_ARRAY_SHAPE_UNAVAILABLE.code()));
+                assertThat(arrayPreflight(method, rule, "items", array, true).readiness())
+                        .isEqualTo(ValidationEvaluation.Readiness.AVAILABLE);
+            }
+            for (var rule : List.of("amount: false", "items: $items", "archived: $items, items: $other")) {
+                assertThat(arrayPreflight(method, rule, "items", array, false).readiness())
+                        .isEqualTo(ValidationEvaluation.Readiness.AVAILABLE);
+            }
+            assertThat(arrayPreflight(method, "archived: $items", "archived", array, false).readiness())
+                    .isEqualTo(ValidationEvaluation.Readiness.AVAILABLE);
+            for (var type : List.of(io.tapstate.core.common.TapstateType.UNKNOWN, io.tapstate.core.common.TapstateType.STRING)) {
+                assertThat(arrayPreflight(method, "items: false", "items", type, false).findings())
+                        .noneMatch(finding -> finding.code().equals(ValidationError.FULL_ARRAY_SHAPE_UNAVAILABLE.code()));
+            }
+        }
+    }
+
+    private static ValidationEvaluation.Mapping arrayPreflight(ValidationMethod method, String rule, String path,
+            io.tapstate.core.common.TapstateType type, boolean saved) {
+        return arrayPreflight(method, rule, path, type, saved, null);
+    }
+
+    private static ValidationEvaluation.Mapping arrayPreflight(ValidationMethod method, String rule, String path,
+            io.tapstate.core.common.TapstateType type, boolean saved, String earlierRule) {
+        var earlier = earlierRule == null ? "" :
+                "  - {id: earlier, from: input.orders, type: map, fields: {" + earlierRule + "}}\n";
+        var declarations = inputs("""
+                transforms:
+                %s  - {id: projected, from: %s, type: map, fields: {%s}}
+                  - {id: expanded, from: projected, type: unwind, path: %s, include_array_index: seq}
+                serve: {from: expanded, sync: [{id: out, source: target, match_fields: [id, seq]}]}
+                """.formatted(earlier, earlierRule == null ? "input.orders" : "earlier", rule, path), false);
+        var selected = ValidationSelectedDeclarations.preflight(declarations, List.of(choice("orders")));
+        var draft = selected.operatorMappings().getFirst();
+        var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+        org.mockito.Mockito.when(scope.method()).thenReturn(method);
+        org.mockito.Mockito.when(scope.writesEnabled()).thenReturn(true);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        var source = new ValidationEvaluation.Input("SOURCE", "input", "source_db", "source_schema", "orders",
+                "a".repeat(64), true, true, true, true, true, true,
+                List.of(new ValidationEvaluation.Index(List.of("id"), true)), "ORDERED_SCAN");
+        var target = new ValidationEvaluation.Input("TARGET", "target", "target_db", null, "orders",
+                "b".repeat(64), true, true, true, true, true, true,
+                List.of(new ValidationEvaluation.Index(List.of("id", "seq"), true)), "ORDERED_SCAN");
+        org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(List.of(source, target));
+        for (var input : List.of(source, target)) {
+            var table = input == source ? draft.source() : draft.target();
+            var fields = new ArrayList<io.tapstate.spi.store.SourceField>();
+            for (var name : List.of("id", "amount", "items", "other", "seq")) {
+                if (input == source && name.equals("seq")) continue;
+                var fieldType = name.equals("items") || name.equals("other") ? type : io.tapstate.core.common.TapstateType.INT64;
+                fields.add(fieldType == io.tapstate.core.common.TapstateType.UNKNOWN
+                        ? new io.tapstate.spi.store.SourceField(name, "unresolved")
+                        : new io.tapstate.spi.store.SourceField(name, fieldType.name(), fieldType));
+            }
+            var model = new io.tapstate.spi.store.SourceTable("orders", fields, input.declaredKeys().getFirst().fields(), List.of());
+            var metadata = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
+                    new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound", "codec"));
+            org.mockito.Mockito.when(scope.operatorModel(table)).thenReturn(new NativeValidationMetadata.Side(metadata, null, input.artifactHash()));
+            var observation = org.mockito.Mockito.mock(io.tapstate.spi.store.SchemaStore.TableObservation.class);
+            org.mockito.Mockito.when(observation.table()).thenReturn(model);
+            org.mockito.Mockito.when(observation.modelVersion()).thenReturn("bound");
+            org.mockito.Mockito.when(scope.modelFor(table)).thenReturn(Optional.of(observation));
+        }
+        var owner = org.mockito.Mockito.mock(NativeValidationMetadata.class);
+        org.mockito.Mockito.when(owner.inspect(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyList(),
+                org.mockito.ArgumentMatchers.eq(method), org.mockito.ArgumentMatchers.anyMap(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq(true))).thenReturn(scope);
+        var id = UUID.randomUUID();
+        var keys = List.of("id", "seq");
+        var confirmations = method == ValidationMethod.COUNT ? Map.<String, ValidationEvaluation.Confirmation>of()
+                : Map.of(draft.mappingId(), new ValidationEvaluation.Confirmation(id,
+                        keys.stream().map(name -> new ValidationEvaluation.Pair(name, name)).toList()));
+        var previous = saved ? ValidationOperatorCompiler.compile(scope, method == ValidationMethod.COUNT ? Map.of()
+                : Map.of(draft.mappingId(), new ValidationTaskCompiler.Confirmation(id,
+                        keys.stream().map(name -> new ValidationTaskCompiler.Pair(name, name)).toList())),
+                null, List.of(draft.mappingId())).comparison() : null;
+        var choices = List.of(new ValidationEvaluation.Choice(draft.mappingId(), "out", "input", "orders"));
+        try (var result = new NativeValidationEvaluation(owner).evaluate(new ValidationEvaluation.Request(declarations.selection(),
+                choices, method, confirmations, previous, java.time.Instant.now().plusSeconds(10), true, saved ? method : null))) {
+            var mapping = result.view().mappings().getFirst();
+            assertThat(result.comparison().isPresent()).isEqualTo(mapping.readiness() == ValidationEvaluation.Readiness.AVAILABLE);
+            assertThat(result.view().fingerprint() == null).isEqualTo(result.comparison().isEmpty());
+            return mapping;
+        }
+    }
+
     @Test void originalIntegerRangesRequireNonNullEvidenceAndPreserveSavedScans() {
         var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
         org.mockito.Mockito.when(scope.method()).thenReturn(io.tapstate.core.validation.ValidationMethod.COUNT);

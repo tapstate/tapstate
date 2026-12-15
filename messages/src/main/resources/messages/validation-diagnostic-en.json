@@ -130,5 +130,9 @@
   "TS0300033": {
     "message": "Filter {node} uses {field} to select rows, but Nest does not define the order of array members.",
     "solution": "Use a condition that does not depend on position, such as checking whether any member matches, then check again."
+  },
+  "TS0300034": {
+    "message": "Unwind {node} refers to array {field}, which the preceding Map removed or renamed.",
+    "solution": "Keep the array in Map or use its new name in Unwind, then run the check again."
   }
 }
