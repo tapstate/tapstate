@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.net.ProxySelector;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -25,7 +26,7 @@ final class CachedCloudAnalyticsConfigProvider implements CloudAnalyticsConfigPr
     static final Duration REFRESH_INTERVAL = Duration.ofMinutes(5);
     static final Duration FAILURE_RETRY_INTERVAL = Duration.ofSeconds(30);
     static final Duration MAX_STALE_AGE = Duration.ofMinutes(30);
-    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(2);
+    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(5);
     private static final Pattern API_KEY = Pattern.compile("[0-9a-fA-F]{32}");
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Logger LOG = LoggerFactory.getLogger(CachedCloudAnalyticsConfigProvider.class);
@@ -60,10 +61,14 @@ final class CachedCloudAnalyticsConfigProvider implements CloudAnalyticsConfigPr
         this.transportAllowed = settings.cloud() && baseUrl != null
                 && CloudRuntimeSettings.permitsCredentialTransport(baseUrl, loopbackFixture);
         this.configEndpoint = baseUrl == null ? null : resolveEndpoint(baseUrl);
-        this.httpClient = HttpClient.newBuilder()
+        var clientBuilder = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(REQUEST_TIMEOUT)
-                .followRedirects(HttpClient.Redirect.NEVER)
-                .build();
+                .followRedirects(HttpClient.Redirect.NEVER);
+        if (loopbackFixture) {
+            clientBuilder.proxy(ProxySelector.of(null));
+        }
+        this.httpClient = clientBuilder.build();
     }
 
     @Override

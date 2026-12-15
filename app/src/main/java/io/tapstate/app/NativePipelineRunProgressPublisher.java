@@ -319,7 +319,12 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
                 binding == null ? change : previous -> change.apply(binding.applyTo(previous, terminal)));
         if (written && binding != null) synchronized (pendingBindings) { pendingBindings.remove(key, binding); }
         if (written && outcomes != null && activatedAt != null) {
-            outcomes.activate(intent.scope(), activatedAt, () -> activationParameters(intent));
+            var parameters = activationParameters(intent);
+            if (parameters.isEmpty()) {
+                outcomes.activate(intent.scope(), activatedAt);
+            } else {
+                outcomes.activate(intent.scope(), activatedAt, () -> parameters);
+            }
         }
         return written;
     }
