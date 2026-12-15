@@ -75,6 +75,47 @@ class ValidationLinearRulesTest {
     }
 
     @Test
+    void elementKeysPairWithinTheirOwnParentWithoutRenumberingOrReorderingPhysicalRows() {
+        var definition = declarations("""
+                transforms:
+                  - {id: expanded, from: src.orders, type: unwind, path: items, element_key: sku, include_array_index: pos}
+                serve: {from: expanded, sync: [{id: output, source: target}]}
+                """);
+        var table = new ValidationTaskSpec.Table("src", "src", null, null, "orders", "model", "codec");
+        var pk = binding(List.of("id")).components();
+        var result = List.of(pk.getFirst(), binding(List.of("sku")).components().getFirst());
+        var operator = new ValidationOperatorBinding(
+                new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN, pk, "1".repeat(64), "2".repeat(64)),
+                new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN, result, "1".repeat(64), "2".repeat(64)),
+                result.stream().map(field -> new ValidationOperatorBinding.Component(ValidationOperatorBinding.Origin.FIELD, null, field)).toList(),
+                List.of(), List.of());
+        var mapping = new ValidationTaskSpec.Mapping("mapping", ValidationTaskSpec.OutputKind.SYNC, "output", table, table, null, operator);
+        var first = row(Map.of("id", 7L, "items", List.of(Map.of("sku", 40L), Map.of("sku", 30L), Map.of("sku", 50L))));
+        var second = row(Map.of("id", 8L, "items", List.of(Map.of("sku", 30L))));
+        try (var replay = new ValidationReplay(definition, List.of("id"), "orders", () -> {});
+             var expanded = new ValidationDerivedRows(new Cursor(List.of(first, second)), mapping, replay, () -> {});
+             var groups = new ValidationOrderedGroups("expanded", expanded, expanded::key, ROW.bytes())) {
+            for (long[] expected : List.of(new long[]{7, 30, 1}, new long[]{7, 40, 0}, new long[]{7, 50, 2}, new long[]{8, 30, 0})) {
+                try (var group = groups.next().orElseThrow()) {
+                    assertThat(group.occurrences()).isOne();
+                    assertThat(group.key().physical().actualKey().parts()).containsExactly(ValidationKey.Part.number(expected[0]));
+                    assertThat(group.key().comparison().parts()).containsExactly(
+                            ValidationKey.Part.number(expected[0]), ValidationKey.Part.number(expected[1]));
+                    assertThat(group.sampleValues().fields()).containsEntry("sku", expected[1]).containsEntry("pos", expected[2]);
+                    assertThat(group.key().original()).isSameAs(expected[0] == 7 ? first : second);
+                }
+            }
+            assertThat(groups.next()).isEmpty();
+        }
+        try (var replay = new ValidationReplay(definition, List.of("id"), "orders", () -> {});
+             var expanded = new ValidationDerivedRows(new Cursor(List.of(second, first)), mapping, replay, () -> {})) {
+            expanded.next().orElseThrow().close();
+            assertThatThrownBy(expanded::next).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(ValidationError.READ_PROTOCOL_VIOLATION));
+        }
+    }
+
+    @Test
     void preservingAnEmptyArrayMustNotInventAnOrdinalForAnUpsertKey() {
         var definition = """
                 transforms:
@@ -670,7 +711,7 @@ class ValidationLinearRulesTest {
             expected.add(row(fields));
         }
         try(var program=new ValidationReplay(definition,List.of("id"),"orders",()->{});
-            var expanded=new ValidationDerivedRows(new Cursor(List.of(original)),mapping,program::apply,()->{});
+            var expanded=new ValidationDerivedRows(new Cursor(List.of(original)),mapping,program,()->{});
             var merge=new ValidationOrderedMerge(new ValidationOrderedGroups("source",expanded,expanded::key,ROW.bytes()),
                     new ValidationOrderedGroups("target",new Cursor(expected),row->{
                         var key=((ValidationKeyBinding.Bound)targetKey.read(row)).key();

@@ -5,7 +5,6 @@ import io.tapstate.core.validation.*;
 import io.tapstate.runtime.engine.validation.ValidationOrderedGroups;
 import io.tapstate.spi.store.ValidationRowCursor;
 import java.util.*;
-import java.util.function.Function;
 
 import static io.tapstate.app.ValidationOperatorProgram.ROW;
 
@@ -15,7 +14,7 @@ final class ValidationDerivedRows implements ValidationRowCursor {
     private final ValidationTaskSpec.Table table;
     private final ValidationKeyBinding source;
     private final ValidationKeyBinding result;
-    private final Function<ValidationValues.Row,List<ValidationValues.Row>> expand;
+    private final ValidationReplay replay;
     private final Runnable guard;
     private Iterator<ValidationValues.Row> pending=Collections.emptyIterator();
     private ValidationKey last;
@@ -23,19 +22,23 @@ final class ValidationDerivedRows implements ValidationRowCursor {
     private ValidationPhysicalIdentity physical;
     private long consumed,produced;
     ValidationDerivedRows(ValidationRowCursor input,ValidationTaskSpec.Mapping mapping,
-                          Function<ValidationValues.Row,List<ValidationValues.Row>> expand,Runnable guard) {
+                          ValidationReplay replay,Runnable guard) {
         this.input=input;
         table=mapping.source();
         source=new ValidationKeyBinding("physical",mapping.operator().source().physicalKey(),Set.of(),ROW);
         result=new ValidationKeyBinding("projected",mapping.operator().comparisonKey().stream()
                 .map(ValidationOperatorBinding.Component::binding).toList(),Set.of(),ROW);
-        this.expand=expand;
+        this.replay=replay;
         this.guard=guard;
     }
 
     ValidationOrderedGroups.Key key(ValidationValues.Row row) {
-        if(!(result.read(row) instanceof ValidationKeyBinding.Bound key)) throw protocol();
-        return new ValidationOrderedGroups.Key(key.key(),physical,parent);
+        return new ValidationOrderedGroups.Key(comparisonKey(row),physical,parent);
+    }
+
+    private ValidationKey comparisonKey(ValidationValues.Row row) {
+        if (!(result.read(row) instanceof ValidationKeyBinding.Bound key)) throw protocol();
+        return key.key();
     }
 
     @Override public Optional<Row> next() {
@@ -53,7 +56,16 @@ final class ValidationDerivedRows implements ValidationRowCursor {
                 last=key.key();
                 physical=new ValidationPhysicalIdentity(table.sourceId(),table.database(),table.schema(),table.table(),
                         source.components().stream().map(ValidationKeyBinding.Component::path).toList(),last);
-                pending=expand.apply(parent).iterator();
+                var children = replay.apply(parent);
+                // The element key need not increase with array position. Reuse this parent's
+                // bounded replay list only after all position-sensitive operations have run.
+                if (replay.pairsByElementKey() && children.size() > 1) {
+                    children.sort((left, right) -> {
+                        guard.run();
+                        return comparisonKey(left).compareTo(comparisonKey(right));
+                    });
+                }
+                pending = children.iterator();
             }
         }
         guard.run();

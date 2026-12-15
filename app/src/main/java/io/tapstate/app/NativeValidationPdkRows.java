@@ -309,7 +309,7 @@ final class NativeValidationPdkRows implements NativeValidationFullJob.Plan {
             return new ValidationOrderedGroups(UUID.randomUUID().toString(),aggregate,row->aggregate.key(keys,row),ROW.bytes(),clock);
         }
         if(source && replays.containsKey(mapping.mappingId())){
-            var expanded=new ValidationDerivedRows(rows,mapping,replays.get(mapping.mappingId())::apply,()->{require();guard.run();});
+            var expanded=new ValidationDerivedRows(rows,mapping,replays.get(mapping.mappingId()),()->{require();guard.run();});
             return new ValidationOrderedGroups(UUID.randomUUID().toString(),expanded,expanded::key,ROW.bytes(),clock);
         }
         if(source && mapping.operator()!=null && !mapping.operator().branches().isEmpty()) {

@@ -24,6 +24,7 @@ final class ValidationReplay implements AutoCloseable {
     private final Set<String> directKeyCopies = new HashSet<>();
     private final List<String> outputFields;
     private final boolean append;
+    private final boolean pairByElementKey;
     private final Runnable guard;
 
     private record Operation(TransformBody body, boolean jsonArray, java.util.function.Function<Envelope,List<Envelope>> apply) {}
@@ -86,6 +87,8 @@ final class ValidationReplay implements AutoCloseable {
             }
             outputFields=output.sync().matchFieldsForTable(io.tapstate.core.model.TableRename.apply(source,output.sync().rename())).orElse(List.copyOf(keys));
             projectedParentFields = List.copyOf(keys.subList(0, primary.size()));
+            pairByElementKey = !append && steps.stream().anyMatch(step -> step.body() instanceof TransformBody.Unwind unwind
+                    && unwind.elementKey() != null && outputFields.contains(unwind.elementKey()));
             if(!append && (outputFields.size()<primary.size() || !outputFields.subList(0,primary.size()).equals(projectedParentFields)))
                 throw identity();
         }catch(RuntimeException|Error failed){close();throw failed;}
@@ -93,6 +96,10 @@ final class ValidationReplay implements AutoCloseable {
 
     List<String> outputFields() {
         return outputFields;
+    }
+
+    boolean pairsByElementKey() {
+        return pairByElementKey;
     }
 
     boolean replacesParentId() {
