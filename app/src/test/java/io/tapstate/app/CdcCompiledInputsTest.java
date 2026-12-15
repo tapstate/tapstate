@@ -314,6 +314,67 @@ class CdcCompiledInputsTest {
                 });
     }
 
+    @Test
+    void aSingleTableAliasedNestInputResolvesItsDiscoveredKeyForCdcStartInputs() {
+        stores.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: hpi
+                connector: fixture
+                """));
+        stores.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: sink
+                connector: mongodb
+                """));
+        var pipeline = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: aliased_nest_cdc
+                source:
+                  - id: hpi
+                    as: input_root
+                    srs: false
+                    nodeConfig: { batchReadThreadSize: 4 }
+                  - id: hpi
+                    srs: false
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from:
+                      root: input_root.orders
+                      child: hpi.categories
+                    root:
+                      from: root
+                      trackKeyChanges: true
+                      embed:
+                        - { from: child, on: { category: category }, as: array, path: children }
+                serve:
+                  from: assembled
+                  sync: [{ source: sink, write_mode: upsert }]
+                """);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 1);
+        var orders = new SourceTable("orders",
+                List.of(new SourceField("id", "integer", TapstateType.INT64),
+                        new SourceField("category", "string", TapstateType.STRING)),
+                List.of("id"), List.of());
+        var categories = new SourceTable("categories",
+                List.of(new SourceField("category", "string", TapstateType.STRING)),
+                List.of("category"), List.of());
+        var reader = new StoreBackedDagSource(stores, NestSettings.defaults(), stores.artifacts());
+
+        var inputs = reader.cdcStartInputs(pipeline, stores.artifacts(),
+                source -> new SourceModel(List.of(orders, categories)), scope);
+
+        assertThat(inputs).filteredOn(item -> item.requirement().step().equals("assembled")
+                && item.requirement().event() == Op.UPDATE && item.table().equals("orders"))
+                .isNotEmpty().allSatisfy(item -> {
+                    assertThat(item.selection().sourceId()).isEqualTo("input_root");
+                    assertThat(item.requirement().path()).contains("id");
+                });
+    }
+
     private List<StoreBackedDagSource.CdcStartInput> compile(String body) {
         return compile("[{ id: src, srs: false }]", body);
     }

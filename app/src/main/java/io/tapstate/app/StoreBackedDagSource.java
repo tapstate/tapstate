@@ -823,7 +823,7 @@ final class StoreBackedDagSource implements DagSource {
             List<FieldSchema> fields = table.fields().stream()
                     .map(field -> new FieldSchema(field.name(), field.dataType())).toList();
             var capture = vertex.resolution().config();
-            selected.add(new PreviewSourceTable(entry.getKey(), source.id(), source.connector(),
+            selected.add(new PreviewSourceTable(entry.getKey(), vertex.sourceId(), source.id(), source.connector(),
                     capture.settings(), new TableSchema(table.name(), fields), table, capture.nodeConfig()));
         }
         return List.copyOf(selected);
@@ -5790,7 +5790,7 @@ final class StoreBackedDagSource implements DagSource {
                 read.addDirectRetractionRequirements(step, producers, vertices, requirements, match.streams().keySet());
             }
             if (!(step.body() instanceof TransformBody.Nest nest)) continue;
-            if (nestTables == null) nestTables = read.nestTablesByAlias(expanded, vertices);
+            if (nestTables == null) nestTables = read.nestTablesByAlias(expanded, sourceTablesByName(vertices));
             var topology = NestTopology.compile(expanded.id(), id, nest, nestTables::get);
             CdcNestRequirements.compile(step, topology, transforms, producers, rootHistory, (stream, columns) -> {
                 var vertex = vertices.get(stream);
