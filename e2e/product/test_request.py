@@ -31,15 +31,13 @@ class TestRequestTest(unittest.TestCase):
         }
         return create_request(CATALOG, REGISTRY, **(inputs | overrides))
 
-    def test_daily_freezes_both_installed_targets_without_pinning_main(self):
-        inputs = {"trigger": "daily", "driver_sha": MAIN, "main_sha": MAIN, "day": "2026-12-14"}
-        plan = create_request(CATALOG, REGISTRY, **inputs)
-        self.assertEqual(plan, create_request(CATALOG, REGISTRY, **inputs))
+    def test_only_manual_requests_for_one_registered_target(self):
+        for trigger in ("daily", "deployment", "schedule"):
+            with self.subTest(trigger=trigger), self.assertRaisesRegex(ContractError, "invalid_test_trigger"):
+                self.manual(trigger=trigger)
+        plan = self.manual()
         validate_request(plan, CATALOG, REGISTRY)
-        self.assertEqual("daily-2026-12-14", plan["request_key"])
-        self.assertEqual(["op-e2e", "cloud-e2e"], plan["environments"])
-        self.assertIsNone(plan["expected_version"])
-        self.assertEqual(5, preview(plan)["selected"])
+        self.assertEqual(["op-e2e"], plan["environments"])
         self.assertEqual({"awaiting_execution"}, {row["status"] for row in preview(plan)["results"]})
         self.assertEqual("different", admit(plan, OP_CDC, DEPLOYMENT, DEPLOYMENT)["main_alignment"])
 
@@ -58,43 +56,11 @@ class TestRequestTest(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "scenario_profile_mismatch"):
             self.manual(environment="cloud-e2e", test_config="core", scenarios=("pipeline.target-protection",))
 
-    def test_blank_environment_uses_the_pinned_runner_cloud(self):
-        plan = self.manual(environment="", test_config=None)
-        validate_request(plan, CATALOG, REGISTRY)
-        self.assertEqual(3, plan["schema"])
-        self.assertEqual(MAIN, plan["runner_cloud_version"])
-        self.assertEqual(["cloud-runner"], plan["environments"])
-        self.assertEqual(
-            {"pipeline.full-cdc/cloud-local", "pipeline.web-delivery/cloud-local"},
-            {instance["instance_id"] for instance in plan["instances"]},
-        )
-        for environment in ("https://cloud.example.com", "cloud-runner", " ", "production", "stage"):
+    def test_blank_literal_urls_and_reserved_targets_are_rejected(self):
+        for environment in (None, "", "https://cloud.example.com", "cloud-runner", " ", "production", "stage"):
             with self.subTest(environment=environment):
                 with self.assertRaisesRegex(ContractError, "unregistered_environment"):
                     self.manual(environment=environment)
-
-    def test_daily_runner_pinning_preserves_the_registered_op_selection(self):
-        bundle = {"run_id": "227", "sha256": "9" * 64}
-        new = create_request(
-            CATALOG, REGISTRY, trigger="daily", driver_sha=MAIN, main_sha=MAIN, day="2026-12-14",
-            runner_cloud_daily=True, runner_cloud_bundle=bundle,
-        )
-        validate_request(new, CATALOG, REGISTRY)
-        self.assertEqual(["op-e2e", "cloud-runner"], new["environments"])
-        self.assertEqual(5, len(new["instances"]))
-        self.assertEqual(bundle, new["runner_cloud_bundle"])
-        self.assertIsNone(new["expected_version"])
-        self.assertEqual(INSTALLED, admit(new, OP_CDC, DEPLOYMENT, DEPLOYMENT)["product_version"])
-        with self.assertRaisesRegex(ContractError, "test_request_or_registry_mismatch"):
-            validate_request(new | {"runner_cloud_bundle": None}, CATALOG, REGISTRY)
-
-    def test_runner_cloud_rejects_an_installed_product_reference_mismatch(self):
-        request = self.manual(environment="", test_config="api", expected_version=MAIN)
-        recorded = DEPLOYMENT | {"environment": "cloud-runner", "profile": "cloud",
-                                "components": dict.fromkeys(("backend", "web", "console", "control-plane", "runtime"),
-                                                         INSTALLED)}
-        with self.assertRaisesRegex(ContractError, "expected_version_mismatch"):
-            admit(request, "pipeline.full-cdc/cloud-local", recorded, recorded)
 
     def test_manual_exact_version_and_unavailable_main_reference(self):
         result = admit(self.manual(expected_version=INSTALLED, main_sha=None), OP_CDC, DEPLOYMENT, DEPLOYMENT)
@@ -105,17 +71,6 @@ class TestRequestTest(unittest.TestCase):
             admit(self.manual(expected_version=MAIN), OP_CDC, DEPLOYMENT, DEPLOYMENT)
         with self.assertRaisesRegex(ContractError, "unresolved_product_version"):
             self.manual(expected_version="main")
-
-    def test_handoff_cannot_move_to_a_replacement_deployment(self):
-        plan = self.manual(trigger="deployment", deployment_id="op-build-10")
-        validate_request(plan, CATALOG, REGISTRY)
-        self.assertEqual("deployment-10", plan["request_key"])
-        admit(plan, OP_CDC, DEPLOYMENT, DEPLOYMENT)
-        replacement = DEPLOYMENT | {"deployment_id": "replacement"}
-        with self.assertRaisesRegex(ContractError, "deployment_replaced"):
-            admit(plan, OP_CDC, replacement, replacement)
-        with self.assertRaisesRegex(ContractError, "invalid_deployment_handoff"):
-            self.manual(trigger="deployment")
 
     def test_observed_generation_and_health_must_match(self):
         plan = self.manual()

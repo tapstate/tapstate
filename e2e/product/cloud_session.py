@@ -5,7 +5,6 @@ import http.client
 from http.cookies import CookieError, SimpleCookie
 import json
 import re
-import socket
 import ssl
 import threading
 import time
@@ -40,46 +39,14 @@ def origin(value):
     return f"{parsed.scheme}://{host}" + (f":{port}" if port and port != default else "")
 
 
-class LoopbackHTTPS(http.client.HTTPSConnection):
-    """Dial the fixture socket while TLS and HTTP still identify the original public host."""
-
-    def connect(self):
-        plain = socket.create_connection(("127.0.0.1", self.port), self.timeout)
-        try:
-            self.sock = self._context.wrap_socket(plain, server_hostname=self.host)
-        except BaseException:
-            plain.close()
-            raise
-
-
 class Transport:
-    def __init__(self, fixture, control_origin, cluster_origin, cluster_id):
-        self.loopback = False
-        self.context = None
-        control = urlsplit(control_origin)
-        cluster = urlsplit(cluster_origin)
-        check(cluster.scheme == "https")
-        if fixture is None:
-            check(control.scheme == "https")
-            self.context = ssl.create_default_context()
-        else:
-            check(isinstance(fixture, dict) and control.scheme == "http" and control.hostname == "127.0.0.1")
-            aliases = fixture.get("aliases")
-            expected = cluster_id + ".dev.cloud.tapstate.com"
-            check(isinstance(aliases, list) and all(isinstance(host, str) for host in aliases)
-                  and set(aliases) <= {expected, "dev.cloud.tapstate.com"}
-                  and (cluster.hostname == "localhost" or (cluster.hostname == expected and expected in aliases)))
-            check(isinstance(fixture.get("ca_file"), str) and fixture["ca_file"])
-            self.context = ssl.create_default_context(cafile=fixture["ca_file"])
-            self.loopback = True
+    def __init__(self, control_origin, cluster_origin):
+        check(all(urlsplit(endpoint).scheme == "https" for endpoint in (control_origin, cluster_origin)))
+        self.context = ssl.create_default_context()
 
     def request(self, endpoint, method, path, payload=None, headers=None):
         parsed = urlsplit(endpoint)
-        if parsed.scheme == "https":
-            cls = LoopbackHTTPS if self.loopback else http.client.HTTPSConnection
-            conn = cls(parsed.hostname, port=parsed.port, timeout=15, context=self.context)
-        else:
-            conn = http.client.HTTPConnection(parsed.hostname, port=parsed.port, timeout=15)
+        conn = http.client.HTTPSConnection(parsed.hostname, port=parsed.port, timeout=15, context=self.context)
         request_headers = {"Accept": "application/json", "Origin": endpoint, **(headers or {})}
         body = None
         if payload is not None:
@@ -161,7 +128,8 @@ class CloudSession:
         self.email = profile["email"]
         self.password = profile["password"]
         check(all(isinstance(value, str) and value for value in (self.email, self.password)))
-        self.transport = Transport(profile.get("local_fixture"), self.control, self.cluster, self.cluster_id)
+        check("local_fixture" not in profile)
+        self.transport = Transport(self.control, self.cluster)
         self.cookie = None
         self.attempted = False
 

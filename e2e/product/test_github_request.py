@@ -21,9 +21,11 @@ class ArtifactIntakeTest(unittest.TestCase):
             "head_sha": DRIVER, "run_attempt": 2,
         }
         self.manifest = self.plan(trigger="manual", request_id=RUN_ID, environment="op-e2e", test_config="api")
-        self.artifact = {"name": f"product-e2e-plan-{RUN_ID}-2", "expired": False, "size_in_bytes": 200}
+        self.artifact = {"name": f"product-e2e-plan-{RUN_ID}-1", "expired": False, "size_in_bytes": 200,
+                         "workflow_run": {"id": int(RUN_ID), "head_sha": DRIVER}}
         self.downloads = 0
-        self.jobs = []
+        self.jobs = [{"name": "plan", "head_sha": DRIVER, "run_id": int(RUN_ID),
+                      "status": "completed", "conclusion": "success"}]
 
     def plan(self, **fields):
         return create_request(read_json(CATALOG_PATH), read_json(CONFIG_PATH), driver_sha=DRIVER, **fields)
@@ -53,35 +55,39 @@ class ArtifactIntakeTest(unittest.TestCase):
                     fetch("test", RUN_ID, self.call_github)
         self.assertEqual(0, self.downloads)
 
-    def test_wrong_attempt_or_driver_is_rejected(self):
-        self.artifact["name"] = f"product-e2e-plan-{RUN_ID}-1"
-        with self.assertRaisesRegex(ContractError, "test_plan_job_unverified"):
+    def test_later_artifact_is_not_a_substitute_for_the_original_plan(self):
+        self.artifact["name"] = f"product-e2e-plan-{RUN_ID}-2"
+        with self.assertRaisesRegex(ContractError, "missing_or_ambiguous_workflow_artifact"):
             fetch("test", RUN_ID, self.call_github)
         self.assertEqual(0, self.downloads)
-        self.artifact["name"] = f"product-e2e-plan-{RUN_ID}-2"
+
+    def test_wrong_driver_or_artifact_source_is_rejected(self):
         self.manifest["driver_sha"] = "b" * 40
         with self.assertRaisesRegex(ContractError, "artifact_driver_revision_mismatch"):
             fetch("test", RUN_ID, self.call_github)
+        self.artifact["workflow_run"]["id"] = int(RUN_ID) + 1
+        with self.assertRaisesRegex(ContractError, "artifact_source_mismatch"):
+            fetch("test", RUN_ID, self.call_github)
 
-    def test_runner_failure_does_not_prevent_intake_of_the_verified_plan(self):
+    def test_original_plan_job_must_be_verified_even_when_run_succeeded(self):
+        self.jobs = []
+        with self.assertRaisesRegex(ContractError, "test_plan_job_unverified"):
+            fetch("test", RUN_ID, self.call_github)
+        self.assertEqual(0, self.downloads)
+
+    def test_later_attempt_failure_preserves_the_verified_original_manual_request(self):
         self.run["conclusion"] = "failure"
-        self.artifact["name"] = f"product-e2e-plan-{RUN_ID}-1"
-        with self.assertRaisesRegex(ContractError, "test_plan_job_unverified"):
-            fetch("test", RUN_ID, self.call_github)
-        self.jobs = [{"name": "cloud-runner", "head_sha": DRIVER, "run_id": int(RUN_ID),
-                      "status": "completed", "conclusion": "success"}]
-        with self.assertRaisesRegex(ContractError, "test_plan_job_unverified"):
-            fetch("test", RUN_ID, self.call_github)
-        self.jobs.append(self.jobs[0] | {"name": "plan"})
         self.assertEqual(self.manifest, fetch("test", RUN_ID, self.call_github))
 
-    def test_daily_manifest_uses_original_beijing_slot(self):
-        self.run |= {"event": "schedule", "created_at": "2026-12-13T17:10:00Z"}
-        self.manifest = self.plan(trigger="daily", day="2026-12-14")
-        self.assertEqual(self.manifest, fetch("test", RUN_ID, self.call_github))
-        self.manifest = self.plan(trigger="daily", day="2026-12-15")
-        with self.assertRaisesRegex(ContractError, "artifact_daily_slot_mismatch"):
-            fetch("test", RUN_ID, self.call_github)
+    def test_automatic_triggers_and_deployment_requests_are_rejected(self):
+        for event in ("schedule", "workflow_run"):
+            with self.subTest(event=event):
+                self.run["event"] = event
+                with self.assertRaisesRegex(ContractError, "untrusted_workflow_run"):
+                    fetch("test", RUN_ID, self.call_github)
+        with self.assertRaisesRegex(ContractError, "invalid_workflow_request"):
+            fetch("deployment", RUN_ID, self.call_github)
+        self.assertEqual(0, self.downloads)
 
 
 if __name__ == "__main__":

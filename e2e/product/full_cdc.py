@@ -17,9 +17,6 @@ from urllib.request import build_opener, HTTPRedirectHandler, Request
 from scenario_errors import Blocked, Failed, ObservationUnavailable
 
 
-PRIVATE_INSTANCE = "pipeline.full-cdc/op"
-CLOUD_INSTANCE = "pipeline.full-cdc/cloud"
-LOCAL_CLOUD_INSTANCE = "pipeline.full-cdc/cloud-local"
 SNAPSHOT = [(101, 100), (102, 200)]
 OPERATIONS = (
     ("insert", SNAPSHOT + [(103, 300)]),
@@ -323,14 +320,8 @@ def run_business(api, fixture, profile, names, record, target_connector, timeout
 
 
 def execution_profile(edition, profile):
-    if edition == "op":
-        require("local_fixture" not in profile, Blocked)
-        return "op"
-    require(edition == "cloud", Blocked)
-    if "local_fixture" in profile:
-        require(isinstance(profile["local_fixture"], dict), Blocked)
-        return "cloud-local"
-    return "cloud"
+    require(edition in ("op", "cloud") and "local_fixture" not in profile, Blocked)
+    return edition
 
 
 def execution_instance(edition, profile):
@@ -359,8 +350,7 @@ def execute(profile_path, lease_path, evidence_path, edition="op"):
                     record("login")
                     session.login()
                     record("cloud_session_verified")
-                    connector = "mongodb" if instance_id == LOCAL_CLOUD_INSTANCE else "mongodb-atlas"
-                    run_business(session, fixture, profile, names, record, connector)
+                    run_business(session, fixture, profile, names, record, "mongodb-atlas")
                 else:
                     run(Api(profile["api_url"]), fixture, profile, names, record)
         except Exception as exc:
@@ -379,17 +369,14 @@ def main():
     parser.add_argument("--lease-context", required=True, help="protected registered execution context JSON file")
     parser.add_argument("--evidence", required=True, help="new private investigation journal path")
     args = parser.parse_args()
-    result = {}
     try:
-        instance_id = execute(args.profile, args.lease_context, args.evidence, args.edition)
-        if instance_id == LOCAL_CLOUD_INSTANCE:
-            result["scope"] = "local_fixture"
+        execute(args.profile, args.lease_context, args.evidence, args.edition)
         status = "passed"
     except Failed:
         status = "failed"
     except Exception:
         status = "blocked"
-    print(json.dumps({"status": status, **result}))
+    print(json.dumps({"status": status}))
     return {"passed": 0, "failed": 1, "blocked": 2}[status]
 
 

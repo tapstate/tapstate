@@ -1,8 +1,10 @@
 """Discriminate browser evidence for a saved and actually started Pipeline."""
 
 from copy import deepcopy
+from types import SimpleNamespace
 import unittest
 
+from cloud_browser import handoff_landing
 from full_cdc import Names
 from scenario_errors import Blocked, Failed
 from web_delivery import observed_publication, verify_graph
@@ -91,6 +93,16 @@ class BrowserDeliveryEvidenceTest(unittest.TestCase):
         invalid.append(extra_node)
         for changed in invalid:
             self.assertFalse(verify_graph(changed, NAMES, NAMES.target))
+
+
+    def test_cloud_handoff_landing_requires_the_registered_origin_after_exchange(self):
+        console = "https://console.example.test"
+        cluster = "https://cluster.example.test"
+        self.assertEqual("cluster", handoff_landing(SimpleNamespace(current_url=cluster + "/"), console, cluster))
+        self.assertFalse(handoff_landing(SimpleNamespace(current_url=cluster + "/auth/exchange"), console, cluster))
+        self.assertFalse(handoff_landing(SimpleNamespace(current_url="https://other.example"), console, cluster))
+        self.assertEqual("console", handoff_landing(SimpleNamespace(current_url=console + "/clusters"),
+                                                   console, cluster, cluster_list=True))
 
 
 if __name__ == '__main__':

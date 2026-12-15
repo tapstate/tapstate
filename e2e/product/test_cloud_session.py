@@ -2,12 +2,11 @@
 
 from email.message import Message
 import json
-import ssl
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from cloud_session import CloudSession, LoopbackHTTPS, SessionUnavailable, Transport
+from cloud_session import CloudSession, SessionUnavailable, Transport
 from scenario_errors import Failed, ObservationUnavailable
 
 
@@ -142,29 +141,18 @@ class SessionTest(unittest.TestCase):
         with self.assertRaises(SessionUnavailable):
             self.session.call("POST", "/api/sources")
 
-    def test_local_dns_only_changes_socket_address_with_tls_hostname_verification(self):
-        alias = CLUSTER + ".dev.cloud.tapstate.com"
-        endpoint = "https://" + alias + ":12443"
-        fixture = {"aliases": [alias], "ca_file": "/private/fixture/ca.pem"}
+    def test_transport_uses_normal_tls_verification(self):
         context = Mock()
         with patch("cloud_session.ssl.create_default_context", return_value=context) as trusted:
-            transport = Transport(fixture, "http://127.0.0.1:12300", endpoint, CLUSTER)
-            trusted.assert_called_once_with(cafile=fixture["ca_file"])
-        with patch("cloud_session.LoopbackHTTPS") as connection:
+            transport = Transport(CP, RUNTIME)
+            trusted.assert_called_once_with()
+        with patch("cloud_session.http.client.HTTPSConnection") as connection:
             response = connection.return_value.getresponse.return_value.__enter__.return_value
             response.read.return_value = b"{}"
-            transport.request(endpoint, "GET", "/api/cluster/context")
-            connection.assert_called_once_with(alias, port=12443, timeout=15, context=context)
-            self.assertEqual(connection.return_value.request.call_args.kwargs["headers"]["Origin"], endpoint)
-        # The real transport uses this alias for SNI, certificate verification and the HTTP Host.
-        verified = ssl.create_default_context()
-        self.assertTrue(verified.check_hostname)
-        self.assertEqual(verified.verify_mode, ssl.CERT_REQUIRED)
-        connection = LoopbackHTTPS(alias, port=12443, timeout=15, context=verified)
-        with patch("cloud_session.socket.create_connection") as dial, patch.object(verified, "wrap_socket") as wrap:
-            connection.connect()
-            dial.assert_called_once_with(("127.0.0.1", 12443), 15)
-            wrap.assert_called_once_with(dial.return_value, server_hostname=alias)
+            transport.request(RUNTIME, "GET", "/api/cluster/context")
+            connection.assert_called_once_with("cluster.example.test", port=None, timeout=15, context=context)
+            self.assertEqual(connection.return_value.request.call_args.kwargs["headers"]["Origin"], RUNTIME)
+
 
     def test_plain_http_and_unowned_local_topology_are_rejected_before_login(self):
         with self.assertRaises(SessionUnavailable):

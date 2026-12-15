@@ -135,7 +135,8 @@ class FullCdcTest(unittest.TestCase):
     def test_local_cloud_is_separate_from_formal_receipt_identity(self):
         self.assertEqual("pipeline.full-cdc/op", execution_instance("op", {}))
         self.assertEqual("pipeline.full-cdc/cloud", execution_instance("cloud", {}))
-        self.assertEqual("pipeline.full-cdc/cloud-local", execution_instance("cloud", {"local_fixture": {}}))
+        with self.assertRaises(Blocked):
+            execution_instance("cloud", {"local_fixture": {}})
         with self.assertRaises(Blocked):
             execution_instance("op", {"local_fixture": {}})
 

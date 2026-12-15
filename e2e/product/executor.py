@@ -2,8 +2,6 @@
 """Execute frozen product checks on the protected environment host."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -11,17 +9,18 @@ import subprocess
 import sys
 from uuid import uuid4
 
+from cloud_browser import origin
 from full_cdc import private_input
-from plan import CATALOG_PATH, ContractError, read_json, require, write_json
-from request import CONFIG_PATH, RUNNER_CLOUD, admit, validate_request
+from plan import CATALOG_PATH, ContractError, fingerprint, read_json, require, write_json
+from request import CONFIG_PATH, admit, installed_observation, validate_request
 from scenario_errors import Blocked, Failed
 from store import Store
 
-SHANGHAI = timezone(timedelta(hours=8))
 PROFILE_ERRORS = (Blocked, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError)
 ADMISSION_REASONS = {
     "environment_unavailable", "installed_identity_mismatch", "wrong_deployment_environment",
-    "deployment_replaced", "expected_version_mismatch", "missing_deployment_component",
+    "expected_version_mismatch", "missing_deployment_component",
+    "unverified_scenario_profile", "wrong_cloud_scenario_binding", "wrong_scenario_api_origin",
 }
 
 
@@ -77,24 +76,41 @@ def journal_digest(journal, lease, terminal_stage):
     return hashlib.sha256(data).hexdigest()
 
 
-def execute_instance(store, token, plan, instance, target, published, directory, driver, observe):
+def scenario_profile(target, instance, binding):
+    choice = target.get("instance_profiles", {}).get(instance["instance_id"], target["profile"])
+    profile = Path(choice)
+    require(profile.is_absolute(), "unverified_scenario_profile")
+    settings = private_input(profile)
+    cloud = instance["profile"] == "cloud"
+    for api_or_page in (settings["api_url"], settings.get("browser_url", settings["api_url"])):
+        require(origin(api_or_page, allow_local_http=not cloud) == binding["api_url"], "wrong_scenario_api_origin")
+    if cloud:
+        require("local_fixture" not in settings and settings.get("account_kind") == "test",
+                "unverified_scenario_profile")
+        for name in ("organization_id", "cluster_id", "hosted_atlas_binding_sha256"):
+            require(settings.get(name) == binding[name], "wrong_cloud_scenario_binding")
+    return profile
+
+
+def confirm_installation(plan, identity, baseline, observed):
+    installed_observation(observed)
+    require(observed["target"] == baseline["target"], "installed_identity_mismatch")
+    return admit(plan, identity, baseline["deployment"], observed["deployment"])
+
+
+
+def execute_instance(token, plan, instance, target, baseline, directory, driver, observe):
     identity = instance["instance_id"]
-    environment = instance["environment"]
     if driver is None:
         return instance_result(instance, "blocked", "scenario_unavailable"), False
     try:
-        config = target["instance_profiles"].get(identity, target["profile"]) if "instance_profiles" in target else target["profile"]
-        profile = Path(config)
-        require(profile.is_absolute(), "invalid_scenario_profile")
-        if instance["profile"] == "cloud":
-            local_fixture = "local_fixture" in private_input(profile)
-            require(local_fixture == (environment == RUNNER_CLOUD), "cloud_fixture_scope_mismatch")
-        before = admit(plan, identity, published, observe(target["observer"]))
+        before = confirm_installation(plan, identity, baseline, observe(target["observer"]))
+        profile = scenario_profile(target, instance, baseline["target"])
     except ContractError as exc:
         reason = str(exc) if str(exc) in ADMISSION_REASONS else "deployment_admission_failed"
-        return instance_result(instance, "blocked", reason), False
+        return instance_result(instance, "blocked", reason), reason == "installed_identity_mismatch"
     except PROFILE_ERRORS:
-        return instance_result(instance, "blocked", "environment_observer_unavailable"), False
+        return instance_result(instance, "blocked", "protected_test_input_unavailable"), False
 
     namespace = "e2e_" + uuid4().hex
     lease = {
@@ -109,9 +125,10 @@ def execute_instance(store, token, plan, instance, target, published, directory,
         lease_path.chmod(0o600)
         json.dump(lease, fd)
     journal = attempt / "observations.ndjson"
-    write_json(attempt / "admission.json", before)
+    write_json(attempt / "admission.json", {**before, "target_sha256": fingerprint(baseline["target"])})
     # Private write-ahead evidence survives command loss even if the driver never opens its journal.
     write_json(attempt / "operation.json", {"token": token, **lease})
+    proof = {key: value for key, value in before.items() if key not in ("instance_id", "environment", "plan_sha256")}
     status = "passed"
     try:
         require(driver(profile, lease_path, journal, edition=instance["profile"]) == identity,
@@ -119,16 +136,17 @@ def execute_instance(store, token, plan, instance, target, published, directory,
     except Failed:
         status = "failed"
     except Exception:
-        return instance_result(instance, "missing_evidence", "scenario_interrupted"), True
+        return instance_result(instance, "missing_evidence", "scenario_interrupted", **proof), True
 
     try:
-        after = admit(plan, identity, published, observe(target["observer"]))
+        after = confirm_installation(plan, identity, baseline, observe(target["observer"]))
         require(after == before, "deployment_changed_during_scenario")
         terminal = "completed" if status == "passed" else "interrupted"
         evidence = journal_digest(journal, lease, terminal)
-    except (ContractError, IndexError, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
-        return instance_result(instance, "missing_evidence", "execution_identity_or_evidence_unverified"), True
-    proof = {key: value for key, value in before.items() if key not in ("instance_id", "environment", "plan_sha256")}
+    except (ContractError, IndexError, *PROFILE_ERRORS):
+        return instance_result(
+            instance, "missing_evidence", "execution_identity_or_evidence_unverified", **proof,
+        ), True
     return instance_result(
         instance, status, "verified" if status == "passed" else "assertion_failed",
         evidence_sha256=evidence, **proof,
@@ -141,67 +159,69 @@ def run_environment(store, plan, environment, target, evidence_root, drivers, ob
     except ContractError as exc:
         if str(exc) != "environment_leased":
             raise
-        return
+        return "environment_leased"
     if token is None:
-        return
+        return None
     retain = True
     try:
-        published = store.deployment(environment)
-        instances = [instance for instance in plan["instances"] if instance["environment"] == environment]
+        instances = plan["instances"]
+        profile = instances[0]["profile"]
+        blocked = None
+        baseline = None
+        if target is None:
+            blocked = "environment_unavailable"
+        elif not isinstance(target, dict) or target.get("edition") != profile or \
+                target.get("nonproduction") is not True or target.get("exclusive") is not True:
+            blocked = "unauthorized_test_environment"
+        else:
+            try:
+                baseline = installed_observation(observe(target["observer"]))
+            except ContractError as exc:
+                blocked = str(exc) if str(exc) in ADMISSION_REASONS else "deployment_admission_failed"
+            except PROFILE_ERRORS:
+                blocked = "environment_observer_unavailable"
+
         hold = False
+        wrote_product_state = False
         for instance in instances:
             if hold:
                 result = instance_result(instance, "blocked", "first_failure_retained")
-            elif target is None or published is None:
-                result = instance_result(instance, "blocked", "environment_unavailable")
+            elif blocked is not None:
+                result = instance_result(instance, "blocked", blocked)
             else:
                 result, hold = execute_instance(
-                    store, token, plan, instance, target, published, evidence_root,
+                    token, plan, instance, target, baseline, evidence_root,
                     drivers.get(instance["scenario"]), observe,
                 )
             store.record(environment, token, result)
-        retain = hold
+            wrote_product_state = wrote_product_state or result["status"] == "passed"
+        retain = hold or wrote_product_state
     finally:
         store.finish(environment, token, retain=retain)
+    return None
 
 
-def run(store, plan, config, evidence_root, *, drivers=None, observe=inspect_installation, now=None,
-        runner_cloud=False):
-    """Run each selected environment once using the immutable first request."""
+def run(store, plan, config, evidence_root, *, drivers=None, observe=inspect_installation):
+    """Run the one selected installed environment using the immutable request."""
     catalog, registry = read_json(CATALOG_PATH), read_json(CONFIG_PATH)
     validate_request(plan, catalog, registry)
     require(config["driver_sha"] == plan["driver_sha"], "wrong_executor_driver")
-    first = store.freeze(plan)
-    if first != plan:
-        validate_request(first, catalog, registry)
-        require(config["driver_sha"] == first["driver_sha"], "wrong_executor_driver")
-        plan = first
-    if plan["trigger"] == "daily":
-        deadline = datetime.combine(date.fromisoformat(plan["day"]) + timedelta(days=1), time(1, 6), SHANGHAI)
-        require((now or datetime.now(timezone.utc)) < deadline, "daily_request_expired")
-    environments = [name for name in plan["environments"] if (name == RUNNER_CLOUD) == runner_cloud]
-    require(environments, "no_executor_targets")
+    plan = store.freeze(plan)
+    environment = plan["environments"][0]
     drivers = scenario_drivers() if drivers is None else drivers
-    targets = config["environments"]
-    with ThreadPoolExecutor(max_workers=len(environments)) as pool:
-        futures = [
-            pool.submit(run_environment, store, plan, environment, targets.get(environment), evidence_root, drivers, observe)
-            for environment in environments
-        ]
-        for future in futures:
-            future.result()
-    return report(store, plan, complete=False, environments=environments if runner_cloud else None)
+    blocked = run_environment(store, plan, environment, config["environments"].get(environment),
+                              evidence_root, drivers, observe)
+    return report(store, plan, complete=False, blocked=blocked)
 
 
-def report(store, plan, complete, environments=None):
+def report(store, plan, complete, blocked=None):
     rows = store.results(plan["request_key"])
     planned = plan["instances"]
     require(rows.keys() <= {instance["instance_id"] for instance in planned}, "unplanned_result")
-    if environments is not None:
-        planned = [instance for instance in planned if instance["environment"] in environments]
     results = [
         rows.get(instance["instance_id"]) or instance_result(
-            instance, "missing_result" if complete else "awaiting_execution", "no_result",
+            instance, "blocked" if blocked else ("missing_result" if complete else "awaiting_execution"),
+            blocked or "no_result",
         )
         for instance in planned
     ]
@@ -214,6 +234,7 @@ def report(store, plan, complete, environments=None):
         "driver_sha": plan["driver_sha"], "test_config": plan["test_config"],
         "main_sha": plan["main_sha"], "expected_version": plan["expected_version"],
         "selected": len(results), "counts": counts, "results": results,
+        "environment_state": store.test_state(plan["environments"][0], plan["request_key"]),
         "passed": counts.get("passed") == len(results),
     }
 

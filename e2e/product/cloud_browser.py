@@ -60,24 +60,18 @@ def origin(value, *, allow_local_http=False):
 
 def settings(profile):
     require(profile.get("account_kind") == "test")
-    fixture = "local_fixture" in profile
-    require(not fixture or isinstance(profile["local_fixture"], dict))
-    console = origin(profile["console_url"], allow_local_http=fixture)
-    control = origin(profile.get("browser_control_plane_url", profile["console_url"]),
-                     allow_local_http=fixture)
+    require("local_fixture" not in profile)
+    console = origin(profile["console_url"])
+    control = origin(profile.get("browser_control_plane_url", profile["console_url"]))
     api_cluster = origin(profile["api_url"])
     cluster = origin(profile.get("browser_url", profile["api_url"]))
-    require(fixture or cluster == api_cluster)
-    require(console != cluster and control != cluster)
+    require(cluster == api_cluster and console != cluster and control != cluster)
     for field in ("organization_id", "cluster_id"):
         require(isinstance(profile.get(field), str) and re.fullmatch(r"[0-9a-f]{24}", profile[field]))
-    if fixture:
-        allowed = {"localhost", profile["cluster_id"] + ".dev.cloud.tapstate.com"}
-        require(urlsplit(cluster).hostname in allowed and urlsplit(api_cluster).hostname in allowed)
     for field in ("email", "password", "cluster_name"):
         require(isinstance(profile.get(field), str) and 0 < len(profile[field]) <= 512)
     require(not re.search(r"[\r\n\x00]", profile["cluster_name"]))
-    return console, control, cluster, "local_fixture" if fixture else "deployed_cloud"
+    return console, control, cluster, "deployed_cloud"
 
 
 def remote_driver(profile):

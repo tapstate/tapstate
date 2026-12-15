@@ -2,15 +2,12 @@ name: Product E2E
 run-name: Product E2E
 
 on:
-  schedule:
-    # 01:06 Asia/Shanghai on the following calendar day.
-    - cron: '6 17 * * *'
   workflow_dispatch:
     inputs:
       environment:
-        description: Registered environment ID; leave empty to create a temporary Cloud
+        description: Registered existing OP or Cloud environment ID
         type: string
-        default: ''
+        required: true
       test_config:
         description: Test configuration from e2e/product/test-configs.json
         type: string
@@ -41,9 +38,6 @@ jobs:
       github.event.repository.default_branch == 'main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    outputs:
-      runner-cloud: ${{ steps.route.outputs.runner-cloud }}
-      bundle-run-id: ${{ steps.route.outputs.bundle-run-id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,14 +55,10 @@ jobs:
         if: ${{ github.run_attempt == 1 }}
         env:
           GH_TOKEN: ${{ github.token }}
-          DAILY_CLOUD_MODE: ${{ vars.PRODUCT_E2E_DAILY_CLOUD_MODE }}
-          CLOUD_BUNDLE_RUN: ${{ vars.PRODUCT_E2E_CLOUD_BUNDLE_RUN_ID }}
-          CLOUD_BUNDLE_SHA: ${{ vars.PRODUCT_E2E_CLOUD_BUNDLE_SHA256 }}
         shell: bash
         run: |
           set -euo pipefail
           python3 -B - <<'PY'
-          import datetime
           import json
           import os
           import pathlib
@@ -77,12 +67,12 @@ jobs:
           import urllib.parse
 
           event = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())
-          daily = os.environ['GITHUB_EVENT_NAME'] == 'schedule'
-          inputs = {} if daily else event.get('inputs', {})
-          daily_cloud_mode = os.environ['DAILY_CLOUD_MODE'] or 'runner'
-          if daily and daily_cloud_mode not in ('runner', 'registered'):
-              raise SystemExit('Invalid daily Cloud execution mode.')
-          runner_cloud = (daily_cloud_mode == 'runner') if daily else not inputs.get('environment')
+          if os.environ['GITHUB_EVENT_NAME'] != 'workflow_dispatch':
+              raise SystemExit('A manual test request is required.')
+          inputs = event.get('inputs', {})
+          environment = inputs.get('environment')
+          if not isinstance(environment, str) or not environment.strip():
+              raise SystemExit('A registered environment ID is required.')
           expected_version = inputs.get('expected_version', '')
           scenarios = inputs.get('scenarios', '')
           if expected_version and (
@@ -106,37 +96,18 @@ jobs:
           output = pathlib.Path(os.environ['RUNNER_TEMP']) / 'product-e2e-plan.json'
           main_sha = os.environ['GITHUB_SHA']
           command = ['python3', '-B', 'e2e/product/request.py', 'create',
-                     '--trigger', 'daily' if daily else 'manual',
+                     '--trigger', 'manual',
                      '--driver-sha', main_sha, '--main-sha', main_sha,
                      '--output', str(output)]
-          if daily:
-              run = read_api(f'repos/{repository}/actions/runs/{os.environ["GITHUB_RUN_ID"]}')
-              if str(run.get('id')) != os.environ['GITHUB_RUN_ID'] or run.get('event') != 'schedule':
-                  raise SystemExit('The scheduled run identity could not be verified.')
-              local = datetime.datetime.fromisoformat(run['created_at'].replace('Z', '+00:00')).astimezone(
-                  datetime.timezone(datetime.timedelta(hours=8)))
-              due = local.replace(hour=1, minute=6, second=0, microsecond=0)
-              if local < due:
-                  due -= datetime.timedelta(days=1)
-              command += ['--day', due.date().isoformat()]
-              if runner_cloud:
-                  command.append('--runner-cloud-daily')
-          else:
-              command += ['--request-id', os.environ['GITHUB_RUN_ID'],
-                          '--environment', inputs.get('environment', ''),
-                          '--test-config', inputs.get('test_config', 'core'), '--scenarios', scenarios]
-              if expected_version:
-                  reference = urllib.parse.quote(expected_version, safe='')
-                  commit = read_api(f'repos/{repository}/commits/{reference}').get('sha')
-                  if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit):
-                      raise SystemExit('The expected product reference did not resolve to a full commit.')
-                  command += ['--expected-version', commit]
-          bundle_run = os.environ['CLOUD_BUNDLE_RUN']
-          bundle_sha = os.environ['CLOUD_BUNDLE_SHA']
-          if (runner_cloud and
-                  re.fullmatch(r'[1-9][0-9]{0,19}', bundle_run) and
-                  re.fullmatch(r'[a-f0-9]{64}', bundle_sha)):
-              command += ['--runner-cloud-bundle-run-id', bundle_run, '--runner-cloud-bundle-sha256', bundle_sha]
+          command += ['--request-id', os.environ['GITHUB_RUN_ID'],
+                      '--environment', environment,
+                      '--test-config', inputs.get('test_config', 'core'), '--scenarios', scenarios]
+          if expected_version:
+              reference = urllib.parse.quote(expected_version, safe='')
+              commit = read_api(f'repos/{repository}/commits/{reference}').get('sha')
+              if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit):
+                  raise SystemExit('The expected product reference did not resolve to a full commit.')
+              command += ['--expected-version', commit]
           result = subprocess.run(command, text=True, capture_output=True)
           if result.returncode:
               raise SystemExit('The requested execution list was rejected by the planner.')
@@ -144,18 +115,12 @@ jobs:
               raise SystemExit('The planner did not publish the required execution list.')
           PY
 
-      - name: Route the validated requests
-        id: route
+      - name: Validate and preview the frozen request
         shell: bash
         run: |
           set -euo pipefail
           python3 -B e2e/product/request.py preview \
             --plan "$RUNNER_TEMP/product-e2e-plan.json" > "$RUNNER_TEMP/product-e2e-report.json"
-          if jq -e '.results | any(.environment == "cloud-runner")' "$RUNNER_TEMP/product-e2e-report.json" >/dev/null; then
-            echo "runner-cloud=true" >> "$GITHUB_OUTPUT"
-            bundle_run="$(jq -r '.runner_cloud_bundle.run_id // empty' "$RUNNER_TEMP/product-e2e-plan.json")"
-            echo "bundle-run-id=$bundle_run" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Retain the immutable plan for this Actions attempt
         uses: actions/upload-artifact@v4
@@ -177,7 +142,7 @@ jobs:
           report = json.loads((pathlib.Path(os.environ['RUNNER_TEMP']) / 'product-e2e-report.json').read_text())
           with pathlib.Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as summary:
               summary.write('## Product E2E test plan preview\n\n')
-              summary.write('The plan records registered targets and the temporary Cloud selection. ')
+              summary.write('The plan records the selected registered environment and scenarios. ')
               summary.write('Product verdicts require approved environments and verified executor receipts. ')
               summary.write('Planned or blocked instances are not passed tests.\n\n```json\n')
               summary.write(json.dumps(report, indent=2, ensure_ascii=True))
@@ -191,101 +156,3 @@ jobs:
           path: ${{ runner.temp }}/product-e2e-report.json
           if-no-files-found: error
           retention-days: 90
-
-  cloud-runner:
-    needs: plan
-    if: needs.plan.outputs.runner-cloud == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    environment: product-e2e-cloud
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - name: Read the frozen test plan
-        uses: actions/download-artifact@v4
-        with:
-          name: product-e2e-plan-${{ github.run_id }}-1
-          path: ${{ runner.temp }}/product-e2e-request
-
-      - name: Read the operator-approved encrypted Cloud fixture bundle
-        id: cloud-bundle
-        if: needs.plan.outputs.bundle-run-id != ''
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: product-e2e-cloud-fixture-sealed
-          repository: tapstate/tapstate
-          run-id: ${{ needs.plan.outputs.bundle-run-id }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/product-e2e-bundle
-
-      - name: Install packaged test drivers
-        id: test-drivers
-        if: steps.cloud-bundle.outcome == 'success'
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/product-e2e-venv"
-          "$RUNNER_TEMP/product-e2e-venv/bin/python" -m pip install \
-            -r e2e/product/requirements-fixtures.txt -r e2e/product/requirements-browser.txt
-
-      - name: Start and test one temporary Cloud installation
-        shell: bash
-        env:
-          CLOUD_ARTIFACT_KEY: ${{ secrets.PRODUCT_E2E_CLOUD_BUNDLE_KEY }}
-          TEST_DRIVERS_OUTCOME: ${{ steps.test-drivers.outcome }}
-        run: |
-          set -euo pipefail
-          bundle="$RUNNER_TEMP/product-e2e-bundle/fixture.tar.gz.enc"
-          fixture=()
-          python_exec=python3
-          if [[ "$TEST_DRIVERS_OUTCOME" == failure ]]; then
-            fixture=(--dependencies-unavailable)
-          elif [[ -f "$bundle" && -n "$CLOUD_ARTIFACT_KEY" ]]; then
-            fixture=(--sealed-bundle "$bundle")
-            python_exec="$RUNNER_TEMP/product-e2e-venv/bin/python"
-          fi
-          "$python_exec" -B e2e/product/runner_cloud.py \
-            --plan "$RUNNER_TEMP/product-e2e-request/product-e2e-plan.json" \
-            --temp "$RUNNER_TEMP" --execution-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            --output "$RUNNER_TEMP/product-e2e-runner-cloud-report.json" \
-            --sealed-evidence-output "$RUNNER_TEMP/product-e2e-runner-cloud-evidence.tar.gz.enc" "${fixture[@]}"
-
-      - name: Publish the per-scenario Cloud summary
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          output="$RUNNER_TEMP/product-e2e-runner-cloud-report.json"
-          {
-            echo '## Temporary Cloud results'
-            if [[ -f "$output" ]]; then
-              echo '```json'
-              cat "$output"
-              echo '```'
-            else
-              echo 'Cloud execution did not produce a result.'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Retain portable Cloud evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: product-e2e-runner-cloud-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/product-e2e-runner-cloud-report.json
-          if-no-files-found: warn
-          retention-days: 90
-
-      - name: Retain encrypted Cloud failure evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: product-e2e-runner-cloud-evidence-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/product-e2e-runner-cloud-evidence.tar.gz.enc
-          if-no-files-found: ignore
-          retention-days: 30

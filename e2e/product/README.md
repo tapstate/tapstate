@@ -1,252 +1,248 @@
-# Packaged product end-to-end checks
+# Installed product end-to-end checks
 
-The catalog identifies tests against an installed product, including the entry
-point, fixture and prerequisites for each scenario. An instance is a scenario
-and a deployment profile. The first on-premises API runner exercises full load
-and change data capture using real MySQL writes and independent MongoDB reads.
+Run selected browser and API scenarios against an existing, registered OP or
+Cloud test environment. The catalog binds each scenario to its entry point,
+fixture, prerequisites and applicable product profiles. The initial catalog has
+three OP instances and two Cloud instances.
 
-## Request and review a run
+## Select and review a manual request
 
-The daily timer freezes the registered OP target, temporary Cloud target and
-core configuration. Set `PRODUCT_E2E_DAILY_CLOUD_MODE` to `registered` to use
-the Cloud target in the daily registry. For a manual test, select a registered test environment
-alias to check its existing installation. Leave the environment blank to start
-a temporary Cloud installation in a GitHub-hosted job. An invalid alias blocks
-the request. Select the test configuration, optional scenario IDs and optional
-expected version independently.
+Manually run the `Product E2E` workflow on `main`. Supply a registered
+`environment` alias from `test-configs.json`, a `test_config` (`core` or `api`),
+optional comma-separated `scenarios`, and an optional `expected_version`.
+The environment is required. The registry resolves its profile, while protected
+host configuration supplies its address, credentials and authorized scope.
 
-The planner resolves a supplied version to an exact commit. Temporary Cloud
-defaults to the main commit frozen by the planner. Registered targets report
-their installed version and enforce the expected commit when supplied.
-Preparation and installation for registered targets use the separate deployment
-workflow. Temporary Cloud consumes a matching prepared fixture on the runner.
+`core` selects all applicable scenarios. `api` selects `pipeline.full-cdc`.
+An explicit scenario selection must belong to the selected configuration and
+support the selected profile. Unknown aliases and incompatible selections are
+rejected. Use a new manual run to verify a selected scenario after a repair.
 
-## Operate the protected executor
+The workflow freezes the request and publishes a plan preview. A repeated
+Actions attempt restores the original request from attempt 1. The protected
+worker is then invoked manually to execute it. A successful planning job means
+that the request was accepted. Product results are recorded by the worker.
 
-The test and deployment workflows publish independent request artifacts. Run both
-request types through one protected executor with a shared SQLite database on
-local storage. Keep the database, environment registration, connection profiles
-and raw evidence in executor-owned directories with mode `0700`. The workflow
-artifacts contain logical aliases and immutable inputs.
+A supplied expected version resolves to a full commit and constrains the
+installed backend revision. An omitted expected version accepts the observed
+installed revision. The report records that revision, applicable component
+revisions and its alignment with the frozen `main` reference. A version input
+serves as an assertion on the existing installation.
 
-Run the worker from the clean product checkout at the approved driver revision.
-Its protected executor config has `driver_sha` and `environments`. Each
-environment entry names a protected `profile` file and an absolute `observer`
-argument list that reads current installation identity as JSON. Use
-`instance_profiles` to supply a dedicated profile for a scenario instance when
-its prerequisites differ.
+## Register the protected executor
+
+Use a clean product checkout at the frozen driver revision on a host that can
+reach the selected installation, source, destination observer and WebDriver.
+Install the Python dependencies from `requirements-fixtures.txt` and
+`requirements-browser.txt` in the executor's existing virtual environment.
+
+Keep the shared SQLite store and raw evidence in executor-owned directories
+with mode `0700`. Configuration and connection profile files must be regular,
+executor-owned files with mode `0600`. Keep credentials and raw observations in
+that protected host. The Actions request contains aliases and immutable inputs.
+
+The executor configuration has `driver_sha` and `environments`. Each target
+names its profile and a fixed absolute observer argument list. For example,
+replace the paths and revision in this OP registration with approved values.
+
+```json
+{
+  "driver_sha": "1111111111111111111111111111111111111111",
+  "environments": {
+    "op-e2e": {
+      "edition": "op",
+      "nonproduction": true,
+      "exclusive": true,
+      "profile": "/protected/op-scenario.json",
+      "observer": [
+        "/protected/venv/bin/python3", "-B",
+        "/protected/checkout/e2e/product/op_observer.py",
+        "--configuration", "/protected/op-observer.json",
+        "--environment", "op-e2e"
+      ]
+    }
+  }
+}
+```
+
+Use `instance_profiles` to map an exact instance ID to a dedicated scenario
+profile when its prerequisites differ. Match the scenario API and browser
+origin to the read-only observer's API origin. Cloud registration also binds the
+organization, Cluster and Hosted Atlas identity to the scenario. Each target
+must be approved as a nonproduction,
+exclusive test environment. Its owner must preserve the installation and
+resources while a test or investigation holds its lease.
+
+The OP observer configuration supplies `environment`, `profile: "op"`,
+`nonproduction: true`, `isolated: true`, `initialization_ready: true`,
+`docker_context`, `project`, `service`, `api_url` and an immutable
+`image_reference`. The supplied OP observer requires the registered loopback
+HTTP origin to be the installed server's published `8080/tcp` port.
+The registered project has the prefix `tapstate-e2e-`. The observer reads the
+existing container, image and volume metadata. It verifies health, isolation,
+image digest and backend and Web revision labels. Its output identifies the
+running container and its start generation.
+
+The Cloud observer configuration supplies `environment`, `profile: "cloud"`,
+`nonproduction: true`, `exclusive: true`, `api_url`, `organization_id`, `cluster_id`,
+`hosted_atlas_binding_sha256` and a protected absolute `observer_command`.
+The registered read-only command is invoked with
+`observe --organization-id ID --cluster-id ID`. It must return one JSON object
+with `api_url`, `organization_id`, `cluster_id`, `hosted_atlas_binding_sha256` and
+`deployment`. The adapter verifies the registered identities, binding, health,
+and backend, Web, Console, control-plane and runtime revisions.
+
+Both observers return a protected object with `target` and `deployment`.
+The target identifies its `api_url` and, for Cloud, the organization, Cluster
+and Atlas binding digest. The deployment has `environment`, `profile`,
+`deployment_id`, `generation`, `product_version`, `image_digest`, `components`
+and `healthy`. The initial observation under the environment lease fixes the
+baseline for the whole request. Each scenario's before and after observations
+must match that baseline. The scenario connection profile must match the
+observed target before it can make any business writes. Raw target bindings
+stay on the protected host.
+
+## Execute and read results
+
+Run the worker manually with the official main-branch workflow run ID and the
+protected registration. Intake verifies the original successful planning job
+and its frozen request artifact before using it.
 
 ```sh
 python3 -B e2e/product/worker.py --kind test --run-id "$TEST_RUN_ID" \
-  --store "$E2E_STORE" --config "$E2E_EXECUTOR_CONFIG" --evidence-dir "$E2E_EVIDENCE_DIR"
+  --store "$E2E_STORE" --config "$E2E_EXECUTOR_CONFIG" \
+  --evidence-dir "$E2E_EVIDENCE_DIR"
 ```
 
-A deployment request uses `--kind deployment` and a protected
-`--deployment-config` for the selected environment. Supply the registered
-`environment`, `profile`, `nonproduction: true`, and absolute
-`deployment_adapter` argv. The adapter prepares a verified immutable candidate,
-installs it in that environment, and observes the actual deployment twice. The
-adapter receipt binds the exact source and component revisions, connector
-digests, platform image digest, and producer identity. Reuse the known candidate
-when it matches. The adapter prepare action is repeatable and reads immutable
-inputs before the deployment takes the environment lease. Installation alone
-can mutate the environment. The optional
-verification trigger calls the same executor after the exact deployment record
-has been written. A replaced deployment is rejected by the test admission gate.
+The worker emits a JSON `test_report`. Preserve it with the protected evidence.
+The report includes the selected instance count, per-instance result, actual
+revision and evidence identity where verified. Results distinguish passed,
+assertion failure, blocked prerequisites, missing evidence and missing results.
 
-Use the supplied adapter entry points in the protected deployment registration.
+The shared store prevents duplicate mutations for the same frozen request.
+The first version serializes scenarios within each selected environment.
+Requests for separate registered environments can progress independently while
+using the same protected ownership store. The `environment_state` field
+reports the lease outcome separately from scenario verdicts. Successful runs
+retain their lease until the operator verifies cleanup of their resources.
+A retained environment blocks another request for that environment. To verify
+a repair while preserving the original environment, run the scenario against
+another registered installation of the same edition.
 
-- `op_deployment.py --configuration OP_SPEC` uses a registered isolated
-  Compose project, preinitialized fixture services and exact cached platform
-  digests. The owner registers a receipt and image ID per exact source revision.
-  Its observer identifies the active revision from the actual running container.
-- `cloud_deployment.py --configuration CLOUD_SPEC` delegates digest installation
-  to the registered nonproduction operator. It checks the organization, Cluster,
-  Hosted Atlas binding, generation and component revisions through the
-  independently registered observer.
+Read a request after execution or interruption with its original plan artifact.
 
-To use either adapter for test-only observation, configure its absolute argv
-followed by `observe --environment <alias>`. This returns the deployment
-identity to the protected worker. Keep credentials in the operator registration.
+```sh
+python3 -B e2e/product/executor.py --store "$E2E_STORE" report \
+  --plan "$E2E_PLAN" --complete
+```
 
-Worker intake uses official main-branch requests. The first plan job must
-succeed. Its frozen request can be consumed when the temporary Cloud job is
-still running or reports a failure. The protected worker handles the registered
-targets. The workflow summary reports the frozen selection, and the protected
-host must be registered before it can execute that selection.
-
-The protected report publisher reads the canonical request and results again
-from the same database. Publish the linked, non-required GitHub check only
-with the registered GitHub App installation token. The App needs Actions read
-and Checks write for this repository. Use `--kind deployment` for a deployment
-handoff.
+The optional GitHub check publisher reads the canonical request and results
+again from the store. Its GitHub App installation requires Actions read and
+Checks write for this repository. A protected JSON report remains available
+independently of Check publication. Use the approved installation token and
+private reporter state when publishing.
 
 ```sh
 python3 -B e2e/product/github_report.py --kind test --run-id "$TEST_RUN_ID" \
-  --store "$E2E_STORE" --reporter-state "$E2E_REPORTER_STATE" --app-id "$E2E_REPORTER_APP_ID"
+  --store "$E2E_STORE" --reporter-state "$E2E_REPORTER_STATE" \
+  --app-id "$E2E_REPORTER_APP_ID"
 ```
 
-The reporter state is private and shared by all publishers on the worker. A
-missing result produces a neutral conclusion. An uncertain first publication
-is held for readback before another creation can be attempted.
+An uncertain first publication requires readback before another check creation.
+Keep public output restricted to the publisher's allowlisted fields.
 
-The worker persists the first daily plan for its Beijing slot, issues one lease
-per environment, and records each planned instance. Separate environments can
-progress independently. A business result requires matching before and after
-deployment observations and the corresponding journal. The portable report
-identifies actual versions, main alignment, failures, blocks, and missing
-evidence. Use `executor.py report --plan FILE --complete` with the same
-`--store` to read a closed request against its original denominator.
+## Preserve evidence and release test resources
 
-After a lost executor, inspect the protected holder using `executor.py holder`.
-Confirm that the original worker stopped and archive the observed-operation
-receipt before `executor.py recover` with the original environment, token,
-request key and receipt SHA-256. Recovery retains the environment. Use
-`executor.py dispose` with a recorded disposition and verified resource-release
-receipt after the environment owner has resolved or disposed the first failure.
-These commands update ownership records. Resource release and its independent
-readback are performed by the authorized environment operator.
+Each instance reserves a new namespace and records its operation before product
+writes. Its private attempt directory contains the lease, admission, operation
+and observation journal. Browser failures retain a screenshot when capture
+succeeds. The first assertion failure or uncertain execution retains the lease
+and stops later scenarios in that environment.
 
-Run the contract checks locally from the repository root:
+After a lost executor, inspect the protected holder with `executor.py holder`.
+Confirm that the original worker has stopped and archive an observed-operation
+receipt. Use `executor.py recover` with the original environment, token, request
+key and receipt SHA-256 to retain the investigation. Recovery preserves ownership.
+
+For a passed run, use the operation journal to identify the test-owned
+Pipelines, connections, source tables and destination collections. An
+authorized operator stops the test Pipelines, removes the test-only resources
+and reads back the result. Preserve shared connections and managed targets.
+For a failed or uncertain run, preserve those resources until the owner
+records verified follow-up or a disposition. Archive the receipts, journals and
+screenshots. `executor.py dispose` records the verified resource disposition
+using the original environment, token and receipt SHA-256 and releases the lease.
+
+Register a failure for follow-up with its scenario, failed step, expected and
+actual result, installed identity, protected evidence reference, owner and exact
+verification conditions. Link the original report and the subsequent selected
+verification in the existing issue process.
+
+## Scenario connection profiles
+
+The OP API scenario uses an isolated registered installation and real MySQL
+writes with independent MongoDB reads. Its protected profile supplies `api_url`,
+`username`, `password`, `mysql_control`, `mysql_fixture`, `mongo_control_uri` and
+`mongo_observer_uri`. The MySQL settings designate the same database. Connector
+settings use `username` and Python fixture settings use `user`. The MongoDB
+connections designate the same dedicated target database. The product needs
+network access and the corresponding installed connectors. Use a replica set
+for the OP MongoDB fixture.
+
+Cloud profiles supply `account_kind: "test"`, `control_plane_url`, `api_url`,
+`email`, `password`, `organization_id`, `cluster_id`,
+`hosted_atlas_binding_sha256` and the isolated source and independent Hosted
+Atlas observer connections. The API scenario obtains a fresh
+Cloud handoff, exchanges it once, verifies the Cluster context and checks its
+data with the Atlas connector. The Cloud organization, Cluster and Atlas
+binding must match the registered observation.
+
+Browser profiles add `webdriver_url` for dedicated headless Chrome with CDP.
+The journey uses the English product interface. Cloud browser profiles also
+supply `console_url`, `cluster_name`, `managed_target_source_id` and
+`managed_target_database`. Optional `browser_url` and
+`browser_control_plane_url` must identify the same registered Cloud origins.
+The browser saves, reopens and starts the Pipeline, then independently verifies
+the destination records. Its managed destination must already be projected by
+the Cluster and visible through the actual page.
+
+OP target protection uses a dedicated instance profile. Supply `mongo_seed_uri`
+when the fixture write connection reaches the dedicated destination by a
+different route from the product connector. Register a fixed read-only absolute
+`start_intent_observer` argument list. The driver appends the exact Pipeline ID
+and requires `{"pipeline_id":"<id>","present":false}` or the corresponding true
+observation. `op_start_intent.py` accepts a protected `--configuration` with
+`configuration_observer_uri` and `configuration_database`. Its MongoDB user needs
+read-only access to `pipeline_intents`. The successful empty-target control
+checks that this observer can detect a durable intent.
+
+## Initial scenario coverage
+
+| Scenario | Profiles | Passing evidence |
+|---|---|---|
+| `pipeline.full-cdc` | OP, Cloud | Two-row snapshot and readiness, then exactly one insert, update and delete for a third key. Independent complete destination snapshots bind every stage to the same run. |
+| `pipeline.web-delivery` | OP, Cloud | Real page save, reopen and start, published hash matching the started revision, a new run and independent destination snapshot plus the 100-to-120 update. |
+| `pipeline.target-protection` | OP | Matching 409, TS0280007 and BLOCK, no new execution or durable start intent, unchanged BSON sentinels, and successful start against a separate empty target. |
+
+## Add or change a scenario
+
+1. Identify the user promise and a concrete incorrect result that the test detects.
+2. Assign a stable ID in `catalog.json` with profiles, entry, fixture,
+   prerequisites and exclusive resource scope. Share assertions across profiles
+   that promise the same behavior. Keep edition-specific observations explicit.
+3. Add its driver and independent destination observation, then register the
+   driver in `scenario_drivers`. Keep dependent steps serial and reserve new
+   names before writes. Declare any additional protected profile fields.
+4. Select only the changed instance against an approved existing environment.
+   Exercise a representative failure and verify evidence, retention and
+   recovery. Record which prerequisite blocked execution when unavailable.
+5. Review the changed scenario set and add the stable ID to the appropriate
+   configuration in `test-configs.json`. Preserve the original driver revision,
+   scenario ID and acceptance contract for outstanding failures. A replacement
+   or retirement records the responsible maintainer and disposition.
+
+Run the contract checks from the repository root.
 
 ```sh
 python3 -B -m unittest discover -s e2e/product
 ```
-
-## Run the on-premises full-load and CDC case
-
-Use an isolated registered installation with two qualified fixture clients:
-one writes and reads its own MySQL table, and one reads the external MongoDB
-database through its own connection. Use a MongoDB replica set for the first
-on-premises full-load and CDC fixture. The installed product must be able to
-access both target and source and have the corresponding connectors. Run with an
-executor-specific virtual environment that installs `requirements-fixtures.txt`.
-The operator verifies the deployed image and assigns a new resource namespace.
-
-```sh
-python3 -B e2e/product/full_cdc.py \
-  --profile "$E2E_PROFILE" \
-  --lease-context "$E2E_LEASE" \
-  --evidence "$E2E_JOURNAL"
-```
-
-The protected profile is a file owned by the executor with mode `0600`. It
-contains `api_url`, `username`, `password`, `mysql_control`, `mysql_fixture`,
-`mongo_control_uri`, and `mongo_observer_uri`. The MySQL configurations name the
-same database. The control settings use the connector's `username` field and
-the fixture uses the Python driver's `user` field. The observer and control
-MongoDB URIs designate the same target database.
-
-The protected lease context contains `instance_id` (`pipeline.full-cdc/op`),
-`request_key`, `plan_sha256`, `deployment_sha256` and a `namespace` matching
-`e2e_` followed by 16 to 32 lowercase hexadecimal characters. Reserve that
-namespace before execution. The runner uses it for two source records, one
-Pipeline, one source table and one destination collection. It creates a fresh
-mode `0600` journal for the attempt and refuses to reuse an existing journal.
-
-The fixture holds its lease throughout the process. If the process exits without
-a terminal observation, inspect the journal and the original resources before
-any replay. Use a new namespace and journal for a diagnostic rerun. Keep
-first-failure resources until the owner records a verified disposition and the
-authorized environment operator reads back their release. Keep raw logs,
-connection profiles, screenshot evidence and deployment access in that
-protected environment.
-
-`plan.py report` can reconcile allowlisted portable receipts for the original
-preview plan format. Only supply receipts from an authenticated executor with verified image
-and evidence identity. Authenticate the executor and check the deployment before passing receipts to
-the CLI. The CLI checks the receipt fields and their binding to the plan.
-
-## Validate a Cloud deployment
-
-Use `--edition cloud` with a protected profile for a registered test organization
-and Cluster. The profile includes the Control Plane HTTPS origin as
-`control_plane_url`, the Cluster HTTPS origin as `api_url`, the fixture
-`email` and `password`, and the expected `organization_id` and `cluster_id`.
-It also supplies the isolated MySQL and MongoDB connections described above.
-Set `instance_id` to `pipeline.full-cdc/cloud` in the lease. The runner obtains
-a fresh Cloud handoff, exchanges it once, checks the installed Cluster context,
-and verifies the same data sequence with the Atlas connector.
-
-## Prepare a temporary Cloud fixture
-
-The fixture comes from a trusted build as the `product-e2e-cloud-fixture-sealed`
-Actions artifact in this repository, with one file named `fixture.tar.gz.enc`.
-Configure the build run ID in `PRODUCT_E2E_CLOUD_BUNDLE_RUN_ID` and the encrypted
-file SHA-256 in `PRODUCT_E2E_CLOUD_BUNDLE_SHA256`. The planner freezes both.
-The matching `PRODUCT_E2E_CLOUD_BUNDLE_KEY` is a secret of the
-`product-e2e-cloud` GitHub environment. Seal the archive with
-`scripts/seal-cloud-artifact.mjs` and context
-`tapstate/tapstate:<build-run-id>:product-e2e-cloud-fixture`.
-
-The archive must contain the fixture manifest, its inventoried launcher, and the
-required runtime payload. The launcher supplies a real, revision-pinned Control
-Plane, Console, and Cluster with mutually bound local TLS endpoints, supported
-test account bootstrap, isolated MySQL and MongoDB, and headless Chrome for the
-browser case. Read back the actual component revisions and deployment identity
-after start and before and after each case. The source and destination connector
-addresses use local endpoints. MongoDB uses a single loopback seed with
-`directConnection=true` to prevent discovery from redirecting either client.
-The runner reports a missing, unverified, or
-version-mismatched fixture as blocked. The existing Cloud image smoke package
-supplies Cluster startup evidence. A full fixture also requires the Control Plane,
-Console and a working test account bootstrap.
-
-The fixture uses its own TLS CA and hostname aliases in the protected
-`local_fixture` profile. Its scenario IDs end in `/cloud-local`. For the page
-case, the current Cluster must expose the local managed destination through the
-API and the actual page. The registered `/cloud` cases provide independent
-Hosted Atlas evidence.
-
-On failure the job snapshots the available scenario journals, screenshots, and
-bounded fixture logs from `diagnostics/` before requesting shutdown. The
-downloadable JSON is portable. The raw failure evidence is encrypted using
-context `tapstate/tapstate:<test-run-id>-<attempt>:product-e2e-runner-cloud-evidence`.
-The temporary stack ends with its job. Use a dedicated registered environment
-when investigation requires a live failure scene.
-
-Use the fixture's test account with the Selenium handoff runner and a dedicated
-WebDriver whose browser trusts the fixture certificate. The browser validates
-the Console and Cluster origins. A handoff result proves browser entry; the
-planned browser delivery case also requires saving and reopening the Pipeline,
-a pinned start, and independent destination observations.
-
-## Add a scenario
-
-1. Identify the user promise and a concrete incorrect result the test detects.
-2. Assign a stable scenario ID. Set the applicable profiles, entry, fixture,
-   prerequisites and exclusive resource scope in the catalog. Reuse common
-   assertions across profiles whose product behavior matches.
-3. Add the deployed-product driver and the destination-side observation. Keep
-   setup and writes separate from read-only waits. Serialize dependent steps
-   within an instance and use a reserved namespace for concurrent instances.
-4. Run only the changed instance against a verified candidate. Exercise a
-   representative failure and check that the exact planned instance, result and
-   evidence are recoverable. Review changes to the planned instance set before
-   enabling the updated catalog on the daily trigger.
-5. Keep the original ID and test revision available for outstanding verification.
-   Record a replacement or retirement with the responsible maintainer when the
-   product promise changes.
-
-## Browser evidence
-
-Install a Selenium client from `requirements-browser.txt` alongside the fixture
-dependencies. Use a protected `webdriver_url` for dedicated headless Chrome with
-CDP and the fixture CA. The browser journey requires the English interface and
-records an actual page save, reload, publish and start. The Cloud profile also
-names a formally provisioned Atlas destination that the current Cluster
-projects. Read its data through the independent fixture observer.
-
-For OP target protection, supply `mongo_seed_uri` when the product connector
-and the worker use different routes to the MongoDB destination. This write
-connection is limited to the dedicated destination used for the BSON sentinels.
-
-The OP target-protection scenario uses a dedicated profile with a fixed,
-read-only absolute `start_intent_observer` argv. The executor appends the exact
-pipeline ID. Return only `{"pipeline_id":"<id>","present":false}` or the
-corresponding true observation. The supplied `op_start_intent.py` accepts a
-protected `--configuration` with `configuration_observer_uri` and
-`configuration_database`. Use a MongoDB user with read-only access to
-`pipeline_intents`. A successful empty-target control checks that the observer
-sees a durable intent. Keep both BSON sentinels and the empty-target control
-under the same registered lease.

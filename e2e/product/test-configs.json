@@ -4,10 +4,6 @@
     "op-e2e": "op",
     "cloud-e2e": "cloud"
   },
-  "daily": {
-    "environments": ["op-e2e", "cloud-e2e"],
-    "test_config": "core"
-  },
   "configs": {
     "core": {
       "scenarios": ["pipeline.web-delivery", "pipeline.full-cdc", "pipeline.target-protection"],

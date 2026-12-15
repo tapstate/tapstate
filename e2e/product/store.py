@@ -25,17 +25,6 @@ CREATE TABLE IF NOT EXISTS attempts (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS current_environment_holder
     ON attempts(environment) WHERE status IN ('active', 'retained');
-CREATE TABLE IF NOT EXISTS deployments (
-    environment TEXT PRIMARY KEY,
-    payload TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS installed_history (
-    environment TEXT NOT NULL,
-    request_key TEXT NOT NULL,
-    installed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    payload TEXT NOT NULL,
-    PRIMARY KEY (environment, request_key)
-);
 CREATE TABLE IF NOT EXISTS results (
     request_key TEXT NOT NULL,
     instance_id TEXT NOT NULL,
@@ -58,7 +47,7 @@ def payload(value):
 
 
 class Store:
-    """Share one protected database across all deployments and tests for its targets."""
+    """Share one protected database across test requests for its targets."""
 
     def __init__(self, path):
         self.path = Path(path).absolute()
@@ -92,8 +81,7 @@ class Store:
         with self.connection(write=True) as db:
             db.execute("INSERT OR IGNORE INTO requests VALUES (?, ?)", (key, payload(request)))
             first = json.loads(db.execute("SELECT payload FROM requests WHERE request_key = ?", (key,)).fetchone()[0])
-            if request["trigger"] != "daily":
-                require(first == request, "request_identity_reused")
+            require(first == request, "request_identity_reused")
             return first
 
     def request(self, request_key):
@@ -103,7 +91,7 @@ class Store:
 
     def begin(self, environment, request_key, purpose):
         require(matches(ENVIRONMENT, environment), "invalid_environment_id")
-        require(purpose in ("test", "deployment"), "invalid_execution_purpose")
+        require(purpose == "test", "invalid_execution_purpose")
         token = uuid4().hex
         with self.connection(write=True) as db:
             if db.execute(
@@ -132,43 +120,6 @@ class Store:
     def update(db, token, status):
         db.execute("UPDATE attempts SET status = ? WHERE token = ?", (status, token))
 
-    def deployment(self, environment):
-        with self.connection() as db:
-            row = db.execute("SELECT payload FROM deployments WHERE environment = ?", (environment,)).fetchone()
-        return json.loads(row[0]) if row else None
-
-    def installed(self, environment, request_key):
-        with self.connection() as db:
-            row = db.execute(
-                "SELECT payload FROM installed_history WHERE environment = ? AND request_key = ?",
-                (environment, request_key),
-            ).fetchone()
-        return json.loads(row[0]) if row else None
-
-    def install(self, environment, token, record):
-        from request import deployment_identity
-
-        deployment_identity(record)
-        require(record["environment"] == environment, "wrong_deployment_environment")
-        with self.connection(write=True) as db:
-            owner = self.owner(db, environment, token, "active", "deployment")
-            body = payload(record)
-            db.execute("INSERT INTO installed_history (environment, request_key, payload) VALUES (?, ?, ?)",
-                       (environment, owner["request_key"], body))
-            db.execute("INSERT OR REPLACE INTO deployments VALUES (?, ?)", (environment, body))
-            self.update(db, token, "complete")
-
-    def hold(self, environment, token):
-        with self.connection(write=True) as db:
-            self.owner(db, environment, token, "active")
-            self.update(db, token, "retained")
-
-    def abandon_preparation(self, environment, token):
-        """Close a deployment that failed before the first install action."""
-        with self.connection(write=True) as db:
-            self.owner(db, environment, token, "active", "deployment")
-            self.update(db, token, "complete")
-
     def record(self, environment, token, result):
         with self.connection(write=True) as db:
             owner = self.owner(db, environment, token, "active", "test")
@@ -186,6 +137,14 @@ class Store:
                 row["instance_id"]: json.loads(row["payload"])
                 for row in db.execute("SELECT * FROM results WHERE request_key = ?", (request_key,))
             }
+
+    def test_state(self, environment, request_key):
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT status FROM attempts WHERE environment = ? AND request_key = ? AND purpose = 'test'",
+                (environment, request_key),
+            ).fetchone()
+        return row["status"] if row else None
 
     def holder(self, environment):
         with self.connection() as db:
