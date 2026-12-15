@@ -190,6 +190,32 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                 store.peer(operation, digest(bytes), bytes, verify);
             }
 
+            private MongoJoinResultStore.Peer lastMatch;
+
+            @Override public boolean recordConfirmed(java.util.function.Predicate<Map<String, Object>> matches,
+                    boolean verify) {
+                if (lastMatch != null && recordIfMatching(lastMatch, matches, verify)) return true;
+                String after = null;
+                while (true) {
+                    var page = store.countedImages(operation, after);
+                    if (page.isEmpty()) return false;
+                    for (var candidate : page) {
+                        if (recordIfMatching(candidate, matches, verify)) return true;
+                    }
+                    after = page.getLast().identity();
+                }
+            }
+
+            private boolean recordIfMatching(MongoJoinResultStore.Peer candidate,
+                    java.util.function.Predicate<Map<String, Object>> matches, boolean verify) {
+                var bytes = candidate.before();
+                if (!matches.test(JoinStateEncoding.decodeRow(bytes))) return false;
+                if (!candidate.identity().equals(digest(bytes))) throw refused();
+                store.peer(operation, candidate.identity(), bytes, verify);
+                lastMatch = candidate;
+                return true;
+            }
+
             @Override public void validate() { store.validatePeers(operation); }
 
             @Override public PdkJoinWriter.Peer next(String after) {

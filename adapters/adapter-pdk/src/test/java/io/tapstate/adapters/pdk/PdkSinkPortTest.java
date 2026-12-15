@@ -241,7 +241,9 @@ class PdkSinkPortTest {
                             assertThat(failure.args()).containsEntry("detail", "unconfirmed target peer image");
                         });
             }
-            org.mockito.Mockito.verifyNoInteractions(peers);
+            org.mockito.Mockito.verify(peers).recordConfirmed(org.mockito.ArgumentMatchers.any(),
+                    org.mockito.ArgumentMatchers.eq(false));
+            org.mockito.Mockito.verifyNoMoreInteractions(peers);
             assertThat(calls).containsExactly("lookup");
         }
     }

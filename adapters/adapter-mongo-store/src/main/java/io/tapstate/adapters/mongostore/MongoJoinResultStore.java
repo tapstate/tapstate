@@ -495,6 +495,32 @@ public final class MongoJoinResultStore {
 
     public record Peer(String identity, byte[] before, long count) {}
 
+    /** Page distinct committed images in the value index. The serialized writer cannot
+     * settle another contribution while this operation is outstanding. */
+    public java.util.List<Peer> countedImages(String operation, String after) {
+        return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
+            requireWriter(session);
+            if (intent(session, state(session), operation).getBoolean("keyed")) throw refused();
+            var filter = new Document("run", run).append("active", true).append("keyed", false);
+            if (after != null) filter.append("value", new Document("$gt", after));
+            var page = new java.util.ArrayList<Peer>();
+            int bytes = 0;
+            try (var rows = results.find(session, filter).sort(new Document("value", 1))
+                    .limit(256).batchSize(1).iterator()) {
+                while (rows.hasNext()) {
+                    var row = checked(rows.next());
+                    var identity = row.getString("value");
+                    if (!page.isEmpty() && identity.equals(page.getLast().identity())) continue;
+                    var image = row.get("row", Binary.class).getData();
+                    if (!page.isEmpty() && bytes + image.length > PAGE_BYTES) break;
+                    page.add(new Peer(identity, image, row.getLong("count")));
+                    bytes += image.length;
+                }
+            }
+            return page;
+        });
+    }
+
     private static Document removePeerMarker() {
         return new Document("$unset", new Document("peerOf", "").append("peerCount", "").append("peerTotal", ""));
     }

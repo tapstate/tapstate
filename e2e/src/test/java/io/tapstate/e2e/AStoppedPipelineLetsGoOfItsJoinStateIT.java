@@ -388,6 +388,14 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aCountedJoinRestoresTypesAbsentFromTheLookup(boolean scalar) throws Exception {
+        try (var fixture = new ReplicaJoinFixture("mixed_array_" + scalar)) {
+            fixture.verifyMixedArray(scalar);
+        }
+    }
+
     @Test void mongoSourceAndTargetMatchSqlAcrossAColdProcess() throws Exception {
         try (var fixture = new ReplicaJoinFixture("mongo")) {
             fixture.verifyMongoSource();

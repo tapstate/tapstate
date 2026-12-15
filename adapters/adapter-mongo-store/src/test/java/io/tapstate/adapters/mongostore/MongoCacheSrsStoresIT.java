@@ -390,12 +390,20 @@ class MongoCacheSrsStoresIT {
             var results = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
             var live = new Document("active", true);
             var original = results.find(live).into(new java.util.ArrayList<>());
+            assertThat(first.countedImages(op, null)).extracting(MongoJoinResultStore.Peer::identity)
+                    .containsExactly("peer-0", "peer-1", "peer-10", "peer-2", "peer-3", "peer-4",
+                            "peer-5", "peer-6", "peer-7", "peer-8", "peer-9");
+            assertThat(first.countedImages(op, "peer-8")).singleElement()
+                    .satisfies(peer -> assertThat(peer.before()).containsExactly((byte) 9));
+            assertThat(first.countedImages(op, "peer-9")).isEmpty();
+            assertThatThrownBy(() -> first.countedImages("other", null)).isInstanceOf(TapstateException.class);
             first.peer(op, "peer-0", new byte[]{0}, false);
             assertThatThrownBy(() -> first.validatePeers(op)).isInstanceOfSatisfying(TapstateException.class,
                     failure -> assertThat(failure.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
             assertThatThrownBy(() -> first.committed(op)).isInstanceOf(TapstateException.class);
             var recovered = acquire.get();
             assertThat(recovered.pending().orElseThrow().operation()).isEqualTo(op);
+            assertThatThrownBy(() -> first.countedImages(op, null)).isInstanceOf(TapstateException.class);
             recovered.clearPeers(op);
             assertThat(results.find(live).into(new java.util.ArrayList<>())).containsExactlyInAnyOrderElementsOf(original);
             for (int i = 0; i < 12; i++) {
@@ -425,6 +433,28 @@ class MongoCacheSrsStoresIT {
             recovered.settle(op);
             recovered.confirmPrivate("new", true);
             assertThat(recovered.reclaim()).isZero();
+            recovered.beginFact("paging");
+            var pending = recovered.dispatch(new MongoJoinResultStore.Change("paging", "z9999",
+                    new byte[]{1}, 1, false)).operation();
+            // The same image straddles the document limit. The next two distinct
+            // images fit individually but not together under the byte limit.
+            var extra = new ArrayList<Document>();
+            for (int i = 0; i < 259; i++) {
+                String identity = "z" + (1000 + (i <= 255 ? i : i - 1));
+                String fact = "page-" + i;
+                var key = new Document("run", head.get("_id")).append("fact", fact).append("value", identity);
+                extra.add(new Document(original.getFirst()).append("_id", key).append("fact", fact)
+                        .append("value", identity).append("row", new org.bson.types.Binary(new byte[i < 257 ? 1 : 524289])));
+            }
+            results.insertMany(extra);
+            var page = recovered.countedImages(pending, "peer-9");
+            assertThat(page).hasSize(256).extracting(MongoJoinResultStore.Peer::identity).doesNotHaveDuplicates();
+            assertThat(page.getLast().identity()).isEqualTo("z1255");
+            assertThat(recovered.countedImages(pending, "z1255")).extracting(MongoJoinResultStore.Peer::identity)
+                    .containsExactly("z1256");
+            assertThat(recovered.countedImages(pending, "z1256")).extracting(MongoJoinResultStore.Peer::identity)
+                    .containsExactly("z1257");
+            assertThat(recovered.countedImages(pending, "z1257")).isEmpty();
         });
     }
 

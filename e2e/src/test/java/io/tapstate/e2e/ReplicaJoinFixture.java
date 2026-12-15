@@ -1130,13 +1130,22 @@ final class ReplicaJoinFixture implements AutoCloseable {
     }
 
     void verifyArrayShapes(boolean nativeId) throws Exception {
+        var id = new org.bson.types.ObjectId();
+        var inner = List.of(nativeId ? id : id.toHexString());
+        verifyContainingArray(id, inner, List.of(inner), nativeId);
+    }
+
+    void verifyMixedArray(boolean scalar) throws Exception {
+        var id = new org.bson.types.ObjectId();
+        Object inner = scalar ? id.toHexString() : List.of(id.toHexString());
+        verifyContainingArray(id, inner, List.of(inner, id), !scalar);
+    }
+
+    private void verifyContainingArray(org.bson.types.ObjectId id, Object inner, List<?> outer,
+            boolean restart) throws Exception {
         var source = out + "_input";
         var input = reader.getDatabase(source);
         var facts = input.getCollection("orders");
-        var id = new org.bson.types.ObjectId();
-        Object value = nativeId ? id : id.toHexString();
-        var inner = List.of(value);
-        var outer = List.of(inner);
         var fact = new Document("_id", 101).append("id", 101).append("code", "C7")
                 .append("hub", 7).append("amount", 45).append("sample", id).append("payload", outer);
         facts.insertOne(fact);
@@ -1149,7 +1158,7 @@ final class ReplicaJoinFixture implements AutoCloseable {
         awaitJoinAck(control, cache, "orders", 0);
         assertThat(orders.find().map(row -> row.get("payload")).into(new ArrayList<>()))
                 .containsExactlyInAnyOrder(outer, inner);
-        if (nativeId) {
+        if (restart) {
             stop();
             signTarget(control, keys, out);
             server.close();

@@ -19,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Predicate;
 
 /** One exclusive prepared handle. Never share its transaction context with another sink lane. */
 public final class PdkJoinWriter implements AutoCloseable {
@@ -72,6 +73,7 @@ public final class PdkJoinWriter implements AutoCloseable {
 
     public interface Peers {
         void record(Map<String, Object> peer, boolean verify);
+        default boolean recordConfirmed(Predicate<Map<String, Object>> matches, boolean verify) { return false; }
         default void validate() {}
         Peer next(String after);
     }
@@ -152,7 +154,9 @@ public final class PdkJoinWriter implements AutoCloseable {
                 for (String field : fields) {
                     var value = raw.get(field);
                     var expected = projection.get(field);
-                    if (expected instanceof Map<?, ?> || expected instanceof List<?>) {
+                    // The containing row can be an array even for a scalar lookup.
+                    if (expected instanceof Map<?, ?> || expected instanceof List<?>
+                            || keys.isEmpty() && (value instanceof Map<?, ?> || value instanceof List<?>)) {
                         // Decoding without the source schema can collapse a native identifier and
                         // its text. Compare the actual driver values before retaining a preimage.
                         if (same(encoded.get(field), value)) {
@@ -181,12 +185,14 @@ public final class PdkJoinWriter implements AutoCloseable {
                 if (structuresMatch && fields.stream().allMatch(field -> same(stored.get(field), projection.get(field)))) {
                     group.exact++;
                 } else if (keys.isEmpty()) {
-                    if (!structuresMatch) {
-                        var restored = targetRow(stored);
-                        if (fields.stream().anyMatch(field -> !same(restored.get(field), raw.get(field))))
+                    if (!structuresMatch && !matchesNative(stored, raw)) {
+                        // The peer may contain native types absent from this input. Only a
+                        // confirmed contribution reproducing the entire target row can replace it.
+                        if (!peers.recordConfirmed(candidate -> matchesNative(candidate, raw), verify))
                             throw refused("unconfirmed target peer image");
+                    } else {
+                        peers.record(stored, verify);
                     }
-                    peers.record(stored, verify);
                 } else if (keys.stream().anyMatch(field -> !same(stored.get(field), projection.get(field)))) {
                     throw refused("target key equivalence conflict");
                 }
@@ -195,6 +201,12 @@ public final class PdkJoinWriter implements AutoCloseable {
         connector.requireActive();
         if (!connector.isAlive()) throw refused("target lookup interrupted");
         return group;
+    }
+
+    private boolean matchesNative(Map<String, Object> candidate, Map<String, Object> raw) {
+        if (!candidate.keySet().containsAll(fields)) return false;
+        var encoded = targetRow(candidate);
+        return fields.stream().allMatch(field -> same(encoded.get(field), raw.get(field)));
     }
 
     // A lookup can also match a containing array. Keep its own shape and nested
