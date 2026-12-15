@@ -1,6 +1,6 @@
 # Sharded tests and their merge-blocking aggregate build gate.
-# PRs and pushes to main run all unit tests and selected integration tests.
-# Manual runs and version tags verify the full reactor.
+# PRs, main and maintenance pushes, and release SonarQube runs use all unit tests
+# and selected integration tests. Ordinary manual runs verify the full reactor.
 # Docs frontmatter validation (gen-index --check) lives with the docs in the
 # separate private repo and is not run here. The zero-agent-footprint gate is a
 # separate workflow (no-agent-footprint.yml).
@@ -95,10 +95,15 @@ jobs:
       - name: Derive the test selection from the current reactor
         if: steps.scope.outputs.docs-only != 'true'
         id: plan
+        env:
+          RELEASE_SONAR: ${{ inputs.release-sonar }}
         run: |
           selection=()
-          if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push &&
-                  ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/maintenance/* ) ) ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ||
+                ( "$GITHUB_EVENT_NAME" == push &&
+                  ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/maintenance/* ) ) ||
+                ( "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/tags/v* &&
+                  "$RELEASE_SONAR" == true ) ]]; then
             selection+=(--fast)
           fi
           .github/scripts/ci-shard.sh plan --root . --durations .github/ci-test-durations.json "${selection[@]}" --output "$RUNNER_TEMP/shards.json"
