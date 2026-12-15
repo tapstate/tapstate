@@ -28,6 +28,9 @@ def check_artifact_names(text):
     for name in names:
         if 'connector-maven-inputs' in name:
             prefixes = ('${{ env.MAVEN_ARTIFACT_PREFIX }}',)
+        elif 'connector-results-*' in name:
+            assert name == "${{ inputs.artifact-lane == '' && 'connector-results-*' || '' }}", name
+            continue
         elif 'results-*' in name:
             prefixes = ("${{ inputs.artifact-lane && format('{0}-*-', inputs.artifact-lane) || '' }}",)
         else:
@@ -36,14 +39,28 @@ def check_artifact_names(text):
                         '${{ needs.connector-jars.outputs.artifact-prefix }}')
         assert name.startswith(prefixes), name
 
-for text in (maven, reactor, workflow):
+def check_connector_download(text):
     check_artifact_names(text)
-try:
-    check_artifact_names(workflow.replace("pattern: ${{ inputs.artifact-lane && format('{0}-*-', inputs.artifact-lane) || '' }}", 'pattern: '))
-except AssertionError:
-    pass
-else:
-    raise AssertionError('A connector aggregate can read another lane')
+    assert 'actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100' in text
+    assert 'startswith($lane + "-")' in text
+    assert 'artifact-ids: ${{ steps.connector-inventory.outputs.result-ids }}' in text
+    assert "if: inputs.artifact-lane == '' || steps.connector-inventory.outputs.result-ids != ''" in text
+    assert '--connector-inventory "$RUNNER_TEMP/connector-artifact-inventory.json"' in text
+
+for text in (maven, reactor):
+    check_artifact_names(text)
+check_connector_download(workflow)
+for before, after in (
+        ("pattern: ${{ inputs.artifact-lane == '' && 'connector-results-*' || '' }}", 'pattern: connector-results-*'),
+        ('startswith($lane + "-")', 'true'),
+        ('artifact-ids: ${{ steps.connector-inventory.outputs.result-ids }}', 'artifact-ids: ""')):
+    assert before in workflow
+    try:
+        check_connector_download(workflow.replace(before, after))
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError('A connector aggregate can read another lane')
 
 assert 'artifact-prefix: ${{ steps.plan.outputs.artifact-prefix }}' in reactor
 assert 'artifact-prefix: ${{ steps.plan.outputs.artifact-prefix }}' in workflow
