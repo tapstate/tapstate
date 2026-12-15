@@ -5,7 +5,9 @@ from copy import deepcopy
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import json
+import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -130,6 +132,92 @@ class SharedDelivery(unittest.TestCase):
         with patch.object(self, "comments", return_value=comments), \
              self.assertRaisesRegex(gate.Refusal, "No shared verification matches"):
             self.check()
+
+
+
+class VerificationDraft(unittest.TestCase):
+    def setUp(self):
+        spec = spec_from_loader("shared_verification", SourceFileLoader(
+            "shared_verification", str(CHECKER.with_name("shared-delivery-verification.py"))))
+        self.verifier = module_from_spec(spec)
+        spec.loader.exec_module(self.verifier)
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.evidence = Path(temp.name)
+        self.suite = self.evidence / "junit/app/target/failsafe-reports/TEST-io.tapstate.ExampleIT.xml"
+        self.suite.parent.mkdir(parents=True)
+        self.target = "ExampleIT#verify(boolean)[1]"
+        self.plan = dict(repo=REPO, pr=PR, head=HEAD, base=BASE,
+                         scope=1, primary=PRIMARY, issues={"11": [self.target], "12": [self.target]})
+        self.verifier.dump(self.evidence / "targets.json", {
+            self.target: dict(module="app", kind="it", **{"class": "io.tapstate.ExampleIT"},
+                              name="verify(boolean)[1]", method="verify"),
+        })
+        self.verifier.dump(self.evidence / "execution.json", dict(head=HEAD, base=BASE, exit_code=0, run="100", attempt="1"))
+
+    def record(self, cases):
+        self.suite.write_text('<testsuite name="io.tapstate.ExampleIT">' + ''.join(
+            f'<testcase classname="io.tapstate.ExampleIT" name="{name}">{outcome}</testcase>'
+            for name, outcome in cases
+        ) + '</testsuite>')
+
+    def render(self, candidate):
+        with patch.object(self.verifier, "snapshot", return_value=candidate), \
+             patch.dict(os.environ, dict(GITHUB_RUN_ID="100", GITHUB_RUN_ATTEMPT="2")):
+            self.verifier.report(self.plan, self.evidence)
+
+    def test_rendered_receipt_reuses_exact_instance_across_issues(self):
+        self.record([("verify(boolean)[1]", ""), ("verify(boolean)[2]", "")])
+        self.render(self.plan)
+        draft = self.verifier.load(self.evidence / "verification-draft.json")
+        self.assertEqual((draft["head"], draft["base"], draft["scope"]), (HEAD, BASE, 1))
+        self.assertEqual(draft["results"]["11"], draft["results"]["12"])
+        self.assertEqual(set(draft["results"]["11"]), {self.target})
+        self.assertTrue(draft["results"]["11"][self.target]["evidence"].endswith("/100/attempts/1"))
+
+    def test_refuses_missing_skipped_failed_and_duplicate_instances(self):
+        examples = {
+            "missing": [("verify(boolean)[2]", "")],
+            "skipped": [("verify(boolean)[1]", "<skipped/>")],
+            "failed": [("verify(boolean)[1]", "<error/>")],
+            "duplicate": [("verify(boolean)[1]", ""), ("verify(boolean)[1]", "")],
+        }
+        for status, cases in examples.items():
+            with self.subTest(status=status):
+                self.record(cases)
+                with self.assertRaisesRegex(ValueError, "incomplete or outdated"):
+                    self.render(self.plan)
+                self.assertIn(f"| {status} |", (self.evidence / "review.md").read_text())
+                self.assertFalse((self.evidence / "verification-draft.json").exists())
+
+    def test_stale_candidate_or_scope_never_produces_draft(self):
+        self.record([("verify(boolean)[1]", "")])
+        for field, value in dict(head="4" * 40, base="5" * 40, scope=2).items():
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, "incomplete or outdated"):
+                    self.render(dict(self.plan, **{field: value}))
+        self.assertFalse((self.evidence / "verification-draft.json").exists())
+
+    def test_maven_failure_keeps_target_and_unrelated_outcomes_separate(self):
+        self.record([("verify(boolean)[1]", ""), ("verify(boolean)[2]", "<failure/>")])
+        self.verifier.dump(self.evidence / "execution.json", dict(head=HEAD, base=BASE, exit_code=1, run="100", attempt="1"))
+        with self.assertRaisesRegex(ValueError, "incomplete or outdated"):
+            self.render(self.plan)
+        summary = (self.evidence / "review.md").read_text()
+        self.assertIn("Other failing cases: 1", summary)
+        self.assertIn("| passed |", summary)
+
+    def test_ordinary_and_unapproved_pulls_create_no_plan(self):
+        state = dict(state="open", body="", user=dict(login="maintainer"),
+                     head=dict(sha=HEAD, repo=dict(full_name=REPO)),
+                     base=dict(sha=BASE, repo=dict(full_name=REPO), ref="main"))
+        def github(path, *_args):
+            return state if path.endswith(f"/pulls/{PR}") else [[]]
+
+        with patch.dict(self.verifier.GATE, gh=github):
+            self.assertIsNone(self.verifier.snapshot(REPO, PR))
+            state["body"] = gate.INTENT
+            self.assertIsNone(self.verifier.snapshot(REPO, PR))
 
 
 if __name__ == "__main__":

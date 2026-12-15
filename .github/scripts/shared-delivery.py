@@ -77,7 +77,7 @@ def collect(pr, comments, permission):
     return shared, groups
 
 
-def validate_receipts(groups, head, base):
+def approved_scope(groups):
     require(groups["scope"], "Publish the approved shared delivery scope on this pull request.")
     scope_at, scope_id, scope = groups["scope"][-1]
     primary = scope.get("primary")
@@ -92,7 +92,12 @@ def validate_receipts(groups, head, base):
                         and key.isprintable() for key in targets)
                 and len(set(targets)) == len(targets),
                 "Each approved issue must have distinct acceptance targets.")
+    return scope_at, scope_id, primary, issues
 
+
+def validate_receipts(groups, head, base):
+    scope_at, scope_id, primary, issues = approved_scope(groups)
+    scope = groups["scope"][-1][2]
     matching = [row for row in groups["verification"] if row[2].get("scope") == scope_id
                 and row[2].get("head") == head and row[2].get("base") == base]
     require(matching, "No shared verification matches the approved scope, candidate SHA and main SHA.")
