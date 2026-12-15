@@ -503,6 +503,8 @@ jobs:
     needs: [eligibility, prepare, maven-seed, measure]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      notification_ready: ${{ steps.notification-result.outcome == 'success' && steps.report-artifact.outcome == 'success' }}
     permissions:
       contents: write
       actions: read
@@ -559,6 +561,7 @@ jobs:
             --output "$RUNNER_TEMP/performance-report" --jobs "$RUNNER_TEMP/performance-jobs.json" \
             --artifact-index "$RUNNER_TEMP/performance-artifacts.json" --defer-summary
       - name: Save the scheduled notification result
+        id: notification-result
         if: ${{ !cancelled() && needs.eligibility.outputs.scheduled == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -587,6 +590,31 @@ jobs:
               { print }
             ' "$markdown" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  deliver-published-result:
+    # Bot-dispatched daily runs do not trigger the downstream workflow_run.
+    if: >-
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' &&
+          needs.eligibility.outputs.scheduled == 'true' && needs.report.outputs.notification_ready == 'true' }}
+    needs: [eligibility, report]
+    concurrency:
+      group: pipeline-performance-result-delivery
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Deliver this published report to Feishu
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PERFORMANCE_FEISHU_WEBHOOK: ${{ secrets.PERFORMANCE_FEISHU_WEBHOOK }}
+        run: python3 -B benchmarks/actions_delivery.py --published-report
 
   reject-review-ref:
     if: github.event_name == 'workflow_dispatch' && inputs.review_pr != '' && github.run_attempt == '1' && github.ref != 'refs/heads/main'

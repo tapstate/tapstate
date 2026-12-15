@@ -837,6 +837,58 @@ class NotificationTest(unittest.TestCase):
             self.assertEqual(len(expected) + 1, send.call_count)
             read_artifact.assert_not_called()
 
+    def test_published_recovery_delivers_before_the_workflow_completes(self):
+        control = actions_delivery.control
+        nightly, run, now = scheduled(21)
+        run_id = run["id"]
+        repository = {"id": 42, "default_branch": "main"}
+        run.update(path=control.PERFORMANCE, head_branch="main", head_repository={"id": 42},
+                   event="workflow_dispatch", status="in_progress")
+        tags = {}
+        webhook = "https://example.invalid/webhook"
+        args = (REPOSITORY, repository, run_id, webhook, now)
+
+        def publish(_, key, value, sha):
+            return tags.setdefault(key, (value, sha))
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(control, "record", side_effect=lambda _, key: tags.get(key)), \
+                patch.object(control, "publish", side_effect=publish), \
+                patch.object(actions_watch, "api", return_value=run), \
+                patch.object(actions_watch, "read_scheduled_report") as read_artifact, \
+                patch.object(actions_watch, "urlopen", return_value=BytesIO(b'{"code":0}')) as send:
+            with self.assertRaisesRegex(ValueError, "no Nightly registration"):
+                actions_delivery.deliver_one(*args, published_report=True)
+            actions_delivery.register(REPOSITORY, run_id, nightly["id"], "2026-11-21", run["head_sha"])
+            with self.assertRaisesRegex(ValueError, "no saved notification result"):
+                actions_delivery.deliver_one(*args, published_report=True)
+            send.assert_not_called()
+
+            folder = Path(directory)
+            report = raw_results(folder / "inputs", nightly, run, {CASE_IDS[4]: (175, 180)}, self.cases)
+            report_path = folder / "report.json"
+            runner.write_json(report_path, report)
+            actions_delivery.snapshot(REPOSITORY, repository, run_id, report_path, now)
+            self.assertEqual("running", actions_delivery.deliver_one(*args))
+            send.assert_not_called()
+
+            event = folder / "event.json"
+            runner.write_json(event, {"repository": repository})
+            with patch.dict(actions_delivery.os.environ, {
+                "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_EVENT_PATH": str(event), "GITHUB_RUN_ID": str(run_id),
+                "PERFORMANCE_FEISHU_WEBHOOK": webhook,
+            }), patch.object(actions_delivery.sys, "argv", ["actions_delivery.py", "--published-report"]):
+                self.assertEqual(0, actions_delivery.main())
+            result, sha = tags[actions_delivery.key("result", run_id)]
+            self.assertEqual(result["card"], json.loads(send.call_args.args[0].data))
+            self.assertEqual(({"status": "accepted", "result_sha256": catalog.digest(result)}, sha),
+                             tags[actions_delivery.key("done", run_id)])
+
+            run["status"] = "completed"
+            self.assertEqual("settled", actions_delivery.deliver_one(*args))
+            send.assert_called_once()
+            read_artifact.assert_not_called()
+
     def test_missing_report_waits_for_indexing_and_writes_an_alert_on_generation_failure(self):
         control = actions_delivery.control
         nightly, run, now = scheduled(21)
