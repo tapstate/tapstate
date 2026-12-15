@@ -18,6 +18,10 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 /** Caches the Cloud control plane's public browser analytics key without failing cluster context reads. */
@@ -37,33 +41,43 @@ final class CachedCloudAnalyticsConfigProvider implements CloudAnalyticsConfigPr
     private final Duration refreshInterval;
     private final Duration failureRetryInterval;
     private final Duration maxStaleAge;
+    private final Duration requestTimeout;
     private final HttpClient httpClient;
     private CachedConfig cached;
     private Instant lastAttempt;
 
     CachedCloudAnalyticsConfigProvider(CloudRuntimeSettings settings, Clock clock) {
-        this(settings, clock, REFRESH_INTERVAL, FAILURE_RETRY_INTERVAL, MAX_STALE_AGE, false);
+        this(settings, clock, REFRESH_INTERVAL, FAILURE_RETRY_INTERVAL, MAX_STALE_AGE, REQUEST_TIMEOUT, false);
     }
 
     static CachedCloudAnalyticsConfigProvider loopbackFixture(CloudRuntimeSettings settings, Clock clock,
             Duration refreshInterval, Duration failureRetryInterval, Duration maxStaleAge) {
-        return new CachedCloudAnalyticsConfigProvider(settings, clock, refreshInterval, failureRetryInterval, maxStaleAge, true);
+        return new CachedCloudAnalyticsConfigProvider(
+                settings, clock, refreshInterval, failureRetryInterval, maxStaleAge, REQUEST_TIMEOUT, true);
+    }
+
+    static CachedCloudAnalyticsConfigProvider loopbackFixture(CloudRuntimeSettings settings, Clock clock,
+            Duration refreshInterval, Duration failureRetryInterval, Duration maxStaleAge, Duration requestTimeout) {
+        return new CachedCloudAnalyticsConfigProvider(
+                settings, clock, refreshInterval, failureRetryInterval, maxStaleAge, requestTimeout, true);
     }
 
     private CachedCloudAnalyticsConfigProvider(CloudRuntimeSettings settings, Clock clock,
-            Duration refreshInterval, Duration failureRetryInterval, Duration maxStaleAge, boolean loopbackFixture) {
+            Duration refreshInterval, Duration failureRetryInterval, Duration maxStaleAge,
+            Duration requestTimeout, boolean loopbackFixture) {
         Objects.requireNonNull(settings, "settings");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.refreshInterval = positive(refreshInterval, "refreshInterval");
         this.failureRetryInterval = positive(failureRetryInterval, "failureRetryInterval");
         this.maxStaleAge = positive(maxStaleAge, "maxStaleAge");
+        this.requestTimeout = positive(requestTimeout, "requestTimeout");
         URI baseUrl = settings.baseUrl();
         this.transportAllowed = settings.cloud() && baseUrl != null
                 && CloudRuntimeSettings.permitsCredentialTransport(baseUrl, loopbackFixture);
         this.configEndpoint = baseUrl == null ? null : resolveEndpoint(baseUrl);
         var clientBuilder = HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_1_1)
-                .connectTimeout(REQUEST_TIMEOUT)
+                .connectTimeout(this.requestTimeout)
                 .followRedirects(HttpClient.Redirect.NEVER);
         if (loopbackFixture) {
             clientBuilder.proxy(ProxySelector.of(null));
@@ -100,22 +114,41 @@ final class CachedCloudAnalyticsConfigProvider implements CloudAnalyticsConfigPr
     }
 
     private FetchResult fetch() {
+        CompletableFuture<HttpResponse<String>> pending = null;
         try {
             HttpRequest request = HttpRequest.newBuilder(configEndpoint)
-                    .timeout(REQUEST_TIMEOUT)
+                    .timeout(requestTimeout)
                     .header("Accept", "application/json")
                     .GET()
                     .build();
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            // Enforce the deadline through full response-body completion: HttpRequest.timeout only
+            // covers until response headers arrive, so a stalled body would otherwise hold this
+            // provider's monitor past requestTimeout.
+            pending = httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<String> response = pending.get(requestTimeout.toNanos(), TimeUnit.NANOSECONDS);
             if (response.statusCode() != 200) {
                 LOG.debug("Cloud analytics config endpoint returned HTTP {}", response.statusCode());
                 return FetchResult.failed();
             }
             return parse(response.body());
+        } catch (TimeoutException timedOut) {
+            pending.cancel(true);
+            LOG.debug("Cloud analytics config lookup timed out after {}ms", requestTimeout.toMillis());
+            return FetchResult.failed();
         } catch (InterruptedException interrupted) {
+            if (pending != null) {
+                pending.cancel(true);
+            }
             Thread.currentThread().interrupt();
             return FetchResult.failed();
-        } catch (IOException | RuntimeException failure) {
+        } catch (ExecutionException failure) {
+            Throwable cause = failure.getCause() != null ? failure.getCause() : failure;
+            LOG.debug("Cloud analytics config lookup unavailable ({})", cause.getClass().getSimpleName());
+            return FetchResult.failed();
+        } catch (RuntimeException failure) {
+            if (pending != null) {
+                pending.cancel(true);
+            }
             LOG.debug("Cloud analytics config lookup unavailable ({})", failure.getClass().getSimpleName());
             return FetchResult.failed();
         }
