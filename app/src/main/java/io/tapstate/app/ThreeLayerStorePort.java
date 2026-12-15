@@ -1013,7 +1013,7 @@ final class ThreeLayerStorePort implements StorePort {
                 if (unprepared(pipeline.id())) return Optional.empty();
                 var tables = PipelineTableSelection.resolve(pipeline, reference, source, SourceDiscovery.model(this, source));
                 var channel = DirectChannelPreparation.of(scope(pipeline.id()), source, reference, mode,
-                        pipeline.settings() == null ? null : pipeline.settings().startFrom(), tables);
+                        io.tapstate.core.model.StartFromResolution.resolveExplicit(pipeline, reference), tables);
                 var original = bound.cache().directChannels(business(), this::active).load(channel.context());
                 return Optional.of(original);
             }

@@ -25,6 +25,11 @@ final class PipelineDraftMigrations {
         if (!("dag".equals(mode) || "wizard".equals(mode))) {
             throw new IllegalArgumentException("unsupported pipeline draft mode");
         }
+        // Lift legacy wizard.readMode into top-level settings on read when top-level settings is absent.
+        if (!document.containsKey("settings") && document.get("wizard") instanceof Document wizard
+                && wizard.get("readMode") instanceof String legacyReadMode && !legacyReadMode.isBlank()) {
+            document.put("settings", new Document("readMode", legacyReadMode));
+        }
         return document;
     }
 }

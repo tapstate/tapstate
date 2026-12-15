@@ -80,7 +80,7 @@ public final class PipelineRepresentation {
             var source = sourceSummaries.get(index);
             var ref = pipeline.sources().get(index);
             summaries.add(new PipelineSourceSummary(source.id(), source.metadata(), source.connector(),
-                    source.resolved(), ref.nodeConfig(), ref.alias()));
+                    source.resolved(), ref.nodeConfig(), ref.alias(), ref.startFrom()));
         }
         return new PipelineView(
                 pipeline.id(),
@@ -131,7 +131,7 @@ public final class PipelineRepresentation {
             Object value = values.get(index);
             String path = "sources[" + index + "]";
             if (value instanceof PipelineSourceSummary summary) {
-                sources.add(SourceRef.of(summary.id(), null, summary.nodeConfig(), summary.alias()));
+                sources.add(SourceRef.of(summary.id(), null, summary.nodeConfig(), summary.alias(), summary.startFrom()));
             } else if (value instanceof Map<?, ?>) {
                 Map<String, Object> fields = object(value, path);
                 String id = requiredText(fields, "id", path);
@@ -139,10 +139,14 @@ public final class PipelineRepresentation {
                 Map<String, Object> nodeConfig = fields.containsKey("nodeConfig")
                         ? copyJson(object(fields.get("nodeConfig"), path + ".nodeConfig"))
                         : previousNodeConfig(previous, id, alias);
-                sources.add(SourceRef.of(id, null, nodeConfig, alias));
+                String startFrom = fields.containsKey("startFrom") || fields.containsKey("start_from")
+                        ? textOrNull(value(fields, "start_from", "startFrom"), path + ".startFrom")
+                        : previousStartFrom(previous, id, alias);
+                sources.add(SourceRef.of(id, null, nodeConfig, alias, startFrom));
             } else {
                 String id = requiredString(value, path);
-                sources.add(SourceRef.of(id, null, previousNodeConfig(previous, id, null)));
+                sources.add(SourceRef.of(id, null, previousNodeConfig(previous, id, null), null,
+                        previousStartFrom(previous, id, null)));
             }
         }
         return List.copyOf(sources);
@@ -151,6 +155,11 @@ public final class PipelineRepresentation {
     private static Map<String, Object> previousNodeConfig(Map<String, SourceRef> previous, String id, String alias) {
         SourceRef held = previous.get(alias == null ? id : alias);
         return held != null && held.id().equals(id) ? held.nodeConfig() : Map.of();
+    }
+
+    private static String previousStartFrom(Map<String, SourceRef> previous, String id, String alias) {
+        SourceRef held = previous.get(alias == null ? id : alias);
+        return held != null && held.id().equals(id) ? held.startFrom() : null;
     }
 
     private static List<Step> transforms(List<Map<String, Object>> values) {

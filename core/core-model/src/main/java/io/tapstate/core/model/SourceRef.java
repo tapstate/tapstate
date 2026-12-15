@@ -25,24 +25,33 @@ public sealed interface SourceRef {
         return null;
     }
 
+    /** Optional per-source incremental start point overriding {@code settings.start_from}. */
+    default String startFrom() {
+        return null;
+    }
+
     default String binding() {
         return alias() == null ? id() : alias();
     }
 
     static SourceRef of(String id, Boolean srs, Map<String, Object> nodeConfig) {
-        return of(id, srs, nodeConfig, null);
+        return of(id, srs, nodeConfig, null, null);
     }
 
     static SourceRef of(String id, Boolean srs, Map<String, Object> nodeConfig, String alias) {
-        return srs == null && alias == null && (nodeConfig == null || nodeConfig.isEmpty())
-                ? bare(id) : new Spec(id, srs, nodeConfig, alias);
+        return of(id, srs, nodeConfig, alias, null);
+    }
+
+    static SourceRef of(String id, Boolean srs, Map<String, Object> nodeConfig, String alias, String startFrom) {
+        return srs == null && alias == null && startFrom == null && (nodeConfig == null || nodeConfig.isEmpty())
+                ? bare(id) : new Spec(id, srs, nodeConfig, alias, startFrom);
     }
 
     static Spec spec(String id, Boolean srs) {
         return new Spec(id, srs);
     }
 
-    /** Bare source id -- no srs switch recorded on this reference. */
+    /** Bare source id -- no Pipeline-owned settings recorded on this reference. */
     @YamlForm(YamlForm.Form.UNWRAP)
     record Bare(String id) implements SourceRef {
         public Bare {
@@ -62,14 +71,22 @@ public sealed interface SourceRef {
                     key = "nodeConfig")
             Map<String, Object> nodeConfig,
             @Doc(value = "Pipeline-local input name used in from references.", key = "as")
-            String alias)
+            String alias,
+            @Doc(value = "Where this pipeline starts consuming this source's incremental tail: earliest, latest, "
+                    + "or an ISO-8601 instant with an explicit offset. Overrides settings.start_from when set.",
+                    key = "start_from")
+            String startFrom)
             implements SourceRef {
         public Spec(String id, Boolean srs) {
-            this(id, srs, Map.of(), null);
+            this(id, srs, Map.of(), null, null);
         }
 
         public Spec(String id, Boolean srs, Map<String, Object> nodeConfig) {
-            this(id, srs, nodeConfig, null);
+            this(id, srs, nodeConfig, null, null);
+        }
+
+        public Spec(String id, Boolean srs, Map<String, Object> nodeConfig, String alias) {
+            this(id, srs, nodeConfig, alias, null);
         }
 
         public Spec {
@@ -79,7 +96,10 @@ public sealed interface SourceRef {
             if (alias != null && (alias.isBlank() || alias.contains("."))) {
                 throw new IllegalArgumentException("source alias must be non-blank and contain no dot");
             }
-            if (srs == null && alias == null && nodeConfig.isEmpty()) {
+            if (startFrom != null && startFrom.isBlank()) {
+                throw new IllegalArgumentException("source start_from must not be blank");
+            }
+            if (srs == null && alias == null && startFrom == null && nodeConfig.isEmpty()) {
                 throw new IllegalArgumentException("a Source reference with no settings must use the bare form");
             }
         }

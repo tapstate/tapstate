@@ -975,6 +975,10 @@
         "as": {
           "description": "Pipeline-local input name used in from references.",
           "type": "string"
+        },
+        "start_from": {
+          "description": "Where this pipeline starts consuming this source's incremental tail: earliest, latest, or an ISO-8601 instant with an explicit offset. Overrides settings.start_from when set.",
+          "type": "string"
         }
       },
       "required": [

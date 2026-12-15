@@ -268,6 +268,9 @@ public final class CanonicalWriter {
                     e.scalar("id", spec.id());
                     e.scalar("as", spec.alias());
                     e.scalar("srs", spec.srs());
+                    // Explicit per-source start_from has no constant default (it overrides settings.start_from)
+                    // and is therefore never omitted, even when set to "latest".
+                    e.scalar("start_from", spec.startFrom());
                     e.freeMap("nodeConfig", spec.nodeConfig().isEmpty() ? null : spec.nodeConfig());
                     items.add(e.build());
                 }

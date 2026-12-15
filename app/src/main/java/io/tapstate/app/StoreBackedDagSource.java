@@ -3741,7 +3741,6 @@ final class StoreBackedDagSource implements DagSource {
                 allStreams,
                 targetPreparations);
         Map<String, String> sourceIdByTable = sourceIdByTable(pipeline, sourceVertices);
-        StartFrom freshStart = freshRingStart(pipeline);
         Map<String, StoreBackedSinkAckFactory.SourceProgress> progress = progressByTable(pipeline);
         var rawModels = sourceTargets(sourceVertices);
         Map<String, AggregateStepSpec> aggregates = compiledAggregates(
@@ -3780,7 +3779,8 @@ final class StoreBackedDagSource implements DagSource {
                         operatorKeys, captureBindings != null && !snapshotOnly);
         return new DagBindings(
                 key -> sourceVertex(sourceVertices.get(key), operatorKeys.getOrDefault(key, Set.of()),
-                        axes, snapshotOnly, snapshotEpoch, freshStart,
+                        axes, snapshotOnly, snapshotEpoch,
+                        freshRingStart(pipeline, sourceVertices.get(key).sourceId()),
                         progress.get(sourceVertices.get(key).stream()).kind() == ConsumerProgressKind.DIRECT_SOURCE,captureBindings, sourceEpochs.get(sourceVertices.get(key).stream())),
                 step -> transformBinding(step, stepsById, sourceVertices, sourceKeyByTable, sourceKeysById, stepIds),
                 element -> FencedSinkWriterFactory.heldTo(
@@ -5453,13 +5453,15 @@ final class StoreBackedDagSource implements DagSource {
      * -- the present unless it names an earlier point, which is also what its capture is told -- and any read
      * that loads first at the head, beneath which its own load is ordered.
      */
-    private static StartFrom freshRingStart(PipelineResource pipeline) {
+    private static StartFrom freshRingStart(PipelineResource pipeline, String sourceBinding) {
         if (readModeOf(pipeline) != ReadMode.CDC_ONLY) {
             return StartFrom.earliest();
         }
-        String raw = pipeline.settings() != null && pipeline.settings().startFrom() != null
-                ? pipeline.settings().startFrom() : "latest";
-        return StartFrom.parse(raw);
+        io.tapstate.core.model.SourceRef ref = pipeline.sources().stream()
+                .filter(candidate -> candidate.binding().equals(sourceBinding))
+                .findFirst()
+                .orElse(null);
+        return StartFrom.parse(io.tapstate.core.model.StartFromResolution.resolveRaw(pipeline, ref));
     }
 
     private static ReadMode readModeOf(PipelineResource pipeline) {
