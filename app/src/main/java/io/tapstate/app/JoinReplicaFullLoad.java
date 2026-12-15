@@ -153,7 +153,8 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         });
         if (!histories.isEmpty()) {
             var change = store.history(effect.operation(), factStream);
-            var record = io.tapstate.core.event.Envelope.insert(0, output, JoinStateEncoding.decodeRow(change.row()), null);
+            var projection = PdkJoinWriter.withBinaryCarriers(JoinStateEncoding.decodeRow(change.row()));
+            var record = io.tapstate.core.event.Envelope.insert(0, output, projection, null);
             for (long i = 0; i < change.occurrences(); i++) {
                 for (var history : histories) {
                     if (history.write(List.of(record)).toCompletableFuture().join().acknowledgedRows() != 1)

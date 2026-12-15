@@ -155,7 +155,7 @@ public final class TapEventCodec {
      * carrier retains the exact value kind and type description needed by the target's reverse
      * conversion; integer widths are normalized without routing exact numbers through doubles.
      */
-    private static Map<String, Object> row(
+    static Map<String, Object> row(
             Map<String, Object> row, PdkValueConversions conversions, PdkRowSchema schema) {
         SchemaNames names = SchemaNames.read(conversions.codecs(), schema.declared(), row, null);
         return conversions.read(row, schema, names::of, TapEventCodec::portable).orElse(null);

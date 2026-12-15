@@ -366,6 +366,14 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(ReplicaJoinFixture.BinaryShape.class)
+    void aSignedJoinPreservesBinaryInCurrentAndHistoryRows(ReplicaJoinFixture.BinaryShape shape) throws Exception {
+        try (var fixture = new ReplicaJoinFixture("history_" + shape.name().toLowerCase(java.util.Locale.ROOT))) {
+            fixture.verifyBinaryHistory(shape);
+        }
+    }
+
     @Test void mongoSourceAndTargetMatchSqlAcrossAColdProcess() throws Exception {
         try (var fixture = new ReplicaJoinFixture("mongo")) {
             fixture.verifyMongoSource();

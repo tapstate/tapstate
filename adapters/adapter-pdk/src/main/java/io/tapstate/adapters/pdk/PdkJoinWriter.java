@@ -4,9 +4,7 @@ import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.TapTable;
-import io.tapdata.entity.schema.value.ByteData;
 import io.tapdata.entity.schema.value.DateTime;
-import io.tapdata.entity.schema.value.TapBinaryValue;
 import io.tapdata.entity.schema.value.TapDateTimeValue;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.pdk.apis.entity.TapAdvanceFilter;
@@ -155,8 +153,9 @@ public final class PdkJoinWriter implements AutoCloseable {
                     if (projection.get(field) instanceof Instant && value instanceof java.util.Date date
                             && (date.getClass() == java.util.Date.class || date instanceof java.sql.Timestamp)) {
                         value = date.toInstant();
-                    } else if (projection.get(field) instanceof Bytes && value != null) {
-                        var decoded = TapEventCodec.connectorConverted(Map.of(field, value), connector.codecs());
+                    } else if (value != null && (projection.get(field) instanceof Bytes
+                            || projection.get(field) instanceof Map<?, ?> || projection.get(field) instanceof List<?>)) {
+                        var decoded = TapEventCodec.row(Map.of(field, value), connector.conversions(), PdkRowSchema.EMPTY);
                         value = ConvertedValue.unwrap(decoded.get(field));
                     }
                     stored.put(field, value);
@@ -177,15 +176,27 @@ public final class PdkJoinWriter implements AutoCloseable {
         return group;
     }
 
-    // SQL projection has unwrapped the source carrier. Give the destination codec the
-    // logical value for both the lookup predicate and the corresponding mutation.
-    private Map<String, Object> targetRow(Map<String, Object> row) {
-        var values = new LinkedHashMap<>(row);
-        values.replaceAll((field, value) -> switch (value) {
-            case Instant instant -> new TapDateTimeValue(new DateTime(instant));
-            case Bytes bytes -> new TapBinaryValue(new ByteData(bytes.tag(), bytes.value()));
+    /** SQL has unwrapped the source carriers. Each destination must encode the same
+     * portable binary leaves with its own codecs, including in append history. */
+    public static Map<String, Object> withBinaryCarriers(Map<String, Object> projection) {
+        var values = new LinkedHashMap<String, Object>();
+        projection.forEach((field, value) -> values.put(field, carryBinary(value)));
+        return values;
+    }
+
+    private static Object carryBinary(Object value) {
+        return switch (value) {
+            case Bytes bytes -> new ConvertedValue(bytes, null, "TapBinaryValue", null, null);
+            case Map<?, ?> map -> PdkContainerValues.map(map, (key, index, child) -> carryBinary(child));
+            case List<?> list -> PdkContainerValues.collection(list, (key, index, child) -> carryBinary(child));
             case null, default -> value;
-        });
+        };
+    }
+
+    private Map<String, Object> targetRow(Map<String, Object> row) {
+        var values = withBinaryCarriers(row);
+        values.replaceAll((field, value) -> value instanceof Instant instant
+                ? new TapDateTimeValue(new DateTime(instant)) : value);
         return TapEventCodec.mutable(values, connector.conversions(), table.getNameFieldMap());
     }
 
