@@ -51,8 +51,12 @@ final class ValidationNestExpansion {
             List<ValidationEvaluation.Input> inputs, ValidationTaskCompiler.Confirmation confirmed) {
         if (confirmed == null || scope.method() == ValidationMethod.COUNT || output.sync() == null
                 || inputs.size() < 2 || inputs.size() > 3 || !shape(ValidationSelectedDeclarations.nestRoute(output))
-                || ((TransformBody.Unwind) output.routes().getFirst().steps().getLast().body()).elementKey() != null
                 || !hasWriteKey(scope, output, mapping, inputs, confirmed)) return null;
+        var last = output.routes().getFirst().steps().getLast();
+        var unwind = (TransformBody.Unwind) last.body();
+        // A separate display index affects the final values, not membership or pairing.
+        if (unwind.includeArrayIndex() == null
+                || unwind.elementKey() != null && scope.method() != ValidationMethod.FULL_COLUMN) return null;
         var relation = scope.relations(mapping.mappingId()).relations().getFirst();
         var join = relation.lookup().stream().map(ValidationEvaluation.RelationKey::sourceField).toList();
         // A self-relation shares the parent's physical reader metadata.
@@ -71,9 +75,9 @@ final class ValidationNestExpansion {
             return null;
         var fields = ValidationKeyMetadata.describe(target.model().model()).fields();
         if (confirmed.fields().stream().anyMatch(pair -> !fields.containsKey(pair.target()))) return null;
-        var last = output.routes().getFirst().steps().getLast();
+        if (!fields.containsKey(unwind.includeArrayIndex())) return null;
         return new ValidationEvaluation.Finding(ValidationError.FULL_MEMBER_ORDER_UNAVAILABLE.code(),
-                Map.of("node", last.id(), "field", ((TransformBody.Unwind) last.body()).includeArrayIndex()));
+                Map.of("node", last.id(), "field", unwind.includeArrayIndex()));
     }
 
     private static boolean hasWriteKey(NativeValidationMetadata.Scope scope, ValidationDeclarations.Inspection output,

@@ -129,7 +129,7 @@
   },
   "TS0300033": {
     "message": "Node {node} relies on array position for {field}, but Nest does not define the order of members.",
-    "solution": "Use a position-independent filter or a stable member key for matching, then check again."
+    "solution": "Use a position-independent filter or match by a stable member key. If the array index is only for display, remove it from the Unwind output. Then run the precheck again."
   },
   "TS0300034": {
     "message": "Unwind {node} refers to array {field}, which the preceding Map removed or renamed.",

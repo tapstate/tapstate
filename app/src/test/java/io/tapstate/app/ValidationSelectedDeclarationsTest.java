@@ -925,6 +925,38 @@ class ValidationSelectedDeclarationsTest {
         assertThat(ValidationNestExpansion.ordinalFinding(scope, output, mapping, unique, confirmed)).isNull();
     }
 
+    @Test void onlyFullComparisonNeedsTheSeparateDisplayIndexOnGatheredMembers() {
+        var key = List.of("tenant", "order_id", "sku");
+        var confirmed = new ValidationTaskCompiler.Confirmation(UUID.randomUUID(),
+                key.stream().map(name -> new ValidationTaskCompiler.Pair(name, name)).toList());
+        for (var method : ValidationMethod.values()) {
+            for (boolean display : List.of(false, true)) {
+                var options = display ? "element_key: sku, include_array_index: seq" : "element_key: sku";
+                var scope = expansionScope(method, options, "", key, true);
+                var selected = scope.declarations();
+                var mapping = selected.operatorMappings().getFirst();
+                var output = selected.mapping(mapping.mappingId());
+                var inputs = scope.inputs(mapping.mappingId());
+                for (boolean present : List.of(false, true)) {
+                    var columns = new ArrayList<>(key);
+                    if (present) columns.add("seq");
+                    var fields = columns.stream().map(name -> new io.tapstate.spi.store.SourceField(name, "BIGINT",
+                            io.tapstate.core.common.TapstateType.INT64)).toList();
+                    var model = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(
+                            new io.tapstate.spi.store.SourceTable("orders", fields, key, List.of()),
+                            new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound", "codec"));
+                    org.mockito.Mockito.when(scope.operatorModel(mapping.target())).thenReturn(
+                            new NativeValidationMetadata.Side(model, null, "b".repeat(64)));
+                    var finding = ValidationNestExpansion.ordinalFinding(scope, output, mapping, inputs, confirmed);
+                    if (method == ValidationMethod.FULL_COLUMN && display && present) {
+                        assertThat(finding).isEqualTo(new ValidationEvaluation.Finding(
+                                ValidationError.FULL_MEMBER_ORDER_UNAVAILABLE.code(), Map.of("node", "expanded", "field", "seq")));
+                    } else assertThat(finding).isNull();
+                }
+            }
+        }
+    }
+
     @Test void anExplicitTableOverrideTakesPrecedenceOverTheDerivedOrdinalKey() {
         var key = List.of("tenant", "order_id", "seq");
         var scope = expansionScope(ValidationMethod.COUNT, "include_array_index: seq",
