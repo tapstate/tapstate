@@ -4,11 +4,15 @@ import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.TapTable;
+import io.tapdata.entity.schema.value.ByteData;
 import io.tapdata.entity.schema.value.DateTime;
+import io.tapdata.entity.schema.value.TapBinaryValue;
 import io.tapdata.entity.schema.value.TapDateTimeValue;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.pdk.apis.entity.TapAdvanceFilter;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.Bytes;
+import io.tapstate.core.event.ConvertedValue;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -151,6 +155,9 @@ public final class PdkJoinWriter implements AutoCloseable {
                     if (projection.get(field) instanceof Instant && value instanceof java.util.Date date
                             && (date.getClass() == java.util.Date.class || date instanceof java.sql.Timestamp)) {
                         value = date.toInstant();
+                    } else if (projection.get(field) instanceof Bytes && value != null) {
+                        var decoded = TapEventCodec.connectorConverted(Map.of(field, value), connector.codecs());
+                        value = ConvertedValue.unwrap(decoded.get(field));
                     }
                     stored.put(field, value);
                 }
@@ -171,11 +178,14 @@ public final class PdkJoinWriter implements AutoCloseable {
     }
 
     // SQL projection has unwrapped the source carrier. Give the destination codec the
-    // logical timestamp for both the lookup predicate and the corresponding mutation.
+    // logical value for both the lookup predicate and the corresponding mutation.
     private Map<String, Object> targetRow(Map<String, Object> row) {
         var values = new LinkedHashMap<>(row);
-        values.replaceAll((field, value) -> value instanceof Instant instant
-                ? new TapDateTimeValue(new DateTime(instant)) : value);
+        values.replaceAll((field, value) -> switch (value) {
+            case Instant instant -> new TapDateTimeValue(new DateTime(instant));
+            case Bytes bytes -> new TapBinaryValue(new ByteData(bytes.tag(), bytes.value()));
+            case null, default -> value;
+        });
         return TapEventCodec.mutable(values, connector.conversions(), table.getNameFieldMap());
     }
 

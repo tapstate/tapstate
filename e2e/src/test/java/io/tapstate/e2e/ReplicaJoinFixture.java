@@ -1045,6 +1045,35 @@ final class ReplicaJoinFixture implements AutoCloseable {
         }
     }
 
+    void verifyBinaryProjection(boolean keyed) throws Exception {
+        String source = out + "_input";
+        var input = reader.getDatabase(source);
+        var facts = input.getCollection("orders");
+        var original = new org.bson.types.Binary((byte) 0x80, new byte[] {0, 1, 127, -1});
+        var order = new Document("order_id", 101);
+        facts.insertOne(new Document("_id", 101).append("id", 101).append("code", "C7")
+                .append("hub", 7).append("amount", 45).append("payload", original));
+        var customers = input.getCollection("customers");
+        customers.insertOne(new Document("_id", 7).append("code", "C7"));
+        if (!keyed) customers.insertOne(new Document("_id", 8).append("code", "C7"));
+        prepareMongo(source, "SELECT o.id AS order_id, o.payload AS payload FROM o JOIN c ON o.code=c.code",
+                keyed ? ", match_fields: [order_id]" : "");
+        start();
+        int copies = keyed ? 1 : 2;
+        assertThat(orders.find(order).into(new ArrayList<>())).hasSize(copies)
+                .allSatisfy(row -> assertThat(row.get("payload")).isEqualTo(original));
+        var changed = new org.bson.types.Binary((byte) 0x81, original.getData());
+        assertThat(facts.updateOne(new Document("_id", 101),
+                new Document("$set", new Document("payload", changed))).getModifiedCount()).isOne();
+        awaitJoinAck(control, cache, "orders", 0);
+        assertThat(orders.find(order).into(new ArrayList<>())).hasSize(copies)
+                .allSatisfy(row -> assertThat(row.get("payload")).isEqualTo(changed));
+        assertThat(customers.deleteOne(new Document("_id", 7)).getDeletedCount()).isOne();
+        awaitJoinAck(control, cache, "customers", 0);
+        assertThat(orders.find().into(new ArrayList<>())).hasSize(copies - 1)
+                .allSatisfy(row -> assertThat(row.get("payload")).isEqualTo(changed));
+    }
+
     void verifyMongoSource() throws Exception {
         String source = out + "_input";
         var input = reader.getDatabase(source);

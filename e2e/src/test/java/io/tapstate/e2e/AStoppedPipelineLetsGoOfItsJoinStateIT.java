@@ -358,6 +358,14 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void aSignedJoinPreservesBinaryPayloadsAndTheirSubtypes(boolean keyed) throws Exception {
+        try (var fixture = new ReplicaJoinFixture("binary_" + keyed)) {
+            fixture.verifyBinaryProjection(keyed);
+        }
+    }
+
     @Test void mongoSourceAndTargetMatchSqlAcrossAColdProcess() throws Exception {
         try (var fixture = new ReplicaJoinFixture("mongo")) {
             fixture.verifyMongoSource();
