@@ -109,6 +109,55 @@ class ValidationMetadataBudgetTest {
         finally{held.forEach(ValidationMetadataBudget.Lease::close);}
         assertThat(budget.inUse()).isZero();
     }
+    @Test @org.junit.jupiter.api.Timeout(8)
+    void savedReadWaitsOnlyForTemporaryMaintenanceWithoutBorrowingTheControlSlot() throws Exception {
+        var budget = new ValidationMetadataBudget();
+        var owner = new Object();
+        long deadline = TimeUnit.SECONDS.toNanos(30);
+        try (var first = budget.acquireWork(owner); var second = budget.acquireWork(owner);
+             var third = budget.acquireWork(owner)) {
+            assertThatThrownBy(() -> budget.acquireSavedRead(owner, deadline, () -> {})).isInstanceOf(TapstateException.class);
+        }
+        try (var maintenance = budget.acquireMaintenance(owner); var first = budget.acquireWork(owner);
+             var second = budget.acquireWork(owner)) {
+            var result = new FutureTask<>(() -> budget.acquireSavedRead(owner, deadline, () -> {}));
+            var waiter = Thread.ofPlatform().daemon().start(result);
+            try {
+                awaitMetadataWait(waiter);
+                assertThatThrownBy(() -> budget.acquireSavedRead(owner, deadline, () -> {})).isInstanceOf(TapstateException.class);
+                assertThatThrownBy(() -> budget.acquireWork(owner)).isInstanceOf(TapstateException.class);
+                try (var control = budget.acquire(owner)) {
+                    maintenance.close();
+                    try (var saved = result.get(2, TimeUnit.SECONDS)) {
+                        assertThat(budget.inUse()).isEqualTo(4);
+                        saved.requireRetained(owner);
+                        control.requireRetained(owner);
+                    }
+                }
+            } finally { waiter.interrupt(); waiter.join(2000); }
+        }
+        assertFourControlsFit(budget);
+    }
+
+    @Test void anExpiredOrCancelledSavedReadReleasesOnlyItsWait() throws Exception {
+        var budget = new ValidationMetadataBudget();
+        var owner = new Object();
+        try (var maintenance = budget.acquireMaintenance(owner); var first = budget.acquireWork(owner);
+             var second = budget.acquireWork(owner)) {
+            assertThatThrownBy(() -> budget.acquireSavedRead(owner, TimeUnit.MILLISECONDS.toNanos(20), () -> {}))
+                    .isInstanceOf(TapstateException.class);
+            var result = new FutureTask<>(() -> budget.acquireSavedRead(owner, TimeUnit.SECONDS.toNanos(3), () -> {}));
+            var waiter = Thread.ofPlatform().daemon().start(result);
+            try {
+                awaitMetadataWait(waiter);
+                waiter.interrupt();
+                assertThatThrownBy(() -> result.get(2, TimeUnit.SECONDS)).hasCauseInstanceOf(InterruptedException.class);
+                assertThat(budget.inUse()).isEqualTo(3);
+            } finally { waiter.interrupt(); waiter.join(2000); }
+        }
+        assertFourControlsFit(budget);
+    }
+
     @Test void aFirstPairWaitsForMaintenanceWhileKeepingOneSlotForTheNativeProbe() throws Exception {
         var budget = new ValidationMetadataBudget();
         var owner = new Object();

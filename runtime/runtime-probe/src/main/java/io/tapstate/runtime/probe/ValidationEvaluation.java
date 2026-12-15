@@ -21,7 +21,12 @@ public abstract class ValidationEvaluation implements AutoCloseable {
     }
     /** Previous spec is server-loaded, never accepted as a trusted client model. */
     public record Request(ValidationTaskStore.Selection selection,List<Choice> choices,ValidationMethod method,
-            Map<String,Confirmation> confirmations,ValidationTaskSpec previous,Instant deadline,boolean inspectMetadata,ValidationMethod previousMethod) {
+            Map<String,Confirmation> confirmations,ValidationTaskSpec previous,Instant deadline,boolean inspectMetadata,ValidationMethod previousMethod,
+            boolean savedRead) {
+        public Request(ValidationTaskStore.Selection selection,List<Choice> choices,ValidationMethod method,
+                Map<String,Confirmation> confirmations,ValidationTaskSpec previous,Instant deadline,boolean inspectMetadata,ValidationMethod previousMethod) {
+            this(selection,choices,method,confirmations,previous,deadline,inspectMetadata,previousMethod,false);
+        }
         public Request(ValidationTaskStore.Selection selection,List<Choice> choices,ValidationMethod method,
                 Map<String,Confirmation> confirmations,ValidationTaskSpec previous,Instant deadline) {
             this(selection,choices,method,confirmations,previous,deadline,true,null);

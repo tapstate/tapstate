@@ -21,8 +21,12 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
         var projections=new LinkedHashMap<String,NativeValidationMetadata.Projection>();
         if(request.method()==ValidationMethod.UNIQUE_KEY)confirmations.forEach((id,value)->projections.put(id,new NativeValidationMetadata.Projection(
                 value.fields().stream().map(ValidationTaskCompiler.Pair::source).toList(),value.fields().stream().map(ValidationTaskCompiler.Pair::target).toList())));
-        var scope=metadata.inspect(request.selection(),request.choices().stream().map(choice->new ValidationSelectedDeclarations.Choice(
-                choice.mappingId(),choice.outputId(),choice.sourceId(),choice.table())).toList(),request.method(),projections,request.deadline(),request.inspectMetadata());
+        var choices = request.choices().stream().map(choice -> new ValidationSelectedDeclarations.Choice(
+                choice.mappingId(), choice.outputId(), choice.sourceId(), choice.table())).toList();
+        var scope = request.savedRead() && request.previous() != null && !request.inspectMetadata()
+                && request.previousMethod() == request.method() && sameSelection(request)
+                ? metadata.inspectSaved(request.selection(), choices, request.method(), projections, request.deadline())
+                : metadata.inspect(request.selection(), choices, request.method(), projections, request.deadline(), request.inspectMetadata());
         try{
             boolean hasOperators=!scope.declarations().operatorMappings().isEmpty();
             boolean countUnavailable=request.method()==ValidationMethod.COUNT&&scope.mappings().stream()

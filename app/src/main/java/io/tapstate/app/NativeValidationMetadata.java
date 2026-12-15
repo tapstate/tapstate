@@ -56,10 +56,19 @@ final class NativeValidationMetadata {
     }
     Scope inspect(ValidationTaskStore.Selection selection,List<ValidationSelectedDeclarations.Choice> choices,
             ValidationMethod method,Map<String,Projection> projections,Instant deadline,boolean inspectMetadata){
+        return inspect(selection, choices, method, projections, deadline, inspectMetadata, false);
+    }
+    Scope inspectSaved(ValidationTaskStore.Selection selection, List<ValidationSelectedDeclarations.Choice> choices,
+            ValidationMethod method, Map<String,Projection> projections, Instant deadline) {
+        return inspect(selection, choices, method, projections, deadline, false, true);
+    }
+    private Scope inspect(ValidationTaskStore.Selection selection, List<ValidationSelectedDeclarations.Choice> choices,
+            ValidationMethod method, Map<String,Projection> projections, Instant deadline, boolean inspectMetadata, boolean savedRead) {
         Objects.requireNonNull(selection);Objects.requireNonNull(method);Objects.requireNonNull(projections);
         if(deadline==null||!deadline.isAfter(clock.instant())||deadline.isAfter(clock.instant().plusSeconds(60)))throw invalid("deadline");
         if(!method.supports(ValidationMode.FULL)||method==ValidationMethod.COUNT&&!projections.isEmpty()||projections.size()>ValidationTaskSpec.MAX_MAPPINGS)throw invalid("method");
-        var scope=new Scope(member.admitWorkMetadata(),deadline,method);
+        var frame = savedRead ? member.admitSavedReadMetadata(clock, deadline) : member.admitWorkMetadata();
+        var scope=new Scope(frame,deadline,method);
         try{
             scope.require();
             for(var entry:projections.entrySet())if(entry.getKey()==null||entry.getValue()==null)throw invalid("projectionMapping");

@@ -90,7 +90,7 @@ public final class ValidationConfigurationService {
     }
     public Evaluation evaluate(Input input){
         var checked=check(input);var previous=previous(checked);
-        var lease=evaluations.evaluate(request(checked,previous,!Boolean.FALSE.equals(input.inspectMetadata())));
+        var lease=evaluations.evaluate(request(checked,previous,!Boolean.FALSE.equals(input.inspectMetadata()),true));
         try{return new Evaluation(lease);}catch(RuntimeException|Error failed){lease.close();throw failed;}
     }
     public Saved save(String principal,Save command){
@@ -105,7 +105,7 @@ public final class ValidationConfigurationService {
             boolean replay=previous!=null&&id.equals(previous.commandId());
             final ValidationEvaluation evaluated;
             try {
-                evaluated = evaluations.evaluate(request(checked, previous, !replay));
+                evaluated = evaluations.evaluate(request(checked, previous, !replay, false));
             } catch (TapstateException failure) {
                 // An incompatible choice cannot match the original confirmation. Keep the save conflict
                 // even when metadata revalidation detects it before the fingerprint comparison.
@@ -223,9 +223,10 @@ public final class ValidationConfigurationService {
                 &&!(command!=null&&command.equals(current.commandId())&&current.revision()==checked.revision+1))throw new StaleDefinition();
         return current;
     }
-    private ValidationEvaluation.Request request(Checked checked,ValidationTaskStore.Snapshot previous,boolean inspectMetadata){
+    private ValidationEvaluation.Request request(Checked checked,ValidationTaskStore.Snapshot previous,boolean inspectMetadata,boolean readOnly){
         return new ValidationEvaluation.Request(new ValidationTaskStore.Selection(checked.task.pipelineId(),checked.choices.stream().map(ValidationEvaluation.Choice::outputId).distinct().toList()),
-                checked.choices,checked.method,checked.confirmations,previous==null?null:previous.comparison(),clock.instant().plusSeconds(45),inspectMetadata,previous==null?null:previous.settings().full().method());
+                checked.choices,checked.method,checked.confirmations,previous==null?null:previous.comparison(),clock.instant().plusSeconds(45),inspectMetadata,previous==null?null:previous.settings().full().method(),
+                readOnly && previous != null && !inspectMetadata);
     }
     private static Side side(ValidationEvaluation.Side side) {
         if (side == null) return null;

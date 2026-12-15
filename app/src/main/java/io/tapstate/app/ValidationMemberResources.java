@@ -80,9 +80,25 @@ final class ValidationMemberResources implements AutoCloseable {
             }catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new TapstateException(ValidationError.EXECUTION_CANCELLED,Map.of("node",state.key.node()),interrupted);}
         }
         void wakeMetadataWaiters(){metadata.wakeWaiters();}
+        Metadata admitSavedReadMetadata(java.time.Clock clock, java.time.Instant deadline) {
+            require();
+            var immediate = metadata.trySavedRead(this);
+            if (immediate != null) return checkedMetadata(immediate);
+            try (var waiting = reserve(new ValidationLocalBudget.Amount(64L * 1024, 1, 0, 0), 0)) {
+                long remaining = java.time.Duration.between(clock.instant(), deadline).toNanos();
+                if (remaining <= 0) throw new TapstateException(ValidationError.READ_CANCELLED, Map.of("table", "metadata"), null);
+                return checkedMetadata(metadata.acquireSavedRead(this, remaining, this::require));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new TapstateException(ValidationError.EXECUTION_CANCELLED, Map.of("node", state.key.node()), interrupted);
+            }
+        }
+        private Metadata checkedMetadata(io.tapstate.core.validation.ValidationMetadataBudget.Lease lease) {
+            try { require(); return new Metadata(lease); }
+            catch (RuntimeException | Error failed) { lease.close(); throw failed; }
+        }
         Metadata admitWorkMetadata(){
-            require();var lease=metadata.acquireWork(this);
-            try{require();return new Metadata(lease);}catch(RuntimeException|Error failed){lease.close();throw failed;}
+            require();return checkedMetadata(metadata.acquireWork(this));
         }
         private Metadata admitMetadata(boolean maintenance) {
             require();var lease=maintenance?metadata.acquireMaintenance(this):metadata.acquire(this);

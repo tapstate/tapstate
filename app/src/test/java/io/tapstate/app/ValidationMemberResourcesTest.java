@@ -95,6 +95,31 @@ class ValidationMemberResourcesTest {
             } finally { release.countDown(); }
         } finally { release.countDown(); }
     }
+    @Test void retiringTheSavedReaderReturnsItsWorkerAndLeavesTheOtherProbeAlone() throws Exception {
+        var budget = new ValidationMetadataBudget();
+        var clock = java.time.Clock.systemUTC();
+        try (var process = new ValidationMemberResources(budget)) {
+            var reader = process.bind("cluster", "node", "boot", 4, () -> {});
+            var other = process.bind("cluster", "node", "boot", 4, () -> {});
+            try (var maintenance = other.admitMaintenanceMetadata(); var work = other.admitWorkMetadata();
+                 var probe = other.admitWorkMetadata()) {
+                var result = new FutureTask<>(() -> reader.admitSavedReadMetadata(clock, clock.instant().plusSeconds(10)));
+                var waiter = Thread.ofPlatform().daemon().start(result);
+                try {
+                    awaitMetadataWait(waiter);
+                    assertThat(other.snapshot().processReserved().workers()).isOne();
+                    reader.close();
+                    assertThatThrownBy(() -> result.get(2, TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class);
+                    assertThat(other.snapshot().processReserved().isEmpty()).isTrue();
+                    assertThat(budget.inUse()).isEqualTo(3);
+                    work.requireRetained(other);
+                    probe.requireRetained(other);
+                } finally { waiter.interrupt(); waiter.join(2000); }
+            }
+        }
+        assertThat(budget.inUse()).isZero();
+    }
+
     @Test void deferredMetadataRetirementAndCancellationReturnTheWaitingWorkerWithoutReturningOtherFrames()throws Exception{
         for(String ending:List.of("member","process","cancel")){
             var budget=new ValidationMetadataBudget();var cancelled=new AtomicBoolean();

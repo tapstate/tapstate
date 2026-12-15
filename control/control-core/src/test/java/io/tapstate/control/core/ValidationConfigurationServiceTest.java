@@ -30,9 +30,10 @@ class ValidationConfigurationServiceTest {
         @Override public ValidationReportAdmission.Closure close(ValidationReportAdmission.Task task){throw new AssertionError("close not called");}
     }
     private static final class Probe implements ValidationEvaluationProbe {
+        ValidationEvaluation.Request last;
         int calls,closes;boolean active;String fingerprint="a".repeat(64);ValidationTaskSpec spec=comparison("a".repeat(64));
         @Override public ValidationEvaluation evaluate(ValidationEvaluation.Request request){
-            calls++;active=true;
+            last=request;calls++;active=true;
             assertThat(request.previous()).satisfiesAnyOf(value->assertThat(value).isNull(),value->assertThat(value.pipelineId()).isEqualTo("flow"));
             return new ValidationEvaluation(){
                 @Override public View view(){requireCurrent();return new View("COUNT","9007199254740993","1",fingerprint,List.of(),"INITIAL_SYNC_FINISHED_AND_BOTH_SIDES_STABLE","READ_OBSERVATIONS_NO_COMMON_TIME_SNAPSHOT",null);}
@@ -53,6 +54,33 @@ class ValidationConfigurationServiceTest {
             @Override public Instant nextAfter(ValidationSchedule schedule,Instant after,ValidationSchedule.SearchBudget budget){throw new AssertionError("no scheduler");}
         },new AuditGate(audit,CLOCK),CLOCK,null,ValidationScheduleObservations.EMPTY,leases);
     }
+    @Test void onlyAnExistingReadOnlySelectionMayWaitForMaintenance() {
+        var probe = new Probe();
+        var store = new Store();
+        var service = service(store, probe, ignored -> {});
+        var command = UUID.randomUUID();
+        var task = new ValidationReportAdmission.Task("cluster", "flow", "task", GENERATION);
+        var mode = new ValidationTaskStore.Mode(1, null);
+        var basis = input("1");
+        var read = new ValidationConfigurationService.Input("flow", "task", GENERATION.toString(), "1",
+                "COUNT", basis.mappings(), Map.of(), false);
+        store.current = new ValidationTaskStore.Snapshot(task, 1, command, probe.spec,
+                ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT, 0), 1, command, false, mode, mode);
+        try (var evaluated = service.evaluate(read)) {
+            assertThat(probe.last.savedRead()).isTrue();
+            assertThat(probe.last.inspectMetadata()).isFalse();
+        }
+        try (var evaluated = service.evaluate(basis)) {
+            assertThat(probe.last.savedRead()).isFalse();
+            assertThat(probe.last.inspectMetadata()).isTrue();
+        }
+        service.save("operator", new ValidationConfigurationService.Save(input("0"), probe.fingerprint,
+                command.toString(), 10, null, false));
+        assertThat(probe.last.inspectMetadata()).isFalse();
+        assertThat(probe.last.savedRead()).isFalse();
+        assertThat(probe.calls).isEqualTo(3);
+    }
+
     @Test void projectionKeepsLeaseUntilConsumerFinishesAndPreservesExactWireRevision(){
         var probe=new Probe();var store=new Store();var service=service(store,probe,ignored->{});
         var evaluated=service.evaluate(input("0"));assertThat(probe.active).isTrue();assertThat(evaluated.view().configurationRevision()).isEqualTo("9007199254740993");
