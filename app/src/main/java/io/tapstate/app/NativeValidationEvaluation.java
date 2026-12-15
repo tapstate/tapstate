@@ -101,7 +101,16 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 boolean unavailable = replayRules.stream().anyMatch(rule -> rejectedScripts.contains(rule.node()));
                 var inputs=scope.inputs(mapping.mappingId());
                 var evidence=scope.relations(mapping.mappingId());
+                var confirmed = confirmations.get(mapping.mappingId());
+                var ordinal = enabled && request.inspectMetadata() && compiled == null
+                        && (request.previous() == null || !request.previous().hasOperatorBindings()
+                        || request.previousMethod() == ValidationMethod.COUNT)
+                        ? ValidationNestExpansion.ordinalFinding(scope, output, mapping, inputs, confirmed) : null;
                 if (request.inspectMetadata() && compiled == null) {
+                    if (ordinal != null) {
+                        findings.add(ordinal);
+                        unavailable = true;
+                    }
                     if (evidence != null && evidence.findings().stream().anyMatch(finding ->
                             ValidationError.FULL_MEMBER_ORDER_UNAVAILABLE.code().equals(finding.code()))) unavailable = true;
                     var lostArray = lostArrays.get(mapping.mappingId());
@@ -110,7 +119,6 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                         unavailable = true;
                     }
                     var history = ValidationHistoryInput.inspect(output);
-                    var confirmed = confirmations.get(mapping.mappingId());
                     if (history != null && history.required(scope, mapping, confirmed)) {
                         findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_HISTORY_INPUT_UNAVAILABLE.code(),
                                 Map.of("node", history.node(), "field", history.field())));
@@ -160,7 +168,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                         : output.sync().matchFieldsForTable(targetTable.table()).orElse(List.of());
                 var target=operatorSide(scope,targetTable,inputs.isEmpty() ? null : inputs.getLast(),false,writeKey);
                 var confirmation = request.confirmations().get(mapping.mappingId());
-                if (confirmation != null && bound==null && !lostArrays.containsKey(mapping.mappingId())) {
+                if (confirmation != null && bound==null && ordinal == null && !lostArrays.containsKey(mapping.mappingId())) {
                     for (var pair : confirmation.fields()) {
                         requireObservedField(source,pair.source(),findings);
                         requireObservedField(target,pair.target(),findings);

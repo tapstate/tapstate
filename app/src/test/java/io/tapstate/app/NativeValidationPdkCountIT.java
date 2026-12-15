@@ -144,6 +144,11 @@ class NativeValidationPdkCountIT {
     }
 
     @Test @Timeout(180)
+    void theDefaultGatherWriteKeyRetainsTheEntireParentAndOrdinal() throws Exception {
+        verifyOperators(ValidationMethod.COUNT, false, "GATHER_DEFAULT");
+    }
+
+    @Test @Timeout(180)
     void operatorStartChecksTheOriginalGrantAndRechecksItAfterTheRunningCommit() throws Exception {
         verifyOperators(ValidationMethod.FULL_COLUMN, false, "UNION_ADMISSION");
     }
@@ -239,7 +244,8 @@ class NativeValidationPdkCountIT {
             secondItems.getFirst().append("part_id", 61L);
         }
         boolean duplicateMember = "GATHER_DUPLICATE".equals(join);
-        boolean gathered = duplicateMember || "GATHER_COUNT".equals(join);
+        boolean defaultGather = "GATHER_DEFAULT".equals(join);
+        boolean gathered = duplicateMember || defaultGather || "GATHER_COUNT".equals(join);
         boolean renameExpand = "EXPAND_RENAME".equals(join);
         boolean expand = renameExpand || "EXPAND".equals(join);
         boolean left="LEFT".equals(join);
@@ -508,8 +514,8 @@ class NativeValidationPdkCountIT {
                           embed: [{from: i, key: [_id], on: {order_id: _id}, as: array, path: items, arrayKey: [sku]}]
                       - {id: renamed, from: assembled, type: map, fields: {order_id: $_id}}
                       - {id: expanded, from: renamed, type: unwind, path: items, include_array_index: seq}
-                    serve: {from: expanded, sync: [{id: out, source: dest, match_fields: [order_id, seq]}]}
-                    """ : renameExpand ? """
+                    serve: {from: expanded, sync: [{id: out, source: dest%s}]}
+                    """.formatted(defaultGather ? "" : ", match_fields: [order_id, seq]") : renameExpand ? """
                     version: tapstate/v1
                     kind: pipeline
                     id: flow
@@ -758,6 +764,9 @@ class NativeValidationPdkCountIT {
                 var service = new ValidationConfigurationService("cluster",f.tasks,evaluator,
                         org.mockito.Mockito.mock(ValidationSchedule.Calculator.class),new AuditGate(event->{},Clock.systemUTC()),Clock.systemUTC());
                 var choices=List.of(new ValidationConfigurationService.Choice("orders","out","input","orders"));
+                if (gathered && !duplicateMember) {
+                    assertGatheredOrdinalRefused(service, f.task.generation().toString(), "1", choices);
+                }
                 var confirmations=count?Map.<String,ValidationConfigurationService.Confirmation>of():
                         Map.of("orders",new ValidationConfigurationService.Confirmation(UUID.randomUUID().toString(),
                                 renameExpand ? List.of(new ValidationConfigurationService.Pair("order_id", "order_id"),
@@ -775,6 +784,11 @@ class NativeValidationPdkCountIT {
                 assertThat(service.save("operator",command).outcome()).isEqualTo("DUPLICATE");
                 comparison=f.tasks.read("flow","task").orElseThrow().comparison();
                 assertThat(comparison.hasOperatorBindings()).isTrue();
+                if (gathered && !duplicateMember) {
+                    var saved = f.tasks.read("flow", "task").orElseThrow();
+                    assertGatheredOrdinalRefused(service, f.task.generation().toString(), Long.toString(saved.revision()), choices);
+                    assertThat(f.tasks.read("flow", "task").orElseThrow().comparison()).isEqualTo(comparison);
+                }
                 if ((nestFilter || prefixNest) && count) {
                     var binding = comparison.mappings().getFirst().operator();
                     assertThat(binding.source().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.ORDERED_SCAN);
@@ -1583,5 +1597,31 @@ class NativeValidationPdkCountIT {
         try(var input=Files.newInputStream(path)){var buffer=new byte[8192];for(int read;(read=input.read(buffer))!=-1;)hash.update(buffer,0,read);}
         var metadata=new ConnectorIntrospector().introspect(List.of(path));
         return new ConnectorRef(List.of(path),metadata.className(),metadata.pdkApiVersion(),null,metadata.spec(),HexFormat.of().formatHex(hash.digest()),false);
+    }
+
+    private static void assertGatheredOrdinalRefused(ValidationConfigurationService service, String generation, String revision,
+            List<ValidationConfigurationService.Choice> choices) {
+        var pairs = List.of(new ValidationConfigurationService.Pair("order_id", "order_id"),
+                new ValidationConfigurationService.Pair("seq", "seq"));
+        var expected = new ValidationConfigurationService.Finding(ValidationError.FULL_MEMBER_ORDER_UNAVAILABLE.code(),
+                Map.of("node", "expanded", "field", "seq"));
+        for (var method : List.of(ValidationMethod.UNIQUE_KEY, ValidationMethod.FULL_COLUMN)) {
+            for (var fields : List.of(pairs, pairs.subList(0, 1), pairs.reversed())) {
+                var confirmation = new ValidationConfigurationService.Confirmation(UUID.randomUUID().toString(), fields);
+                var request = new ValidationConfigurationService.Input("flow", "task", generation, revision,
+                        method.name(), choices, Map.of("orders", confirmation));
+                try (var evaluation = service.evaluate(request)) {
+                    var mapping = evaluation.view().mappings().getFirst();
+                    assertThat(evaluation.view().fingerprint()).isNull();
+                    if (fields.equals(pairs)) {
+                        assertThat(mapping.findings()).containsExactly(expected);
+                        assertThat(mapping.readiness()).isEqualTo("UNAVAILABLE");
+                    } else {
+                        assertThat(mapping.findings()).doesNotContain(expected);
+                        assertThat(mapping.readiness()).isEqualTo("NOT_CHECKED");
+                    }
+                }
+            }
+        }
     }
 }

@@ -1,11 +1,13 @@
 package io.tapstate.app;
 
+import io.tapstate.core.dsl.UnwindWriteKeys;
 import io.tapstate.core.dsl.ValidationDeclarations;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.WriteMode;
+import io.tapstate.core.validation.ValidationError;
 import io.tapstate.core.validation.ValidationMethod;
 import io.tapstate.core.validation.ValidationTaskSpec;
 import io.tapstate.runtime.probe.ValidationEvaluation;
@@ -39,7 +41,42 @@ final class ValidationNestExpansion {
 
     static boolean eligible(NativeValidationMetadata.Scope scope, ValidationDeclarations.Inspection output,
             ValidationTaskSpec.Mapping mapping, List<ValidationEvaluation.Input> inputs) {
-        if (scope.method() != ValidationMethod.COUNT || output.sync().writeMode() == WriteMode.APPEND) return false;
+        return scope.method() == ValidationMethod.COUNT && hasWriteKey(scope, output, mapping, inputs, null);
+    }
+
+    static ValidationEvaluation.Finding ordinalFinding(NativeValidationMetadata.Scope scope,
+            ValidationDeclarations.Inspection output, ValidationTaskSpec.Mapping mapping,
+            List<ValidationEvaluation.Input> inputs, ValidationTaskCompiler.Confirmation confirmed) {
+        if (confirmed == null || scope.method() == ValidationMethod.COUNT || output.sync() == null
+                || inputs.size() < 2 || inputs.size() > 3 || !shape(ValidationSelectedDeclarations.nestRoute(output))
+                || !hasWriteKey(scope, output, mapping, inputs, confirmed)) return null;
+        var relation = scope.relations(mapping.mappingId()).relations().getFirst();
+        var join = relation.lookup().stream().map(ValidationEvaluation.RelationKey::sourceField).toList();
+        // A self-relation shares the parent's physical reader metadata.
+        var child = inputs.stream().filter(input -> !"TARGET".equals(input.role())
+                && input.sourceId().equals(relation.source().sourceId()) && input.table().equals(relation.source().table())
+                && input.artifactHash().equals(relation.source().artifactHash())).findFirst().orElse(null);
+        if (child == null || child.declaredKeys().stream().noneMatch(key -> key.fields().equals(relation.physicalIdentity()))
+                || child.declaredKeys().stream().anyMatch(key -> join.containsAll(key.fields()))) return null;
+        if (inputs.stream().anyMatch(input -> !Boolean.TRUE.equals(input.present()) || !input.indexQuery())) return null;
+        var target = scope.operatorModel(mapping.target());
+        var member = scope.operatorModel(new ValidationTaskSpec.Table(child.sourceId(), child.sourceId(), child.database(),
+                child.schema(), child.table(), null, null));
+        if (target == null || !target.artifactHash().equals(inputs.getLast().artifactHash())
+                || member == null || !member.artifactHash().equals(child.artifactHash())
+                || member.model().model().indexes().stream().anyMatch(key -> key.unique() && join.containsAll(key.fields())))
+            return null;
+        var fields = ValidationKeyMetadata.describe(target.model().model()).fields();
+        if (confirmed.fields().stream().anyMatch(pair -> !fields.containsKey(pair.target()))) return null;
+        var last = output.routes().getFirst().steps().getLast();
+        return new ValidationEvaluation.Finding(ValidationError.FULL_MEMBER_ORDER_UNAVAILABLE.code(),
+                Map.of("node", last.id(), "field", ((TransformBody.Unwind) last.body()).includeArrayIndex()));
+    }
+
+    private static boolean hasWriteKey(NativeValidationMetadata.Scope scope, ValidationDeclarations.Inspection output,
+            ValidationTaskSpec.Mapping mapping, List<ValidationEvaluation.Input> inputs,
+            ValidationTaskCompiler.Confirmation confirmed) {
+        if (output.sync().writeMode() == WriteMode.APPEND) return false;
         var steps = output.routes().getFirst().steps();
         var source = scope.operatorModel(mapping.source());
         var evidence = scope.relations(mapping.mappingId());
@@ -60,11 +97,17 @@ final class ValidationNestExpansion {
             if (!moved.add(original) || entry.getKey().equals(unwind.path())) return false;
             projected.set(primary.indexOf(original), entry.getKey());
         }
-        projected.add(unwind.includeArrayIndex());
+        projected.add(UnwindWriteKeys.elementLocator(unwind));
         if (new HashSet<>(projected).size() != projected.size() || unwind.path().equals(unwind.includeArrayIndex())
                 || model.fields().stream().anyMatch(field -> field.name().equals(unwind.path())
                 || field.name().equals(unwind.includeArrayIndex()) || fields.containsKey(field.name()))) return false;
-        return output.sync().matchFieldsForTable(mapping.target().table()).filter(projected::equals).isPresent()
-                && inputs.getLast().declaredKeys().stream().anyMatch(index -> index.fields().equals(projected));
+        if (confirmed != null && (!source.artifactHash().equals(inputs.getFirst().artifactHash())
+                || !projected.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList())
+                || !projected.equals(confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList()))) return false;
+        var target = inputs.getLast();
+        var match = output.sync().matchFieldsForTable(mapping.target().table());
+        if (match.isEmpty() && (!Boolean.TRUE.equals(target.present()) || !target.indexQuery())) return false;
+        return projected.equals(match.orElse(projected))
+                && target.declaredKeys().stream().anyMatch(index -> index.fields().equals(projected));
     }
 }

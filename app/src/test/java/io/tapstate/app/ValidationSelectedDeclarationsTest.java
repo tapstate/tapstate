@@ -856,8 +856,11 @@ class ValidationSelectedDeclarationsTest {
             assertThat(expansionPlan(method, "include_array_index: seq", key, key, true))
                     .isEqualTo(method == ValidationMethod.COUNT);
         }
+        assertThat(expansionPlan(ValidationMethod.COUNT, "include_array_index: seq", List.of(), key, true)).isTrue();
         for (var bad : List.of(List.of("order_id", "seq"), List.of("order_id", "tenant", "seq"),
                 List.of("tenant", "order_id"))) {
+            assertThat(expansionPlan(ValidationMethod.COUNT, "include_array_index: seq", List.of(), bad, true)).isFalse();
+            assertThat(expansionPlan(ValidationMethod.COUNT, "include_array_index: seq", bad, key, true)).isFalse();
             assertThat(expansionPlan(ValidationMethod.COUNT, "include_array_index: seq", bad, bad, true)).isFalse();
             assertThat(expansionPlan(ValidationMethod.COUNT, "include_array_index: seq", key, bad, true)).isFalse();
         }
@@ -868,8 +871,58 @@ class ValidationSelectedDeclarationsTest {
         assertThat(expansionPlan(ValidationMethod.COUNT, "include_array_index: seq", key, key, false)).isFalse();
     }
 
+    @Test void anOrdinalRefusalRequiresCurrentModelsAndAMultiMemberJoin() {
+        var key = List.of("tenant", "order_id", "seq");
+        var scope = expansionScope(ValidationMethod.UNIQUE_KEY, "include_array_index: seq", "", key, true);
+        var selected = scope.declarations();
+        var mapping = selected.operatorMappings().getFirst();
+        var output = selected.mapping(mapping.mappingId());
+        var inputs = scope.inputs(mapping.mappingId());
+        var confirmed = new ValidationTaskCompiler.Confirmation(UUID.randomUUID(),
+                key.stream().map(name -> new ValidationTaskCompiler.Pair(name, name)).toList());
+        assertThat(ValidationNestExpansion.ordinalFinding(scope, output, mapping, inputs, confirmed)).isNull();
+        var fields = key.stream().map(name -> new io.tapstate.spi.store.SourceField(name, "BIGINT",
+                io.tapstate.core.common.TapstateType.INT64)).toList();
+        var target = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(
+                new io.tapstate.spi.store.SourceTable("orders", fields, key, List.of()),
+                new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound", "codec"));
+        org.mockito.Mockito.when(scope.operatorModel(mapping.target())).thenReturn(
+                new NativeValidationMetadata.Side(target, null, "c".repeat(64)),
+                new NativeValidationMetadata.Side(target, null, "b".repeat(64)));
+        assertThat(ValidationNestExpansion.ordinalFinding(scope, output, mapping, inputs, confirmed)).isNull();
+        assertThat(ValidationNestExpansion.ordinalFinding(scope, output, mapping, inputs, confirmed))
+                .isEqualTo(new ValidationEvaluation.Finding(ValidationError.FULL_MEMBER_ORDER_UNAVAILABLE.code(),
+                        Map.of("node", "expanded", "field", "seq")));
+        var unique = new ArrayList<>(inputs);
+        unique.set(1, new ValidationEvaluation.Input("DEPENDENCY", "input", "source_db", "source_schema", "items",
+                "a".repeat(64), true, true, true, false, true, true, List.of(
+                new ValidationEvaluation.Index(List.of("id"), true),
+                new ValidationEvaluation.Index(List.of("owner", "owner_tenant"), false)), "LOOKUP"));
+        assertThat(ValidationNestExpansion.ordinalFinding(scope, output, mapping, unique, confirmed)).isNull();
+    }
+
+    @Test void anExplicitTableOverrideTakesPrecedenceOverTheDerivedOrdinalKey() {
+        var key = List.of("tenant", "order_id", "seq");
+        var scope = expansionScope(ValidationMethod.COUNT, "include_array_index: seq",
+                ", match_fields: [tenant, order_id, seq], match_fields_by_table: {orders: [tenant, order_id]}", key, true);
+        var mapping = scope.declarations().operatorMappings().getFirst();
+        assertThat(ValidationOperatorCompiler.compile(scope, Map.of(), null, List.of(mapping.mappingId()))).isNull();
+    }
+
     private static boolean expansionPlan(ValidationMethod method, String options, List<String> writeKey,
             List<String> index, boolean childQuery) {
+        var scope = expansionScope(method, options, writeKey.isEmpty() ? "" : ", match_fields: " + writeKey, index, childQuery);
+        if (scope == null) return false;
+        var draft = scope.declarations().operatorMappings().getFirst();
+        var confirmation = method == ValidationMethod.COUNT ? null : new ValidationTaskCompiler.Confirmation(UUID.randomUUID(),
+                writeKey.stream().map(name -> new ValidationTaskCompiler.Pair(name, name)).toList());
+        var compiled = ValidationOperatorCompiler.compile(scope, method == ValidationMethod.COUNT ? Map.of()
+                : Map.of(draft.mappingId(), confirmation), null, List.of(draft.mappingId()));
+        return compiled != null;
+    }
+
+    private static NativeValidationMetadata.Scope expansionScope(ValidationMethod method, String options,
+            String match, List<String> index, boolean childQuery) {
         var selected = ValidationSelectedDeclarations.preflight(inputs("""
                 transforms:
                   - id: assembled
@@ -881,11 +934,11 @@ class ValidationSelectedDeclarationsTest {
                       embed: [{from: i, key: [id], on: {owner: id, owner_tenant: tenant}, as: array, path: items, arrayKey: [sku]}]
                   - {id: renamed, from: assembled, type: map, fields: {order_id: $id}}
                   - {id: expanded, from: renamed, type: unwind, path: items, %s}
-                serve: {from: expanded, sync: [{id: out, source: target, match_fields: %s}]}
-                """.formatted(options, writeKey), false), List.of(choice("orders")));
+                serve: {from: expanded, sync: [{id: out, source: target%s}]}
+                """.formatted(options, match), false), List.of(choice("orders")));
         var draft = selected.operatorMappings().getFirst();
         var declaration = ValidationNestPreflight.declare(selected.mapping(draft.mappingId()), draft, selected.artifacts());
-        if (declaration.isEmpty()) return false;
+        if (declaration.isEmpty()) return null;
         var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
         org.mockito.Mockito.when(scope.method()).thenReturn(method);
         org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
@@ -903,6 +956,9 @@ class ValidationSelectedDeclarationsTest {
             var side = new NativeValidationMetadata.Side(metadata, null, "a".repeat(64));
             models.put(alias, side);
             org.mockito.Mockito.when(scope.operatorModel(table)).thenReturn(side);
+            var physical = new ValidationTaskSpec.Table(table.sourceId(), table.sourceId(), table.database(),
+                    table.schema(), table.table(), null, null);
+            org.mockito.Mockito.when(scope.operatorModel(physical)).thenReturn(side);
             if (parent) org.mockito.Mockito.when(scope.operatorModel(draft.source())).thenReturn(side);
             inputs.add(new ValidationEvaluation.Input(parent ? "SOURCE" : "DEPENDENCY", "input", "source_db", "source_schema",
                     table.table(), "a".repeat(64), true, true, true, false, parent || childQuery, true,
@@ -913,11 +969,7 @@ class ValidationSelectedDeclarationsTest {
         org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(inputs);
         var evidence = ValidationNestPreflight.inspect(declaration.orElseThrow(), models, method, inputs).evidence();
         org.mockito.Mockito.when(scope.relations(draft.mappingId())).thenReturn(evidence);
-        var confirmation = new ValidationTaskCompiler.Confirmation(UUID.randomUUID(),
-                writeKey.stream().map(name -> new ValidationTaskCompiler.Pair(name, name)).toList());
-        var compiled = ValidationOperatorCompiler.compile(scope, method == ValidationMethod.COUNT ? Map.of()
-                : Map.of(draft.mappingId(), confirmation), null, List.of(draft.mappingId()));
-        return compiled != null;
+        return scope;
     }
 
     @Test void onlyDirectPositionTestsOnUnorderedMembersProveAnOrderDependency() {
