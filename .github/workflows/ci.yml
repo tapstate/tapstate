@@ -1277,17 +1277,15 @@ jobs:
       - name: Set up pinned Maven
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash .github/scripts/setup-ci-maven.sh
-      - name: Configure Maven Central mirror for amd64 image smoke
-        if: needs.shard-plan.outputs.docs-only != 'true' && matrix.arch == 'amd64'
-        shell: bash
-        run: |
-          settings="$RUNNER_TEMP/image-smoke-maven-settings.xml"
-          python3 .github/scripts/connector-maven-inputs.py mirror-settings "$HOME/.m2/settings.xml" "$settings"
-          printf 'TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS=%s\n' "$settings" >> "$GITHUB_ENV"
       - name: image smoke (builds the boot jar + image, then runs the black-box checks)
         if: needs.shard-plan.outputs.docs-only != 'true'
         env:
           TAPSTATE_TEST_CLOUD_RELEASE_DIR: ${{ runner.temp }}/image-test-release
         run: |
+          if [[ "$RUNNER_ARCH" == X64 ]]; then
+            settings="$RUNNER_TEMP/image-smoke-maven-settings.xml"
+            python3 .github/scripts/connector-maven-inputs.py mirror-settings "$HOME/.m2/settings.xml" "$settings"
+            export TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS="$settings"
+          fi
           python3 deploy/cloud/prepare-test-inputs.py --output "$TAPSTATE_TEST_CLOUD_RELEASE_DIR"
           bash deploy/docker/image-smoke.sh --build
