@@ -26,6 +26,8 @@ import java.util.function.Function;
 /** Bounded provider protocol adapter. Only text and complete tool arguments leave this boundary. */
 public final class OpenAiCompatibleClient implements AiProviderClient {
     private static final int MAX_BYTES = 524288;
+    private static final int MAX_STREAM_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_REASONING_DELTA_CHARS = 65_536;
     private static final int MANAGED_REQUEST_MAX_BYTES = 128 * 1024;
     private static final int STREAM_ATTEMPTS = 2;
     private static final int CHECK_RETRY_MAX_TOKENS = 8192;
@@ -37,12 +39,64 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     private static final String JSON_OBJECT = "object";
     private static final String JSON_DESCRIPTION = "description";
     private static final String JSON_FUNCTION = "function";
+    private static final String JSON_CONTENT = "content";
+    private static final String JSON_REASONING = "reasoning";
+    private static final String JSON_MESSAGES = "messages";
+    private static final String JSON_ERROR = "error";
+    private static final String JSON_MODEL = "model";
+    private static final String JSON_CHOICES = "choices";
+    private static final String JSON_ARGUMENTS = "arguments";
+    private static final String JSON_EXPLANATION = "explanation";
+    private static final String PROPOSE_PIPELINE = "propose_pipeline";
+    private static final String CONNECTION_CHECK = "connection_check";
+    private static final String CANDIDATE_WIZARD = "candidateWizard";
+    private static final String TRANSFORM_FILTER = "filter";
     private static final String WIZARD_SOURCE = "source";
     private static final String WIZARD_TABLE = "table";
     private static final String WIZARD_PRIMARY_KEY = "primaryKey";
     private static final String WIZARD_TRANSFORMS = "transforms";
     private static final String WIZARD_PARENT_KEY = "parentKey";
     private static final String WIZARD_CHILDREN = "children";
+    private static final String WIZARD_FIELDS = "fields";
+    private static final String WIZARD_COLUMNS = "columns";
+    private static final String WIZARD_CONFIG = "config";
+    private static final String WIZARD_TARGET_FIELD = "targetField";
+    private static final java.util.regex.Pattern WORD_TOKEN_PATTERN = java.util.regex.Pattern.compile("[a-z0-9_]+");
+    private static final java.util.regex.Pattern ENGLISH_REFUSAL_PATTERN = java.util.regex.Pattern.compile(
+            "\\b(?:do\\s+not\\s+propose|don't\\s+propose|no\\s+proposal)\\b");
+    private static final java.util.regex.Pattern ENGLISH_QUESTION_PATTERN = java.util.regex.Pattern.compile(
+            "\\b(?:explain|describe|summarize|why|how\\s+(?:do|does|did|can|could|should|would|to)|what\\s+(?:is|are|does|do)|(?:can|could|would)\\s+you\\s+(?:explain|describe|show|tell|list|summarize)|should\\s+i|do\\s+i|does\\s+(?:it|this))\\b");
+    private static final List<String> CHINESE_EDIT_KEYWORDS = List.of(
+            "\u53ea\u4fdd\u7559", "\u4ec5\u4fdd\u7559", "\u4fdd\u7559", "\u8fc7\u6ee4", "\u7b5b\u9009",
+            "\u5220\u9664", "\u79fb\u9664", "\u6dfb\u52a0", "\u65b0\u589e", "\u4fee\u6539",
+            "\u8c03\u6574", "\u751f\u6210", "\u521b\u5efa", "\u6539\u6210", "\u6539\u4e3a",
+            "\u6539\u540d", "\u91cd\u547d\u540d", "\u6362\u6210", "\u66ff\u6362", "\u53bb\u6389",
+            "\u53d6\u6d88", "\u5d4c\u5957", "\u5173\u8054", "\u6620\u5c04", "\u914d\u7f6e",
+            "\u66f4\u65b0", "\u8bbe\u7f6e", "\u52a0\u4e0a", "\u5408\u5e76", "\u5c55\u5f00",
+            "\u805a\u5408", "\u5199\u5165", "\u540c\u6b65",
+            "\u4fee\u590d", "\u4fee\u6b63", "\u66f4\u6b63", "\u8865\u5168", "\u5efa\u6a21");
+    private static final List<String> CHINESE_REPAIR_KEYWORDS = List.of(
+            "\u4fee\u590d", "\u4fee\u6b63", "\u66f4\u6b63", "\u8865\u5168",
+            "\u91cd\u65b0\u751f\u6210", "\u6821\u9a8c\u9519\u8bef");
+    private static final java.util.Set<String> ENGLISH_EDIT_WORDS = java.util.Set.of(
+            "keep", "preserve", TRANSFORM_FILTER, "remove", "delete", "drop", "add", "change", "modify", "rename",
+            "create", "update", "nest", "embed", "replace", "configure", "generate",
+            "propose", "fix", "repair", "correct", "resolve");
+    private static final java.util.Set<String> ENGLISH_REPAIR_WORDS = java.util.Set.of(
+            "fix", "repair", "correct", "resolve", "retry");
+    private static final java.util.Set<String> NON_DISCRIMINATING_TABLE_NAMES = java.util.Set.of(
+            "pipeline", "pipelines", WIZARD_TABLE, "tables", WIZARD_SOURCE, "sources",
+            "destination", "destinations", "target", "targets", "draft", "drafts", "sync",
+            JSON_MODEL, "models", "view", "views", "schema", "schemas", WIZARD_CONFIG, "configuration",
+            "transform", WIZARD_TRANSFORMS, "field", WIZARD_FIELDS, "column", WIZARD_COLUMNS, "data",
+            "record", "records", "row", "rows", "output", "input",
+            "an", "the", "to", "of", "in", "on", "for", "with", "from", "by", "as", "at",
+            "into", "new", "my", "this", "that", "it", "me", "please", "one", "some", "all");
+    private static final List<String> CHINESE_REFUSAL_KEYWORDS = List.of(
+            "\u4e0d\u8981\u751f\u6210", "\u4e0d\u8981\u63d0\u6848");
+    private static final List<String> CHINESE_QUESTION_KEYWORDS = List.of(
+            "\u600e\u4e48", "\u5982\u4f55", "\u4e3a\u4ec0\u4e48", "\u662f\u5426",
+            "\u80fd\u5426", "\u4ec0\u4e48\u662f", "\u8bf4\u660e", "\u89e3\u91ca");
     private static final String REPLY_LANGUAGE_GUIDANCE =
             "Use the language of the latest user request for user-facing prose unless the user explicitly requests another reply language. "
             + "Preserve the exact spelling of table names, field names and DSL identifiers when referring to them in prose. ";
@@ -53,6 +107,8 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     private final Duration responseTimeout;
     private final ManagedAiProvider.Signer signer;
     private final int requestsPerMinute;
+    private final String managedReasoningEffort;
+    private final int managedMaxCompletionTokens;
     private long requestWindow = System.nanoTime();
     private int attemptsInWindow;
     private final java.util.concurrent.Semaphore managedConcurrency = new java.util.concurrent.Semaphore(4);
@@ -75,8 +131,17 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
 
     OpenAiCompatibleClient(Function<String, URI> requestUriFactory, Duration responseTimeout,
             ManagedAiProvider.Signer signer, int requestsPerMinute) {
+        this(requestUriFactory, responseTimeout, signer, requestsPerMinute,
+                ManagedAiProvider.DEFAULT_REASONING_EFFORT, ManagedAiProvider.DEFAULT_MAX_COMPLETION_TOKENS);
+    }
+
+    OpenAiCompatibleClient(Function<String, URI> requestUriFactory, Duration responseTimeout,
+            ManagedAiProvider.Signer signer, int requestsPerMinute,
+            String managedReasoningEffort, int managedMaxCompletionTokens) {
         this.signer = signer;
         this.requestsPerMinute = requestsPerMinute;
+        this.managedReasoningEffort = java.util.Objects.requireNonNull(managedReasoningEffort);
+        this.managedMaxCompletionTokens = managedMaxCompletionTokens;
         this.requestUriFactory = java.util.Objects.requireNonNull(requestUriFactory);
         this.responseTimeout = java.util.Objects.requireNonNull(responseTimeout);
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
@@ -106,8 +171,8 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         }
     }
     @Override public void check(AiProviderSettings settings) {
-        Map<String, Object> body = Map.of("model", settings.model(), MAX_TOKENS, 128,
-                "messages", List.of(Map.of("role", "user", "content", "Reply OK.")));
+        Map<String, Object> body = Map.of(JSON_MODEL, settings.model(), MAX_TOKENS, 128,
+                JSON_MESSAGES, List.of(Map.of("role", "user", JSON_CONTENT, "Reply OK.")));
         Map<String, Object> plain = checkProbe(settings, body);
         if (responses(settings)) {
             OpenAiResponsesProtocol.validateCompleted(plain);
@@ -115,10 +180,10 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             checkMessage(plain);
         }
         Map<String, Object> probe = new java.util.LinkedHashMap<>(body);
-        probe.put("messages", List.of(Map.of("role", "user", "content", "Call connection_check with ok set to true.")));
-        probe.put("tools", List.of(Map.of("type", "function", "function", Map.of("name", "connection_check",
-                "parameters", Map.of("type", JSON_OBJECT, "properties", Map.of("ok", Map.of("type", JSON_BOOLEAN)), "required", List.of("ok"))))));
-        probe.put("tool_choice", Map.of("type", "function", "function", Map.of("name", "connection_check")));
+        probe.put(JSON_MESSAGES, List.of(Map.of("role", "user", JSON_CONTENT, "Call connection_check with ok set to true.")));
+        probe.put("tools", List.of(Map.of(JSON_TYPE, JSON_FUNCTION, JSON_FUNCTION, Map.of("name", CONNECTION_CHECK,
+                "parameters", Map.of(JSON_TYPE, JSON_OBJECT, "properties", Map.of("ok", Map.of(JSON_TYPE, JSON_BOOLEAN)), "required", List.of("ok"))))));
+        probe.put("tool_choice", Map.of(JSON_TYPE, JSON_FUNCTION, JSON_FUNCTION, Map.of("name", CONNECTION_CHECK)));
         Map<String, Object> checked = checkProbe(settings, probe);
         List<?> calls;
         if (responses(settings)) {
@@ -132,7 +197,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         if (calls.size() != 1) throw AiProviderService.error(ControlError.AI_PROVIDER_REQUEST_REJECTED);
         Map<String, Object> call = object(calls.getFirst());
         Map<String, Object> function = responses(settings) ? call : object(call.get("function"));
-        if (!"connection_check".equals(function.get("name")) || !(function.get("arguments") instanceof String arguments)
+        if (!CONNECTION_CHECK.equals(function.get("name")) || !(function.get(JSON_ARGUMENTS) instanceof String arguments)
                 || !validCheckArguments(arguments)) {
             throw AiProviderService.error(ControlError.AI_PROVIDER_REQUEST_REJECTED);
         }
@@ -155,11 +220,11 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                 ? "incomplete".equals(response.get("status"))
                         && response.get("incomplete_details") instanceof Map<?, ?> details
                         && "max_output_tokens".equals(details.get("reason"))
-                : response.get("choices") instanceof List<?> choices && !choices.isEmpty()
+                : response.get(JSON_CHOICES) instanceof List<?> choices && !choices.isEmpty()
                         && choices.getFirst() instanceof Map<?, ?> choice && "length".equals(choice.get("finish_reason"));
     }
     private static Map<String, Object> checkMessage(Map<String, Object> response) {
-        if (!(response.get("choices") instanceof List<?> choices) || choices.isEmpty()) throw failed();
+        if (!(response.get(JSON_CHOICES) instanceof List<?> choices) || choices.isEmpty()) throw failed();
         return object(object(choices.getFirst()).get("message"));
     }
     private Map<String, Object> checkResponse(AiProviderSettings settings, Map<String, Object> body) {
@@ -223,30 +288,38 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             Map<String, Object> context, boolean proposalEnabled) {
         List<Map<String, String>> prompt = new ArrayList<>();
         String guidance = guidance(proposalEnabled, context);
-        prompt.add(Map.of("role", "system", "content", guidance + " Current context: " + JsonWriter.write(context)));
+        prompt.add(Map.of("role", "system", JSON_CONTENT, guidance + " Current context: " + JsonWriter.write(context)));
         prompt.addAll(messages);
         Map<String, Object> toolProperties = new java.util.LinkedHashMap<>();
-        toolProperties.put("explanation", Map.of(JSON_TYPE, JSON_STRING, "maxLength", 12000,
+        toolProperties.put(JSON_EXPLANATION, Map.of(JSON_TYPE, JSON_STRING, "maxLength", 12000,
                 JSON_DESCRIPTION, "Briefly explain the intended changes. " + REPLY_LANGUAGE_GUIDANCE
                         + "Write this property first so the user can read it while the configuration is generated."));
-        toolProperties.put("candidateWizard", wizardSchema());
-        Map<String, Object> tool = Map.of(JSON_TYPE, JSON_FUNCTION, JSON_FUNCTION, Map.of("name", "propose_pipeline",
+        toolProperties.put(CANDIDATE_WIZARD, wizardSchema());
+        Map<String, Object> tool = Map.of(JSON_TYPE, JSON_FUNCTION, JSON_FUNCTION, Map.of("name", PROPOSE_PIPELINE,
                 JSON_DESCRIPTION, "Propose a complete editable Builder wizard. Begin the arguments with explanation, then candidateWizard. For copied fields use a map rule with ruleType rename and value $<sourceField>; set passthroughUnlisted true to retain other fields.",
-                "parameters", schemaObject(toolProperties, List.of("explanation", "candidateWizard"))));
+                "parameters", schemaObject(toolProperties, List.of(JSON_EXPLANATION, CANDIDATE_WIZARD))));
         Map<String, Object> requestBody = new java.util.LinkedHashMap<>();
-        requestBody.put("model", settings.model());
-        requestBody.put("messages", prompt);
+        requestBody.put(JSON_MODEL, settings.model());
+        requestBody.put(JSON_MESSAGES, prompt);
         requestBody.put("stream", true);
         if (signer != null) {
-            requestBody.put("max_completion_tokens", 4096);
-            requestBody.put("reasoning_effort", "low");
+            requestBody.put("max_completion_tokens", managedMaxCompletionTokens);
+            requestBody.put("reasoning_effort", managedReasoningEffort);
             requestBody.put("stream_options", Map.of("include_usage", true));
         } else requestBody.put(MAX_TOKENS, 8192);
-        if (responses(settings)) requestBody.put("reasoning", Map.of("summary", "concise"));
+        if (responses(settings)) requestBody.put(JSON_REASONING, Map.of("summary", "concise"));
         if (proposalEnabled) {
             requestBody.put("tools", List.of(tool));
-            if (isConcreteEditRequest(messages) && !Boolean.TRUE.equals(context.get("inputSelectionPending"))) requestBody.put("tool_choice", Map.of(JSON_TYPE, JSON_FUNCTION,
-                    JSON_FUNCTION, Map.of("name", "propose_pipeline")));
+            boolean validationRepair = context.containsKey("lastValidationDiagnostics")
+                    && isValidationRepairRequest(messages);
+            if (isConcreteEditRequest(messages)
+                    && (!Boolean.TRUE.equals(context.get("inputSelectionPending"))
+                            || context.containsKey("workingWizard")
+                            || validationRepair
+                            || mentionsExplicitSourceTable(messages, context))) {
+                requestBody.put("tool_choice", Map.of(JSON_TYPE, JSON_FUNCTION,
+                        JSON_FUNCTION, Map.of("name", PROPOSE_PIPELINE)));
+            }
         }
         return Map.copyOf(requestBody);
     }
@@ -282,11 +355,13 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                 }
                 case DELTA -> {
                     RedactedText current = summaries.get(part.id());
+                    if (current == null) return;
                     activate(current);
                     current.accept(part.text());
                 }
                 case END -> {
                     RedactedText current = summaries.remove(part.id());
+                    if (current == null) return;
                     current.sealBoundary();
                     if (active == current) active = null;
                     output.reasoning(part);
@@ -337,9 +412,10 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             return guidance + "When the input table is not selected, use the available Source schema inventory to recommend an input table and related tables. "
                     + "If the desired output entity or relationships are ambiguous, list the plausible input tables and ask the user to choose before proposing. Never pick the first table by default. "
                     + "For a concrete request to create or change the pipeline, return a proposal by calling propose_pipeline. "
-                    + "Copy the complete currentWizard and change only the requested fields. Preserve existing IDs, root source, table, keys, relations, transforms, and an unfinished destination unless the user asks to change them. "
+                    + "Copy the complete currentWizard (or workingWizard when present in context, which represents the latest unapplied proposal from this conversation) and change only the requested fields. Preserve existing IDs, root source, table, keys, relations, transforms, and an unfinished destination unless the user asks to change them. "
+                    + "When lastValidationDiagnostics is present in context and the user asks to fix or revise the previous proposal, call propose_pipeline directly to fix each reported validation error in workingWizard (or candidateWizard); if the user starts an unrelated request or still needs to choose a root table, follow the latest user request instead. "
                     + "candidateWizard must use the complete Builder view shape: root, relations, transforms, destinationSourceId, destinationTable, and destinationWriteMode. "
-                    + "Each relation is a nested Builder relation node with id, source, table, type (flatten, sub_array, sub_doc, or existing sub_rollup), primaryKey (the canonical child row key fields; required on every relation, non-empty for new sub_array and sub_doc relations, and may be an empty array for flatten; preserve existing relations' type, primaryKey, and arrayKey untouched unless editing that relation), conditions (one childKey/parentKey pair per join key), transforms, and children. Do not set legacy arrayKey for new relations. "
+                    + "Each relation is a nested Builder relation node with id (globally unique non-blank ID distinct from root and all other relations, with no '.' characters), source, table, type (flatten, sub_array, sub_doc, or existing sub_rollup), targetField (required non-blank output field name for sub_array and sub_doc; omit or leave empty for flatten and sub_rollup; never use DSL path), primaryKey (the canonical child row key fields; required on every relation, non-empty for new sub_array and sub_doc relations, and may be an empty array for flatten; preserve existing relations' type, primaryKey, and arrayKey untouched unless editing that relation), conditions (one childKey/parentKey pair per join key), transforms, and children. Do not set legacy arrayKey for new relations. "
                     + "Use type sub_array for one-to-many relationships; put the complete composite relationship in conditions, pairing every child field with its parent field. Put further related tables in children under their actual parent relation. "
                     + "For a map transform, config.map.fields is an array of {id, outputField, ruleType, value}; use ruleType rename and value $<sourceField> to copy a source field, and set passthroughUnlisted to true to keep every other field. "
                     + "Preserve config.map.softDelete exactly when present, including when fields is empty, unless the user asks to change or remove it. Use no leading or trailing whitespace for a new marker name. Remove the property to clear the soft-delete marker. "
@@ -361,11 +437,143 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
 
     private static boolean isConcreteEditRequest(List<Map<String, String>> messages) {
         if (messages.isEmpty()) return false;
-        String request = messages.getLast().getOrDefault("content", "").toLowerCase(java.util.Locale.ROOT);
-        boolean chineseEdit = request.matches("(?s).*(\\x{53ea}\\x{4fdd}\\x{7559}|\\x{4ec5}\\x{4fdd}\\x{7559}|\\x{4fdd}\\x{7559}|\\x{8fc7}\\x{6ee4}|\\x{7b5b}\\x{9009}|\\x{5220}\\x{9664}|\\x{79fb}\\x{9664}|\\x{6dfb}\\x{52a0}|\\x{65b0}\\x{589e}|\\x{4fee}\\x{6539}|\\x{8c03}\\x{6574}|\\x{751f}\\x{6210}|\\x{521b}\\x{5efa}).*?");
-        boolean englishEdit = request.matches("(?s).*(keep|preserve|filter|remove|delete|add|change|modify|rename|create).*?");
-        boolean question = request.matches("(?s).*(\\x{600e}\\x{4e48}|\\x{5982}\\x{4f55}|\\x{4e3a}\\x{4ec0}\\x{4e48}|\\x{662f}\\x{5426}|\\x{80fd}\\x{5426}|\\x{4ec0}\\x{4e48}\\x{662f}|\\x{8bf4}\\x{660e}|\\x{89e3}\\x{91ca}|explain\\b|describe\\b|summarize\\b|how\\s+(do|can|to)|why\\b|what\\s+(is|does)|should\\s+i\\b|do\\s+i\\b).*?");
-        return (chineseEdit || englishEdit) && !question;
+        String request = messages.getLast().getOrDefault(JSON_CONTENT, "").toLowerCase(java.util.Locale.ROOT);
+        boolean edit = containsAny(request, CHINESE_EDIT_KEYWORDS) || containsWord(request, ENGLISH_EDIT_WORDS);
+        return edit && !isQuestionOrRefusal(request);
+    }
+
+    private static boolean isValidationRepairRequest(List<Map<String, String>> messages) {
+        if (messages.isEmpty()) return false;
+        String request = messages.getLast().getOrDefault(JSON_CONTENT, "").toLowerCase(java.util.Locale.ROOT);
+        boolean repair = containsAny(request, CHINESE_REPAIR_KEYWORDS) || containsWord(request, ENGLISH_REPAIR_WORDS);
+        return repair && !isQuestionOrRefusal(request);
+    }
+
+    private static boolean isQuestionOrRefusal(String request) {
+        boolean refusal = containsAny(request, CHINESE_REFUSAL_KEYWORDS)
+                || ENGLISH_REFUSAL_PATTERN.matcher(request).find();
+        boolean question = containsAny(request, CHINESE_QUESTION_KEYWORDS)
+                || ENGLISH_QUESTION_PATTERN.matcher(request).find();
+        return question || refusal;
+    }
+
+    private static boolean containsAny(String text, List<String> terms) {
+        for (String term : terms) {
+            if (text.contains(term)) return true;
+        }
+        return false;
+    }
+
+    private static boolean containsWord(String text, java.util.Set<String> words) {
+        var matcher = WORD_TOKEN_PATTERN.matcher(text);
+        while (matcher.find()) {
+            if (words.contains(matcher.group())) return true;
+        }
+        return false;
+    }
+
+    private record MatchedTable(String tableName, boolean qualified) { }
+
+    private static boolean mentionsExplicitSourceTable(List<Map<String, String>> messages, Map<String, Object> context) {
+        if (messages.isEmpty() || !(context.get("sources") instanceof List<?> sources)) return false;
+        String request = messages.getLast().getOrDefault(JSON_CONTENT, "").toLowerCase(java.util.Locale.ROOT);
+        if (request.isBlank()) return false;
+        Map<String, Integer> tableSourceCounts = countTableSources(sources);
+        List<MatchedTable> matches = new ArrayList<>();
+        for (Object rawSource : sources) {
+            collectMatchedTables(rawSource, request, matches);
+        }
+        if (matches.isEmpty()) return false;
+        java.util.Set<String> matchedTables = new java.util.LinkedHashSet<>();
+        java.util.Set<String> qualifiedTables = new java.util.HashSet<>();
+        for (MatchedTable match : matches) {
+            matchedTables.add(match.tableName());
+            if (match.qualified()) qualifiedTables.add(match.tableName());
+        }
+        for (String tableName : matchedTables) {
+            if (!qualifiedTables.contains(tableName) && tableSourceCounts.getOrDefault(tableName, 0) > 1) return false;
+        }
+        return matchedTables.size() <= 1 || !offersAlternativeTables(request, matchedTables);
+    }
+
+    private static Map<String, Integer> countTableSources(List<?> sources) {
+        Map<String, Integer> counts = new java.util.LinkedHashMap<>();
+        for (Object rawSource : sources) {
+            if (!(rawSource instanceof Map<?, ?> source) || !(source.get("tables") instanceof List<?> tables)) continue;
+            java.util.Set<String> seenInSource = new java.util.HashSet<>();
+            for (Object rawTable : tables) {
+                if (rawTable instanceof Map<?, ?> table && table.get("name") instanceof String name && !name.isBlank()) {
+                    String lower = name.toLowerCase(java.util.Locale.ROOT);
+                    if (seenInSource.add(lower)) counts.merge(lower, 1, Integer::sum);
+                }
+            }
+        }
+        return counts;
+    }
+
+    private static void collectMatchedTables(Object rawSource, String request, List<MatchedTable> matches) {
+        if (!(rawSource instanceof Map<?, ?> source) || !(source.get("tables") instanceof List<?> tables)) return;
+        String sourceId = source.get("sourceId") instanceof String id ? id.toLowerCase(java.util.Locale.ROOT) : "";
+        for (Object rawTable : tables) {
+            if (rawTable instanceof Map<?, ?> table && table.get("name") instanceof String name && !name.isBlank()) {
+                String lower = name.toLowerCase(java.util.Locale.ROOT);
+                if (matchesTableReference(request, sourceId, lower)) {
+                    boolean qualified = !sourceId.isBlank() && containsIdentifier(request, sourceId + "." + lower);
+                    matches.add(new MatchedTable(lower, qualified));
+                }
+            }
+        }
+    }
+
+    private static boolean offersAlternativeTables(String request, java.util.Set<String> matchedTables) {
+        List<String> names = List.copyOf(matchedTables);
+        for (int i = 0; i < names.size(); i++) {
+            for (int j = i + 1; j < names.size(); j++) {
+                if (hasAlternativeBetween(request, names.get(i), names.get(j))
+                        || hasAlternativeBetween(request, names.get(j), names.get(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasAlternativeBetween(String request, String first, String second) {
+        String connector = "(?:\\s+or\\s+|\\s*(?:\\x{6216}\\x{8005}|\\x{8fd8}\\x{662f}|\\x{6216})\\s*)";
+        String regex = "(?<![a-z0-9_])[\"'`]?" + java.util.regex.Pattern.quote(first) + "[\"'`]?"
+                + connector + "[\"'`]?" + java.util.regex.Pattern.quote(second) + "[\"'`]?(?![a-z0-9_])";
+        return java.util.regex.Pattern.compile(regex).matcher(request).find();
+    }
+
+    private static boolean matchesTableReference(String request, String sourceId, String lowerTable) {
+        if (!containsIdentifier(request, lowerTable)) return false;
+        if (!isAmbiguousTableName(lowerTable)) return true;
+        return hasExplicitTableQualifier(request, sourceId, lowerTable);
+    }
+
+    private static boolean isAmbiguousTableName(String lowerName) {
+        return lowerName.length() <= 1
+                || ENGLISH_EDIT_WORDS.contains(lowerName)
+                || NON_DISCRIMINATING_TABLE_NAMES.contains(lowerName);
+    }
+
+    private static boolean hasExplicitTableQualifier(String request, String sourceId, String lowerTable) {
+        if (!sourceId.isBlank() && containsIdentifier(request, sourceId + "." + lowerTable)) return true;
+        if (request.contains("`" + lowerTable + "`")
+                || request.contains("\"" + lowerTable + "\"")
+                || request.contains("'" + lowerTable + "'")) {
+            return true;
+        }
+        String quoted = java.util.regex.Pattern.quote(lowerTable);
+        return java.util.regex.Pattern.compile(
+                "(?:\\btables?\\s*:?\\s*|\\x{8868}\\s*)" + quoted + "(?![a-z0-9_])").matcher(request).find()
+                || java.util.regex.Pattern.compile(
+                        "(?<![a-z0-9_])" + quoted + "(?:\\s+tables?\\b|\\s*\\x{8868})").matcher(request).find();
+    }
+
+    private static boolean containsIdentifier(String request, String identifier) {
+        String pattern = "(?<![a-z0-9_])" + java.util.regex.Pattern.quote(identifier) + "(?![a-z0-9_])";
+        return java.util.regex.Pattern.compile(pattern).matcher(request).find();
     }
 
     private static final String JS_TRANSFORM_GUIDANCE =
@@ -389,10 +597,10 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                 "value", Map.of(JSON_TYPE, JSON_STRING, JSON_DESCRIPTION, "Use $<sourceField> for rename, =<expression> for compute, JSON text for literal, or an empty string for delete.")),
                 List.of("id", "outputField", "ruleType", "value"));
         Map<String, Object> mapConfig = schemaObject(Map.of(
-                "fields", schemaArray(mapRule),
+                WIZARD_FIELDS, schemaArray(mapRule),
                 "softDelete", Map.of(JSON_TYPE, JSON_STRING, JSON_DESCRIPTION, "Optional soft-delete marker column."),
                 "passthroughUnlisted", Map.of(JSON_TYPE, JSON_BOOLEAN, JSON_DESCRIPTION, "Set true to preserve source fields without an explicit mapping rule.")),
-                List.of("fields", "passthroughUnlisted"));
+                List.of(WIZARD_FIELDS, "passthroughUnlisted"));
         Map<String, Object> unionConfig = schemaObject(Map.of(
                 "from", schemaArray(Map.of(JSON_TYPE, JSON_STRING,
                         JSON_DESCRIPTION, "An additional sourceId.table reference from the supplied schema inventory."))),
@@ -400,24 +608,25 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         Map<String, Object> transform = schemaObject(Map.of(
                 "id", string,
                 "name", string,
-                "type", Map.of(JSON_TYPE, JSON_STRING, "enum", List.of("filter", "map", "unwind", "js", "union", "aggregate")),
-                "enabled", Map.of("type", JSON_BOOLEAN),
-                "config", schemaObject(Map.of(
+                "type", Map.of(JSON_TYPE, JSON_STRING, "enum", List.of(TRANSFORM_FILTER, "map", "unwind", "js", "union", "aggregate")),
+                "enabled", Map.of(JSON_TYPE, JSON_BOOLEAN),
+                WIZARD_CONFIG, schemaObject(Map.of(
                         "map", mapConfig,
-                        "filter", schemaObject(Map.of("expr", string), List.of("expr")),
+                        TRANSFORM_FILTER, schemaObject(Map.of("expr", string), List.of("expr")),
                         "unwind", Map.of(JSON_TYPE, JSON_OBJECT),
-                        "js", schemaObject(Map.of("script", Map.of(JSON_TYPE, JSON_STRING, JSON_DESCRIPTION, JS_TRANSFORM_GUIDANCE)), List.of("script")),
+                        "js", schemaObject(Map.of("script", Map.of(JSON_TYPE, JSON_STRING,
+                                JSON_DESCRIPTION, "JavaScript declaring function process(record, ctx); update fields on record.after (e.g. new Date().toISOString()); follow the JS rules in system instructions.")), List.of("script")),
                         "union", unionConfig,
                         "aggregate", Map.of(JSON_TYPE, JSON_OBJECT)), List.of())),
-                List.of("id", "name", "type", "enabled", "config"));
+                List.of("id", "name", "type", "enabled", WIZARD_CONFIG));
         Map<String, Object> root = schemaObject(Map.of(
                 WIZARD_SOURCE, string,
                 WIZARD_TABLE, string,
                 "keys", schemaArray(string),
                 WIZARD_PRIMARY_KEY, string,
                 "rowCount", string,
-                "columns", schemaArray(Map.of(JSON_TYPE, JSON_OBJECT)),
-                WIZARD_TRANSFORMS, schemaArray(transform)), List.of(WIZARD_SOURCE, WIZARD_TABLE, "keys", "columns", WIZARD_TRANSFORMS));
+                WIZARD_COLUMNS, schemaArray(Map.of(JSON_TYPE, JSON_OBJECT)),
+                WIZARD_TRANSFORMS, schemaArray(transform)), List.of(WIZARD_SOURCE, WIZARD_TABLE, "keys", WIZARD_COLUMNS, WIZARD_TRANSFORMS));
         Map<String, Object> condition = schemaObject(Map.of(
                 "childKey", Map.of(JSON_TYPE, JSON_STRING, JSON_DESCRIPTION, "Field on this related table."),
                 WIZARD_PARENT_KEY, Map.of(JSON_TYPE, JSON_STRING, JSON_DESCRIPTION, "Matching field on the parent table."),
@@ -431,7 +640,9 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         wizardProperties.put(WIZARD_TRANSFORMS, schemaArray(transform));
         wizardProperties.put("destinationSourceId", string);
         wizardProperties.put("destinationTable", string);
-        wizardProperties.put("destinationWriteMode", string);
+        wizardProperties.put("destinationWriteMode", Map.of(JSON_TYPE, JSON_STRING,
+                "enum", List.of("upsert", "append"),
+                JSON_DESCRIPTION, "Target write mode: upsert or append."));
         wizardProperties.put("destinationMatchFields", schemaArray(string,
                 "Optional ordered target match fields for upsert mode. Omit to preserve the existing selection; set an empty array only to clear default match_fields (also set destinationMatchFieldsByTable to an empty object to clear per-table overrides and fully restore inferred defaults); otherwise name ordered top-level non-container scalar output fields (proven unique keys split key changes into delete+upsert; non-unique fields upsert by after)."));
         wizardProperties.put("destinationMatchFieldsByTable", Map.of(
@@ -451,7 +662,8 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     private static Map<String, Object> relationSchema(Map<String, Object> string,
             Map<String, Object> conditionArray, Map<String, Object> transformArray, int depth) {
         Map<String, Object> properties = new java.util.LinkedHashMap<>();
-        properties.put("id", string);
+        properties.put("id", Map.of(JSON_TYPE, JSON_STRING,
+                JSON_DESCRIPTION, "Globally unique non-blank relation ID distinct from root and all other relations; no '.' characters."));
         properties.put(WIZARD_SOURCE, string);
         properties.put(WIZARD_TABLE, string);
         properties.put("type", Map.of(JSON_TYPE, JSON_STRING, "enum", List.of("flatten", "sub_array", "sub_doc", "sub_rollup"),
@@ -460,18 +672,22 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
                 "Canonical child row key fields (compiles to embed[].key). Required on every relation; provide the child table's key fields for new sub_array and sub_doc relations, or an empty array for flatten. Preserve existing relations' primaryKey (including [] on flatten, sub_rollup, or legacy arrayKey-only relations) unless editing that relation."));
         properties.put("arrayKey", schemaArray(string,
                 "Deprecated legacy array identity fields. Omit for new relations and use primaryKey instead; preserve existing arrayKey on unchanged relations, or set an empty array to clear it when primaryKey is set."));
-        properties.put("targetField", string);
-        properties.put("key", string);
-        properties.put(WIZARD_PARENT_KEY, string);
+        properties.put(WIZARD_TARGET_FIELD, Map.of(JSON_TYPE, JSON_STRING,
+                JSON_DESCRIPTION, "Required: output field name for sub_array/sub_doc; '' for flatten/sub_rollup; never DSL path."));
+        properties.put("key", Map.of(JSON_TYPE, JSON_STRING,
+                JSON_DESCRIPTION, "Deprecated legacy single-key fallback; populate conditions with {childKey, parentKey} pairs instead."));
+        properties.put(WIZARD_PARENT_KEY, Map.of(JSON_TYPE, JSON_STRING,
+                JSON_DESCRIPTION, "Deprecated legacy parent-key fallback; populate conditions with {childKey, parentKey} pairs instead."));
         properties.put("conditions", conditionArray);
         properties.put(WIZARD_TRANSFORMS, transformArray);
-        if (depth >= 2) {
-            properties.put(WIZARD_CHILDREN, schemaArray(Map.of(JSON_TYPE, JSON_OBJECT)));
+        if (depth >= 1) {
+            properties.put(WIZARD_CHILDREN, schemaArray(Map.of(JSON_TYPE, JSON_OBJECT,
+                    JSON_DESCRIPTION, "Further nested relations using the same relation shape.")));
         } else {
             properties.put(WIZARD_CHILDREN, schemaArray(relationSchema(string, conditionArray, transformArray, depth + 1)));
         }
-        return schemaObject(properties, List.of(WIZARD_SOURCE, WIZARD_TABLE, "type", WIZARD_PRIMARY_KEY,
-                "conditions", WIZARD_TRANSFORMS, WIZARD_CHILDREN));
+        return schemaObject(properties, List.of("id", WIZARD_SOURCE, WIZARD_TABLE, "type", WIZARD_TARGET_FIELD,
+                WIZARD_PRIMARY_KEY, "conditions", WIZARD_TRANSFORMS, WIZARD_CHILDREN));
     }
 
     private static Map<String, Object> schemaObject(Map<String, Object> properties, List<String> required) {
@@ -604,7 +820,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     }
 
     private Optional<Map<String, Object>> readNonStreaming(AiProviderSettings settings, Map<String, Object> body,
-            Consumer<String> text, boolean proposalEnabled) {
+            AiProviderClient.Output output, boolean proposalEnabled) {
         Map<String, Object> fallback = new java.util.LinkedHashMap<>(body);
         fallback.put("stream", false);
         long deadline = System.nanoTime() + responseTimeout.toNanos();
@@ -612,56 +828,76 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             var response = send(settings, fallback);
             try (var input = response.body(); var bounded = new ResponseDeadline(input, deadline)) {
                 requireSuccessfulResponse(response.statusCode(), false);
-                byte[] bytes = input.readNBytes(MAX_BYTES + 1);
-                if (System.nanoTime() >= deadline) throw failed();
-                if (bytes.length > MAX_BYTES) throw failed();
+                byte[] bytes = input.readNBytes(MAX_STREAM_BYTES + 1);
+                if (System.nanoTime() >= deadline || bytes.length > MAX_STREAM_BYTES) throw failed();
                 Map<String, Object> envelope = object(JsonReader.parse(new String(bytes, StandardCharsets.UTF_8)));
-                if (!(envelope.get("choices") instanceof List<?> choices) || choices.isEmpty()) throw invalid();
-                Map<String, Object> message = object(object(choices.getFirst()).get("message"));
-                boolean hasText = message.get("content") instanceof String content && !content.isEmpty();
-                if (hasText) text.accept((String) message.get("content"));
-                if (!(message.get(TOOL_CALLS) instanceof List<?> calls) || calls.isEmpty()) {
-                    if (!hasText) throw invalid();
-                    return Optional.empty();
-                }
-                if (!proposalEnabled || calls.size() != 1) throw invalid();
-                Map<String, Object> function = object(object(calls.getFirst()).get(JSON_FUNCTION));
-                if (!"propose_pipeline".equals(function.get("name"))
-                        || !(function.get("arguments") instanceof String arguments)) throw invalid();
-                if (object(JsonReader.parse(arguments)).get("explanation") instanceof String explanation && !explanation.isEmpty()) {
-                    if (hasText) text.accept("\n\n");
-                    text.accept(explanation);
-                }
-                return Optional.of(candidate(arguments));
+                return parseNonStreamingEnvelope(envelope, output, proposalEnabled);
             }
         } catch (java.io.IOException | InterruptedException error) {
             if (error instanceof InterruptedException) Thread.currentThread().interrupt();
             throw failed();
         } catch (IllegalArgumentException | ClassCastException error) { throw invalid(); }
     }
-    private static Optional<Map<String, Object>> readEvents(InputStream input, Consumer<String> text,
+
+    private static Optional<Map<String, Object>> parseNonStreamingEnvelope(Map<String, Object> envelope,
+            AiProviderClient.Output output, boolean proposalEnabled) {
+        if (!(envelope.get(JSON_CHOICES) instanceof List<?> choices) || choices.isEmpty()) throw invalid();
+        Map<String, Object> message = object(object(choices.getFirst()).get("message"));
+        String reasoning = reasoningDelta(message);
+        if (reasoning != null) {
+            output.reasoning(new AiProviderClient.Reasoning(StreamState.REASONING_ID, AiProviderClient.Reasoning.Phase.START, ""));
+            emitReasoningChunks(output, StreamState.REASONING_ID, reasoning);
+            output.reasoning(new AiProviderClient.Reasoning(StreamState.REASONING_ID, AiProviderClient.Reasoning.Phase.END, ""));
+        }
+        boolean hasText = message.get(JSON_CONTENT) instanceof String content && !content.isEmpty();
+        if (hasText) output.accept((String) message.get(JSON_CONTENT));
+        if (!(message.get(TOOL_CALLS) instanceof List<?> calls) || calls.isEmpty()) {
+            if (!hasText) throw invalid();
+            return Optional.empty();
+        }
+        if (!proposalEnabled || calls.size() != 1) throw invalid();
+        return extractNonStreamingProposal(calls.getFirst(), output, hasText);
+    }
+
+    private static Optional<Map<String, Object>> extractNonStreamingProposal(Object rawCall, Consumer<String> text,
+            boolean hasText) {
+        Map<String, Object> function = object(object(rawCall).get(JSON_FUNCTION));
+        if (!PROPOSE_PIPELINE.equals(function.get("name"))
+                || !(function.get(JSON_ARGUMENTS) instanceof String arguments)) throw invalid();
+        if (object(JsonReader.parse(arguments)).get(JSON_EXPLANATION) instanceof String explanation && !explanation.isEmpty()) {
+            if (hasText) text.accept("\n\n");
+            text.accept(explanation);
+        }
+        return Optional.of(candidate(arguments));
+    }
+    private static Optional<Map<String, Object>> readEvents(InputStream input, AiProviderClient.Output output,
             boolean proposalEnabled, TokenUsage usage) throws java.io.IOException {
         BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
         StreamState state = new StreamState();
         BoundedLine line;
-        while ((line = boundedLine(reader, MAX_BYTES - state.bytes)) != null) {
+        while ((line = boundedLine(reader, MAX_STREAM_BYTES - state.bytes)) != null) {
             state.bytes += line.bytes();
-            if (state.bytes > MAX_BYTES || Thread.currentThread().isInterrupted()) {
+            if (state.bytes > MAX_STREAM_BYTES || Thread.currentThread().isInterrupted()) {
                 LOG.log(System.Logger.Level.WARNING, "AI provider stream exceeded its limit or was interrupted");
                 throw failed();
             }
-            if (!line.value().startsWith("data:")) continue;
-            String data = line.value().substring(5).strip();
-            if ("[DONE]".equals(data)) {
-                state.done = true;
-                break;
+            if (line.value().startsWith("data:")) {
+                String data = line.value().substring(5).strip();
+                if ("[DONE]".equals(data)) {
+                    state.done = true;
+                    break;
+                }
+                readChunk(data, state, output, usage);
             }
-            readChunk(data, state, text, usage);
         }
+        closeReasoning(state, output);
         return streamCandidate(state, proposalEnabled, usage != null);
     }
 
     private static Optional<Map<String, Object>> streamCandidate(StreamState state, boolean proposalEnabled, boolean managed) {
+        if ("length".equals(state.finish)) {
+            throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
+        }
         if (!state.done) throw invalid();
         if (!state.toolCallStarted) {
             if (managed && !completedFinish(state.finish)) throw invalid();
@@ -669,21 +905,21 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         }
         if (!proposalEnabled
                 || (state.finish != null && !completedFinish(state.finish))
-                || !"propose_pipeline".equals(state.function)) throw invalid();
+                || !PROPOSE_PIPELINE.equals(state.function)) throw invalid();
         return Optional.of(candidate(state.arguments.toString()));
     }
 
     private static boolean completedFinish(String reason) {
         return "stop".equals(reason) || TOOL_CALLS.equals(reason);
     }
-    private static void readChunk(String data, StreamState state, Consumer<String> text, TokenUsage usage) {
+    private static void readChunk(String data, StreamState state, AiProviderClient.Output output, TokenUsage usage) {
         Map<String, Object> chunk = object(JsonReader.parse(data));
-        if (chunk.containsKey("error")) rejectStreamError(chunk.get("error"));
+        if (chunk.containsKey(JSON_ERROR)) rejectStreamError(chunk.get(JSON_ERROR));
         if (usage != null && chunk.get("usage") instanceof Map<?, ?> counts) {
             usage.input = tokenCount(counts.get("prompt_tokens"));
             usage.output = tokenCount(counts.get("completion_tokens"));
         }
-        Object rawChoices = chunk.get("choices");
+        Object rawChoices = chunk.get(JSON_CHOICES);
         if (!(rawChoices instanceof List<?> choices)) {
             if (chunk.containsKey("usage")) return;
             throw invalid();
@@ -692,11 +928,44 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         Map<String, Object> choice = object(choices.getFirst());
         if (choice.get("finish_reason") instanceof String reason) state.finish = reason;
         Map<String, Object> delta = object(choice.getOrDefault("delta", Map.of()));
-        if (delta.get("content") instanceof String content && !content.isEmpty())
-            emitText(state, text, content, TextChannel.CONTENT);
-        if (delta.get(TOOL_CALLS) instanceof List<?> calls) {
-            for (Object raw : calls) appendToolCall(raw, state, text);
+        String reasoningDelta = reasoningDelta(delta);
+        if (reasoningDelta != null) emitReasoning(state, output, reasoningDelta);
+        if (delta.get(JSON_CONTENT) instanceof String content && !content.isEmpty()) {
+            closeReasoning(state, output);
+            emitText(state, output, content, TextChannel.CONTENT);
         }
+        if (delta.get(TOOL_CALLS) instanceof List<?> calls) {
+            closeReasoning(state, output);
+            for (Object raw : calls) appendToolCall(raw, state, output);
+        }
+    }
+
+    private static String reasoningDelta(Map<String, Object> delta) {
+        if (delta.get("reasoning_content") instanceof String content && !content.isEmpty()) return content;
+        if (delta.get(JSON_REASONING) instanceof String fallback && !fallback.isEmpty()) return fallback;
+        return null;
+    }
+
+    private static void emitReasoning(StreamState state, AiProviderClient.Output output, String delta) {
+        if (!state.reasoningOpen) {
+            state.reasoningOpen = true;
+            output.reasoning(new AiProviderClient.Reasoning(StreamState.REASONING_ID, AiProviderClient.Reasoning.Phase.START, ""));
+        }
+        emitReasoningChunks(output, StreamState.REASONING_ID, delta);
+    }
+
+    private static void emitReasoningChunks(AiProviderClient.Output output, String id, String delta) {
+        for (int offset = 0; offset < delta.length(); offset += MAX_REASONING_DELTA_CHARS) {
+            int end = Math.min(delta.length(), offset + MAX_REASONING_DELTA_CHARS);
+            output.reasoning(new AiProviderClient.Reasoning(id, AiProviderClient.Reasoning.Phase.DELTA,
+                    delta.substring(offset, end)));
+        }
+    }
+
+    private static void closeReasoning(StreamState state, AiProviderClient.Output output) {
+        if (!state.reasoningOpen) return;
+        state.reasoningOpen = false;
+        output.reasoning(new AiProviderClient.Reasoning(StreamState.REASONING_ID, AiProviderClient.Reasoning.Phase.END, ""));
     }
     private static void rejectStreamError(Object error) {
         LOG.log(System.Logger.Level.WARNING, "AI provider stream error payload received");
@@ -719,7 +988,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         }
         Map<String, Object> function = object(call.getOrDefault(JSON_FUNCTION, Map.of()));
         if (function.get("name") instanceof String name) state.function = name;
-        if (function.get("arguments") instanceof String arguments) {
+        if (function.get(JSON_ARGUMENTS) instanceof String arguments) {
             state.arguments.append(arguments);
             state.explanation.accept(arguments, delta -> emitText(state, text, delta, TextChannel.TOOL));
         }
@@ -731,7 +1000,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
     }
     private static Map<String, Object> candidate(String arguments) {
         Object parsed = JsonReader.parse(arguments);
-        if (!(parsed instanceof Map<?, ?> map) || !(map.get("candidateWizard") instanceof Map<?, ?> result)) throw invalid();
+        if (!(parsed instanceof Map<?, ?> map) || !(map.get(CANDIDATE_WIZARD) instanceof Map<?, ?> result)) throw invalid();
         return object(result);
     }
     private static void requireSuccessfulResponse(int status, boolean signed) {
@@ -743,6 +1012,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         if (status < 200 || status >= 300) throw failed();
     }
     private static final class StreamState {
+        private static final String REASONING_ID = "reasoning-0";
         private final StringBuilder arguments = new StringBuilder();
         private final ToolExplanationStream explanation = new ToolExplanationStream();
         private TextChannel textChannel;
@@ -751,6 +1021,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         private int bytes;
         private boolean done;
         private boolean toolCallStarted;
+        private boolean reasoningOpen;
     }
     private static final class TokenUsage {
         private long input = -1;
@@ -848,13 +1119,13 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             throws java.io.IOException, InterruptedException {
         var response = http.send(request(settings, body), HttpResponse.BodyHandlers.ofInputStream());
         if (signer != null) return response;
-        boolean negotiable = responses(settings) ? body.containsKey("reasoning") : body.containsKey(MAX_TOKENS);
+        boolean negotiable = responses(settings) ? body.containsKey(JSON_REASONING) : body.containsKey(MAX_TOKENS);
         if (response.statusCode() != 400 || !negotiable) return response;
         String rejected = rejectedParameter(response);
         Map<String, Object> compatible = new java.util.LinkedHashMap<>(body);
-        if (responses(settings) && body.containsKey("reasoning")
-                && ("reasoning".equals(rejected) || "reasoning.summary".equals(rejected))) {
-            compatible.remove("reasoning");
+        if (responses(settings) && body.containsKey(JSON_REASONING)
+                && (JSON_REASONING.equals(rejected) || "reasoning.summary".equals(rejected))) {
+            compatible.remove(JSON_REASONING);
         } else if (!responses(settings) && body.containsKey(MAX_TOKENS) && MAX_TOKENS.equals(rejected)) {
             compatible.put("max_completion_tokens", compatible.remove(MAX_TOKENS));
         } else return response;
@@ -870,7 +1141,7 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
             Object parsed;
             try { parsed = JsonReader.parse(new String(bytes, StandardCharsets.UTF_8)); }
             catch (IllegalArgumentException malformed) { return null; }
-            if (!(parsed instanceof Map<?, ?> envelope) || !(envelope.get("error") instanceof Map<?, ?> error)
+            if (!(parsed instanceof Map<?, ?> envelope) || !(envelope.get(JSON_ERROR) instanceof Map<?, ?> error)
                     || !(error.get("param") instanceof String parameter)) return null;
             if ("unsupported_parameter".equals(error.get("code"))
                     || "unsupported_value".equals(error.get("code")) && "reasoning.summary".equals(parameter)) return parameter;
@@ -893,21 +1164,29 @@ public final class OpenAiCompatibleClient implements AiProviderClient {
         BufferedReader reader = new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8));
         int bytes = 0;
         BoundedLine line;
-        while ((line = boundedLine(reader, MAX_BYTES - bytes)) != null) {
+        while ((line = boundedLine(reader, MAX_STREAM_BYTES - bytes)) != null) {
             bytes += line.bytes();
             if (Thread.currentThread().isInterrupted()) throw failed();
-            if (!line.value().startsWith("data:")) continue;
-            String data = line.value().substring(5).strip();
-            if ("[DONE]".equals(data)) break;
-            Map<String, Object> event = object(JsonReader.parse(data));
-            Object code = event.get("code");
-            if ("response.failed".equals(event.get("type")) && event.get("response") instanceof Map<?, ?> response
-                    && response.get("error") instanceof Map<?, ?> error) code = error.get("code");
-            if (("error".equals(event.get("type")) || "response.failed".equals(event.get("type")))
-                    && ("server_error".equals(code) || "upstream_error".equals(code))) throw new RetryableStreamException();
-            if (stream.accept(event)) return stream.result();
+            if (line.value().startsWith("data:")) {
+                String data = line.value().substring(5).strip();
+                if ("[DONE]".equals(data)) break;
+                Map<String, Object> event = object(JsonReader.parse(data));
+                if (isRetryableResponseError(event)) throw new RetryableStreamException();
+                if (stream.accept(event)) return stream.result();
+            }
         }
         throw invalid();
+    }
+
+    private static boolean isRetryableResponseError(Map<String, Object> event) {
+        Object type = event.get("type");
+        if (!JSON_ERROR.equals(type) && !"response.failed".equals(type)) return false;
+        Object code = event.get("code");
+        if ("response.failed".equals(type) && event.get("response") instanceof Map<?, ?> response
+                && response.get(JSON_ERROR) instanceof Map<?, ?> error) {
+            code = error.get("code");
+        }
+        return "server_error".equals(code) || "upstream_error".equals(code);
     }
     private static byte[] requestBytes(AiProviderSettings settings, Map<String, Object> body) {
         if (responses(settings)) body = OpenAiResponsesProtocol.request(body);
