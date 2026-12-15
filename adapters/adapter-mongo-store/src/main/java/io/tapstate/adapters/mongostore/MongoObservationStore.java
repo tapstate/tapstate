@@ -507,11 +507,13 @@ public final class MongoObservationStore implements ObservationStore {
         }
     }
 
+    private static final String BY_SOURCE = "bySource";
+
     static Document encodeLastIncrementalEvent(LastIncrementalEvent watermark, String pipelineId) {
         Document bySource = new Document();
         new TreeMap<>(watermark.bySource()).forEach((binding, timestamp) ->
                 bySource.append(binding, Date.from(timestamp)));
-        Document encoded = new Document("at", Date.from(watermark.at())).append("bySource", bySource);
+        Document encoded = new Document("at", Date.from(watermark.at())).append(BY_SOURCE, bySource);
         int size = new RawBsonDocument(new Document(LAST_INCREMENTAL_EVENT, encoded), BSON_CODEC)
                 .getByteBuffer().remaining();
         if (size > MAX_LAST_INCREMENTAL_EVENT_BYTES) {
@@ -524,9 +526,9 @@ public final class MongoObservationStore implements ObservationStore {
         if (!document.containsKey(LAST_INCREMENTAL_EVENT)) return null;
         try {
             if (!(document.get(LAST_INCREMENTAL_EVENT) instanceof Document watermark)
-                    || !watermark.keySet().equals(java.util.Set.of("at", "bySource"))
+                    || !watermark.keySet().equals(java.util.Set.of("at", BY_SOURCE))
                     || !(watermark.get("at") instanceof Date at)
-                    || !(watermark.get("bySource") instanceof Document rawSources)
+                    || !(watermark.get(BY_SOURCE) instanceof Document rawSources)
                     || rawSources.isEmpty()) {
                 throw corrupt(id, LAST_INCREMENTAL_EVENT);
             }

@@ -510,7 +510,8 @@ public final class ObservationPublisher {
     private static final long TERMINAL_MEASUREMENT_SECONDS = 30;
 
     private record IncrementalWatermarkKey(String pipelineId, PipelineIntentScope scope) { }
-    private final Map<IncrementalWatermarkKey, Optional<LastIncrementalEvent>> lastIncrementalEvents =
+    private record CachedIncrementalEvent(LastIncrementalEvent value) { }
+    private final Map<IncrementalWatermarkKey, CachedIncrementalEvent> lastIncrementalEvents =
             new ConcurrentHashMap<>();
 
     private final Map<String, Map<String, Long>> failuresByPipelineAndCode = new ConcurrentHashMap<>();
@@ -896,7 +897,7 @@ public final class ObservationPublisher {
             delivered.start().ifPresent(start -> starts.put(Producer.OUT, start.toEpochMilli()));
             stages.start().ifPresent(start -> starts.put(Producer.STAGE, start.toEpochMilli()));
             return new NativeSample(jobId, nativeFacts(pipelineId, at, captured, delivered, stages), starts,
-                    delivered == null ? Map.of() : delivered.lastIncrementalEventBySource());
+                    delivered.lastIncrementalEventBySource());
         }
     }
 
@@ -1221,25 +1222,25 @@ public final class ObservationPublisher {
     private LastIncrementalEvent loadPriorIncrementalEvent(String pipelineId, PipelineIntentScope scope,
             CheckpointDoc checkpoint, ObservationStore store) {
         var key = new IncrementalWatermarkKey(pipelineId, scope);
-        Optional<LastIncrementalEvent> cached = lastIncrementalEvents.get(key);
+        CachedIncrementalEvent cached = lastIncrementalEvents.get(key);
         if (cached != null) {
-            return cached.orElse(null);
+            return cached.value();
         }
         // A brand-new generation-1 checkpoint at epoch 0 has never run an incremental event.
         if (scope != null && scope.stateGeneration() == 1 && checkpoint.epoch() == 0) {
-            lastIncrementalEvents.put(key, Optional.empty());
+            lastIncrementalEvents.put(key, new CachedIncrementalEvent(null));
             return null;
         }
-        Optional<LastIncrementalEvent> loaded = store.latestIncrementalEvent(pipelineId);
-        lastIncrementalEvents.put(key, loaded);
-        return loaded.orElse(null);
+        LastIncrementalEvent loaded = store.latestIncrementalEvent(pipelineId).orElse(null);
+        lastIncrementalEvents.put(key, new CachedIncrementalEvent(loaded));
+        return loaded;
     }
 
     private void rememberIncrementalEvent(String pipelineId, PipelineIntentScope scope, LastIncrementalEvent value) {
         var key = new IncrementalWatermarkKey(pipelineId, scope);
         lastIncrementalEvents.keySet().removeIf(existing ->
                 existing.pipelineId().equals(pipelineId) && !Objects.equals(existing.scope(), scope));
-        lastIncrementalEvents.put(key, Optional.ofNullable(value));
+        lastIncrementalEvents.put(key, new CachedIncrementalEvent(value));
     }
 
     private static Observation retainStopRefusal(String pipelineId, PipelineState actual, ObservationFailure refusal,

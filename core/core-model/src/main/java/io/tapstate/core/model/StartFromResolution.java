@@ -3,6 +3,7 @@ package io.tapstate.core.model;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.Objects;
+import java.util.OptionalLong;
 
 /**
  * Shared resolution and syntax rules for incremental {@code start_from} settings.
@@ -71,14 +72,17 @@ public final class StartFromResolution {
         if (raw == null || raw.isBlank()) {
             return false;
         }
-        if ("earliest".equals(raw) || "latest".equals(raw)) {
+        if ("earliest".equals(raw) || DEFAULT.equals(raw)) {
             return true;
         }
+        return parseEpochMillis(raw).isPresent();
+    }
+
+    private static OptionalLong parseEpochMillis(String raw) {
         try {
-            Instant.parse(raw).toEpochMilli();
-            return true;
+            return OptionalLong.of(Instant.parse(raw).toEpochMilli());
         } catch (DateTimeParseException | ArithmeticException invalid) {
-            return false;
+            return OptionalLong.empty();
         }
     }
 }

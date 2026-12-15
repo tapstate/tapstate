@@ -27,6 +27,9 @@ final class HostedMcpDraftJson {
     private static final String GRAPH = "graph";
     private static final String WIZARD = "wizard";
     private static final String SETTINGS = "settings";
+    private static final String READ_MODE = "readMode";
+    private static final String START_FROM = "startFrom";
+    private static final String SOURCE_START_FROM = "sourceStartFrom";
     private static final String BASE_ARTIFACT_HASH = "baseArtifactHash";
     private static final String VIEWPORT = "viewport";
     private static final String RELATED = "related";
@@ -118,7 +121,7 @@ final class HostedMcpDraftJson {
         result.put(DESCRIPTION, draft.description());
         result.put(GRAPH, draft.graph() == null ? null : json.convertValue(draft.graph(), Map.class));
         result.put(WIZARD, draft.wizard() == null ? null
-                : normalizeWizardForWire(json.convertValue(draft.wizard(), Map.class)));
+                : normalizeWizardForWire(json.convertValue(draft.wizard(), Map.class), draft.wizard().readMode()));
         PipelineDraft.Settings effective = draft.effectiveSettings();
         if (effective != null) {
             result.put(SETTINGS, writeSettings(effective));
@@ -135,26 +138,11 @@ final class HostedMcpDraftJson {
     private static PipelineDraft.Settings readSettings(Object raw) {
         if (raw == null) return null;
         Map<String, Object> map = requireObject(raw, SETTINGS);
-        rejectUnknownKeys(map, Set.of("readMode", "startFrom", "sourceStartFrom"));
-        ReadMode readMode = null;
-        Object rawReadMode = map.get("readMode");
-        if (rawReadMode != null) {
-            if (!(rawReadMode instanceof String value)) {
-                throw new IllegalArgumentException("settings.readMode must be a string");
-            }
-            for (ReadMode candidate : ReadMode.values()) {
-                if (candidate.yaml().equals(value)) {
-                    readMode = candidate;
-                    break;
-                }
-            }
-            if (readMode == null) {
-                throw new IllegalArgumentException("unsupported settings.readMode: " + value);
-            }
-        }
-        String startFrom = textOrNull(map.get("startFrom"));
+        rejectUnknownKeys(map, Set.of(READ_MODE, START_FROM, SOURCE_START_FROM));
+        ReadMode readMode = parseReadMode(map.get(READ_MODE), "settings.readMode");
+        String startFrom = textOrNull(map.get(START_FROM));
         Map<String, String> sourceStartFrom = new LinkedHashMap<>();
-        Object rawSources = map.get("sourceStartFrom");
+        Object rawSources = map.get(SOURCE_START_FROM);
         if (rawSources != null) {
             Map<String, Object> sources = requireObject(rawSources, "settings.sourceStartFrom");
             sources.forEach((binding, value) -> {
@@ -172,12 +160,25 @@ final class HostedMcpDraftJson {
         return PipelineDraft.Settings.normalize(new PipelineDraft.Settings(readMode, startFrom, sourceStartFrom));
     }
 
+    private static ReadMode parseReadMode(Object raw, String field) {
+        if (raw == null) return null;
+        if (!(raw instanceof String value)) {
+            throw new IllegalArgumentException(field + " must be a string");
+        }
+        for (ReadMode candidate : ReadMode.values()) {
+            if (candidate.yaml().equals(value)) {
+                return candidate;
+            }
+        }
+        throw new IllegalArgumentException("unsupported " + field + ": " + value);
+    }
+
     private static Map<String, Object> writeSettings(PipelineDraft.Settings settings) {
         Map<String, Object> result = new LinkedHashMap<>();
-        if (settings.readMode() != null) result.put("readMode", settings.readMode().yaml());
-        if (settings.startFrom() != null) result.put("startFrom", settings.startFrom());
+        if (settings.readMode() != null) result.put(READ_MODE, settings.readMode().yaml());
+        if (settings.startFrom() != null) result.put(START_FROM, settings.startFrom());
         if (!settings.sourceStartFrom().isEmpty()) {
-            result.put("sourceStartFrom", new LinkedHashMap<>(settings.sourceStartFrom()));
+            result.put(SOURCE_START_FROM, new LinkedHashMap<>(settings.sourceStartFrom()));
         }
         return result;
     }
@@ -194,6 +195,10 @@ final class HostedMcpDraftJson {
 
     private static Map<String, Object> normalizeWizardForModel(Map<String, Object> wizard) {
         Map<String, Object> normalized = new LinkedHashMap<>(wizard);
+        Object readMode = normalized.get(READ_MODE);
+        if (readMode != null) {
+            normalized.put(READ_MODE, parseReadMode(readMode, "wizard.readMode").name());
+        }
         normalized.putIfAbsent(RELATED, List.of());
         normalized.putIfAbsent("transforms", List.of());
         normalizeTransformMarkers(normalized, "transforms");
@@ -280,8 +285,13 @@ final class HostedMcpDraftJson {
         return marker.isBlank() || EMPTY_MARKER.matcher(marker).matches() ? null : marker;
     }
 
-    private static Map<String, Object> normalizeWizardForWire(Map<String, Object> wizard) {
+    private static Map<String, Object> normalizeWizardForWire(Map<String, Object> wizard, ReadMode readMode) {
         Map<String, Object> normalized = new LinkedHashMap<>(wizard);
+        if (readMode == null) {
+            normalized.remove(READ_MODE);
+        } else {
+            normalized.put(READ_MODE, readMode.yaml());
+        }
         Object relatedValue = normalized.get(RELATED);
         if (!(relatedValue instanceof List<?> related)) {
             return normalized;

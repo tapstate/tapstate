@@ -14,6 +14,9 @@ import java.util.regex.Pattern;
 final class PipelineDraftJson {
 
     private static final String SOFT_DELETE = "softDelete";
+    private static final String READ_MODE = "readMode";
+    private static final String START_FROM = "startFrom";
+    private static final String SOURCE_START_FROM = "sourceStartFrom";
     // The Web form treats ECMAScript trim whitespace as empty and keeps nonblank names verbatim.
     private static final Pattern EMPTY_MARKER = Pattern.compile("[\\p{Zs}\\u0009-\\u000D\\u2028\\u2029\\uFEFF]*");
 
@@ -95,14 +98,14 @@ final class PipelineDraftJson {
             throw new IllegalArgumentException("settings must be an object");
         }
         for (String key : map.keySet()) {
-            if (!"readMode".equals(key) && !"startFrom".equals(key) && !"sourceStartFrom".equals(key)) {
+            if (!READ_MODE.equals(key) && !START_FROM.equals(key) && !SOURCE_START_FROM.equals(key)) {
                 throw new IllegalArgumentException("unsupported settings field: " + key);
             }
         }
-        ReadMode readMode = parseReadMode(map.get("readMode"), "settings.readMode");
-        String startFrom = textOrNull(map.get("startFrom"));
+        ReadMode readMode = parseReadMode(map.get(READ_MODE), "settings.readMode");
+        String startFrom = textOrNull(map.get(START_FROM));
         Map<String, String> sourceStartFrom = new LinkedHashMap<>();
-        Object rawSources = map.get("sourceStartFrom");
+        Object rawSources = map.get(SOURCE_START_FROM);
         if (rawSources != null) {
             if (!(rawSources instanceof Map<?, ?> sources)) {
                 throw new IllegalArgumentException("settings.sourceStartFrom must be an object");
@@ -125,13 +128,13 @@ final class PipelineDraftJson {
     private static Map<String, Object> writeSettings(PipelineDraft.Settings settings) {
         Map<String, Object> result = new LinkedHashMap<>();
         if (settings.readMode() != null) {
-            result.put("readMode", settings.readMode().yaml());
+            result.put(READ_MODE, settings.readMode().yaml());
         }
         if (settings.startFrom() != null) {
-            result.put("startFrom", settings.startFrom());
+            result.put(START_FROM, settings.startFrom());
         }
         if (!settings.sourceStartFrom().isEmpty()) {
-            result.put("sourceStartFrom", new LinkedHashMap<>(settings.sourceStartFrom()));
+            result.put(SOURCE_START_FROM, new LinkedHashMap<>(settings.sourceStartFrom()));
         }
         return result;
     }

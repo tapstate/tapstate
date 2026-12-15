@@ -40,7 +40,7 @@ public record PipelinePreparationInputs(String pipelineHash,Map<String,String> s
         for (var reference : pipeline.sources()) {
             if (!(reference instanceof SourceRef.Spec spec)) throw new IllegalStateException("a prepared Pipeline requires materialized source switches");
             var tables = selections.get(reference.binding());
-            if (!spec.srs() && mode != ReadMode.SNAPSHOT_ONLY && !tables.isEmpty()) {
+            if (!Boolean.TRUE.equals(spec.srs()) && mode != ReadMode.SNAPSHOT_ONLY && !tables.isEmpty()) {
                 String start = DirectChannelPreparation.checkedStart(
                         scope, StartFromResolution.resolveExplicit(pipeline, spec));
                 direct.add(DirectChannelPreparation.of(scope,sources.get(reference.id()),spec,mode,start,tables));

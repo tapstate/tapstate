@@ -453,7 +453,14 @@ class MongoPipelineDraftStoreTest {
         var codec = new EncryptedDraftCodec(SourceConfigCipherProvider.fixed(new SourceConfigCipher(new byte[32])));
         Document encrypted = codec.encode(dagDraft, mock(ClientSession.class));
         assertThat(encrypted.toJson()).doesNotContain("cdc_only", "2026-12-14T10:00:00+08:00", "src_a_hist");
+        codec.verify(encrypted);
         assertThat(codec.decode(encrypted)).isEqualTo(dagDraft);
+
+        var plainNoSettings = new PipelineDraft("dag-plain", PipelineDraft.CURRENT_SCHEMA_VERSION, 1,
+                PipelineDraft.Mode.DAG, "Plain", "",
+                new PipelineDraft.Graph(List.of(), List.of(), new PipelineDraft.Viewport(0, 0, 1)),
+                null, null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+        codec.verify(codec.encode(plainNoSettings, mock(ClientSession.class)));
 
         // Legacy stored document containing only wizard.readMode (no top-level settings) lifts cleanly on read.
         Document legacyWizard = new Document("_id", "legacy-snap")
@@ -466,5 +473,51 @@ class MongoPipelineDraftStoreTest {
         PipelineDraft lifted = MongoPipelineDraftStore.fromDocument(legacyWizard);
         assertThat(lifted.settings()).isEqualTo(new PipelineDraft.Settings(ReadMode.SNAPSHOT_ONLY, null, Map.of()));
         assertThat(lifted.effectiveSettings().readMode()).isEqualTo(ReadMode.SNAPSHOT_ONLY);
+
+        // Stored settings validation rejects malformed shapes in plain and encrypted payloads.
+        for (Document badSettings : List.of(
+                new Document("readMode", "bogus"),
+                new Document("sourceStartFrom", "not-a-doc"),
+                new Document("sourceStartFrom", new Document("src_a", 42)))) {
+            Document badDoc = MongoPipelineDraftStore.toDocument(dagDraft).append("settings", badSettings);
+            assertThatThrownBy(() -> MongoPipelineDraftStore.fromDocument(badDoc))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+
+        var cipher = new SourceConfigCipher(new byte[32]);
+        var validatingCodec = new EncryptedDraftCodec(SourceConfigCipherProvider.fixed(cipher));
+        Document validBody = new Document("graph", new Document("nodes", List.of())
+                .append("edges", List.of())
+                .append("viewport", new Document("x", 0.0).append("y", 0.0).append("zoom", 1.0)));
+        for (Document badBody : List.of(
+                new Document("graph", validBody.get("graph")).append("settings", "not-a-doc"),
+                new Document("graph", validBody.get("graph")).append("settings", new Document("readMode", 99)),
+                new Document("graph", validBody.get("graph")).append("settings", new Document("readMode", "bogus")),
+                new Document("graph", validBody.get("graph")).append("settings", new Document("startFrom", 99)),
+                new Document("graph", validBody.get("graph")).append("settings", new Document("sourceStartFrom", "bad")),
+                new Document("graph", validBody.get("graph"))
+                        .append("settings", new Document("sourceStartFrom", new Document("src_a", 99))),
+                new Document("graph", validBody.get("graph")).append("unexpected", new Document()))) {
+            Document tampered = new Document(encrypted);
+            tampered.put("body", cipher.encryptBytes(
+                    "pipeline-draft:dag-sync:1:body", "pipeline-draft", encodeBson(badBody)));
+            assertThatThrownBy(() -> validatingCodec.decode(tampered))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        }
+        Document nonDocSettingsBody = new Document(encrypted);
+        nonDocSettingsBody.put("body", cipher.encryptBytes(
+                "pipeline-draft:dag-sync:1:body", "pipeline-draft",
+                encodeBson(new Document("graph", validBody.get("graph")).append("settings", "not-a-doc"))));
+        assertThatThrownBy(() -> validatingCodec.verify(nonDocSettingsBody))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+    }
+
+    private static byte[] encodeBson(Document document) {
+        var buffer = new org.bson.io.BasicOutputBuffer();
+        new org.bson.codecs.DocumentCodec().encode(new org.bson.BsonBinaryWriter(buffer), document,
+                org.bson.codecs.EncoderContext.builder().build());
+        return buffer.toByteArray();
     }
 }

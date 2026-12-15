@@ -241,4 +241,80 @@ class AStartFromNeedsATailToPointIntoTest {
                     });
         }
     }
+
+    @Test
+    void modeRulesAndStartFromResolutionValidateProgrammaticResourcesAndEdgeSyntax() {
+        assertThat(io.tapstate.core.model.StartFromResolution.isValidSyntax(null)).isFalse();
+        assertThat(io.tapstate.core.model.StartFromResolution.isValidSyntax("   ")).isFalse();
+        assertThat(io.tapstate.core.model.StartFromResolution.isValidSyntax("latest")).isTrue();
+        assertThat(io.tapstate.core.model.StartFromResolution.isValidSyntax("earliest")).isTrue();
+        assertThat(io.tapstate.core.model.StartFromResolution.isValidSyntax("2026-12-14T08:00:00Z")).isTrue();
+        assertThat(io.tapstate.core.model.StartFromResolution.isValidSyntax("bad")).isFalse();
+        assertThat(io.tapstate.core.model.StartFromResolution.isValidSyntax("+999999999-01-01T00:00:00Z")).isFalse();
+
+        DslParser parser = new DslParser();
+        var cdcSource = (io.tapstate.core.model.SourceResource) parser.parse(SOURCE);
+        var streamSource = (io.tapstate.core.model.SourceResource) parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: src_stream
+                connector: kafka
+                mode: stream
+                tables: [ events ]
+                """);
+        var baseCdc = (io.tapstate.core.model.PipelineResource) parser.parse(pipeline(""));
+        var baseStream = (io.tapstate.core.model.PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p_stream
+                source:
+                  - { id: src_stream, start_from: earliest }
+                serve:
+                  from: events
+                  sync: [ { id: s, source: src_a } ]
+                """);
+        assertThatCode(() -> Workspace.of(java.util.List.of(cdcSource, streamSource, baseStream)))
+                .doesNotThrowAnyException();
+
+        assertThat(io.tapstate.core.model.StartFromResolution.resolveRaw(baseStream, null))
+                .isEqualTo("latest");
+        assertThat(io.tapstate.core.model.StartFromResolution.resolveExplicit(
+                (io.tapstate.core.model.Settings) null, null)).isNull();
+        assertThat(io.tapstate.core.model.StartFromResolution.resolveRaw(
+                (io.tapstate.core.model.Settings) null, baseStream.sources().getFirst()))
+                .isEqualTo("earliest");
+
+        var badPipelineStart = new io.tapstate.core.model.PipelineResource(
+                "p_bad_settings", null, baseCdc.sources(), baseCdc.transforms(), baseCdc.view(), baseCdc.serve(),
+                new io.tapstate.core.model.Settings(null, null, null, null,
+                        io.tapstate.core.model.ReadMode.CDC_ONLY, "not-a-date"),
+                java.util.Map.of());
+        assertThat(catchThrowable(() -> Workspace.of(java.util.List.of(cdcSource, badPipelineStart))))
+                .isInstanceOfSatisfying(DslException.class, refused -> {
+                    assertThat(refused.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                    assertThat(refused.path()).isEqualTo("settings.start_from");
+                });
+
+        var aliasedBase = (io.tapstate.core.model.PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p_bad_source
+                source:
+                  - { id: src_a, as: src_alias }
+                settings: { read_mode: cdc_only }
+                serve:
+                  from: src_alias.orders
+                  sync: [ { id: s, source: src_a } ]
+                """);
+        var badSourceStart = new io.tapstate.core.model.PipelineResource(
+                aliasedBase.id(), null,
+                java.util.List.of(io.tapstate.core.model.SourceRef.of("src_a", null, null, "src_alias", "not-a-date")),
+                aliasedBase.transforms(), aliasedBase.view(), aliasedBase.serve(), aliasedBase.settings(),
+                java.util.Map.of());
+        assertThat(catchThrowable(() -> Workspace.of(java.util.List.of(cdcSource, badSourceStart))))
+                .isInstanceOfSatisfying(DslException.class, refused -> {
+                    assertThat(refused.code()).isEqualTo(DslError.ILLEGAL_VALUE);
+                    assertThat(refused.path()).isEqualTo("source[src_alias].start_from");
+                });
+    }
 }

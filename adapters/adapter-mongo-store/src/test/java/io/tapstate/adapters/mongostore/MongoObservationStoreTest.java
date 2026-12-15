@@ -497,19 +497,29 @@ class MongoObservationStoreTest {
         Document document = MongoObservationStore.toDocument(observation);
         Document stored = document.get("lastIncrementalEvent", Document.class);
         assertThat(stored).isNotNull();
-        assertThat(stored.get("at")).isEqualTo(Date.from(t1));
+        assertThat(stored).containsEntry("at", Date.from(t1));
         assertThat(stored.get("bySource", Document.class))
                 .containsEntry("src_a", Date.from(t1))
                 .containsEntry("src_b", Date.from(t2));
         assertThat(MongoObservationStore.toObservation(document)).isEqualTo(observation);
 
-        var corrupt = new Document("_id", "p").append("state", "STOPPED")
-                .append("lastIncrementalEvent", new Document("at", "not-a-date"));
-        assertThat(catchThrowable(() -> MongoObservationStore.toObservation(corrupt)))
-                .isInstanceOfSatisfying(TapstateException.class, error -> {
-                    assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
-                    assertThat(error.args()).containsEntry("field", "lastIncrementalEvent");
-                });
+        for (Object badPayload : List.of(
+                "not-a-doc",
+                new Document("at", Date.from(t1)),
+                new Document("at", "not-a-date").append("bySource", new Document("src_a", Date.from(t1))),
+                new Document("at", Date.from(t1)).append("bySource", "not-a-doc"),
+                new Document("at", Date.from(t1)).append("bySource", new Document()),
+                new Document("at", Date.from(t1)).append("bySource", new Document("src_a", "not-a-date")),
+                new Document("at", Date.from(t2)).append("bySource", new Document("src_a", Date.from(t1))))) {
+            var corrupt = new Document("_id", "p").append("state", "STOPPED")
+                    .append("lastIncrementalEvent", badPayload);
+            assertThat(catchThrowable(() -> MongoObservationStore.toObservation(corrupt)))
+                    .as("lastIncrementalEvent=%s", badPayload)
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                        assertThat(error.args()).containsEntry("field", "lastIncrementalEvent");
+                    });
+        }
 
         var huge = new java.util.LinkedHashMap<String, Instant>();
         for (int index = 0; index < 400; index++) {

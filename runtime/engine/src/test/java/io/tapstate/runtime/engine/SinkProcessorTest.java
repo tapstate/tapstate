@@ -1296,10 +1296,13 @@ class SinkProcessorTest {
                 .withSourceByChain(sourceByChain));
         TestInbox failingInbox = new TestInbox();
         failingInbox.add(cdcALater);
-        assertThatThrownBy(() -> {
-            failing.process(0, failingInbox);
-            drain(failing);
-        }).isInstanceOf(SinkFailure.class);
+        assertThatThrownBy(() -> processAndDrain(failing, failingInbox))
+                .isInstanceOf(SinkFailure.class);
         assertThat(failedRecorded).isEmpty();
+    }
+
+    private static void processAndDrain(SinkProcessor sink, TestInbox inbox) {
+        sink.process(0, inbox);
+        drain(sink);
     }
 }

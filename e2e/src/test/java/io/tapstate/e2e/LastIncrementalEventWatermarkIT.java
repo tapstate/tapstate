@@ -160,7 +160,7 @@ class LastIncrementalEventWatermarkIT {
                     () -> String.valueOf(control.state("multi_watermark")));
             Map<String, Object> retainedStatus = control.pipelineStatus("multi_watermark");
             assertThat(retainedStatus).containsEntry("stopState", "RETAINED");
-            assertThat(retainedStatus.get("lastIncrementalEvent")).isEqualTo(runningWatermark);
+            assertThat(retainedStatus).containsEntry("lastIncrementalEvent", runningWatermark);
 
             // Clear-state stop rebuild preserves lastIncrementalEvent and keeps status read at zero extra commands.
             control.stop("multi_watermark", true);
@@ -171,7 +171,7 @@ class LastIncrementalEventWatermarkIT {
             Map<String, Object> clearedStatus = control.pipelineStatus("multi_watermark");
             Map<String, Object> clearedReading = requestReading();
             assertThat(clearedStatus).containsEntry("stopState", "CLEARED");
-            assertThat(clearedStatus.get("lastIncrementalEvent")).isEqualTo(runningWatermark);
+            assertThat(clearedStatus).containsEntry("lastIncrementalEvent", runningWatermark);
 
             long clearedObsCommands = collectionCommands(clearedReading, storage.cacheDatabase(),
                     SystemCollections.CACHE_PIPELINE_OBSERVATION.collectionName());

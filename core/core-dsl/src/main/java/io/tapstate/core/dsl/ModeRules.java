@@ -118,10 +118,7 @@ final class ModeRules {
             boolean sourceHasTail = source != null && (source.mode() == SourceMode.STREAM
                     || (source.mode() == SourceMode.CDC && readMode != ReadMode.SNAPSHOT_ONLY));
             if (!sourceHasTail) {
-                String reason = source != null && source.mode() == SourceMode.CDC && readMode == ReadMode.SNAPSHOT_ONLY
-                        ? ReadMode.SNAPSHOT_ONLY.yaml()
-                        : (source == null || source.mode() == null ? "(bounded)" : source.mode().yaml());
-                throw modeMismatch("start_from", path, reason);
+                throw modeMismatch("start_from", path, sourceBoundednessReason(source, readMode));
             }
         }
 
@@ -149,6 +146,16 @@ final class ModeRules {
             }
         }
         return "(bounded)";
+    }
+
+    private static String sourceBoundednessReason(SourceResource source, ReadMode readMode) {
+        if (source != null && source.mode() == SourceMode.CDC && readMode == ReadMode.SNAPSHOT_ONLY) {
+            return ReadMode.SNAPSHOT_ONLY.yaml();
+        }
+        if (source == null || source.mode() == null) {
+            return "(bounded)";
+        }
+        return source.mode().yaml();
     }
 
     /**
