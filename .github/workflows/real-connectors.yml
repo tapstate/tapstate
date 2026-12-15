@@ -435,6 +435,9 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -447,9 +450,27 @@ jobs:
         with:
           name: ${{ needs.connector-plan.outputs.artifact-prefix }}connector-shard-plan
           path: ${{ runner.temp }}
+      - name: Inventory the run's connector artifacts
+        id: connector-inventory
+        if: inputs.artifact-lane != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_LANE: ${{ inputs.artifact-lane }}
+        run: |
+          mkdir "$RUNNER_TEMP/retained-connector-results"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" |
+            jq -s --arg lane "$ARTIFACT_LANE" '[.[].artifacts[]
+              | select((.name | startswith($lane + "-")) and (.name | test("-connector-(results|failure)-")))
+              | {id, name, expired}]' > "$RUNNER_TEMP/connector-artifact-inventory.json"
+          result_ids="$(jq -r '[.[] | select(.expired == false and (.name | contains("-connector-results-"))) | .id] | join(",")' \
+            "$RUNNER_TEMP/connector-artifact-inventory.json")"
+          echo "result-ids=$result_ids" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
+        if: inputs.artifact-lane == '' || steps.connector-inventory.outputs.result-ids != ''
         with:
-          pattern: ${{ inputs.artifact-lane && format('{0}-*-', inputs.artifact-lane) || '' }}connector-results-*
+          pattern: ${{ inputs.artifact-lane == '' && 'connector-results-*' || '' }}
+          artifact-ids: ${{ steps.connector-inventory.outputs.result-ids }}
           path: ${{ runner.temp }}/retained-connector-results
       - name: Read the retained artifact selector from the active workflow
         uses: actions/checkout@v4
@@ -460,12 +481,18 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: /.github/scripts/nightly-artifact-results.py
       - name: Select each shard's actual producing attempt
+        shell: bash
         env:
           ARTIFACT_LANE: ${{ inputs.artifact-lane }}
         run: |
+          inventory=()
+          if [[ -n "$ARTIFACT_LANE" ]]; then
+            inventory=(--connector-inventory "$RUNNER_TEMP/connector-artifact-inventory.json")
+          fi
           python3 -B .nightly-artifact-tools/.github/scripts/nightly-artifact-results.py \
             --artifacts "$RUNNER_TEMP/retained-connector-results" --output "$RUNNER_TEMP/connector-results" \
-            --plan "$RUNNER_TEMP/connector-shards.json" --lane "$ARTIFACT_LANE" --family connector --attempt "$GITHUB_RUN_ATTEMPT"
+            --plan "$RUNNER_TEMP/connector-shards.json" --lane "$ARTIFACT_LANE" \
+            --family connector --attempt "$GITHUB_RUN_ATTEMPT" "${inventory[@]}"
       - name: Globally admit every witness and its exact ledger
         run: .github/scripts/connector-witnesses.sh verify ${NIGHTLY_LANE:+--nightly "$NIGHTLY_LANE"} --input-mode "$CONNECTOR_INPUT_MODE" --inputs "$RUNNER_TEMP/connector-input-identity/connector-inputs.json" --plan "$RUNNER_TEMP/connector-shards.json" --artifacts "$RUNNER_TEMP/connector-results" --restore .
       - name: Require successful shard jobs
