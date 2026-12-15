@@ -29,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -300,8 +301,12 @@ class PipelinePreviewController {
                 || !(payload.get("params") instanceof Map<?, ?> rawParameters)) {
             return event;
         }
-        Map<String, Object> parameters = extractParameters(rawParameters);
-        if (parameters == null || MESSAGES.renderComplete(code, parameters).isEmpty()) {
+        Optional<Map<String, Object>> extracted = extractParameters(rawParameters);
+        if (extracted.isEmpty()) {
+            return event;
+        }
+        Map<String, Object> parameters = extracted.orElseThrow();
+        if (MESSAGES.renderComplete(code, parameters).isEmpty()) {
             return event;
         }
         MessageCatalog.Rendered rendered = MESSAGES.render(code, parameters, locale);
@@ -314,15 +319,15 @@ class PipelinePreviewController {
                 event.at(), localized);
     }
 
-    private static Map<String, Object> extractParameters(Map<?, ?> rawParameters) {
+    private static Optional<Map<String, Object>> extractParameters(Map<?, ?> rawParameters) {
         Map<String, Object> parameters = new LinkedHashMap<>();
         for (var entry : rawParameters.entrySet()) {
             if (!(entry.getKey() instanceof String name) || !isSafeScalar(entry.getValue())) {
-                return null;
+                return Optional.empty();
             }
             parameters.put(name, entry.getValue());
         }
-        return parameters;
+        return Optional.of(parameters);
     }
 
     private static boolean isSafeScalar(Object value) {

@@ -72,6 +72,7 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
     private static final String DEADLINE_REASON = "the preview exceeded its 45 second execution deadline";
     private static final String SAFE_FAILURE_REASON = "the preview could not be completed safely";
     private static final String FIELD_REASON = "reason";
+    private static final String FIELD_TRUNCATED = "truncated";
     private static final int MAX_DIAGNOSTIC_PARAMETER_LENGTH = 512;
     private static final Pattern URI_USERINFO = Pattern.compile("([a-zA-Z][a-zA-Z0-9+.-]*+://)[^\\s/@?#]++@");
     private static final MessageCatalog MESSAGES = MessageCatalog.bundled();
@@ -457,7 +458,7 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                     "complete", true,
                     "rowCount", output.documents().size(),
                     "rootRows", output.rootRows(),
-                    "truncated", false));
+                    FIELD_TRUNCATED, false));
             if (output.editModels() != null) {
                 resultPayload.put("models", output.editModels().identities());
             }
@@ -701,7 +702,7 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                     } else if (raw.containsKey("rowsSeen")) {
                         node.outputRows = number(raw.get("rowsSeen"));
                         node.sampleBytes = number(raw.get("sampleBytes"));
-                        node.truncated = Boolean.TRUE.equals(raw.get("truncated"));
+                        node.truncated = Boolean.TRUE.equals(raw.get(FIELD_TRUNCATED));
                         node.pointerPatterns = strings(raw.get("pointerPatterns"));
                         node.pointerPatternsComplete = Boolean.TRUE.equals(raw.get("pointerPatternsComplete"));
                     } else {
@@ -731,7 +732,7 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                 node.put("countComplete", true);
                 node.put("sampleCount", traceNode.samples.size());
                 node.put("sampleBytes", traceNode.sampleBytes);
-                node.put("truncated", traceNode.truncated);
+                node.put(FIELD_TRUNCATED, traceNode.truncated);
                 node.put("samples", List.copyOf(traceNode.samples));
                 node.put("pointerPatterns", traceNode.pointerPatterns);
                 node.put("pointerPatternsComplete", traceNode.pointerPatternsComplete);
@@ -813,9 +814,9 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
 
         private Map<String, Object> codedFailurePayload(TapstateException coded) {
             String code = coded.code().code();
-            Map<String, Object> safeParams = safeParameters(coded);
-            Optional<MessageCatalog.Rendered> rendered = safeParams == null
-                    ? Optional.empty() : MESSAGES.renderComplete(code, safeParams);
+            Optional<Map<String, Object>> safeParams = safeParameters(coded);
+            Optional<MessageCatalog.Rendered> rendered = safeParams
+                    .flatMap(params -> MESSAGES.renderComplete(code, params));
             if (rendered.isEmpty()) {
                 return failure(code, explicitReasonOrFallback(coded));
             }
@@ -826,7 +827,7 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
             if (text.solution() != null && !text.solution().isBlank()) {
                 payload.put("solution", text.solution());
             }
-            payload.put("params", safeParams);
+            payload.put("params", safeParams.orElseThrow());
             return Map.copyOf(payload);
         }
 
@@ -928,19 +929,19 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                 ? sanitizeDiagnosticText(text) : SAFE_FAILURE_REASON;
     }
 
-    private static Map<String, Object> safeParameters(TapstateException coded) {
+    private static Optional<Map<String, Object>> safeParameters(TapstateException coded) {
         Set<String> declared = coded.code().placeholders();
         if (declared.isEmpty()) {
-            return Map.of();
+            return Optional.of(Map.of());
         }
         Map<String, Object> params = new LinkedHashMap<>();
         for (String name : new TreeSet<>(declared)) {
             if (!coded.args().containsKey(name)) {
-                return null;
+                return Optional.empty();
             }
             params.put(name, sanitizeDiagnosticText(String.valueOf(coded.args().get(name))));
         }
-        return Map.copyOf(params);
+        return Optional.of(Map.copyOf(params));
     }
 
     private static String sanitizeDiagnosticText(String text) {
