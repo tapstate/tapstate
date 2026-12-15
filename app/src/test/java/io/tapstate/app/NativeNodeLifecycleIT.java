@@ -20,6 +20,8 @@ import io.tapstate.testsupport.RequiresDocker;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
@@ -52,7 +54,10 @@ class NativeNodeLifecycleIT {
                 var scope = historical.registration().key().scope();
                 Document retained = rows.find().first();
                 assertThat(retained).isNotNull();
+                assertThat(rows.find()).containsExactly(retained);
                 assertThat(SystemCollections.ALERT_RULES.on(db).find()).as("rules before startup").isEmpty();
+                AlertNodeLifecycleStore.Key currentBoot;
+                List<Document> retainedRows;
                 try (var application = new SpringApplicationBuilder(Bootstrap.class)
                         .environment(CloudFixtureEnvironment.isolated()).run(
                                 "--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR",
@@ -64,24 +69,35 @@ class NativeNodeLifecycleIT {
                     NativeAppStorage.awaitBusiness(application);
                     var owner = (NativeBusinessContext) application.getBean(StorageRoot.class).runtime().business().orElseThrow();
                     var lease = NativeAppStorage.business(application).getBean(NodeSessionLease.class);
-                    assertThat(lease.currentFence()).hasValueSatisfying(fence -> {
-                        assertThat(fence.owner().nodeId()).isEqualTo(historical.registration().key().nodeId());
-                        assertThat(fence.owner().bootId()).isNotEqualTo(historical.registration().key().bootId());
-                    });
+                    var currentOwner = lease.currentFence().orElseThrow().owner();
+                    assertThat(currentOwner.nodeId()).isEqualTo(historical.registration().key().nodeId());
+                    assertThat(currentOwner.bootId()).isNotEqualTo(historical.registration().key().bootId());
+                    currentBoot = new AlertNodeLifecycleStore.Key(scope, currentOwner.nodeId(), currentOwner.bootId());
+                    var currentBootFilter = new Document("authorityId", scope.authorityId())
+                            .append("clusterId", scope.clusterId())
+                            .append("nodeId", currentBoot.nodeId()).append("bootId", currentBoot.bootId());
+                    var current = await().alias("engine observer registration for the current node boot")
+                            .atMost(Duration.ofSeconds(30))
+                            .until(() -> rows.find(currentBootFilter).first(), Objects::nonNull);
+                    assertThat(current.getString("phase")).isEqualTo(AlertNodeLifecycleStore.Phase.EXPECTED.name());
+                    retainedRows = List.of(retained, current);
                     await().atMost(Duration.ofSeconds(15)).until(() -> owner.alertHealth()
                             .map(health -> health.maintenance().get("lastSuccess") != null).orElse(false));
-                    assertStoredState(db, scope, retained, "after startup");
+                    assertStoredState(db, scope, retainedRows, "after startup");
                     if (failClosed) {
                         owner.close();
-                        assertStoredState(db, scope, retained, "after failed owner close");
+                        assertStoredState(db, scope, retainedRows, "after failed owner close");
                     }
                 }
-                assertStoredState(db, scope, retained, "after application close");
+                assertStoredState(db, scope, retainedRows, "after application close");
                 try (var reopened = MongoConfigurationDomain.open(settings, storage.clusterId())) {
                     var setup = historical.registration().setup();
                     var lifecycle = reopened.alertNodeLifecycles(scope, setup, () -> {});
-                    assertStoredState(db, scope, retained, "after storage reopen");
-                    assertThat(lifecycle.list()).containsExactly(historical);
+                    assertStoredState(db, scope, retainedRows, "after storage reopen");
+                    var reopenedRows = lifecycle.list();
+                    assertThat(reopenedRows).contains(historical)
+                            .extracting(row -> row.registration().key())
+                            .containsExactlyInAnyOrder(historical.registration().key(), currentBoot);
                 }
             } finally {
                 db.drop();
@@ -91,9 +107,9 @@ class NativeNodeLifecycleIT {
         }
     }
 
-    private static void assertStoredState(MongoDatabase db, AlarmKey.Scope scope, Document retained, String phase) {
+    private static void assertStoredState(MongoDatabase db, AlarmKey.Scope scope, List<Document> retainedRows, String phase) {
         assertThat(SystemCollections.ALERT_NODE_LIFECYCLES.on(db).find())
-                .as("historical lifecycle rows %s", phase).containsExactly(retained);
+                .as("retained lifecycle rows %s", phase).containsExactlyInAnyOrderElementsOf(retainedRows);
 
         // The bound runtime provisions this rule. Its configuration is covered by AlertEvaluationHostIT.
         // Read all rule identities so a write under any other scope or ID still fails the lifecycle test.
