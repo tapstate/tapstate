@@ -9,8 +9,10 @@ import com.hazelcast.jet.core.DAG;
 import com.hazelcast.jet.core.JobStatus;
 import com.hazelcast.jet.core.metrics.JobMetrics;
 import com.hazelcast.jet.core.metrics.Measurement;
+import com.hazelcast.jet.core.metrics.MetricTags;
 import io.tapstate.core.lifecycle.CdcDeliveryTotals;
 import io.tapstate.core.lifecycle.HistogramBounds;
+import io.tapstate.core.lifecycle.PipelineNodeMetrics;
 import java.util.HashMap;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -28,6 +30,57 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class EngineRunHandleTest {
+    @Test void checkpointGaugesShareOneCollectionAndRefreshAcrossPublications() {
+        var job = new FakeJob(1, "run-a", JobStatus.RUNNING);
+        var engine = new Fixture(job).engine;
+        job.metrics = () -> {
+            long value = job.metricReads.get();
+            var fields = new java.util.HashMap<String, List<Measurement>>();
+            for (var name : List.of("frontierGap.c", "frontierStalledMillis.c", "nestDeadLettered.n",
+                    "joinRecompute.done.n/r1", "joinRecompute.done.n/r2", "joinRecompute.expected.n/r1",
+                    "aggregateGroups.s")) {
+                fields.put(name, List.of(Measurement.of(name, value, 0, Map.of())));
+            }
+            return JobMetrics.of(fields);
+        };
+        for (int round = 1; round <= 2; round++) {
+            long value = round;
+            var readings = engine.checkpointJobReadings("p");
+            assertThat(job.metricReads.get()).isEqualTo(round);
+            assertThat(readings.gaps()).containsEntry("c", value);
+            assertThat(readings.stalls()).containsEntry("c", value);
+            assertThat(readings.discarded()).containsEntry("n", value);
+            assertThat(readings.rebuildDone()).containsEntry("n", value * 2);
+            assertThat(readings.rebuildExpected()).containsEntry("n", value);
+            assertThat(readings.aggregates()).containsEntry("aggregateGroups.s", value);
+        }
+        job.status.set(JobStatus.COMPLETED);
+        assertThat(engine.checkpointJobReadings("p").gaps()).isEmpty();
+        assertThat(job.metricReads.get()).isEqualTo(2);
+    }
+
+    @Test void terminalMetricRetentionIsExplicitAndRequiresAnObservedGraph() {
+        var submitted = new FakeJob(3, "run-a", JobStatus.RUNNING);
+        var fixture = new Fixture(null);
+        fixture.onSubmit = () -> {
+            var config = fixture.submitted.get();
+            submitted.config.setArgument(Engine.RUN_IDENTITY_ARGUMENT, config.getArgument(Engine.RUN_IDENTITY_ARGUMENT));
+            submitted.config.setArgument(Engine.OPERATOR_MANIFEST_ARGUMENT, config.getArgument(Engine.OPERATOR_MANIFEST_ARGUMENT));
+            submitted.config.setArgument(Engine.NODE_METRICS_DEFINITION, config.getArgument(Engine.NODE_METRICS_DEFINITION));
+            return submitted.job;
+        };
+        var manifest = new OperatorRunManifest("p", "run-a", List.of());
+        var definition = new io.tapstate.core.lifecycle.PipelineNodeMetrics.Definition("revision",
+                List.of(new io.tapstate.core.lifecycle.PipelineNodeMetrics.Node("map", io.tapstate.core.lifecycle.PipelineNodeMetrics.NodeKind.TRANSFORM),
+                        new io.tapstate.core.lifecycle.PipelineNodeMetrics.Node("sink", io.tapstate.core.lifecycle.PipelineNodeMetrics.NodeKind.SINK)),
+                List.of(new io.tapstate.core.lifecycle.PipelineNodeMetrics.Edge("map", "sink")), 1, Map.of());
+
+        fixture.engine.submitRun("p", new DAG(), Map.of(), io.tapstate.runtime.engine.nest.NestSettings.defaults(),
+                manifest, definition, true);
+
+        assertThat(fixture.submitted.get().isStoreMetricsAfterJobCompletion()).isTrue();
+    }
+
     @Test void submissionRefusesWhenExistingJobMetadataVanishes() {
         var first = new FakeJob(1, "run-a", JobStatus.RUNNING);
         var fixture = new Fixture(first);
@@ -185,6 +238,26 @@ class EngineRunHandleTest {
         assertThat(sample.delivered().deliveryDurationByTable().get("orders").bucketCounts().getFirst()).isOne();
     }
 
+    @Test void nodeHistoryWaitsForEveryParticipantToReportItsExecutionStart() {
+        var job = new FakeJob(1, "run-a", JobStatus.RUNNING);
+        job.config.setArgument(Engine.OPERATOR_MANIFEST_ARGUMENT, new OperatorRunManifest("p", "run-a", List.of()));
+        job.config.setArgument(Engine.NODE_METRICS_DEFINITION, new PipelineNodeMetrics.Definition(
+                "definition", List.of(new PipelineNodeMetrics.Node("map", PipelineNodeMetrics.NodeKind.TRANSFORM)),
+                List.of(), 2, Map.of()));
+        var run = new Fixture(job).engine.captureRun("p").orElseThrow();
+        var metrics = new HashMap<String, List<Measurement>>();
+        job.metrics = () -> JobMetrics.of(metrics);
+        var start = com.hazelcast.jet.core.metrics.MetricNames.EXECUTION_START_TIME;
+        var execution = com.hazelcast.jet.Util.idToString(10L);
+        var first = Map.of(MetricTags.EXECUTION, execution, MetricTags.ADDRESS, "member-a");
+        var second = Map.of(MetricTags.EXECUTION, execution, MetricTags.ADDRESS, "member-b");
+        metrics.put(start, List.of(Measurement.of(start, 1000L, 0L, first), Measurement.of(start, -1L, 0L, second)));
+        assertThat(run.nodeMetrics()).isEmpty();
+
+        metrics.put(start, List.of(Measurement.of(start, 1000L, 0L, first), Measurement.of(start, 1200L, 0L, second)));
+        assertThat(run.nodeMetrics().orElseThrow().graph().startedAt()).isEqualTo(java.time.Instant.ofEpochMilli(1000L));
+    }
+
     @Test void aMixedExecutionScrapeCannotIdentifyAnOrdinaryResumeSample() {
         var named = new FakeJob(1, "run-a", JobStatus.RUNNING);
         named.job.getConfig().setArgument(Engine.OPERATOR_MANIFEST_ARGUMENT,
@@ -317,8 +390,9 @@ class EngineRunHandleTest {
         java.util.function.Supplier<JobMetrics> metrics;
         final AtomicInteger metricReads = new AtomicInteger();
         final AtomicInteger configReads = new AtomicInteger();
+        final JobConfig config;
         FakeJob(long id, String identity, JobStatus initial) {
-            status = new AtomicReference<>(initial); JobConfig config = new JobConfig().setName("p");
+            status = new AtomicReference<>(initial); config = new JobConfig().setName("p");
             if (identity != null) config.setArgument(Engine.RUN_IDENTITY_ARGUMENT, identity);
             job = proxy(Job.class, (method, args) -> switch (method) {
                 case "getId" -> id;

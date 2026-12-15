@@ -112,6 +112,7 @@
     "io.tapstate.e2e.PeriodicObservationIsolationIT": 99.007,
     "io.tapstate.e2e.PipelineHistoryCheckpointIsolationIT": 23.943,
     "io.tapstate.e2e.PipelineLifecycleWithoutObservationIT": 18.405,
+    "io.tapstate.e2e.PipelineNodeHistoryLiveIT": null,
     "io.tapstate.e2e.PipelineObservabilityLiveIT": 316.524,
     "io.tapstate.e2e.PostgresAddColumnClearingStopIT": null,
     "io.tapstate.e2e.PostgresCdcStreamStaysOpenIT": 105.213,
