@@ -141,8 +141,57 @@ class NativePipelineCatalogBudgetIT {
             assertThat(stored).doesNotContainKey("writer");
             assertThat(stored.get("application", org.bson.Document.class).get("signature", org.bson.types.Binary.class)
                     .getData()).isEqualTo(signature);
-            assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(client.getDatabase(storage.cacheDatabase()))
-                    .countDocuments()).isZero();
+            var cache = client.getDatabase(storage.cacheDatabase());
+            assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(cache).countDocuments()).isZero();
+
+            // A check runs on a virtual thread outside the HTTP thread's diagnostics.
+            // Observe this fixture's isolated owner collection on the server as well.
+            var profile = cache.getCollection("system.profile");
+            cache.runCommand(new org.bson.Document("profile", 2));
+            try {
+                var report = control.startChecks("join_resume");
+                assertThat(report.get("outcome")).isEqualTo("BLOCKED");
+                assertThat(report.get("findings").toString()).contains("join-target-identity", "TS0060003");
+                var check = requestReading();
+                printReading(storage, "join-check", Double.NaN, check);
+                assertThat(((Number) ((Map<?, ?>) check.get("mongo")).get("started")).longValue())
+                        .isLessThanOrEqualTo(256);
+            } finally {
+                cache.runCommand(new org.bson.Document("profile", 0));
+            }
+            var commands = profile.find(new org.bson.Document("ns", owners.getNamespace().getFullName()))
+                    .into(new java.util.ArrayList<>());
+            assertThat(commands).singleElement().satisfies(command -> {
+                assertThat(command.getString("op")).isEqualTo("query");
+                assertThat(command.get("command", org.bson.Document.class).get("filter", org.bson.Document.class))
+                        .containsEntry("run.scope", saved).containsEntry("run.step", "joined");
+                assertThat(command.get("docsExamined", Number.class).longValue()).isOne();
+            });
+            assertThat(owners.find().first()).isEqualTo(stored);
+
+            // Expire only the unconsumed fixture application. No writer was admitted.
+            var id = new org.bson.Document("_id", stored.get("_id"));
+            assertThat(owners.updateOne(id, new org.bson.Document("$set",
+                    new org.bson.Document("application.until", 1L))).getModifiedCount()).isOne();
+            var withdraw = new java.util.HashMap<String, Object>(request);
+            withdraw.put("retire", true);
+            var exported = control.sourceResponse("POST", base + "request-join-target", withdraw, null);
+            assertThat(exported.statusCode()).as(exported.body()).isEqualTo(200);
+            checkJoinBudget(storage, "retire-export", 2);
+            var retirement = (String) ((Map<?, ?>) JsonReader.parse(exported.body())).get("statement");
+            assertThat(retirement).contains("join-retire-drained-v1");
+            receipt.put("retire", true);
+            var wrong = control.sourceResponse("POST", base + "submit-join-receipt", receipt, null);
+            assertThat(wrong.statusCode()).isEqualTo(409);
+            assertThat(wrong.body()).contains("TS0480071");
+            checkJoinBudget(storage, "retire-reject", 1);
+            signing.update(retirement.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            receipt.put("signature", base64.encodeToString(signing.sign()));
+            var withdrawn = control.sourceResponse("POST", base + "submit-join-receipt", receipt, null);
+            assertThat(withdrawn.statusCode()).as(withdrawn.body()).isEqualTo(204);
+            checkJoinBudget(storage, "retire-submit", 2);
+            assertThat(owners.find(id).first().get("application", org.bson.Document.class)).containsKey("withdrawnAt");
+            assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(cache).countDocuments()).isZero();
         } finally {
             READINGS.clear();
         }
@@ -156,6 +205,9 @@ class NativePipelineCatalogBudgetIT {
                 && "insert".equals(group.get("command"))).mapToLong(group -> ((Number) group.get("started")).longValue()).sum()).isOne();
         assertThat(groups.stream().filter(group -> "join_target_owners".equals(group.get("collection")))
                 .mapToLong(group -> ((Number) group.get("started")).longValue()).sum()).isEqualTo(expected);
+        long heads = groups.stream().filter(group -> "join_progress".equals(group.get("collection")))
+                .mapToLong(group -> ((Number) group.get("started")).longValue()).sum();
+        assertThat(heads).isEqualTo(label.equals("retire-export") || label.equals("retire-submit") ? 1L : 0L);
         assertThat(((Number) ((Map<?, ?>) reading.get("mongo")).get("started")).longValue()).isLessThanOrEqualTo(256);
     }
 
@@ -210,6 +262,7 @@ class NativePipelineCatalogBudgetIT {
                 @Override protected boolean shouldNotFilter(HttpServletRequest request) {
                     String path = request.getRequestURI();
                     if ("POST".equals(request.getMethod()) && path.startsWith("/api/pipelines/join_resume:")) return false;
+                    if ("GET".equals(request.getMethod()) && path.equals("/api/pipelines/join_resume/start-checks")) return false;
                     return !"GET".equals(request.getMethod())
                             || !("/api/pipelines".equals(path) || path.matches("/api/pipelines/[^/]+"));
                 }
