@@ -248,9 +248,11 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 operation.claimUncertain = true;
                 if (replacementGeneration != null && !access(local).generation().equals(replacementGeneration))
                     throw unauthorized(local.pipeline);
-                boolean directFull = manualRows;
-                operation.directFull = directFull;
-                var selectedOwner = ensureOwner(local, manualCount, directFull);
+                boolean operatorFull = start == ManualStart.OPERATOR_FULL && operation.spec.mode() == ValidationMode.FULL
+                        && operation.spec.method() == ValidationMethod.FULL_COLUMN && saved.comparison().hasOperatorBindings();
+                // A shared owner claim does not grant direct-row startup, control or report semantics.
+                operation.directFull = manualRows;
+                var selectedOwner = ensureOwner(local, manualCount, manualRows || operatorFull ? start : ManualStart.NONE);
                 operation.claimUncertain = false;
                 if (selectedOwner == null) return operation.redirect();
                 var owner = selectedOwner.owner();
@@ -262,9 +264,8 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 if (!selectedOwner.obsoleteChecked() && !closeObsolete(local, owner, manualCount))
                     throw invalid("owner.obsoletePermissions");
                 if ((!manualCount || needsQuota(operation.spec))
-                        && !(directFull && local.access.settledManualHistory(node.get(), saved, operation.spec))
-                        && !(start == ManualStart.OPERATOR_FULL && saved.comparison().hasOperatorBindings()
-                                && local.access.settledFullHistory(node.get(), saved, operation.spec))) {
+                        && !(manualRows && local.access.settledManualHistory(node.get(), saved, operation.spec))
+                        && !(operatorFull && local.access.settledFullHistory(node.get(), saved, operation.spec))) {
                     NativeValidationReportHistory.reconcile(local.access,node.get(),saved,java.time.Clock.systemUTC(),
                             known->local.access.control().expire(new ValidationControlStore.Expiration(owner.lease.owner(),known)));
                 }
@@ -407,11 +408,11 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
 
     private record SelectedOwner(Owner owner, boolean obsoleteChecked) {}
 
-    private SelectedOwner ensureOwner(Pipeline local, boolean manualCount, boolean directFull) {
+    private SelectedOwner ensureOwner(Pipeline local, boolean manualCount, ManualStart rowStart) {
         var current = local.owner;
         if (current != null && !current.retired.get() && current.lease.authorized()) {
-            if (current.countingGeneration == 0) return initializeOwner(local, current, manualCount, directFull);
-            var observed = directFull ? access(local).settledRowLedger(current.lease.owner())
+            if (current.countingGeneration == 0) return initializeOwner(local, current, manualCount, rowStart);
+            var observed = rowStart != ManualStart.NONE ? access(local).settledRowLedger(current.lease.owner())
                     : closedCountLedger(current, manualCount);
             if (observed.isPresent()) {
                 var ledger = observed.orElseThrow();
@@ -423,7 +424,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                         && snapshot.countingGeneration() == current.countingGeneration)) return new SelectedOwner(current, false);
             }
             current.retire();
-            if (!manualCount && !directFull) current.lease.close();
+            if (!manualCount && rowStart == ManualStart.NONE) current.lease.close();
             local.owner = null;
         } else if (current != null) { current.retire(); local.owner = null; }
         var actualNode = node.get();
@@ -451,7 +452,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
             granted = tenure.claim();
             claims = new ClusterWorkloadClaims(tenure.claims(), membership);
             countAccess = tenure.access();
-        } else if (directFull) {
+        } else if (rowStart != ManualStart.NONE) {
             // The ordinary validation claim store advances both generations in one fenced write.
             // Keep the row quota, report birth and STARTING transition separate from COUNT.
             claims = new ClusterWorkloadClaims(access.claims(), membership);
@@ -484,11 +485,11 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         owner.countAccess = countAccess;
         local.owner = owner;
         owner.lease.maintain(timers.renewals, timers.deadlines, renewal, Duration.ofMillis(250)); owner.lease.require();
-        return initializeOwner(local, owner, manualCount, directFull);
+        return initializeOwner(local, owner, manualCount, rowStart);
     }
 
-    private SelectedOwner initializeOwner(Pipeline local, Owner owner, boolean manualCount, boolean directFull) {
-        var observed = directFull ? access(local).settledRowLedger(owner.lease.owner()) : Optional.<MongoConfigurationDomain.ValidationAccess.ClosedCountLedger>empty();
+    private SelectedOwner initializeOwner(Pipeline local, Owner owner, boolean manualCount, ManualStart rowStart) {
+        var observed = rowStart != ManualStart.NONE ? access(local).settledRowLedger(owner.lease.owner()) : Optional.<MongoConfigurationDomain.ValidationAccess.ClosedCountLedger>empty();
         if (observed.isEmpty()) {
             if (!closeObsolete(local, owner, manualCount)) throw invalid("owner.obsoletePermissions");
             observed = closedCountLedger(owner, manualCount);
@@ -503,7 +504,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         var control = ownerControl(local, owner, manualCount);
         var snapshot = control.snapshot(owner.lease.owner());
         // Reuse this reservation's cleanup only on an empty ledger. Recovery can change permissions.
-        boolean reusable = (directFull || manualCount && owner.countAccess != null) && snapshot.active().isEmpty();
+        boolean reusable = (rowStart == ManualStart.DIRECT_FULL || manualCount && owner.countAccess != null) && snapshot.active().isEmpty();
         if (!snapshot.active().isEmpty()) {
             // Recovery must validate the obsolete report under its original identity.
             var recovery = manualCount && owner.countAccess != null ? access(local).control() : control;

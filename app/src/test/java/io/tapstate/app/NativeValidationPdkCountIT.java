@@ -1028,6 +1028,23 @@ class NativeValidationPdkCountIT {
                     assertThat(next.revision()).isGreaterThan(saved.revision());
                     assertThat(history.settledFullHistory(node, saved, spec)).isFalse();
                     assertThat(history.settledFullHistory(node, next, spec)).isFalse();
+                    var prior = saved.full().permission().start().run().owner();
+                    var successor = new ValidationOwnerRouter.Request("flow", "task", f.task.generation(), next.revision(),
+                            next.full().nextStartSequence(), "FULL", UUID.randomUUID(), UUID.randomUUID().toString());
+                    var grant = f.owners.reserveManualOperators(successor);
+                    assertThat(grant.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+                    assertThat(grant.owner().claimGeneration()).isGreaterThan(prior.claimGeneration());
+                    assertThat(grant.owner().executionGeneration()).isGreaterThan(prior.executionGeneration());
+                    assertThat(f.owners.reserveManualOperators(successor)).isEqualTo(grant);
+                    var reserved = f.owners.original(successor, grant.owner());
+                    try (var attempt = f.owners.take(reserved)) {
+                        assertThat(attempt.manualDirectFull()).isFalse();
+                        assertThat(attempt.access().countHandles()).isEmpty();
+                        assertThatThrownBy(() -> attempt.access().control().snapshot(prior)).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+                        var run = new ValidationControlStore.Run(reserved.run(), attempt.countingGeneration(), reserved, attempt.spec());
+                        assertThatThrownBy(() -> attempt.startControl().join(run)).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+                        assertThat(f.tasks.read("flow", "task")).contains(next);
+                    }
                     assertThat(history.reports().history("flow", "task", ValidationMode.FULL, page).items()).isEqualTo(originals);
                 }
             }
