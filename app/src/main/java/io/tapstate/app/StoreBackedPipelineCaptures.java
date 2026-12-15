@@ -110,7 +110,7 @@ final class StoreBackedPipelineCaptures implements PipelineCaptures {
                 }
             }
             CaptureRunSpec runSpec = StoreBackedPipelineCaptureCoordinator.deriveSpec(
-                    pipelineId, pipeline.settings(), resolved, sourceResolution, spec.srs());
+                    pipelineId, pipeline.settings(), ref, resolved, sourceResolution, spec.srs());
             ids.add(CaptureId.of(runSpec).value());
         }
         return List.copyOf(ids);

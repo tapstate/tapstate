@@ -171,7 +171,7 @@ public final class PipelineDraftService {
         validateSourceNodeConfigs(draft);
         PipelineDraft created = new PipelineDraft(draft.pipelineId(), draft.schemaVersion(), 1, draft.mode(),
                 draft.name(), draft.description(), draft.graph(), draft.wizard(), baseArtifactHash, null, null,
-                now, now, draft.updatedBy());
+                now, now, draft.updatedBy(), draft.settings());
         PipelineDraftStore.Created committed = store.createWithDraft(created);
         return new WriteResult(committed.mutation(), committed.draft());
     }
@@ -220,7 +220,7 @@ public final class PipelineDraftService {
                 expectedRevision + 1, current.mode(), replacement.name(), replacement.description(),
                 replacement.graph(), replacement.wizard(), current.baseArtifactHash(),
                 current.publishedDraftRevision(), current.publishedArtifactHash(), current.createdAt(),
-                Instant.now(clock), requirePrincipal(principal));
+                Instant.now(clock), requirePrincipal(principal), replacement.settings());
         PipelineDraftMutation outcome = store.replace(pipelineId, expectedRevision, serverOwned);
         return new WriteResult(outcome, outcome == PipelineDraftMutation.REPLACED ? serverOwned : null);
     }
@@ -307,7 +307,7 @@ public final class PipelineDraftService {
         PipelineDraft rebased = new PipelineDraft(current.pipelineId(), current.schemaVersion(),
                 expectedRevision + 1, current.mode(), current.name(), current.description(), current.graph(),
                 current.wizard(), actualHash, current.publishedDraftRevision(), current.publishedArtifactHash(),
-                current.createdAt(), Instant.now(clock), requirePrincipal(principal));
+                current.createdAt(), Instant.now(clock), requirePrincipal(principal), current.settings());
         return store.rebase(pipelineId, expectedRevision, current.baseArtifactHash(), rebased);
     }
 
@@ -337,7 +337,7 @@ public final class PipelineDraftService {
         validateNewWizardMarkers(saved.wizard(), candidate.wizard());
         return new PipelineDraft(id, saved.schemaVersion(), revision, saved.mode(), candidate.name(), candidate.description(),
                 candidate.graph(), candidate.wizard(), saved.baseArtifactHash(), saved.publishedDraftRevision(),
-                saved.publishedArtifactHash(), saved.createdAt(), saved.updatedAt(), saved.updatedBy());
+                saved.publishedArtifactHash(), saved.createdAt(), saved.updatedAt(), saved.updatedBy(), candidate.settings());
     }
 
     /** Compiles an editor candidate in memory without saving a draft revision. */
@@ -355,7 +355,7 @@ public final class PipelineDraftService {
                 current.revision(), current.mode(), candidate.name(), candidate.description(),
                 candidate.graph(), candidate.wizard(), current.baseArtifactHash(),
                 current.publishedDraftRevision(), current.publishedArtifactHash(), current.createdAt(),
-                current.updatedAt(), current.updatedBy());
+                current.updatedAt(), current.updatedBy(), candidate.settings());
         if (candidate.mode() == PipelineDraft.Mode.WIZARD && candidate.wizard() != null
                 && (candidate.wizard().output() == null || !hasDestination(candidate.wizard().output()))) {
             try {
@@ -565,7 +565,7 @@ public final class PipelineDraftService {
         return new PipelineDraft(draft.pipelineId(), draft.schemaVersion(), draft.revision(), draft.mode(),
                 draft.name(), draft.description(), draft.graph(), draft.wizard(), draft.baseArtifactHash(),
                 draft.publishedDraftRevision(), draft.publishedArtifactHash(), draft.createdAt(),
-                draft.updatedAt(), requirePrincipal(principal));
+                draft.updatedAt(), requirePrincipal(principal), draft.settings());
     }
 
     private static String requirePrincipal(String principal) {

@@ -1,7 +1,7 @@
 # Current Preview Runtime Support
 
 This matrix is pinned to Tapstate commit
-`62f4db404ddd74919f85898c5054ccf7fc77109d`. The generated schema describes the
+`305d553281620e0aaf0e35b6fcf64591b8ee8f92`. The generated schema describes the
 complete `tapstate/v1` grammar; this file describes the narrower runtime wired at
 that commit. Update both this matrix and the repository upstream lock when the
 baseline changes.
@@ -13,15 +13,41 @@ members.
 
 ## Online authoring handoff
 
-When MCP exposes `source_draft`, use it to validate a structured Source config
-against the live connector contract and render canonical YAML. It does not write
-an artifact or create an audit record. The authoring sequence is local file
-creation, offline validation, `connection_test` and
-`connection_discover_schema` for every read Source, complete-closure
-`artifact_validate`, complete-closure `artifact_apply`, then optional Pipeline
-start. Sink-only connection suppliers are not discovered. Fix discovery or
-validation diagnostics before applying. Do not apply a standalone Source as a
-substitute for workspace authoring.
+Use `source_draft` for new configured Sources and the offline CLI for a
+complete local reference graph. Online creation validates and then applies the
+same drafts and options. For an explicit run request, test and discover read
+Sources before validating and start after apply succeeds.
+
+### Check stored-Source support
+
+The matrix below is a pinned runtime baseline. Stored-Source resolution is a
+separate live request capability. Confirm that the exposed `artifact_validate`
+and (for creation) `artifact_apply` schemas accept `resolveStored` before using
+it. A stdio sidecar can advertise the field while connected to an older server.
+`system_version` identifies the server release, but a candidate build may
+report the same number as a published release. Use a verified deployment or
+release identity if available. The published Tapstate v0.9.0 release does
+not accept `resolveStored`.
+
+When the required tools expose the option and the server is not known to
+lack it, submit the actual Pipeline with `resolveStored: true` to read-only
+`artifact_validate` first. Use its successful `valid: true` response before
+applying that same request. The offline CLI cannot check references to
+Sources that are only saved on the server.
+
+- If validation reports an unknown Source or a missing read mode, stop before
+  apply. Report the diagnostic and the affected ID. Correct only what the
+  user authorized and validate again. Do not drop the option or reconstruct
+  the Source to clear a business validation error.
+- If a tool lacks the option, a verified release lacks it, or the endpoint
+  explicitly rejects it as unsupported, use a complete batch only when the
+  user already provided or authorized submitting those definitions. Leave
+  `resolveStored` out. If the definitions exist only on the server, explain
+  that this endpoint cannot reuse them through this flow.
+- If the server returns a generic malformed-request error, keep the original
+  diagnostic and check the request shape or deployment identity. That error
+  alone does not identify an unsupported option. Never reveal, copy, or
+  request saved credentials to rebuild a batch.
 
 MCP availability is established by the tools exposed to the current agent
 session. A local `tapstate validate` result, shell command, or file inspection
@@ -85,31 +111,46 @@ Its `reason` decides the next step, and the two differ:
 | Source references | Table, step, source-qualified table, and regex references validate. | Check final stream bindings after resolving table selection, step ids and source qualification. |
 | Inline filter | CEL boolean expressions validate. | Explicit-key CDC checks old and new membership. DDL bypasses row predicates. |
 | Inline map | Rename, drop, literal, and `=CEL` rules validate. | Explicit-key CDC uses proven old and new projections. Renames carry key provenance when the entire key survives. |
-| Inline JavaScript | Script bodies validate structurally. | Runtime execution and static model inference are separate. Conditional, unknown or repeated outputs can prevent key proof. |
+| Inline JavaScript | Script bodies validate structurally. | Runtime execution and static AST model inference are separate. Conditional, unknown, or repeated outputs prevent uniqueness proof, while top-level non-container scalar outputs remain usable as non-unique match fields. |
 | Inline union | Multi-input list wiring validates. | Supported as a single-lane passthrough fan-in. |
 | Inline nest | Alias wiring and recursive array, object, and pathless flat children validate. | Supported. Flat accepts one-to-one and many-to-one; a live one-to-many match stops with `TS0490014`. Known model collisions are refused before start and actual-row collisions stop with `TS0490005`. |
 | Inline join | Alias wiring, engine, and SQL validate. | The server compiles supported joins against discovered inputs. Check the compiled output identity before using it for matching. |
 | Transform `use` | Reusable transform definitions and use sites validate. | Check the resolved definition and field provenance at each use site. |
-| Inline `serve.sync` | Sync elements, modes, DDL, `on_full_load`, `execution`, rename, and match fields validate (`serve.sync` has no `options` member). | Supports fan-out. Explicit upsert keys require model and destination checks. See the matching section below. |
+| Inline `serve.sync` | Sync elements, modes, DDL, `on_full_load`, `execution`, rename, match fields, and `create_match_index` validate (`serve.sync` has no `options` member). | Supports fan-out. Proven unique keys split key changes into delete+upsert; non-unique scalar keys upsert by `after`; optional `create_match_index: true` creates a matching index during target preparation. See the matching section below. |
 | Serve `use` | Reusable serve definitions and use sites validate. | Verify the resolved sync elements and table names for each use site. |
 | `serve.query` | REST, GraphQL, and MCP query declarations validate. | Not executed by the DAG builder. |
 | `serve.push` | Push source, topic, format, and options validate. | Not executed by the DAG builder. |
 | Inline or reusable view | View wiring, tiered storage, and schema policy validate. | Verify the resolved view target and store on the connected server before claiming availability. |
 
-The published 0.9.0 Linux CLI validates `straight-cdc`, `filter-and-map` and
-`nested-document`. The three `match-*` examples require the source commit
-above. Both builds report 0.9.0. The published binary reports `TS0010002` for
-`match_fields`. Preserve the requested selection and validate with a compatible
-build before applying. Check server support independently.
+The published 0.10.1 Linux CLI and the pinned source commit above both report
+0.10.1 and validate all six bundled examples, including `match_fields`,
+`match_fields_by_table`, and `create_match_index`. Older releases such as 0.9.0
+report `TS0010002` for explicit match fields and `create_match_index`. Preserve
+the requested selection and validate with a compatible build before applying.
+Check server support independently.
 
 ## Matching and recovery
 
 A change to a key value during CDC differs from changing which columns identify
-a row. For a supported Atlas move, the writer uses the old key to update one
-document in place and retains its original `_id`. Require confirmation of
-exactly one modification. Stop for missing old values, an unmatched old key,
-a conflicting new key or another unique-index conflict. Inspect the source
-images, target constraints and affected documents before retrying.
+a row. For a proven unique explicit match key, a key change splits into a delete
+of the old key followed by an upsert of the new key through standard connector
+writes (no in-place key update; target documents receive a new `_id` when
+recreated). Target physical unique indexes covering the exact match fields are
+verified before startup for proven unique keys. When the connector supports
+transactions, the delete and upsert run inside one transaction; otherwise a
+failed move attempts to restore the deleted source row if neither key is
+present. Stop for missing old values, an ambiguous or missing source row, a
+conflicting destination key, unconfirmed writes, or a target unique-index
+conflict. Inspect the source images, target constraints, and affected documents
+before retrying.
+
+Non-unique top-level scalar match fields do not require a target unique index or
+cross-lane key-move coordination. Inserts and updates execute as plain upserts
+keyed strictly on the `after` image and never modify or delete old-key rows.
+Deletes match by `before` and stop if a selected match field is missing or null.
+Switching to or from non-unique match fields on a previously started pipeline
+with retained state refuses with `TS0480050` and requires full replacement or a
+separate target.
 
 Nest can combine several changes into one document. Compare the new output
 with the last emitted key per root and destination. A delete needs that saved
@@ -153,11 +194,11 @@ If startup refuses the change, keep the state and inspect the reported code.
 After a lost acknowledgement, the write may already have committed and the
 old key may have been reused. Keep the protected interval. Resume only when
 durable writer progress, old-writer exclusion and the source resume position
-prove that replay cannot repeat the move against another document. Finding
-the new key may identify an unrelated document. Zero modifications may mean
-that the old document was already moved or that it was never found. Reconcile
-the original document identity, source range and confirmed writes together.
-Clearing state cannot resolve an uncertain write.
+prove that replay cannot repeat the key change against another document. Finding
+the new key may identify an unrelated document. An absent old key may mean that
+the old document was already deleted or moved, or that it was never found.
+Reconcile the original document identity, source range and confirmed writes
+together. Clearing state cannot resolve an uncertain write.
 
 Clearing state on a pipeline that has used explicit `match_fields` or
 `match_fields_by_table` enforces full replacement before restart: `read_mode`
@@ -188,7 +229,7 @@ The current assembly uses only part of the accepted surface:
 | `source.options`, table `filter`, `pk`, and table `options` | Accepted but ignored by the current capture translation. Only the selected table name is carried. |
 | Transform `options` and `experimental` | Accepted but ignored by the current stateless transform binding. |
 | `serve.sync.source`, `write_mode`, `ddl`, `on_full_load`, `execution` | Used by sink assembly (`serve.sync` has no `options` member in `tapstate/v1`). |
-| `serve.sync.rename`, `match_fields`, `match_fields_by_table` | Apply the exact final-table override, then the default, then the inferred key. Verify connector constraints independently. |
+| `serve.sync.rename`, `match_fields`, `match_fields_by_table`, `create_match_index` | Apply the exact final-table override, then the default, then the inferred key. Proven unique keys split key changes into delete+upsert; non-unique scalar keys upsert by `after`. Optional `create_match_index: true` creates a unique or non-unique index on the effective write key during target preparation (skipped with a warning when the connector lacks index creation). |
 | View storage/schema and serve query/push options | Accepted but no runtime surface consumes them. |
 
 Do not convert an ignored field into a run claim. Preserve it as authored intent

@@ -189,7 +189,8 @@ public final class PipelineCatalogService {
                         : PipelineCatalogItem.UiState.of(state, hasArtifact),
                 target, observed, commandFailure != null ? commandFailure : observation == null ? null : observation.failure(),
                 observation == null ? null : observation.observedAt(),
-                intent.failure(), stopState(intent.desired(), stateFacts, state, recoveryAtRest), startRefusal);
+                intent.failure(), stopState(intent.desired(), stateFacts, state, recoveryAtRest), startRefusal,
+                observation == null ? null : observation.lastIncrementalEvent());
     }
 
     private static PipelineCatalogItem.Status retiringStatus(boolean hasArtifact, CatalogIntent intent) {
