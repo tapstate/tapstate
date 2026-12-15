@@ -71,9 +71,13 @@ class PipelineAssistantController {
     private static final String SCOPE_SELECTION_REQUIRED = "scopeSelectionRequired";
     private static final String SCHEMA_UNAVAILABLE = "schemaUnavailable";
     private static final String REASON = "reason";
+    private static final String REASON_ID = "reasonId";
     private static final String MESSAGE = "message";
     private static final String SOLUTION = "solution";
     private static final String TABLES = "tables";
+    private static final String TABLE = "table";
+    private static final String RELATED = "related";
+    private static final String UNION = "union";
     private static final String PROPOSAL_ENABLED = "proposalEnabled";
     private static final int MAX_AUTO_SOURCES = 3;
     private static final int MAX_AUTO_TABLES = 40;
@@ -312,9 +316,9 @@ class PipelineAssistantController {
         if (selection.sourceIds().isEmpty() && sourceIds.size() > MAX_AUTO_SOURCES) {
             Map<String, Object> scoped = new LinkedHashMap<>();
             requireSourceSelection(scoped, sourceIds);
-            Map<String, Object> workingWizard = validateWorkingWizard(base, rawWorkingWizard, scoped);
+            ValidatedWorkingWizard workingWizard = validateWorkingWizard(base, rawWorkingWizard, scoped);
             Map<String, Object> result = assembleContext(scoped, currentWizard, inputSelectionPending,
-                    workingWizard, lastValidationDiagnostics, focus);
+                    workingWizard.view(), lastValidationDiagnostics, focus);
             if (!fitsContext(result, fitsRequest)) {
                 return omitOversizedSchema(scoped, List.of(), currentWizard, inputSelectionPending,
                         lastValidationDiagnostics, focus, fitsRequest);
@@ -328,9 +332,9 @@ class PipelineAssistantController {
                 || (inputSelectionPending && tableCount > MAX_AUTO_TABLES)) {
             Map<String, Object> scoped = new LinkedHashMap<>();
             requireSourceSelection(scoped, discovered);
-            Map<String, Object> workingWizard = validateWorkingWizard(base, rawWorkingWizard, scoped);
+            ValidatedWorkingWizard workingWizard = validateWorkingWizard(base, rawWorkingWizard, scoped);
             Map<String, Object> result = assembleContext(scoped, currentWizard, inputSelectionPending,
-                    workingWizard, lastValidationDiagnostics, focus);
+                    workingWizard.view(), lastValidationDiagnostics, focus);
             if (!fitsContext(result, fitsRequest)) {
                 return omitOversizedSchema(scoped, discovered, currentWizard, inputSelectionPending,
                         lastValidationDiagnostics, focus, fitsRequest);
@@ -342,16 +346,17 @@ class PipelineAssistantController {
         Map<String, Object> scoped = new LinkedHashMap<>();
         scoped.put(SOURCES, inventory);
         scoped.put(PROPOSAL_ENABLED, !inventory.isEmpty());
-        Map<String, Object> workingWizard = validateWorkingWizard(base, rawWorkingWizard, scoped);
+        ValidatedWorkingWizard workingWizard = validateWorkingWizard(base, rawWorkingWizard, scoped);
         Map<String, Object> result = assembleContext(scoped, currentWizard, inputSelectionPending,
-                workingWizard, lastValidationDiagnostics, focus);
+                workingWizard.view(), lastValidationDiagnostics, focus);
         if (fitsContext(result, fitsRequest)) return result;
-        if (!selectedOnly && !selection.tables().isEmpty()) {
-            inventory = sourceInventory(discovered, selection.tables(), true);
+        Map<String, Set<String>> reducedTables = mergeSelectedTables(selection.tables(), workingWizard.tables());
+        if (!selectedOnly && !reducedTables.isEmpty()) {
+            inventory = sourceInventory(discovered, reducedTables, true);
             scoped.put(SOURCES, inventory);
             scoped.put(PROPOSAL_ENABLED, !inventory.isEmpty());
             result = assembleContext(scoped, currentWizard, inputSelectionPending,
-                    workingWizard, lastValidationDiagnostics, focus);
+                    workingWizard.view(), lastValidationDiagnostics, focus);
             if (fitsContext(result, fitsRequest)) return result;
         }
         return omitOversizedSchema(scoped, discovered, currentWizard, inputSelectionPending,
@@ -376,8 +381,13 @@ class PipelineAssistantController {
         return ordered;
     }
 
-    private Map<String, Object> validateWorkingWizard(PipelineDraft base, Object raw, Map<String, Object> scopeContext) {
-        if (raw == null) return Map.of();
+    private record ValidatedWorkingWizard(Map<String, Object> view, Map<String, Set<String>> tables) {
+        private static final ValidatedWorkingWizard EMPTY = new ValidatedWorkingWizard(Map.of(), Map.of());
+    }
+
+    private ValidatedWorkingWizard validateWorkingWizard(PipelineDraft base, Object raw,
+            Map<String, Object> scopeContext) {
+        if (raw == null) return ValidatedWorkingWizard.EMPTY;
         if (!(raw instanceof Map<?, ?>)) throw malformed("workingWizard must be an object");
         Map<String, Object> candidate = AssistantWizardJson.object(raw);
         if (JsonWriter.write(candidate).getBytes(StandardCharsets.UTF_8).length > MAX_WORKING_WIZARD_BYTES) {
@@ -391,12 +401,51 @@ class PipelineAssistantController {
             AssistantWizardJson.validateViewShape(candidate);
             Map<String, Object> wire = AssistantWizardJson.wire(candidate, wizard(base));
             enforceScope(base, wire, scopeContext);
-            return AssistantWizardJson.candidateView(wire);
+            return new ValidatedWorkingWizard(AssistantWizardJson.candidateView(wire), wireSelectedTables(wire));
         } catch (IllegalArgumentException invalid) {
             throw malformed("workingWizard has an invalid shape");
         } catch (TapstateException invalid) {
             if (invalid.code() == ControlError.MALFORMED_REQUEST) throw invalid;
             throw malformed("workingWizard references invalid or out-of-scope inputs");
+        }
+    }
+
+    private static Map<String, Set<String>> mergeSelectedTables(Map<String, Set<String>> primary,
+            Map<String, Set<String>> additional) {
+        if (additional.isEmpty()) return primary;
+        Map<String, Set<String>> merged = new LinkedHashMap<>();
+        primary.forEach((sourceId, tables) -> merged.put(sourceId, new LinkedHashSet<>(tables)));
+        additional.forEach((sourceId, tables) ->
+                merged.computeIfAbsent(sourceId, ignored -> new LinkedHashSet<>()).addAll(tables));
+        return merged;
+    }
+
+    private static Map<String, Set<String>> wireSelectedTables(Map<String, Object> wire) {
+        Set<String> sourceIds = new LinkedHashSet<>();
+        Map<String, Set<String>> tables = new LinkedHashMap<>();
+        Map<String, Object> root = AssistantWizardJson.object(wire.get("root"));
+        addSelectedInput(AssistantWizardJson.text(root.get(SOURCE_ID)),
+                AssistantWizardJson.text(root.get(TABLE)), sourceIds, tables);
+        addWireUnionTables(root.get(PRE_TRANSFORMS), sourceIds, tables);
+        for (Object rawRelation : AssistantWizardJson.list(wire.get(RELATED))) {
+            Map<String, Object> relation = AssistantWizardJson.object(rawRelation);
+            addSelectedInput(AssistantWizardJson.text(relation.get(SOURCE_ID)),
+                    AssistantWizardJson.text(relation.get(TABLE)), sourceIds, tables);
+            addWireUnionTables(relation.get(PRE_TRANSFORMS), sourceIds, tables);
+        }
+        addWireUnionTables(wire.get(TRANSFORMS), sourceIds, tables);
+        return tables;
+    }
+
+    private static void addWireUnionTables(Object rawTransforms, Set<String> sourceIds,
+            Map<String, Set<String>> tables) {
+        for (Object rawTransform : AssistantWizardJson.list(rawTransforms)) {
+            Map<String, Object> transform = AssistantWizardJson.object(rawTransform);
+            if (!UNION.equals(transform.get("type"))) continue;
+            Object rawInputs = AssistantWizardJson.object(transform.get(FIELDS)).get("from");
+            if (rawInputs instanceof List<?> inputs) {
+                for (Object rawInput : inputs) addQualifiedTableRef(rawInput, sourceIds, tables);
+            }
         }
     }
 
@@ -407,21 +456,33 @@ class PipelineAssistantController {
         }
         List<Map<String, Object>> sanitized = new ArrayList<>();
         for (Object item : items) {
-            if (!(item instanceof Map<?, ?>)) throw malformed("lastValidationDiagnostics must contain objects");
-            Map<String, Object> entry = AssistantWizardJson.object(item);
-            String code = safeDiagnosticText(entry.get("code"), 64);
-            if (code == null || !code.matches("[A-Za-z0-9._-]{1,64}")) {
-                throw malformed("lastValidationDiagnostics entries require a valid code");
-            }
-            Map<String, Object> clean = new LinkedHashMap<>();
-            clean.put("code", code);
-            for (String key : List.of("path", "reasonId", REASON)) {
-                String value = safeDiagnosticText(entry.get(key), 256);
-                if (value != null) clean.put(key, value);
-            }
-            sanitized.add(Map.copyOf(clean));
+            sanitized.add(sanitizeDiagnosticEntry(item));
         }
         return List.copyOf(sanitized);
+    }
+
+    private static Map<String, Object> sanitizeDiagnosticEntry(Object item) {
+        if (!(item instanceof Map<?, ?>)) throw malformed("lastValidationDiagnostics must contain objects");
+        Map<String, Object> entry = AssistantWizardJson.object(item);
+        String code = safeDiagnosticText(entry.get("code"), 64);
+        if (code == null || !code.matches("[A-Za-z0-9._-]{1,64}")) {
+            throw malformed("lastValidationDiagnostics entries require a valid code");
+        }
+        Map<String, Object> clean = new LinkedHashMap<>();
+        clean.put("code", code);
+        putDiagnosticField(clean, "path", entry.get("path"));
+        putDiagnosticField(clean, REASON_ID, entry.get(REASON_ID));
+        String reason = safeDiagnosticText(entry.get(REASON), 256);
+        if (reason == null && entry.get("params") instanceof Map<?, ?> params) {
+            reason = safeDiagnosticText(params.get(REASON), 256);
+        }
+        if (reason != null) clean.put(REASON, reason);
+        return Map.copyOf(clean);
+    }
+
+    private static void putDiagnosticField(Map<String, Object> target, String key, Object raw) {
+        String value = safeDiagnosticText(raw, 256);
+        if (value != null) target.put(key, value);
     }
 
     private static String safeDiagnosticText(Object raw, int maxLength) {
@@ -518,11 +579,11 @@ class PipelineAssistantController {
         }
         Map<String, Set<String>> allowedTables = sourceTables(scopeContext);
         List<Map<String, Object>> inputs = new ArrayList<>(); inputs.add(AssistantWizardJson.object(candidate.get("root")));
-        inputs.addAll(AssistantWizardJson.list(candidate.get("related")).stream().map(AssistantWizardJson::object).toList());
+        inputs.addAll(AssistantWizardJson.list(candidate.get(RELATED)).stream().map(AssistantWizardJson::object).toList());
         for (var input : inputs) {
             String source = AssistantWizardJson.text(input.get(SOURCE_ID));
             if (!allowedTables.containsKey(source)) throw malformed("candidate references an unselected Source");
-            if (!allowedTables.get(source).contains(AssistantWizardJson.text(input.get("table")))) {
+            if (!allowedTables.get(source).contains(AssistantWizardJson.text(input.get(TABLE)))) {
                 throw malformed("candidate references an unknown table");
             }
         }
@@ -556,7 +617,7 @@ class PipelineAssistantController {
         Map<String, Object> root = AssistantWizardJson.object(candidate.get("root"));
         transforms.addAll(AssistantWizardJson.list(root.get(PRE_TRANSFORMS)).stream()
                 .map(AssistantWizardJson::object).toList());
-        for (Object rawRelation : AssistantWizardJson.list(candidate.get("related"))) {
+        for (Object rawRelation : AssistantWizardJson.list(candidate.get(RELATED))) {
             Map<String, Object> relation = AssistantWizardJson.object(rawRelation);
             transforms.addAll(AssistantWizardJson.list(relation.get(PRE_TRANSFORMS)).stream()
                     .map(AssistantWizardJson::object).toList());
@@ -564,7 +625,7 @@ class PipelineAssistantController {
         transforms.addAll(AssistantWizardJson.list(candidate.get(TRANSFORMS)).stream()
                 .map(AssistantWizardJson::object).toList());
         for (Map<String, Object> transform : transforms) {
-            if (!"union".equals(transform.get("type"))) continue;
+            if (!UNION.equals(transform.get("type"))) continue;
             Map<String, Object> fields = AssistantWizardJson.object(transform.get(FIELDS));
             Object rawInputs = fields.get("from");
             if (!(rawInputs instanceof List<?> inputs) || inputs.isEmpty()) {
@@ -652,19 +713,23 @@ class PipelineAssistantController {
     private static void addUnionTables(List<PipelineDraft.Transform> transforms,
             Set<String> sourceIds, Map<String, Set<String>> tables) {
         for (PipelineDraft.Transform transform : transforms) {
-            if (!"union".equals(transform.type())) continue;
+            if (!UNION.equals(transform.type())) continue;
             Object rawInputs = transform.fields().get("from");
-            if (!(rawInputs instanceof List<?> inputs)) continue;
-            for (Object rawInput : inputs) {
-                if (!(rawInput instanceof String input) || !input.equals(input.trim())) continue;
-                int separator = input.indexOf('.');
-                if (separator < 1 || separator == input.length() - 1) continue;
-                String sourceId = input.substring(0, separator);
-                String tableName = input.substring(separator + 1);
-                if (!sourceId.isBlank() && !tableName.isBlank()) {
-                    addSelectedInput(sourceId, tableName, sourceIds, tables);
-                }
+            if (rawInputs instanceof List<?> inputs) {
+                for (Object rawInput : inputs) addQualifiedTableRef(rawInput, sourceIds, tables);
             }
+        }
+    }
+
+    private static void addQualifiedTableRef(Object rawInput, Set<String> sourceIds,
+            Map<String, Set<String>> tables) {
+        if (!(rawInput instanceof String input) || !input.equals(input.trim())) return;
+        int separator = input.indexOf('.');
+        if (separator < 1 || separator == input.length() - 1) return;
+        String sourceId = input.substring(0, separator);
+        String tableName = input.substring(separator + 1);
+        if (!sourceId.isBlank() && !tableName.isBlank()) {
+            addSelectedInput(sourceId, tableName, sourceIds, tables);
         }
     }
     private PipelineDraft current(String id, long revision) {
@@ -681,7 +746,7 @@ class PipelineAssistantController {
         entry.put("code", errorCode.code());
         entry.put("params", safeParams);
         if (path != null && !path.isBlank()) entry.put("path", path);
-        if (reasonId != null && !reasonId.isBlank()) entry.put("reasonId", reasonId);
+        if (reasonId != null && !reasonId.isBlank()) entry.put(REASON_ID, reasonId);
         Map<String, Object> renderArgs = renderArgs(errorCode, safeParams, pipelineId);
         var rendered = catalog.renderAvailable(errorCode.code(), renderArgs, locale);
         if (rendered.isPresent()) {
@@ -757,7 +822,7 @@ class PipelineAssistantController {
         return failure;
     }
     private static Map<String, Object> safeDiagnosticParams(Map<String, Object> params) {
-        Set<String> safeNames = Set.of("path", "field", "ref", "source", "table");
+        Set<String> safeNames = Set.of("path", "field", "ref", "source", TABLE);
         Map<String, Object> safe = new LinkedHashMap<>();
         for (String name : safeNames) {
             Object value = params.get(name);
