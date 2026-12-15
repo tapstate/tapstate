@@ -313,8 +313,18 @@ class CloudAuthApiTest {
                 "/pipelines-extra",
                 "/pipelines/%ZZ",
                 "/pipelines\r\nX-Injected: 1",
-                "/pipelines?q=ok\nX-Injected: 1",
-                "/pipelines?q=" + "a".repeat(ExchangeRedirectTarget.MAX_LENGTH));
+                "/pipelines?q=ok\nX-Injected: 1");
+    }
+
+    @Test
+    void handoffFallsBackToRootWhenNextExceedsMaxLength() throws Exception {
+        MockMvc mvc = mvc(AuthenticationMode.CLOUD, true, false);
+        String oversized = "/pipelines?q=" + "a".repeat(ExchangeRedirectTarget.MAX_LENGTH);
+        var response = mvc.perform(handoff("short-code").param("next", oversized))
+                .andExpect(status().isFound()).andReturn().getResponse();
+        assertThat(response.getHeader(HttpHeaders.LOCATION)).isEqualTo("/");
+        assertThat(response.getHeader(HttpHeaders.SET_COOKIE))
+                .contains(CloudSessionCookies.NAME + "=tcs_", "Max-Age=604800");
     }
 
     @Test
