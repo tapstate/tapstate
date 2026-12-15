@@ -60,12 +60,13 @@ class ArtifactController {
 
     @Verb("artifact.apply")
     @PostMapping("/artifacts:apply")
-    ApplyResult apply(@RequestBody ApplyRequest request) {
+    ApplyResult apply(@RequestBody ApplyRequest request, jakarta.servlet.http.HttpServletRequest http) {
         // Refuse a body with no drafts array at the boundary as a coded 400, rather than letting a null trip
         // the service's bare invariant guard (a 500). A missing body is already a framework-level 400 upstream.
         List<ArtifactDraft> drafts = requireDrafts(request);
         try {
-            return applyService.apply(AuthenticatedCaller.subject(), drafts, request.usesStoredReferences());
+            return applyService.apply(AuthenticatedCaller.subject(), drafts, request.usesStoredReferences(),
+                    CloudAnalyticsActor.resolve(http));
         } catch (TapstateException failure) {
             if (isMissingSource(failure.code().code(), failure.args())) {
                 throw new SourceReferenceRefusal(failure, request.usesStoredReferences());
