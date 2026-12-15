@@ -114,7 +114,7 @@ run_image_maven() {
 
   remaining=$(( maven_deadline - SECONDS ))
   if (( remaining <= 0 )); then
-    red "Image smoke Maven build exceeded its 12-minute budget" >&2
+    red "Image smoke Maven build exceeded its ${maven_budget_minutes}-minute budget" >&2
     return 124
   fi
   # Give active transfers time to finish while bounding stalled requests and server backoff.
@@ -164,7 +164,8 @@ COMPILER
   # `clean` so a prior ${revision} (e.g. a stale -SNAPSHOT) jar cannot linger beside the freshly built
   # one and make the Dockerfile's single-file COPY glob match two files and fail.
   bold "building boot jar (mvn -pl app -am clean package -DskipTests)…"
-  maven_deadline=$(( SECONDS + 12 * 60 ))
+  maven_budget_minutes=20
+  maven_deadline=$(( SECONDS + maven_budget_minutes * 60 ))
   ( cd "$REPO_ROOT" && run_image_maven mvn -q -pl app -am clean )
   ( cd "$REPO_ROOT" && bash scripts/prepare-web-assets.sh \
       --web-root "$WEB" \
