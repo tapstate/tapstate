@@ -7,6 +7,7 @@ import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.SourceRef;
@@ -213,6 +214,22 @@ class PipelineDraftCompilerTest {
                 List.of(new io.tapstate.core.model.SyncElement(
                         "atlas_customer_orders", "atlas", io.tapstate.core.model.WriteMode.UPSERT,
                         new RenameSpec(Map.of("orders", "customer_orders"), null, null, null), null)), null, null));
+    }
+
+    @Test
+    void compilesAnExplicitWizardSnapshotOnlySelectionWithoutChangingTheDefault() {
+        var template = wizardDraft();
+        assertThat(compiler.compile(template).settings()).isNull();
+
+        var wizard = template.wizard();
+        var snapshot = new PipelineDraft(template.pipelineId(), template.schemaVersion(),
+                template.revision(), template.mode(), template.name(), template.description(), null,
+                new PipelineDraft.Wizard(wizard.root(), wizard.related(), wizard.transforms(), wizard.output(),
+                        wizard.sourceNodeConfigs(), ReadMode.SNAPSHOT_ONLY),
+                template.baseArtifactHash(), template.publishedDraftRevision(), template.publishedArtifactHash(),
+                template.createdAt(), template.updatedAt(), template.updatedBy());
+
+        assertThat(compiler.compile(snapshot).settings().readMode()).isEqualTo(ReadMode.SNAPSHOT_ONLY);
     }
 
     @Test

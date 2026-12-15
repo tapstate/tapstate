@@ -1,6 +1,6 @@
 # Sharded tests and their merge-blocking aggregate build gate.
-# PRs and pushes to main run all unit tests and selected integration tests.
-# Manual runs and version tags verify the full reactor.
+# PRs, main and maintenance pushes, and release SonarQube runs use all unit tests
+# and selected integration tests. Ordinary manual runs verify the full reactor.
 # Docs frontmatter validation (gen-index --check) lives with the docs in the
 # separate private repo and is not run here. The zero-agent-footprint gate is a
 # separate workflow (no-agent-footprint.yml).
@@ -95,10 +95,15 @@ jobs:
       - name: Derive the test selection from the current reactor
         if: steps.scope.outputs.docs-only != 'true'
         id: plan
+        env:
+          RELEASE_SONAR: ${{ inputs.release-sonar }}
         run: |
           selection=()
-          if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push &&
-                  ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/maintenance/* ) ) ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ||
+                ( "$GITHUB_EVENT_NAME" == push &&
+                  ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/maintenance/* ) ) ||
+                ( "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/tags/v* &&
+                  "$RELEASE_SONAR" == true ) ]]; then
             selection+=(--fast)
           fi
           .github/scripts/ci-shard.sh plan --root . --durations .github/ci-test-durations.json "${selection[@]}" --output "$RUNNER_TEMP/shards.json"
@@ -901,7 +906,7 @@ jobs:
           shellcheck install/install-smoke-test.sh
           shellcheck -s sh deploy/quickstart/quickstart.sh
           shellcheck deploy/quickstart/quickstart-smoke.sh install/_event-sink.sh
-          shellcheck deploy/quickstart/quickstart-smoke-test.sh
+          shellcheck deploy/quickstart/quickstart-smoke-test.sh deploy/quickstart/local-op-test.sh
           shellcheck deploy/docker/image-smoke.sh deploy/docker/image-smoke-test.sh deploy/docker/image-smoke-fixture-test.sh
           shellcheck deploy/docker/dockerfile-smoke.sh
           shellcheck deploy/docker/dockerfile-smoke-test.sh
@@ -930,6 +935,9 @@ jobs:
       - name: quickstart smoke
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash deploy/quickstart/quickstart-smoke.sh
+      - name: Local OP launcher checks
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        run: bash deploy/quickstart/local-op-test.sh
       - name: quickstart smoke verdict tests
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash deploy/quickstart/quickstart-smoke-test.sh

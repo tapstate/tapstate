@@ -19,6 +19,7 @@ import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.model.Settings;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.model.WriteMode;
 import io.tapstate.core.sql.SqlFrontEnd;
@@ -139,7 +140,9 @@ public final class PipelineDraftCompiler {
 
     private record WizardFlow(List<SourceRef> sources, List<Step> steps, String terminal, String outputInputTable) {
         PipelineResource pipeline(PipelineDraft draft, ServeBlock serve) {
-            return new PipelineResource(draft.pipelineId(), metadata(draft), sources, steps, null, serve, null, Map.of());
+            var readMode = draft.wizard().readMode();
+            var settings = readMode == null ? null : new Settings(null, null, null, null, readMode, null);
+            return new PipelineResource(draft.pipelineId(), metadata(draft), sources, steps, null, serve, settings, Map.of());
         }
     }
 

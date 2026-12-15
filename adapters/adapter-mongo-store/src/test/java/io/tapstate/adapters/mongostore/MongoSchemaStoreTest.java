@@ -17,6 +17,7 @@ import java.util.stream.Stream;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 /**
@@ -355,5 +356,29 @@ class MongoSchemaStoreTest {
 
         assertThat(thrown).isInstanceOf(TapstateException.class);
         assertThat(((TapstateException) thrown).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+    }
+
+    @Test
+    void batchDecodeConvertsMalformedEnvelopeAndTableTypesToDocumentUnreadableWithoutChangingDirectDecoder() {
+        Document badVersion = new Document("_id", "bad-version").append("modelVersion", "bad");
+        assertThatThrownBy(() -> MongoSchemaStore.batchCarriesResolvedTypes(badVersion, "bad-version"))
+                .isInstanceOf(TapstateException.class)
+                .satisfies(error -> {
+                    TapstateException coded = (TapstateException) error;
+                    assertThat(coded.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(coded.args()).containsEntry("id", "bad-version");
+                });
+        assertThat(MongoSchemaStore.batchCarriesResolvedTypes(
+                new Document("_id", "ok").append("modelVersion", MongoSchemaStore.RESOLVED_TYPES), "ok")).isTrue();
+
+        Document envelope = new Document("_id", "orders-db").append("connectorId", "mysql").append("discoveredAt", 1L);
+        assertThatThrownBy(() -> MongoSchemaStore.decodeBatchEntry("orders-db",
+                new Document("_id", "orders-db").append("connectorId", 99).append("discoveredAt", 1L), List.of()))
+                .isInstanceOf(TapstateException.class)
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        assertThatThrownBy(() -> MongoSchemaStore.decodeBatchEntry(
+                "orders-db", envelope, List.of(new Document("name", 12345))))
+                .isInstanceOf(TapstateException.class)
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
     }
 }

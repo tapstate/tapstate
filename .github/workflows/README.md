@@ -10,8 +10,11 @@ trigger policy or test ownership must retain those regressions.
 Pull requests and pushes to `main` run all discovered unit and architecture
 tests plus the integration methods, examples, and classes in
 [`ci-fast-integration.json`](../ci-fast-integration.json). New integration
-tests join full regression automatically. Manual CI and `v*` tags run the
-full reactor. Automatic feature-branch testing runs on pull request creation
+tests join full regression automatically. Release SonarQube dispatches on
+version tags use the same test selection as pushes to `main`. The workflow
+builds coverage at the tagged commit and checks the quality gate for that
+version. Ordinary manual CI runs the full reactor, including on tags.
+Automatic feature-branch testing runs on pull request creation
 and updates.
 This avoids a second suite both when a pull request already exists and when it
 is opened after a branch push. Before opening a pull request, explicitly run
@@ -205,6 +208,32 @@ set and witness admission must agree; adding unchecked files to a cache is not
 a replacement for building the selected artifacts. For a pinned-artifact
 comparison, choose the `release` connector input policy on a manual Nightly run.
 
+Feature Connector keeps ten workers. The planner reserves the declared default-fork
+classes and balances the remaining witnesses by measured duration, putting at least
+one published example on each reused-JVM worker. Test classes stay whole; published
+specifications run as one unit with both tiers. The duration file uses conservative
+observations from five Nightly batches, including observed lower bounds for truncated
+runs. Register each new witness in the duration file and review that its fixtures
+can run with the shared JVM and alongside other jobs. Use a measured timing or an
+explicit `null` for a reviewed witness awaiting timing. The planner budgets 180
+seconds for a provisional entry and rejects unregistered witnesses. Keep witnesses
+requiring the default-fork profile on the declared exception list.
+
+The Feature matrix includes setup and evidence in its 45-minute daily target and
+60-minute job cap. The planner adds a 210-second allowance to estimated test time
+and reports over-budget workers. Reaching the daily target emits a warning and
+lets tests continue. The job stops selected tests at minute 53 to retain available
+receipts and reports. Partial coverage still fails admission. A Basic + Feature batch caps its Reactor matrices
+at two workers per lane and its native CLI matrix at three. With ten Connector
+workers per lane, this leaves three concurrent jobs for the image and gate branches.
+
+For pre-merge diagnostics, manually dispatch Nightly Feature Test on a non-default
+branch with `connector-only=true` and the exact branch head. This mode uses
+upstream connector inputs and records partial evidence. It runs the Feature
+connector plan, workers and aggregate without entering the Cloud build, Reactor,
+CLI, distribution or full Feature gate. External live Atlas fixtures require
+the ordinary controlled workflow.
+
 External managed Atlas acceptance is temporarily deferred under
 [#702](https://github.com/tapstate/tapstate/issues/702). The exact four live classes
 are listed in `.github/connector-witness-deferrals.json`; their unchanged tests
@@ -365,16 +394,20 @@ policy of that environment must allow the selected Tapstate ref.
 
 ## Maintenance releases
 
-Dispatch **Release** from `main`. Leave **Maintenance tag** empty for the latest
-release line and select the bump. To patch an older minor line of the current
-major, enter its latest published tag, starting at `v0.9.0`. For example, after
-`v0.10.0` ships, selecting `v0.9.1` releases `v0.9.2` from `maintenance/0.9`.
+Prepare the maintenance branch first. After the reviewed backports have landed
+and the required checks pass on the exact branch head, dispatch **Release** from
+`main` with **Maintenance tag** set to the latest published tag of that minor.
+The supported range starts at `v0.9.0` and includes the current minor of the
+current major. For example, with `v0.9.0` as Latest, selecting `v0.9.0` releases
+`v0.9.1` from `maintenance/0.9` and makes it Latest. If `v0.10.0` has shipped,
+a patch to `maintenance/0.9` preserves `v0.10.0` as Latest. A mainline release
+leaves **Maintenance tag** empty and selects the bump.
 
 - The release maintainer creates the Tapstate maintenance branch from the
   selected tag. Create the same branch in Web or Skills only when that
   repository has a reviewed backport. Use each repository's own matching tag
-  as its base. Release pins the branch head or the base tag in an unchanged
-  companion.
+  as its base. Review and merge the backports by PR. Release pins the branch
+  head or the base tag in an unchanged companion.
 - Before creating the maintenance branch, apply the lifecycle ruleset and the
   separate PR approval, code owner, required CI, and force-push ruleset. Use a
   required check that also runs on the exact maintenance-branch commit. If a
@@ -384,10 +417,17 @@ major, enter its latest published tag, starting at `v0.9.0`. For example, after
   maintenance CI triggers. In Tapstate that PR carries the protected maintenance
   trigger exception in the CI budget check, the installer selection guard, and
   removal of the legacy CI tag trigger.
-- Read the resolved references and SHAs in the Release summary before
-  approving. After all release tags and artifacts are verified, the release
-  maintainer can delete the maintenance branches. The next patch starts from
-  the newly published tags.
+- Keep the selected maintenance branch heads steady until Nightly validates
+  the pinned inputs. Read the resolved references and SHAs in the Release
+  summary before approving. After verifying the release tags and artifacts,
+  the maintainer can delete the maintenance branches. Use the newly published
+  tag as **Maintenance tag** for the next maintenance patch.
+- To resume same-minor patches from `main` after a maintenance release, include
+  the latest published tag of that minor in `main` during release closeout. Use
+  a reviewed PR and a merge that preserves the tag's ancestry. The version
+  write-back PR updates the pins. Once the tag is an ancestor of `main`, a
+  mainline `patch` counts up from it. For example, bringing `v0.9.2` into
+  `main` lets the next mainline patch use `v0.9.3`.
 
 ## Test placement
 

@@ -456,6 +456,20 @@ class MongoValidationSchemaIT {
             var pending = retirements.begin(new PipelineRetirementRequest(UUID.randomUUID().toString(), scope,
                     io.tapstate.core.model.canonical.CanonicalHash.of(definition), Optional.empty()));
             assertThat(f.configuration.retireValidation(pending, null, null, () -> {})).isTrue();
+            assertThat(f.configuration.retireValidation(pending, null, null, () -> {})).isTrue();
+            try (var other = MongoConfigurationDomain.open(f.settings, "cluster")) {
+                assertThat(other.retireValidation(pending, null, null, () -> {})).isTrue();
+            }
+            var savedMarker = f.configSchema().get("validation", Document.class);
+            SystemCollections.SCHEMA_MIGRATIONS.on(f.configDb).updateOne(new Document("_id", "config"),
+                    new Document("$unset", new Document("validation", "")));
+            try {
+                assertThatThrownBy(() -> f.configuration.retireValidation(pending, null, null, () -> {}))
+                        .isInstanceOf(TapstateException.class);
+            } finally {
+                SystemCollections.SCHEMA_MIGRATIONS.on(f.configDb).updateOne(new Document("_id", "config"),
+                        new Document("$set", new Document("validation", savedMarker)));
+            }
             assertThat(f.configuration.validationPreparations().read("unused").phase()).isEqualTo(MongoValidationPreparationFacts.Phase.CLOSED);
             assertThat(SystemCollections.VALIDATION_RUNS.on(f.cacheDb).countDocuments()).isZero();
             var node = f.cache.workloadClaims(f.scope).acquire(f.nodeKey(), f.nodeOwner(), 1, TTL).claim();

@@ -32,6 +32,34 @@ final class MongoStructureFailureScope {
     private Target pending;
     private Target failed;
     private int requestId;
+    private AbortReceipt abort;
+
+    private static final class AbortReceipt {
+        private final org.bson.BsonDocument session;
+        private final long transaction;
+        private int request;
+        private boolean started;
+        private boolean confirmed;
+
+        AbortReceipt(com.mongodb.client.ClientSession source) {
+            session = source.getServerSession().getIdentifier();
+            transaction = source.getServerSession().getTransactionNumber();
+        }
+
+        void started(CommandStartedEvent event) {
+            var command = event.getCommand();
+            if (event.getCommandName().equals("abortTransaction") && session.equals(command.get("lsid"))
+                    && command.get("txnNumber") instanceof org.bson.BsonNumber number
+                    && number.longValue() == transaction) {
+                started = true;
+                request = event.getRequestId();
+            }
+        }
+
+        boolean matches(String command, int requestId) {
+            return started && command.equals("abortTransaction") && request == requestId;
+        }
+    }
     private int failedCode;
     private RuntimeException translated;
     private Throwable failedDriver;
@@ -101,8 +129,46 @@ final class MongoStructureFailureScope {
         }
 
         @Override public void commandStarted(CommandStartedEvent event) {
-            for (var scope = CURRENT.get(); scope != null; scope = scope.parent)
-                if (scope.client == client.get()) scope.startedCommands++;
+            for (var scope = CURRENT.get(); scope != null; scope = scope.parent) {
+                if (scope.client == client.get()) {
+                    scope.startedCommands++;
+                    if (scope.abort != null) scope.abort.started(event);
+                }
+            }
+        }
+
+        @Override public void commandSucceeded(CommandSucceededEvent event) {
+            var abort = currentAbort();
+            if (abort != null && abort.matches(event.getCommandName(), event.getRequestId())
+                    && !event.getResponse().containsKey("writeConcernError")) abort.confirmed = true;
+        }
+
+        @Override public void commandFailed(CommandFailedEvent event) {
+            var abort = currentAbort();
+            if (abort != null && abort.matches(event.getCommandName(), event.getRequestId())
+                    && event.getThrowable() instanceof com.mongodb.MongoCommandException failure
+                    && failure.getErrorCode() == 251 && !failure.hasErrorLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL)) {
+                // The server already discarded this exact transaction. No commit was attempted.
+                abort.confirmed = true;
+            }
+        }
+
+        private AbortReceipt currentAbort() {
+            var scope = CURRENT.get();
+            return scope != null && scope.client == client.get() ? scope.abort : null;
+        }
+    }
+
+    static boolean confirmPreCommitAbort(com.mongodb.client.ClientSession session) {
+        var scope = CURRENT.get();
+        if (scope == null || !OBSERVED_CLIENTS.contains(scope.client) || !session.hasActiveTransaction()) return false;
+        var receipt = new AbortReceipt(session);
+        scope.abort = receipt;
+        try {
+            session.abortTransaction();
+            return receipt.confirmed;
+        } finally {
+            scope.abort = null;
         }
     }
 

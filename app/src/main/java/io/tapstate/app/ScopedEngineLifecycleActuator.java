@@ -376,8 +376,22 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                     if (!ports.capacity().issueResumeSubmission(pass.scope(), command, activeResume)) return;
                 }
                 submissions.attempting(manifest); submissionAttempted = true;
-                run = during(PipelineRunStage.ENGINE_JOB_SUBMITTING,
-                        () -> engine.submitRun(id(), built.dag(), prepared.capacity().mapDatabases(), prepared.capacity().settings(), manifest));
+                var definition = built.planned().metricsDefinition();
+                boolean finiteSnapshot = prepared.artifactSnapshot()
+                        .flatMap(snapshot -> snapshot.get(id()))
+                        .filter(io.tapstate.core.model.PipelineResource.class::isInstance)
+                        .map(io.tapstate.core.model.PipelineResource.class::cast)
+                        .map(snapshotPipeline -> snapshotPipeline.settings() != null
+                                && snapshotPipeline.settings().readMode() == io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY)
+                        .orElse(false);
+                run = during(PipelineRunStage.ENGINE_JOB_SUBMITTING, () -> definition == null
+                        ? engine.submitRun(id(), built.dag(), prepared.capacity().mapDatabases(),
+                                prepared.capacity().settings(), manifest)
+                        : finiteSnapshot
+                                ? engine.submitRun(id(), built.dag(), prepared.capacity().mapDatabases(),
+                                        prepared.capacity().settings(), manifest, definition, true)
+                        : engine.submitRun(id(), built.dag(), prepared.capacity().mapDatabases(),
+                                prepared.capacity().settings(), manifest, definition));
                 submissions.returned(manifest); require();
                 signal(PipelineRunStage.WAITING_FOR_ENGINE, PipelineRunProgressEvents.Edge.ENTERED);
                 PipelineDiagnostics.job(run.jobId());
