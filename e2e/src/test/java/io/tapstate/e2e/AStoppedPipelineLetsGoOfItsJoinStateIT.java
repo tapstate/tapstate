@@ -288,6 +288,104 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         verifySignedSnapshot(true, Restart.MANUAL);
     }
 
+    @Test void aLostDeletionReceiptKeepsExactlyOneOfTwoEqualSqlRows() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("equal")) {
+            fixture.verifyDeletionReplay();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void overlappingBranchesMatchSqlAfterTheLastCustomerLeaves(boolean names) throws Exception {
+        try (var fixture = new ReplicaJoinFixture(names ? "names" : "duplicates")) {
+            fixture.verifyOuterJoin(names);
+        }
+    }
+
+    @Test void oneSelectedReplicaKeyCanRetainOnlyTheLastOfSeveralSourceRows() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("selected")) {
+            fixture.verifySelectedKey();
+        }
+    }
+
+    @Test void oneExplicitRebuildReplacesLegacyFirstMatchAndResumesAtTheNewPosition() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("upgrade")) {
+            fixture.verifyUpgrade();
+        }
+    }
+
+    @Test void aCompositeMatchExcludesNullAndRecomputesAcrossIntegerWidths() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("composite")) {
+            fixture.verifyComposite();
+        }
+    }
+
+    @Test void aManualKeyCollisionDuringLoadPreservesTheFirstBatch() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("conflict")) {
+            fixture.verifyCollision(true);
+        }
+    }
+
+    @Test void aManualKeyCollisionDuringChangePreservesBothResults() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("conflict_cdc")) {
+            fixture.verifyCollision(false);
+        }
+    }
+
+    @Test void highFanoutResumesWithinTheRemainingGenerationBudget() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("fanout")) {
+            fixture.verifyFanout();
+        }
+    }
+
+    @Test void anotherJoinCannotClaimTheSamePhysicalRows() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("owner")) {
+            fixture.verifyOwner();
+        }
+    }
+
+    @Test void aRebuildingJoinCannotBorrowTheFasterReadersPosition() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("shared")) {
+            fixture.verifyIndependentPositions();
+        }
+    }
+
+    @Test void mongoSourceAndTargetMatchSqlAcrossAColdProcess() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("mongo")) {
+            fixture.verifyMongoSource();
+        }
+    }
+
+    @Test void caseInsensitiveTargetKeepsDistinctSqlCounts() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("relational")) {
+            fixture.verifyRelationalTarget();
+        }
+    }
+
+    @Test void theMissingFactIsRetractedBeforeTheOriginalConsumerCanAcknowledge() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("missing")) {
+            fixture.verifyMissing(false, false);
+        }
+    }
+
+    @Test void anEarlierKeyOnlyDeleteCannotRetractTheReplacement() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("reused")) {
+            fixture.verifyMissing(false, true);
+        }
+    }
+
+    @Test void aSavedKeyRetractsOnlyTheMissingFactsResults() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("missing_key")) {
+            fixture.verifyMissing(true, false);
+        }
+    }
+
+    @Test void aDeletedDimensionRetractsAnInterruptedKeyBeforeCleanupFinishes() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("dimension")) {
+            fixture.verifyInterruptedDimension();
+        }
+    }
+
     private enum Restart { NONE, DELETED, REINSERTED, MIXED, MANUAL }
 
     private static void verifySignedSnapshot(boolean keyed, Restart restart) throws Exception {
@@ -601,7 +699,7 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
-    private static Map<String, Object> joinChecks(ControlPlane control) {
+    static Map<String, Object> joinChecks(ControlPlane control) {
         // Cold connector initialization can outlast the check budget. Only a transient
         // timeout may be retried, and it must keep the pipeline blocked throughout.
         return Await.answered("a completed Join catalog check", Duration.ofSeconds(20), () -> {
@@ -612,7 +710,7 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         });
     }
 
-    private static void awaitJoinAck(ControlPlane control, MongoDatabase cache, String table, long sequence) {
+    static void awaitJoinAck(ControlPlane control, MongoDatabase cache, String table, long sequence) {
         var consumer = io.tapstate.spi.store.SrsConsumerId.of("replica_load", "shop_db").value();
         var offsets = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(cache);
         var filter = new Document("_id.consumer", consumer);
@@ -633,17 +731,17 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                 + " event=" + progress.find().first().get("event") + " ack=" + offsets.find(filter).first().get("ringDoneThrough"));
     }
 
-    private static RealProcessServer startSignedProcess(PreparedNativeStore storage, String trust) {
+    static RealProcessServer startSignedProcess(PreparedNativeStore storage, String trust) {
         return RealProcessServer.startPrepared(storage.configurationUri(), "127.0.0.1", storage.connectorDirectory(),
                 port -> java.util.List.of(trust, "--tapstate.cluster.id=" + storage.clusterId(),
                         "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2"));
     }
 
-    private static void signTarget(ControlPlane control, java.security.KeyPair keys, String out) throws Exception {
+    static void signTarget(ControlPlane control, java.security.KeyPair keys, String out) throws Exception {
         signTarget(control, keys, out, "out", "orders", false);
     }
 
-    private static void signTarget(ControlPlane control, java.security.KeyPair keys, String out, String node,
+    static void signTarget(ControlPlane control, java.security.KeyPair keys, String out, String node,
             String table, boolean retire) throws Exception {
         var base64 = java.util.Base64.getEncoder();
         var endpoint = "/api/pipelines/replica_load:";
@@ -680,7 +778,7 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
-    private static void execute(Map<String, Object> settings, String sql) throws Exception {
+    static void execute(Map<String, Object> settings, String sql) throws Exception {
         try (Connection connection = SharedMySql.connect(settings);
                 Statement statement = connection.createStatement()) {
             statement.execute(sql);
@@ -716,7 +814,7 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                 .orElse(null);
     }
 
-    private static String sourceYaml(Map<String, Object> config) {
+    static String sourceYaml(Map<String, Object> config) {
         return """
                 version: tapstate/v1
                 kind: source
@@ -730,7 +828,7 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                         config.get("username"), config.get("password"));
     }
 
-    private static String targetYaml(String targetUri, String database) {
+    static String targetYaml(String targetUri, String database) {
         return """
                 version: tapstate/v1
                 kind: source
