@@ -137,6 +137,11 @@ class NativeValidationPdkCountIT {
     }
 
     @Test @Timeout(180)
+    void operatorStartChecksTheOriginalGrantAndRechecksItAfterTheRunningCommit() throws Exception {
+        verifyOperators(ValidationMethod.FULL_COLUMN, false, "UNION_ADMISSION");
+    }
+
+    @Test @Timeout(180)
     void isolatedUnionFullColumnChecksDisjointRowsWithoutChoosingAnUpsertWinner() throws Exception {
         verifyOperators(ValidationMethod.FULL_COLUMN, false, "UNION_FULL");
     }
@@ -230,7 +235,7 @@ class NativeValidationPdkCountIT {
         boolean expand = renameExpand || "EXPAND".equals(join);
         boolean left="LEFT".equals(join);
         boolean filteredUnion = "UNION_FILTER".equals(join) || "UNION_FILTER_FULL".equals(join);
-        boolean fullUnion = "UNION_FULL".equals(join) || "UNION_FILTER_FULL".equals(join);
+        boolean fullUnion = "UNION_FULL".equals(join) || "UNION_ADMISSION".equals(join) || "UNION_FILTER_FULL".equals(join);
         boolean union = filteredUnion || fullUnion || "UNION".equals(join);
         boolean aggregate="AGGREGATE".equals(join);
         boolean replay="REPLAY".equals(join) || aggregate;
@@ -999,6 +1004,9 @@ class NativeValidationPdkCountIT {
                 }
                 }
                 NativeValidationFullJobIT.await(()->f.resources.snapshot().metadataFrames()==0&&f.resources.snapshot().processReserved().isEmpty());
+                if ("UNION_ADMISSION".equals(join)) {
+                    checkOperatorAdmission(f);
+                }
                 if ("UNION_FULL".equals(join)) {
                     var saved = f.tasks.read("flow", "task").orElseThrow();
                     var node = WorkloadClaimFence.from(f.node);
@@ -1077,6 +1085,53 @@ class NativeValidationPdkCountIT {
         return f.raw.getDatabase(database).getCollection("system.profile").countDocuments(new Document("$or", List.of(
                 new Document("command.find", table), new Document("command.aggregate", table), new Document("command.count", table),
                 new Document("ns", database + "." + table).append("op", "getmore"))));
+    }
+
+
+    private static void checkOperatorAdmission(NativeValidationOwnerReservationsIT.Fixture f) throws Exception {
+        var saved = f.tasks.read("flow", "task").orElseThrow();
+        var request = new ValidationOwnerRouter.Request("flow", "task", f.task.generation(), saved.revision(),
+                saved.full().nextStartSequence(), "FULL", UUID.randomUUID(), UUID.randomUUID().toString());
+        var grant = f.owners.reserveManualOperators(request);
+        assertThat(grant.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+        var reserved = f.owners.original(request, grant.owner());
+        try (var attempt = f.owners.take(reserved)) {
+            assertThat(attempt.manualDirectFull()).isFalse();
+            var run = new ValidationControlStore.Run(reserved.run(), attempt.countingGeneration(), reserved, attempt.spec());
+            assertThatThrownBy(() -> attempt.startControl().join(run)).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+            var control = attempt.startControl();
+            var admission = attempt.access().admissions();
+            assertThat(admission.reserve(reserved)).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+            assertThat(control.join(run)).isEqualTo(ValidationControlStore.Join.JOINED);
+            var begin = new ValidationControlStore.Transition(run, ValidationRunState.STARTING, ValidationRunState.RUNNING);
+            assertThatThrownBy(() -> control.transition(begin)).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+            assertThat(control.read(grant.owner(), run).orElseThrow().state()).isEqualTo(ValidationRunState.STARTING);
+            assertThat(admission.open(new ValidationReportAdmission.Open(reserved, attempt.spec())))
+                    .isEqualTo(ValidationReportAdmission.Birth.CREATED);
+            var field = Class.forName("io.tapstate.adapters.mongostore.MongoCommandObservation").getDeclaredField("COLLECTIONS");
+            field.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            var observer = (ThreadLocal<java.util.function.BiConsumer<String, String>>) field.get(null);
+            var phase = new java.util.concurrent.atomic.AtomicInteger();
+            var thread = Thread.currentThread();
+            observer.set((op, collection) -> {
+                if (op.equals("findAndModify") && collection.equals("workload_claims")) phase.compareAndSet(0, 1);
+                if (op.equals("commitTransaction")) phase.compareAndSet(1, 2);
+            });
+            f.localGuard = () -> {
+                if (Thread.currentThread() == thread && phase.compareAndSet(2, 3)) admission.close(reserved);
+            };
+            try { assertThatThrownBy(() -> control.transition(begin)).isInstanceOf(io.tapstate.core.common.TapstateException.class); }
+            finally { f.localGuard = () -> {}; observer.remove(); }
+            assertThat(phase).hasValue(3);
+            assertThat(control.read(grant.owner(), run).orElseThrow().state()).isEqualTo(ValidationRunState.RUNNING);
+            assertThat(f.tasks.read("flow", "task").orElseThrow().full().permission().phase()).isEqualTo(ValidationTaskStore.Phase.CLOSED);
+            control.transition(new ValidationControlStore.Transition(run, ValidationRunState.RUNNING, ValidationRunState.STOPPING));
+            control.transition(new ValidationControlStore.Transition(run, ValidationRunState.STOPPING, ValidationRunState.STOPPED));
+            assertThat(control.retire(new ValidationControlStore.Retirement(run, run.report(), ValidationRunState.STOPPED)))
+                    .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+            assertThat(control.snapshot(grant.owner()).active()).isEmpty();
+        }
     }
 
     private static void assertComposedValue(List<Document> operands, String field, List<String> paths,

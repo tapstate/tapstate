@@ -2532,9 +2532,16 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         }
 
         /** Preserve ordinary owner authority. Only the two handshakes for a manual scan combine their reads. */
+        public io.tapstate.spi.store.ValidationControlStore manualOperatorControl(
+                io.tapstate.core.validation.ValidationRunIdentity original) {
+            var current = control();
+            return current instanceof MongoValidationControlStore store
+                    ? store.forManualRows(java.util.Objects.requireNonNull(original)) : current;
+        }
+
         public io.tapstate.spi.store.ValidationControlStore manualRowsControl() {
             var current = control();
-            return current instanceof MongoValidationControlStore store ? store.forManualRows() : current;
+            return current instanceof MongoValidationControlStore store ? store.forManualRows(null) : current;
         }
 
         /** Control construction verifies the complete preparation, binding, cache scope and schema.

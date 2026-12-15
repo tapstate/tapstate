@@ -40,6 +40,7 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
     private final MongoCollection<Document> rows;
     private final MongoValidationPreparations.Authority validation;
     private final boolean manualRows;
+    private final ValidationRunIdentity operatorStart;
 
     MongoValidationControlStore(MongoClient client, MongoDatabase database, CacheBusinessScope scope, Runnable requireActive) {
         this(client, database, scope, requireActive, null);
@@ -47,11 +48,13 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
 
     MongoValidationControlStore(MongoClient client, MongoDatabase database, CacheBusinessScope scope, Runnable requireActive,
             MongoValidationPreparations.Authority validation) {
-        this(client, database, scope, requireActive, validation, false);
+        this(client, database, scope, requireActive, validation, false, null);
     }
 
     private MongoValidationControlStore(MongoClient client, MongoDatabase database, CacheBusinessScope scope,
-            Runnable requireActive, MongoValidationPreparations.Authority validation, boolean manualRows) {
+            Runnable requireActive, MongoValidationPreparations.Authority validation, boolean manualRows,
+            ValidationRunIdentity operatorStart) {
+        this.operatorStart = operatorStart;
         this.manualRows = manualRows;
         this.client = Objects.requireNonNull(client); this.database = Objects.requireNonNull(database);
         this.scope = Objects.requireNonNull(scope); this.requireActive = Objects.requireNonNull(requireActive);
@@ -59,14 +62,16 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
         this.validation = validation;
     }
 
-    MongoValidationControlStore forManualRows() {
+    MongoValidationControlStore forManualRows(ValidationRunIdentity original) {
         if (validation == null || validation.closing() || validation.manualCount()) throw fenced();
-        return new MongoValidationControlStore(client, database, scope, requireActive, validation, true);
+        return new MongoValidationControlStore(client, database, scope, requireActive, validation, true, original);
     }
 
-    private boolean directStart(Run run) {
+    private boolean manualRowStart(Run run) {
         return manualRows && run.snapshot() != null && run.snapshot().mode() == ValidationMode.FULL
-                && run.snapshot().method() == ValidationMethod.FULL_COLUMN && !run.snapshot().task().hasOperatorBindings();
+                && run.snapshot().method() == ValidationMethod.FULL_COLUMN
+                && (operatorStart == null ? !run.snapshot().task().hasOperatorBindings()
+                : operatorStart.equals(run.identity()) && run.snapshot().task().hasOperatorBindings());
     }
 
     @Override public Join join(Run run) { return join(run, ValidationRunState.STARTING); }
@@ -82,7 +87,7 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
         Objects.requireNonNull(run);
         // The original BORN check includes the CONFIG preparation and binding checks.
         boolean manualCount = initialState == ValidationRunState.RUNNING && validation != null && validation.manualCount();
-        boolean manualDirect = directStart(run) && initialState == ValidationRunState.STARTING;
+        boolean manualDirect = manualRowStart(run) && initialState == ValidationRunState.STARTING;
         var handoffRequired = new boolean[1];
         Runnable configFence = manualDirect ? () -> handoffRequired[0] = validation.requireDirectStart(run, false)
                 : manualCount ? () -> handoffRequired[0] = requireJoinAdmission(run, initialState) : null;
@@ -368,7 +373,7 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
     @Override public Mutation transition(Transition command) {
         Objects.requireNonNull(command); var run = command.run();
         boolean starting = command.next() == ValidationRunState.RUNNING;
-        Runnable configFence = starting && directStart(run) ? () -> validation.requireDirectStart(run, true) : null;
+        Runnable configFence = starting && manualRowStart(run) ? () -> validation.requireDirectStart(run, true) : null;
         if (configFence == null) requireTransitionAdmission(command);
         var changed = transaction(run.identity().owner(), starting, configFence, (session, preparedControl) -> {
             var control = configFence != null ? preparedControl : control(session, run.identity().owner().pipelineId());

@@ -252,6 +252,7 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                         && operation.spec.method() == ValidationMethod.FULL_COLUMN && saved.comparison().hasOperatorBindings();
                 // A shared owner claim does not grant direct-row startup, control or report semantics.
                 operation.directFull = manualRows;
+                operation.manualOperator = operatorFull;
                 var selectedOwner = ensureOwner(local, manualCount, manualRows || operatorFull ? start : ManualStart.NONE);
                 operation.claimUncertain = false;
                 if (selectedOwner == null) return operation.redirect();
@@ -783,9 +784,11 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
         // Only original mapping identifiers, bounded by the saved task's mapping count.
         final Set<String> generatedRootIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
         private boolean directFull;
+        private boolean manualOperator;
         boolean manualDirectFull() { requireReserved(); return directFull; }
         ValidationControlStore startControl() {
             requireReserved();
+            if (manualOperator) return access.manualOperatorControl(bound.budget().identity());
             return directFull ? access.manualRowsControl() : access.control();
         }
         ValidationRunSpec spec() { requireReserved(); return spec; }
