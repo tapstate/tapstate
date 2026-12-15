@@ -778,6 +778,40 @@ class PipelineObservationApiTest {
         assertThat(body.code()).isEqualTo("TS0210003");
     }
 
+    @Test
+    void nodeHistoryUsesTheSameReadAuthorizationAsOutputHistory() {
+        String request = "/api/pipelines/pl1/metrics/node-history?from=2026-11-24T14:00:00Z&to=2026-11-24T15:00:00Z";
+        client().get().uri(request).exchange((ignored, response) -> {
+            assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+            return null;
+        });
+        var response = client().get().uri(request)
+                .header("Authorization", "Bearer " + machineToken(Scope.READ)).retrieve()
+                .toEntity(new ParameterizedTypeReference<Map<String, Object>>() {});
+        assertThat(response.getBody()).containsEntry("status", "UNAVAILABLE");
+        assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
+    }
+
+    @Test
+    void nodeHistoryRejectsInvalidRangesExecutionIdsAndSelectionsBeforeReading() {
+        String path = "/api/pipelines/pl1/metrics/node-history?from=2026-11-24T14:00:00Z&to=";
+        String end = "2026-11-24T15:00:00Z";
+        String authorization = "Bearer " + machineToken(Scope.READ);
+        for (String query : List.of("2026-11-24T14:00:00Z", "2026-12-09T14:00:01Z",
+                end + "&execution=1", end + "&execution=1/18446744073709551616",
+                end + "&node=" + "x".repeat(257), end + "&node=x".repeat(33))) {
+            ApiError error = client().get().uri(path + query).header("Authorization", authorization)
+                    .exchange((request, response) -> {
+                        assertThat(response.getStatusCode()).as(query).isEqualTo(HttpStatus.BAD_REQUEST);
+                        return response.bodyTo(ApiError.class);
+                    });
+            assertThat(error.code()).isEqualTo("TS0210001");
+        }
+        var response = client().get().uri(path + end + "&execution=18446744073709551615/1&node=a&node=b")
+                .header("Authorization", authorization).retrieve().toBodilessEntity();
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+    }
+
     // ---- the read endpoints are a derivation of the registry ----
 
     @Test
@@ -800,7 +834,7 @@ class PipelineObservationApiTest {
                 .as("every pipeline face imported here projects onto the authenticated /api surface")
                 .containsExactlyInAnyOrder("pipeline.status", "pipeline.metrics", "pipeline.snapshot",
                         "pipeline.run-progress",
-                        "pipeline.metrics.history", "pipeline.explain",
+                        "pipeline.metrics.history", "pipeline.metrics.history", "pipeline.explain",
                         "pipeline.position", "pipeline.set-position");
     }
 
