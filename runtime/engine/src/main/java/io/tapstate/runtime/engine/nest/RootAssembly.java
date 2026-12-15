@@ -1,5 +1,7 @@
 package io.tapstate.runtime.engine.nest;
 
+import static io.tapstate.runtime.engine.nest.NestStateEncoding.*;
+
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.ConvertedValue;
@@ -17,12 +19,14 @@ import java.io.Serial;
 import java.io.Serializable;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -106,11 +110,34 @@ public final class RootAssembly implements Serializable {
     // Null on legacy bytes. Only creation of a new root may initialize a never-emitted history.
     private transient NestOutputHistory outputHistory;
 
+    // The post-delete history is invisible even when the target has not received its delete.
+    // An empty key image records an intentional no-op (for example a filtered root).
+    record PendingDelete(List<Object> root, Map<String, Object> before,
+            Map<String, ChainPosition> covered) implements Serializable {
+        PendingDelete {
+            root = Collections.unmodifiableList(new ArrayList<>(root));
+            before = Collections.unmodifiableMap(new LinkedHashMap<>(before));
+            covered = Map.copyOf(covered);
+        }
+    }
+
+    private transient PendingDelete pendingDelete;
+
+    PendingDelete pendingDelete() { return pendingDelete; }
+
+    void rememberDelete(List<Object> key, Map<String, Object> before, Map<String, ChainPosition> covered) {
+        pendingDelete = new PendingDelete(key, before, covered);
+    }
+
     // Keep the UID 2 field list for ordinary roots. Only selected targets need extension data.
     @Serial
     private void writeObject(ObjectOutputStream out) throws IOException {
         out.defaultWriteObject();
         if (outputHistory != null) outputHistory.writeTo(out);
+        if (pendingDelete != null) {
+            out.write(1);
+            out.writeObject(pendingDelete);
+        }
     }
 
     @Serial
@@ -133,7 +160,12 @@ public final class RootAssembly implements Serializable {
             outputHistory = (NestOutputHistory) fields.get("outputHistory", null);
         } else {
             int version = in.read();
-            if (version >= 0) outputHistory = NestOutputHistory.readFrom(in, version);
+            if (version >= 0) {
+                outputHistory = NestOutputHistory.readFrom(in, version);
+                int receipt = in.read();
+                if (receipt == 1) pendingDelete = (PendingDelete) in.readObject();
+                else if (receipt != -1) throw new java.io.InvalidObjectException("unknown root delete version");
+            }
         }
     }
 
@@ -148,11 +180,207 @@ public final class RootAssembly implements Serializable {
     /** Encode an isolated stopped candidate, restoring the original even when encoding fails. */
     byte[] encodeCandidate(NestOutputHistory candidate) {
         var original = outputHistory;
+        var originalDelete = pendingDelete;
         try {
             outputHistory = candidate;
-            return StateWaveSize.encode(this);
+            if (candidate == null || original == null || !candidate.outputs().keySet().equals(original.outputs().keySet())) {
+                pendingDelete = null;
+            }
+            return NestStateEncoding.encode(this);
         } finally {
             outputHistory = original;
+            pendingDelete = originalDelete;
+        }
+    }
+
+    Map<String, Object> coldState() {
+        var nodes = new ColdNodes();
+        var state = doc("rootRow", value(rootFields), "rootOrder", order(rootOrder), "rootPresent", rootPresent,
+                "flatFields", flatFields == null ? null : entries(flatFields, key -> key, keys -> List.copyOf(keys)),
+                "missing", missingObjectReferences == null ? null : array(missingObjectReferences,
+                        ref -> doc("path", ref.path(), "namespace", ref.namespace(), "key", value(ref.key()))),
+                "children", nodes.encodeChildren(children),
+                "byIdentity", entries(byIdentity, path -> path, index -> entries(index, NestStateEncoding::value, nodes::id)),
+                "waiting", entries(waiting, on -> doc("path", on.pathId(), "identity", value(on.identity())),
+                        bucket -> array(bucket, pending -> doc("held", element(pending.held()),
+                                "node", pending.node() == null ? null : nodes.id(pending.node())))),
+                "rootLowest", positions(fromRoot.lowest), "rootHighest", positions(fromRoot.highest),
+                "held", array(heldElements, NestStateEncoding::element), "history", history(outputHistory),
+                "nodes", nodes.documents);
+        if (pendingDelete != null) {
+            state.put("pendingDelete", doc("version", i32(1), "root", value(pendingDelete.root()),
+                    "emitted", !pendingDelete.before().isEmpty(), "before", value(pendingDelete.before()),
+                    "covered", positions(pendingDelete.covered())));
+        }
+        return state;
+    }
+
+    static RootAssembly fromColdState(Fields state) {
+        var root = new RootAssembly();
+        root.rootFields = row(state.get("rootRow"));
+        root.rootOrder = readOrder(state.get("rootOrder"));
+        root.rootPresent = state.bool("rootPresent");
+        if (root.rootPresent && (root.rootFields == null || root.rootOrder == null)) throw new IllegalArgumentException();
+        Object flat = state.get("flatFields");
+        root.flatFields = flat == null ? null : map(flat, NestStateEncoding::string,
+                keys -> set(strings(keys)));
+        Object missing = state.get("missing");
+        root.missingObjectReferences = missing == null ? null : set(readArray(missing, encoded -> {
+            var ref = fields(encoded);
+            return new MissingObjectReference(strings(ref.get("path")), ref.text("namespace"), tuple(ref.get("key")));
+        }));
+        var documents = readArray(state.get("nodes"), NestStateEncoding::fields);
+        var nodes = documents.stream().map(node -> {
+            var restored = new ElementNode(row(node.get("row")), requiredOrder(node.get("order")), Map.of());
+            restored.replicaKey = node.document().containsKey("replicaKey") && node.bool("replicaKey");
+            if (restored.replicaKey && (restored.fields == null || restored.fields.isEmpty())) throw new IllegalArgumentException();
+            restored.deletedAt = readOrders(node.get("deletedAt"));
+            if (!restored.deleted() && !restored.deletedAt.isEmpty()) throw new IllegalArgumentException();
+            return restored;
+        }).toList();
+        Function<Object, ElementNode> link = id -> nodes.get(readInt(id));
+        for (int i = 0; i < documents.size(); i++) {
+            nodes.get(i).children.putAll(ColdNodes.decodeChildren(documents.get(i).get("children"), link));
+        }
+        root.children = ColdNodes.decodeChildren(state.get("children"), link);
+        root.byIdentity = map(state.get("byIdentity"), NestStateEncoding::strings,
+                index -> map(index, NestStateEncoding::readValue, link));
+        root.waiting = map(state.get("waiting"), encoded -> {
+            var on = fields(encoded);
+            return new WaitingOn(strings(on.get("path")), readValue(on.get("identity")));
+        }, bucket -> new ArrayList<>(readArray(bucket, encoded -> {
+            var pending = fields(encoded);
+            Object node = pending.get("node");
+            return new Pending(readElement(pending.get("held")), node == null ? null : link.apply(node));
+        })));
+        root.fromRoot.lowest.putAll(readPositions(state.get("rootLowest")));
+        root.fromRoot.highest.putAll(readPositions(state.get("rootHighest")));
+        root.heldElements = new ArrayList<>(readArray(state.get("held"), NestStateEncoding::readElement));
+        root.outputHistory = readHistory(state.get("history"));
+        if (state.document().containsKey("pendingDelete")) {
+            var receipt = state.fields("pendingDelete");
+            if (receipt.integer("version") != 1 || root.rootPresent || root.rootOrder == null || root.outputHistory == null
+                    || root.outputHistory.outputs().values().stream().anyMatch(NestOutputHistory.Last::visible)) {
+                throw new IllegalArgumentException();
+            }
+            var before = row(receipt.get("before"));
+            if (before == null || receipt.bool("emitted") == before.isEmpty()) throw new IllegalArgumentException();
+            root.rememberDelete(tuple(receipt.get("root")), before, readPositions(receipt.get("covered")));
+        }
+        return root;
+    }
+
+    /** Visit distinct slots even when two parents have elements with identical array keys. */
+    private List<Map<List<Object>, ElementNode>> slotsAt(List<String> path) {
+        return slotsAt(children, path, false);
+    }
+
+    private static List<Map<List<Object>, ElementNode>> slotsAt(
+            Map<String, Map<List<Object>, ElementNode>> children, List<String> path, boolean visibleOnly) {
+        var slots = new ArrayList<Map<List<Object>, ElementNode>>();
+        var first = children.get(path.getFirst());
+        if (first != null) slots.add(first);
+        for (int depth = 1; depth < path.size(); depth++) {
+            var next = new ArrayList<Map<List<Object>, ElementNode>>();
+            for (var slot : slots) {
+                for (var element : slot.values()) {
+                    if (visibleOnly && !element.visible()) continue;
+                    var nested = element.children.get(path.get(depth));
+                    if (nested != null) next.add(nested);
+                }
+            }
+            slots = next;
+        }
+        return slots;
+    }
+
+    void compactChildren(NestInbound edge, List<String> rowKey) {
+        compactChildren(edge, rowKey, List.of());
+    }
+
+    void compactChildren(NestInbound edge, List<String> rowKey, List<String> retained) {
+        if (rowKey.isEmpty()) return;
+        for (var slot : slotsAt(edge.pathId())) for (var node : slot.values()) {
+            node.image = null;
+            if (node.deleted() || node.replicaKey) continue;
+            var key = new LinkedHashMap<String, Object>();
+            for (var field : rowKey) {
+                if (!node.fields.containsKey(field)) throw NestStateEncoding.unreadable(edge.alias(), "replica-key");
+                key.put(field, node.fields.get(field));
+            }
+            for (var field : retained) if (node.fields.containsKey(field)) key.put(field, node.fields.get(field));
+            for (var field : edge.keyFields()) if (node.fields.containsKey(field)) key.put(field, node.fields.get(field));
+            for (var field : edge.elementKey()) if (node.fields.containsKey(field)) key.put(field, node.fields.get(field));
+            node.fields = key;
+            node.replicaKey = true;
+        }
+    }
+
+    // The same physical row may still be named in two slots during a move. Read it once, then
+    // check each slot independently. A current image never establishes a historical relationship.
+    static void resolveChildren(Collection<RootAssembly> roots, NestInbound edge,
+            NestBinding.ReplicaSnapshotRows rows, ElementRef transfer, boolean transferring) {
+        var path = edge.pathId();
+        if (transfer != null) {
+            int depth = transfer.pathId().size();
+            if (path.size() <= depth || !path.subList(0, depth).equals(transfer.pathId())) return;
+            path = path.subList(depth, path.size());
+        }
+        var fields = rows.rowKey(edge.ordinal());
+        var keys = new LinkedHashMap<Object, Map<String, Object>>();
+        var nodes = new LinkedHashMap<Object, List<ElementNode>>();
+        for (var root : roots) {
+            if (!root.rootPresent && !transferring) continue;
+            var parent = transfer == null ? root.children : root.nodeAt(transfer).children();
+            for (var slot : slotsAt(parent, path, !transferring)) {
+                for (var node : slot.values()) {
+                    if (!node.replicaKey || node.image != null) continue;
+                    var identity = fields.stream().map(node.fields::get).toList();
+                    keys.putIfAbsent(identity, node.fields);
+                    nodes.computeIfAbsent(identity, ignored -> new ArrayList<>()).add(node);
+                }
+            }
+        }
+        if (keys.isEmpty()) return;
+        var selected = rows.selected(edge.ordinal(), keys);
+        nodes.forEach((key, targets) -> {
+            var row = selected.get(key);
+            for (var node : targets) {
+                boolean matches = row != null && !row.isEmpty()
+                        && NestKeys.valuesOf(node.fields, edge.elementKey()).equals(NestKeys.valuesOf(row, edge.elementKey()))
+                        && NestKeys.valuesOf(node.fields, edge.keyFields()).equals(NestKeys.valuesOf(row, edge.keyFields()));
+                node.image = matches ? row : Map.of();
+            }
+        });
+    }
+
+    /**
+     * The tree, waiting buckets and identity index can name the same mutable node. Store the
+     * node once and reconstruct its shared identity using local document ordinals.
+     */
+    private static final class ColdNodes {
+        private final Map<ElementNode, Integer> ids = new java.util.IdentityHashMap<>();
+        private final List<Object> documents = new ArrayList<>();
+
+        Object id(ElementNode node) {
+            Integer found = ids.get(node);
+            if (found != null) return i32(found);
+            int ordinal = documents.size();
+            ids.put(node, ordinal);
+            documents.add(null);
+            var stored = doc("row", value(node.fields), "order", order(node.order),
+                    "deletedAt", orders(node.deletedAt), "children", encodeChildren(node.children));
+            if (node.replicaKey) stored.put("replicaKey", true);
+            documents.set(ordinal, stored);
+            return i32(ordinal);
+        }
+
+        Object encodeChildren(Map<String, Map<List<Object>, ElementNode>> children) {
+            return entries(children, slot -> slot, child -> entries(child, NestStateEncoding::value, this::id));
+        }
+
+        static Map<String, Map<List<Object>, ElementNode>> decodeChildren(Object encoded, Function<Object, ElementNode> link) {
+            return map(encoded, slot -> (String) slot, children -> map(children, NestStateEncoding::tuple, link));
         }
     }
 
@@ -241,6 +469,11 @@ public final class RootAssembly implements Serializable {
         return !key.contains(null) && NestStateKeys.nameOf(key).equals(stateKey);
     }
 
+    /** A cold compact row has identities for routing, but no historical child image. */
+    boolean hasCompactChildren() {
+        return children.values().stream().flatMap(slot -> slot.values().stream()).anyMatch(node -> node.replicaKey);
+    }
+
     boolean hasUnreleasedOutput() {
         return holdsAnything() || (rootPresent && missingObjectReferences == null);
     }
@@ -293,6 +526,7 @@ public final class RootAssembly implements Serializable {
         if (!wins(order, rootOrder)) {
             return false;
         }
+        pendingDelete = null;
         rootFields = copyOf(fields);
         rootOrder = order;
         rootPresent = true;
@@ -340,6 +574,7 @@ public final class RootAssembly implements Serializable {
         if (!wins(order, rootOrder)) {
             return false;
         }
+        pendingDelete = null;
         rootFields = null;
         rootOrder = order;
         rootPresent = false;
@@ -617,6 +852,9 @@ public final class RootAssembly implements Serializable {
             List<String> pathId = deeper(holderPathId, embed.getKey());
             for (Map.Entry<List<Object>, ElementNode> held : embed.getValue().entrySet()) {
                 ElementNode node = held.getValue();
+                if (node.replicaKey && node.fields().isEmpty()) {
+                    throw NestStateEncoding.unreadable("nest", "child-handover");
+                }
                 Object identity = identityOf(pathId, node);
                 into.add(new NestElement(new ElementRef(pathId, holderIdentity, held.getKey(), identity),
                         node.fields(), node.order(), Map.of()));
@@ -948,7 +1186,7 @@ public final class RootAssembly implements Serializable {
                 continue;
             }
             for (ElementNode element : elements.values()) {
-                if (!element.deleted()) {
+                if (element.visible()) {
                     collectReferences(element.fields(), element.children(), slot.children(), needed,
                             allowMissingObjects, completedObjectLookups, forLookup);
                 }
@@ -1025,7 +1263,7 @@ public final class RootAssembly implements Serializable {
                 continue;
             }
             for (ElementNode element : held.getOrDefault(slot.stateField(), Map.of()).values()) {
-                if (!element.deleted()) {
+                if (element.visible()) {
                     collectObjectReferences(element.fields(), element.children(), slot.children(), path, into, resolved);
                 }
             }
@@ -1467,7 +1705,7 @@ public final class RootAssembly implements Serializable {
                 : new ArrayList<>(Math.min(elements.size(), 64));
         if (elements != null) {
             for (ElementNode element : elements.values()) {
-                if (!element.deleted()) {
+                if (element.visible()) {
                     live.add(renderOne(element, slot, resolved, root));
                 }
             }
@@ -1489,7 +1727,7 @@ public final class RootAssembly implements Serializable {
         }
         for (Map.Entry<List<Object>, ElementNode> entry : elements.entrySet()) {
             ElementNode element = entry.getValue();
-            if (element.deleted()) {
+            if (!element.visible()) {
                 continue;
             }
             Map<String, Object> rendered = renderOne(element, slot, resolved, root);
@@ -1560,7 +1798,7 @@ public final class RootAssembly implements Serializable {
         int live = 0;
         if (elements != null) {
             for (ElementNode element : elements.values()) {
-                if (!element.deleted()) {
+                if (element.visible()) {
                     found = element;
                     live++;
                 }
@@ -1610,7 +1848,7 @@ public final class RootAssembly implements Serializable {
         ElementNode latest = null;
         if (elements != null) {
             for (ElementNode element : elements.values()) {
-                if (!element.deleted() && (latest == null || element.order().compareTo(latest.order()) > 0)) {
+                if (element.visible() && (latest == null || element.order().compareTo(latest.order()) > 0)) {
                     latest = element;
                 }
             }
@@ -1633,6 +1871,9 @@ public final class RootAssembly implements Serializable {
         private static final long serialVersionUID = 1L;
 
         private Map<String, Object> fields;
+        // Absent in private full-image state. The default false keeps those rows self-contained.
+        private boolean replicaKey;
+        private transient Map<String, Object> image;
         private SourceOrder order;
 
         /**
@@ -1656,6 +1897,8 @@ public final class RootAssembly implements Serializable {
         private void set(Map<String, Object> newFields, SourceOrder newOrder,
                 Map<String, ChainPosition> positions) {
             fields = newFields;
+            replicaKey = false;
+            image = null;
             order = newOrder;
             // An element brought back is no longer a record of a deletion, so what the deletion covered goes
             // with it: weighed against a floor later it would drop a row that is live.
@@ -1673,7 +1916,13 @@ public final class RootAssembly implements Serializable {
         }
 
         private Map<String, Object> fields() {
-            return fields;
+            if (!replicaKey) return fields;
+            if (image == null) throw NestStateEncoding.unreadable("nest", "child-replica");
+            return image;
+        }
+
+        private boolean visible() {
+            return !deleted() && (!replicaKey || !fields().isEmpty());
         }
 
         private SourceOrder order() {

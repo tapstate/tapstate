@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
@@ -35,6 +36,25 @@ class SrsReplicaRowsTest {
                 "source", "capture", "sales", "", "orders");
         assertThat(new SrsReplicaLookup(store, rows).matching(id, 1, 1, -1, List.of(ID), List.of(Map.of(ID, "source-id"))))
                 .contains(List.of(source));
+    }
+
+    @Test
+    void selectedLookupKeepsObjectIdIdentityAcrossTheStorageBoundary() {
+        var rows = new SrsReplicaRows(TARGET, List.of(ID), ID, PRESERVED);
+        var hex = "507f1f77bcf86cd799439011";
+        var selected = new ConvertedValue(hex, "OBJECT_ID", "TapStringValue", "string", null);
+        var stored = Map.<String, Object>of(ID, new ConvertedValue(hex, "OBJECT_ID"), "code", "X", "name", "B");
+        io.tapstate.spi.store.SrsReplicaLookup store = (id, generation, keyVersion, required, index, equalities) -> {
+            assertThat(index).containsExactly(ID);
+            assertThat(equalities).containsExactly(Map.of(ID, selected));
+            assertThat(required).isEqualTo(18);
+            return java.util.Optional.of(List.of(stored));
+        };
+        var id = new io.tapstate.spi.store.SrsReplicaId(new io.tapstate.spi.store.CacheBusinessScope("site", 1, "cache"),
+                "source", "capture", "sales", "", "customers");
+        assertThat(new SrsReplicaLookup(store, rows).selected(id, 3, 1, 18,
+                Map.of(List.of("X"), Map.of(ID, selected, "code", "X"))))
+                .contains(Map.of(List.of("X"), stored));
     }
 
     @Test

@@ -6,7 +6,13 @@ import java.util.*;
 
 /** Immutable original capture results consumed by one deferred Pipeline topology. */
 record PipelineCaptureBindings(ExecutionFence original,Map<String,LoggedSource> logged,Map<String,DirectSourceRun> direct,
-        Map<String,SnapshotOnlySource> snapshots,boolean freshFullLoad,PipelinePreparationInputs authoring,Set<String> sampledSources) {
+        Map<String,SnapshotOnlySource> snapshots,boolean freshFullLoad,PipelinePreparationInputs authoring,Set<String> sampledSources,
+        Map<String,List<ScopedNestReplicaLookups.SnapshotInput>> nestSnapshots) {
+    PipelineCaptureBindings(ExecutionFence original, Map<String,LoggedSource> logged, Map<String,DirectSourceRun> direct,
+            Map<String,SnapshotOnlySource> snapshots, boolean freshFullLoad, PipelinePreparationInputs authoring,
+            Set<String> sampledSources) {
+        this(original, logged, direct, snapshots, freshFullLoad, authoring, sampledSources, Map.of());
+    }
     PipelineCaptureBindings(ExecutionFence original,Map<String,LoggedSource> logged,Map<String,DirectSourceRun> direct,
             Map<String,SnapshotOnlySource> snapshots,boolean freshFullLoad) {
         this(original,logged,direct,snapshots,freshFullLoad,null,Set.of());
@@ -24,14 +30,19 @@ record PipelineCaptureBindings(ExecutionFence original,Map<String,LoggedSource> 
     PipelineCaptureBindings(ExecutionFence original,Map<String,LoggedSource> logged,boolean freshFullLoad) {
         this(original,logged,Map.of(),Map.of(),freshFullLoad);
     }
-    record LoggedSource(SrsConsumerRun run,long snapshotEpoch,Map<String,Long> recoveryAfter,String canonicalChainId) {
+    record LoggedSource(SrsConsumerRun run,long snapshotEpoch,Map<String,Long> recoveryAfter,
+            String canonicalChainId, String captureId) {
+        LoggedSource(SrsConsumerRun run,long snapshotEpoch,Map<String,Long> recoveryAfter,String canonicalChainId) {
+            this(run,snapshotEpoch,recoveryAfter,canonicalChainId,
+                    io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(run.miningChainId()));
+        }
         LoggedSource(SrsConsumerRun run,long snapshotEpoch,Map<String,Long> recoveryAfter) {
             this(run,snapshotEpoch,recoveryAfter,run.miningChainId());
         }
         LoggedSource {
             Objects.requireNonNull(run,"run");Objects.requireNonNull(canonicalChainId,"canonicalChainId"); recoveryAfter = Map.copyOf(recoveryAfter);
             if (snapshotEpoch < 1 || snapshotEpoch == Long.MAX_VALUE || recoveryAfter.isEmpty()
-                    || canonicalChainId.isBlank()
+                    || canonicalChainId.isBlank() || captureId == null || captureId.isBlank()
                     || recoveryAfter.entrySet().stream().anyMatch(e -> e.getKey().isBlank() || e.getValue() < -1 || e.getValue() == Long.MAX_VALUE))
                 throw new IllegalArgumentException("source binding requires original table recovery floors and snapshot order");
         }
@@ -45,10 +56,32 @@ record PipelineCaptureBindings(ExecutionFence original,Map<String,LoggedSource> 
         if (!Collections.disjoint(logged.keySet(),direct.keySet()) || !snapshots.isEmpty() && (!logged.isEmpty() || !direct.isEmpty())
                 || snapshots.values().stream().map(SnapshotOnlySource::epoch).distinct().count()>1) throw refused();
         requireDirectBindings(original, direct);
+        nestSnapshots = validateNestSnapshots(freshFullLoad, logged, nestSnapshots);
         for (var entry : logged.entrySet()) {
             var run = entry.getValue().run();
             if (!entry.getKey().equals(run.sourceId()) || !original.equals(new ExecutionFence(run.scope(),run.originalClaim()))) throw refused();
         }
+    }
+
+    private static Map<String, List<ScopedNestReplicaLookups.SnapshotInput>> validateNestSnapshots(
+            boolean freshFullLoad, Map<String, LoggedSource> logged,
+            Map<String, List<ScopedNestReplicaLookups.SnapshotInput>> nestSnapshots) {
+        if (!freshFullLoad && !nestSnapshots.isEmpty()) throw refused();
+        var admitted = new LinkedHashMap<String, List<ScopedNestReplicaLookups.SnapshotInput>>();
+        nestSnapshots.forEach((owner, children) -> {
+            if (owner.isBlank() || children.isEmpty()) throw refused();
+            var ordinals = new HashSet<Integer>();
+            for (var child : children) {
+                var input = child.replica();
+                var source = logged.get(input.run().sourceId());
+                if (source == null || !source.run().equals(input.run()) || !source.captureId().equals(input.binding())
+                        || source.snapshotEpoch() != child.epoch()
+                        || !Objects.equals(source.recoveryAfter().get(input.table()), input.floor())
+                        || !ordinals.add(child.inboundOrdinal())) throw refused();
+            }
+            admitted.put(owner, List.copyOf(children));
+        });
+        return Map.copyOf(admitted);
     }
 
     private static void requireDirectBindings(
@@ -64,6 +97,14 @@ record PipelineCaptureBindings(ExecutionFence original,Map<String,LoggedSource> 
         if (source == null || !source.run().miningChainId().equals(chain) || !source.recoveryAfter().containsKey(table)) throw refused();
         return source;
     }
+    Set<String> replicaCoveredTables(String sourceId) {
+        return nestSnapshots.values().stream().flatMap(List::stream)
+                .map(ScopedNestReplicaLookups.SnapshotInput::replica)
+                .filter(input -> input.run().sourceId().equals(sourceId))
+                .map(ScopedNestReplicaLookups.Input::table)
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
     DirectSourceRun requireDirect(String sourceId,String channel,String table) {
         var source = direct.get(sourceId);
         if (source == null || !source.context().channelId().equals(channel) || !source.tables().contains(table)) throw refused();

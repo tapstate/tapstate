@@ -34,6 +34,44 @@ class NativeSrsReplicaCoordinatorTest {
     private static final SrsTableCheckpoint ANCHOR = new SrsTableCheckpoint(new SrsModelKey(CHAIN, TABLE, "cache", 1, 1), 0);
     private static final Runnable ACTIVE = () -> {};
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void requestEnablesMissingAndDisabledReplicasForACdcSource(boolean configured) {
+        var f = new Fixture();
+        var table = new SourceTable(TABLE, List.of(new SourceField("_id", "objectId")), List.of("_id"), List.of());
+        var id = NativeSrsManagement.identity(f.source, CAPTURE, TABLE);
+        var key = new SrsReplicaSettingsStore.RowKey(configured ? SrsReplicaSettingsStore.KeyKind.SELECTED
+                : SrsReplicaSettingsStore.KeyKind.DISCOVERED, List.of("_id"));
+        when(f.settings.get(id)).thenReturn(configured
+                ? java.util.Optional.of(new SrsReplicaSettingsStore.Settings(id, false, key, 1))
+                : java.util.Optional.empty());
+        when(f.settings.configurationRevision()).thenReturn(3L);
+        when(f.settings.compareAndSave(id, 3L, true, key))
+                .thenReturn(java.util.Optional.of(new SrsReplicaSettingsStore.Settings(id, true, key, 1)));
+        f.coordinator.request(f.source, f.capture, table);
+        verify(f.settings).compareAndSave(id, 3L, true, key);
+    }
+
+    @Test
+    void aReadyReplicaCannotReleaseTheRootAtAnEarlierHandoff() {
+        var fixture = new Fixture();
+        var behind = new SrsReplicaControl(ID, ID.shortName(0), 1, 1, 1,
+                SrsReplicaControl.Phase.READY, "writer", null, ANCHOR, 0L, 90, HOME);
+        var caughtUp = new SrsReplicaControl(ID, ID.shortName(0), 2, 1, 1,
+                SrsReplicaControl.Phase.READY, "writer", null, ANCHOR, 0L, 100, HOME);
+        when(fixture.controls.load(ID)).thenReturn(java.util.Optional.of(behind), java.util.Optional.of(caughtUp));
+        var run = new SrsConsumerRun(new PipelineIntentScope("cluster", 1, "cache", "flow", 1),
+                CHAIN, SOURCE, 1, "owner", "boot", 1, 1, 0);
+        var logged = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of(TABLE, 100L), CHAIN, CAPTURE);
+        var table = new SourceTable(TABLE, List.of(new SourceField("_id", "objectId")), List.of("_id"), List.of());
+        var child = new OperatorCoordinatePlan.SnapshotChild("step", "assembler", SOURCE, "customers", TABLE,
+                TABLE, 1, List.of("_id"), 100);
+        var read = fixture.coordinator.prepareSnapshot(child, fixture.source, table, logged, ACTIVE);
+        verify(fixture.controls, times(2)).load(ID);
+        assertThat(read.replica().floor()).isEqualTo(100);
+        assertThat(read.generation()).isEqualTo(caughtUp.generation());
+    }
+
     @Test
     void aLegacyWriterBlocksPlacementUntilItDrains() {
         var fixture = new Fixture();
@@ -125,14 +163,15 @@ class NativeSrsReplicaCoordinatorTest {
         final CapturePreparation capture = mock(CapturePreparation.class);
         final SourceResource source = new SourceResource(SOURCE, null, "mongodb", Map.of("database", "db"),
                 SourceMode.CDC, null, null, null);
+        final SrsReplicaSettingsStore settings = mock(SrsReplicaSettingsStore.class);
         final NativeSrsReplicaCoordinator coordinator;
 
         Fixture() {
             var configuration = mock(MongoConfigurationDomain.class);
-            var settings = mock(SrsReplicaSettingsStore.class);
             when(configuration.srsReplicaSettings()).thenReturn(settings);
             var identity = new SrsReplicaSettingsStore.Identity(SOURCE, CAPTURE, "db", "", TABLE);
             var key = new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.DISCOVERED, List.of("_id"));
+            when(settings.get(identity)).thenReturn(java.util.Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
             when(settings.configured(SOURCE, CAPTURE)).thenReturn(List.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
             when(capture.captureId()).thenReturn(CAPTURE);
             when(capture.chainId()).thenReturn(CHAIN);

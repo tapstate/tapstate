@@ -522,12 +522,18 @@ field mappings and destination names. Check both `match_fields` and the
 override in `match_fields_by_table` for the final table. If the table used
 its inferred key, restore that default.
 
-For example, one Nest output can feed a collection matched on
-`[TENANT, NUMBER]` and another that infers `[ID]`. Adding an explicit
-`match_fields: [ID]` to the second destination changes its saved selection
-even when the columns happen to agree today. Removing that explicit setting
-also requires verification. Restore the original choice on that destination
-before resuming both writers.
+For a stopped Nest pipeline, a change to the destination match fields applies
+to subsequent writes. The switch checks the new key's constraints and uses
+the last visible output keys and confirmed source positions. A renamed field
+can be recovered from the retained root when the mapping needs no child data.
+If the necessary history is missing, startup can still fail. A newer shared
+replica row cannot establish what a filter saw before the stop.
+
+The switch does not compare or repair existing destination rows. For example,
+if you change the match fields from `[ID]` to `[TENANT, NUMBER]`, an external
+edit to `NUMBER` can leave the previous row unmatched. A later upsert can
+insert another row or encounter a unique constraint. Check the destination's
+audit logs, if enabled, or run a separate validation to investigate such edits.
 
 Before resuming, verify that the retained change log covers every source
 from its saved position, including any backlog in shared capture. A pipeline

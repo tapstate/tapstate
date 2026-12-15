@@ -215,6 +215,8 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
     private Function<String, RetryPolicy> readRetries = operation -> RetrySettingsStore.DEFAULT.disabled();
     private boolean boundedDeliveries;
     private java.util.function.Predicate<String> replayableSnapshot = table -> false;
+    private Set<String> replicaCoveredSnapshotTables = Set.of();
+    private Runnable beforeSnapshotRows = () -> {};
     private Consumer<FailureFact> streamInterrupted;
     private Runnable streamRecovered = () -> {};
     private java.util.function.BooleanSupplier streamReopening = () -> false;
@@ -251,6 +253,17 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
     /** Only callers with proven replay-safe downstream effects may restart a partially read table. */
     public PdkCapturePort withReplayableSnapshotTables(java.util.function.Predicate<String> replayable) {
         replayableSnapshot = Objects.requireNonNull(replayable);
+        return this;
+    }
+
+    /** Keeps connector metadata and the source seam for prepared tables whose rows the host supplies. */
+    public PdkCapturePort withReplicaCoveredSnapshotTables(Set<String> tables) {
+        return withReplicaCoveredSnapshotTables(tables, () -> {});
+    }
+
+    public PdkCapturePort withReplicaCoveredSnapshotTables(Set<String> tables, Runnable beforeRows) {
+        beforeSnapshotRows = Objects.requireNonNull(beforeRows);
+        replicaCoveredSnapshotTables = Set.copyOf(tables);
         return this;
     }
 
@@ -336,7 +349,9 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         configured.streamRecoveryScheduler = streamRecoveryScheduler;
         return configured.withOperationObserver(operationObserver).withOpeningFailure(openingFailure)
                 .withDeferredPreflightClose(deferredPreflightClose).withReadRetries(readRetries)
-                .withReplayableSnapshotTables(replayableSnapshot).withBoundedDeliveries(boundedDeliveries);
+                .withReplayableSnapshotTables(replayableSnapshot)
+                .withReplicaCoveredSnapshotTables(replicaCoveredSnapshotTables, beforeSnapshotRows)
+                .withBoundedDeliveries(boundedDeliveries);
     }
 
     /** Configured capture notes use the configuration domain, independently of generic operator state. */
@@ -488,6 +503,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         private final CaptureConfig config;
         private final BatchReadFunction batch;
         private final SnapshotPreparation preparation;
+        private final Set<String> replicaCovered;
         private final AtomicReference<PreparedSnapshot> prepared = new AtomicReference<>();
         private PdkCaptureBatch active;
         private volatile boolean closed;
@@ -498,6 +514,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             this.config = config;
             this.batch = batch;
             this.preparation = preparation;
+            this.replicaCovered = preparation == null ? Set.of() : replicaCoveredSnapshotTables;
         }
 
         @Override public synchronized io.tapstate.core.common.FailureFact failureFact(Throwable failure) {
@@ -532,6 +549,9 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                         }
                         if (closed || reading.isClosed()) throw new CancellationException("the snapshot session was closed during preparation");
                         reading.seamSampled(snapshot.seam());
+                        // The seam lets a fresh shared tail start. Do not read the first row before its replicas are ready.
+                        if (preparation != null) beforeSnapshotRows.run();
+                        if (closed || reading.isClosed() || replicaCovered.contains(table)) return;
                         PreparedSnapshot ready = snapshot;
                         PdkCapturePort.read(connector, () -> { readTable(connector, ready, table, batch, reading); return null; });
                     },

@@ -132,6 +132,21 @@ public record NestLookup(
         }
     }
 
+    /** Persist the selected row identity, relation and fields required for a later departure. */
+    public Map<String, Object> selection(Map<String, Object> row, List<String> replicaKey) {
+        if (row.isEmpty() || alternative && rowIdentity.isEmpty()) return row;
+        var projection = new LinkedHashMap<String, Object>();
+        for (String field : replicaKey) projection.put(field, row.get(field));
+        for (String field : rowIdentity) projection.put(field, row.get(field));
+        for (String field : partitionKey) projection.put(field, row.get(field));
+        return projection;
+    }
+
+    /** A current replica row can have moved since this relation selected it. */
+    public boolean matchesRelation(Object relation, Map<String, Object> row) {
+        return relation.equals(NestKeys.valuesOf(row, partitionKey, mapName));
+    }
+
     /**
      * The namespace holding which identities point at each row, beside the one holding the rows
      * themselves. Suffixed off the same name for the reason parking is: the two belong to one level and

@@ -603,8 +603,13 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         try (var captureInputs = new PipelineStartWork<Runnable>()) {
             var captureClaim = command;
             java.util.function.Supplier<Runnable> prepareCapture = () -> during(PipelineRunStage.SOURCE_CAPTURE_PREPARING,
-                    captureClaim, () -> capture.prepareCaptureStart(id(),
-                            prepared.artifactSnapshot().orElseThrow(), prepared.sourceModels().orElseThrow()));
+                    captureClaim, () -> {
+                        var snapshot = prepared.artifactSnapshot().orElseThrow();
+                        var models = prepared.sourceModels().orElseThrow();
+                        var children = prepared.operatorPlan().orElseThrow().snapshotChildren();
+                        return children.isEmpty() ? capture.prepareCaptureStart(id(), snapshot, models)
+                                : capture.prepareCaptureStart(id(), snapshot, models, children);
+                    });
             captureInputs.tryStart(PipelineDiagnostics.branch(Phase.PIPELINE_CAPTURE_INPUTS, prepareCapture));
             if (!deferMaps) prepareOperatorMaps(prepared, members);
             openCapture = captureInputs.awaitOrRun(() ->

@@ -337,6 +337,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         }
         var required = java.util.EnumSet.copyOf(MongoCacheMetadataStructure.BUSINESS_TABLES);
         required.addAll(MongoCacheMetadataStructure.SRS_LOG_MANAGEMENT_TABLES);
+        required.addAll(MongoCacheMetadataStructure.NEST_LOAD_TABLES);
         required.add(SystemCollections.CACHE_IDENTITY);
         required.add(SystemCollections.CACHE_SCHEMA_MIGRATIONS);
         if (auth.mode() == StorageBinding.Mode.OP) {
@@ -401,12 +402,15 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         var structure = new MongoCacheMetadataStructure(database, rateRetention);
         StoreIo.run(() -> {
             active.run();
-            if (!structure.hasSrsReplicaControls()) {
+            boolean controls = structure.hasSrsReplicaControls();
+            boolean loads = structure.hasNestLoadTables();
+            if (!controls || !loads) {
                 try (var session = client.startSession()) {
                     session.withTransaction(() -> {
                         active.run();
                         new MongoCacheBusinessIdentity(database, expected).admitMetadataWrite(session);
-                        structure.prepareSrsReplicaControlsInTransaction(session, active);
+                        if (!controls) structure.prepareSrsReplicaControlsInTransaction(session, active);
+                        if (!loads) structure.prepareNestLoadsInTransaction(session, active);
                         return null;
                     }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.LOCAL)
                             .writeConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true)).build());
@@ -415,6 +419,16 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             loadBusinessScope(expected);
             structure.verifyFacet(SystemCollections.SRS_REPLICA_CONTROL);
         });
+    }
+
+    public MongoNestFullLoadStore nestFullLoad(io.tapstate.spi.store.SrsConsumerRun run, String step,
+            String root, Runnable active) {
+        return new MongoNestFullLoadStore(pipelineAccess(run.scope(), run.originalClaim(), active), run, step, root);
+    }
+
+    public void prepareReplicaLookupIndex(io.tapstate.spi.store.SrsReplicaControl control,
+            java.util.List<String> fields, long floor, Runnable active) {
+        replicaTables(control.id().scope(), active).prepareLookupIndex(control, fields, floor);
     }
 
     public io.tapstate.spi.store.SrsReplicaControlStore srsReplicaControls(CacheBusinessScope expected, Runnable requireActive) {
@@ -935,12 +949,14 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
                 var structure = new MongoCacheMetadataStructure(database, rateRetention);
                 structure.verifyFacet(SystemCollections.CACHE_NEST_STATE);
                 structure.verifyFacet(SystemCollections.CACHE_NEST_SHAPES);
+                access.requireNestCompatibility(session, target.getName());
                 return null;
             });
             return;
         }
         access.operatorPreparation(session -> {
             var inventory = MongoOperatorInventory.require(session, database, scope);
+            access.requireNestCompatibility(session, target.getName());
             String stored = MongoCacheOperatorDatabases.prepare(session, database, target, operatorDatabases, operationId, requireActive);
             MongoOperatorInventory.rememberDatabase(session, database, scope, inventory, target.getName(), stored);
             return null;
@@ -1067,6 +1083,10 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     public io.tapstate.core.lifecycle.CheckpointDoc startCheckpoint(io.tapstate.spi.store.PipelineIntentScope scope,
             Runnable requireActive) {
         return pipelineAccess(scope, null, requireActive).startCheckpoint();
+    }
+
+    public CheckpointDoc startCheckpoint(PipelineIntentScope scope, Runnable requireActive, boolean checkNest) {
+        return pipelineAccess(scope, null, requireActive).startCheckpoint(checkNest);
     }
 
     /** Loads the committed effective routes without accessing a source log or a connector. */

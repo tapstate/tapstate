@@ -375,6 +375,50 @@ class MongoCacheSrsStoresIT {
         });
     }
 
+    @Test void boundedReplicaReadsWaitForAFirstBuildAndPreserveCursorOrderWhenReady() {
+        withFixture(f -> {
+            var control = f.domain.srsReplicaControls(f.scope, ACTIVE);
+            var lookup = (io.tapstate.spi.store.SrsReplicaLookup.Bounded) f.domain.srsReplicaLookup(f.scope, ACTIVE);
+            var id = new SrsReplicaId(f.scope, "source", CHAIN, "sales", "", "items");
+            var anchor = new SrsTableCheckpoint(new SrsModelKey(CHAIN, "items", f.scope.cacheIncarnation(), 1, 0), -1);
+            var relation = List.of("orderId");
+            var order = List.<Map<String, Object>>of(Map.of("orderId", 101));
+            var reserved = control.reserveFirst(id, 1);
+            var building = reserved.startBuild("job", 1, anchor);
+            assertThat(control.replace(reserved, building)).isTrue();
+            var physical = f.database.getCollection(reserved.collection());
+            physical.createIndex(new Document("orderId", 1));
+            physical.insertMany(java.util.stream.IntStream.range(0, 70)
+                    .mapToObj(i -> new Document("_id", 1000 - i).append("orderId", 101))
+                    .toList());
+            physical.insertOne(new Document("_id", 2000).append("orderId", 102));
+
+            assertThat(lookup.matchingWithin(id, 1, 1, -1, relation, order, 70, 10000)).isEmpty();
+            var chasing = building.finishScan("job", anchor);
+            assertThat(control.replace(building, chasing)).isTrue();
+            assertThat(lookup.matchingWithin(id, 1, 1, -1, relation, order, 70, 10000)).isEmpty();
+            var ready = chasing.publishReady("job");
+            assertThat(control.replace(chasing, ready)).isTrue();
+            var cursorOrder = physical.find(new Document("orderId", new Document("$eq", 101)))
+                    .hint(new Document("orderId", 1)).limit(71).batchSize(64)
+                    .map(row -> row.get("_id")).into(new java.util.ArrayList<>());
+            assertThat(cursorOrder).hasSize(70).doesNotHaveDuplicates();
+            assertThat(lookup.matchingWithin(id, 1, 1, -1, relation, order, 70, 10000).orElseThrow().rows())
+                    .extracting(row -> row.get("_id")).containsExactlyElementsOf(cursorOrder);
+            var existing = (io.tapstate.spi.store.SrsReplicaLookup.Bounded) f.domain.srsReplicaLookup(f.scope, ACTIVE);
+            assertThat(existing.matchingWithin(id, 1, 1, -1, relation, order, 70, 10000))
+                    .isEqualTo(lookup.matchingWithin(id, 1, 1, -1, relation, order, 70, 10000));
+            assertThat(existing.matchingWithin(id, 1, 1, 0, relation, order, 70, 10000)).isEmpty();
+            assertThat(existing.matchingWithin(id, 2, 1, -1, relation, order, 70, 10000)).isEmpty();
+            var exceeded = new io.tapstate.spi.store.SrsReplicaLookup.Batch(List.of(), true);
+            assertThat(existing.matchingWithin(id, 1, 1, -1, relation, order, 69, 10000)).contains(exceeded);
+            assertThat(existing.matchingWithin(id, 1, 1, -1, relation, order, 70, 1)).contains(exceeded);
+            assertThat(existing.matchingWithin(id, 1, 1, -1, relation,
+                    List.of(Map.of("orderId", 999)), 70, 10000))
+                    .contains(new io.tapstate.spi.store.SrsReplicaLookup.Batch(List.of(), false));
+        });
+    }
+
     @Test void collidingReplicaNamesStayIsolatedOnTheLongestCacheDatabaseName() {
         withFixture("_" + "f".repeat(20), f -> {
             var store = f.domain.srsReplicaControls(f.scope, ACTIVE);

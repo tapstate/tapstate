@@ -214,6 +214,40 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
         return vertices.isEmpty();
     }
 
+    /** One lookup per compiled path, in parent-before-child order. An ordinal is local to the read plan. */
+    public record Branch(int ordinal, NestInbound edge, List<String> parentFields, List<String> identity,
+            NestLookup lookup) implements Serializable {
+        public boolean matches(List<Map<String, Object>> keys, Map<String, Object> row) {
+            var values = NestKeys.valuesOf(row, edge.keyFields());
+            return keys.stream().anyMatch(key -> values.equals(NestKeys.valuesOf(key, edge.keyFields())));
+        }
+
+        public List<String> parentPath() {
+            return lookup == null ? List.copyOf(edge.pathId().subList(0, edge.pathId().size() - 1))
+                    : lookup.referrerPathId();
+        }
+    }
+
+    public List<Branch> snapshotBranches() {
+        if (!foldingAllowed || isPassthrough()) return List.of();
+        var branches = new ArrayList<Branch>();
+        for (var stream : streams) {
+            if (stream.isRoot()) continue;
+            var path = stream.pathId();
+            var reference = lookups.stream().filter(l -> l.pathId().equals(path)).findFirst().orElse(null);
+            var parent = vertexAt(reference == null ? path.subList(0, path.size() - 1) : reference.referrerPathId());
+            var resolver = resolvers().stream().filter(v -> v.pathId().equals(path)).findFirst().orElse(null);
+            int ordinal = branches.size() + 1;
+            var fields = reference != null ? reference.partitionKey()
+                    : resolver != null ? resolver.parentKeyFields() : parent.inboundFor(path).keyFields();
+            var edge = new NestInbound(ordinal, stream.alias(), path, fields, stream.arrayKey());
+            branches.add(new Branch(ordinal, edge, reference == null ? parent.partitionKey() : reference.referenceFields(),
+                    resolver == null ? List.of() : resolver.partitionKey(), reference));
+        }
+        branches.sort(java.util.Comparator.comparingInt(branch -> branch.parentPath().size()));
+        return List.copyOf(branches);
+    }
+
     /** The resolver vertices, ordered so every cascade's source comes before the vertex it feeds. */
     public List<NestVertex> resolvers() {
         return vertices.isEmpty() ? List.of() : vertices.subList(0, vertices.size() - 1);

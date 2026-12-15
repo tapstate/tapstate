@@ -9,20 +9,24 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 
-/** The original MongoDB reader reports exact assignment names and explicit removals separately
- * from its optional full-document lookup. Only that verified artifact attests to this contract. */
+/** Validates per-event assignments and explicit removals separately from full-document lookup. */
 final class MongoUpdateEvidence {
+    // Only direct positioned resume and a rejected replica write require the original binary.
     private static final String ARTIFACT = "7fbdbf1ef2965053c9c5e6d28c0c21c3aa2818938ab758b965cc278d61e0c7b4";
     private static final String DOCUMENT_KEY = "_id";
 
     private MongoUpdateEvidence() { }
 
-    static boolean isVerifiedArtifact(String connector, ConnectorRef ref) {
-        return PdkBsonDecimal.MONGODB.equals(ref.className()) && originalArtifact(connector, ref.contentHash());
+    static boolean usesMongoEvents(String connector, ConnectorRef ref) {
+        return "mongodb".equals(connector) && PdkBsonDecimal.MONGODB.equals(ref.className());
     }
 
-    static String removalWriteKey(String connector, String artifactHash) {
-        return originalArtifact(connector, artifactHash) ? DOCUMENT_KEY : null;
+    static boolean isVerifiedArtifact(String connector, ConnectorRef ref) {
+        return usesMongoEvents(connector, ref) && ARTIFACT.equals(ref.contentHash());
+    }
+
+    static String removalWriteKey(String connector) {
+        return "mongodb".equals(connector) ? DOCUMENT_KEY : null;
     }
 
     static boolean originalArtifact(String connector, String artifactHash) {

@@ -216,6 +216,63 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void deleteReplayChecksOwnershipAndAddsAnAtomicPredicateOnlyForThatWrite(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        var target = new TargetTable("live_orders", List.of(
+                new TargetField("number", "int", true), new TargetField("owner", "int", false)),
+                List.of(), null, List.of("number"));
+        var old = Map.<String, Object>of("number", 101, "owner", 51);
+        var reused = Map.<String, Object>of("number", 101, "owner", 52);
+        var stored = new java.util.concurrent.atomic.AtomicReference<>(List.of(old));
+        var calls = new java.util.ArrayList<List<String>>();
+        var original = Envelope.delete(1L, "orders", old, null);
+        var replay = original.withDeleteOwnerFields(List.of("owner"));
+        var race = new java.util.concurrent.atomic.AtomicBoolean();
+        var omitReceipt = new java.util.concurrent.atomic.AtomicBoolean();
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
+            calls.add(List.copyOf(table.primaryKeys(true)));
+            if (race.get()) stored.set(List.of(reused));
+            var event = (io.tapdata.entity.event.dml.TapDeleteRecordEvent) events.getFirst();
+            boolean matches = stored.get().stream().anyMatch(row -> table.primaryKeys(true).stream()
+                    .allMatch(field -> row.get(field).equals(event.getBefore().get(field))));
+            if (matches) stored.set(List.of());
+            if (omitReceipt.get()) return;
+            result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(0L, 0L, matches ? 1L : 0L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
+            connector.functions().supportQueryByAdvanceFilter((context, filter, table, consumer) -> {
+                var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                response.setResults(stored.get());
+                consumer.accept(response);
+            });
+            for (var ambiguous : List.of(List.of(reused), List.of(old, old), List.of(Map.<String, Object>of("number", 101)))) {
+                stored.set(ambiguous);
+                assertThatThrownBy(() -> await(writer, List.of(replay)))
+                        .hasStackTraceContaining("cannot verify original owner");
+                assertThat(calls).isEmpty();
+            }
+            stored.set(List.of(old));
+            race.set(true);
+            assertThatThrownBy(() -> await(writer, List.of(replay)))
+                    .hasStackTraceContaining("could not confirm removal");
+            assertThat(stored.get()).containsExactly(reused);
+            race.set(false);
+            stored.set(List.of(old));
+            assertThat(await(writer, List.of(replay, original)).acknowledgedRows()).isEqualTo(2L);
+            assertThat(stored.get()).isEmpty();
+            assertThat(calls).containsExactly(List.of("number", "owner"), List.of("number", "owner"), List.of("number"));
+
+            // A prior attempt removed the row before losing its receipt.
+            var absent = await(writer, List.of(replay));
+            assertThat(absent.written()).isZero();
+            assertThat(absent.acknowledgedRows()).isOne();
+            omitReceipt.set(true);
+            assertThatThrownBy(() -> await(writer, List.of(replay)))
+                    .hasStackTraceContaining("could not confirm removal");
+        }
+    }
+
+    @Test
     void uniqueMatchKeyChangeSplitsIntoDeleteAndAfterUpsertWithLogicalRowConfirmation(@TempDir Path dir) throws Exception {
         var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
         var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());

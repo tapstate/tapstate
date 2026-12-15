@@ -536,8 +536,12 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 checks.targets.add(reading.reading().requireCurrent());
                 return reading.reading().counts();
             };
-            StoppedSyncTargets.verify(plan, captured.expanded(), captured.snapshot(), checks.connectors,
-                    context.getBean(ValidationMemberResources.Member.class), tables, scan, guard, checks.targets, stage::append);
+            // Changing a Nest writer's match fields does not reconcile external edits.
+            // Keep index admission and the atomic replacement of the last visible keys.
+            StoppedSyncTargets.requireNestIndexes(captured.expanded(), captured.snapshot(), checks.connectors,
+                    context.getBean(ValidationMemberResources.Member.class), tables, guard, checks.targets);
+            plan.candidates(scan, (key, stored) -> stage.append(key, tables.inferred()
+                    ? stored.prepareInferred(tables.outputs()) : stored.prepare(tables.outputs())));
             stage.seal();
             return new PipelineConvergencePass.PreparedNest(stage, Objects.requireNonNull(proof.get()));
         } catch (RuntimeException | Error failure) {

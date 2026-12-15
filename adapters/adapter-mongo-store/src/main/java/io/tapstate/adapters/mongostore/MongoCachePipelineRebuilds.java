@@ -41,6 +41,7 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
             SystemCollections.CACHE_AGGREGATE_STATE);
     private static final List<SystemCollections> METADATA_FACETS = List.of(
             SystemCollections.CACHE_NEST_SHAPES, SystemCollections.CACHE_OPERATOR_CLEANUP,
+            SystemCollections.CACHE_NEST_FULL_LOAD_PROGRESS, SystemCollections.CACHE_NEST_FULL_LOAD_REPLAY,
             SystemCollections.CACHE_DERIVED_SCHEMAS, SystemCollections.CACHE_PIPELINE_RATE_HISTORY,
             SystemCollections.CACHE_SINK_PREPARATIONS, SystemCollections.CACHE_SNAPSHOT_ORDERS,
             SystemCollections.CACHE_SNAPSHOT_COUNTS);
@@ -328,6 +329,10 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         for (var table : COLD) { structure.verifyFacet(table); absent(session, table, new Document("_id.placement.scope", encoded), target); }
         for (var table : List.of(SystemCollections.CACHE_NEST_SHAPES, SystemCollections.CACHE_DERIVED_SCHEMAS, SystemCollections.CACHE_PIPELINE_RATE_HISTORY, SystemCollections.CACHE_SINK_PREPARATIONS,
                 SystemCollections.CACHE_SNAPSHOT_ORDERS,SystemCollections.CACHE_SNAPSHOT_COUNTS)) structure.verifyFacet(table);
+        for (var table : MongoCacheMetadataStructure.NEST_LOAD_TABLES) {
+            structure.verifyFacet(table);
+            absent(session, table, new Document("_id.scope", encoded), target);
+        }
         MongoSinkPreparationStore.requireEmpty(session,database,target);
         absent(session, SystemCollections.CACHE_NEST_SHAPES, new Document("_id.scope", encoded), target);
         absent(session, SystemCollections.CACHE_DERIVED_SCHEMAS, new Document(SCOPE, encoded), target);

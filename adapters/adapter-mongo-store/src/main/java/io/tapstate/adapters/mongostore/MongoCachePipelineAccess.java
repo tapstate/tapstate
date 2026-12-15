@@ -588,6 +588,10 @@ final class MongoCachePipelineAccess {
     void requirePipeline(String pipelineId) { if (!scope.pipelineId().equals(pipelineId)) throw fenced(); }
 
     io.tapstate.core.lifecycle.CheckpointDoc startCheckpoint() {
+        return startCheckpoint(false);
+    }
+
+    io.tapstate.core.lifecycle.CheckpointDoc startCheckpoint(boolean checkNest) {
         return transaction(TRANSACTION, false, session -> {
             var key = new io.tapstate.spi.store.WorkloadClaimKey(scope.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, scope.pipelineId());
             var row = SystemCollections.CACHE_IDENTITY.on(database).aggregate(session, List.of(
@@ -602,15 +606,29 @@ final class MongoCachePipelineAccess {
                     || needsStartLookupFallback(row, "state", scope.pipelineId())
                     || needsStartLookupFallback(row, "claim", MongoWorkloadClaimStore.id(key)))) {
                 new MongoCacheBusinessIdentity(database, business).requireAdmissionState(session);
-                return MongoStateStore.toCheckpoint(state(session, true));
+                Document state = state(session, true);
+                if (checkNest) requireNestCompatibility(session, null);
+                return MongoStateStore.toCheckpoint(state);
             }
             MongoCacheBusinessIdentity.requireObservedAdmission(row == null ? null : row.get("identity", Document.class),
                     startDocument(row, "schema"), business);
             var state = startDocument(row, "state");
             validateState(state);
             requirePreparedClaim(session, startDocument(row, "claim"));
+            if (checkNest) requireNestCompatibility(session, null);
             return MongoStateStore.toCheckpoint(state);
         });
+    }
+
+    void requireNestCompatibility(ClientSession session, String onlyDatabase) {
+        Document inventory = MongoOperatorInventory.require(session, database, scope);
+        for (Document location : inventory.getList("placements", Document.class)) {
+            var placement = MongoOperatorInventory.placement(scope, location);
+            if (placement.resource() == io.tapstate.spi.store.OperatorPlacement.Resource.NEST_STATE
+                    && (onlyDatabase == null || placement.database().equals(onlyDatabase))) {
+                new MongoCacheOperatorStateStore(this, placement).requireCompatibleNest(session);
+            }
+        }
     }
 
     private static Document startLookup(SystemCollections collection, String field, Object id) {

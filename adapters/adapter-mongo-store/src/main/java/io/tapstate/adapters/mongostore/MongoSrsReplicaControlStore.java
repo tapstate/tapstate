@@ -6,6 +6,7 @@ import com.mongodb.ReadConcern;
 import com.mongodb.TransactionOptions;
 import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
+import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
@@ -20,16 +21,19 @@ import io.tapstate.spi.store.SrsReplicaId;
 import io.tapstate.spi.store.SrsReplicaLookup;
 import io.tapstate.spi.store.SrsTableCheckpoint;
 import org.bson.Document;
+import org.bson.RawBsonDocument;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 /** The mapping and write authority compete on the same original table record. */
-final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsReplicaLookup {
+final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsReplicaLookup.Bounded {
     private static final String ID = "_id";
     private static final String COLLECTION = "collection";
     private static final String REVISION = "revision";
@@ -79,6 +83,41 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
     @Override
     public Optional<List<Map<String, Object>>> matching(SrsReplicaId id, long generation, long keyVersion,
             long requiredSequence, List<String> indexFields, List<Map<String, Object>> equalities) {
+        return readMatches(id, generation, keyVersion, requiredSequence, indexFields, equalities,
+                Document.class, find -> List.copyOf(find.map(SrsReplicaBson::row).into(new ArrayList<>())),
+                List::isEmpty, List.of());
+    }
+
+    @Override
+    public Optional<SrsReplicaLookup.Batch> matchingWithin(SrsReplicaId id, long generation, long keyVersion,
+            long requiredSequence, List<String> indexFields, List<Map<String, Object>> equalities,
+            int maxRows, long maxBsonBytes) {
+        if (maxRows < 1 || maxRows == Integer.MAX_VALUE || maxBsonBytes < 1) {
+            throw new IllegalArgumentException("invalid replica batch budget");
+        }
+        var codec = database.getCodecRegistry().get(Document.class);
+        return readMatches(id, generation, keyVersion, requiredSequence, indexFields, equalities,
+                RawBsonDocument.class, find -> {
+                    var rows = new ArrayList<Map<String, Object>>();
+                    long bytes = 0;
+                    try (var cursor = find.limit(maxRows + 1).batchSize(Math.min(64, maxRows)).iterator()) {
+                        while (cursor.hasNext()) {
+                            var row = cursor.next();
+                            bytes += row.getByteBuffer().remaining();
+                            if (rows.size() == maxRows || bytes > maxBsonBytes) {
+                                return new SrsReplicaLookup.Batch(List.of(), true);
+                            }
+                            rows.add(SrsReplicaBson.row(row.decode(codec)));
+                        }
+                    }
+                    return new SrsReplicaLookup.Batch(rows, false);
+                }, batch -> batch.rows().isEmpty() && !batch.budgetExceeded(),
+                new SrsReplicaLookup.Batch(List.of(), false));
+    }
+
+    private <T, R> Optional<R> readMatches(SrsReplicaId id, long generation, long keyVersion,
+            long requiredSequence, List<String> indexFields, List<Map<String, Object>> equalities,
+            Class<T> rowType, Function<FindIterable<T>, R> read, Predicate<R> empty, R noPredicates) {
         List<String> fields = List.copyOf(indexFields);
         Set<String> fieldSet = Set.copyOf(fields);
         if (fields.isEmpty() || fields.size() != fieldSet.size()
@@ -99,16 +138,15 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
         return StoreIo.call(() -> transact(id, false, session -> {
             SrsReplicaControl held = load(session, id);
             if (held == null || !held.canRead(generation, keyVersion, requiredSequence)) return Optional.empty();
-            if (filters.isEmpty()) return Optional.of(List.of());
+            if (filters.isEmpty()) return Optional.of(noPredicates);
             var index = new Document();
             fields.forEach(field -> index.append(field, 1));
             var query = filters.size() == 1 ? filters.getFirst() : new Document("$or", filters);
             // The hint prevents a missing lookup index from silently changing this into a collection scan.
             var table = SystemCollections.replicaRowsOn(database, held);
-            var rows = table.find(session, query).hint(index)
-                    .map(SrsReplicaBson::row).into(new java.util.ArrayList<>());
-            if (rows.isEmpty() && !MongoStructureInspection.replicaNamespaceExists(table)) return Optional.empty();
-            return Optional.of(List.copyOf(rows));
+            var rows = read.apply(table.withDocumentClass(rowType).find(session, query).hint(index));
+            if (empty.test(rows) && !MongoStructureInspection.replicaNamespaceExists(table)) return Optional.empty();
+            return Optional.of(rows);
         }));
     }
 
@@ -138,6 +176,25 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
             if (keysOnly) rows.projection(new Document(ID, 1));
             return List.copyOf(rows.map(SrsReplicaBson::row).into(new java.util.ArrayList<>()));
         }));
+    }
+
+    void prepareLookupIndex(SrsReplicaControl expected, List<String> fields, long floor) {
+        if (fields.isEmpty() || fields.stream().anyMatch(key -> key.isBlank() || key.contains("$"))) {
+            throw new IllegalArgumentException("invalid replica index fields");
+        }
+        StoreIo.run(() -> {
+            var id = expected.id();
+            var held = load(id).orElseThrow(() -> unreadable(id, "replicaControl", null));
+            if (!held.canRead(expected.generation(), expected.keyVersion(), floor)
+                    || !held.collection().equals(expected.collection())) throw unreadable(id, "replicaControl", null);
+            var table = SystemCollections.replicaRowsOn(database, held);
+            if (!MongoStructureInspection.replicaNamespaceExists(table)) throw unreadable(id, "collection", null);
+            var index = new Document();
+            fields.forEach(field -> index.append(field, 1));
+            requireActive.run();
+            table.createIndex(index);
+            requireActive.run();
+        });
     }
 
     @Override

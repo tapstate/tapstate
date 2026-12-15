@@ -79,6 +79,8 @@ final class MongoRetiredPipelinePayloads implements RetiredPipelinePayloads {
                     if (deleted < 256)
                         deleted += MongoCachePipelineRunProgressStore.deleteOriginal(database, session, old);
                     var payloads=List.of(
+                            java.util.Map.entry(SystemCollections.CACHE_NEST_FULL_LOAD_PROGRESS,new Document("_id.scope",scope)),
+                            java.util.Map.entry(SystemCollections.CACHE_NEST_FULL_LOAD_REPLAY,new Document("_id.scope",scope)),
                             java.util.Map.entry(SystemCollections.DIRECT_BATCHES,new Document("_id.channel.scope",scope)),
                             java.util.Map.entry(SystemCollections.DIRECT_CHANNEL_OFFSETS,new Document("_id.scope",scope)),
                             java.util.Map.entry(SystemCollections.CACHE_SINK_PREPARATIONS,MongoSinkPreparationStore.scopeFilter(old)),

@@ -497,11 +497,15 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             prepareCaptureStart(pipeline, captured, models).run();
         }
         @Override public Runnable prepareCaptureStart(String pipeline, ArtifactStore captured, SourceModelSnapshot models) {
+            return prepareCaptureStart(pipeline, captured, models, List.of());
+        }
+        @Override public Runnable prepareCaptureStart(String pipeline, ArtifactStore captured, SourceModelSnapshot models,
+                List<OperatorCoordinatePlan.SnapshotChild> children) {
             requireId(pipeline);
             if (!original.scope().equals(commandScope) || !claim(original).equals(command)) throw refused();
             var inputs = captureInputs(original, captured, models);
             if (retained != null && !retained.change().candidate().equals(inputs.preparation())) throw refused();
-            return () -> start(this, inputs);
+            return () -> start(this, inputs, children);
         }
         @Override public io.tapstate.core.common.FailureFact openingFailureFact(String pipeline, Throwable failure) {
             requireId(pipeline);
@@ -640,7 +644,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         requireSession(held);execution.authorization().requireCapture(stores.scope(),expected);
         return new ValidationCaptureRoute(held.original,alias,table,state.preparation(),expected,channel,epoch,membership);
     }
-    private void start(Run run, CaptureInputs inputs) {
+    private void start(Run run, CaptureInputs inputs, List<OperatorCoordinatePlan.SnapshotChild> children) {
         Session failed = null;
         Throwable failure = null;
         Runnable pending = null;
@@ -650,7 +654,16 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             boolean alreadyPresent = sessions.containsKey(run.original);
             startingOrActiveCaptures.add(run.original);
             try {
-                pending = startOwned(run, inputs);
+                pending = startOwned(run, inputs, children);
+                var opening = sessions.get(run.original);
+                if (!alreadyPresent && !opening.nestChildren.isEmpty()) {
+                    if (opening.handoffFinished == null) opening.handoffFinished = new CompletableFuture<>();
+                    var prepare = pending;
+                    pending = () -> {
+                        if (prepare != null) prepare.run();
+                        prepareNestReads(opening, inputs);
+                    };
+                }
                 if (pending != null) finished = sessions.get(run.original).handoffFinished;
             } catch (RuntimeException | Error refused) {
                 failure = refused;
@@ -709,7 +722,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         return new CaptureInputs(artifacts, models, authored, pipeline, Collections.unmodifiableMap(sources), prepared);
     }
 
-    private Runnable startOwned(Run run, CaptureInputs inputs) {
+    private Runnable startOwned(Run run, CaptureInputs inputs, List<OperatorCoordinatePlan.SnapshotChild> children) {
         active();
         requirePipeline(run.original);
         var existing = sessions.get(run.original);
@@ -725,6 +738,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                         ? ReadMode.SNAPSHOT_AND_CDC
                         : pipeline.settings().readMode();
         var session = new Session(run.original, inputs.preparation(), execution.clock().instant(), mode, run.openingFailure);
+        if (replicas != null && mode == ReadMode.SNAPSHOT_AND_CDC) session.nestChildren = List.copyOf(children);
         session.replaysKeyedCopies = replayableKeyedCopy(pipeline);
         if (connectorExecutions != null)
             session.selection = connectorExecutions.selection(run.original.scope(), () -> requirePipeline(run.original));
@@ -816,6 +830,66 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             if (session.readers == null) publish.run();
             else session.readers.release(publish);
         };
+    }
+
+    private void awaitNestReads(Session session) {
+        try {
+            while (!session.nestReady.await(100, TimeUnit.MILLISECONDS)) requireSessionLocal(session);
+            requireSessionLocal(session);
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            throw refused();
+        }
+    }
+
+    // A fresh capture does not have a consumer floor until its connector has sampled the seam.
+    // Bind only after that callback and wait outside the monitor used by replica maintenance.
+    private void prepareNestReads(Session session, CaptureInputs inputs) {
+        var bindings = session.bindings;
+        var snapshots = new LinkedHashMap<String, List<ScopedNestReplicaLookups.SnapshotInput>>();
+        for (var child : session.nestChildren) {
+            var source = session.sources.get(child.source());
+            var logged = bindings.logged().get(child.source());
+            if (source == null || logged == null || source.expectedModels == null) throw refused();
+            var definition = inputs.sources().get(source.sourceId);
+            var model = source.expectedModels.get(child.table());
+            if (model == null) throw modelUnproven(source);
+            var input = replicas.prepareSnapshot(child, definition, model, logged, () -> requireSession(session));
+            snapshots.computeIfAbsent(child.owner(), ignored -> new ArrayList<>()).add(input);
+        }
+        var pinned = new HashSet<String>();
+        for (var child : session.nestChildren) {
+            if (!pinned.add(child.owner())) continue;
+            var source = session.sources.get(child.source());
+            var logged = bindings.logged().get(child.source());
+            var progress = source.srs.consumers().progress(logged.run().context()).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
+            if (!progress.ringDoneThrough().equals(logged.recoveryAfter())) throw refused();
+            logged.recoveryAfter().forEach((table, floor) -> requireLoadWindow(source.srs.log(),
+                    SrsRingbuffer.ringName(logged.run().miningChainId(), table), floor));
+            replicas.pinSnapshot(child, logged, progress, snapshots.get(child.owner()), () -> requireSession(session),
+                    source.srs.consumers()).ifPresent(session.replayCleanup::add);
+        }
+        synchronized (this) {
+            requireOpening(session);
+            session.bindings = new PipelineCaptureBindings(bindings.original(), bindings.logged(), bindings.direct(),
+                    bindings.snapshots(), bindings.freshFullLoad(), bindings.authoring(), bindings.sampledSources(), snapshots);
+            session.nestReady.countDown();
+        }
+    }
+
+    static void requireLoadWindow(SrsLogStore log, String ring, long through) {
+        long first = through + 1;
+        var read = log.readBatch(ring, first, 1);
+        var bounds = read.bounds();
+        if (first <= bounds.trimmedThrough()) {
+            throw new TapstateException(CaptureError.SRS_RESUME_WINDOW_EXPIRED,
+                    Map.of("ring", ring, "sequence", first, "trimmedThrough", bounds.trimmedThrough()), null);
+        }
+        var next = read.records().get(first);
+        if (through > bounds.largestSequence() || first <= bounds.largestSequence() && (next == null || next.epoch() < 1)) {
+            throw new TapstateException(CaptureError.RECOVERY_LOG_GAP,
+                    Map.of("ring", ring, "sequence", first, "reason", "the retained log cannot prove the snapshot handoff"), null);
+        }
     }
 
     private void requireOpening(Session session) {
@@ -1363,7 +1437,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                         source.consumer,
                         originalEpoch,
                         progress.ringDoneThrough(),
-                        source.canonicalChain));
+                        source.canonicalChain,
+                        source.prepared.captureId()));
     }
 
     private void finishArtifactHandoff(Session session, Source source, SrsChainState prepared) {
@@ -1875,8 +1950,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         Function<SrsSnapshotPreparation, CapturePort> prepareSnapshot =
                 preparation -> {
                     source.snapshotEpoch = preparation.request().snapshotEpoch();
+                    var covered = session.nestChildren.stream().filter(child -> child.source().equals(source.id))
+                            .map(OperatorCoordinatePlan.SnapshotChild::table).collect(java.util.stream.Collectors.toSet());
+                    // Covered tables still have a snapshot boundary. Record zero connector rows for
+                    // this load, but never replace the saved count of a previously completed table.
                     source.readTables = Set.copyOf(preparation.stillOwed());
-                    return snapshotReplay(session, source, observedPort(
+                    CapturePort port = snapshotReplay(session, source, observedPort(
                             source.identity,notes,
                             fixedConfig,
                             source.prepared.captureId()+":snapshot:"+session.original.pipelineId()+":"+session.original.scope().stateGeneration(),
@@ -1889,6 +1968,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                                 preparation.prepare(request, seam, actual, comparison);
                             },
                             null, session.openingFailure::set));
+                    if (covered.isEmpty()) return port;
+                    if (!(port instanceof io.tapstate.adapters.pdk.PdkCapturePort pdk)
+                            || !preparation.tables().containsAll(covered)) throw refused();
+                    return pdk.withReplicaCoveredSnapshotTables(covered, () -> awaitNestReads(session));
                 };
         var retained = source.retainedSnapshot;
         source.retainedSnapshot = null;
@@ -1924,7 +2007,8 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                                                 source.consumer,
                                                 receipt.progress().snapshot().snapshotEpoch(),
                                                 receipt.progress().ringDoneThrough(),
-                                                source.canonicalChain));
+                                                source.canonicalChain,
+                                                source.prepared.captureId()));
                             });
     }
 
@@ -2095,6 +2179,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         final ExecutionFence original; final PipelinePreparationInputs inputs; final Instant began; final ReadMode mode; final boolean bounded,snapshot;
         final Map<String,Source> sources=new LinkedHashMap<>(); final AtomicBoolean ended=new AtomicBoolean(); final AtomicReference<io.tapstate.core.common.FailureFact> failure=new AtomicReference<>();
         PipelineCaptureBindings bindings;
+        List<OperatorCoordinatePlan.SnapshotChild> nestChildren = List.of();
+        final CountDownLatch nestReady = new CountDownLatch(1);
+        final Set<BooleanSupplier> replayCleanup = ConcurrentHashMap.newKeySet();
         RetainedDirectCaptures readers;
         CompletableFuture<Void> handoffFinished;
         boolean starting = true;
@@ -2612,7 +2699,23 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
     private record DemandCheck(Owner owner, long revision) {}
 
+    private void retireNestEffects() {
+        List<Session> pending;
+        synchronized (this) {
+            pending = sessions.values().stream().filter(session -> !session.starting && !session.ended.get()
+                    && !session.replayCleanup.isEmpty()).toList();
+        }
+        for (var session : pending) {
+            try {
+                session.replayCleanup.removeIf(BooleanSupplier::getAsBoolean);
+            } catch (RuntimeException unavailable) {
+                LOG.debug("Could not retire confirmed Nest effects for {}", session.original.pipelineId(), unavailable);
+            }
+        }
+    }
+
     private void maintenanceTick() {
+        retireNestEffects();
         reconcileSavedSources();
         maintain();
         List<DemandCheck> due = new ArrayList<>();

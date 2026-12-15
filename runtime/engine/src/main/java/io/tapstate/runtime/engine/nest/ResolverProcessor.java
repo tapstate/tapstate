@@ -264,6 +264,11 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
         this.timer = StageTimer.of(stage(), context);
     }
 
+    ResolverProcessor withSnapshotTransport(com.hazelcast.core.HazelcastInstance member) {
+        this.snapshotMember = member;
+        return this;
+    }
+
     @Override
     public boolean tryProcess() {
         return failures.recording(this::tryProcessRecording);
@@ -431,6 +436,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
 
     // Times each drain of arrivals, which is this stage's unit of work.
     private StageTimer timer = StageTimer.none(Stage.NEST);
+    private com.hazelcast.core.HazelcastInstance snapshotMember;
 
     @Override
     public void process(int ordinal, Inbox inbox) {
@@ -447,6 +453,10 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
 
     private void processRecording(int ordinal, Inbox inbox) {
         if (!flush()) {
+            return;
+        }
+        if (inbox.peek() instanceof NestSnapshotProcessor.Delivery) {
+            registerSnapshot(inbox);
             return;
         }
         NestInbound edge = ordinal == vertex.inbound().size() ? null : vertex.inbound().get(ordinal);
@@ -471,6 +481,36 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
             settle(touched);
             collectWhatWasTakenOver();
         }
+    }
+
+    private void registerSnapshot(Inbox inbox) {
+        var batch = new LinkedHashMap<Object, ResolverState>();
+        var tickets = new ArrayList<RootMoveAcks.Ticket>();
+        while (inbox.peek() instanceof NestSnapshotProcessor.Delivery delivery
+                && tickets.size() < NestReleaseStore.MAX_WRITE_KEYS) {
+            var fact = delivery.registration();
+            var state = stateFor(fact.key(), batch);
+            var order = fact.position().order();
+            var waiting = state.declare(fact.parent(), order, Map.of(fact.stream(), fact.position()));
+            if (!waiting.isEmpty()) {
+                // The root travels on a different edge. Only a later bound on the child edge
+                // proves these releases, which may have been acknowledged while still parked.
+                var coverage = new LinkedHashMap<>(fact.rootPositions());
+                for (var child : waiting) {
+                    child.positions().forEach((stream, at) -> coverage.merge(stream, at,
+                            (left, right) -> left.order().compareTo(right.order()) >= 0 ? left : right));
+                }
+                var deliveries = waiting.stream().map(child -> new KeyedElement(fact.parent(), child, clock.millis())).toList();
+                state.retainRelease(order, releaseBarrier(coverage), deliveries, deliveries.size());
+                offeredReleases.computeIfAbsent(fact.key(), ignored -> new LinkedHashSet<>()).add(order);
+                releaseSweep.register(fact.key());
+                deliveries.forEach(this::emit);
+            }
+            tickets.add(delivery.ticket());
+            inbox.remove();
+        }
+        commitBatch(batch);
+        for (var ticket : tickets) RootMoveAcks.registered(snapshotMember, vertex.name(), ticket);
     }
 
     private void processBatches(NestInbound edge, Inbox inbox) {
@@ -569,7 +609,7 @@ public final class ResolverProcessor extends AbstractProcessor implements Staged
      */
     @Override
     public boolean tryProcessWatermark(int ordinal, Watermark watermark) {
-        if (ordinal == vertex.inbound().size()) return true;
+        if (ordinal >= vertex.inbound().size()) return true;
         if (bounds == null) {
             return true;
         }

@@ -22,7 +22,16 @@ import static org.assertj.core.api.Assertions.*;
 /** Actual named factories reload stable cold bytes into execution-specific hot maps. */
 class ScopedOperatorMapsTest {
     private static final PipelineIntentScope SCOPE = new PipelineIntentScope("cluster",1,"cache","orders",3);
-    private static OperatorPlacement placement(PipelineIntentScope scope,OperatorPlacement.Resource kind) { return new OperatorPlacement(scope,"cache",kind,"step","root","state"); }
+    private static OperatorPlacement placement(PipelineIntentScope scope,OperatorPlacement.Resource kind) {
+        if (kind == OperatorPlacement.Resource.NEST_STATE) {
+            return OperatorMapCoordinates.nest(scope, "cache", "step", List.of("items"),
+                    OperatorMapCoordinates.NestMap.LOOKUP, "product");
+        }
+        return new OperatorPlacement(scope,"cache",kind,"step","root","state");
+    }
+    private static Object value(OperatorMapBinding binding, String text) {
+        return binding.placement().resource() == OperatorPlacement.Resource.NEST_STATE ? Map.of("value", text) : text;
+    }
     private static OperatorMapBinding binding(OperatorPlacement placement,int attempt) { return new OperatorMapBinding(placement,"attempt-"+attempt,String.format("%064x",attempt)); }
     private static Object key(OperatorPlacement.Resource kind) { return kind == OperatorPlacement.Resource.NEST_STATE ? List.of("key") : "key"; }
     private static Properties properties() { var properties = new Properties(); properties.setProperty(OperatorMapBindings.SCOPED_PROPERTY,"true"); return properties; }
@@ -58,17 +67,17 @@ class ScopedOperatorMapsTest {
         try (var registry = OperatorMapBindings.bindTo(member,(original,active) -> cold.guarded(original,current,scope,active))) {
             registry.install(first); Map<OperatorPlacement.Resource,MapStore<Object,Object>> old = new EnumMap<>(OperatorPlacement.Resource.class);
             for (var original : first) {
-                Object key = key(original.placement().resource()); member.getMap(original.mapName()).put(key,"before");
+                Object key = key(original.placement().resource()); member.getMap(original.mapName()).put(key,value(original, "before"));
                 old.put(original.placement().resource(),callbacks(member,original));
             }
             int configurations = member.getConfig().getMapConfigs().size(); current.set("attempt-2"); registry.install(next);
             for (int index = 0; index < next.size(); index++) {
                 var original = first.get(index); var replacement = next.get(index); Object key = key(replacement.placement().resource());
-                var hot = member.getMap(replacement.mapName()); assertThat(hot.get(key)).isEqualTo("before"); hot.put(key,"after");
+                var hot = member.getMap(replacement.mapName()); assertThat(hot.get(key)).isEqualTo(value(replacement, "before")); hot.put(key,value(replacement, "after"));
                 MapStore<Object,Object> late = old.get(replacement.placement().resource());
-                fenced(() -> late.store(key,"late")); fenced(() -> late.storeAll(Map.of(key,"late")));
+                fenced(() -> late.store(key,value(original, "late"))); fenced(() -> late.storeAll(Map.of(key,value(original, "late"))));
                 fenced(() -> late.delete(key)); fenced(() -> late.deleteAll(List.of(key)));
-                assertThat(hot.get(key)).isEqualTo("after"); hot.evict(key); assertThat(hot.get(key)).isEqualTo("after");
+                assertThat(hot.get(key)).isEqualTo(value(replacement, "after")); hot.evict(key); assertThat(hot.get(key)).isEqualTo(value(replacement, "after"));
                 assertThat(registry.release(original)).isFalse();
                 member.getMap(original.mapName()).destroy(); hot.destroy(); assertThat(registry.release(replacement)).isTrue();
                 fenced(() -> registry.install(List.of(replacement)));
@@ -84,13 +93,13 @@ class ScopedOperatorMapsTest {
         var current = new AtomicReference<Object>("attempt-1"); var scope = new AtomicReference<>(SCOPE); var cold = new Cold();
         HazelcastInstance member = Hazelcast.newHazelcastInstance(config(List.of(original,next)));
         try (var registry = OperatorMapBindings.bindTo(member,(binding,active) -> cold.guarded(binding,current,scope,active))) {
-            registry.install(List.of(original)); var oldMap = member.getMap(original.mapName()); Object key = List.of("key"); oldMap.put(key,"old");
+            registry.install(List.of(original)); var oldMap = member.getMap(original.mapName()); Object key = List.of("key"); oldMap.put(key,value(original, "old"));
             scope.set(nextScope); registry.install(List.of(next)); var newMap = member.getMap(next.mapName());
-            assertThat(newMap.get(key)).isNull(); newMap.put(key,"new");
-            assertThatThrownBy(() -> oldMap.put(key,"late")).hasStackTraceContaining("TS0480009");
-            assertThat(newMap.get(key)).isEqualTo("new"); newMap.evict(key); assertThat(newMap.get(key)).isEqualTo("new");
+            assertThat(newMap.get(key)).isNull(); newMap.put(key,value(next, "new"));
+            assertThatThrownBy(() -> oldMap.put(key,value(original, "late"))).hasStackTraceContaining("TS0480009");
+            assertThat(newMap.get(key)).isEqualTo(value(next, "new")); newMap.evict(key); assertThat(newMap.get(key)).isEqualTo(value(next, "new"));
             oldMap.destroy(); assertThat(registry.release(original)).isTrue();
-            assertThat(newMap.get(key)).isEqualTo("new");
+            assertThat(newMap.get(key)).isEqualTo(value(next, "new"));
         } finally { member.shutdown(); }
     }
 
@@ -105,7 +114,7 @@ class ScopedOperatorMapsTest {
         try {
             firstRegistry.install(List.of(original)); var map = first.getMap(original.mapName());
             var keys = java.util.stream.IntStream.range(0,64).mapToObj(index -> List.of("key-"+index)).toList();
-            keys.forEach(key -> map.put(key,"before"));
+            keys.forEach(key -> map.put(key,value(original, "before")));
             var secondConfig = config(List.of(original)).setClusterName(firstConfig.getClusterName());
             secondConfig.setProperty("hazelcast.partition.count","17");
             secondConfig.setProperty("hazelcast.logging.type","jdk");
@@ -125,13 +134,13 @@ class ScopedOperatorMapsTest {
             secondRegistry.attachExisting(List.of(original)); assertThat(opens.get()).isOne();
             await(() -> keys.stream().anyMatch(key -> joined.getCluster().getLocalMember().equals(joined.getPartitionService().getPartition(key).getOwner())));
             var key = keys.stream().filter(candidate -> joined.getCluster().getLocalMember().equals(joined.getPartitionService().getPartition(candidate).getOwner())).findFirst().orElseThrow();
-            var localMap = second.getMap(original.mapName()); assertThat(localMap.get(key)).isEqualTo("before");
-            localMap.evict(key); assertThat(localMap.get(key)).isEqualTo("before"); localMap.put(key,"after");
+            var localMap = second.getMap(original.mapName()); assertThat(localMap.get(key)).isEqualTo(value(original, "before"));
+            localMap.evict(key); assertThat(localMap.get(key)).isEqualTo(value(original, "before")); localMap.put(key,value(original, "after"));
             current.set("attempt-2"); firstRegistry.install(List.of(next)); secondRegistry.install(List.of(next));
-            fenced(() -> late.store(key,"late")); fenced(() -> late.deleteAll(List.of(key)));
+            fenced(() -> late.store(key,value(original, "late"))); fenced(() -> late.deleteAll(List.of(key)));
             fenced(() -> registry.attachExisting(List.of(original)));
-            var newMap = second.getMap(next.mapName()); assertThat(newMap.get(key)).isEqualTo("after");
-            newMap.evict(key); assertThat(newMap.get(key)).isEqualTo("after");
+            var newMap = second.getMap(next.mapName()); assertThat(newMap.get(key)).isEqualTo(value(next, "after"));
+            newMap.evict(key); assertThat(newMap.get(key)).isEqualTo(value(next, "after"));
             map.destroy(); newMap.destroy();
         } finally {
             if (secondRegistry != null) secondRegistry.close(); firstRegistry.close();
