@@ -411,4 +411,16 @@ class PipelineOutcomeReceiptsTest {
                 .containsEntry("failure_stage", "execution").doesNotContainKey("error_category");
         assertThat(CloudProductOutcomes.taskFailureDimensions("SQL or secret timeout text")).isEmpty();
     }
+
+    @Test void activationPassesConsentedActorIdWhenPresentOnAttempt() {
+        var at = Instant.now();
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var sender = mock(CloudProductOutcomes.class);
+        var receipts = new PipelineOutcomeReceipts(sender, Clock.fixed(at, ZoneOffset.UTC));
+        String actorId = "67f123456789abcdef012345";
+        receipts.activate(scope, at, () -> Map.of("analytics_actor_id", actorId));
+        ArgumentCaptor<Supplier<Map<String, Object>>> parameters = ArgumentCaptor.captor();
+        verify(sender).pipeline(eq("pipeline_activated"), eq(scope), eq(0L), eq(at), parameters.capture(), any());
+        assertThat(parameters.getValue().get()).containsExactlyInAnyOrderEntriesOf(Map.of("analytics_actor_id", actorId));
+    }
 }
