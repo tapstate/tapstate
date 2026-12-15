@@ -53,14 +53,19 @@ class CloudAuthController {
         this.contexts = contexts;
     }
 
+    ResponseEntity<Void> exchange(HttpServletRequest request, String code) {
+        return exchange(request, code, null);
+    }
+
     @GetMapping(EXCHANGE_PATH)
     ResponseEntity<Void> exchange(HttpServletRequest request,
-            @RequestParam(name = "code", required = false) String code) {
+            @RequestParam(name = "code", required = false) String code,
+            @RequestParam(name = "next", required = false) String next) {
         var original = requireCloud(); original.requireActive().run();
         var session = original.service().exchangeCode(code, requestAudience(request));
         original.requireActive().run();
-        return ResponseEntity.status(302).location(URI.create("/"))
-                .header(HttpHeaders.SET_COOKIE, CloudSessionCookies.set(session.token()))
+        return ResponseEntity.status(302).location(ExchangeRedirectTarget.resolve(next))
+                .header(HttpHeaders.SET_COOKIE, CloudSessionCookies.set(session.token(), session.cookieMaxAge()))
                 .header(HttpHeaders.CACHE_CONTROL, "no-store")
                 .header("Referrer-Policy", "no-referrer").build();
     }

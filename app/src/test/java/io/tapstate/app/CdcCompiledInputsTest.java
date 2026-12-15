@@ -314,6 +314,191 @@ class CdcCompiledInputsTest {
                 });
     }
 
+    @Test
+    void aSingleTableAliasedNestInputResolvesItsDiscoveredKeyForCdcStartInputs() {
+        stores.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: hpi
+                connector: fixture
+                """));
+        stores.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: sink
+                connector: mongodb
+                """));
+        var pipeline = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: aliased_nest_cdc
+                source:
+                  - id: hpi
+                    as: input_root
+                    srs: false
+                    nodeConfig: { batchReadThreadSize: 4 }
+                  - id: hpi
+                    srs: false
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from:
+                      root: input_root.orders
+                      child: hpi.categories
+                    root:
+                      from: root
+                      trackKeyChanges: true
+                      embed:
+                        - { from: child, on: { category: category }, as: array, path: children }
+                serve:
+                  from: assembled
+                  sync: [{ source: sink, write_mode: upsert }]
+                """);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 1);
+        var orders = new SourceTable("orders",
+                List.of(new SourceField("id", "integer", TapstateType.INT64),
+                        new SourceField("category", "string", TapstateType.STRING)),
+                List.of("id"), List.of());
+        var categories = new SourceTable("categories",
+                List.of(new SourceField("category", "string", TapstateType.STRING)),
+                List.of("category"), List.of());
+        var reader = new StoreBackedDagSource(stores, NestSettings.defaults(), stores.artifacts());
+
+        var inputs = reader.cdcStartInputs(pipeline, stores.artifacts(),
+                source -> new SourceModel(List.of(orders, categories)), scope);
+
+        assertThat(inputs).filteredOn(item -> item.requirement().step().equals("assembled")
+                && item.requirement().event() == Op.UPDATE && item.table().equals("orders"))
+                .isNotEmpty().allSatisfy(item -> {
+                    assertThat(item.selection().sourceId()).isEqualTo("input_root");
+                    assertThat(item.requirement().path()).contains("id");
+                });
+    }
+
+    @Test
+    void appendSyncStillCompilesCdcRequirementsForStatefulTransforms() {
+        stores.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: dimension
+                connector: fixture
+                tables: [categories]
+                """));
+        assertThat(compile("""
+                transforms:
+                  - { id: scripted, type: js, from: orders, script: "return row;" }
+                serve:
+                  from: scripted
+                  sync: [{ source: sink, write_mode: append }]
+                """)).isEmpty();
+        assertThat(compile("""
+                transforms:
+                  - { id: projected, type: map, from: orders, fields: { previous: "=before.category" } }
+                serve:
+                  from: projected
+                  sync: [{ source: sink, write_mode: append }]
+                """)).isEmpty();
+        assertThat(compile("""
+                transforms:
+                  - { id: guarded, type: filter, from: orders, expr: "after.category == 'retained'" }
+                serve:
+                  from: guarded
+                  sync: [{ source: sink, write_mode: append }]
+                """)).isEmpty();
+        assertThat(compile("""
+                transforms:
+                  - id: totals
+                    type: aggregate
+                    from: orders
+                    groupBy: { category: $category }
+                    fields: { total: { count: true } }
+                serve:
+                  from: totals
+                  sync: [{ source: sink, write_mode: append }]
+                """)).hasSize(2);
+        assertThat(compile("[src, dimension]", """
+                transforms:
+                  - id: joined
+                    type: join
+                    from: { o: orders, c: categories }
+                    engine: builtin
+                    sql: |
+                      SELECT o.id AS order_id, c.category AS category
+                      FROM o LEFT JOIN c ON o.category = c.category
+                serve:
+                  from: joined
+                  sync: [{ source: sink, write_mode: append }]
+                """)).isNotEmpty();
+        assertThat(compile("""
+                transforms:
+                  - { id: expanded, type: unwind, from: orders, path: items, include_array_index: ordinal, element_type: string }
+                serve:
+                  from: expanded
+                  sync: [{ source: sink, write_mode: append }]
+                """)).isNotEmpty();
+        var chainedNests = compile("[src, dimension]", """
+                transforms:
+                  - id: first_nest
+                    type: nest
+                    from: { root: src.orders, child: dimension.categories }
+                    root:
+                      from: root
+                      trackKeyChanges: true
+                      embed:
+                        - { from: child, on: { category: category }, as: array, path: children }
+                  - id: second_nest
+                    type: nest
+                    from: { root: src.orders, child: dimension.categories }
+                    root:
+                      from: root
+                      trackKeyChanges: true
+                      embed:
+                        - { from: child, on: { category: category }, as: array, path: copies }
+                serve:
+                  from: [first_nest, second_nest]
+                  sync: [{ source: sink, write_mode: append }]
+                """);
+        assertThat(chainedNests).extracting(input -> input.requirement().step())
+                .contains("first_nest", "second_nest");
+    }
+
+    @Test
+    void primaryKeyAndAppendViewsAndAlternateAggregateKeysCompileExactRequirements() {
+        assertThat(compile("""
+                view:
+                  id: primary_view
+                  from: orders
+                  primary_key: id
+                  storage: { warm: { collection: primary_view } }
+                """)).singleElement().satisfies(input -> {
+            assertThat(input.requirement().event()).isEqualTo(Op.DELETE);
+            assertThat(input.requirement().path()).isEqualTo("id");
+        });
+        assertThat(compile("""
+                view:
+                  id: append_view
+                  from: orders
+                  primary_key: id
+                  write_mode: append
+                  storage: { warm: { collection: append_view } }
+                """)).isEmpty();
+        assertThat(compile("""
+                transforms:
+                  - id: totals_by_category
+                    type: aggregate
+                    from: orders
+                    key: [category]
+                    groupBy: { category: $category }
+                    fields: { total: { count: true } }
+                serve:
+                  from: totals_by_category
+                  sync: [{ source: sink, write_mode: append }]
+                """)).hasSize(2).allSatisfy(input -> {
+            assertThat(input.requirement().path()).isEqualTo("category");
+            assertThat(input.requirement().pathEvidence()).isEqualTo(CdcStartEvidence.PathEvidence.SPARSE_UNPROVEN);
+        });
+    }
+
     private List<StoreBackedDagSource.CdcStartInput> compile(String body) {
         return compile("[{ id: src, srs: false }]", body);
     }
