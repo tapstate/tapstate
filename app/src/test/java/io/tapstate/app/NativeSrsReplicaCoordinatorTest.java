@@ -34,6 +34,24 @@ class NativeSrsReplicaCoordinatorTest {
     private static final SrsTableCheckpoint ANCHOR = new SrsTableCheckpoint(new SrsModelKey(CHAIN, TABLE, "cache", 1, 1), 0);
     private static final Runnable ACTIVE = () -> {};
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void requestEnablesMissingAndDisabledReplicasForACdcSource(boolean configured) {
+        var f = new Fixture();
+        var table = new SourceTable(TABLE, List.of(new SourceField("_id", "objectId")), List.of("_id"), List.of());
+        var id = NativeSrsManagement.identity(f.source, CAPTURE, TABLE);
+        var key = new SrsReplicaSettingsStore.RowKey(configured ? SrsReplicaSettingsStore.KeyKind.SELECTED
+                : SrsReplicaSettingsStore.KeyKind.DISCOVERED, List.of("_id"));
+        when(f.settings.get(id)).thenReturn(configured
+                ? java.util.Optional.of(new SrsReplicaSettingsStore.Settings(id, false, key, 1))
+                : java.util.Optional.empty());
+        when(f.settings.configurationRevision()).thenReturn(3L);
+        when(f.settings.compareAndSave(id, 3L, true, key))
+                .thenReturn(java.util.Optional.of(new SrsReplicaSettingsStore.Settings(id, true, key, 1)));
+        f.coordinator.request(f.source, f.capture, table);
+        verify(f.settings).compareAndSave(id, 3L, true, key);
+    }
+
     @Test
     void aReadyReplicaCannotReleaseTheRootAtAnEarlierHandoff() {
         var fixture = new Fixture();
@@ -145,11 +163,11 @@ class NativeSrsReplicaCoordinatorTest {
         final CapturePreparation capture = mock(CapturePreparation.class);
         final SourceResource source = new SourceResource(SOURCE, null, "mongodb", Map.of("database", "db"),
                 SourceMode.CDC, null, null, null);
+        final SrsReplicaSettingsStore settings = mock(SrsReplicaSettingsStore.class);
         final NativeSrsReplicaCoordinator coordinator;
 
         Fixture() {
             var configuration = mock(MongoConfigurationDomain.class);
-            var settings = mock(SrsReplicaSettingsStore.class);
             when(configuration.srsReplicaSettings()).thenReturn(settings);
             var identity = new SrsReplicaSettingsStore.Identity(SOURCE, CAPTURE, "db", "", TABLE);
             var key = new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.DISCOVERED, List.of("_id"));

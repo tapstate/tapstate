@@ -619,8 +619,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
     }
 
     void requireCompatibleNest(ClientSession session) {
-        // Normal writes use one format for the whole admitted generation. This bounded witness
-        // identifies a retained old generation without loading every key on each start.
+        // Validate the header even when every row carries the current outer version.
         var first = rows().find(session, new Document("_id.placement", address))
                 .hintString("operator_placement")
                 .projection(new Document(FORMAT_VERSION_FIELD, 1)
@@ -632,6 +631,11 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         if (Integer.valueOf(MongoNestStateDocument.FORMAT).equals(first.get(FORMAT_VERSION_FIELD))) {
             if (!(first.get(STATE_FIELD) instanceof Document state)) throw access.unreadable("operator-state");
             MongoNestStateDocument.requireHeader(access, state.get("kind"), state.get("payloadVersion"), first.get("payloadType"));
+            // A current row cannot vouch for other keys in a partially upgraded placement.
+            var incompatible = rows().find(session, new Document("_id.placement", address)
+                            .append(FORMAT_VERSION_FIELD, new Document("$ne", MongoNestStateDocument.FORMAT)))
+                    .hintString("operator_placement").first();
+            if (incompatible != null) decode(incompatible, idFromPlacement(incompatible));
             return;
         }
         var row = rows().find(session, new Document("_id", id)).first();

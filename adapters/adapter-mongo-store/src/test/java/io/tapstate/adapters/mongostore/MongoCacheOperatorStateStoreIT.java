@@ -83,6 +83,12 @@ class MongoCacheOperatorStateStoreIT {
                 }
                 assertThat(tables.find().first().getLong("settled")).isZero();
                 assertThatThrownBy(() -> resumed.recoveryKeys("unrelated", "id")).isInstanceOf(TapstateException.class);
+                // Snapshot completion alone cannot release the missing root, even after many later batches.
+                var boundary = new io.tapstate.core.event.ChainPosition(io.tapstate.core.event.SourceOrder.snapshotRow(7), null);
+                var snapshot = new ConsumerOffset(context.key().consumerId(), floors, boundary, List.of("orders", "items"),
+                        "seam", 7, Map.of("orders", boundary), ConsumerProgressKind.SRS);
+                assertThat(resumed.retireChanges(new SrsConsumerProgress(context, 2, 4, snapshot, pin, null, floors))).isFalse();
+                assertThat(resumed.recoveryKeys("view", "id")).containsExactly("A");
                 resumed.changesConfirmed("view", "id", Map.of("A", 5L));
                 assertThat(resumed.retireChanges(new SrsConsumerProgress(context, 2, 4, offset, pin, null, floors))).isFalse();
                 assertThat(resumed.recoveryKeys("view", "id")).containsExactly("A");
@@ -135,6 +141,8 @@ class MongoCacheOperatorStateStoreIT {
             assertThat(second.store.recoveryKeys("view", "id")).containsExactly("A");
             long retry = second.store.register("view", "id", keys);
             second.store.dispatch("view", "id", keys);
+            // A duplicate dispatch would race the first request, whose outcome is still unknown.
+            code(() -> second.store.dispatch("view", "id", keys), IoError.DOCUMENT_UNREADABLE);
             // The target may already contain A. Neither its presence nor the new state proves a receipt.
             second.store.stateConfirmed(retry);
             var retryId = new Document("_id.ordinal", retry);
@@ -195,6 +203,34 @@ class MongoCacheOperatorStateStoreIT {
             effects.deleteOne(new Document("_id.ordinal", next));
             assertThatThrownBy(() -> reopened.pin("binding", progress, replicas)).isInstanceOf(TapstateException.class);
             assertThat(tables.find().first().getLong("settled")).isEqualTo(second);
+        });
+    }
+
+    @Test void aCurrentRowCannotHideLegacyStateInTheSamePlacement() {
+        withFixture(f -> {
+            var at = f.at(OperatorPlacement.Resource.NEST_STATE);
+            var writer = f.writer(at);
+            writer.save(at.mapName(), "first", nestState(1, 2));
+            writer.save(at.mapName(), "second", nestState(3, 4));
+            f.stop(7);
+            var table = SystemCollections.CACHE_NEST_STATE.on(f.database);
+            var rows = table.find().hintString("operator_placement").into(new ArrayList<>());
+            assertThat(rows).hasSize(2);
+            f.domain.startCheckpoint(SCOPE, ACTIVE, true);
+            var id = rows.getLast().get("_id");
+            var legacy = new Document("_id", id).append("formatVersion", 2).append("state", new Binary(javaObject()));
+            var malformed = new Document(legacy).append("state", new Binary(new byte[]{1}));
+            var unknown = new Document(rows.getLast()).append("formatVersion", 4);
+            for (var witness : List.of(legacy, malformed, unknown)) {
+                table.replaceOne(new Document("_id", id), witness);
+                assertThat(table.find().hintString("operator_placement").first().getInteger("formatVersion")).isEqualTo(3);
+                var before = f.snapshot();
+                var expected = witness.equals(legacy) ? IoError.PIPELINE_STATE_REBUILD_REQUIRED : IoError.DOCUMENT_UNREADABLE;
+                code(() -> f.domain.startCheckpoint(SCOPE, ACTIVE, true), expected);
+                code(() -> f.domain.prepareOperatorDatabase(SCOPE, f.database.getName(),
+                        WorkloadClaimFence.from(f.claim), UUID.randomUUID().toString(), ACTIVE), expected);
+                assertThat(f.snapshot()).isEqualTo(before);
+            }
         });
     }
 

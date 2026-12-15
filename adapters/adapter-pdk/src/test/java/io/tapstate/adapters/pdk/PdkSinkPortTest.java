@@ -229,6 +229,7 @@ class PdkSinkPortTest {
         var original = Envelope.delete(1L, "orders", old, null);
         var replay = original.withDeleteOwnerFields(List.of("owner"));
         var race = new java.util.concurrent.atomic.AtomicBoolean();
+        var omitReceipt = new java.util.concurrent.atomic.AtomicBoolean();
         try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
             calls.add(List.copyOf(table.primaryKeys(true)));
             if (race.get()) stored.set(List.of(reused));
@@ -236,6 +237,7 @@ class PdkSinkPortTest {
             boolean matches = stored.get().stream().anyMatch(row -> table.primaryKeys(true).stream()
                     .allMatch(field -> row.get(field).equals(event.getBefore().get(field))));
             if (matches) stored.set(List.of());
+            if (omitReceipt.get()) return;
             result.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(0L, 0L, matches ? 1L : 0L));
         }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
             connector.functions().supportQueryByAdvanceFilter((context, filter, table, consumer) -> {
@@ -259,6 +261,14 @@ class PdkSinkPortTest {
             assertThat(await(writer, List.of(replay, original)).acknowledgedRows()).isEqualTo(2L);
             assertThat(stored.get()).isEmpty();
             assertThat(calls).containsExactly(List.of("number", "owner"), List.of("number", "owner"), List.of("number"));
+
+            // A prior attempt removed the row before losing its receipt.
+            var absent = await(writer, List.of(replay));
+            assertThat(absent.written()).isZero();
+            assertThat(absent.acknowledgedRows()).isOne();
+            omitReceipt.set(true);
+            assertThatThrownBy(() -> await(writer, List.of(replay)))
+                    .hasStackTraceContaining("could not confirm removal");
         }
     }
 
