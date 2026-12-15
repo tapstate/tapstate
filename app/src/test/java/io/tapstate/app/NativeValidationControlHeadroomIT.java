@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import com.mongodb.MongoExecutionTimeoutException;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.*;
 import io.tapstate.adapters.pdk.LocalConnectorArtifacts;
@@ -34,11 +35,23 @@ class NativeValidationControlHeadroomIT {
     @TempDir Path work;
 
     @Test @Timeout(120) void twoBlockedCountPipelinesKeepHttpProgressAndStopCapacity() throws Exception {
+        verifyCountHeadroom(2);
+    }
+
+    @Test @Timeout(120) void oneBlockedCountCannotSatisfyTheSecondArrivalBarrier() throws Exception {
+        verifyCountHeadroom(1);
+    }
+
+    private void verifyCountHeadroom(int blockedCounts) throws Exception {
         var storage=NativeAppStorage.createOnPremWithAdmin(MONGO,"validation_headroom","admin","headroom-fixture-password");
-        try(var schema=MongoConfigurationDomain.prepareValidationSchema(new MongoConnectionSettings(storage.configurationUri(),null,Duration.ofSeconds(5)),storage.clusterId(),UUID.randomUUID());
+        var configuration = new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
+        try(var schema=MongoConfigurationDomain.prepareValidationSchema(configuration,storage.clusterId(),UUID.randomUUID());
             var cache=MongoCacheDomain.connect(new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,storage.cacheUri(),storage.cacheDatabase(),null),Duration.ofSeconds(5),"validation-headroom")){
             schema.prepareCache(cache);while(!schema.advance(20).ready()){}
         }
+        // This preinstalled fixture must prepare the CONFIG handoff required by FULL admission.
+        assertThat(MongoConfigurationDomain.prepareValidationAlerts(configuration, storage.clusterId(),
+                "fixture-installation", StorageBinding.Mode.OP, UUID.randomUUID()).ready()).isTrue();
         var data="headroom_data_"+UUID.randomUUID().toString().replace("-","");
         try(var observer=MongoClients.create(storage.configurationUri());var business=MongoClients.create(BUSINESS.getReplicaSetUrl())){
             business.getDatabase(data).getCollection("orders").insertOne(new Document("id",1L));
@@ -76,8 +89,9 @@ class NativeValidationControlHeadroomIT {
                 // two original manual reservations, rather than an unrelated tick, own this scenario.
                 child.getBean(NativeValidationScheduler.class).close();
                 org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(()->child.getBean(ValidationMemberResources.Member.class).snapshot().metadataFrames()==0);
-                long before=((Number)admin.runCommand(new Document("configureFailPoint","failCommand").append("mode",new Document("times",2))
+                long before=((Number)admin.runCommand(new Document("configureFailPoint","failCommand").append("mode",new Document("times",blockedCounts))
                         .append("data",new Document("failCommands",List.of("count")).append("namespace",data+".orders").append("blockConnection",true).append("blockTimeMS",20000))).get("count")).longValue();
+                long enteredAfterDisabling;
                 try{
                     // Admit the actual production Jobs directly so transient START response frames cannot
                     // decide this control-headroom scenario before both long-lived reads exist.
@@ -89,26 +103,48 @@ class NativeValidationControlHeadroomIT {
                         runs.start(start,new NativeValidationFullJob(reservation,child.getBean(io.tapstate.runtime.engine.validation.ValidationProcessorRegistry.class),
                                 child.getBean(com.hazelcast.core.HazelcastInstance.class),child.getBean(ValidationMemberResources.class),runs,child.getBean(NativeValidationFullJob.Factory.class)));
                         // A single server-observed native command belongs to each admitted Pipeline.
-                        admin.runCommand(new Document("waitForFailPoint","failCommand").append("timesEntered",before+nativeOperations.indexOf(original)+1).append("maxTimeMS",10000));
+                        int ordinal = nativeOperations.indexOf(original) + 1;
+                        if (ordinal <= blockedCounts) {
+                            awaitCountArrival(admin, before + ordinal);
+                        } else {
+                            assertThatThrownBy(() -> awaitCountArrival(admin, before + ordinal))
+                                    .isInstanceOf(MongoExecutionTimeoutException.class);
+                        }
                     }
-                    // This server-owned barrier proves both native count commands entered before HTTP control.
-                    admin.runCommand(new Document("waitForFailPoint","failCommand").append("timesEntered",before+2).append("maxTimeMS",10000));
                     var resources=child.getBean(ValidationMemberResources.Member.class);
-                    var first=operations.getFirst();
-                    var progress=http.post().uri("/api/validation:progress").header("Authorization","Bearer "+token).contentType(MediaType.APPLICATION_JSON).body(first)
-                            .exchange((request,response)->Map.entry(response.getStatusCode().value(),response.bodyTo(Map.class)));
-                    assertThat(progress.getKey()).as("actual control response: %s",progress.getValue()).isEqualTo(200);
-                    assertThat(progress.getValue()).containsEntry("admitted",true).containsEntry("controlUnknown",false);
-                    assertThat(resources.snapshot().metadataFrames()).isEqualTo(2);
-                    assertThat(post(http,token,"stop",first)).containsEntry("admitted",true).containsEntry("controlUnknown",false);
-                    // The other blocked native command must still belong to its original run.
-                    assertThat(post(http,token,"progress",operations.getLast())).containsEntry("admitted",true).containsEntry("state","RUNNING");
-                    org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(40)).untilAsserted(()->{
-                        assertThat(post(http,token,"progress",first)).containsEntry("state","STOPPED").containsEntry("drain","DRAINED");
-                        assertThat(post(http,token,"progress",operations.getLast())).containsEntry("state","COMPLETED").containsEntry("drain","DRAINED");
-                        assertThat(resources.snapshot().metadataFrames()).isZero();
-                    });
-                }finally{admin.runCommand(new Document("configureFailPoint","failCommand").append("mode","off"));}
+                    if (blockedCounts == 1) {
+                        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(40)).untilAsserted(() -> {
+                            for (var operation : operations) {
+                                assertThat(post(http, token, "progress", operation))
+                                        .containsEntry("state", "COMPLETED").containsEntry("drain", "DRAINED");
+                            }
+                            assertThat(resources.snapshot().metadataFrames()).isZero();
+                        });
+                    } else {
+                        // This server-owned barrier proves both native count commands entered before HTTP control.
+                        awaitCountArrival(admin, before + 2);
+                        var first=operations.getFirst();
+                        var progress=http.post().uri("/api/validation:progress").header("Authorization","Bearer "+token).contentType(MediaType.APPLICATION_JSON).body(first)
+                                .exchange((request,response)->Map.entry(response.getStatusCode().value(),response.bodyTo(Map.class)));
+                        assertThat(progress.getKey()).as("actual control response: %s",progress.getValue()).isEqualTo(200);
+                        assertThat(progress.getValue()).containsEntry("admitted",true).containsEntry("controlUnknown",false);
+                        assertThat(resources.snapshot().metadataFrames()).isEqualTo(2);
+                        assertThat(post(http,token,"stop",first)).containsEntry("admitted",true).containsEntry("controlUnknown",false);
+                        // The other blocked native command must still belong to its original run.
+                        assertThat(post(http,token,"progress",operations.getLast())).containsEntry("admitted",true).containsEntry("state","RUNNING");
+                        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(40)).untilAsserted(()->{
+                            assertThat(post(http,token,"progress",first)).containsEntry("state","STOPPED").containsEntry("drain","DRAINED");
+                            assertThat(post(http,token,"progress",operations.getLast())).containsEntry("state","COMPLETED").containsEntry("drain","DRAINED");
+                            assertThat(resources.snapshot().metadataFrames()).isZero();
+                        });
+                    }
+                }finally{
+                    enteredAfterDisabling = ((Number) admin.runCommand(
+                            new Document("configureFailPoint", "failCommand").append("mode", "off")).get("count")).longValue();
+                }
+                assertThat(enteredAfterDisabling - before).isEqualTo(blockedCounts);
+                if (blockedCounts == 1) return;
+
                 var rootInput=Map.of("pipelineId","flow_a","taskId","rows","expectedRevision","0","method","FULL_COLUMN",
                         "mappings",List.of(Map.of("mappingId","orders","outputId","out","sourceId","input","table","orders")),
                         "confirmations",Map.of("orders",Map.of("id",UUID.randomUUID().toString(),"fields",List.of(Map.of("source","id","target","id")))));
@@ -131,6 +167,11 @@ class NativeValidationControlHeadroomIT {
             }finally{business.getDatabase(data).drop();for(var name:List.of(storage.configurationDatabase(),storage.cacheDatabase(),storage.masterDatabase()))observer.getDatabase(name).drop();}
         }
     }
+    private static void awaitCountArrival(com.mongodb.client.MongoDatabase admin, long expected) {
+        admin.runCommand(new Document("waitForFailPoint", "failCommand")
+                .append("timesEntered", expected).append("maxTimeMS", 10000));
+    }
+
     private static Map<String,Object> post(RestClient http,String token,String action,Map<String,?> body){
         return http.post().uri("/api/validation:"+action).header("Authorization","Bearer "+token).contentType(MediaType.APPLICATION_JSON).body(body).retrieve().body(Map.class);
     }
