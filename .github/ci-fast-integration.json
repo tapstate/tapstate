@@ -161,5 +161,6 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoSchemaStoreIT", "method": "batchGetAllLoadsMultipleDistinctConnectionsAndSkipsMissingOrLegacyEnvelopes"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoArtifactStoreIT", "method": "typedBatchReadableInventoryFiltersByKindAndRequestedIds"},
   {"module": "app", "class": "io.tapstate.app.PipelineLaunchLatencyIT", "method": "artifactListStaysConstantCommandCountAcrossDistinctSources"},
-  {"module": "e2e", "class": "io.tapstate.e2e.NativePipelineCatalogBudgetIT", "method": "artifactListStaysConstantCommandsAcrossDistinctSources"}
+  {"module": "e2e", "class": "io.tapstate.e2e.NativePipelineCatalogBudgetIT", "method": "artifactListStaysConstantCommandsAcrossDistinctSources"},
+  {"module": "e2e", "class": "io.tapstate.e2e.CloudAnalyticsActorAndConfigIT"}
 ]

@@ -47,7 +47,7 @@ public final class PipelineDraftService {
     private final AuditGate auditGate;
     private final ApplyService validation;
     private final ArtifactQueryService artifacts;
-    private Function<AnalyticsRetry, FirstPublicationAttempt> firstPublication = ignored -> null;
+    private Function<AnalyticsContext, FirstPublicationAttempt> firstPublication = ignored -> null;
 
     public interface FirstPublicationAttempt {
         enum Phase { REQUEST_VALIDATION, ARTIFACT_WRITE }
@@ -57,6 +57,12 @@ public final class PipelineDraftService {
     }
 
     public PipelineDraftService onFirstPublicationAttempt(Function<AnalyticsRetry, FirstPublicationAttempt> observer) {
+        Objects.requireNonNull(observer);
+        firstPublication = context -> observer.apply(context == null ? null : context.retry());
+        return this;
+    }
+
+    public PipelineDraftService onFirstPublicationContextAttempt(Function<AnalyticsContext, FirstPublicationAttempt> observer) {
         firstPublication = Objects.requireNonNull(observer);
         return this;
     }
@@ -397,13 +403,19 @@ public final class PipelineDraftService {
      */
     public PublishResult publish(String pipelineId, long expectedDraftRevision,
             String expectedArtifactHash, String updatedBy) {
-        return publish(pipelineId, expectedDraftRevision, expectedArtifactHash, updatedBy, null);
+        return publish(pipelineId, expectedDraftRevision, expectedArtifactHash, updatedBy, (AnalyticsContext) null);
     }
 
     public PublishResult publish(String pipelineId, long expectedDraftRevision,
             String expectedArtifactHash, String updatedBy, AnalyticsRetry retry) {
+        return publish(pipelineId, expectedDraftRevision, expectedArtifactHash, updatedBy,
+                AnalyticsContext.of(retry, null));
+    }
+
+    public PublishResult publish(String pipelineId, long expectedDraftRevision,
+            String expectedArtifactHash, String updatedBy, AnalyticsContext context) {
         return audited(ControlOperations.PIPELINE_DRAFT_PUBLISH, updatedBy, pipelineId,
-                () -> publishUnchecked(pipelineId, expectedDraftRevision, expectedArtifactHash, false, updatedBy, retry));
+                () -> publishUnchecked(pipelineId, expectedDraftRevision, expectedArtifactHash, false, updatedBy, context));
     }
 
     /** Publishes a draft only when creating the Pipeline artifact for the first time. */
@@ -413,14 +425,14 @@ public final class PipelineDraftService {
     }
 
     private PublishResult publishUnchecked(String pipelineId, long expectedDraftRevision,
-            String expectedArtifactHash, boolean firstPublishOnly, String updatedBy, AnalyticsRetry retry) {
+            String expectedArtifactHash, boolean firstPublishOnly, String updatedBy, AnalyticsContext context) {
         PipelineDraft draft = store.get(Objects.requireNonNull(pipelineId, "pipelineId"))
                 .orElse(null);
         if (draft == null) {
             return new PublishResult(PipelineDraftMutation.NOT_FOUND, null, null);
         }
         boolean creating = draft.baseArtifactHash() == null;
-        var attempt = creating ? firstPublication.apply(retry) : null;
+        var attempt = creating ? firstPublication.apply(context) : null;
         if (draft.revision() != expectedDraftRevision) {
             return publicationRefusal(PipelineDraftMutation.REVISION_CONFLICT, attempt,
                     FirstPublicationAttempt.Phase.REQUEST_VALIDATION, null);

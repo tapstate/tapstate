@@ -696,7 +696,7 @@
   ],
   "provenance": {
     "specPath": "connectors/kafka-enhanced-connector/src/main/resources/spec_kafka_enhanced.json",
-    "specContentHash": "dcc29407209f6d76",
+    "specContentHash": "77d6e91df70a2936",
     "pdkApiVersion": null,
     "requiredLevel": null,
     "modeSource": {
