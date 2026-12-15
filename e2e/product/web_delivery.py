@@ -65,8 +65,9 @@ def verify_graph(value, names, target_id):
 
 def observe_browser_calls(driver, pipeline_id):
     """Observe the page's own fetches, retaining only bounded witness fields."""
-    driver.execute_script("""
-      const route = '/api/pipelines/' + arguments[0];
+    script = """
+      (() => {
+      const route = '/api/pipelines/' + __PIPELINE__;
       const original = window.fetch;
       window.__productE2E = {events: [], pending: 0};
       window.fetch = async function(input, init) {
@@ -105,7 +106,15 @@ def observe_browser_calls(driver, pipeline_id):
           return response;
         } finally { witness.pending -= 1; }
       };
-    """, pipeline_id)
+      })();
+    """.replace('__PIPELINE__', json.dumps(pipeline_id))
+    # Auth stores capture fetch during module initialization, so observe before loading.
+    driver.command_executor.add_command('executeCdpCommand', 'POST', '/session/$sessionId/goog/cdp/execute')
+    result = driver.execute('executeCdpCommand', {
+        'cmd': 'Page.addScriptToEvaluateOnNewDocument', 'params': {'source': script},
+    })
+    require(isinstance(result, dict) and isinstance(result.get('value'), dict)
+            and isinstance(result['value'].get('identifier'), str), Blocked)
 
 
 class Journey:
@@ -122,6 +131,7 @@ class Journey:
         self.by = By
         self.conditions = conditions
         self.wait = WebDriverWait(driver, timeout)
+        observe_browser_calls(driver, names.pipeline)
 
     def element(self, selector):
         return self.wait.until(self.conditions.element_to_be_clickable((self.by.CSS_SELECTOR, selector)))
@@ -166,8 +176,10 @@ class Journey:
         self.element('[data-testid="pipeline-workspace"]')
         self.click('button[aria-label="Add node"]')
         self.click('[data-node-selector-source="' + self.names.source + '"]')
-        self.click('[data-node-selector-table="' + self.names.source + '::' + self.names.table + '"]')
-        self.click('[data-handle-direction="output"][data-handle-can-add="true"]')
+        table = '[data-pipeline-source-table-option="' + self.names.table + '"][role="radio"]'
+        self.click(table)
+        self.element(table + '[aria-checked="true"]')
+        self.click('section[aria-label="Next step"] button')
         self.wait.until(lambda driver: any(item.is_displayed() for item in
                         driver.find_elements(self.by.CSS_SELECTOR, '[role="tab"]')))
         tabs = [item for item in self.driver.find_elements(self.by.CSS_SELECTOR, '[role="tab"]')
@@ -191,7 +203,6 @@ class Journey:
         require(title.text.strip() == self.names.pipeline)
 
     def start(self):
-        observe_browser_calls(self.driver, self.names.pipeline)
         buttons = self.driver.find_elements(self.by.CSS_SELECTOR, '[data-workflow-header] button')
         candidates = [button for button in buttons if button.is_displayed()
                       and button.is_enabled() and button.text.strip() in ('Start', 'Run')]
