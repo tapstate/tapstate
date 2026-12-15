@@ -3,6 +3,7 @@ package io.tapstate.e2e;
 import com.mongodb.client.MongoClients;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.testsupport.DockerGate;
+import org.assertj.core.api.InstanceOfAssertFactories;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -162,7 +163,9 @@ class BoundedPipelinePreviewIT {
             List<?> rows = documents(payload(events, "result.completed"));
             assertThat(rows).hasSize(1);
             Map<String, Object> doc = documentBy(rows, "id", "order-1");
-            assertThat(((Map<?, ?>) doc.get("customer")).get("name")).isEqualTo("Northwind");
+            assertThat(doc.get("customer"))
+                    .asInstanceOf(InstanceOfAssertFactories.MAP)
+                    .containsEntry("name", "Northwind");
             assertThat((List<?>) doc.get("items")).hasSize(1);
             assertThat(source.resolve("preview-target")).doesNotExist();
         }
