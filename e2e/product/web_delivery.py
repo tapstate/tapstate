@@ -175,6 +175,7 @@ class Journey:
                         '/pipelines/' + self.names.pipeline + '/build')
         self.element('[data-testid="pipeline-workspace"]')
         self.click('button[aria-label="Add node"]')
+        self.element('input[placeholder="Search nodes"]').send_keys(self.names.source)
         self.click('[data-node-selector-source="' + self.names.source + '"]')
         table = '[data-pipeline-source-table-option="' + self.names.table + '"][role="radio"]'
         self.click(table)
