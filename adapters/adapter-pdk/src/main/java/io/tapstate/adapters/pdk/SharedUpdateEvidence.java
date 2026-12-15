@@ -39,6 +39,6 @@ final class SharedUpdateEvidence {
                 || !Objects.deepEquals(decoded.before().get(stable), decoded.after().get(stable))) return decoded;
         var assignments = new java.util.ArrayList<>(fields.keySet());
         assignments.remove(stable);
-        return decoded.withRowDelta(new RowDelta(stable, assignments, List.of()));
+        return decoded.withRowDelta(new RowDelta(stable, assignments, List.of(), true));
     }
 }

@@ -4,11 +4,14 @@ import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.TapTable;
+import io.tapdata.entity.schema.value.DateTime;
+import io.tapdata.entity.schema.value.TapDateTimeValue;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.pdk.apis.entity.TapAdvanceFilter;
 import io.tapstate.core.common.TapstateException;
 
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -98,7 +101,7 @@ public final class PdkJoinWriter implements AutoCloseable {
                     // Some connectors remove one occurrence, others remove the entire group.
                     // Repeating the same deletion before any insert covers both behaviors.
                     for (long i = 0; i < current.total; i++) {
-                        write(TapDeleteRecordEvent.create().table(table.getId()).before(new LinkedHashMap<>(projection)));
+                        write(TapDeleteRecordEvent.create().table(table.getId()).before(targetRow(projection)));
                     }
                     for (var peer = peers.next(null); peer != null; peer = peers.next(peer.identity()))
                         insert(peer.image(), peer.count());
@@ -128,9 +131,10 @@ public final class PdkJoinWriter implements AutoCloseable {
 
     private Group read(Map<String, Object> projection, Peers peers, boolean verify) throws Throwable {
         var match = DataMap.create();
+        var encoded = targetRow(projection);
         var predicate = keys.isEmpty() ? fields : keys;
         for (String field : predicate) {
-            Object value = projection.get(field);
+            Object value = encoded.get(field);
             if (value != null) match.put(field, value);
             else if (!keys.isEmpty()) throw refused("null target key");
         }
@@ -139,16 +143,23 @@ public final class PdkJoinWriter implements AutoCloseable {
         connector.requireActive();
         connector.functions().getQueryByAdvanceFilterFunction().query(connector.context(), filter, table, result -> {
             if (result.getError() != null) throw refused("incomplete target lookup");
-            for (var stored : result.getResults()) {
-                if (!stored.keySet().containsAll(fields)) throw refused("incomplete target image");
+            for (var raw : result.getResults()) {
+                if (!raw.keySet().containsAll(fields)) throw refused("incomplete target image");
+                var stored = new LinkedHashMap<String, Object>();
+                for (String field : fields) {
+                    var value = raw.get(field);
+                    if (projection.get(field) instanceof Instant && value instanceof java.util.Date date
+                            && (date.getClass() == java.util.Date.class || date instanceof java.sql.Timestamp)) {
+                        value = date.toInstant();
+                    }
+                    stored.put(field, value);
+                }
                 if (predicate.stream().anyMatch(field -> projection.get(field) == null && stored.get(field) != null))
                     continue;
                 group.total++;
                 if (fields.stream().allMatch(field -> same(stored.get(field), projection.get(field)))) group.exact++;
                 else if (keys.isEmpty()) {
-                    var peer = new LinkedHashMap<String, Object>();
-                    for (String field : fields) peer.put(field, stored.get(field));
-                    peers.record(peer, verify);
+                    peers.record(stored, verify);
                 } else if (keys.stream().anyMatch(field -> !same(stored.get(field), projection.get(field)))) {
                     throw refused("target key equivalence conflict");
                 }
@@ -159,6 +170,15 @@ public final class PdkJoinWriter implements AutoCloseable {
         return group;
     }
 
+    // SQL projection has unwrapped the source carrier. Give the destination codec the
+    // logical timestamp for both the lookup predicate and the corresponding mutation.
+    private Map<String, Object> targetRow(Map<String, Object> row) {
+        var values = new LinkedHashMap<>(row);
+        values.replaceAll((field, value) -> value instanceof Instant instant
+                ? new TapDateTimeValue(new DateTime(instant)) : value);
+        return TapEventCodec.mutable(values, connector.conversions(), table.getNameFieldMap());
+    }
+
     private static boolean same(Object left, Object right) {
         if (left instanceof Number && right instanceof Number)
             return new BigDecimal(left.toString()).compareTo(new BigDecimal(right.toString())) == 0;
@@ -167,7 +187,7 @@ public final class PdkJoinWriter implements AutoCloseable {
 
     private void insert(Map<String, Object> row, long count) throws Throwable {
         for (long i = 0; i < count; i++) {
-            write(TapInsertRecordEvent.create().table(table.getId()).after(new LinkedHashMap<>(row)));
+            write(TapInsertRecordEvent.create().table(table.getId()).after(targetRow(row)));
         }
     }
 

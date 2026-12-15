@@ -25,7 +25,7 @@ class SharedUpdateEvidenceTest {
         var before = Map.<String, Object>of("id", 2, "name", "bo");
         var change = Envelope.update(1, "customers", before, current, null);
         assertThat(SharedUpdateEvidence.attach(PIN, raw, change, schema).rowDelta())
-                .isEqualTo(new RowDelta("id", List.of("name"), List.of()));
+                .isEqualTo(new RowDelta("id", List.of("name"), List.of(), true));
         assertThat(SharedUpdateEvidence.attach("other", raw, change, schema)).isSameAs(change);
         assertThat(SharedUpdateEvidence.attach(PIN, raw,
                 Envelope.update(1, "customers", before, Map.of("id", 2), null), schema).rowDelta()).isNull();

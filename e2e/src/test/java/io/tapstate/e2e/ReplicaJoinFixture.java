@@ -272,6 +272,9 @@ final class ReplicaJoinFixture implements AutoCloseable {
         compare(0, List.of(java.util.Arrays.asList(101, null), unmatched));
         execute(mysql, "UPDATE customers SET hub=7 WHERE id=7");
         compare(1, List.of(List.of(101, "Unknown"), unmatched));
+        execute(mysql, "UPDATE orders SET hub=7 WHERE id=102");
+        awaitJoinAck(control, cache, "orders", 0);
+        compare(1, 0, List.of(List.of(101, "Unknown"), List.of(102, "Unknown")));
     }
 
     void verifyCollision(boolean duringLoad) throws Exception {
@@ -1010,6 +1013,36 @@ final class ReplicaJoinFixture implements AutoCloseable {
                 aligned("customers", -1) && aligned("orders", sequence), () -> offset().toString());
         compareRows(-1, sequence, expected, 2);
         assertThat(orders.find(new Document("amount", 91)).first()).isEqualTo(replacement);
+    }
+
+    void verifyTimestamps(boolean keyed) throws Exception {
+        String source = out + "_input";
+        var input = reader.getDatabase(source);
+        var facts = input.getCollection("orders");
+        var created = java.util.Date.from(java.time.Instant.parse("2026-02-01T04:05:06.123Z"));
+        var fact = new Document("_id", 101).append("id", 101).append("code", "C7")
+                .append("hub", 7).append("amount", 45).append("created_at", created);
+        facts.insertOne(fact);
+        var customers = input.getCollection("customers");
+        customers.insertOne(new Document("_id", 7).append("code", "C7"));
+        if (!keyed) customers.insertOne(new Document("_id", 8).append("code", "C7"));
+        prepareMongo(source, "SELECT o.id AS order_id, o.created_at AS created_at FROM o JOIN c ON o.code=c.code",
+                keyed ? ", match_fields: [order_id]" : "");
+        start();
+        int copies = keyed ? 1 : 2;
+        assertThat(orders.countDocuments(new Document("order_id", 101).append("created_at", created))).isEqualTo(copies);
+        var later = new java.util.Date(created.getTime() + 1);
+        facts.insertOne(new Document(fact).append("_id", 102).append("id", 102).append("created_at", later));
+        awaitJoinAck(control, cache, "orders", 0);
+        assertThat(orders.countDocuments(new Document("order_id", 102).append("created_at", later))).isEqualTo(copies);
+        assertThat(orders.countDocuments()).isEqualTo(2L * copies);
+        assertThat(customers.deleteOne(new Document("_id", 7)).getDeletedCount()).isOne();
+        awaitJoinAck(control, cache, "customers", 0);
+        assertThat(orders.countDocuments()).isEqualTo(2L * (copies - 1));
+        if (!keyed) {
+            assertThat(orders.find(new Document("order_id", 101)).first().getDate("created_at")).isEqualTo(created);
+            assertThat(orders.find(new Document("order_id", 102)).first().getDate("created_at")).isEqualTo(later);
+        }
     }
 
     void verifyMongoSource() throws Exception {

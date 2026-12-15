@@ -316,6 +316,9 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     }
 
     private static SrsReplicaRows.Evidence evidence(io.tapstate.runtime.srs.SrsItem event, long generation, long sequence) {
+        if (event.rowDelta() != null && event.rowDelta().completeImages()) {
+            return SrsReplicaRows.Evidence.complete(generation, sequence);
+        }
         // An insert has a complete new row. The generic CDC envelope alone proves neither an
         // event-specific update image nor that a chosen business key is immutable.
         return new SrsReplicaRows.Evidence(generation, sequence, SrsReplicaRows.Image.UNKNOWN,

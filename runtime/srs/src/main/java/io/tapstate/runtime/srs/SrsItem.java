@@ -78,6 +78,7 @@ public record SrsItem(
         }
         before = copyOrNull(before);
         after = copyOrNull(after);
+        if (rowDelta != null) rowDelta.validateImages(op, before, after);
     }
 
     private static Map<String, Object> copyOrNull(Map<String, Object> map) {

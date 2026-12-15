@@ -350,6 +350,14 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aSignedJoinConfirmsProjectedTimestampsBeforeAck(boolean keyed) throws Exception {
+        try (var fixture = new ReplicaJoinFixture("timestamps_" + keyed)) {
+            fixture.verifyTimestamps(keyed);
+        }
+    }
+
     @Test void mongoSourceAndTargetMatchSqlAcrossAColdProcess() throws Exception {
         try (var fixture = new ReplicaJoinFixture("mongo")) {
             fixture.verifyMongoSource();

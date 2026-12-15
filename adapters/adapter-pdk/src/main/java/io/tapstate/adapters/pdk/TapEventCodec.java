@@ -534,7 +534,7 @@ public final class TapEventCodec {
      * A fresh mutable copy PDK can write through in place, or {@code null} when the map is absent, with
      * every carried value put back the way the target wants it.
      */
-    private static Map<String, Object> mutable(Map<String, Object> map, PdkValueConversions conversions,
+    static Map<String, Object> mutable(Map<String, Object> map, PdkValueConversions conversions,
             Map<String, TapField> targetFields) {
         return conversions.write(map, targetFields, carrier -> restored(carrier, conversions.codecs())).orElse(null);
     }

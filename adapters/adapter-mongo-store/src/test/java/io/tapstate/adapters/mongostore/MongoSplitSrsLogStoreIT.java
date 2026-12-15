@@ -75,6 +75,29 @@ class MongoSplitSrsLogStoreIT {
     }
 
     @Test
+    void onlyAttestedImagesKeepTheCompleteMarkerAcrossReopen() {
+        withCache(f -> {
+            var before = Map.<String, Object>of("id", 7, "name", "old");
+            var after = Map.<String, Object>of("id", 7, "name", "new");
+            var records = List.of(false, true).stream().map(complete ->
+                    new SrsLogRecord("offset", Op.UPDATE, 1, before, after, 3, f.fence(), 7,
+                            new io.tapstate.core.event.RowDelta("id", List.of("name"), List.of(), complete))).toList();
+            f.log().storeAll(RING, 0, records);
+            var events = SystemCollections.SRS_EVENTS.on(f.database());
+            assertThat(events.find(new Document("_id.seq", 0L)).first().get("rowDelta", Document.class))
+                    .doesNotContainKey("completeImages");
+            try (var reopened = client()) {
+                var log = log(reopened, reopened.getDatabase(f.database().getName()));
+                assertThat(log.load(RING, 0)).contains(records.getFirst());
+                assertThat(log.load(RING, 1)).contains(records.getLast());
+                events.updateOne(new Document("_id.seq", 1L), new Document("$unset", new Document("after.name", 1)));
+                assertThatThrownBy(() -> log.load(RING, 1)).isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            }
+        });
+    }
+
+    @Test
     void aBoundsWriteFailureRollsBackTheWholeEventBatchAndItsClaimProof() {
         withCache(f -> {
             SystemCollections.SRS_LOG_BOUNDS.on(f.database()).insertOne(new Document("_id", "srs-log-bounds:" + OTHER)

@@ -127,7 +127,7 @@ public final class SrsReplicaRows {
     }
 
     public boolean acceptsDelta(RowDelta delta) {
-        return delta != null && directIdentity && identityField.equals(delta.stableKey());
+        return delta != null && !delta.completeImages() && directIdentity && identityField.equals(delta.stableKey());
     }
 
     /** The checked predecessor exists at this sequence. The sink applies the sparse operations
@@ -151,7 +151,7 @@ public final class SrsReplicaRows {
     public record SelectedDeltaKeys(Object previous, Object next) { }
 
     public boolean acceptsSelectedDelta(Envelope event, RowDelta delta) {
-        return delta != null && !directIdentity && !keyless()
+        return delta != null && !delta.completeImages() && !directIdentity && !keyless()
                 && (identityField.equals(delta.stableKey()) || keyFields.equals(List.of(delta.stableKey())))
                 && event.op() == Op.UPDATE && hasKey(event.before());
     }

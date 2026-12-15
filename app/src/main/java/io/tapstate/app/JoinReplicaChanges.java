@@ -110,7 +110,7 @@ final class JoinReplicaChanges {
                 if (original.epoch() != event.epoch() || original.op() != change.op()) throw unavailable();
                 delta = original.rowDelta();
             }
-            if (delta != null) {
+            if (delta != null && !delta.completeImages()) {
                 if (base == null || !sameKey(base.get(delta.stableKey()), row.get(delta.stableKey())))
                     throw unavailable();
                 var merged = new LinkedHashMap<>(base);
@@ -123,7 +123,7 @@ final class JoinReplicaChanges {
                     merged.remove(field);
                 }
                 row = merged;
-            } else if (base != null) {
+            } else if (delta == null && base != null) {
                 var merged = new LinkedHashMap<>(base);
                 merged.putAll(row);
                 change.removed().forEach(merged::remove);
