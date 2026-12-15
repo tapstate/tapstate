@@ -29,13 +29,21 @@ class ManagedAiConfiguration {
         return DefaultCredentialsProvider.builder().asyncCredentialUpdateEnabled(true).build();
     }
 
+    ManagedAiProvider managedAiProvider(DefaultCredentialsProvider credentials,
+            String region, String model, int requestsPerMinute) {
+        return managedAiProvider(credentials, region, model, requestsPerMinute,
+                ManagedAiProvider.DEFAULT_REASONING_EFFORT, ManagedAiProvider.DEFAULT_MAX_COMPLETION_TOKENS);
+    }
+
     @Bean
     ManagedAiProvider managedAiProvider(DefaultCredentialsProvider credentials,
             @Value("${tapstate.ai.bedrock.region:ap-southeast-1}") String region,
             @Value("${tapstate.ai.bedrock.model:global.moonshotai.kimi-k3}") String model,
-            @Value("${tapstate.ai.bedrock.requests-per-minute:30}") int requestsPerMinute) {
+            @Value("${tapstate.ai.bedrock.requests-per-minute:30}") int requestsPerMinute,
+            @Value("${tapstate.ai.bedrock.reasoning-effort:medium}") String reasoningEffort,
+            @Value("${tapstate.ai.bedrock.max-completion-tokens:12288}") int maxCompletionTokens) {
         var signer = AwsV4HttpSigner.create();
-        return ManagedAiProvider.bedrock(region, model, requestsPerMinute,
+        return ManagedAiProvider.bedrock(region, model, requestsPerMinute, reasoningEffort, maxCompletionTokens,
                 (request, endpoint, json) -> sign(credentials, signer, region, request, endpoint, json));
     }
 
