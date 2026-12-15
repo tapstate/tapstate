@@ -1758,7 +1758,8 @@ final class StoreBackedDagSource implements DagSource {
                             planned,
                             nodeBatches(pipeline, runSources),
                             drawn.byNode(),
-                                    drawn.feedingByNode());
+                            drawn.feedingByNode(),
+                            drawn.metricsDefinition(CanonicalHash.of(pipeline), shape.plannedMembers()));
                 }, budget.map(CapacityDraft::demand), readOnlyPlanning ? () -> modelRecords.recordAndPinMany(pipelineId, pendingModels.changes) : () -> {});
     }
 
