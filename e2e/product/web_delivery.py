@@ -199,8 +199,9 @@ class Journey:
         self.driver.get(self.base + '/pipelines')
         self.driver.get(self.base + '/pipelines/' + self.names.pipeline + '/build')
         self.element('[data-testid="pipeline-workspace"]')
-        title = self.element('[data-testid="workspace-navigation-title"]')
-        require(title.text.strip() == self.names.pipeline)
+        require(urlsplit(self.driver.current_url).path == '/pipelines/' + self.names.pipeline + '/build')
+        title = self.element('[data-testid="workspace-navigation"] span[title="' + self.names.pipeline + '"]')
+        require(title.get_dom_attribute('title') == self.names.pipeline)
 
     def start(self):
         buttons = self.driver.find_elements(self.by.CSS_SELECTOR, '[data-workflow-header] button')
