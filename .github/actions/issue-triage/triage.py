@@ -209,13 +209,14 @@ def apply_metadata(api, repo, number, title, suggested, issue):
                 raise RuntimeError("Milestone assignment did not persist")
         print(f"{repo}#{number} milestone={title}")
 
-    if labels_of(issue) & TYPE_LABELS or removed & TYPE_LABELS:
+    classification_labels = TYPE_LABELS | {"performance"}
+    if labels_of(issue) & classification_labels or removed & TYPE_LABELS:
         return
     label = classify_type(issue, suggested)
     if label is None or label in labels_of(issue) or label in removed:
         return
     latest = api.request(path)
-    if latest["state"] != "open" or labels_of(latest) & TYPE_LABELS:
+    if latest["state"] != "open" or labels_of(latest) & classification_labels:
         return
     if (issue["title"], issue["body"], issue.get("type")) != (latest["title"], latest["body"], latest.get("type")):
         raise RuntimeError("Issue changed during classification; retry")
