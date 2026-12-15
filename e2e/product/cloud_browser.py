@@ -106,6 +106,16 @@ def current_origin(driver):
         f"{parsed.scheme}://{parsed.netloc}", allow_local_http=True)
 
 
+def handoff_landing(driver, console, cluster, *, cluster_list=False):
+    endpoint = current_origin(driver)
+    route = urlsplit(driver.current_url).path.rstrip("/")
+    if endpoint == cluster and not route.startswith("/auth/exchange"):
+        return "cluster"
+    if endpoint == console and (route == "/clusters" if cluster_list else route != "/auth"):
+        return "console"
+    return False
+
+
 def browser_read(driver, endpoint, path, kind, record):
     """Return only allowlisted identity fields, never response bodies or cookies."""
     require(kind in ("organizations", "clusters", "context", "sources"))
@@ -187,36 +197,35 @@ def login_and_enter(driver, profile, record, timeout=60):
     password.send_keys(profile["password"])
     submit = wait.until(conditions.element_to_be_clickable((By.CSS_SELECTOR, "form button[type='submit']")))
     submit.click()
-    wait.until(lambda browser: current_origin(browser) == console
-               and urlsplit(browser.current_url).path.rstrip("/") != "/auth")
+    landing = wait.until(lambda browser: handoff_landing(browser, console, cluster))
     record("console_login", authenticated_landing=True)
-    driver.get(console + "/clusters")
-    wait.until(lambda browser: current_origin(browser) == console
-               and urlsplit(browser.current_url).path.rstrip("/") == "/clusters")
+    if landing == "console":
+        driver.get(console + "/clusters")
+        landing = wait.until(lambda browser: handoff_landing(browser, console, cluster, cluster_list=True))
+    if landing == "console":
+        organizations = browser_read(driver, control, "/v1/api/orgs", "organizations", record)
+        require(organizations["status"] == 200 and organizations.get("valid")
+                and organizations.get("rows") and organizations["rows"][0].get("id") == profile["organization_id"])
+        clusters = browser_read(driver, control, "/v1/api/orgs/" + profile["organization_id"] + "/clusters",
+                                "clusters", record)
+        require(clusters["status"] == 200 and clusters.get("valid"))
+        matches = [row for row in clusters["rows"] if row.get("id") == profile["cluster_id"]]
+        require(len(matches) == 1 and matches[0].get("name") == profile["cluster_name"]
+                and matches[0].get("orgId") == profile["organization_id"] and matches[0].get("state") == "READY")
+        record("cluster_selection", organization_verified=True, cluster_verified=True)
 
-    organizations = browser_read(driver, control, "/v1/api/orgs", "organizations", record)
-    require(organizations["status"] == 200 and organizations.get("valid")
-            and organizations.get("rows") and organizations["rows"][0].get("id") == profile["organization_id"])
-    clusters = browser_read(driver, control, "/v1/api/orgs/" + profile["organization_id"] + "/clusters",
-                            "clusters", record)
-    require(clusters["status"] == 200 and clusters.get("valid"))
-    matches = [row for row in clusters["rows"] if row.get("id") == profile["cluster_id"]]
-    require(len(matches) == 1 and matches[0].get("name") == profile["cluster_name"]
-            and matches[0].get("orgId") == profile["organization_id"] and matches[0].get("state") == "READY")
-    record("cluster_selection", organization_verified=True, cluster_verified=True)
+        def cluster_button(browser):
+            buttons = [button for button in browser.find_elements(By.CSS_SELECTOR, "table tbody tr td button")
+                       if button.text.strip() == profile["cluster_name"] and button.is_displayed()]
+            require(len(buttons) <= 1)
+            return buttons[0] if len(buttons) == 1 and buttons[0].is_enabled() else False
 
-    def cluster_button(browser):
-        buttons = [button for button in browser.find_elements(By.CSS_SELECTOR, "table tbody tr td button")
-                   if button.text.strip() == profile["cluster_name"] and button.is_displayed()]
-        require(len(buttons) <= 1)
-        return buttons[0] if len(buttons) == 1 and buttons[0].is_enabled() else False
-
-    wait.until(cluster_button).click()
-    wait.until(lambda browser: current_origin(browser) == cluster
-               and not urlsplit(browser.current_url).path.startswith("/auth/exchange"))
+        wait.until(cluster_button).click()
+        wait.until(lambda browser: handoff_landing(browser, console, cluster) == "cluster")
     record("cluster_landing", expected_origin=True)
     context = browser_read(driver, cluster, "/api/cluster/context", "context", record)
     if context["status"] in (404, 405, 501):
+        require(landing == "console")
         sources = browser_read(driver, cluster, "/api/sources", "sources", record)
         require(sources["status"] == 200 and sources.get("valid") is True)
         level = "landing_only_context_unavailable"

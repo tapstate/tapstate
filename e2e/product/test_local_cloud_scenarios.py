@@ -7,7 +7,7 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from cloud_browser import BrowserPrerequisiteUnavailable, settings
+from cloud_browser import BrowserPrerequisiteUnavailable, handoff_landing, settings
 from full_cdc import SNAPSHOT, Names, execution_instance, execution_profile
 from scenario_errors import Blocked
 from web_delivery import Journey, execute, prepare
@@ -115,6 +115,15 @@ class LocalCloudScenarioTest(unittest.TestCase):
         formal = {key: value for key, value in LOCAL.items() if key != 'local_fixture'}
         with self.assertRaises(BrowserPrerequisiteUnavailable):
             settings(formal | {'console_url': 'https://console.example.test'})
+
+    def test_post_login_recognizes_an_automatic_handoff_only_after_exchange(self):
+        console = 'https://dev.cloud.tapstate.com:28175'
+        cluster = f'https://{CLUSTER}.dev.cloud.tapstate.com'
+        self.assertEqual('cluster', handoff_landing(SimpleNamespace(current_url=cluster + '/'), console, cluster))
+        self.assertFalse(handoff_landing(SimpleNamespace(current_url=cluster + '/auth/exchange'), console, cluster))
+        self.assertFalse(handoff_landing(SimpleNamespace(current_url='https://other.example'), console, cluster))
+        self.assertEqual('console', handoff_landing(SimpleNamespace(current_url=console + '/clusters'), console, cluster,
+                                                   cluster_list=True))
 
     def test_unsupported_page_destination_records_a_local_block(self):
         exceptions = ModuleType('selenium.common.exceptions')
