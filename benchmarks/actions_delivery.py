@@ -82,19 +82,23 @@ def report_generation_failed(repository, run_id):
                    for job in jobs if job["name"] == "report" for step in job.get("steps", []))
 
 
-def deliver_one(repository, repo_meta, run_id, webhook, now):
+def deliver_one(repository, repo_meta, run_id, webhook, now, *, published_report=False):
     if control.record(repository, key("done", run_id)) is not None:
         return "settled"
     registration = control.record(repository, key("registered", run_id))
     if registration is None:
+        if published_report:
+            raise ValueError(f"Performance run {run_id} has no Nightly registration")
         return "unregistered"
     source, sha = registration
     run = run_evidence(repository, repo_meta, run_id, registration)
-    if run["status"] != "completed":
+    if run["status"] != "completed" and not published_report:
         return "running"
 
     saved = control.record(repository, key("result", run_id))
     if saved is None:
+        if published_report:
+            raise ValueError(f"Performance run {run_id} has no saved notification result")
         report, removed = actions_watch.read_scheduled_report(repository, run, False)
         if not report:
             if now < actions_health.timestamp(run["updated_at"]) + REPORT_GRACE:
@@ -139,16 +143,22 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--report", type=Path)
     group.add_argument("--run-id", type=runner.positive)
+    group.add_argument("--published-report", action="store_true",
+                       help="Deliver this workflow's saved result after its report is uploaded")
     args = parser.parse_args()
     repository = os.environ["GITHUB_REPOSITORY"]
     event = catalog.read_json(Path(os.environ["GITHUB_EVENT_PATH"]))
     now = datetime.now(timezone.utc)
+    webhook = os.environ.get("PERFORMANCE_FEISHU_WEBHOOK", "")
     try:
         if args.report is not None:
             snapshot(repository, event["repository"], int(os.environ["GITHUB_RUN_ID"]), args.report, now)
+        elif args.published_report:
+            run_id = int(os.environ["GITHUB_RUN_ID"])
+            status = deliver_one(repository, event["repository"], run_id, webhook, now, published_report=True)
+            print(f"Performance run {run_id}: {status}")
         else:
-            reconcile(repository, event["repository"], os.environ.get("PERFORMANCE_FEISHU_WEBHOOK", ""),
-                      now, args.run_id)
+            reconcile(repository, event["repository"], webhook, now, args.run_id)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"pipeline-performance-delivery: {error}", file=sys.stderr)
         return 1
