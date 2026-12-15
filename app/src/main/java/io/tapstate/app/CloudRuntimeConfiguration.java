@@ -89,7 +89,8 @@ class CloudRuntimeConfiguration {
         var observer = authenticationObserver();
         return new CloudAuthenticationService(
                 bridge, bridge, new CloudSessionService(store, identity, tokenSecrets, clock, observer), observer,
-                new CachedCloudClusterEgressAddressProvider(bridge, clock));
+                new CachedCloudClusterEgressAddressProvider(bridge, clock),
+                new CachedCloudAnalyticsConfigProvider(settings, clock));
     }
 
     static CloudAuthenticationObserver authenticationObserver() {

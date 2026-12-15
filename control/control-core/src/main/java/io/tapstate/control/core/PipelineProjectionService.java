@@ -30,13 +30,17 @@ public final class PipelineProjectionService {
 
     /** Maps structured input, validates the complete workspace, then creates the Pipeline conditionally. */
     public PipelineView create(String principal, PipelineInput input) {
-        return create(principal, input, null);
+        return create(principal, input, (AnalyticsContext) null);
     }
 
     public PipelineView create(String principal, PipelineInput input, AnalyticsRetry retry) {
+        return create(principal, input, AnalyticsContext.of(retry, null));
+    }
+
+    public PipelineView create(String principal, PipelineInput input, AnalyticsContext context) {
         Objects.requireNonNull(input, "input");
         PipelineResource pipeline = representation.toModel(input, null);
-        ArtifactWriteResult result = apply.create(principal, pipeline, ControlOperations.PIPELINE_CREATE, retry);
+        ArtifactWriteResult result = apply.create(principal, pipeline, ControlOperations.PIPELINE_CREATE, context);
         throwForWriteRefusal(pipeline.id(), result.write());
         return views.get(pipeline.id());
     }
