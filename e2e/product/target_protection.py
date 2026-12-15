@@ -80,7 +80,8 @@ def snapshot(collection):
 def seed(profile, fixture, names):
     import pymongo
 
-    with pymongo.MongoClient(profile['mongo_control_uri'], timeoutMS=15000) as control:
+    seed_uri = profile.get('mongo_seed_uri', profile['mongo_control_uri'])
+    with pymongo.MongoClient(seed_uri, timeoutMS=15000) as control:
         destination = control.get_default_database().get_collection(names.table)
         require(destination.database.name == fixture.collection.database.name
                 and destination.find_one({}) is None, Blocked)

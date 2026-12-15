@@ -200,6 +200,10 @@ records an actual page save, reload, publish and start. The Cloud profile also
 names a formally provisioned Atlas destination that the current Cluster
 projects. Read its data through the independent fixture observer.
 
+For OP target protection, supply `mongo_seed_uri` when the product connector
+and the worker use different routes to the MongoDB destination. This write
+connection is limited to the dedicated destination used for the BSON sentinels.
+
 The OP target-protection scenario uses a dedicated profile with a fixed,
 read-only absolute `start_intent_observer` argv. The executor appends the exact
 pipeline ID. Return only `{"pipeline_id":"<id>","present":false}` or the
