@@ -1,10 +1,13 @@
 package io.tapstate.runtime.engine;
 
+import io.tapstate.core.lifecycle.PipelineNodeMetrics;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Which vertices of a drawn graph run at each pipeline node's width, by node, as the graph is drawn.
@@ -20,6 +23,36 @@ public final class NodeVertices {
     private final Map<String, List<String>> byNode = new LinkedHashMap<>();
     private final Map<String, List<String>> feeding = new LinkedHashMap<>();
     private final Map<String, VertexBufferBound> buffers = new LinkedHashMap<>();
+
+    private List<PipelineNodeMetrics.Node> logicalNodes = List.of();
+    private List<PipelineNodeMetrics.Edge> logicalEdges = List.of();
+    private Map<String, String> sourceNodes = Map.of();
+    private final Map<String, Integer> expectedCollectors = new LinkedHashMap<>();
+    private final Set<String> unknownCollectors = new HashSet<>();
+
+    void rememberLogicalGraph(List<PipelineNodeMetrics.Node> nodes, List<PipelineNodeMetrics.Edge> edges,
+            Map<String, String> sources) {
+        logicalNodes = List.copyOf(nodes);
+        logicalEdges = List.copyOf(edges);
+        sourceNodes = Map.copyOf(sources);
+    }
+
+    public PipelineNodeMetrics.Definition metricsDefinition(String revision, int plannedMembers) {
+        return logicalNodes.isEmpty() ? null : new PipelineNodeMetrics.Definition(revision, logicalNodes, logicalEdges,
+                plannedMembers, sourceNodes, expectedCollectors);
+    }
+
+    /** Records only processors known to publish this logical node's minute metrics. */
+    void measured(String node, int collectors) {
+        if (collectors < 1) throw new IllegalArgumentException("collectors must be positive");
+        if (!unknownCollectors.contains(node)) expectedCollectors.merge(node, collectors, Math::addExact);
+    }
+
+    /** An opaque supplier can add collectors, so the known subset cannot prove completeness. */
+    void unknownCollectors(String node) {
+        unknownCollectors.add(node);
+        expectedCollectors.remove(node);
+    }
 
     /** Notes that {@code vertex} runs at {@code node}'s width. */
     void add(String node, String vertex) {

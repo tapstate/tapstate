@@ -155,7 +155,7 @@ def hint_key(test):
     return '#'.join([test['class'], *(test[field] for field in ('example', 'method') if field in test)])
 
 
-def balance(tests, count, hints, fallback=1.0):
+def balance(tests, count, hints, fallback=1.0, *, seed=None):
     require(type(count) is int and count > 0, 'shard count must be positive')
     require(isinstance(hints, dict), 'invalid duration hints')
     fallback = seconds(fallback)
@@ -165,7 +165,16 @@ def balance(tests, count, hints, fallback=1.0):
         identity = hint_key(test)
         value = hints.get(test['module'] + '/' + identity, hints.get(identity, fallback))
         return seconds(value)
-    for test in sorted(tests, key=lambda t: (-duration(t), key(t))):
+    ordered = sorted(tests, key=lambda t: (-duration(t), key(t)))
+    if seed is not None:
+        seeds = [test for test in ordered if seed(test)][:count]
+        require(len(seeds) == count, 'too few required seed tests for the shard count')
+        for slot, test in enumerate(seeds):
+            bins[slot].append(test)
+            totals[slot] = duration(test)
+        identities = {key(test) for test in seeds}
+        ordered = [test for test in ordered if key(test) not in identities]
+    for test in ordered:
         slot = min(range(count), key=lambda n: (totals[n], n))
         bins[slot].append(test)
         totals[slot] += duration(test)

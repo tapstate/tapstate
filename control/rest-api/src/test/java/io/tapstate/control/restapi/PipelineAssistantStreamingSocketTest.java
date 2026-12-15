@@ -95,6 +95,62 @@ class PipelineAssistantStreamingSocketTest {
 
     private static String frame(Map<String, Object> event) { return "data: " + io.tapstate.core.common.JsonWriter.write(event) + "\n\n"; }
 
+    @Test void chatCompletionsReasoningContentReachesTheServletBeforeCompletion() throws Exception {
+        var release = new CountDownLatch(1);
+        var upstream = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        upstream.createContext("/v1/chat/completions", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            exchange.sendResponseHeaders(200, 0);
+            try (var output = exchange.getResponseBody()) {
+                String prefix = frame(Map.of("choices", List.of(Map.of("index", 0,
+                        "delta", Map.of("reasoning_content", "Analyzing join keys.")))));
+                output.write(prefix.getBytes(StandardCharsets.UTF_8));
+                output.flush();
+                try { release.await(); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
+                String rest = frame(Map.of("choices", List.of(Map.of("index", 0,
+                        "delta", Map.of("reasoning_content", " Checking target fields.")))))
+                        + frame(Map.of("choices", List.of(Map.of("index", 0,
+                        "delta", Map.of("content", "Ready to propose."), "finish_reason", "stop"))))
+                        + "data: [DONE]\n\n";
+                output.write(rest.getBytes(StandardCharsets.UTF_8));
+            }
+        });
+        upstream.start();
+        try (var context = new SpringApplicationBuilder(TestApp.class).run("--server.address=127.0.0.1", "--server.port=0", "--spring.main.banner-mode=off");
+                var client = HttpClient.newHttpClient(); var readers = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            Gate gate = context.getBean(Gate.class);
+            var constructor = io.tapstate.control.core.OpenAiCompatibleClient.class.getDeclaredConstructor(java.util.function.Function.class);
+            constructor.setAccessible(true);
+            gate.model.set(constructor.newInstance((java.util.function.Function<String, URI>) base -> URI.create(base + "/chat/completions")));
+            gate.modelSettings.set(new AiProviderSettings("openai-compatible", "http://127.0.0.1:" + upstream.getAddress().getPort() + "/v1", "kimi-k3", "test-key"));
+            int port = ((WebServerApplicationContext) context).getWebServer().getPort();
+            var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/pipelines/orders/draft:assistant"))
+                    .timeout(Duration.ofSeconds(15)).header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("{\"revision\":1,\"messages\":[{\"role\":\"user\",\"text\":\"hello\"}]}")).build();
+            var received = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            assertThat(received.statusCode()).isEqualTo(200);
+            try (var lines = new BufferedReader(new InputStreamReader(received.body(), StandardCharsets.UTF_8))) {
+                var captured = new StringBuilder();
+                var prefix = readers.submit(() -> {
+                    for (String line; (line = lines.readLine()) != null;) {
+                        captured.append(line).append('\n');
+                        if (line.contains("reasoning-delta")) return line;
+                    }
+                    throw new AssertionError("No reasoning delta arrived before completion");
+                });
+                try {
+                    assertThat(prefix.get(5, TimeUnit.SECONDS)).contains("Analyzing join keys.");
+                    assertThat(captured.toString()).contains("reasoning-start").doesNotContain("text-delta", "[DONE]");
+                    assertThat(release.getCount()).isEqualTo(1);
+                    release.countDown();
+                    captured.append(readers.submit(() -> lines.lines().collect(java.util.stream.Collectors.joining("\n"))).get(5, TimeUnit.SECONDS));
+                    assertThat(captured.toString()).contains("Checking target fields.", "reasoning-end", "text-delta", "Ready to propose.", "[DONE]");
+                } finally { release.countDown(); }
+            }
+        } finally { release.countDown(); upstream.stop(0); }
+    }
+
     @Test void textArrivesBeforeTheProviderCompletes() throws Exception {
         try (var context = new SpringApplicationBuilder(TestApp.class).run("--server.address=127.0.0.1",
                 "--server.port=0", "--spring.main.banner-mode=off");

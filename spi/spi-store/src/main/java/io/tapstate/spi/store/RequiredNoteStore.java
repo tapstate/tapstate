@@ -93,6 +93,13 @@ public interface RequiredNoteStore {
         throw new io.tapstate.core.common.TapstateException(IoError.NOTE_SCOPE_UNAVAILABLE, java.util.Map.of(), null);
     }
 
+    /** Completes multiple verified private retirements in one transaction when supported by the adapter. */
+    default void completeRetirements(List<RequiredNoteRetirement> retirements) {
+        for (var retirement : retirements) {
+            retirement.completeAfterVerifiedRelease();
+        }
+    }
+
     /** The fixed original private token may be used only by its persisted retirement operation. */
     default RequiredNoteRetirement retirement(RequiredNoteScope original, String operationId) {
         throw new io.tapstate.core.common.TapstateException(IoError.NOTE_SCOPE_UNAVAILABLE, java.util.Map.of(), null);

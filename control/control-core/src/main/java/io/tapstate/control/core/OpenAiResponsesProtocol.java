@@ -63,7 +63,15 @@ final class OpenAiResponsesProtocol {
             if (!(event.get("type") instanceof String type)) throw invalid();
             reasoning.accept(event);
             switch (type) {
-                case "error", "response.failed", "response.incomplete" -> throw AiProviderService.error(ControlError.AI_PROVIDER_FAILED);
+                case "error", "response.failed" -> throw AiProviderService.error(ControlError.AI_PROVIDER_FAILED);
+                case "response.incomplete" -> {
+                    if (event.get("response") instanceof Map<?, ?> response
+                            && response.get("incomplete_details") instanceof Map<?, ?> details
+                            && "max_output_tokens".equals(details.get("reason"))) {
+                        throw AiProviderService.error(ControlError.AI_PROVIDER_OUTPUT_LIMIT);
+                    }
+                    throw AiProviderService.error(ControlError.AI_PROVIDER_FAILED);
+                }
                 case "response.output_item.added" -> {
                     Map<String, Object> item = object(event.get("item"));
                     if ("function_call".equals(item.get("type"))) {

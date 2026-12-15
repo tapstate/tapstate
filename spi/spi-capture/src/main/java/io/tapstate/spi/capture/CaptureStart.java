@@ -36,12 +36,17 @@ public sealed interface CaptureStart
      * Resume at {@code position}: the stream delivers the changes after it. The position came from a
      * previous run of this same source — a snapshot's seam, or a position that run had reached.
      * A pending initial cutoff still applies when a timestamp-start run stopped before settling
-     * its first qualifying batch.
+     * its first qualifying batch. The snapshot boundary flag is set only when the host can prove
+     * the selected resume position is the accepted snapshot seam.
      */
-    record Resume(SourcePosition position, Instant pendingStartAt) implements CaptureStart {
+    record Resume(SourcePosition position, Instant pendingStartAt, boolean snapshotBoundary) implements CaptureStart {
 
         public Resume(SourcePosition position) {
             this(position, null);
+        }
+
+        public Resume(SourcePosition position, Instant pendingStartAt) {
+            this(position, pendingStartAt, false);
         }
 
         public Resume {

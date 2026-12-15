@@ -4,7 +4,11 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import io.tapstate.control.core.StartAction;
 import io.tapstate.control.core.StartCheckReport;
+import io.tapstate.control.core.StartCheckCode;
+import io.tapstate.messages.MessageCatalog;
 import io.tapstate.control.core.StartFinding;
+import io.tapstate.control.core.StartCheckMessages;
+import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.control.core.StartIntent;
 import io.tapstate.spi.store.StartLoad;
 import org.junit.jupiter.api.Test;
@@ -27,6 +31,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 class StartCheckClientFixtureTest {
 
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final MessageCatalog CATALOG = MessageCatalog.bundled();
+    private static final StartCheckMessages TEXT = (code, params) -> CATALOG.render(code, params).message();
 
     @Test
     void theFixtureIsVersionOneAndCarriesItsThreeReports() throws IOException {
@@ -42,6 +48,62 @@ class StartCheckClientFixtureTest {
         for (String report : List.of("answerable", "unknownBehavior", "unknownOutcome")) {
             assertSameShape(report, written, fixture.get(report));
         }
+    }
+
+    @Test
+    void cdcFixturesMatchServerSerializationForReadyAndBlocked() throws IOException {
+        JsonNode fixture = fixture();
+        var warning = cdcFinding("audit", StartFinding.Behavior.WARN, StartFinding.Evaluation.UNAVAILABLE,
+                StartCheckCode.CDC_BEFORE_IMAGE_UNVERIFIED, Map.of("reason", "deadline-exceeded"));
+        var conflict = cdcFinding("orders", StartFinding.Behavior.BLOCK, StartFinding.Evaluation.COMPLETE,
+                StartCheckCode.CDC_BEFORE_IMAGE_REFUSED, Map.of("first", 10, "last", 15, "epoch", 7));
+        assertThat(fixture.get("cdcReadyWithUnknown")).isEqualTo(JSON.valueToTree(
+                cdcReport(StartCheckReport.Outcome.READY, List.of(warning))));
+        assertThat(fixture.get("cdcBlockedWithUnknown")).isEqualTo(JSON.valueToTree(
+                cdcReport(StartCheckReport.Outcome.BLOCKED, List.of(conflict, warning))));
+        var confirmation = StartCheckCode.TARGET_NOT_EMPTY;
+        var targetParams = Map.<String, Object>of("target", "lead", "connection", "views", "holding", "5 rows");
+        var answer = StartCheckCode.KEEP_EXISTING_ROWS;
+        var question = new StartCheckReport.Finding("target-not-empty/views/lead", "target-not-empty",
+                new StartCheckReport.Subject("TARGET", "views/lead", "lead", "view lead (views)"),
+                StartFinding.Behavior.CONFIRM, StartFinding.Evaluation.COMPLETE, confirmation.code(),
+                targetParams, TEXT.renderText(confirmation, targetParams),
+                List.of(new StartCheckReport.Action("keep", StartAction.ACKNOWLEDGE, false, answer.code(),
+                        TEXT.renderText(answer, Map.of("target", "lead")), List.of())));
+        var mixed = new StartCheckReport("orders_flow", StartIntent.START, "0".repeat(64), "2026-12-09T00:00:00Z",
+                StartCheckReport.Outcome.NEEDS_CONFIRMATION,
+                List.of(new StartCheckReport.PlanEntry("lead", new StartCheckReport.Target("views", "lead"),
+                        StartLoad.FULL_LOAD, "append")),
+                List.of(question, warning));
+        assertThat(fixture.get("cdcWarningWithConfirmation")).isEqualTo(JSON.valueToTree(mixed));
+    }
+
+    @Test
+    void retainedRefusalRendersItsMessageAndKeepsReplayCoordinates() {
+        var code = StartCheckCode.CDC_BEFORE_IMAGE_REFUSED;
+        var params = Map.of("source", "orders_source", "table", "orders", "operation", "UPDATE",
+                "step", "expanded", "first", "10", "last", "15", "epoch", "7");
+        var refusal = ApiError.from(new ObservationFailure(code.code(), params), CATALOG, java.util.Locale.ENGLISH);
+        assertThat(refusal.message()).contains("orders_source/orders", "expanded", "UPDATE");
+        assertThat(refusal.solution()).isNotBlank();
+        assertThat(refusal.params()).containsEntry("first", "10").containsEntry("last", "15");
+    }
+
+    private static StartCheckReport cdcReport(StartCheckReport.Outcome outcome, List<StartCheckReport.Finding> findings) {
+        return new StartCheckReport("orders_flow", StartIntent.START, "0".repeat(64), "2026-12-09T00:00:00Z", outcome,
+                List.of(new StartCheckReport.PlanEntry("sink", new StartCheckReport.Target("warehouse", "orders"),
+                        StartLoad.CDC_ONLY, "append")), findings);
+    }
+
+    private static StartCheckReport.Finding cdcFinding(String table, StartFinding.Behavior behavior,
+            StartFinding.Evaluation evaluation, StartCheckCode code, Map<String, Object> evidence) {
+        var params = new java.util.LinkedHashMap<String, Object>(evidence);
+        params.putAll(Map.of("source", "orders_source", "table", table, "operation", "UPDATE", "step", "expanded"));
+        var source = "orders_source/" + table;
+        var subject = source + "/expanded/UPDATE";
+        return new StartCheckReport.Finding("cdc-before-start/" + subject, "cdc-before-start",
+                new StartCheckReport.Subject("SOURCE", subject, "expanded", source), behavior, evaluation,
+                code.code(), params, TEXT.renderText(code, params), List.of());
     }
 
     private static void assertSameShape(String report, JsonNode written, JsonNode fixture) {

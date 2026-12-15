@@ -1,6 +1,8 @@
 package io.tapstate.runtime.engine.join;
 
 import com.hazelcast.jet.core.test.TestInbox;
+import com.hazelcast.jet.config.JobConfig;
+import io.tapstate.core.lifecycle.PipelineNodeMetrics;
 import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
 import io.tapstate.core.common.TapstateType;
@@ -58,7 +60,92 @@ class JoinProcessorTest {
         driver = new JoinDriver(plan(), List.of("id"), STREAM, stores, 4);
         processor = new JoinProcessor(driver, Map.of(FACT, "o", DIMENSION, "c"));
         outbox = new TestOutbox(new int[] {2}, 2);
-        processor.init(outbox, new TestProcessorContext());
+        processor.init(outbox, measuredContext());
+    }
+
+    private static TestProcessorContext measuredContext() {
+        var definition = new PipelineNodeMetrics.Definition("join-observation", List.of(
+                new PipelineNodeMetrics.Node("joined", PipelineNodeMetrics.NodeKind.JOIN)),
+                List.of(), 1, Map.of());
+        return new TestProcessorContext().setVertexName("joined").setJobConfig(new JobConfig()
+                .setName("join-observation").setArgument("tapstate.node-metrics-definition", definition));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"absorb", "drain"})
+    void failedWorkRecordsTheAttemptWithoutClaimingAnOutput(String phase) throws Exception {
+        offer(DIMENSION, insert(Map.of("id", 2L, "name", "Ada")));
+        offerUntilTaken(FACT, insert(Map.of("id", 1L, "cust_id", 2L)));
+        var unavailable = new ForwardingJoinStores(stores) {
+            @Override public Map<String, Object> fact(String key) {
+                if (phase.equals("absorb")) throw new IllegalStateException("state unavailable");
+                return super.fact(key);
+            }
+            @Override public Map<String, Map<String, Object>> factsUnder(java.util.Collection<String> keys) {
+                if (phase.equals("drain")) throw new IllegalStateException("state unavailable");
+                return super.factsUnder(keys);
+            }
+        };
+        var failing = new JoinDriver(plan(), List.of("id"), STREAM, unavailable, 4);
+        var measured = new JoinProcessor(failing, Map.of(FACT, "o", DIMENSION, "c"));
+        measured.init(new TestOutbox(2), measuredContext());
+        var event = phase.equals("absorb") ? insert(Map.of("id", 3L, "cust_id", 2L))
+                : update(Map.of("id", 2L, "name", "Ada"), Map.of("id", 2L, "name", "Grace"));
+        var inbox = new TestInbox(List.of(event));
+        int ordinal = phase.equals("absorb") ? FACT : DIMENSION;
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> measured.process(ordinal, inbox))
+                .isInstanceOf(IllegalStateException.class).hasMessage("state unavailable");
+        measured.close();
+        var facts = new NodeReadings();
+        measured.provideDynamicMetrics(descriptor(), facts);
+        assertThat(facts.values).containsEntry("node.processing.failure.count", 1L)
+                .containsEntry("node.processing.input.count", 1L);
+        assertThat(facts.values.getOrDefault("node.processing.output.count", 0L)).isZero();
+    }
+
+    @Test
+    void aRetriedRecomputeHasOneSuccessAndEachAcceptedBusinessOutput() {
+        offer(DIMENSION, insert(Map.of("id", 1L, "name", "Ada")));
+        for (long id = 0; id < 5; id++) {
+            offerUntilTaken(FACT, insert(Map.of("id", id, "cust_id", 1L)));
+        }
+        int offers = offerUntilTaken(DIMENSION,
+                update(Map.of("id", 1L, "name", "Ada"), Map.of("id", 1L, "name", "Grace")));
+        assertThat(offers).isGreaterThan(1);
+        processor.close();
+        var facts = new NodeReadings();
+        processor.provideDynamicMetrics(descriptor(), facts);
+        assertThat(facts.values).containsEntry("node.processing.success.count", 7L)
+                .containsEntry("node.processing.input.count", 7L)
+                .containsEntry("node.processing.output.count", 10L)
+                .containsEntry("node.processing.failure.count", 0L);
+        assertThat(facts.values.get("node.wait.count")).isPositive();
+        assertThat(processor.complete()).isTrue();
+    }
+
+    private static com.hazelcast.internal.metrics.impl.MetricDescriptorImpl descriptor() {
+        return new com.hazelcast.internal.metrics.impl.MetricDescriptorImpl(JoinProcessorTest::descriptor);
+    }
+
+    private static final class NodeReadings implements com.hazelcast.internal.metrics.MetricsCollectionContext {
+        private final Map<String, Long> values = new java.util.HashMap<>();
+        @Override public void collect(com.hazelcast.internal.metrics.MetricDescriptor d, String name,
+                com.hazelcast.internal.metrics.ProbeLevel level, com.hazelcast.internal.metrics.ProbeUnit unit, long value) {
+            values.merge(name, value, Long::sum);
+        }
+        @Override public void collect(com.hazelcast.internal.metrics.MetricDescriptor d, Object source) {
+            throw new AssertionError("Unexpected source");
+        }
+        @Override public void collect(com.hazelcast.internal.metrics.MetricDescriptor d, String name,
+                com.hazelcast.internal.metrics.ProbeLevel level, com.hazelcast.internal.metrics.ProbeUnit unit, double value) {
+            throw new AssertionError("Unexpected decimal");
+        }
+        @Override public void collect(com.hazelcast.internal.metrics.MetricDescriptor d, long value) {
+            throw new AssertionError("Unnamed value");
+        }
+        @Override public void collect(com.hazelcast.internal.metrics.MetricDescriptor d, double value) {
+            throw new AssertionError("Unnamed value");
+        }
     }
 
     @Test

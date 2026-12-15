@@ -138,6 +138,7 @@ final class MongoPipelineStatePreparations implements PipelineStatePreparations 
                 var completedRetirement=MongoPipelineRetirementFacts.read(row).completed();
                 if(completedRetirement.scope().stateGeneration()+1!=scope.stateGeneration())throw fenced();retired=Optional.of(completedRetirement);
             } else if(scope.stateGeneration()!=1)throw fenced();
+            if (pending != null) MongoPipelineIntentStore.admitDeferredEffects(session, database, pending);
             replaceAnnex(session, scope, row, issued, pending == null || retired.isPresent() ? null : fixed);
             return new Issuance(issued, true, fixed,retired,summary);
         });

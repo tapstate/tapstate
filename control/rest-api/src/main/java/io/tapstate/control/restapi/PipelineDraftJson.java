@@ -1,5 +1,6 @@
 package io.tapstate.control.restapi;
 
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.spi.store.PipelineDraft;
 import tools.jackson.databind.ObjectMapper;
 
@@ -66,7 +67,7 @@ final class PipelineDraftJson {
         result.put("description", draft.description());
         result.put("graph", draft.graph() == null ? null : json.convertValue(draft.graph(), Map.class));
         result.put("wizard", draft.wizard() == null ? null
-                : normalizeWizardForWire(json.convertValue(draft.wizard(), Map.class)));
+                : normalizeWizardForWire(json.convertValue(draft.wizard(), Map.class), draft.wizard().readMode()));
         result.put("baseArtifactHash", draft.baseArtifactHash());
         result.put("publishedDraftRevision", draft.publishedDraftRevision());
         result.put("publishedArtifactHash", draft.publishedArtifactHash());
@@ -78,6 +79,13 @@ final class PipelineDraftJson {
 
     private static Map<String, Object> normalizeWizardForModel(Map<String, Object> wizard) {
         Map<String, Object> normalized = new LinkedHashMap<>(wizard);
+        Object readMode = normalized.get("readMode");
+        if (readMode != null) {
+            if (!ReadMode.SNAPSHOT_ONLY.yaml().equals(readMode)) {
+                throw new IllegalArgumentException("wizard readMode only supports snapshot_only");
+            }
+            normalized.put("readMode", ReadMode.SNAPSHOT_ONLY.name());
+        }
         normalizeTransformMarkers(normalized, "transforms");
         Map<String, Object> root = object(wizard.get("root"));
         if (root != null) {
@@ -156,9 +164,11 @@ final class PipelineDraftJson {
         return marker.isBlank() || EMPTY_MARKER.matcher(marker).matches() ? null : marker;
     }
 
-    /** The Wizard wire contract lowercases only the relation shape enum, never arbitrary user config. */
-    private static Map<String, Object> normalizeWizardForWire(Map<String, Object> wizard) {
+    /** Maps authored Wizard enums to their wire spelling. */
+    private static Map<String, Object> normalizeWizardForWire(Map<String, Object> wizard, ReadMode readMode) {
         Map<String, Object> normalized = new LinkedHashMap<>(wizard);
+        if (readMode == null) normalized.remove("readMode");
+        else normalized.put("readMode", readMode.yaml());
         Object relatedValue = normalized.get("related");
         if (!(relatedValue instanceof List<?> related)) {
             return normalized;

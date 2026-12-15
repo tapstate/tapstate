@@ -91,6 +91,32 @@ class NativeSourcePositionEditsTest {
         verify(f.writes).rewrite(any(), any(), any());
     }
 
+    @Test void completedPipelineWithConsumedRunningIntentAllowsPositionEdit() {
+        var f = new Fixture();
+        when(f.port.state().read("flow")).thenReturn(Optional.of(new io.tapstate.core.lifecycle.CheckpointDoc(
+                "flow", io.tapstate.core.lifecycle.StateJson.of(io.tapstate.core.lifecycle.PipelineState.COMPLETED),
+                2L, Instant.EPOCH)));
+        when(f.port.desired().read("flow")).thenReturn(Optional.of(new io.tapstate.core.lifecycle.DesiredState(
+                "flow", io.tapstate.core.lifecycle.PipelineState.RUNNING, "hash")));
+
+        assertThatCode(() -> f.edits.prepare("flow", f.current, f.moves).run()).doesNotThrowAnyException();
+        verify(f.writes).rewrite(any(), any(), any());
+    }
+
+    @Test void completedPipelineWithPendingRestartIntentStillRefusesPositionEdit() {
+        var f = new Fixture();
+        when(f.port.state().read("flow")).thenReturn(Optional.of(new io.tapstate.core.lifecycle.CheckpointDoc(
+                "flow", io.tapstate.core.lifecycle.StateJson.of(io.tapstate.core.lifecycle.PipelineState.COMPLETED),
+                2L, Instant.EPOCH)));
+        when(f.port.desired().read("flow")).thenReturn(Optional.of(new io.tapstate.core.lifecycle.DesiredState(
+                "flow", io.tapstate.core.lifecycle.PipelineState.RUNNING, "hash", false, "asm-1", true, 2L)));
+
+        assertThatThrownBy(() -> f.edits.prepare("flow", f.current, f.moves))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(PositionError.WRITE_BACK_WHILE_LIVE));
+        verifyNoInteractions(f.owners, f.writes, f.captures);
+    }
+
     private static final class Fixture {
         final PipelineKeyMoveWindows windows = mock(PipelineKeyMoveWindows.class);
         void pending(String pipeline, String chain) {

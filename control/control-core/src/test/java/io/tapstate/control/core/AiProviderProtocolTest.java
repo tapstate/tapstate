@@ -185,6 +185,12 @@ class AiProviderProtocolTest {
                     .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
                             error -> assertThat(error.code()).isEqualTo(ControlError.AI_PROVIDER_FAILED));
         }
+        var limited = new OpenAiResponsesProtocol.Stream(new RecordingOutput(), false);
+        assertThatThrownBy(() -> limited.accept(Map.of("type", "response.incomplete",
+                "response", Map.of("status", "incomplete",
+                        "incomplete_details", Map.of("reason", "max_output_tokens")))))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(ControlError.AI_PROVIDER_OUTPUT_LIMIT));
     }
 
     @Test void responsesRetriesAnEmptyTransientFailureBeforeDeliveringTheAnswer() throws Exception {

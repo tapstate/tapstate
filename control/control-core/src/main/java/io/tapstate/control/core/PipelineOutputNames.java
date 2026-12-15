@@ -65,6 +65,16 @@ public interface PipelineOutputNames {
         return this::resolve;
     }
 
+    /**
+     * One artifact page may also pass the source ids that may require schema discovery so the
+     * resolver can batch schema reads across the page while keeping storage-binding checks live.
+     */
+    default Function<PipelineResource, Result> forArtifactPage(
+            Function<String, Optional<Resource>> lookup,
+            Set<String> referencedSourceIds) {
+        return forArtifactPage(lookup);
+    }
+
     default Result resolve(PipelineResource pipeline) {
         try {
             return new Result(of(pipeline), List.of());
