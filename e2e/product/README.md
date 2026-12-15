@@ -7,12 +7,19 @@ and change data capture using real MySQL writes and independent MongoDB reads.
 
 ## Request and review a run
 
-The test workflow plans checks against existing installations. The daily timer
-freezes the two logical environment IDs and the core configuration. For a manual
-test, select an environment, a test configuration, optional scenario IDs and an
-optional expected product version. The version is resolved once to an exact
-commit when supplied. The main revision is a reporting reference. Deployment
-preparation and installation are independent of the test request.
+The daily timer freezes the registered OP target, temporary Cloud target and
+core configuration. Set `PRODUCT_E2E_DAILY_CLOUD_MODE` to `registered` to use
+the Cloud target in the daily registry. For a manual test, select a registered test environment
+alias to check its existing installation. Leave the environment blank to start
+a temporary Cloud installation in a GitHub-hosted job. An invalid alias blocks
+the request. Select the test configuration, optional scenario IDs and optional
+expected version independently.
+
+The planner resolves a supplied version to an exact commit. Temporary Cloud
+defaults to the main commit frozen by the planner. Registered targets report
+their installed version and enforce the expected commit when supplied.
+Preparation and installation for registered targets use the separate deployment
+workflow. Temporary Cloud consumes a matching prepared fixture on the runner.
 
 ## Operate the protected executor
 
@@ -62,11 +69,11 @@ To use either adapter for test-only observation, configure its absolute argv
 followed by `observe --environment <alias>`. This returns the deployment
 identity to the protected worker. Keep credentials in the operator registration.
 
-Only successful official main-branch workflow attempts are eligible for worker
-intake. The CLI emits a portable result document for the operator's report
-transport. The workflow summary reports the published request and frozen
-selection. The protected host must be registered and the report transport wired
-before this becomes a scheduled product verdict.
+Worker intake uses official main-branch requests. The first plan job must
+succeed. Its frozen request can be consumed when the temporary Cloud job is
+still running or reports a failure. The protected worker handles the registered
+targets. The workflow summary reports the frozen selection, and the protected
+host must be registered before it can execute that selection.
 
 The protected report publisher reads the canonical request and results again
 from the same database. Publish the linked, non-required GitHub check only
@@ -161,12 +168,42 @@ Set `instance_id` to `pipeline.full-cdc/cloud` in the lease. The runner obtains
 a fresh Cloud handoff, exchanges it once, checks the installed Cluster context,
 and verifies the same data sequence with the Atlas connector.
 
-An owned local Cloud fixture can use its own TLS CA and hostname aliases through
-the profile's `local_fixture` field. Use `pipeline.full-cdc/cloud-local` in the
-lease for this diagnostic. This variant uses a local MongoDB target and stays
-outside the scheduled Cloud result set. The business case requires the Cluster
-context, draft, published revision, and run-progress APIs. Older fixtures can
-provide a separate handoff observation.
+## Prepare a temporary Cloud fixture
+
+The fixture comes from a trusted build as the `product-e2e-cloud-fixture-sealed`
+Actions artifact in this repository, with one file named `fixture.tar.gz.enc`.
+Configure the build run ID in `PRODUCT_E2E_CLOUD_BUNDLE_RUN_ID` and the encrypted
+file SHA-256 in `PRODUCT_E2E_CLOUD_BUNDLE_SHA256`. The planner freezes both.
+The matching `PRODUCT_E2E_CLOUD_BUNDLE_KEY` is a secret of the
+`product-e2e-cloud` GitHub environment. Seal the archive with
+`scripts/seal-cloud-artifact.mjs` and context
+`tapstate/tapstate:<build-run-id>:product-e2e-cloud-fixture`.
+
+The archive must contain the fixture manifest, its inventoried launcher, and the
+required runtime payload. The launcher supplies a real, revision-pinned Control
+Plane, Console, and Cluster with mutually bound local TLS endpoints, supported
+test account bootstrap, isolated MySQL and MongoDB, and headless Chrome for the
+browser case. Read back the actual component revisions and deployment identity
+after start and before and after each case. The source and destination connector
+addresses use local endpoints. MongoDB uses a single loopback seed with
+`directConnection=true` to prevent discovery from redirecting either client.
+The runner reports a missing, unverified, or
+version-mismatched fixture as blocked. The existing Cloud image smoke package
+supplies Cluster startup evidence. A full fixture also requires the Control Plane,
+Console and a working test account bootstrap.
+
+The fixture uses its own TLS CA and hostname aliases in the protected
+`local_fixture` profile. Its scenario IDs end in `/cloud-local`. For the page
+case, the current Cluster must expose the local managed destination through the
+API and the actual page. The registered `/cloud` cases provide independent
+Hosted Atlas evidence.
+
+On failure the job snapshots the available scenario journals, screenshots, and
+bounded fixture logs from `diagnostics/` before requesting shutdown. The
+downloadable JSON is portable. The raw failure evidence is encrypted using
+context `tapstate/tapstate:<test-run-id>-<attempt>:product-e2e-runner-cloud-evidence`.
+The temporary stack ends with its job. Use a dedicated registered environment
+when investigation requires a live failure scene.
 
 Use the fixture's test account with the Selenium handoff runner and a dedicated
 WebDriver whose browser trusts the fixture certificate. The browser validates

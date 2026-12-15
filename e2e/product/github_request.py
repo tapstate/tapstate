@@ -39,9 +39,26 @@ def approved_run(run, run_id, kind):
             run.get("head_branch") == "main" and run.get("event") in events and
             (run.get("head_repository") or {}).get("full_name") == REPOSITORY and
             (run.get("repository") or {}).get("full_name") == REPOSITORY and
-            run.get("status") == "completed" and run.get("conclusion") == "success" and
+            (kind == "test" or completed_success(run)) and
             matches(SHA, run.get("head_sha")) and
             type(run.get("run_attempt")) is int and run["run_attempt"] > 0, "untrusted_workflow_run")
+
+
+def completed_success(record):
+    return record.get("status") == "completed" and record.get("conclusion") == "success"
+
+
+def require_original_test_plan(invoke, endpoint, run):
+    listing = github_json(invoke, f"{endpoint}/attempts/1/jobs?per_page=100")
+    plans = [job for job in listing["jobs"] if job.get("name") == "plan"]
+    require(len(plans) == 1 and plans[0].get("run_id") == run["id"] and
+            plans[0].get("head_sha") == run["head_sha"] and completed_success(plans[0]),
+            "test_plan_job_unverified")
+
+
+def requested_artifacts(invoke, endpoint, name):
+    listing = github_json(invoke, f"{endpoint}/artifacts?name={name}&per_page=100")
+    return [entry for entry in listing["artifacts"] if entry.get("name") == name]
 
 
 def approved_manifest(manifest, run, run_id, kind):
@@ -81,9 +98,16 @@ def fetch(kind, run_id, invoke=github):
     run = github_json(invoke, endpoint)
     approved_run(run, run_id, kind)
     _, prefix, filename, _ = RUNTIME[kind]
-    artifact_name = f"{prefix}-{run_id}-{run['run_attempt']}"
-    listing = github_json(invoke, f"{endpoint}/artifacts?name={artifact_name}&per_page=100")
-    matches_name = [entry for entry in listing["artifacts"] if entry.get("name") == artifact_name]
+    attempt = run["run_attempt"]
+    if kind == "test" and not completed_success(run):
+        require_original_test_plan(invoke, endpoint, run)
+        attempt = 1
+    artifact_name = f"{prefix}-{run_id}-{attempt}"
+    matches_name = requested_artifacts(invoke, endpoint, artifact_name)
+    if kind == "test" and attempt != 1 and not matches_name:
+        require_original_test_plan(invoke, endpoint, run)
+        artifact_name = f"{prefix}-{run_id}-1"
+        matches_name = requested_artifacts(invoke, endpoint, artifact_name)
     require(len(matches_name) == 1, "missing_or_ambiguous_workflow_artifact")
     artifact = matches_name[0]
     require(artifact.get("expired") is False and type(artifact.get("size_in_bytes")) is int and

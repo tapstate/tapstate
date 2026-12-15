@@ -13,6 +13,7 @@ from plan import (
 
 CONFIG_PATH = Path(__file__).with_name("test-configs.json")
 TRIGGERS = ("daily", "manual", "deployment")
+RUNNER_CLOUD = "cloud-runner"
 IDENTITY = r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}"
 DEPLOYMENT_FIELDS = {
     "environment", "profile", "deployment_id", "generation", "product_version",
@@ -22,13 +23,22 @@ DEPLOYMENT_FIELDS = {
 
 def create_request(catalog, registry, *, trigger, driver_sha, main_sha=None, day=None,
                    request_id=None, environment=None, test_config=None, scenarios=(),
-                   expected_version=None, deployment_id=None):
+                   expected_version=None, deployment_id=None, runner_cloud_daily=False, runner_cloud_bundle=None):
     require(trigger in TRIGGERS, "invalid_test_trigger")
     require(matches(SHA, driver_sha), "invalid_driver_sha")
     require(main_sha is None or matches(SHA, main_sha), "invalid_main_sha")
     require(expected_version is None or matches(SHA, expected_version), "unresolved_product_version")
     require(deployment_id is None or matches(IDENTITY, deployment_id), "invalid_deployment_id")
+    require(type(runner_cloud_daily) is bool and (not runner_cloud_daily or trigger == "daily"),
+            "invalid_runner_cloud_selection")
+    runner_cloud = runner_cloud_daily or (trigger == "manual" and environment in (None, ""))
+    if runner_cloud_bundle is not None:
+        require(runner_cloud and isinstance(runner_cloud_bundle, dict) and
+                set(runner_cloud_bundle) == {"run_id", "sha256"} and
+                matches(r"[1-9][0-9]{0,19}", runner_cloud_bundle["run_id"]) and
+                matches(DIGEST, runner_cloud_bundle["sha256"]), "invalid_runner_cloud_bundle_identity")
     environments = registry["environments"]
+    require(RUNNER_CLOUD not in environments, "reserved_runner_environment")
     if trigger == "daily":
         require(not any((request_id, environment, test_config, scenarios, expected_version, deployment_id)),
                 "invalid_daily_override")
@@ -42,9 +52,14 @@ def create_request(catalog, registry, *, trigger, driver_sha, main_sha=None, day
         require(day is None and matches(IDENTITY, request_id), "invalid_test_request")
         require((trigger == "deployment") == (deployment_id is not None), "invalid_deployment_handoff")
         key = f"{trigger}-{request_id}"
-        require(matches(ENVIRONMENT, environment) and environment in environments, "unregistered_environment")
-        targets = [environment]
+        require(runner_cloud or (matches(ENVIRONMENT, environment) and environment in environments),
+                "unregistered_environment")
+        targets = [RUNNER_CLOUD if runner_cloud else environment]
+        if runner_cloud and test_config is None:
+            test_config = registry["daily"]["test_config"]
 
+    if runner_cloud_daily:
+        targets = [RUNNER_CLOUD if environments[target] == "cloud" else target for target in targets]
     config = registry["configs"].get(test_config)
     require(config is not None, "unknown_test_config")
     allowed = config["scenarios"]
@@ -52,16 +67,22 @@ def create_request(catalog, registry, *, trigger, driver_sha, main_sha=None, day
     require({entry["id"] for entry in catalog["scenarios"]} >= set(allowed), "invalid_test_config")
     require(set(scenarios) <= set(allowed), "scenario_outside_test_config")
     require(type(config["max_parallel"]) is int and config["max_parallel"] > 0, "invalid_test_parallelism")
-    by_profile = {environments[target]: target for target in targets}
+    by_profile = {("cloud" if target == RUNNER_CLOUD else environments[target]): target for target in targets}
     if scenarios:
         selected = select(catalog, tuple(by_profile), list(scenarios))
     else:
         subset = {"scenarios": [entry for entry in catalog["scenarios"] if entry["id"] in allowed]}
         selected = select(subset, tuple(by_profile), [])
     require({instance["profile"] for instance in selected} == by_profile.keys(), "empty_environment_selection")
-    instances = [{**instance, "environment": by_profile[instance["profile"]]} for instance in selected]
+    instances = []
+    for instance in selected:
+        target = by_profile[instance["profile"]]
+        instance_id = instance["instance_id"]
+        if target == RUNNER_CLOUD:
+            instance_id = instance["scenario"] + "/cloud-local"
+        instances.append({**instance, "environment": target, "instance_id": instance_id})
     plan = {
-        "schema": 2,
+        "schema": 3 if runner_cloud else 2,
         "request_key": key,
         "trigger": trigger,
         "day": day,
@@ -77,6 +98,11 @@ def create_request(catalog, registry, *, trigger, driver_sha, main_sha=None, day
         "max_parallel": config["max_parallel"],
         "instances": instances,
     }
+    if runner_cloud:
+        version = expected_version if expected_version is not None else main_sha
+        require(matches(SHA, version), "runner_cloud_version_unresolved")
+        plan["runner_cloud_version"] = version
+        plan["runner_cloud_bundle"] = runner_cloud_bundle
     return {**plan, "plan_sha256": fingerprint(plan)}
 
 
@@ -85,13 +111,16 @@ def validate_request(plan, catalog, registry):
     try:
         trigger = plan["trigger"]
         manual = trigger != "daily"
+        target = plan["environments"][0] if manual else None
         expected = create_request(
             catalog, registry, trigger=trigger, day=plan["day"], driver_sha=plan["driver_sha"],
             main_sha=plan["main_sha"], expected_version=plan["expected_version"],
             deployment_id=plan["deployment_id"], scenarios=plan["scenarios"],
             request_id=plan["request_key"].removeprefix(f"{trigger}-") if manual else None,
-            environment=plan["environments"][0] if manual else None,
+            environment=None if plan["schema"] == 3 and target == RUNNER_CLOUD else target,
             test_config=plan["test_config"] if manual else None,
+            runner_cloud_daily=plan["schema"] == 3 and trigger == "daily",
+            runner_cloud_bundle=plan.get("runner_cloud_bundle"),
         )
     except (AttributeError, IndexError, KeyError, TypeError) as exc:
         raise ContractError("invalid_test_request") from exc
@@ -131,7 +160,9 @@ def admit(plan, instance_id, published, observed):
         required_components.update(("console", "control-plane", "runtime"))
     require(required_components <= published["components"].keys(), "missing_deployment_component")
     require(plan["deployment_id"] in (None, published["deployment_id"]), "deployment_replaced")
-    require(plan["expected_version"] in (None, published["product_version"]), "expected_version_mismatch")
+    expected_version = (plan["runner_cloud_version"] if instance["environment"] == RUNNER_CLOUD
+                        else plan["expected_version"])
+    require(expected_version in (None, published["product_version"]), "expected_version_mismatch")
     main_sha = plan["main_sha"]
     return {
         "instance_id": instance_id,
@@ -175,6 +206,9 @@ def main(argv=None):
     create.add_argument("--driver-sha", required=True)
     create.add_argument("--main-sha")
     create.add_argument("--day")
+    create.add_argument("--runner-cloud-daily", action="store_true")
+    create.add_argument("--runner-cloud-bundle-run-id")
+    create.add_argument("--runner-cloud-bundle-sha256")
     create.add_argument("--request-id")
     create.add_argument("--environment")
     create.add_argument("--test-config")
@@ -192,11 +226,14 @@ def main(argv=None):
     try:
         catalog, registry = read_json(CATALOG_PATH), read_json(CONFIG_PATH)
         if args.command == "create":
+            bundle = None
+            if args.runner_cloud_bundle_run_id is not None or args.runner_cloud_bundle_sha256 is not None:
+                bundle = {"run_id": args.runner_cloud_bundle_run_id, "sha256": args.runner_cloud_bundle_sha256}
             request = create_request(
                 catalog, registry, trigger=args.trigger, driver_sha=args.driver_sha, main_sha=args.main_sha,
                 day=args.day, request_id=args.request_id, environment=args.environment,
                 test_config=args.test_config, expected_version=args.expected_version,
-                deployment_id=args.deployment_id,
+                deployment_id=args.deployment_id, runner_cloud_daily=args.runner_cloud_daily, runner_cloud_bundle=bundle,
                 scenarios=[value.strip() for value in args.scenarios.split(",")] if args.scenarios else (),
             )
             write_json(args.output, request)

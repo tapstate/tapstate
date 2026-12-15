@@ -322,12 +322,19 @@ def run_business(api, fixture, profile, names, record, target_connector, timeout
     record("completed", revision=digest, run_id=run_id)
 
 
-def execution_instance(edition, profile):
+def execution_profile(edition, profile):
     if edition == "op":
         require("local_fixture" not in profile, Blocked)
-        return PRIVATE_INSTANCE
+        return "op"
     require(edition == "cloud", Blocked)
-    return LOCAL_CLOUD_INSTANCE if "local_fixture" in profile else CLOUD_INSTANCE
+    if "local_fixture" in profile:
+        require(isinstance(profile["local_fixture"], dict), Blocked)
+        return "cloud-local"
+    return "cloud"
+
+
+def execution_instance(edition, profile):
+    return "pipeline.full-cdc/" + execution_profile(edition, profile)
 
 
 def execute(profile_path, lease_path, evidence_path, edition="op"):

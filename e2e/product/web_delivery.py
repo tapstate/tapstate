@@ -9,7 +9,11 @@ import re
 from urllib.parse import urlsplit
 
 from cloud_browser import current_origin, login_and_enter, origin, remote_driver
-from full_cdc import Api, Journal, Names, READY, SNAPSHOT, connect, private_input, register, wait_for
+from full_cdc import (
+    Api, Journal, Names, READY, SNAPSHOT, connect, execution_profile, private_input, register, wait_for,
+)
+from plan import ContractError
+from runner_cloud_fixture import local_target_configuration
 from scenario_errors import Blocked, Failed, ObservationUnavailable
 
 
@@ -118,7 +122,7 @@ def observe_browser_calls(driver, pipeline_id):
 
 
 class Journey:
-    def __init__(self, driver, base, names, target_id, edition, timeout):
+    def __init__(self, driver, base, names, target_id, edition, timeout, record=None, local=False):
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support import expected_conditions as conditions
         from selenium.webdriver.support.ui import WebDriverWait
@@ -128,6 +132,8 @@ class Journey:
         self.names = names
         self.target_id = target_id
         self.edition = edition
+        self.record = record
+        self.local = local
         self.by = By
         self.conditions = conditions
         self.wait = WebDriverWait(driver, timeout)
@@ -187,14 +193,25 @@ class Journey:
                 if item.is_displayed() and item.text.strip() == 'Destination']
         require(len(tabs) == 1, Blocked)
         tabs[0].click()
-        self.click('[data-node-choice="managed-views"]' if self.edition == 'cloud'
-                   else '[data-node-choice="target"]')
+        self.choose_destination()
         self.element('[data-pipeline-target-settings]')
         if self.edition == 'op':
             self.labelled_option('[data-pipeline-target-settings] [aria-label="Destination"]', self.target_id)
         self.fill('[aria-label="Target table"]', self.names.table)
         self.labelled_option('[aria-label="Write mode"]', 'Upsert')
         self.labelled_option('[aria-label="On full load"]', 'Refuse if not empty')
+
+    def choose_destination(self):
+        from selenium.common.exceptions import TimeoutException
+
+        choice = '[data-node-choice="managed-views"]' if self.edition == 'cloud' else '[data-node-choice="target"]'
+        try:
+            self.click(choice)
+        except TimeoutException:
+            if self.local and self.record is not None:
+                self.record('page_target_unavailable', scope='local_fixture',
+                            reason='managed_target_not_offered')
+            raise Blocked() from None
 
     def reopen(self):
         self.driver.get(self.base + '/pipelines')
@@ -226,16 +243,23 @@ def prepare(api, fixture, profile, names, edition, record):
     if edition == 'op':
         register(api, profile, names, 'mongodb')
         return names.target
-    require('local_fixture' not in profile, Blocked)
+    local = execution_profile(edition, profile) == 'cloud-local'
     target_id = profile.get('managed_target_source_id')
     require(isinstance(target_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', target_id), Blocked)
     target = api.call('GET', '/api/sources/' + target_id)
     marker = ((target.get('metadata') or {}).get('labels') or {}).get('store')
-    require(target.get('id') == target_id and target.get('connector') == 'mongodb-atlas'
+    accepted_connectors = {'mongodb-atlas', 'mongodb'} if local else {'mongodb-atlas'}
+    require(target.get('id') == target_id and target.get('connector') in accepted_connectors
             and (marker is True or marker == 'true'), Blocked)
     # The observer must be independently bound to this registered managed database.
     database = fixture.collection.database.name
     config = target.get('config') or {}
+    if local:
+        try:
+            local_target_configuration(config, database)
+        except ContractError as exc:
+            record('page_target_unavailable', scope='local_fixture', reason='managed_target_route_unverified')
+            raise Blocked() from exc
     configured_database = config.get('database')
     if configured_database is None and isinstance(config.get('uri'), str):
         configured_database = urlsplit(config['uri']).path.removeprefix('/')
@@ -247,7 +271,8 @@ def prepare(api, fixture, profile, names, edition, record):
     schema = api.call('POST', '/api/sources/' + names.source + ':discover-schema')
     tables = [table for table in schema['tables'] if table['name'] == names.table]
     require(len(tables) == 1 and tables[0]['primaryKey'] == ['id'], Blocked)
-    record('managed_target_verified', connector='mongodb-atlas')
+    record('managed_target_verified', connector=target['connector'],
+           scope='local_fixture' if local else 'deployed_cloud')
     return target_id
 
 
@@ -256,7 +281,8 @@ def run_business(driver, api, fixture, profile, names, edition, record, timeout=
     target_id = prepare(api, fixture, profile, names, edition, record)
     record('fixtures_prepared')
     base = origin(profile.get('browser_url', profile['api_url']), allow_local_http=edition == 'op')
-    journey = Journey(driver, base, names, target_id, edition, timeout)
+    journey = Journey(driver, base, names, target_id, edition, timeout, record=record,
+                      local=execution_profile(edition, profile) == 'cloud-local')
     journey.create()
 
     def saved():
@@ -346,8 +372,8 @@ def login_op(driver, api, profile):
 
 def execute(profile_path, lease_path, evidence_path, edition='op'):
     profile, lease = private_input(profile_path), private_input(lease_path)
-    require(edition in ('op', 'cloud'), Blocked)
-    instance_id = 'pipeline.web-delivery/' + edition
+    scope = execution_profile(edition, profile)
+    instance_id = 'pipeline.web-delivery/' + scope
     require(lease.get('instance_id') == instance_id and lease.get('request_key')
             and all(isinstance(lease.get(key), str) and re.fullmatch(HASH, lease[key])
                     for key in ('plan_sha256', 'deployment_sha256')), Blocked)
@@ -368,9 +394,8 @@ def execute(profile_path, lease_path, evidence_path, edition='op'):
             else:
                 from cloud_session import CloudSession
 
-                require('local_fixture' not in profile, Blocked)
-                require(login_and_enter(driver, profile, record)['verification'] == 'authenticated_context', Blocked)
                 api = CloudSession.from_profile(profile)
+                require(login_and_enter(driver, profile, record)['verification'] == 'authenticated_context', Blocked)
                 api.login()
             with connect(profile, names) as fixture:
                 completed = run_business(driver, api, fixture, profile, names, edition, record)
@@ -395,7 +420,7 @@ def execute(profile_path, lease_path, evidence_path, edition='op'):
                     record('browser_session_cleanup', confirmed=False)
             if interrupted is not None:
                 record('interrupted', status=interrupted)
-        record('completed', **completed)
+        record('completed', scope='local_fixture' if scope == 'cloud-local' else 'deployed_product', **completed)
     return instance_id
 
 
@@ -406,14 +431,17 @@ def main(argv=None):
     parser.add_argument('--lease-context', required=True)
     parser.add_argument('--evidence', required=True)
     args = parser.parse_args(argv)
+    result = {}
     try:
-        execute(args.profile, args.lease_context, args.evidence, args.edition)
+        instance_id = execute(args.profile, args.lease_context, args.evidence, args.edition)
+        if instance_id.endswith('/cloud-local'):
+            result['scope'] = 'local_fixture'
         status = 'passed'
     except Failed:
         status = 'failed'
     except Exception:
         status = 'blocked'
-    print(json.dumps({'status': status}))
+    print(json.dumps({'status': status, **result}))
     return {'passed': 0, 'failed': 1, 'blocked': 2}[status]
 
 

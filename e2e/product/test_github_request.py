@@ -23,12 +23,15 @@ class ArtifactIntakeTest(unittest.TestCase):
         self.manifest = self.plan(trigger="manual", request_id=RUN_ID, environment="op-e2e", test_config="api")
         self.artifact = {"name": f"product-e2e-plan-{RUN_ID}-2", "expired": False, "size_in_bytes": 200}
         self.downloads = 0
+        self.jobs = []
 
     def plan(self, **fields):
         return create_request(read_json(CATALOG_PATH), read_json(CONFIG_PATH), driver_sha=DRIVER, **fields)
 
     def call_github(self, *args):
         if args[0] == "api":
+            if "/attempts/1/jobs?" in args[1]:
+                return json.dumps({"jobs": self.jobs}).encode()
             if "/artifacts?" in args[1]:
                 return json.dumps({"artifacts": [self.artifact]}).encode()
             return json.dumps(self.run).encode()
@@ -52,13 +55,25 @@ class ArtifactIntakeTest(unittest.TestCase):
 
     def test_wrong_attempt_or_driver_is_rejected(self):
         self.artifact["name"] = f"product-e2e-plan-{RUN_ID}-1"
-        with self.assertRaisesRegex(ContractError, "missing_or_ambiguous_workflow_artifact"):
+        with self.assertRaisesRegex(ContractError, "test_plan_job_unverified"):
             fetch("test", RUN_ID, self.call_github)
         self.assertEqual(0, self.downloads)
         self.artifact["name"] = f"product-e2e-plan-{RUN_ID}-2"
         self.manifest["driver_sha"] = "b" * 40
         with self.assertRaisesRegex(ContractError, "artifact_driver_revision_mismatch"):
             fetch("test", RUN_ID, self.call_github)
+
+    def test_runner_failure_does_not_prevent_intake_of_the_verified_plan(self):
+        self.run["conclusion"] = "failure"
+        self.artifact["name"] = f"product-e2e-plan-{RUN_ID}-1"
+        with self.assertRaisesRegex(ContractError, "test_plan_job_unverified"):
+            fetch("test", RUN_ID, self.call_github)
+        self.jobs = [{"name": "cloud-runner", "head_sha": DRIVER, "run_id": int(RUN_ID),
+                      "status": "completed", "conclusion": "success"}]
+        with self.assertRaisesRegex(ContractError, "test_plan_job_unverified"):
+            fetch("test", RUN_ID, self.call_github)
+        self.jobs.append(self.jobs[0] | {"name": "plan"})
+        self.assertEqual(self.manifest, fetch("test", RUN_ID, self.call_github))
 
     def test_daily_manifest_uses_original_beijing_slot(self):
         self.run |= {"event": "schedule", "created_at": "2026-12-13T17:10:00Z"}

@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from full_cdc import private_input
 from plan import CATALOG_PATH, ContractError, read_json, require, write_json
-from request import CONFIG_PATH, admit, validate_request
+from request import CONFIG_PATH, RUNNER_CLOUD, admit, validate_request
 from scenario_errors import Blocked, Failed
 from store import Store
 
@@ -86,6 +86,9 @@ def execute_instance(store, token, plan, instance, target, published, directory,
         config = target["instance_profiles"].get(identity, target["profile"]) if "instance_profiles" in target else target["profile"]
         profile = Path(config)
         require(profile.is_absolute(), "invalid_scenario_profile")
+        if instance["profile"] == "cloud":
+            local_fixture = "local_fixture" in private_input(profile)
+            require(local_fixture == (environment == RUNNER_CLOUD), "cloud_fixture_scope_mismatch")
         before = admit(plan, identity, published, observe(target["observer"]))
     except ContractError as exc:
         reason = str(exc) if str(exc) in ADMISSION_REASONS else "deployment_admission_failed"
@@ -162,7 +165,8 @@ def run_environment(store, plan, environment, target, evidence_root, drivers, ob
         store.finish(environment, token, retain=retain)
 
 
-def run(store, plan, config, evidence_root, *, drivers=None, observe=inspect_installation, now=None):
+def run(store, plan, config, evidence_root, *, drivers=None, observe=inspect_installation, now=None,
+        runner_cloud=False):
     """Run each selected environment once using the immutable first request."""
     catalog, registry = read_json(CATALOG_PATH), read_json(CONFIG_PATH)
     validate_request(plan, catalog, registry)
@@ -175,22 +179,26 @@ def run(store, plan, config, evidence_root, *, drivers=None, observe=inspect_ins
     if plan["trigger"] == "daily":
         deadline = datetime.combine(date.fromisoformat(plan["day"]) + timedelta(days=1), time(1, 6), SHANGHAI)
         require((now or datetime.now(timezone.utc)) < deadline, "daily_request_expired")
+    environments = [name for name in plan["environments"] if (name == RUNNER_CLOUD) == runner_cloud]
+    require(environments, "no_executor_targets")
     drivers = scenario_drivers() if drivers is None else drivers
     targets = config["environments"]
-    with ThreadPoolExecutor(max_workers=len(plan["environments"])) as pool:
+    with ThreadPoolExecutor(max_workers=len(environments)) as pool:
         futures = [
             pool.submit(run_environment, store, plan, environment, targets.get(environment), evidence_root, drivers, observe)
-            for environment in plan["environments"]
+            for environment in environments
         ]
         for future in futures:
             future.result()
-    return report(store, plan, complete=False)
+    return report(store, plan, complete=False, environments=environments if runner_cloud else None)
 
 
-def report(store, plan, complete):
+def report(store, plan, complete, environments=None):
     rows = store.results(plan["request_key"])
     planned = plan["instances"]
     require(rows.keys() <= {instance["instance_id"] for instance in planned}, "unplanned_result")
+    if environments is not None:
+        planned = [instance for instance in planned if instance["environment"] in environments]
     results = [
         rows.get(instance["instance_id"]) or instance_result(
             instance, "missing_result" if complete else "awaiting_execution", "no_result",
