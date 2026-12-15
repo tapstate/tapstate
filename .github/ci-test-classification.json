@@ -2440,6 +2440,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.CloudAnalyticsActorAndConfigIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Verifies Cloud cluster context analytics key propagation and consent-gated analytics_actor_id delivery across prod, dev, denied, and non-Cloud hosts. cloudContextReturnsAnalyticsKeyAndOnlyConsentedCloudHostRequestsCarryActorId"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.CloudAtlasObservabilityRecoveryIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aCloudCookieReadsAllObservationSurfacesDuringAtlasFailureAndRecovery"

@@ -319,9 +319,20 @@ final class NativePipelineRunProgressPublisher implements PipelineRunProgressEve
                 binding == null ? change : previous -> change.apply(binding.applyTo(previous, terminal)));
         if (written && binding != null) synchronized (pendingBindings) { pendingBindings.remove(key, binding); }
         if (written && outcomes != null && activatedAt != null) {
-            outcomes.activate(intent.scope(), activatedAt);
+            var parameters = activationParameters(intent);
+            if (parameters.isEmpty()) {
+                outcomes.activate(intent.scope(), activatedAt);
+            } else {
+                outcomes.activate(intent.scope(), activatedAt, () -> parameters);
+            }
         }
         return written;
+    }
+
+    private static Map<String, Object> activationParameters(PipelineIntentSnapshot intent) {
+        var attempt = intent.runAttempt();
+        return attempt != null && attempt.analyticsActorId() != null
+                ? Map.of("analytics_actor_id", attempt.analyticsActorId()) : Map.of();
     }
 
     private void offer(Object key, boolean remember, int retries, BooleanSupplier operation) {
