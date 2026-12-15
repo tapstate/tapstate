@@ -26,6 +26,22 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private final PdkJoinWriter writer;
     private final Executor cleanup;
     private final JoinStores privateState;
+    private List<JoinReplicaFullLoad> targets = List.of(this);
+    private final java.util.List<io.tapstate.spi.sink.SinkWriter> histories = new java.util.ArrayList<>();
+    private String output;
+
+    private String factStream;
+
+    void coordinate(String step, String factStream, List<JoinReplicaFullLoad> peers) {
+        this.factStream = factStream;
+        output = step;
+        var all = new java.util.ArrayList<>(peers);
+        all.add(this);
+        targets = List.copyOf(all);
+        store.coordinate(peers.stream().map(peer -> peer.store).toList());
+    }
+
+    void append(io.tapstate.spi.sink.SinkWriter writer) { histories.add(writer); }
 
     JoinReplicaFullLoad(String pipeline, JoinReplicaMatches matches, MongoJoinResultStore store, List<String> keys,
             PdkJoinWriter writer, Executor cleanup, JoinStores privateState) {
@@ -41,8 +57,10 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     /** On recovery, finish the original open fact before the next scan. A null image requires
      * independent proof of deletion at the retained position, including any source-key reuse. */
     boolean resume(String instance, Map<String, Object> image) {
-        store.pending().ifPresent(this::apply);
-        store.restartFact(instance);
+        for (var target : targets) {
+            target.store.pending().ifPresent(target::apply);
+            target.store.restartFact(instance);
+        }
         return replace(instance, image);
     }
 
@@ -93,27 +111,37 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     }
 
     private boolean replace(String instance, Map<String, Object> image) {
-        var contributions = new Contributions();
+        var groups = targets.stream().map(target -> target.new Contributions()).toList();
         if (image != null && !matches.enumerate(image, result -> {
             var row = canonical(result.projection());
-            var selected = new LinkedHashMap<String, Object>();
-            for (var key : keys) {
-                if (row.get(key) == null) throw refused();
-                selected.put(key, row.get(key));
-            }
             byte[] payload = JoinStateEncoding.encodeRow(row);
-            String identity = digest(keys.isEmpty() ? payload : JoinStateEncoding.encodeRow(selected));
-            contributions.add(new Change(instance, identity, payload, 1, !keys.isEmpty()));
+            for (int index = 0; index < targets.size(); index++)
+                groups.get(index).add(targets.get(index).change(instance, row, payload));
         })) {
-            store.restartFact(instance);
+            targets.forEach(target -> target.store.restartFact(instance));
             return false;
         }
-        contributions.flush();
-        for (var next = store.staged(); next.isPresent(); next = store.staged()) apply(store.dispatch(next.get()));
-        for (var old = store.stale(); old.isPresent(); old = store.stale()) apply(store.dispatch(old.get()));
+        groups.forEach(Contributions::flush);
+        for (var target : targets) target.dispatch();
         matches.persist(privateState, instance, image);
         store.confirmPrivate(instance, image != null);
         return true;
+    }
+
+    private Change change(String instance, Map<String, Object> row, byte[] payload) {
+        var selected = new LinkedHashMap<String, Object>();
+        for (var key : keys) {
+            if (row.get(key) == null)
+                throw new TapstateException(IoError.JOIN_RESULT_KEY_CONFLICT, Map.of("pipeline", pipeline), null);
+            selected.put(key, row.get(key));
+        }
+        String identity = digest(keys.isEmpty() ? payload : JoinStateEncoding.encodeRow(selected));
+        return new Change(instance, identity, payload, 1, !keys.isEmpty());
+    }
+
+    private void dispatch() {
+        for (var next = store.staged(); next.isPresent(); next = store.staged()) apply(store.dispatch(next.get()));
+        for (var old = store.stale(); old.isPresent(); old = store.stale()) apply(store.dispatch(old.get()));
     }
 
     private void apply(Effect effect) {
@@ -123,6 +151,16 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             if (store.pending().filter(expected -> effect.operation().equals(expected.operation())).isEmpty())
                 throw refused();
         });
+        if (!histories.isEmpty()) {
+            var change = store.history(effect.operation(), factStream);
+            var record = io.tapstate.core.event.Envelope.insert(0, output, JoinStateEncoding.decodeRow(change.row()), null);
+            for (long i = 0; i < change.occurrences(); i++) {
+                for (var history : histories) {
+                    if (history.write(List.of(record)).toCompletableFuture().join().acknowledgedRows() != 1)
+                        throw refused();
+                }
+            }
+        }
         store.committed(effect.operation());
         store.settle(effect.operation());
     }
@@ -139,7 +177,9 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     }
 
     void scheduleCleanup() {
-        cleanup.execute(() -> { while (store.reclaimPage()) { /* Drain bounded pages. */ } });
+        cleanup.execute(() -> {
+            for (var target : targets) while (target.store.reclaimPage()) { /* Drain bounded pages. */ }
+        });
     }
 
     private PdkJoinWriter.Peers peers(String operation) {
@@ -174,7 +214,18 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         }
     }
 
-    @Override public void close() { writer.close(); }
+    @Override public void close() {
+        RuntimeException failure = null;
+        for (var history : histories) {
+            try { history.close(); }
+            catch (RuntimeException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
+        }
+        for (var target : targets) {
+            try { target.writer.close(); }
+            catch (RuntimeException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
+        }
+        if (failure != null) throw failure;
+    }
 
     private TapstateException refused() {
         return new TapstateException(IoError.JOIN_TARGET_UNPROVEN, Map.of("pipeline", pipeline), null);

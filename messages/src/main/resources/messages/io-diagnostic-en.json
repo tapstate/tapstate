@@ -290,5 +290,9 @@
   "TS0480072": {
     "message": "Pipeline {pipeline} has no remaining space in its Join replay window.",
     "solution": "Keep the checkpoint and replay records. Resume after earlier writes settle and cleanup releases space. If a single comparison group still exceeds the limit, review the target matching rules."
+  },
+  "TS0480073": {
+    "message": "Pipeline {pipeline} cannot distinguish Join results using the selected target key.",
+    "solution": "Choose non-null fields that distinguish every result, or prepare a compatible table for repeated rows. Verify existing results before rebuilding."
   }
 }

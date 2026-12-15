@@ -193,6 +193,12 @@ public final class PdkSinkPort implements SinkPort {
     public PdkJoinWriter openPreparedJoin(SinkConfig config, TargetTable target, List<String> keys) {
         requireInputs(config);
         requireActive();
+        var ref = joinArtifact(config, target);
+        if (preparations != null) return existingJoin(config, target, keys, ref);
+        return standaloneJoin(config, target, keys, ref);
+    }
+
+    private ConnectorRef joinArtifact(SinkConfig config, TargetTable target) {
         var ref = provisioner.resolve(config.connectorId());
         if (ref.contentHash() == null
                 || !java.util.Set.of("34def7fca33fdf80f9d7e5561b2a2d9b7a2733fd06da9974359bbb77066ca0e2",
@@ -202,7 +208,45 @@ public final class PdkSinkPort implements SinkPort {
                     Map.of("connector", config.connectorId(), "table", target.name(),
                             "detail", "unverified Join artifact"), null);
         }
-        if (preparations != null) return existingJoin(config, target, keys, ref);
+        return ref;
+    }
+
+    /** Read-only admission before capture. Never prepare, truncate or create a target here. */
+    public void checkJoinTarget(SinkConfig config, TargetTable target, boolean firstUse) {
+        checkJoinTargets(config, Map.of(target, firstUse));
+    }
+
+    /** Reuse the read-only connector for tables on the same captured connection. */
+    public void checkJoinTargets(SinkConfig config, Map<TargetTable, Boolean> tables) {
+        var target = tables.keySet().iterator().next();
+        var ref = joinArtifact(config, target);
+        var connector = started(config, ref, configuredDrive(config, ref));
+        try {
+            connector.underLoader(() -> {
+                for (var entry : tables.entrySet()) {
+                    var model = entry.getKey();
+                    var table = TargetTapTable.buildForWrite(model);
+                    connector.fillFieldTypes(table);
+                    var writer = new PdkJoinWriter(connector, table,
+                            model.fields().stream().map(field -> field.name()).toList(), model.writeKey(), () -> {});
+                    writer.checkTarget(model, entry.getValue(), catalogFallback);
+                }
+                return null;
+            });
+        } catch (TapstateException coded) {
+            throw coded;
+        } catch (Throwable failure) {
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                    Map.of("connector", config.connectorId(), "table", target.name(),
+                            "detail", "cannot verify prepared Join table and constraints"), failure);
+        } finally {
+            try { connector.stopQuietly(); connector.close(); }
+            finally { operationObserver.close(); }
+        }
+    }
+
+    private PdkJoinWriter standaloneJoin(SinkConfig config, TargetTable target, List<String> keys, ConnectorRef ref) {
         var owner = preparedWriter(config, Map.of(target.name(), target), ref);
         try {
             var connector = owner.connector();

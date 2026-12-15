@@ -32,7 +32,8 @@ public final class JoinTargetAllocation {
 
     byte[] statement(PipelineIntentScope scope, String step, MongoJoinResultStore.Challenge challenge,
             String contract, String allocation, long expiresAt) {
-        return JsonWriter.write(List.of("join-exclusive-drained-v1", scope.clusterId(), scope.bindingVersion(),
+        String purpose = contract.startsWith("retire/") ? "join-retire-drained-v1" : "join-exclusive-drained-v1";
+        return JsonWriter.write(List.of(purpose, scope.clusterId(), scope.bindingVersion(),
                 scope.cacheIncarnation(), scope.pipelineId(), scope.stateGeneration(), step, challenge.destination(),
                 principal, allocation, contract, challenge.writer(), Objects.toString(challenge.previous(), ""),
                 challenge.revision(), Objects.toString(challenge.pending(), ""), expiresAt))
@@ -41,8 +42,13 @@ public final class JoinTargetAllocation {
 
     boolean verifies(PipelineIntentScope scope, String step, MongoJoinResultStore.Challenge challenge,
             String contract, Receipt receipt) {
+        return verifiesAt(scope, step, challenge, contract, receipt, Instant.now().getEpochSecond());
+    }
+
+    boolean verifiesAt(PipelineIntentScope scope, String step, MongoJoinResultStore.Challenge challenge,
+            String contract, Receipt receipt, long acceptedAt) {
         if (principal.isBlank() || receipt == null || receipt.signature() == null || receipt.allocation() == null
-                || receipt.allocation().isBlank() || receipt.expiresAt() <= Instant.now().getEpochSecond()) return false;
+                || receipt.allocation().isBlank() || acceptedAt <= 0 || receipt.expiresAt() <= acceptedAt) return false;
         try {
             var verifier = Signature.getInstance("Ed25519");
             verifier.initVerify(authority);

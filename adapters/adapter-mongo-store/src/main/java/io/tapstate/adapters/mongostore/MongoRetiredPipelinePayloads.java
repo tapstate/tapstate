@@ -78,6 +78,19 @@ final class MongoRetiredPipelinePayloads implements RetiredPipelinePayloads {
                                 new Document("scope", scope), 256 - (int) deleted);
                     if (deleted < 256)
                         deleted += MongoCachePipelineRunProgressStore.deleteOriginal(database, session, old);
+                    // Seek a single retired destination via its indexed scope. Its progress
+                    // row names the exact run used by both payload indexes until drained.
+                    if (deleted < 256) {
+                        var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(database);
+                        var entry = progress.find(session, new Document("_id.scope", scope))
+                                .projection(new Document("_id", 1)).first();
+                        if (entry != null) {
+                            var run = new Document("run", entry.get("_id"));
+                            deleted += reclaimRows(session, SystemCollections.CACHE_JOIN_REPLAY.on(database), run, 256 - (int) deleted);
+                            deleted += reclaimRows(session, SystemCollections.CACHE_JOIN_RESULTS.on(database), run, 256 - (int) deleted);
+                            if (deleted < 256) deleted += progress.deleteOne(session, entry).getDeletedCount();
+                        }
+                    }
                     var payloads=List.of(
                             java.util.Map.entry(SystemCollections.DIRECT_BATCHES,new Document("_id.channel.scope",scope)),
                             java.util.Map.entry(SystemCollections.DIRECT_CHANNEL_OFFSETS,new Document("_id.scope",scope)),

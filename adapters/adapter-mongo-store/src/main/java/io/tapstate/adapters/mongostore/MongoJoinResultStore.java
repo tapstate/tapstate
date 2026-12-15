@@ -34,6 +34,41 @@ public final class MongoJoinResultStore {
     private final MongoCollection<Document> replay;
     private final String proposal = UUID.randomUUID().toString();
     private volatile String writer;
+    private java.util.List<MongoJoinResultStore> destinations = java.util.List.of(this);
+
+    /** Each destination maintains its own effects. Only the original input boundaries
+     * are advanced together, using this scope's single CACHE transaction. */
+    public void coordinate(java.util.List<MongoJoinResultStore> peers) {
+        var group = new java.util.ArrayList<MongoJoinResultStore>();
+        var ids = new java.util.HashSet<String>();
+        group.add(this);
+        ids.add(destination);
+        for (var peer : peers) {
+            if (!access.scope.equals(peer.access.scope) || !run.get("step").equals(peer.run.get("step"))
+                    || !ids.add(peer.destination) || !access.sameWriter(peer.access)) throw refused();
+            group.add(peer);
+        }
+        destinations = java.util.List.copyOf(group);
+    }
+
+    @FunctionalInterface private interface Boundary<T> {
+        T apply(MongoJoinResultStore target, ClientSession session, Document state);
+    }
+
+    private <T> T boundary(Boundary<T> action) {
+        return write(session -> {
+            T result = null;
+            for (var target : destinations) {
+                target.requireWriter(session);
+                var state = target.state(session);
+                T next = action.apply(target, session, state);
+                if (target == this) result = next;
+                else if (!Objects.equals(result, next)) throw refused();
+                target.progress.replaceOne(session, new Document("_id", target.run), state);
+            }
+            return result;
+        });
+    }
 
     MongoJoinResultStore(MongoCachePipelineAccess access, String step, String destination, JoinTargetAllocation authority) {
         this.authority = Objects.requireNonNull(authority);
@@ -57,6 +92,8 @@ public final class MongoJoinResultStore {
         }
     }
 
+    public static String retirementContract(String node) { return "retire/" + node; }
+
     /** Save the exact offline request without granting the preparing process write authority. */
     public byte[] request(Challenge expected, String contract, String allocation, long expiresAt) {
         return prepare(expected, contract, allocation, expiresAt);
@@ -71,6 +108,8 @@ public final class MongoJoinResultStore {
         return access.metadataTransaction(CACHE_JOIN_TARGET_OWNERS, true, session -> {
             var owner = owner(session);
             var current = challenge(owner);
+            if (contract.startsWith("retire/") && (owner == null || current.pending() != null
+                    || !settled(session, access.database, owner))) throw refused();
             if ((expected != null && !expected.equals(current)) || expiresAt <= java.time.Instant.now().getEpochSecond()
                     || allocation.isBlank() || contract.isBlank() || writer != null) throw refused();
             var pending = application(owner);
@@ -106,8 +145,15 @@ public final class MongoJoinResultStore {
             verify(challenge(owner), contract, pending, receipt);
             var key = new Document("_id", destination).append("revision", owner.getLong("revision"))
                     .append("application.writer", pending.getString("writer"));
-            if (owners.updateOne(session, key, new Document("$set",
-                    new Document("application.signature", new Binary(signature)))).getMatchedCount() != 1) throw refused();
+            var values = new Document("application.signature", new Binary(signature));
+            if (contract.startsWith("retire/")) {
+                long accepted = java.time.Instant.now().getEpochSecond();
+                if (accepted >= receipt.expiresAt() || !settled(session, access.database, owner)) throw refused();
+                // The old writer is permanently withdrawn at submission. A delayed rebuild
+                // must still verify that same receipt, even after its submission window closes.
+                values.put("application.withdrawnAt", accepted);
+            }
+            if (owners.updateOne(session, key, new Document("$set", values)).getMatchedCount() != 1) throw refused();
             return null;
         });
     }
@@ -115,24 +161,28 @@ public final class MongoJoinResultStore {
     public record Submission(JoinTargetAllocation authority, Challenge challenge, JoinTargetAllocation.Receipt receipt) {}
 
     static Submission submission(MongoCachePipelineAccess access, String step, String contract, java.security.PublicKey key) {
-        return access.metadataTransaction(CACHE_JOIN_TARGET_OWNERS, false, session -> {
-            var filter = new Document("run.scope", MongoPipelinePreparationFacts.scope(access.scope))
-                    .append("run.step", step).append("application.contract", contract)
-                    .append("application.until", new Document("$gt", java.time.Instant.now().getEpochSecond()));
-            var rows = CACHE_JOIN_TARGET_OWNERS.on(access.database).find(session, filter).limit(2).into(new java.util.ArrayList<>());
-            if (rows.size() != 1) throw new TapstateException(IoError.JOIN_TARGET_UNPROVEN,
-                    Map.of("pipeline", access.scope.pipelineId()), null);
-            var row = rows.getFirst();
-            var pending = row.get("application", Document.class);
-            if (!(pending.get("principal") instanceof String principal) || !(pending.get("signature") instanceof Binary signature))
-                throw new TapstateException(IoError.JOIN_TARGET_UNPROVEN, Map.of("pipeline", access.scope.pipelineId()), null);
-            var authority = new JoinTargetAllocation(key, principal);
-            var store = new MongoJoinResultStore(access, step, row.getString("_id"), authority);
-            var challenge = store.challenge(store.checked(row));
-            var receipt = new JoinTargetAllocation.Receipt(pending.getString("allocation"), pending.getLong("until"), signature.getData());
-            store.verify(challenge, contract, pending, receipt);
-            return new Submission(authority, challenge, receipt);
-        });
+        return access.metadataTransaction(CACHE_JOIN_TARGET_OWNERS, false,
+                session -> submission(access, step, contract, key, session));
+    }
+
+    static Submission submission(MongoCachePipelineAccess access, String step, String contract,
+            java.security.PublicKey key, ClientSession session) {
+        var filter = new Document("run.scope", MongoPipelinePreparationFacts.scope(access.scope))
+                .append("run.step", step).append("application.contract", contract)
+                .append("application.until", new Document("$gt", java.time.Instant.now().getEpochSecond()));
+        var rows = CACHE_JOIN_TARGET_OWNERS.on(access.database).find(session, filter).limit(2).into(new java.util.ArrayList<>());
+        if (rows.size() != 1) throw new TapstateException(IoError.JOIN_TARGET_UNPROVEN,
+                Map.of("pipeline", access.scope.pipelineId()), null);
+        var row = rows.getFirst();
+        var pending = row.get("application", Document.class);
+        if (!(pending.get("principal") instanceof String principal) || !(pending.get("signature") instanceof Binary signature))
+            throw new TapstateException(IoError.JOIN_TARGET_UNPROVEN, Map.of("pipeline", access.scope.pipelineId()), null);
+        var authority = new JoinTargetAllocation(key, principal);
+        var store = new MongoJoinResultStore(access, step, row.getString("_id"), authority);
+        var challenge = store.challenge(store.checked(row));
+        var receipt = new JoinTargetAllocation.Receipt(pending.getString("allocation"), pending.getLong("until"), signature.getData());
+        store.verify(challenge, contract, pending, receipt);
+        return new Submission(authority, challenge, receipt);
     }
 
     private void verify(Challenge expected, String contract, Document pending, JoinTargetAllocation.Receipt receipt) {
@@ -152,7 +202,7 @@ public final class MongoJoinResultStore {
         if (!(owner.get("application") instanceof Document pending) || !(pending.get("until") instanceof Long until)
                 || !(pending.get("writer") instanceof String) || !(pending.get("statement") instanceof Binary))
             throw access.unreadable("join-application");
-        return until > java.time.Instant.now().getEpochSecond() ? pending : null;
+        return pending.containsKey("withdrawnAt") || until > java.time.Instant.now().getEpochSecond() ? pending : null;
     }
 
     public Challenge challenge() {
@@ -171,7 +221,7 @@ public final class MongoJoinResultStore {
         var saved = write(session -> {
             var old = owner(session);
             var pending = application(old);
-            if (pending == null || writer != null || !challenge(old).equals(expected)
+            if (contract.startsWith("retire/") || pending == null || writer != null || !challenge(old).equals(expected)
                     || expected.writer().equals(expected.previous()) || contract.isBlank() || anchors.isEmpty()) throw refused();
             verify(expected, contract, pending, receipt);
             var pin = anchors.entrySet().stream().sorted(Map.Entry.comparingByKey())
@@ -208,7 +258,7 @@ public final class MongoJoinResultStore {
     }
 
     public Checkpoint startScan() {
-        return update((session, state) -> {
+        return boundary((target, session, state) -> {
             if (state.getBoolean("complete") || state.containsKey("pending") || state.containsKey("fact")) throw refused();
             state.put("scan", Math.incrementExact(state.getLong("scan")));
             return checkpoint(state);
@@ -246,7 +296,7 @@ public final class MongoJoinResultStore {
     }
 
     public boolean beginEvent(Event event, long floor) {
-        return update((session, state) -> {
+        return boundary((target, session, state) -> {
             if (!state.getBoolean("complete") || event.epoch() < 1 || event.sequence() < 0) throw refused();
             if (state.containsKey("event")) {
                 if (!event.document().equals(state.get("event"))) throw refused();
@@ -267,7 +317,7 @@ public final class MongoJoinResultStore {
     }
 
     public void finishEvent(Event event) {
-        update((session, state) -> {
+        boundary((target, session, state) -> {
             if (!event.document().equals(state.get("event")) || state.containsKey("fact")
                     || state.containsKey("pending")) throw refused();
             var positions = new java.util.ArrayList<>(state.getList("settledThrough", Document.class, java.util.List.of()));
@@ -309,13 +359,13 @@ public final class MongoJoinResultStore {
     }
 
     public void beginFact(String fact, byte[] input, Event origin) {
-        update((session, state) -> {
+        boundary((target, session, state) -> {
             if (state.getBoolean("complete") != state.containsKey("event")
                     || state.getLong("scan") == 0 || state.containsKey("fact")) throw refused();
             if (input != null) {
                 var head = new Document("fact", fact).append("image", new Binary(input));
                 if (origin != null) head.put("origin", origin.document());
-                reserve(session, state, head);
+                target.reserve(session, state, head);
                 state.put("input", head);
             }
             state.put("fact", Objects.requireNonNull(fact));
@@ -345,8 +395,9 @@ public final class MongoJoinResultStore {
             var previous = results.find(session, key).first();
             var row = new Binary(change.row());
             if (previous != null) {
-                if (change.keyed() || checked(previous).getBoolean("keyed") || !row.equals(previous.get("row")))
-                    throw refused();
+                boolean keyed = checked(previous).getBoolean("keyed");
+                if (change.keyed() && keyed) throw keyConflict();
+                if (change.keyed() || keyed || !row.equals(previous.get("row"))) throw refused();
                 results.updateOne(session, key, new Document("$inc", new Document("count", change.count())));
             } else {
                 var next = key.append("run", run).append("version", 1).append("fact", change.fact())
@@ -412,7 +463,7 @@ public final class MongoJoinResultStore {
                     if (change.keyed() != contribution.getBoolean("keyed")) throw refused();
                     if (!change.keyed() && !row.equals(contribution.get("row"))) throw refused();
                     if (change.fact().equals(contribution.get("fact"))) continue;
-                    if (change.keyed()) throw refused();
+                    if (change.keyed()) throw keyConflict();
                     desired = Math.addExact(desired, contribution.getLong("count"));
                 }
             }
@@ -557,6 +608,26 @@ public final class MongoJoinResultStore {
         });
     }
 
+    /** The old and proposed contributions stay fixed until the target and history both acknowledge. */
+    public record History(byte[] row, long occurrences) {}
+
+    public History history(String operation, String factStream) {
+        return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
+            requireWriter(session);
+            var head = state(session);
+            var intent = intent(session, head, operation);
+            var id = new Document("run", run).append("fact", intent.get("fact")).append("value", intent.get("value"));
+            var previous = results.find(session, new Document("_id", id)).first();
+            var row = intent.get("row", Binary.class);
+            long count = intent.getLong("count");
+            var event = head.get("event", Document.class);
+            boolean factUpdate = event != null && factStream.equals(event.get("stream"));
+            if (previous != null && row.equals(checked(previous).get("row")) && (!factUpdate || count == 0))
+                count = Math.abs(count - previous.getLong("count"));
+            return new History(row.getData(), count);
+        });
+    }
+
     public void committed(String operation) {
         update((session, state) -> {
             var intent = intent(session, state, operation);
@@ -621,22 +692,22 @@ public final class MongoJoinResultStore {
     }
 
     public Checkpoint confirmPrivate(String fact, boolean present) {
-        return update((session, state) -> {
-            if (!fact.equals(state.get("fact")) || state.containsKey("pending") || stale(session, state) != null
-                    || candidate(session, state) != null)
+        return boundary((target, session, state) -> {
+            if (!fact.equals(state.get("fact")) || state.containsKey("pending") || target.stale(session, state) != null
+                    || target.candidate(session, state) != null)
                 throw refused();
             // Even an unmatched inner row owns reverse references. A later full scan must be
             // able to retire that private row independently of the number of target effects.
-            var marker = new Document("run", run).append("fact", fact).append("coverage", true);
+            var marker = new Document("run", target.run).append("fact", fact).append("coverage", true);
             var key = new Document("_id", marker);
             if (present) {
-                var value = new Document("version", 1).append("run", run).append("fact", fact)
+                var value = new Document("version", 1).append("run", target.run).append("fact", fact)
                         .append("coverage", true).append("scan", state.getLong("scan"));
                 var input = state.get("input", Document.class);
                 if (input != null && input.containsKey("origin")) value.put("origin", input.get("origin"));
-                results.updateOne(session, key, new Document("$set", value),
+                target.results.updateOne(session, key, new Document("$set", value),
                         new com.mongodb.client.model.UpdateOptions().upsert(true));
-            } else results.deleteOne(session, key);
+            } else target.results.deleteOne(session, key);
             if (state.remove("input") instanceof Document head) release(state, 1, head.getLong("size"));
             state.remove("fact");
             state.remove("attempt");
@@ -661,9 +732,9 @@ public final class MongoJoinResultStore {
     }
 
     public Checkpoint finishScan(long scan) {
-        return update((session, state) -> {
+        return boundary((target, session, state) -> {
             if (scan < 1 || scan != state.getLong("scan") || state.containsKey("fact")
-                    || state.containsKey("pending") || unseen(session, state) != null) throw refused();
+                    || state.containsKey("pending") || target.unseen(session, state) != null) throw refused();
             state.put("complete", true);
             return checkpoint(state);
         });
@@ -748,6 +819,48 @@ public final class MongoJoinResultStore {
                 state.getBoolean("complete"));
     }
 
+    private static boolean settled(ClientSession session, com.mongodb.client.MongoDatabase database, Document owner) {
+        if (owner.containsKey("pending")) return false;
+        var state = CACHE_JOIN_PROGRESS.on(database).find(session, new Document("_id", owner.get("run"))).first();
+        if (state == null) return !owner.containsKey("writer") && owner.getLong("revision") == 0;
+        return Integer.valueOf(1).equals(state.get("version")) && !state.containsKey("pending")
+                && !state.containsKey("event") && !state.containsKey("fact");
+    }
+
+    /** Called inside the same CACHE transaction that fences this generation. */
+    static void retirement(ClientSession session, com.mongodb.client.MongoDatabase database,
+            io.tapstate.spi.store.PipelineIntentScope scope, Function<String, java.security.PublicKey> trust,
+            boolean release) {
+        var owners = CACHE_JOIN_TARGET_OWNERS.on(database);
+        var filter = new Document("run.scope", MongoPipelinePreparationFacts.scope(scope));
+        var id = scope.pipelineId();
+        try (var rows = owners.find(session, filter).iterator()) {
+            while (rows.hasNext()) {
+                var owner = rows.next();
+                if (!(owner.get("application") instanceof Document app)
+                        || !(app.get("withdrawnAt") instanceof Long accepted)
+                        || !(app.get("signature") instanceof Binary signature)
+                        || !(app.get("contract") instanceof String contract) || !contract.startsWith("retire/")
+                        || !(app.get("principal") instanceof String principal) || trust == null
+                        || !Integer.valueOf(1).equals(owner.get("version")) || !settled(session, database, owner))
+                    throw new TapstateException(IoError.JOIN_TARGET_UNPROVEN, Map.of("pipeline", id), null);
+                var run = owner.get("run", Document.class);
+                var challenge = new Challenge(owner.getString("_id"), app.getString("writer"),
+                        owner.getString("writer"), owner.getLong("revision"), null);
+                var receipt = new JoinTargetAllocation.Receipt(app.getString("allocation"), app.getLong("until"),
+                        signature.getData());
+                var authority = new JoinTargetAllocation(trust.apply(id), principal);
+                if (!challenge.destination().equals(run.get("destination"))
+                        || owner.containsKey("allocation") && !receipt.allocation().equals(owner.get("allocation"))
+                        || !authority.verifiesAt(scope, run.getString("step"), challenge, contract, receipt, accepted))
+                    throw new TapstateException(IoError.JOIN_TARGET_UNPROVEN, Map.of("pipeline", id), null);
+                if (release && owners.deleteOne(session, new Document("_id", challenge.destination())
+                        .append("run", run).append("revision", challenge.revision()).append("application", app))
+                        .getDeletedCount() != 1) throw MongoCachePipelineAccess.claimFenced();
+            }
+        }
+    }
+
     private Document owner(ClientSession session) {
         var owner = owners.find(session, new Document("_id", destination)).first();
         if (owner != null && !run.equals(checked(owner).get("run"))) throw refused();
@@ -789,6 +902,10 @@ public final class MongoJoinResultStore {
 
     private <T> T write(Function<ClientSession, T> action) {
         return access.metadataTransaction(CACHE_JOIN_PROGRESS, true, action);
+    }
+
+    private TapstateException keyConflict() {
+        return new TapstateException(IoError.JOIN_RESULT_KEY_CONFLICT, Map.of("pipeline", access.scope.pipelineId()), null);
     }
 
     private TapstateException refused() {

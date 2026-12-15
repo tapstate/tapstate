@@ -65,7 +65,26 @@ final class ThreeLayerStorePort implements StorePort {
 
     private String joinPublicKey;
 
-    void joinPublicKey(String value) { joinPublicKey = value; }
+    void joinPublicKey(String value) {
+        joinPublicKey = value;
+        bound.cache().joinTrust(id -> NativeJoinTargetApplications.verificationKey(value, id));
+    }
+
+    boolean signedJoins() { return joinPublicKey != null && !joinPublicKey.isBlank(); }
+
+    boolean firstJoinAllocation(PipelineIntentScope scope, String step, String contract) {
+        return bound.cache().checkJoinAllocation(scope, step, contract, this::active);
+    }
+
+    void publishJoinReplacement(PipelineConvergencePass pass, WorkloadClaimFence claim, String step,
+            Map<String, String> contracts, java.util.Set<String> append, StoreBackedDagSource.TargetPreparations targets,
+            io.tapstate.core.model.ServeBlock serve) {
+        var guard = pass.guardOriginal(claim);
+        guard.run();
+        bound.cache().publishJoinReplacement(pass.scope(), claim, guard, step, contracts, append,
+                targets.inputs, targets.models, SinkPreparationStore.MatchLayout.of(serve));
+        guard.run();
+    }
 
     boolean hasJoinTarget(PipelineConvergencePass original) {
         original.requirePipeline(original.scope().pipelineId());
@@ -74,10 +93,11 @@ final class ThreeLayerStorePort implements StorePort {
 
     /** Diagnose a missing or stale allocation before opening capture. The actual writer
      * rechecks the statement against its original execution and consumes it only at admission. */
-    void requireSubmittedJoin(PipelineConvergencePass original, String step, String contract) {
+    boolean requireSubmittedJoin(PipelineConvergencePass original, String step, String contract) {
         var claim = original.claim();
         var key = NativeJoinTargetApplications.verificationKey(joinPublicKey, original.scope().pipelineId());
-        bound.cache().submittedJoinTarget(original.scope(), claim, step, contract, key, original.guardOriginal(claim));
+        return bound.cache().submittedJoinTarget(original.scope(), claim, step, contract, key,
+                original.guardOriginal(claim)).challenge().previous() == null;
     }
 
     Optional<JoinReplicaPreparation.Authorized> prepareJoinReplica(String step, io.tapstate.core.sql.JoinPlan plan,
@@ -653,6 +673,7 @@ final class ThreeLayerStorePort implements StorePort {
                     throw PipelineKeyMoveWindows.unresolved(scope.pipelineId());
                 }
             }
+            if (clearing.prepared()) bound.cache().requireJoinRetirement(scope, ThreeLayerStorePort.this::active);
             var result = configuration.intents().guardedBy(ThreeLayerStorePort.this::active)
                     .compareAndSetClearingStop(scope, original.revision(), desired,
                             new PipelineIntentStore.RunAnalytics(null, trackRunAttempts && stoppedAfterFailure));

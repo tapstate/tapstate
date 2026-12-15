@@ -29,6 +29,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PdkSinkKeyConstraintsTest {
 
     @Test
+    void joinRejectsFactOnlyUniquenessEvenBeforeTheFirstRow() {
+        var factOnly = new TargetKeyConstraints(List.of(List.of("order")), true, false, Map.of(), true);
+        assertThat(PdkJoinWriter.compatible(factOnly, List.of("order", "line"))).isFalse();
+        assertThat(PdkJoinWriter.compatible(factOnly, List.of())).isFalse();
+        assertThat(PdkJoinWriter.compatible(factOnly, List.of("order"))).isTrue();
+        var generated = new TargetKeyConstraints(List.of(List.of("_id")), true, true, Map.of(), true);
+        assertThat(PdkJoinWriter.compatible(generated, List.of())).isTrue();
+        assertThat(PdkJoinWriter.compatible(TargetKeyConstraints.unknown(), List.of())).isFalse();
+    }
+
+    @Test
     void primaryRoutingProofRequiresOnePhysicalIdentityIndexAndAssertsNoCollation() {
         Map<String, Object> primary = Map.of("name", "_id_", "spec", Map.of("name", "_id_", "key", Map.of("_id", 1)));
         Map<String, Object> secondary = Map.of("name", "extra", "spec", Map.of("name", "extra", "key", Map.of("code", 1)));

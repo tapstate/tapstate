@@ -293,6 +293,60 @@ class MongoCacheSrsStoresIT {
         });
     }
 
+    @Test void bothJoinDestinationsKeepTheSameInputUntilTheLastTargetConfirms() throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            java.util.function.Function<String, MongoJoinResultStore> acquire = destination -> {
+                var authority = new JoinTargetAllocation(issuer.getPublic(), destination);
+                var store = f.domain.joinResults(pipeline.scope(), pipeline.fence(), "join", destination, authority, ACTIVE);
+                try {
+                    var signer = java.security.Signature.getInstance("Ed25519");
+                    signer.initSign(issuer.getPrivate());
+                    long until = Instant.now().plusSeconds(120).getEpochSecond();
+                    signer.update(store.prepare(destination, "grant", until));
+                    store.admit(store.challenge(), new JoinTargetAllocation.Receipt("grant", until, signer.sign()),
+                            destination, Map.of("orders", "chain/1/10"));
+                } catch (java.security.GeneralSecurityException failed) { throw new AssertionError(failed); }
+                return store;
+            };
+            var leader = acquire.apply("orders");
+            var other = acquire.apply("copy");
+            leader.coordinate(List.of(other));
+            long scan = leader.startScan().scan();
+            var row = new byte[]{1};
+            leader.beginFact("41", row);
+            var change = new MongoJoinResultStore.Change("41", "shared", row, 1, true);
+            var first = leader.dispatch(change);
+            leader.committed(first.operation());
+            leader.settle(first.operation());
+            var pending = other.dispatch(change);
+            code(() -> leader.confirmPrivate("41", true), IoError.JOIN_TARGET_UNPROVEN);
+            assertThat(leader.checkpoint().prefix()).isZero();
+            assertThat(other.checkpoint()).isEqualTo(leader.checkpoint());
+            var resumed = acquire.apply("orders");
+            var copy = acquire.apply("copy");
+            resumed.coordinate(List.of(copy));
+            assertThat(copy.pending().orElseThrow().operation()).isEqualTo(pending.operation());
+            copy.committed(pending.operation());
+            copy.settle(pending.operation());
+            resumed.confirmPrivate("41", true);
+            resumed.finishScan(scan);
+            assertThat(copy.checkpoint()).isEqualTo(resumed.checkpoint());
+            var event = new MongoJoinResultStore.Event("orders", 1, 11);
+            assertThat(resumed.beginEvent(event, 10)).isTrue();
+            resumed.beginFact("42", row);
+            var conflict = new MongoJoinResultStore.Change("42", "shared", row, 1, true);
+            code(() -> copy.dispatch(conflict), IoError.JOIN_RESULT_KEY_CONFLICT);
+            assertThat(copy.pending()).isEmpty();
+            code(() -> resumed.finishEvent(event), IoError.JOIN_TARGET_UNPROVEN);
+            assertThat(copy.openEvent()).contains(event);
+            assertThat(resumed.openEvent()).contains(event);
+            assertThat(copy.checkpoint().prefix()).isOne();
+        });
+    }
+
     @Test void livePeersSurviveAFullWindowAndLostTargetReceipt() throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
@@ -468,6 +522,8 @@ class MongoCacheSrsStoresIT {
             assertThatThrownBy(() -> first.settle(interrupted.operation())).isInstanceOf(TapstateException.class);
             assertThatThrownBy(() -> first.confirmPrivate("41@1", true)).isInstanceOf(TapstateException.class);
             assertThat(first.reclaim()).isOne();
+            code(() -> open.get().prepare(MongoJoinResultStore.retirementContract("out"), "lease",
+                    Instant.now().plusSeconds(90).getEpochSecond()), IoError.JOIN_TARGET_UNPROVEN);
             var nextRequest = open.get();
             var takeover = nextRequest.challenge();
             var renewed = sign.apply(takeover);
@@ -560,7 +616,45 @@ class MongoCacheSrsStoresIT {
             third.finishEvent(dimension);
             assertThat(third.origin("41@2")).contains(order);
             assertThat(third.beginEvent(dimension, 20)).isFalse();
+            for (long sequence = 12; sequence <= 13; sequence++) {
+                var update = new MongoJoinResultStore.Event("orders", 2, sequence);
+                assertThat(third.beginEvent(update, 10)).isTrue();
+                third.beginFact("41@2", row);
+                var same = third.dispatch(new MongoJoinResultStore.Change("41@2", "same", row, 1, false));
+                assertThat(third.history(same.operation(), "orders").occurrences()).as("unchanged projection at %s", sequence).isOne();
+                third.committed(same.operation());
+                third.settle(same.operation());
+                third.confirmPrivate("41@2", true);
+                third.finishEvent(update);
+            }
             assertThat(third.reclaim()).isZero();
+            f.domain.joinTrust(id -> issuer.getPublic());
+            code(() -> f.domain.requireJoinRetirement(scope, ACTIVE), IoError.JOIN_TARGET_UNPROVEN);
+            var retire = open.get();
+            var purpose = MongoJoinResultStore.retirementContract("out");
+            var statement = retire.prepare(purpose, "lease", Instant.now().plusSeconds(90).getEpochSecond());
+            try {
+                var signer = java.security.Signature.getInstance("Ed25519");
+                signer.initSign(issuer.getPrivate());
+                signer.update(statement);
+                var signature = signer.sign();
+                code(() -> retire.submit("contract", signature), IoError.JOIN_TARGET_UNPROVEN);
+                retire.submit(purpose, signature);
+            } catch (java.security.GeneralSecurityException failure) { throw new AssertionError(failure); }
+            f.domain.requireJoinRetirement(scope, ACTIVE);
+            code(third::checkpoint, IoError.JOIN_TARGET_UNPROVEN);
+            assertThat(f.domain.hasJoinTarget(scope, ACTIVE)).isTrue();
+            try (var observer = MongoClients.create(MONGO.getReplicaSetUrl()); var session = observer.startSession()) {
+                var database = observer.getDatabase(f.database.getName());
+                session.startTransaction();
+                MongoJoinResultStore.retirement(session, database, scope, id -> issuer.getPublic(), true);
+                session.abortTransaction();
+                assertThat(f.domain.hasJoinTarget(scope, ACTIVE)).isTrue();
+                session.startTransaction();
+                MongoJoinResultStore.retirement(session, database, scope, id -> issuer.getPublic(), true);
+                session.commitTransaction();
+                assertThat(f.domain.hasJoinTarget(scope, ACTIVE)).isFalse();
+            }
         });
     }
 

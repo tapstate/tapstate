@@ -24,7 +24,7 @@ record NativeJoinTargetApplications(AuditGate audit, StoreBackedDerivedSchemas.C
     @Override public String request(String caller, String pipeline, Request request) {
         return audit.dispatch(ControlOperations.PIPELINE_REQUEST_JOIN_TARGET, new AuditContext(caller, pipeline), () -> {
             requireText(pipeline, request.allocation());
-            return exchange(pipeline, request.step(), request.node(), request.destination(), request.principal(),
+            return exchange(pipeline, request.step(), request.node(), request.destination(), request.principal(), Boolean.TRUE.equals(request.retire()),
                     (store, contract) -> new String(store.prepare(contract, request.allocation(), request.expiresAt()),
                             StandardCharsets.UTF_8));
         });
@@ -40,19 +40,22 @@ record NativeJoinTargetApplications(AuditGate audit, StoreBackedDerivedSchemas.C
                 throw refused(pipeline);
             }
             return exchange(pipeline, submission.step(), submission.node(), submission.destination(),
-                    submission.principal(), (store, contract) -> {
+                    submission.principal(), Boolean.TRUE.equals(submission.retire()), (store, contract) -> {
                         store.submit(contract, signature);
                         return null;
                     });
         });
     }
 
-    private <T> T exchange(String pipeline, String step, String node, String destination, String principal,
+    private <T> T exchange(String pipeline, String step, String node, String destination, String principal, boolean retire,
             BiFunction<MongoJoinResultStore, String, T> operation) {
         requireText(pipeline, step, node, destination, principal);
         var authority = new JoinTargetAllocation(verificationKey(publicKey, pipeline), principal);
         try (var command = commands.bind(pipeline)) {
             var port = (ThreeLayerStorePort) command.ports();
+            // Retirement must remain possible after a target rename or a source disappears.
+            if (retire) return operation.apply(port.requestJoinTarget(step, destination, authority),
+                    MongoJoinResultStore.retirementContract(node));
             var revision = port.observationRevision();
             var inventory = artifacts.runtimeStartInventory(pipeline).orElseThrow(() -> refused(pipeline));
             var snapshot = new ReadOnlyArtifactSnapshot(inventory.resources(), inventory.managedDefaultSourceId());

@@ -337,7 +337,7 @@ final class StoreBackedDagSource implements DagSource {
         captured.replicaSnapshot = pass != null && storePort instanceof ThreeLayerStorePort nativeStore
                 && pipeline.transforms() != null && pipeline.transforms().stream().anyMatch(step ->
                         step instanceof Step.Inline inline && inline.body() instanceof TransformBody.Join)
-                && nativeStore.hasJoinTarget(pass);
+                && (nativeStore.hasJoinTarget(pass) || nativeStore.signedJoins() && signedJoin(pipeline));
         var verifiedStreams = captured.requireVerifiedMatchPlan(pipeline, pass, inspection.retainedTargets());
         captured.requireDiscovered(pipeline);
         Map<String, String> sinkConnectors = captured.sinkConnectors(pipelineId);
@@ -529,8 +529,11 @@ final class StoreBackedDagSource implements DagSource {
         return verified;
     }
 
-    private static void requireNoPendingFullReplacement(PipelineResource pipeline, ServeBlock.Inline serve,
+    private void requireNoPendingFullReplacement(PipelineResource pipeline, ServeBlock.Inline serve,
             PipelineConvergencePass pass, SyncElement element) {
+        // A signed Join proves every destination independently before publication. The
+        // original manifest gate remains in force unless the entire proof is present.
+        if (replicaSnapshot && signedJoin(pipeline)) return;
         if (pass != null && pass.scope().stateGeneration() > 1 && !replacesPreviousTargets(pipeline, serve)
                 && pass.sinkPreparations(pass.claim()).requiresFullReplacement()) {
             throw unverifiedMatchPlan(pipeline, element);
@@ -1208,7 +1211,16 @@ final class StoreBackedDagSource implements DagSource {
                 var evidence = producer.output().evidence();
                 boolean provenUnique = MatchFieldsRules.validateOutput(node, table, ordered, evidence);
                 boolean keyUnique = provenUnique && !tableShared && !multiStreamTable;
-                String hash = matchOriginHash(node, table, ordered, evidence, streams.owners().get(stream), resources, keyUnique);
+                // A Join combines several aliases, even from different physical sources.
+                // Its direct key projections are bound to the full statement and alias map.
+                var join = inlineStepsById(inlined).get(stream);
+                String hash = join != null && join.body() instanceof TransformBody.Join sql
+                        ? CanonicalHash.ofText(JsonWriter.write(List.of("join-match-v1", node, table, ordered,
+                                sql.sql(), ((FromClause.Aliases) join.from()).aliases().entrySet().stream()
+                                        .sorted(Map.Entry.comparingByKey())
+                                        .map(entry -> List.of(entry.getKey(), referenceOf(entry.getValue()))).toList(),
+                                new TreeMap<>(resources), keyUnique)))
+                        : matchOriginHash(node, table, ordered, evidence, streams.owners().get(stream), resources, keyUnique);
                 // A later explicit selection of the same columns still needs a verified cutoff.
                 if (inferredNestPeer) {
                     hash = CanonicalHash.ofText("nest-inferred-v1/" + hash);
@@ -1342,7 +1354,7 @@ final class StoreBackedDagSource implements DagSource {
                         edit.neededFor(stream, boundaries.keySet()), boundaries);
         throwResolutionFailures(result.derivation().resolutionFailures());
         var base = assembledTargets(slice, bases, selected, joins, result.derivation()).get(stream);
-        var evidence = result.outputs().get(stream);
+        var evidence = joins.containsKey(stream) ? joins.get(stream).evidence() : result.outputs().get(stream);
         if (base == null || base.fields().isEmpty() || evidence == null) throw previewRefused("assembly output schema unavailable");
         return new DraftModelInputs.Materialized(base, new NodeModelDerivation.StreamOutput(assembledColumns(base, evidence), evidence));
     }
@@ -1641,14 +1653,24 @@ final class StoreBackedDagSource implements DagSource {
                 pipeline.view() instanceof ViewBlock.Inline view ? FromClause.list(view.from()) : null,
                 bySourceTable, assembled, sourceVertices, sourceColumns, Map.of());
         Map<String, String> sourceIds = sourceIdByTable(pipeline, sourceVertices);
+        var replacements = new LinkedHashMap<String, String>();
         if (replicaSnapshot) {
             requireDirectJoin(pipeline, compiledJoins, serving.landing());
-            var output = ((ServeBlock.Inline) pipeline.serve()).sync().getFirst();
-            var resolved = verifiedPlan.bind(syncNodeId(output), TargetModelResolver.syncTargets(
-                    serving.targets(), serving.landing(), output, sourceIds));
             String step = compiledJoins.keySet().iterator().next();
-            var target = joinTargetBinding(pipeline, output, resolved.get(step));
-            ((ThreeLayerStorePort) storePort).requireSubmittedJoin(operators.pass(), step, target.contract());
+            for (var output : ((ServeBlock.Inline) pipeline.serve()).sync()) {
+                if (writeMode(output.writeMode()) == WriteMode.APPEND) continue;
+                var resolved = verifiedPlan.bind(syncNodeId(output), TargetModelResolver.syncTargets(
+                        serving.targets(), serving.landing(), output, sourceIds));
+                var target = joinTargetBinding(pipeline, output, resolved.get(step));
+                var first = ((ThreeLayerStorePort) storePort).requireSubmittedJoin(operators.pass(), step, target.contract());
+                if (!(sinkWriterBinder instanceof PdkSinkWriterBinder binder) || binder.provisioner == null)
+                    throw NativeJoinTargetApplications.refused(pipelineId);
+                new io.tapstate.adapters.pdk.PdkSinkPort(binder.provisioner)
+                        .withCatalogFallback(io.tapstate.adapters.mongostore.MongoTargetCatalogProbe::read)
+                        .checkJoinTarget(target.config(), target.table(), first);
+                if (first && operators.pass().scope().stateGeneration() > 1)
+                    replacements.put(syncNodeId(output), target.contract());
+            }
         } else requireFactKeyPublishedWhereAWriteMatchesOnIt(pipeline, compiledJoins, serving.streams());
         requirePublishedIdentityWhereAWriteMatchesOnIt(
                 pipeline, bySourceTable, assembled, serving.targets(), serving.streams(), serving.landing(), sourceIds);
@@ -1660,7 +1682,9 @@ final class StoreBackedDagSource implements DagSource {
         PipelineResource builtPipeline = new PipelineResource(
                 pipeline.id(), pipeline.metadata(),
                 pipeline.sources().stream().filter(ref -> sourceKeysById.containsKey(ref.binding())).toList(),
-                pipeline.transforms(), pipeline.view(), pipeline.serve(), pipeline.settings(), pipeline.experimental());
+                pipeline.transforms(), pipeline.view(), replicaSnapshot
+                        ? joinOutput((ServeBlock.Inline) pipeline.serve()) : pipeline.serve(),
+                pipeline.settings(), pipeline.experimental());
         List<String> planned = List.copyOf(members.get());
         ExecutionShape shape =
                 ExecutionShapes.of(
@@ -1682,7 +1706,7 @@ final class StoreBackedDagSource implements DagSource {
                                 blockingVertices(pipeline, sourceVertices, operators),
                                 sourceExecutions(sourceVertices)),
                         sinksOf(
-                                pipeline,
+                                builtPipeline,
                                 targets,
                                 serveLanding,
                                 viewLanding,
@@ -1752,7 +1776,14 @@ final class StoreBackedDagSource implements DagSource {
                                     drawn);
                     if (budget.isPresent() && !budget.orElseThrow().geometry().equals(DagCapacityInspection.geometry(dag, capacitySizing)))
                         throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
-                    if (original != null)
+                    if (!replacements.isEmpty()) {
+                        var serve = (ServeBlock.Inline) pipeline.serve();
+                        var append = serve.sync().stream().filter(s -> writeMode(s.writeMode()) == WriteMode.APPEND)
+                                .map(StoreBackedDagSource::syncNodeId).collect(java.util.stream.Collectors.toSet());
+                        if (replacements.size() + append.size() != serve.sync().size()) throw NativeJoinTargetApplications.refused(pipelineId);
+                        ((ThreeLayerStorePort) storePort).publishJoinReplacement(operators.pass(), original.claim(),
+                                compiledJoins.keySet().iterator().next(), replacements, append, targetPreparations, serve);
+                    } else if (original != null)
                         targetPreparations.publish(operators.pass(), original.claim(), pipeline.serve());
                     return new PlannedDag(
                             dag,
@@ -1803,7 +1834,7 @@ final class StoreBackedDagSource implements DagSource {
                         ReplayFloorFactory.NONE, io.tapstate.runtime.engine.aggregate.AggregateProcessor.Sweep.DEFAULT));
         var geometry = new NodeVertices();
         var draft = PipelineDagBuilder.build(built, bindings, null, frontier, shape, geometry);
-        var writers = sinksOf(pipeline, targets, serveLanding, viewLanding, sourceIdByTable(pipeline, sources), verified)
+        var writers = sinksOf(built, targets, serveLanding, viewLanding, sourceIdByTable(pipeline, sources), verified)
                 .stream().map(ExecutionShapes.Sink::vertex).collect(java.util.stream.Collectors.toUnmodifiableSet());
         // A table may have its own reader. Charging per source vertex covers that case and shared sessions.
         int captures = sources.size();
@@ -2425,6 +2456,13 @@ final class StoreBackedDagSource implements DagSource {
             PipelineResource pipeline, Map<String, TargetTable> bySourceTable,
             Map<String, SourceVertex> sourceVertices, Map<String, CompiledJoin> compiledJoins,
             NodeModelDerivation.Result captured) {
+        return assembledTargets(pipeline, bySourceTable, sourceVertices, compiledJoins, captured, replicaSnapshot || captured != null);
+    }
+
+    private Map<String, TargetTable> assembledTargets(
+            PipelineResource pipeline, Map<String, TargetTable> bySourceTable,
+            Map<String, SourceVertex> sourceVertices, Map<String, CompiledJoin> compiledJoins,
+            NodeModelDerivation.Result captured, boolean replica) {
         Map<String, TargetTable> assembled = new LinkedHashMap<>();
         if (pipeline.transforms() == null) {
             return assembled;
@@ -2437,7 +2475,7 @@ final class StoreBackedDagSource implements DagSource {
             }
             if (inline.body() instanceof TransformBody.Join) {
                 assembled.put(step.id(),
-                        joinTarget(step, compiledJoins.get(step.id()), bySourceTable));
+                        joinTarget(compiledJoins.get(step.id()), bySourceTable, replica));
                 continue;
             }
             if (!(inline.body() instanceof TransformBody.Nest nest)) {
@@ -3026,30 +3064,15 @@ final class StoreBackedDagSource implements DagSource {
                 && JoinSchemaDrift.typeOf(declared) != JoinSchemaDrift.typeOf(worked);
     }
 
-    /**
-     * The target model one join step's widened rows are written under: the fact table's name, the
-     * join's own output columns, keyed on the fact table's primary key under the names the projection
-     * publishes it by.
-     *
-     * <p><b>The key is the fact key alone, and the dimension keys are deliberately not in it.</b> The
-     * driver publishes exactly one row per fact row - its dimension mirror holds one row per join key,
-     * so a fact row matching two dimension rows is a fan-out this release does not state - which makes
-     * the fact key already unique over the result set, and a dimension key added to it discriminates
-     * nothing. It does cost two things. An outer-joined dimension publishes a null key for a fact row
-     * it did not match, and a SQL target compares nulls as distinct: measured on postgres 16 and mysql
-     * 8.0, the same logical row upserted twice under a unique index over a null key column leaves two
-     * rows rather than one, unbounded in the number of republications and indistinguishable from
-     * ordinary output; the same column in a PRIMARY KEY is refused outright by both.
-     *
-     * <p>A column published verbatim carries both its source spelling and its inferred portable type,
-     * so the adapter can translate it through the target connector. A computed column keeps its
-     * unresolved type. The unique index covers only the complete published fact key.
-     */
-    private TargetTable joinTarget(Step step, CompiledJoin compiled,
-            Map<String, TargetTable> bySourceTable) {
-        io.tapstate.core.sql.JoinPlan plan = compiled.plan();
+    /** The legacy private mirror has one result per fact. Replica and draft models use
+     * the projected combination key and never add a hidden source column. */
+    private TargetTable joinTarget(CompiledJoin compiled, Map<String, TargetTable> bySourceTable, boolean replica) {
+        var plan = compiled.plan();
         String factTable = compiled.factTable();
-        List<String> key = publishedFactKey(compiled);
+        List<String> key = replica ? compiled.evidence().identities().stream()
+                .filter(candidate -> candidate.unavailable() == null)
+                .map(candidate -> candidate.outputNames().stream().map(List::getFirst).toList())
+                .findFirst().orElse(List.of()) : publishedFactKey(compiled);
         List<TargetField> fields = new ArrayList<>();
         for (String name : key) {
             fields.add(joinField(compiled, name, true, bySourceTable));
@@ -3707,19 +3730,29 @@ final class StoreBackedDagSource implements DagSource {
                         copyDeltaKey != null && scopedSources.containsKey(sourceVertices.get(key).stream()) ? copyDeltaKey : null),
                 step -> transformBinding(step, stepsById, sourceVertices, sourceKeyByTable, sourceKeysById, stepIds),
                 element -> {
-                    var writer = element.equals(plainCopy) ? copyWriter
-                            : sinkWriter(pipeline, element, targets, serveStreams, sourceIdByTable, freshFullLoad,
-                                    fence, targetPreparations, targetGuard, verified);
                     if (replicaSnapshot) {
                         String step = compiledJoins.keySet().iterator().next();
                         var join = compiledJoins.get(step);
-                        if (!(writer instanceof PdkSinkWriterFactory scoped) || !scoped.guardsWritesFor(fence)
-                                || !scoped.targets().keySet().equals(Set.of(step)))
-                            throw NativeJoinTargetApplications.refused(pipeline.id());
-                        var target = joinTargetBinding(pipeline, element, scoped.targets().get(step));
+                        var current = new ArrayList<JoinReplicaSink.Output>();
+                        var history = new ArrayList<PdkSinkWriterFactory>();
+                        for (var sync : ((ServeBlock.Inline) pipeline.serve()).sync()) {
+                            var destination = sinkWriter(pipeline, sync, targets, serveStreams, sourceIdByTable,
+                                    freshFullLoad, fence, targetPreparations, targetGuard, verified);
+                            if (!(destination instanceof PdkSinkWriterFactory scoped) || !scoped.guardsWritesFor(fence)
+                                    || !scoped.targets().keySet().equals(Set.of(step)))
+                                throw NativeJoinTargetApplications.refused(pipeline.id());
+                            if (writeMode(sync.writeMode()) == WriteMode.APPEND) history.add(scoped);
+                            else {
+                                var target = joinTargetBinding(pipeline, sync, scoped.targets().get(step));
+                                current.add(new JoinReplicaSink.Output(scoped, target.bindingFingerprint()));
+                            }
+                        }
                         return FencedSinkWriterFactory.heldTo(new JoinReplicaSink(step, join.plan(), join.factKeyColumns(),
-                                joinInputs, joinState, scoped, target.bindingFingerprint()), fence);
+                                joinInputs, joinState, List.copyOf(current), List.copyOf(history)), fence);
                     }
+                    var writer = element.equals(plainCopy) ? copyWriter
+                            : sinkWriter(pipeline, element, targets, serveStreams, sourceIdByTable, freshFullLoad,
+                                    fence, targetPreparations, targetGuard, verified);
                     return FencedSinkWriterFactory.heldTo(writer, fence);
                 },
                 ref -> upstreams(ref, sourceKeyByTable, sourceKeysById, sourceVertices, stepIds),
@@ -4857,6 +4890,7 @@ final class StoreBackedDagSource implements DagSource {
      */
     private CompiledJoin compileJoin(Step.Inline step, TransformBody.Join join,
             Map<String, SourceVertex> sourceTables, Set<String> stepIds) {
+        var inputs = new LinkedHashMap<String, NodeModelEvidence>();
         Map<String, List<String>> keyByTable = new LinkedHashMap<>();
         Map<String, String> tableByName = new LinkedHashMap<>();
         List<io.tapstate.core.sql.SourceTable> tables = new ArrayList<>();
@@ -4876,6 +4910,8 @@ final class StoreBackedDagSource implements DagSource {
                 List<String> key = ref instanceof FromRef.Literal && table != null ? table.primaryKey() : List.of();
                 List<io.tapstate.core.sql.SourceColumn> columns = table == null ? List.of() : table.fields().stream()
                         .map(field -> new io.tapstate.core.sql.SourceColumn(field.name(), field.type(), true)).toList();
+                if (table != null) inputs.put(alias, TargetModelResolver.capturedSourceOutput(
+                        draftEvidenceSource(alias, vertex, table), table).evidence());
                 keyByTable.put(tableName, key);
                 keyByTable.put(alias, key);
                 // Both spellings answer with the real table, because the plan calls a source whichever
@@ -4934,7 +4970,7 @@ final class StoreBackedDagSource implements DagSource {
             }
         }
         return new CompiledJoin(plan, key, Map.copyOf(dimensionRowKeyColumns),
-                Map.copyOf(tableByName), join, derivedFrom);
+                Map.copyOf(tableByName), join, derivedFrom, NodeModelEvidence.replicaJoin(plan, inputs));
     }
 
     /**
@@ -4994,7 +5030,14 @@ final class StoreBackedDagSource implements DagSource {
     record CompiledJoin(io.tapstate.core.sql.JoinPlan plan, List<String> factKeyColumns,
             Map<String, List<String>> dimensionRowKeyColumns,
             Map<String, String> tableByName, TransformBody.Join body,
-            List<io.tapstate.core.sql.SourceTable> tables) {
+            List<io.tapstate.core.sql.SourceTable> tables, NodeModelEvidence evidence) {
+
+        CompiledJoin(io.tapstate.core.sql.JoinPlan plan, List<String> factKeyColumns,
+                Map<String, List<String>> dimensionRowKeyColumns, Map<String, String> tableByName,
+                TransformBody.Join body, List<io.tapstate.core.sql.SourceTable> tables) {
+            this(plan, factKeyColumns, dimensionRowKeyColumns, tableByName, body, tables,
+                    NodeModelEvidence.replicaJoin(plan, Map.of()));
+        }
 
         /** What the author wrote, which is what a change of statement is fingerprinted from. */
         String sql() {
@@ -5475,10 +5518,17 @@ final class StoreBackedDagSource implements DagSource {
             Set<String> serveStreams, Map<String, String> sourceIdByTable, boolean freshFullLoad,ExecutionFence fence,
             TargetPreparations targetPreparations, Runnable targetGuard, VerifiedMatchPlan verified) {
         SourceResource sink = StoredArtifacts.requireSource(artifacts(), element.source());
+        var resolved = verified.bind(syncNodeId(element), TargetModelResolver.syncTargets(
+                targets, serveStreams, element, sourceIdByTable));
+        if (replicaSnapshot && writeMode(element.writeMode()) == WriteMode.APPEND) {
+            var history = new LinkedHashMap<String, TargetTable>();
+            resolved.forEach((stream, table) -> history.put(stream,
+                    new TargetTable(table.name(), TargetModelResolver.keyedFields(table, List.of()))));
+            resolved = history;
+        }
         var writer=sinkWriterBinder.bind(
                 sink.connector(), sink.config(), writeMode(element.writeMode()), ddl(element.ddl()),
-                verified.bind(syncNodeId(element), TargetModelResolver.syncTargets(
-                        targets, serveStreams, element, sourceIdByTable)),
+                resolved,
                 new PipelineNode(pipeline.id(), syncNodeId(element)),
                 onFullLoad(element.onFullLoad()), freshFullLoad);
         return sinkWriterBinder.scoped(writer,fence,targetPreparations,targetGuard);
@@ -6341,15 +6391,29 @@ final class StoreBackedDagSource implements DagSource {
         void accept(PipelineWriteTargets.WriteTarget coordinate, String stream, TargetTable model);
     }
 
+    static boolean signedJoin(PipelineResource pipeline) {
+        return pipeline.view() == null && pipeline.transforms() != null && pipeline.transforms().size() == 1
+                && pipeline.transforms().getFirst() instanceof Step.Inline step && step.body() instanceof TransformBody.Join
+                && pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null
+                && readModeOf(pipeline) == ReadMode.SNAPSHOT_AND_CDC
+                && serve.sync().stream().anyMatch(sync -> writeMode(sync.writeMode()) == WriteMode.UPSERT);
+    }
+
     private static void requireDirectJoin(PipelineResource pipeline, Map<String, CompiledJoin> joins, Set<String> landing) {
         if (pipeline.view() != null || joins.size() != 1 || pipeline.transforms().size() != 1
                 || !joins.keySet().equals(landing) || !(pipeline.serve() instanceof ServeBlock.Inline serve)
-                || serve.sync() == null || serve.sync().size() != 1
+                || serve.sync() == null || serve.sync().stream().noneMatch(s -> writeMode(s.writeMode()) == WriteMode.UPSERT)
+                || serve.sync().stream().anyMatch(s -> onFullLoad(s.onFullLoad()) == OnFullLoad.CLEAR)
                 || readModeOf(pipeline) != ReadMode.SNAPSHOT_AND_CDC)
             throw NativeJoinTargetApplications.refused(pipeline.id());
-        var sync = serve.sync().getFirst();
-        if (writeMode(sync.writeMode()) != WriteMode.UPSERT || onFullLoad(sync.onFullLoad()) == OnFullLoad.CLEAR)
-            throw NativeJoinTargetApplications.refused(pipeline.id());
+    }
+
+    // The single serial vertex owns the original input ACK. Its factory still binds and
+    // publishes every actual destination in the authored preparation roster.
+    private static ServeBlock.Inline joinOutput(ServeBlock.Inline serve) {
+        var leader = serve.sync().stream().filter(s -> writeMode(s.writeMode()) == WriteMode.UPSERT)
+                .findFirst().orElseThrow();
+        return new ServeBlock.Inline(serve.id(), serve.from(), List.of(leader), serve.query(), serve.push());
     }
 
     private Map<String, JoinReplicaPreparation.Input> replicaInputs(CompiledJoin join,
@@ -6375,20 +6439,25 @@ final class StoreBackedDagSource implements DagSource {
                 || join == null || !(join.body() instanceof TransformBody.Join)) throw NativeJoinTargetApplications.refused(id);
         var element = serve.sync().stream().filter(sync -> node.equals(syncNodeId(sync))).findFirst()
                 .orElseThrow(() -> NativeJoinTargetApplications.refused(id));
-        var sources = pipeline.sourceIds().stream().distinct().map(source -> StoredArtifacts.requireSource(snapshot, source)).toList();
-        var models = SourceModelSnapshot.capture(id, sources, port.startSchemas());
-        var dag = new StoreBackedDagSource(port, assembledSinkWriterBinder(), NestSettings.defaults(),
-                StoreReachability.assumingReachable(), SourcePlacement.anyMember(), snapshot, false,
-                () -> List.of(LOCAL_MEMBER), ParallelismBudget.DEFAULTS, unscopedModelRecords(port), models::model);
+        var dag = joinApplicationModels(port, snapshot, pipeline);
         var selected = new ArrayList<TargetTable>();
-        dag.writeTargets(pipeline, (coordinate, stream, table) -> {
+        dag.replicaWriteTargets(pipeline, (coordinate, stream, table) -> {
             if (node.equals(coordinate.element()) && step.equals(stream)) selected.add(table);
         });
         if (selected.size() != 1) throw NativeJoinTargetApplications.refused(id);
         return dag.joinTargetBinding(pipeline, element, selected.getFirst());
     }
 
-    private JoinReplicaPreparation.Target joinTargetBinding(PipelineResource pipeline, SyncElement element, TargetTable table) {
+    static StoreBackedDagSource joinApplicationModels(ThreeLayerStorePort port,
+            ReadOnlyArtifactSnapshot snapshot, PipelineResource pipeline) {
+        var sources = pipeline.sourceIds().stream().distinct().map(source -> StoredArtifacts.requireSource(snapshot, source)).toList();
+        var models = SourceModelSnapshot.capture(pipeline.id(), sources, port.startSchemas());
+        return new StoreBackedDagSource(port, assembledSinkWriterBinder(), NestSettings.defaults(),
+                StoreReachability.assumingReachable(), SourcePlacement.anyMember(), snapshot, false,
+                () -> List.of(LOCAL_MEMBER), ParallelismBudget.DEFAULTS, unscopedModelRecords(port), models::model);
+    }
+
+    JoinReplicaPreparation.Target joinTargetBinding(PipelineResource pipeline, SyncElement element, TargetTable table) {
         String node = syncNodeId(element);
         var source = StoredArtifacts.requireSource(artifacts(), element.source());
         var config = new io.tapstate.spi.sink.SinkConfig(source.connector(), source.config(), writeMode(element.writeMode()),
@@ -6396,7 +6465,17 @@ final class StoreBackedDagSource implements DagSource {
         if (config.writeMode() != WriteMode.UPSERT) throw NativeJoinTargetApplications.refused(pipeline.id());
         var fingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(CanonicalHash.of(pipeline), node,
                 CanonicalHash.of(source), io.tapstate.adapters.pdk.PdkSinkPreparations.modelHash(table))));
+        if (table.matchFields() != null) {
+            if (table.matchOriginHash() == null) throw NativeJoinTargetApplications.refused(pipeline.id());
+            fingerprint = CanonicalHash.ofText(JsonWriter.write(List.of(fingerprint, table.matchOriginHash(), table.writeKey())));
+        }
         return new JoinReplicaPreparation.Target(config, table, fingerprint);
+    }
+
+    void replicaWriteTargets(PipelineResource definition, TargetModelConsumer models) {
+        var pipeline = PipelineInlining.inline(definition, artifacts());
+        requireDiscovered(pipeline);
+        collectSyncWriteTargets(definition, pipeline, (ServeBlock.Inline) pipeline.serve(), models, new ArrayList<>(), true);
     }
 
     List<PipelineWriteTargets.WriteTarget> writeTargets(PipelineResource definition, TargetModelConsumer models) {
@@ -6404,7 +6483,7 @@ final class StoreBackedDagSource implements DagSource {
         requireDiscovered(pipeline);
         List<PipelineWriteTargets.WriteTarget> written = new ArrayList<>();
         if (pipeline.serve() instanceof ServeBlock.Inline serve && serve.sync() != null && !serve.sync().isEmpty()) {
-            collectSyncWriteTargets(definition, pipeline, serve, models, written);
+            collectSyncWriteTargets(definition, pipeline, serve, models, written, false);
         }
         if (pipeline.view() instanceof ViewBlock.Inline view) {
             ViewTargetResolver.ViewTarget target = ViewTargetResolver.resolve(view, viewStoreId());
@@ -6418,26 +6497,24 @@ final class StoreBackedDagSource implements DagSource {
     }
 
     private void collectSyncWriteTargets(PipelineResource definition, PipelineResource pipeline,
-            ServeBlock.Inline serve, TargetModelConsumer models, List<PipelineWriteTargets.WriteTarget> written) {
+            ServeBlock.Inline serve, TargetModelConsumer models, List<PipelineWriteTargets.WriteTarget> written, boolean replica) {
         Map<String, SourceVertex> vertices = sourceVertices(pipeline);
         Map<String, String> sourceIdByTable = sourceIdByTable(pipeline, vertices);
         Map<String, TargetTable> bySourceTable = sourceTargets(vertices);
-        Map<String, TargetTable> assembled = assembledTargets(
-                pipeline, bySourceTable, vertices, compiledJoins(pipeline, sourceTablesByName(vertices)));
-        Map<String, TargetTable> verified = Map.of();
-        if (serve.sync().stream().anyMatch(SyncElement::hasMatchFields)) {
-            verified = validateMatchFields(pipeline, artifacts(), DraftModelInputs.forStart(artifacts(), modelInputs),
-                    List.of()).streams();
-        }
+        var joins = compiledJoins(pipeline, sourceTablesByName(vertices));
+        Map<String, TargetTable> assembled = assembledTargets(pipeline, bySourceTable, vertices, joins, null, replica);
+        var verified = serve.sync().stream().anyMatch(SyncElement::hasMatchFields)
+                ? validateMatchFields(pipeline, artifacts(), DraftModelInputs.forStart(artifacts(), modelInputs), List.of())
+                : VerifiedMatchPlan.EMPTY;
         TerminalTargets terminal = terminalTargets(pipeline.id(), pipeline, serve.from(), bySourceTable,
-                assembled, vertices, this::discoveredColumns, verified);
+                assembled, vertices, this::discoveredColumns, verified.streams());
         String definedIn = definition.serve() instanceof ServeBlock.Use use ? use.use() : null;
         for (SyncElement element : serve.sync()) {
             io.tapstate.core.model.OnFullLoad policy = element.onFullLoad() == null
                     ? io.tapstate.core.model.OnFullLoad.APPEND : element.onFullLoad();
             Set<String> tables = new LinkedHashSet<>();
-            for (var entry : TargetModelResolver.syncTargets(
-                    terminal.targets(), terminal.landing(), element, sourceIdByTable).entrySet()) {
+            for (var entry : verified.bind(syncNodeId(element), TargetModelResolver.syncTargets(
+                    terminal.targets(), terminal.landing(), element, sourceIdByTable)).entrySet()) {
                 TargetTable table = entry.getValue();
                 var coordinate = new PipelineWriteTargets.WriteTarget(syncNodeId(element),
                         PipelineWriteTargets.WriteTarget.Kind.SYNC, element.source(), table.name(),

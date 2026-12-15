@@ -31,6 +31,11 @@ final class MongoCachePipelineAccess {
     private static final String CLAIM_SCOPE_UNREADABLE = "pipeline-claim-scope";
     private static final TransactionOptions TRANSACTION = TransactionOptions.builder()
             .readConcern(ReadConcern.SNAPSHOT).writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
+    boolean sameWriter(MongoCachePipelineAccess peer) {
+        return client == peer.client && database.getName().equals(peer.database.getName())
+                && original != null && original.equals(peer.original);
+    }
+
     final MongoDatabase database;
     final PipelineIntentScope scope;
     private final MongoClient client;

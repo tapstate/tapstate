@@ -280,10 +280,15 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         verifySignedSnapshot(keyed, Restart.REINSERTED);
     }
 
-    private enum Restart { NONE, DELETED, REINSERTED }
+    @Test void aManualJoinKeyAndAnAppendHistoryShareOneConfirmedChange() throws Exception {
+        verifySignedSnapshot(true, Restart.MIXED);
+    }
+
+    private enum Restart { NONE, DELETED, REINSERTED, MIXED }
 
     private static void verifySignedSnapshot(boolean keyed, Restart restart) throws Exception {
-        boolean interrupt = restart != Restart.NONE;
+        boolean mixed = restart == Restart.MIXED;
+        boolean interrupt = restart == Restart.DELETED || restart == Restart.REINSERTED;
         long originalRows = keyed ? 1 : 2;
         var mysql = SharedMySql.settings("join_" + restart.name().toLowerCase(java.util.Locale.ROOT)
                 + (keyed ? "_keyed" : "_counted"));
@@ -303,6 +308,10 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
              var reader = MongoClients.create(storage.cacheUri())) {
             var db = client.getDatabase(out);
             db.createCollection("orders");
+            if (mixed) {
+                db.createCollection("copy_orders");
+                db.createCollection("history_orders");
+            }
             var orders = db.getCollection("orders");
             var cache = reader.getDatabase(storage.cacheDatabase());
             var trust = "--tapstate.join.target-public-key=" + base64.encodeToString(keys.getPublic().getEncoded());
@@ -313,6 +322,11 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                 control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
                 execute(mysql, "ALTER TABLE customers ADD COLUMN match_id INT");
                 execute(mysql, "UPDATE customers SET match_id = IF(id = 3, 1, id)");
+                if (mixed) {
+                    execute(mysql, "ALTER TABLE orders ADD COLUMN detail INT");
+                    control.apply(Map.of("shop_db.tap.yml", sourceYaml(mysql), "join_output.tap.yml", targetYaml(uri, out)));
+                    control.discoverSchema("shop_db", "mysql", mysql);
+                }
                 control.apply(Map.of("shop_db.tap.yml", sourceYaml(mysql),
                         "join_output.tap.yml", targetYaml(uri, out),
                         "pipeline.tap.yml", """
@@ -331,10 +345,16 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                                       FROM o JOIN c ON o.customer_id = c.%s
                                 serve:
                                   from: widen
-                                  sync: [{ id: out, source: join_output }]
-                                """.formatted(keyed ? "o.id AS order_id, " : "", keyed ? "id" : "match_id")));
-                control.discoverSchema("shop_db", "mysql", mysql);
+                                  sync: %s
+                                """.formatted(keyed ? "o.id AS order_id, " : "", keyed ? "id" : "match_id",
+                                        mixed ? "[{ id: history, source: join_output, write_mode: append, rename: { prefix: history_ } }, "
+                                                + "{ id: out, source: join_output }, "
+                                                + "{ id: duplicate, source: join_output, rename: { prefix: copy_ }, "
+                                                + "match_fields: [order_id], match_fields_by_table: { copy_orders: [customer_name] } }]"
+                                                : "[{ id: out, source: join_output }]")));
+                if (!mixed) control.discoverSchema("shop_db", "mysql", mysql);
                 signTarget(control, keys, out);
+                if (mixed) signTarget(control, keys, out, "duplicate", "copy_orders", false);
                 // Shut down the setup server only after the independent shared origin has
                 // established its first checkpoint. The Join itself still starts cold.
                 var capture = (String) control.srsDetails("shop_db", "").get("capture");
@@ -392,6 +412,22 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                                     + " observed=" + control.state("replica_load") + " failure=" + control.failureCode("replica_load"));
                     assertThat(orders.countDocuments(new Document("qty", 2))).isEqualTo(originalRows);
                     signTarget(control, keys, out);
+                }
+                if (mixed) {
+                    var copy = db.getCollection("copy_orders");
+                    var legacy = copy.createIndex(new Document("order_id", 1),
+                            new com.mongodb.client.model.IndexOptions().unique(true));
+                    var report = joinChecks(control);
+                    assertThat(report.get("outcome")).isEqualTo("BLOCKED");
+                    assertThat(report.get("findings").toString()).contains("TS0060003", "migrate", "copy_orders");
+                    assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(cache).countDocuments()).isZero();
+                    assertThat(orders.countDocuments()).isZero();
+                    copy.dropIndex(legacy);
+                    copy.insertOne(new Document("order_id", 999).append("customer_name", "legacy"));
+                    var stale = joinChecks(control);
+                    assertThat(stale.get("outcome")).isEqualTo("BLOCKED");
+                    assertThat(stale.get("findings").toString()).contains("existing Join rows");
+                    assertThat(copy.deleteOne(new Document("order_id", 999)).getDeletedCount()).isOne();
                 }
                 control.lifecycle("replica_load", LifecycleVerb.START);
                 Await.until("both input bounds and the complete Join receipt", Duration.ofSeconds(75), () -> {
@@ -460,7 +496,27 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                     assertThat(orders.countDocuments(new Document("qty", 5).append("customer_name", "bea"))).isOne();
                     assertThat(orders.countDocuments()).isEqualTo(2);
                 }
-                if (restart != Restart.REINSERTED || keyed) return;
+                if (mixed) {
+                    var copy = db.getCollection("copy_orders");
+                    assertThat(copy.countDocuments()).isEqualTo(2);
+                    assertThat(copy.countDocuments(new Document("customer_name", "bo"))).isZero();
+                    assertThat(copy.countDocuments(new Document("customer_name", "bea"))).isOne();
+                    var history = db.getCollection("history_orders");
+                    assertThat(history.countDocuments(new Document("customer_name", "bo"))).isOne();
+                    assertThat(history.countDocuments(new Document("customer_name", "bea"))).isOne();
+                    var completed = new Document("settledThrough", new Document("$elemMatch",
+                            new Document("stream", "customers").append("sequence", 1L)));
+                    assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(cache).countDocuments(completed)).isEqualTo(2);
+                    var roster = SystemCollections.CACHE_SINK_PREPARATIONS.on(cache);
+                    assertThat(roster.countDocuments()).isEqualTo(3);
+                    execute(mysql, "UPDATE orders SET detail=1 WHERE id=11");
+                    awaitJoinAck(control, cache, "orders", 0);
+                    assertThat(orders.countDocuments()).isEqualTo(2);
+                    assertThat(copy.countDocuments()).isEqualTo(2);
+                    assertThat(history.countDocuments(new Document("customer_name", "bea")))
+                            .as("a fact update remains an event even when its projection is identical").isEqualTo(2);
+                }
+                if (!mixed && (restart != Restart.REINSERTED || keyed)) return;
                 control.stop("replica_load", false);
                 Await.until("a retained stop after the replacement was confirmed", () ->
                         "STOPPED".equals(SystemCollections.CACHE_PIPELINE_STATE.on(cache)
@@ -468,12 +524,66 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                         () -> "state=" + control.state("replica_load"));
                 // Hand over while the stopped owner can still prove its original scope.
                 signTarget(control, keys, out);
+                if (mixed) signTarget(control, keys, out, "duplicate", "copy_orders", false);
             }
             long previousScan = SystemCollections.CACHE_JOIN_PROGRESS.on(cache).find().first().getLong("scan");
             try (var resumed = startSignedProcess(storage, trust)) {
                 var control = new ControlPlane(resumed.baseUrl());
                 storage.loginAndAwaitBusiness(control);
                 control.lifecycle("replica_load", LifecycleVerb.START);
+                if (mixed) {
+                    execute(mysql, "UPDATE customers SET name='carol' WHERE id=2");
+                    awaitJoinAck(control, cache, "customers", 2);
+                    var copy = db.getCollection("copy_orders");
+                    assertThat(copy.countDocuments()).isEqualTo(2);
+                    assertThat(copy.countDocuments(new Document("customer_name", "bea"))).isZero();
+                    assertThat(copy.countDocuments(new Document("customer_name", "carol"))).isOne();
+                    assertThat(db.getCollection("history_orders").countDocuments(new Document("customer_name", "bea"))).isEqualTo(2);
+                    assertThat(orders.countDocuments(new Document("customer_name", "carol"))).isOne();
+                    var positions = SystemCollections.CACHE_JOIN_PROGRESS.on(cache);
+                    assertThat(positions.countDocuments(new Document("scan", previousScan))).isEqualTo(2);
+                    control.stop("replica_load", false);
+                    Await.until("the recovered writer to stop before retirement", () ->
+                            "STOPPED".equals(SystemCollections.CACHE_PIPELINE_STATE.on(cache)
+                                    .find(new Document("_id", "replica_load")).first().getString("stateJson")),
+                            () -> "state=" + control.state("replica_load"));
+                    var old = NativePipelineScopes.current(storage, "replica_load");
+                    signTarget(control, keys, out, "out", "orders", true);
+                    var blocked = control.sourceResponse("POST", "/api/pipelines/replica_load:stop",
+                            Map.of("purgeState", true), null);
+                    assertThat(blocked.statusCode()).as(blocked.body()).isEqualTo(409);
+                    assertThat(blocked.body()).contains("TS0480071");
+                    assertThat(NativePipelineScopes.current(storage, "replica_load")).isEqualTo(old);
+                    assertThat(positions.countDocuments(new Document("scan", previousScan))).isEqualTo(2);
+                    signTarget(control, keys, out, "duplicate", "copy_orders", true);
+                    control.stop("replica_load", true);
+                    var successor = NativePipelineScopes.awaitCleared(control, storage, old, Duration.ofSeconds(90));
+                    assertThat(SystemCollections.CACHE_JOIN_TARGET_OWNERS.on(cache).countDocuments()).isZero();
+                    assertThat(copy.countDocuments()).isEqualTo(2);
+                    assertThat(orders.countDocuments()).isEqualTo(2);
+                    // The administrator prepares both tables. Clearing private state alone left them intact.
+                    orders.deleteMany(new Document());
+                    copy.deleteMany(new Document());
+                    long retainedHistory = db.getCollection("history_orders").countDocuments();
+                    signTarget(control, keys, out);
+                    signTarget(control, keys, out, "duplicate", "copy_orders", false);
+                    control.startAnswering("replica_load", "target-not-empty", "keep");
+                    var rebuilt = new Document("_id.scope", NativePipelineScopes.document(successor))
+                            .append("complete", true).append("scan", 1L);
+                    Await.until("one fresh load into both prepared tables", Duration.ofSeconds(90), () -> {
+                        if (control.failureCode("replica_load").isPresent())
+                            throw new AssertionError("Rebuild failed " + control.failureCode("replica_load"));
+                        return positions.countDocuments(rebuilt) == 2 && orders.countDocuments() == 2 && copy.countDocuments() == 2;
+                    }, () -> "state=" + control.state("replica_load") + " completed=" + positions.countDocuments(rebuilt));
+                    assertThat(copy.countDocuments(new Document("customer_name", "carol"))).isOne();
+                    assertThat(db.getCollection("history_orders").countDocuments()).isEqualTo(retainedHistory + 2);
+                    execute(mysql, "UPDATE customers SET name='dana' WHERE id=2");
+                    awaitJoinAck(control, cache, "customers", 3);
+                    assertThat(copy.countDocuments(new Document("customer_name", "carol"))).isZero();
+                    assertThat(copy.countDocuments(new Document("customer_name", "dana"))).isOne();
+                    assertThat(orders.countDocuments(new Document("customer_name", "dana"))).isOne();
+                    return;
+                }
                 execute(mysql, "UPDATE orders SET qty=92 WHERE id=10");
                 awaitJoinAck(control, cache, "orders", 2);
                 assertThat(orders.countDocuments()).isEqualTo(26);
@@ -485,6 +595,17 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         }
     }
 
+    private static Map<String, Object> joinChecks(ControlPlane control) {
+        // Cold connector initialization can outlast the check budget. Only a transient
+        // timeout may be retried, and it must keep the pipeline blocked throughout.
+        return Await.answered("a completed Join catalog check", Duration.ofSeconds(20), () -> {
+            var report = control.startChecks("replica_load");
+            if (!report.get("findings").toString().contains("did not answer during")) return java.util.Optional.of(report);
+            assertThat(report.get("outcome")).isEqualTo("BLOCKED");
+            return java.util.Optional.empty();
+        });
+    }
+
     private static void awaitJoinAck(ControlPlane control, MongoDatabase cache, String table, long sequence) {
         var consumer = io.tapstate.spi.store.SrsConsumerId.of("replica_load", "shop_db").value();
         var offsets = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(cache);
@@ -492,11 +613,11 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(cache);
         Await.until("Join settlement and original " + table + " ACK through " + sequence, Duration.ofSeconds(90), () -> {
             var cursor = offsets.find(filter).first();
-            var head = progress.find().first();
+            var head = progress.find().sort(new Document("_id.scope.stateGeneration", -1)).first();
             if (control.state("replica_load").filter(io.tapstate.core.lifecycle.PipelineState.FAILED::equals).isPresent())
                 throw new AssertionError("CDC failed " + control.failureCode("replica_load")
                         + " interrupted=" + head.get("event") + " through=" + head.get("settledThrough"));
-            if (cursor == null || head.containsKey("event") || head.containsKey("pending") || head.containsKey("fact"))
+            if (cursor == null || head == null || head.containsKey("event") || head.containsKey("pending") || head.containsKey("fact"))
                 return false;
             return cursor.getList("ringDoneThrough", Document.class).stream().anyMatch(row ->
                     table.equals(row.getString("table")) && row.getLong("sequence") >= sequence)
@@ -513,12 +634,18 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
     }
 
     private static void signTarget(ControlPlane control, java.security.KeyPair keys, String out) throws Exception {
+        signTarget(control, keys, out, "out", "orders", false);
+    }
+
+    private static void signTarget(ControlPlane control, java.security.KeyPair keys, String out, String node,
+            String table, boolean retire) throws Exception {
         var base64 = java.util.Base64.getEncoder();
         var endpoint = "/api/pipelines/replica_load:";
         var request = new LinkedHashMap<String, Object>();
         request.put("step", "widen");
-        request.put("node", "out");
-        request.put("destination", out + "/orders");
+        request.put("node", node);
+        if (retire) request.put("retire", true);
+        request.put("destination", out + "/" + table);
         request.put("principal", "fixture-writer");
         request.put("allocation", out);
         request.put("expiresAt", java.time.Instant.now().plusSeconds(300).getEpochSecond());

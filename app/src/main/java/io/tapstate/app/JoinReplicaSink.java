@@ -21,7 +21,23 @@ import java.util.concurrent.CompletionStage;
 /** A direct current-result writer. Only original stream coordinates travel with the job. */
 record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
         Map<String, JoinReplicaPreparation.Input> inputs, JoinStoresBinding stores,
-        PdkSinkWriterFactory sink, String fingerprint) implements SupplierEx<SinkWriter> {
+        List<Output> current, List<PdkSinkWriterFactory> history) implements SupplierEx<SinkWriter>,
+        io.tapstate.runtime.engine.PreparesTargets {
+    record Output(PdkSinkWriterFactory sink, String fingerprint) implements java.io.Serializable {
+        JoinReplicaPreparation.Target target(String step) {
+            return new JoinReplicaPreparation.Target(sink.config(), sink.targets().get(step), fingerprint);
+        }
+    }
+
+    JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys, Map<String, JoinReplicaPreparation.Input> inputs,
+            JoinStoresBinding stores, PdkSinkWriterFactory sink, String fingerprint) {
+        this(step, plan, factKeys, inputs, stores, List.of(new Output(sink, fingerprint)), List.of());
+    }
+
+    @Override public void prepareTargets(HazelcastInstance coordinator) {
+        for (var append : history) append.prepareTargets(coordinator);
+    }
+
     static final String STORE = "tapstate.join.snapshot";
 
     interface Admission {
@@ -39,7 +55,7 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
             if (!run.originalClaim().equals(authorization.require(fence))) throw ThreeLayerStorePort.refused();
         };
         guard.run();
-        var target = new JoinReplicaPreparation.Target(sink.config(), sink.targets().get(step), fingerprint);
+        var target = current.getFirst().target(step);
         return new Writer(member, admission, target, guard);
     }
 
@@ -63,8 +79,7 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
             this.guard = guard;
         }
 
-        private void open() {
-            if (load != null) return;
+        private JoinReplicaPreparation.Authorized await(JoinReplicaPreparation.Target target) {
             guard.run();
             var ready = admission.prepare(step, plan, inputs, target, guard);
             while (ready.isEmpty()) {
@@ -73,15 +88,40 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
                 guard.run();
                 ready = admission.prepare(step, plan, inputs, target, guard);
             }
-            var authorized = ready.orElseThrow();
+            return ready.orElseThrow();
+        }
+
+        private void open() {
+            if (load != null) return;
+            var authorized = await(target);
             var prepared = authorized.prepared();
             var proof = authorized.proof();
             var state = stores.bind(member, prepared.pipeline(), step);
-            var candidate = prepared.openHandle(target, sink.joinPort(member),
+            var candidate = prepared.openHandle(target, current.getFirst().sink().joinPort(member),
                     java.util.concurrent.ForkJoinPool.commonPool(), state);
+            var peers = new java.util.ArrayList<JoinReplicaFullLoad>();
+            boolean coordinated = false;
             try {
+                var others = new java.util.ArrayList<JoinReplicaPreparation.Authorized>();
+                for (var output : current.subList(1, current.size())) {
+                    var next = await(output.target(step));
+                    if (!next.prepared().anchors().equals(prepared.anchors()))
+                        throw NativeJoinTargetApplications.refused(prepared.pipeline());
+                    others.add(next);
+                    peers.add(next.prepared().openHandle(next.target(), output.sink().joinPort(member),
+                            java.util.concurrent.ForkJoinPool.commonPool(), state));
+                }
                 guard.run();
                 var checkpoint = prepared.results().admit(proof.challenge(), proof.receipt(), target.contract(), prepared.anchors());
+                for (var next : others) {
+                    var submitted = next.proof();
+                    var other = next.prepared().results().admit(submitted.challenge(), submitted.receipt(),
+                            next.target().contract(), next.prepared().anchors());
+                    if (!checkpoint.equals(other)) throw NativeJoinTargetApplications.refused(prepared.pipeline());
+                }
+                candidate.coordinate(step, fact.stream(), peers);
+                coordinated = true;
+                for (var append : history) candidate.append(append.getEx());
                 complete = checkpoint.complete();
                 changes = new JoinReplicaChanges(prepared, candidate, state, plan.factSource().name(),
                         factKeys, this::identity, guard);
@@ -92,6 +132,7 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
                 interrupted.ifPresent(changes::accept);
                 load = candidate;
             } catch (RuntimeException | Error failed) {
+                if (!coordinated) peers.forEach(JoinReplicaFullLoad::close);
                 candidate.close();
                 throw failed;
             }

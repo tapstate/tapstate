@@ -37,6 +37,34 @@ public final class PdkJoinWriter implements AutoCloseable {
                 || hooks.getQueryByAdvanceFilterFunction() == null) throw refused("incomplete transactional lookup");
     }
 
+    void checkTarget(io.tapstate.spi.sink.TargetTable target, boolean firstUse, MongoCatalogFallback fallback)
+            throws Throwable {
+        PdkSinkKeyConstraints.validateMatchFieldNames(connector.connectorId(), target);
+        var catalog = PdkSinkKeyConstraints.joinConstraints(connector, target, fallback);
+        if (!compatible(catalog, keys)) {
+            throw refused("incompatible Join constraints, migrate the table or select a compatible target");
+        }
+        if (!firstUse) return;
+        connector.requireActive();
+        var filter = TapAdvanceFilter.create().match(DataMap.create()).limit(1).batchSize(1);
+        connector.functions().getQueryByAdvanceFilterFunction().query(connector.context(), filter, table, result -> {
+            if (result.getError() != null) throw refused("cannot confirm empty Join target");
+            if (!result.getResults().isEmpty())
+                throw refused("existing Join rows, migrate the table or select an empty compatible target");
+        });
+        connector.requireActive();
+        if (!connector.isAlive()) throw refused("target lookup interrupted");
+    }
+
+    static boolean compatible(io.tapstate.spi.sink.TargetKeyConstraints catalog, List<String> key) {
+        if (!catalog.provesTableWideUniqueness() || !catalog.exactScalarEquality()) return false;
+        for (var unique : catalog.uniqueKeys()) {
+            if (catalog.generatedDocumentIdentity() && unique.equals(List.of("_id"))) continue;
+            if (key.isEmpty() || !unique.containsAll(key)) return false;
+        }
+        return true;
+    }
+
     public interface Peers {
         void record(Map<String, Object> peer, boolean verify);
         default void validate() {}

@@ -997,8 +997,11 @@ class ControlPlaneConfiguration {
                 && pipelineWriteTargets instanceof StoreBackedPipelineWriteTargets targets
                 ? new StartPlanner((pipeline, scope) -> targets.capture(nativeStore, chains, pipeline, scope))
                 : new StartPlanner(pipelineChains, meta, pipelineWriteTargets);
-        StartCheckEvaluator evaluator = new StartCheckEvaluator(StartChecks.registered(
-                new StoreBackedTargetIdentities(storePort, connectorProvisioner)),
+        var checks = new java.util.ArrayList<>(StartChecks.registered(
+                new StoreBackedTargetIdentities(storePort, connectorProvisioner)));
+        if (storePort instanceof ThreeLayerStorePort nativeStore && nativeStore.signedJoins())
+            checks.add(new JoinTargetCheck(nativeStore, connectorProvisioner));
+        StartCheckEvaluator evaluator = new StartCheckEvaluator(checks,
                 planner,
                 new DataBrowserTargetProbe(dataBrowserService),
                 (code, params) -> catalog.render(code, params).message(),

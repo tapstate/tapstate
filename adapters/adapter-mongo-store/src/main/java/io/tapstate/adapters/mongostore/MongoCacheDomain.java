@@ -423,6 +423,36 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         return new MongoJoinResultStore(access, step, destination, authority);
     }
 
+    private java.util.function.Function<String, java.security.PublicKey> joinTrust;
+
+    public void joinTrust(java.util.function.Function<String, java.security.PublicKey> verificationKey) {
+        this.joinTrust = Objects.requireNonNull(verificationKey);
+    }
+
+    public void requireJoinRetirement(PipelineIntentScope scope, Runnable active) {
+        pipelineAccess(scope, null, active).metadataTransaction(SystemCollections.CACHE_JOIN_TARGET_OWNERS, false,
+                session -> {
+                    MongoJoinResultStore.retirement(session, database, scope, joinTrust, false);
+                    return null;
+                });
+    }
+
+    /** Read-only planning can precede the first claim. The writer rechecks under its own claim. */
+    public boolean checkJoinAllocation(PipelineIntentScope scope, String step, String contract, Runnable active) {
+        var access = pipelineAccess(scope, null, active);
+        return access.transaction(session -> MongoJoinResultStore.submission(access, step, contract,
+                joinTrust.apply(scope.pipelineId()), session).challenge().previous() == null);
+    }
+
+    public void publishJoinReplacement(PipelineIntentScope scope, WorkloadClaimFence claim, Runnable active,
+            String step, Map<String, String> contracts, Set<String> append, List<SinkPreparationStore.Input> targets,
+            List<SinkPreparationStore.Prepared> models, List<SinkPreparationStore.MatchLayout> layout) {
+        var access = pipelineAccess(scope, Objects.requireNonNull(claim), active);
+        var proof = new MongoSinkPreparationStore.JoinReplacement(step, Map.copyOf(contracts), Set.copyOf(append),
+                joinTrust.apply(scope.pipelineId()));
+        new MongoSinkPreparationStore(access).publish(targets, models, layout, proof);
+    }
+
     public boolean hasJoinTarget(PipelineIntentScope scope, Runnable active) {
         var access = pipelineAccess(scope, null, active);
         return access.metadataTransaction(SystemCollections.CACHE_JOIN_TARGET_OWNERS, false, session ->
@@ -919,7 +949,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     }
 
     public io.tapstate.spi.store.PipelineCacheRetirements pipelineRetirements(CacheBusinessScope expected,Runnable requireActive) {
-        Objects.requireNonNull(requireActive);return new MongoCachePipelineRetirements(client,database,expected,() -> {businessActive();requireActive.run();});
+        Objects.requireNonNull(requireActive);return new MongoCachePipelineRetirements(client,database,expected,() -> {businessActive();requireActive.run();}, joinTrust);
     }
 
     @Override
@@ -938,7 +968,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
 
     public io.tapstate.spi.store.PipelineCacheRebuilds pipelineRebuilds(CacheBusinessScope expected, Runnable requireActive) {
         Objects.requireNonNull(requireActive, "requireActive");
-        return new MongoCachePipelineRebuilds(client, database, expected, () -> { businessActive(); requireActive.run(); }, rateRetention, operatorDatabases);
+        return new MongoCachePipelineRebuilds(client, database, expected, () -> { businessActive(); requireActive.run(); }, rateRetention, operatorDatabases, joinTrust);
     }
 
     @Override public io.tapstate.spi.store.SinkPreparationStore sinkPreparations(io.tapstate.spi.store.PipelineIntentScope scope,

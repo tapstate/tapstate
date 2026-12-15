@@ -11,12 +11,14 @@ public final class JoinTargetReceipt {
     private JoinTargetReceipt() {}
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 3 || !"--exclusive-and-drained".equals(args[2])) {
+        if (args.length != 3) {
             throw new IllegalArgumentException(
-                    "Usage: java JoinTargetReceipt.java request.json signing-key.pk8 --exclusive-and-drained");
+                    "Usage: java JoinTargetReceipt.java request.json signing-key.pk8 --exclusive-and-drained|--retire-and-drained");
         }
         var request = Files.readString(Path.of(args[0]), StandardCharsets.UTF_8).strip();
-        if (!request.startsWith("[\"join-exclusive-drained-v1\",") || !request.endsWith("]")
+        boolean allocation = request.startsWith("[\"join-exclusive-drained-v1\",") && "--exclusive-and-drained".equals(args[2]);
+        boolean retirement = request.startsWith("[\"join-retire-drained-v1\",") && "--retire-and-drained".equals(args[2]);
+        if (!(allocation || retirement) || !request.endsWith("]")
                 || request.chars().anyMatch(Character::isISOControl)) {
             throw new IllegalArgumentException("Invalid Join allocation request");
         }
