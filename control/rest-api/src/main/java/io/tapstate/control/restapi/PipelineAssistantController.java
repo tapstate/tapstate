@@ -391,7 +391,7 @@ class PipelineAssistantController {
             AssistantWizardJson.validateViewShape(candidate);
             Map<String, Object> wire = AssistantWizardJson.wire(candidate, wizard(base));
             enforceScope(base, wire, scopeContext);
-            return AssistantWizardJson.view(wire);
+            return AssistantWizardJson.candidateView(wire);
         } catch (IllegalArgumentException invalid) {
             throw malformed("workingWizard has an invalid shape");
         } catch (TapstateException invalid) {

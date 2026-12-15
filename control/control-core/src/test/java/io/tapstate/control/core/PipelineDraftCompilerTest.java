@@ -1770,6 +1770,79 @@ class PipelineDraftCompilerTest {
                 });
     }
 
+    @Test
+    void nestedRelationAndUnionDiagnosticsPreserveExactIndexedBuilderPaths() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Root userRoot = new PipelineDraft.Root("root", "mysql", "user",
+                List.of("Host", "User"), List.of());
+        PipelineDraft.Related dbRel = new PipelineDraft.Related("rel-db", "root", "mysql", "db",
+                new PipelineDraft.Relation(
+                        List.of(new PipelineDraft.FieldPair("Host", "Host")),
+                        PipelineDraft.Shape.ARRAY, "databases", List.of("Host", "Db"), List.of()),
+                List.of());
+        PipelineDraft.Relation childRelation = new PipelineDraft.Relation(
+                List.of(new PipelineDraft.FieldPair("Host", "Host")),
+                PipelineDraft.Shape.ARRAY, "tables_priv", List.of("Host", "Table_name"), List.of());
+        PipelineDraft.Output output = new PipelineDraft.Output("atlas",
+                Map.of("sourceId", "atlas-store", "table", "user_permissions", "writeMode", "upsert"));
+
+        PipelineDraft.Transform validFilter = new PipelineDraft.Transform("f0", "filter", Map.of("expr", "after.Host != ''"));
+        PipelineDraft.Transform blankFilter = new PipelineDraft.Transform("f1", "filter", Map.of("expr", "   "));
+        PipelineDraft.Related childWithBlankFilter = new PipelineDraft.Related(
+                "rel-tp", "rel-db", "mysql", "tables_priv", childRelation, List.of(validFilter, blankFilter));
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, childWithBlankFilter), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("relations[0].children[0].transforms[1].config.filter.expr");
+                    assertThat(failure.reasonId()).isEqualTo("missing-filter-expr");
+                });
+
+        PipelineDraft.Related childMissingSource = new PipelineDraft.Related(
+                "rel-tp", "rel-db", "", "tables_priv", childRelation, List.of());
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, childMissingSource), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("relations[0].children[0].source");
+                    assertThat(failure.reasonId()).isEqualTo("missing-relation-source");
+                });
+
+        PipelineDraft.Related childMissingTable = new PipelineDraft.Related(
+                "rel-tp", "rel-db", "mysql", "", childRelation, List.of());
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, childMissingTable), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("relations[0].children[0].table");
+                    assertThat(failure.reasonId()).isEqualTo("missing-relation-table");
+                });
+
+        PipelineDraft.Transform duplicateUnion = new PipelineDraft.Transform(
+                "u1", "union", Map.of("from", List.of("mysql.extra", "mysql.extra")));
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(), List.of(validFilter, duplicateUnion), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("transforms[1].config.union.from");
+                    assertThat(failure.reasonId()).isEqualTo("union-duplicate-input");
+                });
+
+        PipelineDraft.Root rootWithUnion = new PipelineDraft.Root(
+                "root", "mysql", "user", List.of("Host", "User"), List.of(validFilter, duplicateUnion));
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, rootWithUnion, List.of(), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("root.transforms[1].config.union.from");
+                    assertThat(failure.reasonId()).isEqualTo("union-duplicate-input");
+                });
+
+        PipelineDraft.Related childWithUnion = new PipelineDraft.Related(
+                "rel-tp", "rel-db", "mysql", "tables_priv", childRelation, List.of(validFilter, duplicateUnion));
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, childWithUnion), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("relations[0].children[0].transforms[1].config.union.from");
+                    assertThat(failure.reasonId()).isEqualTo("union-duplicate-input");
+                });
+    }
+
     private static PipelineDraft.Related withPreTransforms(PipelineDraft.Related related,
             List<PipelineDraft.Transform> transforms) {
         return new PipelineDraft.Related(related.id(), related.parentId(), related.sourceId(), related.table(),

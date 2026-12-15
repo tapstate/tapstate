@@ -984,6 +984,27 @@ class OpenAiCompatibleClientTest {
                     sourcesInventory, ignored -> { });
             assertThat(received.get()).as("vague blank-input prompt must still allow clarification")
                     .doesNotContainKey("tool_choice");
+
+            Map<String, Object> ambiguousTableInventory = Map.of(
+                    "proposalEnabled", true,
+                    "inputSelectionPending", true,
+                    "sources", List.of(Map.of("sourceId", "mysql", "connector", "mysql",
+                            "tables", List.of(Map.of("name", "pipeline"), Map.of("name", "orders")))));
+            localClient().propose(settings, List.of(Map.of("role", "user", "content", "Create a pipeline")),
+                    ambiguousTableInventory, ignored -> { });
+            assertThat(received.get()).as("incidental match against a table named pipeline must not bypass clarification")
+                    .doesNotContainKey("tool_choice");
+
+            for (String explicitPrompt : List.of(
+                    "Create a pipeline from orders",
+                    "Create a pipeline for the pipeline table",
+                    "Create a pipeline from mysql.pipeline",
+                    "\u628a pipeline \u8868\u540c\u6b65\u5230 atlas")) {
+                localClient().propose(settings, List.of(Map.of("role", "user", "content", explicitPrompt)),
+                        ambiguousTableInventory, ignored -> { });
+                assertThat(received.get()).as("explicit table selection must enable tool_choice: %s", explicitPrompt)
+                        .containsKey("tool_choice");
+            }
         } finally {
             server.stop(0);
         }

@@ -51,6 +51,9 @@ public final class PipelineDraftCompiler {
     private static final String FIELD_TABLE = "table";
     private static final String FIELD_DESTINATION_TABLE = "destinationTable";
     private static final String PATH_RELATIONS = "relations";
+    private static final String PATH_TRANSFORMS = "transforms";
+    private static final String PATH_ROOT_TRANSFORMS = "root.transforms";
+    private static final String TRANSFORMS_SUFFIX = ".transforms";
     private static final String DUPLICATE_WIZARD_ID_PREFIX = "duplicate wizard id: ";
     private static final String UNION_INVALID_REFERENCE_MESSAGE =
             "wizard union input must be a source-qualified table reference";
@@ -139,9 +142,10 @@ public final class PipelineDraftCompiler {
         var steps = new ArrayList<Step>();
         var branchSourceIds = new LinkedHashSet<String>();
         checkModelDepth(selected.transforms().size());
-        addUnionSources(selected.transforms(), branchSourceIds);
+        String transformPath = wizardRelationTransformPath(wizard, relationId);
+        addUnionSources(selected.transforms(), branchSourceIds, transformPath);
         String terminal = compileBranch(relationId, binding.binding() + "." + selected.table(),
-                selected.transforms(), new LinkedHashMap<>(), steps, tables);
+                selected.transforms(), new LinkedHashMap<>(), steps, tables, transformPath);
         var pipeline = new PipelineResource(draft.pipelineId(), metadata(draft),
                 sourceRefs(Map.of(relationId, binding), branchSourceIds), steps, null, null, null, Map.of());
         return new ModelBranch(pipeline, List.of(FromRef.literal(terminal)), null, true);
@@ -212,28 +216,34 @@ public final class PipelineDraftCompiler {
         requiredWizardText(root.table(), "wizard root table",
                 "root.table", "missing-root-table", "wizard root table must be non-blank");
         validateWizardIds(root, wizard.related());
+        Map<String, List<PipelineDraft.Related>> childrenByParent = groupRelatedByParent(wizard.related());
+        Map<String, String> relationPaths = relationPaths(root.id(), childrenByParent);
 
         Map<String, String> inputSources = new LinkedHashMap<>();
         Set<String> currentInputs = new LinkedHashSet<>();
         LinkedHashSet<String> unionSources = new LinkedHashSet<>();
-        for (var input : wizardInputs(wizard)) {
-            String sourceId = requiredWizardText(input.source(), "related source",
-                    PATH_RELATIONS, "missing-relation-source", "relation source must be non-blank");
-            String table = requiredWizardText(input.table(), "related table",
-                    PATH_RELATIONS, "missing-relation-table", "relation table must be non-blank");
-            inputSources.put(input.id(), sourceId);
+        inputSources.put(root.id(), root.sourceId());
+        currentInputs.add(root.sourceId() + "." + root.table());
+        addUnionSources(root.preTransforms(), unionSources, PATH_ROOT_TRANSFORMS);
+        for (PipelineDraft.Related related : wizard.related()) {
+            String relationPath = relationPaths.getOrDefault(related.id(), PATH_RELATIONS);
+            String sourceId = requiredWizardText(related.sourceId(), "related source",
+                    relationPath + ".source", "missing-relation-source", "relation source must be non-blank");
+            String table = requiredWizardText(related.table(), "related table",
+                    relationPath + ".table", "missing-relation-table", "relation table must be non-blank");
+            inputSources.put(related.id(), sourceId);
             currentInputs.add(sourceId + "." + table);
-            addUnionSources(input.transforms(), unionSources);
+            addUnionSources(related.preTransforms(), unionSources, relationPath + TRANSFORMS_SUFFIX);
         }
-        addUnionSources(wizard.transforms(), unionSources);
+        addUnionSources(wizard.transforms(), unionSources, PATH_TRANSFORMS);
         var bindings = sourceBindings(inputSources, unionSources, wizard.sourceNodeConfigs(), Map.of());
 
         WizardBranches branches = new WizardBranches(
                 new LinkedHashMap<>(), new ArrayList<>(), new LinkedHashMap<>(), new LinkedHashMap<>());
         branches.outputAliases().put(root.id(), compileBranch(
                 root.id(), bindings.get(root.id()).binding() + "." + root.table(),
-                root.preTransforms(), branches.aliases(), branches.steps(), currentInputs, "root.transforms"));
-        compileRelatedBranches(wizard, root, bindings, currentInputs, branches);
+                root.preTransforms(), branches.aliases(), branches.steps(), currentInputs, PATH_ROOT_TRANSFORMS));
+        compileRelatedBranches(wizard, root, bindings, currentInputs, branches, relationPaths);
 
         String previous = compileWizardAssembly(draft, wizard, root, branches);
         previous = compileWizardTransforms(wizard.transforms(), previous, branches.steps(), currentInputs);
@@ -248,21 +258,57 @@ public final class PipelineDraftCompiler {
             Map<String, List<PipelineDraft.Related>> children) {
     }
 
+    private static Map<String, List<PipelineDraft.Related>> groupRelatedByParent(List<PipelineDraft.Related> related) {
+        Map<String, List<PipelineDraft.Related>> children = new LinkedHashMap<>();
+        for (PipelineDraft.Related item : related) {
+            children.computeIfAbsent(item.parentId(), ignored -> new ArrayList<>()).add(item);
+        }
+        return children;
+    }
+
+    private static Map<String, String> relationPaths(String rootId, Map<String, List<PipelineDraft.Related>> children) {
+        Map<String, String> paths = new LinkedHashMap<>();
+        collectRelationPaths(rootId, PATH_RELATIONS, children, paths, new HashSet<>());
+        return paths;
+    }
+
+    private static void collectRelationPaths(String parentId, String parentPath,
+            Map<String, List<PipelineDraft.Related>> children, Map<String, String> paths, Set<String> visited) {
+        if (!visited.add(parentId)) return;
+        List<PipelineDraft.Related> directChildren = children.getOrDefault(parentId, List.of());
+        for (int index = 0; index < directChildren.size(); index++) {
+            PipelineDraft.Related child = directChildren.get(index);
+            String childPath = parentPath + "[" + index + "]";
+            paths.put(child.id(), childPath);
+            collectRelationPaths(child.id(), childPath + ".children", children, paths, visited);
+        }
+    }
+
+    private static String wizardRelationTransformPath(PipelineDraft.Wizard wizard, String relationId) {
+        PipelineDraft.Root root = wizard.root();
+        if (root != null && root.id().equals(relationId)) return PATH_ROOT_TRANSFORMS;
+        if (root == null) return PATH_RELATIONS + TRANSFORMS_SUFFIX;
+        String relationPath = relationPaths(root.id(), groupRelatedByParent(wizard.related())).get(relationId);
+        return (relationPath == null ? PATH_RELATIONS : relationPath) + TRANSFORMS_SUFFIX;
+    }
+
     private static void compileRelatedBranches(
             PipelineDraft.Wizard wizard,
             PipelineDraft.Root root,
             Map<String, SourceRef> bindings,
             Set<String> currentInputs,
-            WizardBranches branches) {
+            WizardBranches branches,
+            Map<String, String> relationPaths) {
         for (PipelineDraft.Related related : wizard.related()) {
             if (!related.parentId().equals(root.id()) && !containsRelated(wizard.related(), related.parentId())) {
                 throw new WizardFailure("related table parent does not exist: " + related.parentId(),
                         PATH_RELATIONS, "missing-relation-parent", "related table parent does not exist");
             }
             branches.children().computeIfAbsent(related.parentId(), ignored -> new ArrayList<>()).add(related);
+            String relationPath = relationPaths.getOrDefault(related.id(), PATH_RELATIONS);
             branches.outputAliases().put(related.id(), compileBranch(related.id(),
                     bindings.get(related.id()).binding() + "." + related.table(), related.preTransforms(),
-                    branches.aliases(), branches.steps(), currentInputs, "relations.transforms"));
+                    branches.aliases(), branches.steps(), currentInputs, relationPath + TRANSFORMS_SUFFIX));
         }
     }
 
@@ -514,11 +560,6 @@ public final class PipelineDraftCompiler {
     }
 
     private static String compileBranch(String owner, String source, List<PipelineDraft.Transform> transforms,
-            Map<String, FromRef> aliases, List<Step> steps, Set<String> currentInputs) {
-        return compileBranch(owner, source, transforms, aliases, steps, currentInputs, "transforms");
-    }
-
-    private static String compileBranch(String owner, String source, List<PipelineDraft.Transform> transforms,
             Map<String, FromRef> aliases, List<Step> steps, Set<String> currentInputs, String pathPrefix) {
         String previous = source;
         int index = 0;
@@ -723,16 +764,15 @@ public final class PipelineDraftCompiler {
         return List.copyOf(refs.values());
     }
 
-    private static void addUnionSources(List<PipelineDraft.Transform> transforms, Set<String> sourceIds) {
-        for (PipelineDraft.Transform transform : transforms) {
+    private static void addUnionSources(List<PipelineDraft.Transform> transforms, Set<String> sourceIds,
+            String transformPathPrefix) {
+        for (int index = 0; index < transforms.size(); index++) {
+            PipelineDraft.Transform transform = transforms.get(index);
             if (TRANSFORM_UNION.equals(transform.type())) {
-                wizardUnionInputs(transform.fields()).forEach(input -> sourceIds.add(input.substring(0, input.indexOf('.'))));
+                wizardUnionInputs(transform.fields(), transformPathPrefix + "[" + index + "]")
+                        .forEach(input -> sourceIds.add(input.substring(0, input.indexOf('.'))));
             }
         }
-    }
-
-    private static List<String> wizardUnionInputs(Map<String, Object> fields) {
-        return wizardUnionInputs(fields, "transforms");
     }
 
     private static List<String> wizardUnionInputs(Map<String, Object> fields, String transformPath) {
