@@ -16,26 +16,36 @@ public final class CloudAuthenticationService {
     private final CloudSessionService sessions;
     private final CloudAuthenticationObserver observer;
     private final CloudClusterEgressAddressProvider egressAddresses;
+    private final CloudAnalyticsConfigProvider analyticsConfig;
 
     public CloudAuthenticationService(
             CloudCodeExchanger exchanger, CloudJwtValidator validator, CloudSessionService sessions) {
         this(exchanger, validator, sessions, CloudAuthenticationObserver.NONE, (organizationId, clusterId) ->
-                Optional.empty());
+                Optional.empty(), CloudAnalyticsConfigProvider.NONE);
     }
 
     public CloudAuthenticationService(CloudCodeExchanger exchanger, CloudJwtValidator validator,
             CloudSessionService sessions, CloudAuthenticationObserver observer) {
-        this(exchanger, validator, sessions, observer, (organizationId, clusterId) -> Optional.empty());
+        this(exchanger, validator, sessions, observer, (organizationId, clusterId) -> Optional.empty(),
+                CloudAnalyticsConfigProvider.NONE);
     }
 
     public CloudAuthenticationService(CloudCodeExchanger exchanger, CloudJwtValidator validator,
             CloudSessionService sessions, CloudAuthenticationObserver observer,
             CloudClusterEgressAddressProvider egressAddresses) {
+        this(exchanger, validator, sessions, observer, egressAddresses, CloudAnalyticsConfigProvider.NONE);
+    }
+
+    public CloudAuthenticationService(CloudCodeExchanger exchanger, CloudJwtValidator validator,
+            CloudSessionService sessions, CloudAuthenticationObserver observer,
+            CloudClusterEgressAddressProvider egressAddresses,
+            CloudAnalyticsConfigProvider analyticsConfig) {
         this.exchanger = Objects.requireNonNull(exchanger, "exchanger");
         this.validator = Objects.requireNonNull(validator, "validator");
         this.sessions = Objects.requireNonNull(sessions, "sessions");
         this.observer = Objects.requireNonNull(observer, "observer");
         this.egressAddresses = Objects.requireNonNull(egressAddresses, "egressAddresses");
+        this.analyticsConfig = Objects.requireNonNull(analyticsConfig, "analyticsConfig");
     }
 
     public CreatedCloudSession exchangeCode(String code, String expectedAudience) {
@@ -94,7 +104,8 @@ public final class CloudAuthenticationService {
             return new CloudClusterContextView(context.organizationId(), context.clusterId(),
                     context.organizationName(), context.clusterName(), context.region(),
                     current == null ? null : current.ec2PublicIp(),
-                    current == null ? null : current.egressAddressStatus(), context.userEmail());
+                    current == null ? null : current.egressAddressStatus(), context.userEmail(),
+                    analyticsConfig.amplitudeApiKey().orElse(null));
         });
     }
 
