@@ -95,6 +95,50 @@ class ValidationMemberResourcesTest {
             } finally { release.countDown(); }
         } finally { release.countDown(); }
     }
+    @Test @org.junit.jupiter.api.Timeout(12)
+    void startupProbeWaitsForOneControlButNeverForAnotherNativeWorker() throws Exception {
+        var clock = java.time.Clock.systemUTC();
+        for (var action : List.of("release", "cancel", "timeout")) {
+            try (var process = new ValidationMemberResources()) {
+                var member = process.bind("cluster", "node", "boot", 4, () -> {});
+                var pair = member.admitRetainedMetadata(2);
+                var cancelled = new AtomicBoolean();
+                try (var start = member.admitMetadata(); var progress = member.admitMetadata()) {
+                    var deadline = clock.instant().plusMillis(action.equals("timeout") ? 500 : 4000);
+                    var result = new FutureTask<>(() -> member.admitStartupProbe(clock, deadline, () -> {
+                        if (cancelled.get()) throw new NativeValidationCancellation("node");
+                    }));
+                    var waiter = Thread.ofPlatform().daemon().start(result);
+                    try {
+                        awaitMetadataWait(waiter);
+                        assertThat(member.snapshot().metadataFrames()).isEqualTo(4);
+                        assertThat(member.snapshot().processReserved().workers()).isOne();
+                        if (action.equals("release")) {
+                            progress.close();
+                            try (var probe = result.get(2, TimeUnit.SECONDS)) {
+                                probe.require();
+                                start.requireRetained(member);
+                                pair.forEach(lease -> lease.requireRetained(member));
+                                assertThat(member.snapshot().metadataFrames()).isEqualTo(4);
+                                assertThatThrownBy(() -> member.admitStartupProbe(clock, clock.instant().plusSeconds(20), () -> {}))
+                                        .isInstanceOf(TapstateException.class);
+                            }
+                        } else {
+                            if (action.equals("cancel")) { cancelled.set(true); member.wakeMetadataWaiters(); }
+                            var failure = catchThrowable(() -> result.get(2, TimeUnit.SECONDS));
+                            assertThat(failure).isInstanceOf(ExecutionException.class).hasCauseInstanceOf(TapstateException.class);
+                            assertThat(((TapstateException) failure.getCause()).code()).isEqualTo(action.equals("cancel")
+                                    ? ValidationError.EXECUTION_CANCELLED : ValidationError.VALUE_LIMIT_EXCEEDED);
+                            assertThat(member.snapshot().metadataFrames()).isEqualTo(4);
+                        }
+                    } finally { waiter.interrupt(); waiter.join(2000); }
+                } finally { pair.forEach(ValidationMemberResources.Metadata::close); }
+                assertThat(member.snapshot().metadataFrames()).isZero();
+                assertThat(member.snapshot().processReserved().isEmpty()).isTrue();
+            }
+        }
+    }
+
     @Test void retiringTheSavedReaderReturnsItsWorkerAndLeavesTheOtherProbeAlone() throws Exception {
         var budget = new ValidationMetadataBudget();
         var clock = java.time.Clock.systemUTC();

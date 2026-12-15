@@ -30,7 +30,8 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     private static final ValidationLocalBudget.Amount CONTROL_ENVELOPE=new ValidationLocalBudget.Amount(64L*1024,1,0,0);
     @FunctionalInterface interface Startup {
         StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec);
-        default StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec,ValidationMemberResources.Metadata retained){
+        default StartupGate inspect(ValidationSavedDeclarations saved, ValidationRunSpec spec,
+                                    ValidationMemberResources.Metadata retained, Runnable active){
             return inspect(saved,spec);
         }
     }
@@ -237,7 +238,11 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 var selected = saved.mode(operation.spec.mode());
                 if (selected.permission() != null && selected.permission().start().sequence() == request.startSequence()) return operation.reject();
                 if (selected.nextStartSequence() != request.startSequence()) return operation.reject();
-                operation.startup=startup.inspect(operation.declarations,operation.spec,operation.metadata);operation.dataEnvelope=envelope(saved,operation.spec);
+                operation.startup = startup.inspect(operation.declarations, operation.spec, operation.metadata, () -> {
+                    requireActive();
+                    if (operation.cancelled.get()) throw new NativeValidationCancellation(node.get().owner().nodeId());
+                });
+                operation.dataEnvelope=envelope(saved,operation.spec);
                 operation.unbound = resources.reserve(operation.startup.controlOnly()?CONTROL_ENVELOPE:operation.dataEnvelope, operation.startup.controlOnly()?0:1);
                 operation.claimUncertain = true;
                 if (replacementGeneration != null && !access(local).generation().equals(replacementGeneration))

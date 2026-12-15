@@ -100,7 +100,7 @@ final class NativeValidationMetadata {
     }
 
     private void requireOperators(ValidationSavedDeclarations saved, ValidationMethod method,
-                                  ValidationMemberResources.Metadata retained) {
+                                  ValidationMemberResources.Metadata retained, Runnable original) {
         var task = saved.original().task();
         var comparison = task.comparison();
         var selections = new ArrayList<ValidationSelectedDeclarations.Choice>();
@@ -124,7 +124,8 @@ final class NativeValidationMetadata {
         retained.requireRetained(member);
         var borrowed=retained.retainIfAlive();
         if (borrowed==null) throw invalid("startupMetadata");
-        try (var scope=new Scope(borrowed,clock.instant().plusSeconds(4),method)) {
+        try (var scope=new Scope(borrowed,clock.instant().plusSeconds(4),method,
+                method == ValidationMethod.COUNT ? null : original)) {
             scope.selected=ValidationSelectedDeclarations.preflight(inputs,selections);
             scope.artifactStore=scope.selected.artifacts();
             if(method==ValidationMethod.COUNT)scope.inspectDirectCounts(scope.selected.mappings());
@@ -140,10 +141,11 @@ final class NativeValidationMetadata {
         }
     }
 
-    void requireSavedFull(ValidationSavedDeclarations saved,ValidationMethod method,ValidationMemberResources.Metadata retained){
+    void requireSavedFull(ValidationSavedDeclarations saved,ValidationMethod method,ValidationMemberResources.Metadata retained,
+                          Runnable original){
         var declarations=ValidationDirectMappings.declare(saved);
         if(saved.original().task().comparison().hasOperatorBindings()) {
-            requireOperators(saved,method,retained);
+            requireOperators(saved,method,retained,original);
             declarations=declarations.stream().filter(item->item.mapping().operator()==null).toList();
             if(declarations.isEmpty())return;
         }
@@ -195,7 +197,16 @@ final class NativeValidationMetadata {
         private final Map<String,List<ValidationEvaluation.Input>> operatorInputs = new HashMap<>();
         List<ValidationEvaluation.Input> inputs(String id) { require(); return operatorInputs.getOrDefault(id,List.of()); }
         private long artifactBytes,modelBytes,relationshipBytes;private boolean closed,returned;
-        private Scope(ValidationMemberResources.Metadata frame,Instant deadline,ValidationMethod method){this.frame=frame;this.deadline=deadline;this.method=method;}
+        private final Runnable startup;
+        private Scope(ValidationMemberResources.Metadata frame, Instant deadline, ValidationMethod method) {
+            this(frame, deadline, method, null);
+        }
+        private Scope(ValidationMemberResources.Metadata frame, Instant deadline, ValidationMethod method, Runnable startup) {
+            this.frame = frame;
+            this.deadline = deadline;
+            this.method = method;
+            this.startup = startup;
+        }
         void require(){
             frame.requireRetained(member);synchronized(this){if(closed)throw invalid("scopeClosed");}
             throwFailure();if(!clock.instant().isBefore(deadline))throw new TapstateException(ValidationError.READ_CANCELLED,Map.of("table","metadata"),null);
@@ -351,7 +362,10 @@ final class NativeValidationMetadata {
                                                       List<ValidationDirectMappings.Declared> directSources) {
             var ref = artifact(resource);
             var connection = new ConnectionConfig(resource.id(), resource.connector(), resource.config());
-            var probe = member.admitProbe();
+            var probe = startup == null ? member.admitProbe() : member.admitStartupProbe(clock, deadline, () -> {
+                startup.run();
+                require();
+            });
             synchronized(this){if(closed){probe.close();throw invalid("scopeClosed");}active.add(probe);}
             observeRelease(probe);
             try {

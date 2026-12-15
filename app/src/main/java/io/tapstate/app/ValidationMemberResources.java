@@ -84,11 +84,14 @@ final class ValidationMemberResources implements AutoCloseable {
         Metadata admitSavedReadMetadata(java.time.Clock clock, java.time.Instant deadline) {
             require();
             var immediate = metadata.trySavedRead(this);
-            if (immediate != null) return checkedMetadata(immediate);
+            return immediate != null ? checkedMetadata(immediate) : awaitWorkMetadata(clock, deadline, null);
+        }
+        private Metadata awaitWorkMetadata(java.time.Clock clock, java.time.Instant deadline, Runnable startup) {
             try (var waiting = reserve(new ValidationLocalBudget.Amount(64L * 1024, 1, 0, 0), 0)) {
                 long remaining = java.time.Duration.between(clock.instant(), deadline).toNanos();
                 if (remaining <= 0) throw new TapstateException(ValidationError.READ_CANCELLED, Map.of("table", "metadata"), null);
-                return checkedMetadata(metadata.acquireSavedRead(this, remaining, this::require));
+                if (startup == null) return checkedMetadata(metadata.acquireSavedRead(this, remaining, this::require));
+                return checkedMetadata(metadata.acquireStartupProbe(this, remaining, () -> { require(); startup.run(); }));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new TapstateException(ValidationError.EXECUTION_CANCELLED, Map.of("node", state.key.node()), interrupted);
@@ -111,7 +114,17 @@ final class ValidationMemberResources implements AutoCloseable {
         Probe admitProbeWithConsumer(){return admitProbe(true);}
         private Probe admitProbe(boolean consumer){return admitRead(consumer,16L*1024*1024);}
         Probe admitRead(boolean consumer, long bytes){
-            var frame=admitWorkMetadata();Unbound allocation=null;
+            return admitRead(consumer, bytes, admitWorkMetadata());
+        }
+        Probe admitStartupProbe(java.time.Clock clock, java.time.Instant deadline, Runnable active) {
+            require();
+            active.run();
+            var immediate = metadata.tryStartupProbe(this);
+            var frame = immediate != null ? checkedMetadata(immediate) : awaitWorkMetadata(clock, deadline, active);
+            return admitRead(false, 16L * 1024 * 1024, frame);
+        }
+        private Probe admitRead(boolean consumer, long bytes, Metadata frame) {
+            Unbound allocation=null;
             try{
                 int workers=consumer?3:2;
                 allocation=reserve(new ValidationLocalBudget.Amount(bytes,workers,1,1),0);var probe=new Probe(this,frame,allocation,workers);

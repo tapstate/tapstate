@@ -16,7 +16,7 @@ public final class ValidationMetadataBudget {
     private enum Kind { CONTROL,WORK,MAINTENANCE,RETAINED }
     private int retainedFrames,workFrames,maintenanceFrames,pendingBundleFrames;
     private long wakeGeneration;
-    private boolean savedReadWaiting;
+    private boolean workWaiting;
     public Lease acquire(Object owner){return acquire(owner,Kind.CONTROL,1).getFirst();}
     /** Retryable discovery and history leave room for a foreground response and native probe. */
     public Lease acquireMaintenance(Object owner){return acquire(owner,Kind.MAINTENANCE,1).getFirst();}
@@ -26,12 +26,26 @@ public final class ValidationMetadataBudget {
     public Lease acquireWork(Object owner){return acquire(owner,Kind.WORK,1).getFirst();}
     /** A null result reserves nothing. Only maintenance can defer a saved read. */
     public synchronized Lease trySavedRead(Object owner) {
-        if (maintenanceFrames > 0 && !savedReadWaiting && pendingBundleFrames == 0
+        if (maintenanceFrames > 0 && !workWaiting && pendingBundleFrames == 0
                 && (workFrames == FRAMES - 1 || slots.availablePermits() == 0)) return null;
         return acquireWork(owner);
     }
     /** One saved read may wait only while returning maintenance alone would let it proceed. */
     public Lease acquireSavedRead(Object owner, long timeoutNanos, Runnable active) throws InterruptedException {
+        return acquireDeferredWork(owner, timeoutNanos, active, false);
+    }
+    private boolean blockedByControls() {
+        return retainedFrames == 2 && workFrames == retainedFrames && slots.availablePermits() == 0;
+    }
+    public synchronized Lease tryStartupProbe(Object owner) {
+        if (blockedByControls() && !workWaiting) return null;
+        return acquireWork(owner);
+    }
+    /** Only an operator startup already retaining its pair can wait for a transient control response. */
+    public Lease acquireStartupProbe(Object owner, long timeoutNanos, Runnable active) throws InterruptedException {
+        return acquireDeferredWork(owner, timeoutNanos, active, true);
+    }
+    private Lease acquireDeferredWork(Object owner, long timeoutNanos, Runnable active, boolean startup) throws InterruptedException {
         if (timeoutNanos < 1 || timeoutNanos > java.util.concurrent.TimeUnit.MINUTES.toNanos(1))
             throw new IllegalArgumentException("invalid metadata admission deadline");
         long deadline = System.nanoTime() + timeoutNanos;
@@ -48,16 +62,17 @@ public final class ValidationMetadataBudget {
                     try {
                         return acquireWork(owner);
                     } catch (TapstateException refused) {
-                        if (maintenanceFrames == 0 || pendingBundleFrames != 0 || savedReadWaiting && !waiting)
+                        boolean temporary = startup ? blockedByControls() : maintenanceFrames > 0;
+                        if (!temporary || pendingBundleFrames != 0 || workWaiting && !waiting)
                             throw refused;
-                        savedReadWaiting = true;
+                        workWaiting = true;
                         waiting = true;
                         java.util.concurrent.TimeUnit.NANOSECONDS.timedWait(this, remaining);
                     }
                 }
             }
         } finally {
-            if (waiting) synchronized (this) { savedReadWaiting = false; }
+            if (waiting) synchronized (this) { workWaiting = false; }
         }
     }
     /** All required retained frames are admitted together; no partial holder can wait for its peer. */
@@ -104,7 +119,7 @@ public final class ValidationMetadataBudget {
         boolean retained=kind==Kind.RETAINED,work=kind!=Kind.CONTROL;
         if((pendingBundleFrames!=0&&!pending&&(kind!=Kind.CONTROL||slots.availablePermits()<=pendingBundleFrames))
                 ||(retained&&retainedFrames>FRAMES-1-frames)||(work&&workFrames>FRAMES-1-frames)
-                ||(kind==Kind.MAINTENANCE&&(savedReadWaiting||slots.availablePermits()<3))||!slots.tryAcquire(frames))
+                ||(kind==Kind.MAINTENANCE&&(workWaiting||slots.availablePermits()<3))||!slots.tryAcquire(frames))
             throw frameLimit();
         if(retained)retainedFrames+=frames;if(work)workFrames+=frames;if(kind==Kind.MAINTENANCE)maintenanceFrames+=frames;
         var leases=new ArrayList<Lease>(frames);for(int index=0;index<frames;index++)leases.add(new Lease(owner,kind));
