@@ -23,14 +23,17 @@ class CloudSignInLinkDiagnosticsIT {
                 ServerHandle server = runtime.launch(Tiers.REAL_PROCESS);
                 HttpClient client = HttpClient.newHttpClient()) {
             String code = runtime.issueExchangeCode(server);
-            HttpRequest request = HttpRequest.newBuilder(server.baseUrl().resolve("/auth/exchange?code=" + code))
+            HttpRequest request = HttpRequest.newBuilder(
+                            server.baseUrl().resolve("/auth/exchange?code=" + code + "&next=%2Fpipelines%3Fstatus%3Drunning"))
                     .header("Accept-Language", "en")
                     .timeout(Duration.ofSeconds(10))
                     .GET().build();
 
             var success = client.send(request, HttpResponse.BodyHandlers.discarding());
             assertThat(success.statusCode()).isEqualTo(302);
-            assertThat(success.headers().firstValue("Set-Cookie")).isPresent();
+            assertThat(success.headers().firstValue("Location")).contains("/pipelines?status=running");
+            assertThat(success.headers().firstValue("Set-Cookie")).isPresent()
+                    .get().asString().contains("Max-Age=604800", "Secure", "HttpOnly", "SameSite=Lax");
 
             var rejected = client.send(request, HttpResponse.BodyHandlers.ofString());
             assertThat(rejected.statusCode()).isEqualTo(401);
@@ -43,10 +46,13 @@ class CloudSignInLinkDiagnosticsIT {
             assertThat(rejected.body()).doesNotContain(code);
 
             String freshCode = runtime.issueExchangeCode(server);
-            var retry = client.send(HttpRequest.newBuilder(server.baseUrl().resolve("/auth/exchange?code=" + freshCode))
+            var retry = client.send(HttpRequest.newBuilder(server.baseUrl().resolve(
+                            "/auth/exchange?code=" + freshCode + "&next=https%3A%2F%2Fevil.example%2Fpipelines"))
                     .timeout(Duration.ofSeconds(10)).GET().build(), HttpResponse.BodyHandlers.discarding());
             assertThat(retry.statusCode()).isEqualTo(302);
-            assertThat(retry.headers().firstValue("Set-Cookie")).isPresent();
+            assertThat(retry.headers().firstValue("Location")).contains("/");
+            assertThat(retry.headers().firstValue("Set-Cookie")).isPresent()
+                    .get().asString().contains("Max-Age=604800", "Secure", "HttpOnly", "SameSite=Lax");
         }
     }
 }
