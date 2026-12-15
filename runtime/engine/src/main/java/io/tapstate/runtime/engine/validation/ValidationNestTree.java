@@ -260,6 +260,21 @@ public final class ValidationNestTree {
     /** The ordered count cursor already owns the actual parent row; only child lookups happen here. */
     public boolean countParticipation(ValidationObservation root, String sourceReadId, ValidationValues.Row raw,
             Clock clock, Runnable guard, Rule source) {
+        return countRows(root, sourceReadId, raw, clock, guard, source, null) != 0;
+    }
+
+    /** Count only complete, independently identified members in the single admitted gather. */
+    public long countExpandedMembers(ValidationObservation root, String sourceReadId, ValidationValues.Row raw,
+            Clock clock, Runnable guard, Rule source, String ordinal) {
+        if (filter.isPresent() || plan.children().size() != 1) throw invalid("expandedArray");
+        var child = plan.children().getFirst();
+        if (child.shape() != EmbedAs.ARRAY || !child.children().isEmpty()
+                || child.direction() != ValidationNestRelations.Direction.GATHER) throw invalid("expandedArray");
+        return countRows(root, sourceReadId, raw, clock, guard, source, Objects.requireNonNull(ordinal));
+    }
+
+    private long countRows(ValidationObservation root, String sourceReadId, ValidationValues.Row raw,
+            Clock clock, Runnable guard, Rule source, String ordinal) {
         var session = new Session(root, sourceReadId, clock, guard, ValidationMethod.COUNT);
         try {
             session.budget.row(root);
@@ -267,13 +282,27 @@ public final class ValidationNestTree {
             var scope = new ValidationNestScope(root);
             var classified = session.classify(source, scope, sourceReadId, raw);
             var physical = classified.source().row().physical().orElseThrow(() -> invalid("rootPhysicalIdentity"));
-            if (classified.source().row().disposition() == ValidationRelationRows.Disposition.EXCLUDED) return false;
+            if (classified.source().row().disposition() == ValidationRelationRows.Disposition.EXCLUDED) return 0;
             if (classified.source().row().disposition() == ValidationRelationRows.Disposition.INDETERMINATE)
                 throw new TapstateException(ValidationError.READ_FAILED, Map.of("table", physical.table()), null);
             var node = session.rootNode(scope, new SampledSide(physical, raw, sourceReadId), classified.projection());
+            if (ordinal != null) {
+                guard.run();
+                if (!session.issues.isEmpty() || raw.fields().containsKey(ordinal) || node.children.size() != 1
+                        || node.children.getFirst().array == null)
+                    throw new TapstateException(ValidationError.READ_FAILED, Map.of("table", physical.table()), null);
+                var groups = node.children.getFirst().array.groups();
+                session.budget.operations(groups.size() + 1L);
+                for (var group : groups) {
+                    guard.run();
+                    if (group.conflict()) throw new TapstateException(ValidationError.READ_FAILED,
+                            Map.of("table", physical.table()), null);
+                }
+                return groups.size();
+            }
             return switch (session.source(node, filter).row().disposition()) {
-                case INCLUDED -> true;
-                case EXCLUDED -> false;
+                case INCLUDED -> 1;
+                case EXCLUDED -> 0;
                 case INDETERMINATE -> throw new TapstateException(ValidationError.READ_FAILED,
                         Map.of("table", physical.table()), null);
             };

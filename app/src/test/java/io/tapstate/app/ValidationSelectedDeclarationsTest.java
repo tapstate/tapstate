@@ -850,6 +850,76 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void onlyAnOrdinalGatherWithTheEntireParentIdentityCanCountExpandedRows() {
+        var key = List.of("tenant", "order_id", "seq");
+        for (var method : ValidationMethod.values()) {
+            assertThat(expansionPlan(method, "include_array_index: seq", key, key, true))
+                    .isEqualTo(method == ValidationMethod.COUNT);
+        }
+        for (var bad : List.of(List.of("order_id", "seq"), List.of("order_id", "tenant", "seq"),
+                List.of("tenant", "order_id"))) {
+            assertThat(expansionPlan(ValidationMethod.COUNT, "include_array_index: seq", bad, bad, true)).isFalse();
+            assertThat(expansionPlan(ValidationMethod.COUNT, "include_array_index: seq", key, bad, true)).isFalse();
+        }
+        for (var unsupported : List.of("include_array_index: seq, preserve_null_and_empty_arrays: true",
+                "include_array_index: seq, element_key: sku", "element_key: sku", "include_array_index: tenant")) {
+            assertThat(expansionPlan(ValidationMethod.COUNT, unsupported, key, key, true)).isFalse();
+        }
+        assertThat(expansionPlan(ValidationMethod.COUNT, "include_array_index: seq", key, key, false)).isFalse();
+    }
+
+    private static boolean expansionPlan(ValidationMethod method, String options, List<String> writeKey,
+            List<String> index, boolean childQuery) {
+        var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from: {o: input.orders, i: input.items}
+                    root:
+                      from: o
+                      key: [tenant, id]
+                      embed: [{from: i, key: [id], on: {owner: id, owner_tenant: tenant}, as: array, path: items, arrayKey: [sku]}]
+                  - {id: renamed, from: assembled, type: map, fields: {order_id: $id}}
+                  - {id: expanded, from: renamed, type: unwind, path: items, %s}
+                serve: {from: expanded, sync: [{id: out, source: target, match_fields: %s}]}
+                """.formatted(options, writeKey), false), List.of(choice("orders")));
+        var draft = selected.operatorMappings().getFirst();
+        var declaration = ValidationNestPreflight.declare(selected.mapping(draft.mappingId()), draft, selected.artifacts());
+        if (declaration.isEmpty()) return false;
+        var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+        org.mockito.Mockito.when(scope.method()).thenReturn(method);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        var models = new LinkedHashMap<String, NativeValidationMetadata.Side>();
+        var inputs = new ArrayList<ValidationEvaluation.Input>();
+        for (var alias : List.of("o", "i")) {
+            var table = declaration.orElseThrow().inputs().get(alias);
+            boolean parent = alias.equals("o");
+            var primary = parent ? List.of("tenant", "id") : List.of("id");
+            var fields = (parent ? primary : List.of("id", "owner", "owner_tenant", "sku")).stream()
+                    .map(name -> new io.tapstate.spi.store.SourceField(name, "BIGINT", io.tapstate.core.common.TapstateType.INT64)).toList();
+            var model = new io.tapstate.spi.store.SourceTable(table.table(), fields, primary, List.of());
+            var metadata = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
+                    new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound", "codec"));
+            var side = new NativeValidationMetadata.Side(metadata, null, "a".repeat(64));
+            models.put(alias, side);
+            org.mockito.Mockito.when(scope.operatorModel(table)).thenReturn(side);
+            if (parent) org.mockito.Mockito.when(scope.operatorModel(draft.source())).thenReturn(side);
+            inputs.add(new ValidationEvaluation.Input(parent ? "SOURCE" : "DEPENDENCY", "input", "source_db", "source_schema",
+                    table.table(), "a".repeat(64), true, true, true, false, parent || childQuery, true,
+                    List.of(new ValidationEvaluation.Index(primary, true)), "ORDERED_SCAN"));
+        }
+        inputs.add(new ValidationEvaluation.Input("TARGET", "target", "target_db", null, "orders", "b".repeat(64),
+                true, true, true, false, true, true, List.of(new ValidationEvaluation.Index(index, true)), "NATIVE_COUNT"));
+        org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(inputs);
+        var evidence = ValidationNestPreflight.inspect(declaration.orElseThrow(), models, method, inputs).evidence();
+        org.mockito.Mockito.when(scope.relations(draft.mappingId())).thenReturn(evidence);
+        var confirmation = new ValidationTaskCompiler.Confirmation(UUID.randomUUID(),
+                writeKey.stream().map(name -> new ValidationTaskCompiler.Pair(name, name)).toList());
+        var compiled = ValidationOperatorCompiler.compile(scope, method == ValidationMethod.COUNT ? Map.of()
+                : Map.of(draft.mappingId(), confirmation), null, List.of(draft.mappingId()));
+        return compiled != null;
+    }
+
     @Test void onlyDirectPositionTestsOnUnorderedMembersProveAnOrderDependency() {
         var keys = List.of(new ValidationEvaluation.Index(List.of("id"), true));
         for (var method : ValidationMethod.values()) {

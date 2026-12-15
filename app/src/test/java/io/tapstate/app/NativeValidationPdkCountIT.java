@@ -136,6 +136,13 @@ class NativeValidationPdkCountIT {
         verifyOperators(method,false,"UNION");
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @Timeout(180)
+    void countUsesAllGatheredMembersBeforeOrdinalExpansion(boolean duplicate) throws Exception {
+        verifyOperators(ValidationMethod.COUNT, false, duplicate ? "GATHER_DUPLICATE" : "GATHER_COUNT");
+    }
+
     @Test @Timeout(180)
     void operatorStartChecksTheOriginalGrantAndRechecksItAfterTheRunningCommit() throws Exception {
         verifyOperators(ValidationMethod.FULL_COLUMN, false, "UNION_ADMISSION");
@@ -231,6 +238,8 @@ class NativeValidationPdkCountIT {
             firstItems.getLast().append("part_id", 62L);
             secondItems.getFirst().append("part_id", 61L);
         }
+        boolean duplicateMember = "GATHER_DUPLICATE".equals(join);
+        boolean gathered = duplicateMember || "GATHER_COUNT".equals(join);
         boolean renameExpand = "EXPAND_RENAME".equals(join);
         boolean expand = renameExpand || "EXPAND".equals(join);
         boolean left="LEFT".equals(join);
@@ -257,7 +266,15 @@ class NativeValidationPdkCountIT {
                     SourceMode.SNAPSHOT,join!=null?List.of(TableRef.literal("orders"),TableRef.literal("items")):nested ? List.of(TableRef.literal("orders"),TableRef.literal("items"),TableRef.literal("parts"),
                             TableRef.literal("tags")) : List.of(TableRef.literal("orders")),null,null);
             var sourceRows = f.raw.getDatabase(sourceDb).getCollection("orders");
-            if (renameExpand) {
+            if (gathered) {
+                sourceRows.insertMany(List.of(new Document("_id", 1L), new Document("_id", 2L), new Document("_id", 3L)));
+                f.raw.getDatabase(sourceDb).getCollection("items").insertMany(List.of(
+                        new Document("_id", 11L).append("order_id", 1L).append("sku", 40L),
+                        new Document("_id", 12L).append("order_id", 1L).append("sku", duplicateMember ? 40L : 30L),
+                        new Document("_id", 13L).append("order_id", 1L).append("sku", 20L),
+                        new Document("_id", 31L).append("order_id", 3L).append("sku", 40L),
+                        new Document("_id", 88L).append("order_id", 8L).append("sku", 10L)));
+            } else if (renameExpand) {
                 sourceRows.insertMany(List.of(new Document("_id", 1L).append("active", true).append("items", List.of(3L, 4L, 5L)),
                         new Document("_id", 2L).append("active", false).append("items", List.of(6L))));
             } else if(expand) {
@@ -373,7 +390,7 @@ class NativeValidationPdkCountIT {
                 target = new SourceResource("dest", null, "mongodb", Map.of("uri", MONGO.getReplicaSetUrl(database),
                         "isUri", true), null, null, null, null);
             }
-            if (renameExpand && !primaryTuple) {
+            if (gathered || renameExpand && !primaryTuple) {
                 var output = f.raw.getDatabase(database).getCollection("orders");
                 output.createIndex(new Document("order_id", 1).append("seq", 1), new com.mongodb.client.model.IndexOptions().unique(true));
                 output.insertMany(List.of(
@@ -476,7 +493,23 @@ class NativeValidationPdkCountIT {
                 f.raw.getDatabase(database).getCollection("orders").insertOne(root);
             } else if (!primaryTuple) f.raw.getDatabase(database).getCollection("orders").insertMany(List.of(
                     new Document("_id", 349L).append("price", 999L), new Document("_id", 351L).append("price", 351L)));
-            var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse(renameExpand ? """
+            var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse(gathered ? """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: input
+                    transforms:
+                      - id: assembled
+                        type: nest
+                        from: {o: input.orders, i: input.items}
+                        root:
+                          from: o
+                          key: [_id]
+                          embed: [{from: i, key: [_id], on: {order_id: _id}, as: array, path: items, arrayKey: [sku]}]
+                      - {id: renamed, from: assembled, type: map, fields: {order_id: $_id}}
+                      - {id: expanded, from: renamed, type: unwind, path: items, include_array_index: seq}
+                    serve: {from: expanded, sync: [{id: out, source: dest, match_fields: [order_id, seq]}]}
+                    """ : renameExpand ? """
                     version: tapstate/v1
                     kind: pipeline
                     id: flow
@@ -681,6 +714,7 @@ class NativeValidationPdkCountIT {
                       - { id: eligible, from: priced, type: filter, expr: "after.price >= 348" }
                     serve: { from: eligible, sync: [{ id: out, source: dest }] }
                     """);
+            if (gathered) io.tapstate.core.dsl.Workspace.of(List.of(input, target, pipeline));
             var store = f.configuration.artifacts();
             assertThat(store.replace("input",CanonicalHash.of(store.get("input").orElseThrow()),input)).isEqualTo(ArtifactMutation.REPLACED);
             assertThat(store.create(target)).isEqualTo(ArtifactMutation.CREATED);
@@ -794,6 +828,29 @@ class NativeValidationPdkCountIT {
                 org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(60)).until(() ->
                         access.reports().find(reference).filter(row -> row.closed() && row.terminal()!=null).isPresent());
                 var report=access.reports().find(reference).orElseThrow();
+                if (gathered) {
+                    var binding = comparison.mappings().getFirst().operator();
+                    assertThat(binding.source().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.ORDERED_SCAN);
+                    assertThat(binding.target().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.NATIVE_COUNT);
+                    assertThat(binding.relations()).hasSize(1);
+                    assertThat(NativeValidationOwnerReservations.executionBudget(spec, 1).reads()).isEqualTo(2);
+                    assertThat(report.rootCount()).isZero();
+                    if (duplicateMember) {
+                        assertThat(report.terminal()).isEqualTo(ValidationRunState.FAILED);
+                        assertThat(report.failure().code()).isEqualTo(ValidationError.READ_FAILED.code());
+                        assertThat(report.counts()).isEmpty();
+                    } else {
+                        assertThat(report.terminal()).as("failure: %s", report.failure()).isEqualTo(ValidationRunState.COMPLETED);
+                        assertThat(report.specification()).isEqualTo(spec);
+                        assertThat(report.counts()).singleElement().satisfies(summary -> {
+                            assertThat(summary.sourceCount()).isEqualTo(4L);
+                            assertThat(summary.targetCount()).isEqualTo(3L);
+                        });
+                    }
+                    NativeValidationFullJobIT.await(() -> f.resources.snapshot().metadataFrames() == 0
+                            && f.resources.snapshot().processReserved().isEmpty());
+                    return;
+                }
                 if (nestFault == NestFault.CHILD_CODEC) {
                     assertThat(report.terminal()).isEqualTo(ValidationRunState.FAILED);
                     assertThat(report.rootCount()).isZero();

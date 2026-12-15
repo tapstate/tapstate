@@ -138,6 +138,8 @@ final class ValidationSelectedDeclarations {
         if (start < 0 || steps.size() != output.steps().size()) return List.of();
         if (steps.subList(0, start).stream().anyMatch(step -> !staticMap(step) && !(step.body() instanceof TransformBody.Filter)))
             return List.of();
+        if (output.sync() != null && ValidationNestExpansion.shape(steps)
+                && output.routes().stream().allMatch(route -> steps.equals(route.steps()))) return steps;
         boolean chained = steps.size() > start + 1 && steps.get(start + 1).body() instanceof TransformBody.Nest;
         if (chained && start != 0) return List.of();
         int end = steps.getLast().body() instanceof TransformBody.MapProjection ? steps.size() - 1 : steps.size();

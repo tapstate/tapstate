@@ -62,6 +62,8 @@ final class ValidationOperatorCompiler {
                 continue;
             }
             var nest=ValidationNestPreflight.declare(output,draft,selected.artifacts()).orElse(null);
+            boolean expandedNest = nest != null && ValidationNestExpansion.shape(output.routes().getFirst().steps());
+            if (expandedNest && !ValidationNestExpansion.eligible(scope, output, draft, inputs)) return null;
             var join=scope.join(draft.mappingId());
             var aliases=join==null?null:ValidationSelectedDeclarations.physicalAliases(output,
                     ValidationSelectedDeclarations.singleOperator(output).orElseThrow(),selected.artifacts()).orElseThrow();
@@ -89,7 +91,7 @@ final class ValidationOperatorCompiler {
                         && field.type() == io.tapstate.core.common.TapstateType.ARRAY)) return null;
             }
             var confirmed = confirmations.get(draft.mappingId());
-            if (aggregate==null && !replay && !preservesIdentity(scope,output,draft,inputs.getFirst(),confirmed)) return null;
+            if (aggregate==null && !replay && !expandedNest && !preservesIdentity(scope,output,draft,inputs.getFirst(),confirmed)) return null;
             List<String> physicalFields=null;
             var derived=new HashMap<String,String>();
             if(aggregate!=null){
@@ -130,7 +132,7 @@ final class ValidationOperatorCompiler {
                     scope.require();
                 }
             }
-            boolean preservesRoots = aggregate==null && !replay && output.steps().values().stream().noneMatch(step -> step.body() instanceof TransformBody.Filter);
+            boolean preservesRoots = aggregate==null && !replay && !expandedNest && output.steps().values().stream().noneMatch(step -> step.body() instanceof TransformBody.Filter);
             if(union)preservesRoots=preservesRoots && output.sync().writeMode()==WriteMode.APPEND;
             if (join!=null) {
                 var fact=join.factSource();

@@ -112,6 +112,7 @@ final class ValidationOperatorProgram {
                     switch (step.body()) {
                         case TransformBody.Nest ignored -> "nest-v1";
                         case TransformBody.Filter ignored -> "nest-filter-v1";
+                        case TransformBody.Unwind ignored -> "nest-ordinal-count-v1";
                         case TransformBody.MapProjection ignored -> "nest-map-v1";
                         default -> throw invalid("nestRule");
                     },
@@ -210,7 +211,12 @@ final class ValidationOperatorProgram {
                     if (ref==null || !ref.contentHash().equals(relation.artifactHash())) throw invalid("relationArtifact");
                 }
                 var nest = ValidationSelectedDeclarations.nestRoute(output);
-                if (!nest.isEmpty() && nest.stream().noneMatch(step -> step.body() instanceof TransformBody.Filter)
+                if (ValidationNestExpansion.shape(nest)) {
+                    if (saved.original().task().settings().full().method() != ValidationMethod.COUNT
+                            || binding.source().strategy() != ORDERED_SCAN || binding.relations().size() != 1
+                            || binding.relations().getFirst().shape() != ValidationOperatorBinding.Shape.ARRAY)
+                        throw invalid("nestOrdinalCount");
+                } else if (!nest.isEmpty() && nest.stream().noneMatch(step -> step.body() instanceof TransformBody.Filter)
                         && saved.original().task().settings().full().method() == ValidationMethod.COUNT
                         && binding.source().strategy() != NATIVE_COUNT) throw invalid("nestCount");
                 continue;

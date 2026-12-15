@@ -279,6 +279,45 @@ class ValidationNestTreeTest {
         });
     }
 
+    @Test void aGatherExpandedByOrdinalCountsCompleteMembersOnly() {
+        var fixture = new Fixture();
+        fixture.singleGather = true;
+        fixture.data.put("items", List.of(rootItem(12), rootItem(11), item(13)));
+        assertThat(fixture.expanded()).isEqualTo(2);
+        assertThat(fixture.opened).containsExactly("items");
+        fixture.data.put("items", List.of());
+        assertThat(fixture.expanded()).isZero();
+        fixture.data.put("items", List.of(rootItem(11), rootItem(11)));
+        assertThatThrownBy(fixture::expanded).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(ValidationError.READ_FAILED));
+        fixture.sourceElement = "absent";
+        fixture.data.put("items", List.of(rootItem(12)));
+        assertThatThrownBy(fixture::expanded).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(ValidationError.READ_FAILED));
+        fixture.cursors.forEach(cursor -> {
+            assertThat(cursor.closed).isTrue();
+            assertThat(cursor.borrowed).isEqualTo(cursor.released);
+        });
+    }
+
+    @Test void anExpansionCannotCountPastTheMemberBudgetOrOpenAfterCancellation() {
+        var fixture = new Fixture();
+        fixture.singleGather = true;
+        fixture.rowLimit = 2;
+        fixture.data.put("items", List.of(rootItem(11), rootItem(12)));
+        var stopped = new TapstateException(ValidationError.READ_CANCELLED, Map.of("table", "items"), null);
+        var tree = fixture.tree();
+        assertThatThrownBy(() -> tree.countExpandedMembers(ROOT, "root-source", row(order()), CLOCK,
+                () -> { throw stopped; }, fixture.rule("root"), "seq")).isSameAs(stopped);
+        assertThat(fixture.opened).isEmpty();
+        assertThatThrownBy(fixture::expanded).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED));
+        assertThat(fixture.cursors).isNotEmpty().allSatisfy(cursor -> {
+            assertThat(cursor.closed).isTrue();
+            assertThat(cursor.borrowed).isEqualTo(cursor.released);
+        });
+    }
+
     @Test void arraySizeCannotChooseAWinnerForDuplicateSourceMemberKeys() {
         var fixture = new Fixture(); fixture.rootArrayOnly = true;
         fixture.data.put("items", List.of(rootItem(11), rootItem(11)));
@@ -338,6 +377,7 @@ class ValidationNestTreeTest {
         final List<String> opened = new ArrayList<>(); final List<Cursor> cursors = new ArrayList<>();
         final AtomicInteger queryIds = new AtomicInteger(); boolean partialProduct; boolean failProduct; int queryLimit = 20;
         boolean excludeItems; String sourceElement = "id"; boolean noChildren; long bytes = 32 * 1024 * 1024;
+        boolean singleGather;
         boolean wideTarget; boolean foreignEvidence; boolean partialItem; int rowLimit = 100; boolean rootArrayOnly; boolean flat; boolean flatChildren; boolean flatOptionalObject; boolean flatKeys; String predicate;
         Fixture() {
             data.put("root", List.of(order())); data.put("customer", List.of(Map.of("id", 9, "name", "Ada")));
@@ -353,10 +393,13 @@ class ValidationNestTreeTest {
                                 identity("target", ((Number) raw.fields().get("id")).longValue()));
                     });
         }
+        long expanded() {
+            return tree().countExpandedMembers(ROOT, "root-source", row(order()), CLOCK, () -> {}, rule("root"), "seq");
+        }
         boolean participates() { return tree().countParticipation(ROOT, "root-source", row(data.get("root").getFirst()), CLOCK, () -> {}, rule("root")); }
         ValidationNestTree tree() {
             var product = embed("product", Map.of("id", "product_id"), EmbedAs.OBJECT, List.of());
-            var items = embed("items", Map.of("customer_id", "id"), EmbedAs.ARRAY, List.of(product));
+            var items = embed("items", Map.of("customer_id", "id"), EmbedAs.ARRAY, singleGather ? List.of() : List.of(product));
             var customer = embed("customer", Map.of("id", "customer_id"), EmbedAs.OBJECT, List.of(items));
             var shipping = embed("shipping", Map.of("id", "shipping_id"), EmbedAs.OBJECT, List.of());
             if (flat) {
@@ -369,7 +412,7 @@ class ValidationNestTreeTest {
                         null, List.of("ship_key"), null, null, null, children);
             }
             var root = new NestRoot("root", List.of("id"), null, null, noChildren ? List.of()
-                    : rootArrayOnly ? List.of(items) : flat ? List.of(shipping) : List.of(customer, shipping));
+                    : rootArrayOnly || singleGather ? List.of(items) : flat ? List.of(shipping) : List.of(customer, shipping));
             var plan = ValidationNestRelations.compile("tree", root,
                     data.keySet(), Map.of(), new ValidationNestRelations.Limits(16, 8, 1024 * 1024));
             var bindings = new LinkedHashMap<List<String>, ValidationNestTree.Binding>(); bind(plan.children(), bindings);

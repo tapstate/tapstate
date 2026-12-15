@@ -28,6 +28,7 @@ final class ValidationNestedProgram {
     private final Map<List<String>, ValidationNestTree.Contribution> contributions;
     private final Map<List<String>,List<ValidationOperatorBinding.Relation>> paths = new HashMap<>();
     private final ValidationNestBranches branches;
+    private final String expansionIndex;
 
     ValidationNestedProgram(ValidationSavedDeclarations saved, ValidationTaskSpec.Mapping mapping) {
         this(saved, mapping, new RollupFold.Validation(), () -> {});
@@ -44,6 +45,9 @@ final class ValidationNestedProgram {
         }
         var declaration = ValidationNestPreflight.declare(saved.mapping(mapping.mappingId()),mapping,saved.artifacts())
                 .orElseThrow(ValidationNestedProgram::invalid);
+        var steps = ValidationSelectedDeclarations.nestRoute(saved.mapping(mapping.mappingId()));
+        expansionIndex = ValidationNestExpansion.shape(steps)
+                ? ((TransformBody.Unwind) steps.getLast().body()).includeArrayIndex() : null;
         prefix = declaration.prefix().isEmpty() ? Optional.empty()
                 : Optional.of(ValidationLinearRules.compile(mapping.outputId(), declaration.prefix(), ValidationOperatorProgram.LIMITS));
         long prefixBytes = prefix.map(program -> program.retainedBytes() + 5L * ROW.bytes()).orElse(0L);
@@ -101,6 +105,9 @@ final class ValidationNestedProgram {
             var physical = physical(mapping.source(), source, raw);
             var observation = new ValidationObservation(run,
                     new ValidationRoot(mapping.mappingId(), mapping.outputId(), physical.actualKey(), List.of()), 1);
+            if (expansionIndex != null)
+                return tree.countExpandedMembers(observation, sourceReadId, raw, clock, guard,
+                        (context, parent) -> rootRow(context, source, parent, guard), expansionIndex);
             return tree.countParticipation(observation, sourceReadId, raw, clock, guard,
                     (context, parent) -> rootRow(context, source, parent, guard)) ? 1 : 0;
         };
