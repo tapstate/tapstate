@@ -28,7 +28,7 @@ final class StoredObservationFacts {
             }
             return facts.equals(original.facts()) ? original : new Observation(id, original.state(), original.metrics(),
                     original.snapshot(), original.positions(), original.failure(), original.observedAt(), facts,
-                    original.initialLoad());
+                    original.initialLoad(), original.lastIncrementalEvent());
         }
     }
 

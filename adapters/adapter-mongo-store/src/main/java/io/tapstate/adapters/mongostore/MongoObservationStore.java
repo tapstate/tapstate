@@ -8,12 +8,15 @@ import io.tapstate.core.lifecycle.MetricPoint;
 import io.tapstate.core.lifecycle.MetricType;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.core.lifecycle.InitialLoad;
+import io.tapstate.core.lifecycle.LastIncrementalEvent;
 import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.TableSnapshot;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.ObservationStore;
 import org.bson.Document;
+import org.bson.RawBsonDocument;
+import org.bson.codecs.DocumentCodec;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -48,6 +51,10 @@ import java.util.TreeMap;
  */
 public final class MongoObservationStore implements ObservationStore {
 
+    static final String LAST_INCREMENTAL_EVENT = "lastIncrementalEvent";
+    static final int MAX_LAST_INCREMENTAL_EVENT_BYTES = 16 * 1024;
+    private static final DocumentCodec BSON_CODEC = new DocumentCodec();
+
     private final MongoCollection<Document> collection;
 
     public MongoObservationStore(MongoCollection<Document> collection) {
@@ -62,6 +69,7 @@ public final class MongoObservationStore implements ObservationStore {
         Document fields = toDocument(observation);
         fields.remove("_id");
         fields.remove("initialLoad");
+        fields.remove(LAST_INCREMENTAL_EVENT);
         Document update = new Document("$set", fields);
         Document absent = new Document();
         if (observation.observedAt() == null) absent.append("observedAt", "");
@@ -132,6 +140,10 @@ public final class MongoObservationStore implements ObservationStore {
                     .append("observedAt", Date.from(load.observedAt())).append("readMode", load.readMode())
                     .append("tables", tables));
         }
+        if (observation.lastIncrementalEvent() != null) {
+            document.append(LAST_INCREMENTAL_EVENT, encodeLastIncrementalEvent(
+                    observation.lastIncrementalEvent(), observation.pipelineId()));
+        }
         if (observation.observedAt() != null) {
             // Stored as a BSON date, not a string: the server can then order and expire on it, and a
             // lexicographic sort over an instant is not a chronological one. Absent when the publisher did
@@ -159,7 +171,7 @@ public final class MongoObservationStore implements ObservationStore {
         }
         return new Observation(id, parseState(state, id), readMetrics(document, id), readSnapshot(document, id),
                 readPositions(document, id), readFailure(document, id), readObservedAt(document, id),
-                readFacts(document, id), readInitialLoad(document, id));
+                readFacts(document, id), readInitialLoad(document, id), readLastIncrementalEvent(document, id));
     }
 
     /**
@@ -492,6 +504,42 @@ public final class MongoObservationStore implements ObservationStore {
             return new InitialLoad(runKey, at.toInstant(), mode, rows);
         } catch (IllegalArgumentException invalid) {
             throw corrupt(id, "initialLoad");
+        }
+    }
+
+    static Document encodeLastIncrementalEvent(LastIncrementalEvent watermark, String pipelineId) {
+        Document bySource = new Document();
+        new TreeMap<>(watermark.bySource()).forEach((binding, timestamp) ->
+                bySource.append(binding, Date.from(timestamp)));
+        Document encoded = new Document("at", Date.from(watermark.at())).append("bySource", bySource);
+        int size = new RawBsonDocument(new Document(LAST_INCREMENTAL_EVENT, encoded), BSON_CODEC)
+                .getByteBuffer().remaining();
+        if (size > MAX_LAST_INCREMENTAL_EVENT_BYTES) {
+            throw new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", String.valueOf(pipelineId)), null);
+        }
+        return encoded;
+    }
+
+    static LastIncrementalEvent readLastIncrementalEvent(Document document, String id) {
+        if (!document.containsKey(LAST_INCREMENTAL_EVENT)) return null;
+        try {
+            if (!(document.get(LAST_INCREMENTAL_EVENT) instanceof Document watermark)
+                    || !watermark.keySet().equals(java.util.Set.of("at", "bySource"))
+                    || !(watermark.get("at") instanceof Date at)
+                    || !(watermark.get("bySource") instanceof Document rawSources)
+                    || rawSources.isEmpty()) {
+                throw corrupt(id, LAST_INCREMENTAL_EVENT);
+            }
+            Map<String, Instant> bySource = new TreeMap<>();
+            for (var entry : rawSources.entrySet()) {
+                if (!(entry.getValue() instanceof Date ts)) {
+                    throw corrupt(id, LAST_INCREMENTAL_EVENT);
+                }
+                bySource.put(entry.getKey(), ts.toInstant());
+            }
+            return new LastIncrementalEvent(at.toInstant(), bySource);
+        } catch (IllegalArgumentException invalid) {
+            throw corrupt(id, LAST_INCREMENTAL_EVENT);
         }
     }
 
