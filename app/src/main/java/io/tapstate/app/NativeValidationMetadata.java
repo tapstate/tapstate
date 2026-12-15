@@ -100,7 +100,7 @@ final class NativeValidationMetadata {
     }
 
     private void requireOperators(ValidationSavedDeclarations saved, ValidationMethod method,
-                                  ValidationMemberResources.Metadata retained, Runnable original) {
+                                  ValidationMemberResources.Metadata retained, NativeValidationOwnerReservations.StartupCheck original) {
         var task = saved.original().task();
         var comparison = task.comparison();
         var selections = new ArrayList<ValidationSelectedDeclarations.Choice>();
@@ -142,7 +142,7 @@ final class NativeValidationMetadata {
     }
 
     void requireSavedFull(ValidationSavedDeclarations saved,ValidationMethod method,ValidationMemberResources.Metadata retained,
-                          Runnable original){
+                          NativeValidationOwnerReservations.StartupCheck original){
         var declarations=ValidationDirectMappings.declare(saved);
         if(saved.original().task().comparison().hasOperatorBindings()) {
             requireOperators(saved,method,retained,original);
@@ -197,11 +197,11 @@ final class NativeValidationMetadata {
         private final Map<String,List<ValidationEvaluation.Input>> operatorInputs = new HashMap<>();
         List<ValidationEvaluation.Input> inputs(String id) { require(); return operatorInputs.getOrDefault(id,List.of()); }
         private long artifactBytes,modelBytes,relationshipBytes;private boolean closed,returned;
-        private final Runnable startup;
+        private final NativeValidationOwnerReservations.StartupCheck startup;
         private Scope(ValidationMemberResources.Metadata frame, Instant deadline, ValidationMethod method) {
             this(frame, deadline, method, null);
         }
-        private Scope(ValidationMemberResources.Metadata frame, Instant deadline, ValidationMethod method, Runnable startup) {
+        private Scope(ValidationMemberResources.Metadata frame, Instant deadline, ValidationMethod method, NativeValidationOwnerReservations.StartupCheck startup) {
             this.frame = frame;
             this.deadline = deadline;
             this.method = method;
@@ -362,8 +362,8 @@ final class NativeValidationMetadata {
                                                       List<ValidationDirectMappings.Declared> directSources) {
             var ref = artifact(resource);
             var connection = new ConnectionConfig(resource.id(), resource.connector(), resource.config());
-            var probe = startup == null ? member.admitProbe() : member.admitStartupProbe(clock, deadline, () -> {
-                startup.run();
+            var probe = startup == null ? member.admitProbe() : member.admitStartupProbe(clock, deadline, startup.original(), () -> {
+                startup.active().run();
                 require();
             });
             synchronized(this){if(closed){probe.close();throw invalid("scopeClosed");}active.add(probe);}

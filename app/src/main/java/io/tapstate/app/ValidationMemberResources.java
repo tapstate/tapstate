@@ -24,6 +24,7 @@ final class ValidationMemberResources implements AutoCloseable {
     record Snapshot(ValidationLocalBudget.Snapshot data, ValidationLocalBudget.Amount processReserved, int processors, int processorCapacity, int metadataFrames) {}
     private final io.tapstate.core.validation.ValidationMetadataBudget metadata;
     private final Semaphore originalStopSlots=new Semaphore(1);
+    private final Semaphore progressWaiter = new Semaphore(1);
     ValidationMemberResources(){this(new io.tapstate.core.validation.ValidationMetadataBudget());}
     ValidationMemberResources(io.tapstate.core.validation.ValidationMetadataBudget metadata){this.metadata=Objects.requireNonNull(metadata); }
     private final Map<Key, State> members = new HashMap<>();
@@ -64,6 +65,44 @@ final class ValidationMemberResources implements AutoCloseable {
         private volatile boolean retired;
         private Member(State state, Runnable active, boolean compatible) { this.state = state; this.active = active; this.compatible = compatible; }
         Metadata admitMetadata() {return admitMetadata(false);}
+        /** Wait for physical exit of the exact original probe. No progress data is read under its lease. */
+        Metadata progressAfterProbe(ValidationOwnerRouter.Request original, long deadline, TapstateException busy) {
+            var probe = startupProbe(original);
+            if (probe == null || !progressWaiter.tryAcquire()) throw busy;
+            try (var waiting = reserve(new ValidationLocalBudget.Amount(64L * 1024, 1, 0, 0), 0)) {
+                for (;;) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) throw busy;
+                    probe.released.get(remaining, TimeUnit.NANOSECONDS);
+                    if (System.nanoTime() - deadline >= 0) throw busy;
+                    try {
+                        return admitMetadata();
+                    } catch (TapstateException refused) {
+                        // A sequential probe for the same command can win the frame before this reader wakes.
+                        if (refused.code() != ValidationError.VALUE_LIMIT_EXCEEDED
+                                || !"validation.metadataFrames".equals(refused.args().get("limit"))) throw refused;
+                        probe = startupProbe(original);
+                        if (probe == null) throw refused;
+                    }
+                }
+            } catch (TimeoutException timeout) {
+                throw busy;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new TapstateException(ValidationError.EXECUTION_CANCELLED, Map.of("node", state.key.node()), interrupted);
+            } catch (ExecutionException failed) {
+                busy.addSuppressed(failed.getCause());
+                throw busy;
+            } finally {
+                progressWaiter.release();
+            }
+        }
+        private Probe startupProbe(ValidationOwnerRouter.Request original) {
+            synchronized (ValidationMemberResources.this) {
+                return probes.stream().filter(item -> item.member == this && original.equals(item.startup))
+                        .findFirst().orElse(null);
+            }
+        }
         Metadata admitMaintenanceMetadata() {return admitMetadata(true);}
         Metadata admitRetainedMetadata(){return admitRetainedMetadata(1).getFirst();}
         List<Metadata> admitRetainedMetadata(int frames){
@@ -116,12 +155,14 @@ final class ValidationMemberResources implements AutoCloseable {
         Probe admitRead(boolean consumer, long bytes){
             return admitRead(consumer, bytes, admitWorkMetadata());
         }
-        Probe admitStartupProbe(java.time.Clock clock, java.time.Instant deadline, Runnable active) {
+        Probe admitStartupProbe(java.time.Clock clock, java.time.Instant deadline, ValidationOwnerRouter.Request original, Runnable active) {
             require();
             active.run();
             var immediate = metadata.tryStartupProbe(this);
             var frame = immediate != null ? checkedMetadata(immediate) : awaitWorkMetadata(clock, deadline, active);
-            return admitRead(false, 16L * 1024 * 1024, frame);
+            var probe = admitRead(false, 16L * 1024 * 1024, frame);
+            synchronized (ValidationMemberResources.this) { probe.startup = original; }
+            return probe;
         }
         private Probe admitRead(boolean consumer, long bytes, Metadata frame) {
             Unbound allocation=null;
@@ -291,6 +332,7 @@ final class ValidationMemberResources implements AutoCloseable {
         private final CompletableFuture<Void> released=new CompletableFuture<>();
         private final io.tapstate.core.validation.ValidationFailureLatch failure=new io.tapstate.core.validation.ValidationFailureLatch();
         private final ExecutorService query=new ProbeExecutor(queries),decode=new ProbeExecutor(decoders),consumer=new ProbeExecutor(checks);
+        private ValidationOwnerRouter.Request startup;
         private final int workerLimit;
         private int workers;private boolean retiring,returned;private ScheduledFuture<?> retry;
         Probe(Member member,Metadata frame,Unbound allocation,int workerLimit){this.member=member;this.frame=frame;this.allocation=allocation;this.workerLimit=workerLimit;}

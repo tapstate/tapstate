@@ -24,10 +24,10 @@ final class NativeValidationStartup implements NativeValidationOwnerReservations
         this.metadata=Objects.requireNonNull(metadata);
     }
     @Override public NativeValidationOwnerReservations.StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec){
-        return inspect(saved,spec,null,active);
+        return inspect(saved,spec,null,null);
     }
     @Override public NativeValidationOwnerReservations.StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec,
-            ValidationMemberResources.Metadata retained, Runnable original){
+            ValidationMemberResources.Metadata retained, NativeValidationOwnerReservations.StartupCheck original){
         active.run();
         // An independent full scan does not inherit a joint-start readiness barrier.
         if(spec.mode()==ValidationMode.FULL){

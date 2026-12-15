@@ -877,7 +877,9 @@ class NativeValidationOwnerReservationsIT {
                             return startup.inspect(saved,spec);
                         }
                         @Override public NativeValidationOwnerReservations.StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec,
-                                ValidationMemberResources.Metadata retained, Runnable active) { return startup.inspect(saved,spec,retained,active); }
+                                ValidationMemberResources.Metadata retained, NativeValidationOwnerReservations.StartupCheck check) {
+                            return startup.inspect(saved, spec, retained, check);
+                        }
                     },facts);
         }
         @Override public void close() {

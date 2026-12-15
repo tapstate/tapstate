@@ -91,13 +91,36 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
     Response stop(ValidationOperation original){return response(original,Verb.STOP,null);}
 
     private Response response(ValidationOperation original,Verb verb,java.time.Instant latest){
-        var scope=new ResponseScope();
+        var scope = verb == Verb.READ ? progressScope(original) : new ResponseScope();
         try{return new RetainedResponse(scope,route(original,verb,scope,latest));}
         catch(RuntimeException|Error failed){scope.close();throw failed;}
     }
+    private ResponseScope progressScope(ValidationOperation original) {
+        long start = System.nanoTime();
+        try {
+            return new ResponseScope();
+        } catch (TapstateException busy) {
+            if (busy.code() != ValidationError.VALUE_LIMIT_EXCEEDED || !"validation.metadataFrames".equals(busy.args().get("limit"))
+                    || !context.equals(original.context())) throw busy;
+            synchronized (entries) {
+                var entry = entries.get(Key.of(original));
+                if (entry == null || entry.latest != null || !entry.original.equals(original) || entry.stop
+                        || !entry.inFlight || !entry.reservationAttempted || entry.owner != null) throw busy;
+            }
+            long deadline = start + Math.min(ioTimeoutNanos, TimeUnit.MILLISECONDS.toNanos(500));
+            var frame = resources.progressAfterProbe(request(original), deadline, busy);
+            return new ResponseScope(frame, ioTimeoutNanos - (System.nanoTime() - start));
+        }
+    }
     private final class ResponseScope implements AutoCloseable {
         private boolean skippedLate;
-        private final ValidationMemberResources.Metadata frame=resources.admitMetadata();
+        private final ValidationMemberResources.Metadata frame;
+        private final long lookupTimeout;
+        ResponseScope() { this(resources.admitMetadata(), ioTimeoutNanos); }
+        ResponseScope(ValidationMemberResources.Metadata frame, long lookupTimeout) {
+            this.frame = frame;
+            this.lookupTimeout = lookupTimeout;
+        }
         private final Set<ValidationMemberResources.Control> controls=new HashSet<>(),continuations=new HashSet<>();private boolean retiring,returned;
         synchronized void require(){frame.requireRetained(resources);if(retiring)throw invalid("entry.responseClosed");}
         ValidationMemberResources.Control control(){return control(false);}
@@ -133,7 +156,8 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
         require();Objects.requireNonNull(original);
         if(!context.cluster().equals(original.context().cluster()))return status(original,Outcome.REJECTED,null);
         // CONFIG is consulted before either a fresh entry or an original command. Missing facts grant nothing.
-        var checked=paid(scope,()->lookup(original));
+        if (scope.lookupTimeout <= 0) throw cancelled(new TimeoutException());
+        var checked=paid(scope.control(),()->lookup(original),scope.lookupTimeout);
         if(checked.known()==null&&verb==Verb.START&&!checked.eligible())return checked.refusal();
         var target=member.getCluster().getMembers().stream().filter(value->matches(original.context(),value)).findFirst().orElse(null);
         if(target==null)return checked.known()!=null?checked.known().passive():status(original,verb==Verb.START?Outcome.REJECTED:Outcome.UNKNOWN,null);
@@ -478,12 +502,15 @@ final class NativeValidationStartCoordinator implements AutoCloseable {
     private static Fence fence(ValidationTaskStore.Snapshot saved){return saved==null?null:new Fence(saved.task().generation(),saved.full().nextStartSequence(),saved.closed());}
     private <T>T paid(ResponseScope scope,java.util.concurrent.Callable<T> command){return paid(scope.control(),command);}
     private <T>T paid(ValidationMemberResources.Control control,java.util.concurrent.Callable<T> command){
+        return paid(control, command, ioTimeoutNanos);
+    }
+    private <T>T paid(ValidationMemberResources.Control control,java.util.concurrent.Callable<T> command,long timeoutNanos){
         var value=new CompletableFuture<T>();var answer=new CompletableFuture<T>();
         control.released().whenComplete((ignored,failed)->{if(failed!=null)answer.completeExceptionally(failed);
             else value.whenComplete((result,problem)->{if(problem==null)answer.complete(result);else answer.completeExceptionally(problem);});});
         try{
             control.execute(()->{try{value.complete(command.call());}catch(Throwable failed){value.completeExceptionally(failed);if(failed instanceof Error fatal)throw fatal;}});
-            return answer.get(ioTimeoutNanos,TimeUnit.NANOSECONDS);
+            return answer.get(timeoutNanos,TimeUnit.NANOSECONDS);
         }catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw cancelled(interrupted);}
         catch(TimeoutException timeout){throw cancelled(timeout);}
         catch(ExecutionException failed){var cause=failed.getCause();if(cause instanceof Error fatal)throw fatal;if(cause instanceof RuntimeException runtime)throw runtime;throw new IllegalStateException("validation control failed",cause);}

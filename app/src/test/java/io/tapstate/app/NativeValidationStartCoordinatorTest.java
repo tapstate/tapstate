@@ -17,6 +17,80 @@ import static org.mockito.Mockito.*;
 /** Real member routing and paid I/O over bounded CONFIG fixtures; not connector or durable admission acceptance. */
 class NativeValidationStartCoordinatorTest {
     private static final UUID GENERATION=UUID.randomUUID();
+    @Test @Timeout(30) void theOriginalProgressLookupRechecksConfigurationAfterItsStartupProbeReleases() throws Exception {
+        checkOriginalLookup(false);
+        checkOriginalLookup(true);
+    }
+
+    private static void checkOriginalLookup(boolean retire) throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var resumed = new CountDownLatch(1);
+        try (var routing = new ValidationOwnerRouterTest.Fixture(Duration.ofSeconds(5));
+             var process = new ValidationMemberResources()) {
+            routing.install(2, Set.of("a"));
+            var member = process.bind("cluster", "a", "boot-a", 2, () -> {});
+            var config = configuration();
+            var tasks = config.validationTasks(() -> {});
+            var reads = new AtomicInteger();
+            when(tasks.read("flow", "task")).thenAnswer(call -> {
+                reads.incrementAndGet();
+                return Optional.of(snapshot("flow", "task"));
+            });
+            routing.behaviors.put("a", request -> {
+                var pair = member.admitRetainedMetadata(2);
+                try (var probe = member.admitStartupProbe(java.time.Clock.systemUTC(), java.time.Instant.now().plusSeconds(4),
+                        request, () -> {})) {
+                    probe.require();
+                    entered.countDown();
+                    if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("probe was not released");
+                    probe.close();
+                    if (!resumed.await(5, TimeUnit.SECONDS)) throw new AssertionError("progress did not finish");
+                    return new ValidationOwnerRouter.Result(ValidationOwnerRouter.Outcome.REJECTED, null, null);
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(error);
+                } finally { pair.forEach(ValidationMemberResources.Metadata::close); }
+            });
+            try (var coordinator = new NativeValidationStartCoordinator(routing.a, config, routing.left, member, process, () -> {})) {
+                var operation = operation(coordinator.context());
+                try (var response = coordinator.start(operation)) {
+                    assertThat(response.value().outcome()).isEqualTo(ValidationOperation.Outcome.PENDING);
+                }
+                try {
+                    assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+                    int previous = reads.get();
+                    assertThat(member.snapshot().metadataFrames()).isEqualTo(4);
+                    var read = new FutureTask<>(() -> {
+                        try (var response = coordinator.read(operation)) { return response.value(); }
+                    });
+                    var waiter = Thread.ofPlatform().daemon().start(read);
+                    try {
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                        while (waiter.getState() != Thread.State.TIMED_WAITING && waiter.isAlive() && System.nanoTime() < deadline)
+                            Thread.sleep(1);
+                        assertThat(waiter.getState()).isEqualTo(Thread.State.TIMED_WAITING);
+                        assertThat(reads).hasValue(previous);
+                        if (retire) {
+                            coordinator.close();
+                            release.countDown();
+                            assertThatThrownBy(() -> read.get(2, TimeUnit.SECONDS))
+                                    .isInstanceOf(ExecutionException.class).hasCauseInstanceOf(io.tapstate.core.common.TapstateException.class);
+                            assertThat(reads).hasValue(previous);
+                            return;
+                        }
+                        release.countDown();
+                        var projected = read.get(2, TimeUnit.SECONDS);
+                        assertThat(projected.original()).isEqualTo(operation);
+                        assertThat(projected.outcome()).isEqualTo(ValidationOperation.Outcome.PENDING);
+                        assertThat(reads).hasValue(previous + 1);
+                        assertThat(routing.calls.get("a")).hasValue(1);
+                    } finally { waiter.interrupt(); waiter.join(2000); }
+                } finally { release.countDown(); resumed.countDown(); }
+            }
+        }
+    }
+
     @Test @Timeout(30) void liveAndMissingOwnerClaimsCannotOpenASuccessorAttempt() {
         for(boolean live:List.of(true,false))try(var routing=new ValidationOwnerRouterTest.Fixture(Duration.ofSeconds(5),1);var process=new ValidationMemberResources()){
             var resources=process.bind("cluster","a","boot-a",2,()->{});var configuration=configuration();

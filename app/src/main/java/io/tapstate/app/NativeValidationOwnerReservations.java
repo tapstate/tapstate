@@ -28,10 +28,11 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
     private static final int MAX_PIPELINES = 64, MAX_OPERATIONS = 128;
     private static final long HANDOFF_NANOS = Duration.ofSeconds(30).toNanos();
     private static final ValidationLocalBudget.Amount CONTROL_ENVELOPE=new ValidationLocalBudget.Amount(64L*1024,1,0,0);
+    record StartupCheck(Request original, Runnable active) {}
     @FunctionalInterface interface Startup {
         StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec);
         default StartupGate inspect(ValidationSavedDeclarations saved, ValidationRunSpec spec,
-                                    ValidationMemberResources.Metadata retained, Runnable active){
+                                    ValidationMemberResources.Metadata retained, StartupCheck check){
             return inspect(saved,spec);
         }
     }
@@ -238,10 +239,10 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                 var selected = saved.mode(operation.spec.mode());
                 if (selected.permission() != null && selected.permission().start().sequence() == request.startSequence()) return operation.reject();
                 if (selected.nextStartSequence() != request.startSequence()) return operation.reject();
-                operation.startup = startup.inspect(operation.declarations, operation.spec, operation.metadata, () -> {
+                operation.startup = startup.inspect(operation.declarations, operation.spec, operation.metadata, new StartupCheck(request, () -> {
                     requireActive();
                     if (operation.cancelled.get()) throw new NativeValidationCancellation(node.get().owner().nodeId());
-                });
+                }));
                 operation.dataEnvelope=envelope(saved,operation.spec);
                 operation.unbound = resources.reserve(operation.startup.controlOnly()?CONTROL_ENVELOPE:operation.dataEnvelope, operation.startup.controlOnly()?0:1);
                 operation.claimUncertain = true;

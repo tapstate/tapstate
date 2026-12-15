@@ -95,6 +95,93 @@ class ValidationMemberResourcesTest {
             } finally { release.countDown(); }
         } finally { release.countDown(); }
     }
+    @Test @org.junit.jupiter.api.Timeout(10)
+    void aSecondProbeForTheSameOperationSharesTheOriginalProgressDeadline() throws Exception {
+        var original = new ValidationOwnerRouter.Request("flow", "task", UUID.randomUUID(), 1, 1, "FULL", UUID.randomUUID(), "run");
+        var busy = new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED, Map.of("limit", "validation.metadataFrames"), null);
+        var clock = java.time.Clock.systemUTC();
+        var reader = new java.util.concurrent.atomic.AtomicReference<Thread>();
+        var next = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+        try (var process = new ValidationMemberResources()) {
+            var member = process.bind("cluster", "node", "boot", 4, () -> {
+                if (Thread.currentThread() == reader.get()) {
+                    var action = next.getAndSet(null);
+                    if (action != null) action.run();
+                }
+            });
+            var pair = member.admitRetainedMetadata(2);
+            var second = new java.util.concurrent.atomic.AtomicReference<ValidationMemberResources.Probe>();
+            try (var entry = member.admitMetadata();
+                 var probe = member.admitStartupProbe(clock, clock.instant().plusSeconds(4), original, () -> {})) {
+                var read = new FutureTask<>(() -> member.progressAfterProbe(original, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500), busy));
+                var waiter = Thread.ofPlatform().daemon().unstarted(read);
+                reader.set(waiter);
+                waiter.start();
+                try {
+                    awaitMetadataWait(waiter);
+                    next.set(() -> second.set(member.admitStartupProbe(clock, clock.instant().plusSeconds(4), original, () -> {})));
+                    probe.close();
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+                    while (second.get() == null && waiter.isAlive() && System.nanoTime() < deadline) Thread.sleep(1);
+                    assertThat(second.get()).isNotNull();
+                    awaitMetadataWait(waiter);
+                    second.get().close();
+                    try (var frame = read.get(2, TimeUnit.SECONDS)) {
+                        frame.requireRetained(member);
+                        entry.requireRetained(member);
+                    }
+                } finally {
+                    waiter.interrupt();
+                    waiter.join(2000);
+                    if (second.get() != null) second.get().close();
+                }
+            } finally { pair.forEach(ValidationMemberResources.Metadata::close); }
+            assertThat(member.snapshot().metadataFrames()).isZero();
+        }
+    }
+
+    @Test @org.junit.jupiter.api.Timeout(10)
+    void onlyOneMatchingProgressReadCanWaitForTheProbeToPhysicallyDrain() throws Exception {
+        var clock = java.time.Clock.systemUTC();
+        var original = new ValidationOwnerRouter.Request("flow", "task", UUID.randomUUID(), 1, 1, "FULL", UUID.randomUUID(), "run");
+        var stale = new ValidationOwnerRouter.Request("flow", "task", original.taskGeneration(), 1, 1, "FULL", UUID.randomUUID(), "run");
+        var busy = new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED, Map.of("limit", "validation.metadataFrames"), null);
+        try (var process = new ValidationMemberResources()) {
+            var member = process.bind("cluster", "node", "boot", 4, () -> {});
+            var pair = member.admitRetainedMetadata(2);
+            var workers = new CompletableFuture<Void>();
+            var rows = new CompletableFuture<Void>();
+            try (var entry = member.admitMetadata();
+                 var probe = member.admitStartupProbe(clock, clock.instant().plusSeconds(4), original, () -> {})) {
+                probe.retain(() -> {}, workers, rows);
+                assertThatThrownBy(() -> member.progressAfterProbe(stale, System.nanoTime() + TimeUnit.SECONDS.toNanos(20), busy))
+                        .isSameAs(busy);
+                assertThatThrownBy(() -> member.progressAfterProbe(original, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(20), busy))
+                        .isSameAs(busy);
+                var result = new FutureTask<>(() -> member.progressAfterProbe(original, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500), busy));
+                var waiter = Thread.ofPlatform().daemon().start(result);
+                try {
+                    awaitMetadataWait(waiter);
+                    assertThatThrownBy(() -> member.progressAfterProbe(original, System.nanoTime() + TimeUnit.SECONDS.toNanos(20), busy))
+                            .isSameAs(busy);
+                    probe.close();
+                    workers.complete(null);
+                    assertThat(result.isDone()).isFalse();
+                    assertThat(member.snapshot().metadataFrames()).isEqualTo(4);
+                    rows.complete(null);
+                    try (var response = result.get(2, TimeUnit.SECONDS)) {
+                        entry.requireRetained(member);
+                        response.requireRetained(member);
+                        pair.forEach(lease -> lease.requireRetained(member));
+                        assertThat(member.snapshot().metadataFrames()).isEqualTo(4);
+                    }
+                } finally { workers.complete(null); rows.complete(null); waiter.interrupt(); waiter.join(2000); }
+            } finally { pair.forEach(ValidationMemberResources.Metadata::close); }
+            assertThat(member.snapshot().metadataFrames()).isZero();
+            assertThat(member.snapshot().processReserved().isEmpty()).isTrue();
+        }
+    }
+
     @Test @org.junit.jupiter.api.Timeout(12)
     void startupProbeWaitsForOneControlButNeverForAnotherNativeWorker() throws Exception {
         var clock = java.time.Clock.systemUTC();
@@ -105,7 +192,9 @@ class ValidationMemberResourcesTest {
                 var cancelled = new AtomicBoolean();
                 try (var start = member.admitMetadata(); var progress = member.admitMetadata()) {
                     var deadline = clock.instant().plusMillis(action.equals("timeout") ? 500 : 4000);
-                    var result = new FutureTask<>(() -> member.admitStartupProbe(clock, deadline, () -> {
+                    var request = new ValidationOwnerRouter.Request("flow", "task", UUID.randomUUID(), 1, 1,
+                            "FULL", UUID.randomUUID(), "run");
+                    var result = new FutureTask<>(() -> member.admitStartupProbe(clock, deadline, request, () -> {
                         if (cancelled.get()) throw new NativeValidationCancellation("node");
                     }));
                     var waiter = Thread.ofPlatform().daemon().start(result);
@@ -120,7 +209,7 @@ class ValidationMemberResourcesTest {
                                 start.requireRetained(member);
                                 pair.forEach(lease -> lease.requireRetained(member));
                                 assertThat(member.snapshot().metadataFrames()).isEqualTo(4);
-                                assertThatThrownBy(() -> member.admitStartupProbe(clock, clock.instant().plusSeconds(20), () -> {}))
+                                assertThatThrownBy(() -> member.admitStartupProbe(clock, clock.instant().plusSeconds(20), request, () -> {}))
                                         .isInstanceOf(TapstateException.class);
                             }
                         } else {
