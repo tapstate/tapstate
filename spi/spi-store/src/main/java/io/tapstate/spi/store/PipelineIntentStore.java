@@ -57,9 +57,18 @@ public interface PipelineIntentStore {
     }
 
     /** Carries optional analytics through the existing intent CAS. */
-    record RunAnalytics(Instant startingAt, boolean stoppedAfterFailure, PipelineRunAttempt.Dimensions dimensions) {
+    record RunAnalytics(Instant startingAt, boolean stoppedAfterFailure, PipelineRunAttempt.Dimensions dimensions,
+            String analyticsActorId) {
+        public RunAnalytics {
+            analyticsActorId = PipelineRunAttempt.sanitizeActorId(analyticsActorId);
+        }
+
         public RunAnalytics(Instant startingAt, boolean stoppedAfterFailure) {
-            this(startingAt, stoppedAfterFailure, PipelineRunAttempt.Dimensions.EMPTY);
+            this(startingAt, stoppedAfterFailure, PipelineRunAttempt.Dimensions.EMPTY, null);
+        }
+
+        public RunAnalytics(Instant startingAt, boolean stoppedAfterFailure, PipelineRunAttempt.Dimensions dimensions) {
+            this(startingAt, stoppedAfterFailure, dimensions, null);
         }
 
         public static final RunAnalytics NONE = new RunAnalytics(null, false);

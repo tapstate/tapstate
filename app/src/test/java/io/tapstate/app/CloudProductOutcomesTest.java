@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.control.core.AnalyticsContext;
 import io.tapstate.control.core.AnalyticsRetry;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -546,6 +547,57 @@ class CloudProductOutcomesTest {
             assertThat(Instant.parse(requests.getFirst().path("occurredAt").asText())).isEqualTo(at);
             assertThat(counted).hasSize(1);
         } finally { server.stop(0); }
+    }
+
+    @Test void attachesConsentedActorIdToConnectionPipelineCreationAndTaskAttempts() throws Exception {
+        var received = new LinkedBlockingQueue<JsonNode>();
+        var json = new ObjectMapper();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/api/clusters/012345678901234567890123/events", exchange -> {
+            try (exchange) {
+                var body = json.readTree(exchange.getRequestBody());
+                received.add(body);
+                var reply = json.writeValueAsBytes(validReceipt(body));
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, reply.length);
+                exchange.getResponseBody().write(reply);
+            }
+        });
+        var settings = CloudRuntimeSettings.resolve(start(server));
+        var actorId = "67f123456789abcdef012345";
+        var at = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        try (var outcomes = CloudProductOutcomes.loopbackFixture(settings, 32, Clock.fixed(at, ZoneOffset.UTC))) {
+            var connection = outcomes.beginConnectionTestWithContext("mongodb", AnalyticsContext.of(null, actorId));
+            connection.completed(new ConnectionTestResult("src", "mongodb",
+                    ConnectionTestResult.Outcome.PASSED, List.of(), at.toEpochMilli()));
+
+            var creation = outcomes.beginPipelineCreationWithContext(AnalyticsContext.of(null, actorId), PIPELINE);
+            creation.created(PIPELINE);
+
+            var attempt = io.tapstate.spi.store.PipelineRunAttempt.started(at, null,
+                    new io.tapstate.spi.store.PipelineRunAttempt.Dimensions("mongodb", "mongodb", "view"), actorId);
+            assertThat(CloudProductOutcomes.taskAttempt(attempt, Map.of(), null))
+                    .containsEntry("analytics_actor_id", actorId);
+            var unconsentedAttempt = io.tapstate.spi.store.PipelineRunAttempt.started(at, null,
+                    io.tapstate.spi.store.PipelineRunAttempt.Dimensions.EMPTY, null);
+            assertThat(CloudProductOutcomes.taskAttempt(unconsentedAttempt, Map.of(), null))
+                    .doesNotContainKey("analytics_actor_id");
+
+            var events = new java.util.HashMap<String, JsonNode>();
+            for (int i = 0; i < 4; i++) {
+                JsonNode event = received.poll(5, TimeUnit.SECONDS);
+                assertThat(event).isNotNull();
+                events.put(event.path("type").asText(), event);
+            }
+            for (String type : List.of("cluster.product.data_source_connection_start",
+                    "cluster.product.data_source_connection_success",
+                    "cluster.product.pipeline_create_start",
+                    "cluster.product.pipeline_created")) {
+                assertThat(events.get(type).at("/payload/analytics_actor_id").asText()).isEqualTo(actorId);
+            }
+        } finally {
+            server.stop(0);
+        }
     }
 
     private static void rereadCheckpoint(ScopedPipelineStateStore store, PipelineIntentScope scope,
