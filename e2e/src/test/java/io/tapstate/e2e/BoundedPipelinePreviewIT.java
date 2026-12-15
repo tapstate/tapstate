@@ -3,6 +3,7 @@ package io.tapstate.e2e;
 import com.mongodb.client.MongoClients;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.testsupport.DockerGate;
+import org.assertj.core.api.InstanceOfAssertFactories;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -82,6 +83,90 @@ class BoundedPipelinePreviewIT {
             assertThat(documents(payload(events, "result.completed")))
                     .isEqualTo(List.of(Map.of("ORDER_ID", "order-1", "company", "Northwind")));
             assertThat(control.artifactIds()).doesNotContain(SOURCE_ID, PIPELINE_ID, "preview_target");
+            assertThat(source.resolve("preview-target")).doesNotExist();
+        }
+    }
+
+    @Test
+    void previewsNestWithSingleTableAliasedSourceReferences(@TempDir Path directory) throws Exception {
+        try (var storage = PreparedNativeStore.create(); ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+            ControlPlane control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            Path source = Files.createDirectory(directory.resolve("source"));
+            Files.writeString(source.resolve("orders.csv"), "id,customer_id,amount\norder-1,cust-1,42\n");
+            Files.writeString(source.resolve("customers.csv"), "id,name\ncust-1,Northwind\n");
+            Files.writeString(source.resolve("order_items.csv"), "id,order_id,sku\nitem-1,order-1,SKU-1\n");
+            control.discoverSchema(SOURCE_ID, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+
+            String pipeline = """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: preview_pipeline
+                    source:
+                      - id: preview_source
+                        as: input_orders
+                        srs: true
+                        nodeConfig: { fail_cdc: false }
+                      - id: preview_source
+                        srs: true
+                      - id: preview_source
+                        as: input_items
+                        srs: true
+                        nodeConfig: { fail_cdc: false }
+                    settings: { read_mode: snapshot_and_cdc }
+                    transforms:
+                      - id: order_tree
+                        type: nest
+                        from:
+                          root: input_orders.orders
+                          customer: preview_source.customers
+                          items: input_items.order_items
+                        root:
+                          from: root
+                          key: [ id ]
+                          embed:
+                            - from: customer
+                              on: { id: customer_id }
+                              as: object
+                              path: customer
+                            - from: items
+                              on: { order_id: id }
+                              as: array
+                              path: items
+                              key: [ id ]
+                    serve:
+                      from: order_tree
+                      sync:
+                        - { id: preview_sync, source: preview_target }
+                    """;
+            List<Map<String, Object>> events = control.preview(PIPELINE_ID, "preview_sync", 2,
+                    SAMPLE_ID + "-aliased-sources", List.of(
+                            new ControlPlane.PreviewDraft("source.tap.yml", """
+                                    version: tapstate/v1
+                                    kind: source
+                                    id: preview_source
+                                    connector: e2e_file
+                                    config: { uri: "%s" }
+                                    mode: cdc
+                                    tables: [ orders, customers, order_items ]
+                                    """.formatted(source)),
+                            new ControlPlane.PreviewDraft("pipeline.tap.yml", pipeline),
+                            new ControlPlane.PreviewDraft("target.tap.yml",
+                                    targetYaml(source.resolve("preview-target")))));
+
+            assertThat(events).extracting(event -> event.get("kind"))
+                    .as("aliased source nest preview events: %s", events)
+                    .startsWith("run.accepted", "compile.completed", "sample.completed")
+                    .endsWith("result.completed", "run.completed");
+            List<?> rows = documents(payload(events, "result.completed"));
+            assertThat(rows).hasSize(1);
+            Map<String, Object> doc = documentBy(rows, "id", "order-1");
+            assertThat(doc.get("customer"))
+                    .asInstanceOf(InstanceOfAssertFactories.MAP)
+                    .containsEntry("name", "Northwind");
+            assertThat((List<?>) doc.get("items")).hasSize(1);
             assertThat(source.resolve("preview-target")).doesNotExist();
         }
     }
