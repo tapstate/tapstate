@@ -385,6 +385,33 @@ public final class NodeModelDerivation {
             return stream -> paths.apply(stream).dependencies();
         }
 
+        /** Source vertex keys whose discovered primary keys supply the write key of {@code nodeId}. */
+        public Set<String> writeKeySources(String nodeId) {
+            var found = new LinkedHashSet<String>();
+            var pending = new ArrayDeque<String>();
+            pending.add(nodeId);
+            var seen = new HashSet<String>();
+            while (!pending.isEmpty()) {
+                String id = pending.removeFirst();
+                if (!seen.add(id)) continue;
+                if (graph.vertices().containsKey(id)) {
+                    found.add(id);
+                    continue;
+                }
+                Step step = stepOf(pipeline, id);
+                if (step instanceof Step.Inline inline) {
+                    for (FromRef input : Wiring.writeKeyInputs(inline.from(), inline.body())) {
+                        pending.addAll(producers(input));
+                    }
+                    continue;
+                }
+                if (pipeline.view() instanceof ViewBlock.Inline view && view.id().equals(id)) {
+                    pending.addAll(producers(view.from()));
+                }
+            }
+            return Collections.unmodifiableSet(found);
+        }
+
         /**
          * Index a flow's resolved producers once. A stream fingerprint needs their order and grouping
          * (one regex may merge several producers), but only for producers on that stream's dependency path.

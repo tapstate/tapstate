@@ -2338,6 +2338,141 @@ class StoreBackedDagSourceTargetModelTest {
         };
     }
 
+    @Test
+    void validateMatchFieldsFallbackIgnoresKeylessEmbeddedChildrenJoinDimensionsAndAggregateInputs() {
+        var store = new InMemoryStorePort();
+        store.artifacts().save(new SourceResource("hpi", null, "postgres", Map.of("host", "h"),
+                SourceMode.CDC, List.of(
+                        TableRef.literal("cpi_case"),
+                        TableRef.literal("discharge_information"),
+                        TableRef.literal("audit_log")), null, null));
+        store.artifacts().save(new SourceResource("atlas_dest", null, "mongodb", Map.of("uri", "u"),
+                null, null, null, null));
+
+        var caseTable = new SourceTable("cpi_case", List.of(
+                new SourceField("hospital_code", "varchar", TapstateType.STRING),
+                new SourceField("case_no", "varchar", TapstateType.STRING)),
+                List.of("hospital_code", "case_no"), List.of());
+        var dischargeTable = new SourceTable("discharge_information", List.of(
+                new SourceField("hospital_code", "varchar", TapstateType.STRING),
+                new SourceField("case_no", "varchar", TapstateType.STRING),
+                new SourceField("specialty", "varchar", TapstateType.STRING)),
+                List.of(), List.of());
+        var auditTable = new SourceTable("audit_log", List.of(
+                new SourceField("code", "varchar", TapstateType.STRING)),
+                List.of(), List.of());
+
+        var model = new DiscoveredSourceModel("hpi", "postgres", 0L,
+                new SourceModel(List.of(caseTable, dischargeTable, auditTable)));
+        store.schemas().save(model);
+        var definitions = new LinkedHashMap<String, io.tapstate.core.model.Resource>();
+        store.artifacts().list().forEach(r -> definitions.put(r.id(), r));
+        var capture = new io.tapstate.control.core.SchemaDerivation.PublishedInputs(
+                definitions, Map.of("hpi", java.util.Optional.of(model)), java.util.Optional.empty());
+        var dagSource = new StoreBackedDagSource(store);
+
+        // Filter precedes nest so startsWithNest is false; cpi_case falls back to implicit key
+        // while audit_log carries explicit match_fields_by_table.
+        var nestWithKeylessChild = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: filtered_nest
+                source: [{id: hpi, srs: true}]
+                transforms:
+                  - id: active_cases
+                    type: filter
+                    from: hpi.cpi_case
+                    expr: "after.hospital_code != ''"
+                  - id: case_nest
+                    type: nest
+                    from:
+                      root: active_cases
+                      child: hpi.discharge_information
+                    root:
+                      from: root
+                      embed:
+                        - from: child
+                          on: { hospital_code: hospital_code, case_no: case_no }
+                          as: object
+                          path: discharge_information
+                serve:
+                  from: [case_nest, hpi.audit_log]
+                  sync:
+                    - id: sync_atlas
+                      source: atlas_dest
+                      match_fields_by_table:
+                        audit_log: [code]
+                """);
+        assertThatCode(() -> dagSource.validateMatchFields(nestWithKeylessChild, capture))
+                .doesNotThrowAnyException();
+
+        var joinWithKeylessDimension = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: joined_cases
+                source: [{id: hpi, srs: true}]
+                transforms:
+                  - id: case_join
+                    type: join
+                    from:
+                      c: hpi.cpi_case
+                      d: hpi.discharge_information
+                    engine: builtin
+                    sql: |
+                      SELECT c.hospital_code, c.case_no, d.specialty
+                      FROM c LEFT JOIN d
+                        ON c.hospital_code = d.hospital_code AND c.case_no = d.case_no
+                serve:
+                  from: [case_join, hpi.audit_log]
+                  sync:
+                    - id: sync_atlas
+                      source: atlas_dest
+                      match_fields_by_table:
+                        audit_log: [code]
+                """);
+        assertThatCode(() -> dagSource.validateMatchFields(joinWithKeylessDimension, capture))
+                .doesNotThrowAnyException();
+
+        var aggregateOverKeylessInput = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: aggregated_discharges
+                source: [{id: hpi, srs: true}]
+                transforms:
+                  - id: by_hospital
+                    type: aggregate
+                    from: hpi.discharge_information
+                    key: [hospital_code, case_no, specialty]
+                    groupBy:
+                      hospital_code: $hospital_code
+                    fields:
+                      total: { count: true }
+                serve:
+                  from: [by_hospital, hpi.audit_log]
+                  sync:
+                    - id: sync_atlas
+                      source: atlas_dest
+                      match_fields_by_table:
+                        audit_log: [code]
+                """);
+        assertThatCode(() -> dagSource.validateMatchFields(aggregateOverKeylessInput, capture))
+                .doesNotThrowAnyException();
+
+        // A keyless root without root.key is still refused with UPSERT_NEEDS_KEY.
+        var keylessRootModel = new DiscoveredSourceModel("hpi", "postgres", 0L, new SourceModel(List.of(
+                new SourceTable("cpi_case", caseTable.fields(), List.of(), List.of()),
+                new SourceTable("discharge_information", dischargeTable.fields(),
+                        List.of("hospital_code", "case_no"), List.of()),
+                auditTable)));
+        var keylessRootCapture = new io.tapstate.control.core.SchemaDerivation.PublishedInputs(
+                definitions, Map.of("hpi", java.util.Optional.of(keylessRootModel)), java.util.Optional.empty());
+        assertThatThrownBy(() -> dagSource.validateMatchFields(nestWithKeylessChild, keylessRootCapture))
+                .isInstanceOfSatisfying(DslException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(io.tapstate.core.dsl.DslError.UPSERT_NEEDS_KEY);
+                    assertThat(failure.args()).containsEntry("table", "cpi_case").containsEntry("source", "hpi");
+                });
+    }
+
     private static DiscoveredSourceModel discovered(String connectionId, String connectorId, SourceTable table) {
         return new DiscoveredSourceModel(connectionId, connectorId, 0L, new SourceModel(List.of(table)));
     }

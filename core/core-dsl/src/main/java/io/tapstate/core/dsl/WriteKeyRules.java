@@ -83,19 +83,18 @@ public final class WriteKeyRules {
     }
 
     /**
-     * The tables the serve block reads, which are the tables the write is made of.
+     * The source tables whose discovered primary keys supply the write keys for the serve block.
      *
-     * <p>Resolved through the same wiring the row-expression rules resolve theirs through, rather
-     * than by taking every table the source was discovered to hold. Those two differ by the whole
-     * database: a source with no {@code tables:} selector resolves to all of it, and a selector that
-     * matches nothing deliberately falls back to all of it as well.
+     * <p>Follows only branches that determine target upsert identity: embedded nest children,
+     * joined dimension tables, explicitly keyed nest roots, and aggregate inputs do not supply
+     * the target's upsert key.
      */
     private Set<Upstream> servedTables(PipelineResource p) {
         Wiring wiring = new Wiring(p, byId);
         return switch (p.serve()) {
             case null -> Set.of();
-            case ServeBlock.Inline inline -> wiring.reaching(inline.from());
-            case ServeBlock.Use use -> wiring.reaching(use.from());
+            case ServeBlock.Inline inline -> wiring.writeKeySources(inline.from());
+            case ServeBlock.Use use -> wiring.writeKeySources(use.from());
         };
     }
 

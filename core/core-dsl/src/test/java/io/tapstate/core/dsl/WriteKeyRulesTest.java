@@ -176,4 +176,393 @@ class WriteKeyRulesTest {
                 batch(pipeline(", write_mode: upsert")), Map.of()))
                 .doesNotThrowAnyException();
     }
+
+    private static final String HOSPITAL_SOURCE = """
+            version: tapstate/v1
+            kind: source
+            id: HPI
+            connector: postgres
+            config: { host: 10.10.0.5, username: u, password: p }
+            mode: cdc
+            """;
+
+    private static List<Resource> hospitalBatch(String... documents) {
+        DslParser parser = new DslParser();
+        List<Resource> resources = new ArrayList<>();
+        resources.add(parser.parse(HOSPITAL_SOURCE));
+        for (String document : documents) {
+            resources.add(parser.parse(document));
+        }
+        return resources;
+    }
+
+    private static Map<String, List<DiscoveredTable>> hospitalModel(
+            List<String> caseKey, List<String> dischargeKey) {
+        Map<String, TapstateType> caseCols = new LinkedHashMap<>();
+        caseCols.put("hospital_code", TapstateType.STRING);
+        caseCols.put("case_no", TapstateType.STRING);
+        Map<String, TapstateType> dischargeCols = new LinkedHashMap<>();
+        dischargeCols.put("hospital_code", TapstateType.STRING);
+        dischargeCols.put("case_no", TapstateType.STRING);
+        dischargeCols.put("specialty", TapstateType.STRING);
+        return Map.of("HPI", List.of(
+                new DiscoveredTable("cpi_case", caseCols, caseKey, null),
+                new DiscoveredTable("discharge_information", dischargeCols, dischargeKey, null)));
+    }
+
+    @Test
+    @DisplayName("nest with a keyed root and a keyless embedded child is allowed on upsert")
+    void nestWithKeyedRootAndKeylessEmbeddedChildIsAllowed() {
+        String p = """
+                version: tapstate/v1
+                kind: pipeline
+                id: case_doc
+                source: HPI
+                transforms:
+                  - id: case_nest
+                    type: nest
+                    from:
+                      root: HPI.cpi_case
+                      child: HPI.discharge_information
+                    root:
+                      from: root
+                      embed:
+                        - from: child
+                          on: { hospital_code: hospital_code, case_no: case_no }
+                          as: object
+                          path: discharge_information
+                serve:
+                  from: case_nest
+                  sync: [ { id: out, source: HPI, write_mode: upsert } ]
+                """;
+
+        assertThatCode(() -> WriteKeyRules.validate(
+                hospitalBatch(p), hospitalModel(List.of("hospital_code", "case_no"), List.of())))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    @DisplayName("nest declaring an explicit root key is allowed even when the root table has no source key")
+    void nestWithExplicitRootKeyOverKeylessRootIsAllowed() {
+        String p = """
+                version: tapstate/v1
+                kind: pipeline
+                id: case_doc
+                source: HPI
+                transforms:
+                  - id: case_nest
+                    type: nest
+                    from:
+                      root: HPI.cpi_case
+                      child: HPI.discharge_information
+                    root:
+                      from: root
+                      key: [hospital_code, case_no]
+                      embed:
+                        - from: child
+                          on: { hospital_code: hospital_code, case_no: case_no }
+                          as: array
+                          path: discharge_information
+                          key: [hospital_code, case_no, specialty]
+                serve:
+                  from: case_nest
+                  sync: [ { id: out, source: HPI, write_mode: upsert } ]
+                """;
+
+        assertThatCode(() -> WriteKeyRules.validate(
+                hospitalBatch(p), hospitalModel(List.of(), List.of())))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    @DisplayName("nest without an explicit root key still refuses a keyless root table")
+    void nestWithoutRootKeyOverKeylessRootIsRefused() {
+        String p = """
+                version: tapstate/v1
+                kind: pipeline
+                id: case_doc
+                source: HPI
+                transforms:
+                  - id: case_nest
+                    type: nest
+                    from:
+                      root: HPI.cpi_case
+                      child: HPI.discharge_information
+                    root:
+                      from: root
+                      embed:
+                        - from: child
+                          on: { hospital_code: hospital_code, case_no: case_no }
+                          as: object
+                          path: discharge_information
+                serve:
+                  from: case_nest
+                  sync: [ { id: out, source: HPI, write_mode: upsert } ]
+                """;
+
+        DslException thrown = catchThrowableOfType(DslException.class,
+                () -> WriteKeyRules.validate(
+                        hospitalBatch(p), hospitalModel(List.of(), List.of("hospital_code", "case_no"))));
+
+        assertThat(thrown).isNotNull();
+        assertThat(thrown.code()).isEqualTo(DslError.UPSERT_NEEDS_KEY);
+        assertThat(thrown.args()).containsEntry("table", "cpi_case").containsEntry("source", "HPI");
+    }
+
+    @Test
+    @DisplayName("nest preceded and followed by row transforms checks only its root branch")
+    void nestThroughRowTransformsFollowsOnlyTheRootBranch() {
+        String p = """
+                version: tapstate/v1
+                kind: pipeline
+                id: case_doc
+                source: HPI
+                transforms:
+                  - id: active_cases
+                    type: filter
+                    from: HPI.cpi_case
+                    expr: "after.hospital_code != ''"
+                  - id: case_nest
+                    type: nest
+                    from:
+                      root: active_cases
+                      child: HPI.discharge_information
+                    root:
+                      from: root
+                      embed:
+                        - from: child
+                          on: { hospital_code: hospital_code, case_no: case_no }
+                          as: object
+                          path: discharge_information
+                  - id: shaped
+                    type: map
+                    from: case_nest
+                    fields:
+                      hospital_code: $hospital_code
+                serve:
+                  from: shaped
+                  sync: [ { id: out, source: HPI, write_mode: upsert } ]
+                """;
+
+        assertThatCode(() -> WriteKeyRules.validate(
+                hospitalBatch(p), hospitalModel(List.of("hospital_code", "case_no"), List.of())))
+                .doesNotThrowAnyException();
+
+        DslException thrown = catchThrowableOfType(DslException.class,
+                () -> WriteKeyRules.validate(
+                        hospitalBatch(p), hospitalModel(List.of(), List.of("hospital_code", "case_no"))));
+
+        assertThat(thrown).isNotNull();
+        assertThat(thrown.code()).isEqualTo(DslError.UPSERT_NEEDS_KEY);
+        assertThat(thrown.args()).containsEntry("table", "cpi_case");
+    }
+
+    @Test
+    @DisplayName("reusable aggregate transform definition over a keyless source is allowed on upsert")
+    void reusableAggregateTransformOverKeylessSourceIsAllowed() {
+        String transformDef = """
+                version: tapstate/v1
+                kind: transform
+                id: shared_discharge_count
+                type: aggregate
+                key: [hospital_code, case_no, specialty]
+                groupBy:
+                  hospital_code: $hospital_code
+                fields:
+                  total: { count: true }
+                """;
+        String p = """
+                version: tapstate/v1
+                kind: pipeline
+                id: case_counts_use
+                source: HPI
+                transforms:
+                  - id: by_hospital
+                    use: shared_discharge_count
+                    from: HPI.discharge_information
+                serve:
+                  from: by_hospital
+                  sync: [ { id: out, source: HPI, write_mode: upsert } ]
+                """;
+
+        assertThatCode(() -> WriteKeyRules.validate(
+                hospitalBatch(transformDef, p),
+                hospitalModel(List.of(), List.of())))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    @DisplayName("join with a keyed driving table and a keyless dimension table is allowed on upsert")
+    void joinWithKeyedFactAndKeylessDimensionIsAllowed() {
+        String leftJoin = """
+                version: tapstate/v1
+                kind: pipeline
+                id: case_join
+                source: HPI
+                transforms:
+                  - id: joined
+                    type: join
+                    from:
+                      c: HPI.cpi_case
+                      d: HPI.discharge_information
+                    engine: builtin
+                    sql: |
+                      SELECT c.hospital_code, c.case_no, d.specialty
+                      FROM c AS cs LEFT JOIN d AS ds
+                        ON cs.hospital_code = ds.hospital_code AND cs.case_no = ds.case_no
+                serve:
+                  from: joined
+                  sync: [ { id: out, source: HPI, write_mode: upsert } ]
+                """;
+        String rightJoin = """
+                version: tapstate/v1
+                kind: pipeline
+                id: case_right_join
+                source: HPI
+                transforms:
+                  - id: joined
+                    type: join
+                    from:
+                      c: HPI.cpi_case
+                      d: HPI.discharge_information
+                    engine: builtin
+                    sql: |
+                      SELECT c.hospital_code, c.case_no, d.specialty
+                      FROM d RIGHT JOIN c
+                        ON d.hospital_code = c.hospital_code AND d.case_no = c.case_no
+                serve:
+                  from: joined
+                  sync: [ { id: out, source: HPI, write_mode: upsert } ]
+                """;
+
+        Map<String, List<DiscoveredTable>> keyedFact =
+                hospitalModel(List.of("hospital_code", "case_no"), List.of());
+        assertThatCode(() -> WriteKeyRules.validate(hospitalBatch(leftJoin), keyedFact))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> WriteKeyRules.validate(hospitalBatch(rightJoin), keyedFact))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    @DisplayName("join with a keyless driving table and a keyed dimension table is refused naming the driving table")
+    void joinWithKeylessFactAndKeyedDimensionIsRefused() {
+        String rightJoin = """
+                version: tapstate/v1
+                kind: pipeline
+                id: case_right_join
+                source: HPI
+                transforms:
+                  - id: joined
+                    type: join
+                    from:
+                      c: HPI.cpi_case
+                      d: HPI.discharge_information
+                    engine: builtin
+                    sql: |
+                      SELECT c.hospital_code, c.case_no, d.specialty
+                      FROM d RIGHT JOIN c
+                        ON d.hospital_code = c.hospital_code AND d.case_no = c.case_no
+                serve:
+                  from: joined
+                  sync: [ { id: out, source: HPI, write_mode: upsert } ]
+                """;
+
+        DslException thrown = catchThrowableOfType(DslException.class,
+                () -> WriteKeyRules.validate(
+                        hospitalBatch(rightJoin),
+                        hospitalModel(List.of(), List.of("hospital_code", "case_no"))));
+
+        assertThat(thrown).isNotNull();
+        assertThat(thrown.code()).isEqualTo(DslError.UPSERT_NEEDS_KEY);
+        assertThat(thrown.args()).containsEntry("table", "cpi_case");
+    }
+
+    @Test
+    @DisplayName("aggregate over a keyless source is allowed on upsert because its output is self-keyed")
+    void aggregateOverKeylessSourceIsAllowed() {
+        String grouped = """
+                version: tapstate/v1
+                kind: pipeline
+                id: case_counts
+                source: HPI
+                transforms:
+                  - id: by_hospital
+                    type: aggregate
+                    from: HPI.discharge_information
+                    key: [hospital_code, case_no, specialty]
+                    groupBy:
+                      hospital_code: $hospital_code
+                    fields:
+                      total: { count: true }
+                serve:
+                  from: by_hospital
+                  sync: [ { id: out, source: HPI, write_mode: upsert } ]
+                """;
+        String global = """
+                version: tapstate/v1
+                kind: pipeline
+                id: case_total
+                source: HPI
+                transforms:
+                  - id: all_discharges
+                    type: aggregate
+                    from: HPI.discharge_information
+                    key: [hospital_code, case_no, specialty]
+                    fields:
+                      total: { count: true }
+                serve:
+                  from: all_discharges
+                  sync: [ { id: out, source: HPI, write_mode: upsert } ]
+                """;
+
+        Map<String, List<DiscoveredTable>> keyless = hospitalModel(List.of(), List.of());
+        assertThatCode(() -> WriteKeyRules.validate(hospitalBatch(grouped), keyless))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> WriteKeyRules.validate(hospitalBatch(global), keyless))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    @DisplayName("union of a valid nest and a direct keyless table still refuses the direct keyless table")
+    void unionWithDirectKeylessTableStillRefusesDirectTable() {
+        Map<String, TapstateType> cols = new LinkedHashMap<>();
+        cols.put("hospital_code", TapstateType.STRING);
+        cols.put("case_no", TapstateType.STRING);
+        Map<String, List<DiscoveredTable>> discovered = Map.of("HPI", List.of(
+                new DiscoveredTable("cpi_case", cols, List.of("hospital_code", "case_no"), null),
+                new DiscoveredTable("discharge_information", cols, List.of(), null),
+                new DiscoveredTable("audit_events", cols, List.of(), null)));
+        String p = """
+                version: tapstate/v1
+                kind: pipeline
+                id: mixed_union
+                source: HPI
+                transforms:
+                  - id: case_nest
+                    type: nest
+                    from:
+                      root: HPI.cpi_case
+                      child: HPI.discharge_information
+                    root:
+                      from: root
+                      embed:
+                        - from: child
+                          on: { hospital_code: hospital_code, case_no: case_no }
+                          as: object
+                          path: discharge_information
+                  - id: combined
+                    type: union
+                    from: [case_nest, HPI.audit_events]
+                serve:
+                  from: combined
+                  sync: [ { id: out, source: HPI, write_mode: upsert } ]
+                """;
+
+        DslException thrown = catchThrowableOfType(DslException.class,
+                () -> WriteKeyRules.validate(hospitalBatch(p), discovered));
+
+        assertThat(thrown).isNotNull();
+        assertThat(thrown.code()).isEqualTo(DslError.UPSERT_NEEDS_KEY);
+        assertThat(thrown.args()).containsEntry("table", "audit_events");
+    }
 }

@@ -953,6 +953,7 @@ final class StoreBackedDagSource implements DagSource {
         java.util.function.BiFunction<Output, String, StreamModelPlan> route = (output, stream) -> {
             var path = lineage.apply(stream);
             var dependencies = path.dependencies();
+            var writeKeySources = path.assembly() == null ? null : edit.writeKeySources(path.assembly());
             var sourceTables = new ArrayList<String>();
             var physical = new java.util.TreeMap<String, String>();
             var statements = new java.util.TreeMap<String, Object>();
@@ -973,7 +974,8 @@ final class StoreBackedDagSource implements DagSource {
                 physical.put(draftSourceName(source), identity);
                 var captured = inputs.table(source.sourceId(), source.artifactId(), source.table());
                 missing |= captured == null;
-                if (firstKeyless == null && captured != null && captured.primaryKey().isEmpty()) firstKeyless = source;
+                if (firstKeyless == null && captured != null && captured.primaryKey().isEmpty()
+                        && (writeKeySources == null || writeKeySources.contains(id))) firstKeyless = source;
             }
             sourceTables.sort(String::compareTo);
             String physicalId = CanonicalHash.ofText(JsonWriter.write(physical));
