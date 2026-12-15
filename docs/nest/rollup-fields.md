@@ -150,8 +150,8 @@ contents, and excludes missing or null dates. Other invalid dates can still fail
 the comparison. A row excluded by the filter produces no zero-date warning.
 Changing the rule changes the pipeline definition. Existing target documents
 can retain their old results until they are rendered again. Review whether you
-need to rebuild them. An already failed run still needs an
-[explicit recovery action](../quickstart-online.md#restart-recovery).
+need to rebuild them. If the pipeline failed, follow the steps to
+[start a fresh run](../quickstart-online.md#start-a-fresh-run-after-a-failure).
 
 ## Numbers are exact or refused
 
