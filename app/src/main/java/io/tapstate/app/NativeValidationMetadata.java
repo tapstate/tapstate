@@ -143,6 +143,8 @@ final class NativeValidationMetadata {
 
     void requireSavedFull(ValidationSavedDeclarations saved,ValidationMethod method,ValidationMemberResources.Metadata retained,
                           NativeValidationOwnerReservations.StartupCheck original){
+        if (retained == null && (method == ValidationMethod.COUNT || saved.original().task().comparison().hasOperatorBindings()))
+            throw invalid("startupMetadata");
         var declarations=ValidationDirectMappings.declare(saved);
         if(saved.original().task().comparison().hasOperatorBindings()) {
             requireOperators(saved,method,retained,original);

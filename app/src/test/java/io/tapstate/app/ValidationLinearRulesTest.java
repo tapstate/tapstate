@@ -27,6 +27,42 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 class ValidationLinearRulesTest {
+    @Test
+    void aRenameAfterExpansionTracksOnlyTheParentKey() {
+        var pipeline = """
+                transforms:
+                  - {id: expanded, from: src.orders, type: unwind, path: items, element_key: sku}
+                  - {id: priced, from: expanded, type: map, fields: {new_id: $id, total: '=after.amount + 1'%s}}
+                serve: {from: priced, sync: [{id: output, source: target, match_fields: [new_id, sku]}]}
+                """;
+        var parent = row(Map.of("id", 7L, "amount", 9L, "items", List.of(Map.of("sku", 3L))));
+        try (var replay = new ValidationReplay(declarations(pipeline.formatted("")), List.of("id"), "orders", () -> {})) {
+            assertThat(replay.apply(parent)).singleElement().satisfies(item -> assertThat(item.fields())
+                    .containsEntry("new_id", 7L).containsEntry("sku", 3L).containsEntry("total", 10L));
+        }
+        try (var replay = new ValidationReplay(declarations(pipeline.formatted(", other: $sku")), List.of("id"), "orders", () -> {})) {
+            assertThatThrownBy(() -> replay.apply(parent)).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.args()).containsEntry("field", "validation.replayIdentity"));
+        }
+    }
+
+    @Test
+    void computedMapRetainsTheRenamedPhysicalParentKey() {
+        for (String match : List.of("", ", match_fields: [new_id]")) {
+            var definition = declarations("""
+                    transforms: [{id: priced, from: src.orders, type: map, fields: {new_id: $id, total: '=after.amount + 1'}}]
+                    serve: {from: priced, sync: [{id: output, source: target%s}]}
+                    """.formatted(match));
+            var key = new ValidationValues.Typed("exact-number", "bigint", "binding", "builtin", 9007199254740993L);
+            try (var program = new ValidationReplay(definition, List.of("id"), "orders", () -> {})) {
+                var result = program.apply(row(Map.of("id", key, "amount", 9L)));
+                assertThat(result).singleElement().satisfies(item -> assertThat(item.fields())
+                        .containsEntry("new_id", key).containsEntry("total", 10L).doesNotContainKey("id"));
+                assertThat(program.outputFields()).containsExactly("new_id");
+            }
+        }
+    }
+
     private static final ValidationValues.Limits ROW = new ValidationValues.Limits(8192, 256, 20);
     private static final ValidationLinearRules.Limits LIMITS = new ValidationLinearRules.Limits(
             new ValidationPredicate.Limits(ROW, 2000, false), 16, 65536);

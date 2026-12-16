@@ -49,8 +49,6 @@ final class ValidationReplay implements AutoCloseable {
         this.guard=guard;
         var keys=new ArrayList<>(primary);
         var steps = output.routes().getFirst().steps();
-        boolean expansion = steps.stream().anyMatch(step -> step.body() instanceof TransformBody.Unwind);
-        boolean unwound = false;
         try {
             for(var step:steps) {
                 var body=step.body();
@@ -66,11 +64,10 @@ final class ValidationReplay implements AutoCloseable {
                         if (locator == null || keys.contains(locator)) throw identity();
                         var spec=UnwindSpec.from(unwind,keys);
                         keys.add(locator);
-                        unwound = true;
                         yield StatelessTransforms.unwind(spec);
                     }
                     case TransformBody.MapProjection map -> {
-                        if (expansion && !unwound && !append) renameKeys(keys, map);
+                        if (!append) renameParentKeys(keys, map);
                         if (steps.size() == 1 && map.softDelete() == null) {
                             for (String key : parentFields) {
                                 if (map.fields().get(key) instanceof FieldRule.Computed copy
@@ -130,19 +127,20 @@ final class ValidationReplay implements AutoCloseable {
         return true;
     }
 
-    private static void renameKeys(List<String> keys, TransformBody.MapProjection map) {
+    private void renameParentKeys(List<String> keys, TransformBody.MapProjection map) {
         var renamed = new ArrayList<String>(keys.size());
-        for (String key : keys) {
+        // Element locators keep their declared names even when a later map renames the parent.
+        var locators = keys.subList(parentFields.size(), keys.size());
+        for (String key : keys.subList(0, parentFields.size())) {
             var destinations = map.outputFields().entrySet().stream()
                     .filter(entry -> entry.getValue() instanceof FieldRule.Rename rename && rename.sourceField().equals(key))
                     .map(Map.Entry::getKey).toList();
             if (destinations.size() > 1) throw identity();
             String destination = destinations.isEmpty() ? key : destinations.getFirst();
-            if (renamed.contains(destination)) throw identity();
+            if (renamed.contains(destination) || locators.contains(destination)) throw identity();
             renamed.add(destination);
         }
-        keys.clear();
-        keys.addAll(renamed);
+        for (int i = 0; i < renamed.size(); i++) keys.set(i, renamed.get(i));
     }
 
     List<ValidationValues.Row> apply(ValidationValues.Row row) {

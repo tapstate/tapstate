@@ -359,7 +359,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
         if (input == null || !Boolean.TRUE.equals(input.present())) return side(table,null,source);
         var observed = scope.modelFor(table);
         if (observed.isEmpty()) {
-            String count = "NATIVE_COUNT".equals(input.readCandidate()) ? input.partitionCount() ? "PARTITION_FILTER" : "BATCH_COUNT" : null;
+            String count = input.partitionCount() && "NATIVE_COUNT".equals(input.readCandidate()) ? "PARTITION_FILTER" : null;
             return new ValidationEvaluation.Side(table.nodeId(),table.sourceId(),table.database(),table.schema(),table.table(),
                     table.modelVersion(),table.codecBinding(),count,List.of(),List.of(),!source);
         }

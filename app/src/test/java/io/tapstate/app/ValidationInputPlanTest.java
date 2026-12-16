@@ -8,6 +8,21 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class ValidationInputPlanTest {
+    @Test void legacyBatchCountDoesNotProvideAnExecutableCount() {
+        org.assertj.core.api.SoftAssertions.assertSoftly(softly -> {
+            for (boolean batchRead : List.of(false, true)) {
+                var facts = new io.tapstate.adapters.pdk.PdkValidationCounts.Inputs(
+                        false, true, batchRead, false, false, java.util.Map.of());
+                var candidate = ValidationInputPlan.candidate(ValidationMethod.COUNT, "TARGET", true, facts);
+                var target = new ValidationEvaluation.Input("TARGET", "target", "db", null, "orders", "a".repeat(64),
+                        true, false, true, batchRead, false, false, List.of(), candidate);
+                softly.assertThat(candidate).isEqualTo(batchRead ? "BATCH_SCAN" : null);
+                softly.assertThat(ValidationInputPlan.refusal(ValidationMethod.COUNT, target))
+                        .isEqualTo(batchRead ? null : ValidationError.FULL_EXACT_COUNT_UNAVAILABLE);
+            }
+        });
+    }
+
     @Test void registeredNativeCountDoesNotSupplyTheOrderedStreamOrRelationshipReader() {
         var target = input("TARGET",true,true,false,false);
         assertThat(ValidationInputPlan.refusal(ValidationMethod.COUNT,target)).isNull();

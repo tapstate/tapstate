@@ -18,6 +18,84 @@ import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.*;
 
 class ValidationSelectedDeclarationsTest {
+    @Test void prefixedGatherCannotFallBackToCountingParents() {
+        for (String prefix : List.of("type: filter, expr: 'after.id > 0'", "type: map, fields: {price: $amount}")) {
+            var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                    transforms:
+                      - {id: selected, from: input.orders, %s}
+                      - id: assembled
+                        type: nest
+                        from: {o: selected, i: input.items}
+                        root:
+                          from: o
+                          key: [id]
+                          embed: [{from: i, key: [id], on: {owner: id}, as: array, path: items, arrayKey: [sku]}]
+                      - {id: expanded, from: assembled, type: unwind, path: items, element_key: sku}
+                    serve: {from: expanded, sync: [{id: out, source: target}]}
+                    """.formatted(prefix), false), List.of(choice("orders")));
+            var draft = selected.operatorMappings().getFirst();
+            var output = selected.mapping(draft.mappingId());
+            assertThat(ValidationNestPreflight.declare(output, draft, selected.artifacts())).isEmpty();
+            var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+            org.mockito.Mockito.when(scope.method()).thenReturn(ValidationMethod.COUNT);
+            org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+            org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(List.of(
+                    new ValidationEvaluation.Input("SOURCE", "input", "source_db", "source_schema", "orders",
+                            "a".repeat(64), true, true, false, false, true, true, List.of(), "ORDERED_SCAN"),
+                    new ValidationEvaluation.Input("DEPENDENCY", "input", "source_db", "source_schema", "items",
+                            "a".repeat(64), true, true, false, false, true, true, List.of(), "LOOKUP"),
+                    new ValidationEvaluation.Input("TARGET", "target", "target_db", null, "orders",
+                            "b".repeat(64), true, true, false, false, false, false, List.of(), "NATIVE_COUNT")));
+            assertThat(ValidationOperatorCompiler.compile(scope, Map.of(), null, List.of(draft.mappingId()))).isNull();
+        }
+    }
+
+    @Test void aGlobalAggregateCannotAuthorizeAnotherMappingsTextIndex() {
+        var aggregate = ValidationSelectedDeclarations.preflight(inputs("""
+                transforms: [{id: totals, from: input.orders, type: aggregate, key: [id], fields: {n: {count: true}}}]
+                serve: {from: totals, sync: [{id: out, source: target, on_full_load: clear}]}
+                """, false), List.of(choice("orders")));
+        var other = ValidationSelectedDeclarations.preflight(inputs("""
+                transforms: [{id: renamed, from: input.items, type: map, fields: {price: $amount}}]
+                serve: {from: renamed, sync: [{id: out, source: target}]}
+                """, false), List.of(choice("items")));
+        var metadata = org.mockito.Mockito.mock(NativeValidationMetadata.class);
+        var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class, org.mockito.Mockito.withSettings()
+                .useConstructor(org.mockito.Mockito.mock(ValidationMemberResources.Metadata.class), java.time.Instant.MAX,
+                        ValidationMethod.COUNT).outerInstance(metadata));
+        org.mockito.Mockito.when(scope.method()).thenReturn(ValidationMethod.COUNT);
+        var selected = org.mockito.Mockito.mock(ValidationSelectedDeclarations.class);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        org.mockito.Mockito.when(selected.original()).thenReturn(aggregate.original());
+        var first = aggregate.operatorMappings().getFirst();
+        var second = other.operatorMappings().getFirst();
+        for (var selection : List.of(aggregate, other)) {
+            var draft = selection.operatorMappings().getFirst();
+            org.mockito.Mockito.when(selected.mapping(draft.mappingId())).thenReturn(selection.mapping(draft.mappingId()));
+            var facts = new ArrayList<ValidationEvaluation.Input>();
+            for (var table : List.of(draft.source(), draft.target())) {
+                boolean target = table.equals(draft.target());
+                var key = target ? "aggregate" : "id";
+                var field = new io.tapstate.spi.store.SourceField(key, target ? "varchar" : "bigint",
+                        target ? io.tapstate.core.common.TapstateType.STRING : io.tapstate.core.common.TapstateType.INT64);
+                var model = new io.tapstate.spi.store.SourceTable(table.table(), List.of(field), List.of(key), List.of());
+                var side = new NativeValidationMetadata.Side(new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
+                        new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound","codec")), null, "a".repeat(64));
+                org.mockito.Mockito.when(scope.operatorModel(table)).thenReturn(side);
+                facts.add(new ValidationEvaluation.Input(target ? "TARGET" : "SOURCE", table.sourceId(), table.database(),
+                        table.schema(), table.table(), side.artifactHash(), true, !target, false, false, true, true,
+                        List.of(new ValidationEvaluation.Index(List.of(key), true)), "ORDERED_SCAN"));
+            }
+            org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(facts);
+        }
+        org.mockito.Mockito.when(selected.operatorMappings()).thenReturn(List.of(second));
+        assertThat(ValidationOperatorCompiler.compile(scope, Map.of(), null, List.of(second.mappingId()))).isNull();
+        org.mockito.Mockito.when(selected.operatorMappings()).thenReturn(List.of(first));
+        assertThat(ValidationOperatorCompiler.compile(scope, Map.of(), null, List.of(first.mappingId()))).isNotNull();
+        org.mockito.Mockito.when(selected.operatorMappings()).thenReturn(List.of(first, second));
+        assertThat(ValidationOperatorCompiler.compile(scope, Map.of(), null, List.of(first.mappingId(), second.mappingId()))).isNull();
+    }
+
     @Test void aggregateRenamesApplyToThePublishedStepWhileTheReaderUsesThePhysicalTable() {
         var inputs = inputs("""
                 transforms:

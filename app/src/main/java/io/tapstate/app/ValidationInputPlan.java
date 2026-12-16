@@ -23,7 +23,7 @@ final class ValidationInputPlan {
     static String candidate(ValidationMethod method, String role, Boolean present, PdkValidationCounts.Inputs facts) {
         if (!Boolean.TRUE.equals(present)) return null;
         if (method == ValidationMethod.COUNT) {
-            if (role.equals("TARGET") && (facts.partitionCount() || facts.batchCount())) return "NATIVE_COUNT";
+            if (role.equals("TARGET") && facts.partitionCount()) return "NATIVE_COUNT";
             if (role.equals("DEPENDENCY")) return facts.advancedQuery() ? "LOOKUP" : null;
             if (facts.batchRead()) return "BATCH_SCAN";
         }
@@ -35,7 +35,7 @@ final class ValidationInputPlan {
         if (Boolean.FALSE.equals(input.present())) return ValidationError.FULL_TABLE_MISSING;
         if (method == ValidationMethod.COUNT) {
             if (input.role().equals("DEPENDENCY")) return null;
-            if (!input.partitionCount() && !input.batchCount() && !input.batchRead() && !input.advancedQuery())
+            if (!input.partitionCount() && !input.batchRead() && !input.advancedQuery())
                 return ValidationError.FULL_EXACT_COUNT_UNAVAILABLE;
             return null;
         }
@@ -120,7 +120,7 @@ final class ValidationInputPlan {
         var target = inputs.getLast();
         if (!"TARGET".equals(target.role()) || !Boolean.TRUE.equals(target.present())
                 || !target.sourceId().equals(mapping.target().sourceId()) || !target.table().equals(mapping.target().table())) return null;
-        if (count && !target.partitionCount() && !target.batchCount()) return null;
+        if (count && !target.partitionCount()) return null;
         if (!count && confirmed == null) return null;
 
         var sources = new HashSet<List<String>>();
