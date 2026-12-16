@@ -13,7 +13,15 @@ import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.function.SupplierEx;
 import com.hazelcast.jet.Job;
 import com.hazelcast.jet.core.JobStatus;
+import io.tapdata.entity.codec.TapCodecsRegistry;
+import io.tapdata.entity.event.dml.TapInsertRecordEvent;
+import io.tapdata.entity.schema.type.TapDateTime;
+import io.tapdata.entity.schema.value.DateTime;
+import io.tapdata.entity.schema.value.TapDateTimeValue;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
+import io.tapstate.adapters.pdk.TapEventCodec;
+import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.lifecycle.DesiredState;
@@ -37,6 +45,7 @@ import io.tapstate.core.model.Step;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TableRef;
 import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.runtime.engine.Engine;
 import io.tapstate.runtime.scheduler.LifecycleActuator;
 import io.tapstate.runtime.scheduler.ObservationPublisher;
@@ -69,6 +78,7 @@ import io.tapstate.spi.store.SourceTable;
 import io.tapstate.spi.store.SrsMetaStore;
 import java.time.Duration;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -612,6 +622,131 @@ class NestOverTwoSourcesDataFlowTest {
         } finally {
             stopQuietly(actuator);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void zeroDatetimeInARollupOrderCanBeExplicitlyFiltered(boolean filtered) throws Exception {
+        PipelineResource pipeline = betRollup(filtered);
+        InMemoryStorePort store = seedStore(ReadMode.SNAPSHOT_AND_CDC, pipeline);
+        store.schemas().save(discovered(CHILD_SOURCE, new SourceTable(CHILD_TABLE,
+                List.of(new SourceField("id", "int"), new SourceField("player_id", "int"),
+                        new SourceField("game", "varchar", TapstateType.STRING),
+                        new SourceField("placed_at", "datetime", TapstateType.DATETIME),
+                        new SourceField("amount", "int", TapstateType.INT64)), List.of("id"), List.of())));
+        var normal = new DateTime(Instant.parse("2025-12-01T00:00:00Z"));
+        var zero = new DateTime("0-0-0-0-0-0", DateTime.DATETIME_TYPE);
+        var oldBet = bet(1, 103, "Old", normal, 2);
+        var zeroBet = bet(61000001, 103, "ZeroDate", zero, 5);
+        var rows = Map.of(PARENT_TABLE, List.of(order(103), order(104)),
+                CHILD_TABLE, List.of(Envelope.read(1L, CHILD_TABLE, oldBet, Map.of())));
+        var actuator = wireRuntime(store, new SrsCoordinator(store.meta()), rows);
+        var converger = new PipelineConverger(store.desired(), store.state(), actuator, Clock.systemUTC());
+        store.desired().save(new DesiredState(PIPELINE, PipelineState.RUNNING, "test"));
+        converger.converge(PIPELINE);
+        try {
+            Job job = member.getJet().getJob(PIPELINE);
+            long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+            while (System.nanoTime() < deadline) {
+                var tables = coordinator.snapshotProgress(PIPELINE).byTable();
+                if (tables.size() == 2 && tables.values().stream().allMatch(TableSnapshot::landed)) {
+                    break;
+                }
+                sleep();
+            }
+            assertThat(coordinator.snapshotProgress(PIPELINE).byTable().values()).hasSize(2).allMatch(TableSnapshot::landed);
+            awaitBetRollup(job, 103, "Old", 1, 2);
+            var listener = source.listeners.get(CHILD_TABLE);
+            listener.onBatch(List.of(Envelope.insert(200L, CHILD_TABLE, zeroBet, Map.of())),
+                    Optional.of(new SourcePosition("zero")));
+            if (!filtered) {
+                assertThatThrownBy(() -> job.getFuture().get(20, TimeUnit.SECONDS))
+                        .isInstanceOf(java.util.concurrent.ExecutionException.class);
+                assertThat(job.getStatus()).isEqualTo(JobStatus.FAILED);
+                var failure = PipelineFailures.of(PIPELINE, actuator.failure(PIPELINE).orElseThrow());
+                assertThat(failure.code()).isEqualTo("TS0490034");
+                converger.converge(PIPELINE);
+                assertThat(store.state().read(PIPELINE).orElseThrow().stateJson()).isEqualTo(StateJson.of(PipelineState.FAILED));
+                assertThat(failure.params()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                        "field", "last_game", "root", "[103]", "declared", "datetime", "actual", "String"));
+                return;
+            }
+            awaitBetRollup(job, 103, "Old", 2, 7);
+            listener.onBatch(List.of(Envelope.insert(201L, CHILD_TABLE, bet(61000002, 104, "Later", normal, 4), Map.of())),
+                    Optional.of(new SourcePosition("other-player")));
+            awaitBetRollup(job, 104, "Later", 1, 4);
+            var corrected = new DateTime(Instant.parse("2026-01-01T00:00:00Z"));
+            listener.onBatch(List.of(Envelope.update(202L, CHILD_TABLE, zeroBet,
+                    bet(61000001, 103, "ZeroDate", corrected, 5), Map.of())), Optional.of(new SourcePosition("corrected")));
+            awaitBetRollup(job, 103, "ZeroDate", 2, 7);
+            assertThat(job.getStatus()).isEqualTo(JobStatus.RUNNING);
+        } finally {
+            stopQuietly(actuator);
+        }
+    }
+
+    private static PipelineResource betRollup(boolean filtered) {
+        String filter = "=has(after.placed_at) && dyn(after.placed_at) != '0000-00-00 00:00:00'";
+        String yaml = """
+                version: tapstate/v1
+                kind: pipeline
+                id: nested_orders
+                source: [{id: src_orders, srs: true}, {id: src_items, srs: true}]
+                settings: {read_mode: snapshot_and_cdc, start_from: earliest}
+                transforms:
+                  - id: order_doc
+                    type: nest
+                    from: {o: orders, i: order_items}
+                    root:
+                      from: o
+                      key: [id]
+                      embed:
+                        - from: i
+                          on: {player_id: id}
+                          as: rollup
+                          arrayKey: [id]
+                          rollup:
+                            last_game: {last: {value: $game, by: $placed_at}%s}
+                            bet_count: {count: true}
+                            total_amount: {sum: $amount}
+                serve:
+                  from: order_doc
+                  sync: [{id: sync_1, source: tgt_mongo}]
+                """.formatted(filtered ? ", filter: \"" + filter + "\"" : "");
+        var parser = new DslParser();
+        var writer = new CanonicalWriter();
+        String canonical = writer.write(parser.parse(yaml));
+        if (filtered) {
+            assertThat(canonical).contains(filter);
+        } else {
+            assertThat(canonical).doesNotContain("filter:");
+        }
+        var parsed = (PipelineResource) parser.parse(canonical);
+        assertThat(writer.write(parsed)).isEqualTo(canonical);
+        return parsed;
+    }
+
+    private static Map<String, Object> bet(long id, long player, String game, DateTime date, long amount) {
+        var decoded = TapEventCodec.decodeChange(TapInsertRecordEvent.create().table(CHILD_TABLE).after(
+                Map.of("placed_at", new TapDateTimeValue(date).tapType(new TapDateTime()))),
+                new TapCodecsRegistry(), Map.of("placed_at", "datetime"));
+        return Map.of("id", id, "player_id", player, "game", game, "amount", amount,
+                "placed_at", decoded.after().get("placed_at"));
+    }
+
+    private static void awaitBetRollup(Job job, long player, String game, long count, long amount) {
+        long deadline = System.nanoTime() + Duration.ofSeconds(20).toNanos();
+        var expected = Map.of("last_game", game, "bet_count", count, "total_amount", amount);
+        while (System.nanoTime() < deadline && !job.getStatus().isTerminal()) {
+            var latest = latestPerRoot(List.copyOf(CapturingSinkWriter.collected())).get(player);
+            if (latest != null && latest.entrySet().containsAll(expected.entrySet())) {
+                return;
+            }
+            sleep();
+        }
+        assertThat(latestPerRoot(List.copyOf(CapturingSinkWriter.collected())).get(player))
+                .as("Player %s, job status %s, failure %s", player, job.getStatus(), failureOf(job))
+                .containsAllEntriesOf(expected);
     }
 
     private static void awaitCompleted(Job job) {
