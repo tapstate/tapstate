@@ -622,7 +622,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             RootAssembly assembly = store.load(key);
             keeping.removeFirst();
             if (assembly == null) continue;
-            boolean forgotLeaves = assembly.forgetLeafDeparturesBelow(leafFloor);
+            // A handover can still deliver rows with their original orders below both leaf floors.
+            boolean forgotLeaves = assembly.leafDepartureCount() > 0 && !isOwedAHandOver(key)
+                    && assembly.forgetLeafDeparturesBelow(leafFloor);
             if (forgotLeaves && assembly.leafDepartureCount() == 0 && assembly.neverHeldARootOrAnyChildren()) {
                 store.remove(key);
                 continue;

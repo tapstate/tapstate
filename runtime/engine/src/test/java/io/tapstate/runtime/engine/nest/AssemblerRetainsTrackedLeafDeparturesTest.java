@@ -221,6 +221,38 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
                 .containsEntry("customer_id", "c2").containsEntry("policies", List.of(policy("c1", "stays"))));
     }
 
+    @Test
+    void aSweepCannotForgetDeparturesWhileTheDestinationAwaitsItsRootHandover() throws Exception {
+        var leaving = assembler();
+        var destination = List.of("c2");
+        feed(leaving, 0, Envelope.insert(1, ROOT, row("customer_id", "c1"), null).withOrder(order(1)));
+        feed(1, Envelope.insert(2, LEAVES, policy("c2", "p1"), null).withOrder(order(2)));
+        feed(leaving, 1, Envelope.insert(3, LEAVES, policy("c1", "p1"), null).withOrder(order(3)));
+        feed(leaving, 1, Envelope.insert(4, LEAVES, policy("c1", "stays"), null).withOrder(order(4)));
+        feed(DEPARTURES, move(8, "p1", "c2", "c3"));
+        assertThat(store.load(destination).leafDepartureCount()).isOne();
+
+        var handover = Envelope.update(10, ROOT, row("customer_id", "c1"), row("customer_id", "c2"), null)
+                .withOrder(order(10)).withPositions(positions(ROOT, 10));
+        assertThat(feed(0, handover)).isEmpty();
+        assertThat(parking.count()).isZero();
+
+        bound(1, 12);
+        bound(DEPARTURES, 12);
+        floor.put(LEAVES, order(12));
+        sweep();
+
+        feed(leaving, ROOT_DEPARTURES, handover);
+        assertThat(parking.count()).isEqualTo(2);
+        processor.tryProcess();
+
+        assertThat(drainDocuments()).singleElement().satisfies(document -> assertThat(document.after())
+                .containsEntry("customer_id", "c2").containsEntry("policies", List.of(policy("c1", "stays"))));
+        assertThat(parking.count()).isZero();
+        sweep();
+        assertThat(store.load(destination).leafDepartureCount()).isZero();
+    }
+
     private void sweep() {
         time += 1_000;
         processor.tryProcess();

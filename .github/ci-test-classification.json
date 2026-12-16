@@ -2938,6 +2938,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.NestHandoverDepartureSweepIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L2 coordination of root handover, leaf frontiers, and reclamation keeps departed policies out of the destination document."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.NestHoldsMoreThanItsMemoryBudgetIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aNestHoldingMoreThanItsBudgetKeepsRunningAndLandsEverything"
