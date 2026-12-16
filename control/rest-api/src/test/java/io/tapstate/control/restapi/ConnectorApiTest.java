@@ -43,6 +43,7 @@ import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
@@ -266,10 +267,70 @@ class ConnectorApiTest {
 
     @Test
     void anonymousImageRouteDoesNotExposeAnUnregisteredIcon() {
-        HttpStatusCode status = client().get().uri("/connector-icons/mysql")
-                .exchange((request, response) -> response.getStatusCode());
+        String cacheControl = client().get().uri("/connector-icons/mysql")
+                .exchange((request, response) -> {
+                    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+                    return response.getHeaders().getCacheControl();
+                });
 
-        assertThat(status).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(cacheControlDirectives(cacheControl)).contains("no-store");
+    }
+
+    @Test
+    void anonymousImageRouteCachesRegisteredIconWithContentEtagAndRevalidatesTo304() {
+        context.getBean(SeedableConnectorCatalogStore.class).upsert(CatalogEntryReader.read(ORDERS_ROW));
+        SeedableConnectorRegistry registry = context.getBean(SeedableConnectorRegistry.class);
+        registry.register("orders", "artifact-icon-cached-v1");
+        registry.withArtifact("artifact-icon-cached-v1", jarWith("icons/orders.png", new byte[] {7, 8, 9}));
+
+        ResponseEntity<byte[]> first = client().get().uri("/connector-icons/orders")
+                .retrieve().toEntity(byte[].class);
+        assertThat(first.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertPublicImageCacheHeaders(first.getHeaders());
+        String etag = first.getHeaders().getETag();
+        assertThat(etag).isNotBlank().startsWith("\"").endsWith("\"");
+
+        HttpHeaders revalidated = client().get().uri("/connector-icons/orders")
+                .header(HttpHeaders.IF_NONE_MATCH, etag)
+                .exchange((request, response) -> {
+                    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+                    return HttpHeaders.copyOf(response.getHeaders());
+                });
+        assertPublicImageCacheHeaders(revalidated);
+        assertThat(revalidated.get(HttpHeaders.ETAG)).containsExactly(etag);
+
+        HttpHeaders head = client().head().uri("/connector-icons/orders")
+                .exchange((request, response) -> {
+                    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+                    return HttpHeaders.copyOf(response.getHeaders());
+                });
+        assertPublicImageCacheHeaders(head);
+        assertThat(head.getETag()).isEqualTo(etag);
+
+        registry.clear();
+        registry.register("orders", "artifact-icon-cached-v2");
+        registry.withArtifact("artifact-icon-cached-v2", jarWith("icons/orders.png", new byte[] {1, 2, 3, 4}));
+
+        ResponseEntity<byte[]> updated = client().get().uri("/connector-icons/orders")
+                .header(HttpHeaders.IF_NONE_MATCH, etag)
+                .retrieve().toEntity(byte[].class);
+        assertThat(updated.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(updated.getBody()).containsExactly(1, 2, 3, 4);
+        assertThat(updated.getHeaders().getETag()).isNotBlank().isNotEqualTo(etag);
+    }
+
+    private static void assertPublicImageCacheHeaders(HttpHeaders headers) {
+        assertThat(cacheControlDirectives(headers.getCacheControl()))
+                .containsExactlyInAnyOrder("public", "max-age=3600", "stale-while-revalidate=86400");
+        assertThat(headers.getPragma()).isNull();
+        assertThat(headers.getFirst(HttpHeaders.EXPIRES)).isNull();
+    }
+
+    private static List<String> cacheControlDirectives(String header) {
+        assertThat(header).isNotBlank();
+        return java.util.Arrays.stream(header.split(","))
+                .map(String::trim)
+                .toList();
     }
 
     @Test
