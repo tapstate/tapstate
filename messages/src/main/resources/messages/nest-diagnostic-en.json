@@ -160,5 +160,9 @@
   "TS0490039": {
     "message": "NEST cannot encode a state value of type {type}.",
     "solution": "Convert the source value to a supported portable type before it enters NEST."
+  },
+  "TS0490040": {
+    "message": "Nest state {namespace} for root {key} needs {departures} leaf departure records, above its limit of {limit}.",
+    "solution": "Check that the sink is confirming changes and the affected child streams can advance their replay positions before restarting."
   }
 }
