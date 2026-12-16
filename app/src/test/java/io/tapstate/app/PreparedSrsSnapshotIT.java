@@ -220,13 +220,15 @@ class PreparedSrsSnapshotIT {
                 assertThat(restart.prepared().results().checkpoint().complete()).isTrue();
                 assertThat(restart.prepared().results().reclaim()).isZero();
                 assertThat(privateState.fact("42")).isEqualTo(fact);
-                verifyReplayedFactChanges(restart.prepared(), resumed, privateState, totals);
+                verifyReplayedFactChanges(restart.prepared(), resumed, privateState, totals, id,
+                        f.database.getCollection(reserved.collection()));
             }
         });
     }
 
     private static void verifyReplayedFactChanges(JoinReplicaPreparation prepared, JoinReplicaFullLoad resumed,
-            io.tapstate.runtime.engine.join.JoinStores state, List<Long> targetCounts) {
+            io.tapstate.runtime.engine.join.JoinStores state, List<Long> targetCounts, SrsReplicaId dimension,
+            com.mongodb.client.MongoCollection<Document> replicaRows) {
         var change = new JoinReplicaChanges(prepared, resumed, state, "o", List.of("id"),
                 row -> row.get("id").toString(), () -> {});
         var newRow = Map.<String, Object>of("id", 44, "code", 7, "unchanged", "kept", "scratch", "remove");
@@ -251,11 +253,36 @@ class PreparedSrsSnapshotIT {
         assertThat(state.fact("44")).isNull();
         assertThat(state.fact("42")).containsEntry("code", 7);
         assertThat(prepared.results().openEvent()).isEmpty();
-        assertThatThrownBy(() -> change.accept(Envelope.insert(5L, "t1", newRow, null)
-                .withOrder(new SourceOrder(1, 4))))
-                .isInstanceOfSatisfying(TapstateException.class,
-                        error -> assertThat(error.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
+        var gap = Envelope.insert(5L, "t1", newRow, null).withOrder(new SourceOrder(1, 4));
+        assertThatThrownBy(() -> change.accept(gap)).isInstanceOfSatisfying(TapstateException.class,
+                error -> assertThat(error.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
         assertThat(state.fact("44")).isNull();
+        assertThat(targetCounts.getLast()).isEqualTo(2L);
+        verifyChangedDimension(change, prepared.controls(), dimension, replicaRows, targetCounts);
+    }
+
+    private static void verifyChangedDimension(JoinReplicaChanges change, SrsReplicaControlStore controls,
+            SrsReplicaId dimension, com.mongodb.client.MongoCollection<Document> replicaRows, List<Long> targetCounts) {
+        var ready = controls.load(dimension).orElseThrow();
+        var update = new SrsReplicaControl.Write("move-join-key", 0L);
+        var pending = ready.beginWrite(ready.writer(), update);
+        assertThat(controls.replace(ready, pending)).isTrue();
+        assertThat(replicaRows.updateOne(new Document("_id", 1),
+                new Document("$set", new Document("code", 99))).getModifiedCount()).isOne();
+        var applied = pending.confirmWrite(ready.writer(), update);
+        assertThat(controls.replace(pending, applied)).isTrue();
+        // The original event lacks the old join field. Full coverage-key replay must still retract its match.
+        change.accept(Envelope.update(6L, "t2", Map.of("id", 1), Map.of("id", 1, "code", 99), null)
+                .withOrder(new SourceOrder(1, 0)));
+        assertThat(targetCounts.getLast()).isEqualTo(1L);
+
+        var insert = new SrsReplicaControl.Write("join-key-returned", 1L);
+        var next = applied.beginWrite(ready.writer(), insert);
+        assertThat(controls.replace(applied, next)).isTrue();
+        replicaRows.insertOne(new Document("_id", 3).append("code", 7));
+        assertThat(controls.replace(next, next.confirmWrite(ready.writer(), insert))).isTrue();
+        change.accept(Envelope.insert(7L, "t2", Map.of("id", 3, "code", 7), null)
+                .withOrder(new SourceOrder(1, 1)));
         assertThat(targetCounts.getLast()).isEqualTo(2L);
     }
 

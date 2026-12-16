@@ -1,0 +1,205 @@
+package io.tapstate.app;
+
+import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoCollection;
+import io.tapstate.core.common.JsonReader;
+import io.tapstate.core.common.JsonWriter;
+import io.tapstate.spi.store.DiscoveredSourceModel;
+import io.tapstate.spi.store.SourceField;
+import io.tapstate.spi.store.SourceModel;
+import io.tapstate.spi.store.SourceTable;
+import io.tapstate.core.common.TapstateType;
+import io.tapstate.spi.store.StorePort;
+import io.tapstate.testsupport.RequiresDocker;
+import io.tapstate.testsupport.RequiresCloudReleaseInputs;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.Signature;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import org.bson.Document;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.web.server.context.WebServerApplicationContext;
+import org.testcontainers.containers.MongoDBContainer;
+import org.testcontainers.utility.DockerImageName;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+
+/** Signed native Join admission and counted output use the released MongoDB connector end to end. */
+@RequiresDocker
+@RequiresCloudReleaseInputs
+class NativeReplicaJoinCdcIT {
+    @TempDir Path work;
+
+    @Test void signedCountedJoinKeepsDuplicateResultsThroughCdcAndRestart() throws Exception {
+        var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        try (var mongo = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
+                .withTmpFs(Map.of("/data/db", "rw", "/data/configdb", "rw"))) {
+            mongo.start();
+            var storage = NativeAppStorage.createOnPremWithAdmin(mongo, "signed_join", "admin", "fixture-password");
+            try (var raw = MongoClients.create(storage.configurationUri());
+                 var app = new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated()).run(
+                         "--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR",
+                         "--tapstate.store.mongo.uri=" + storage.configurationUri(), "--tapstate.hz.member-port=0",
+                         "--tapstate.hz.jet.cooperative-thread-count=2",
+                         "--tapstate.connectors.seed-dir=" + CloudConnectorTestInputs.seedDirectory(),
+                         "--tapstate.connectors.plugins-dir=" + work.resolve("plugins"),
+                         "--tapstate.control.auth.jwt-secret=signed-join-fixture-key",
+                         "--tapstate.join.target-public-key=" + Base64.getEncoder().encodeToString(keys.getPublic().getEncoded()));
+                 var http = HttpClient.newHttpClient()) {
+                NativeAppStorage.awaitBusiness(app);
+                String base = "http://127.0.0.1:" + ((WebServerApplicationContext) app).getWebServer().getPort();
+                String token = (String) request(http, base, null, "/auth/login",
+                        Map.of("username", "admin", "password", "fixture-password"), 200).get("token");
+                var database = raw.getDatabase(storage.masterDatabase());
+                var facts = database.getCollection("orders");
+                var dimensions = database.getCollection("customers");
+                facts.insertOne(new Document("_id", 101L).append("code", "C7").append("amount", 45L));
+                dimensions.insertMany(List.of(new Document("_id", 7L).append("code", "C7").append("name", "Alice"),
+                        new Document("_id", 8L).append("code", "C7").append("name", "Alice")));
+                for (String table : List.of("orders", "customers")) database.runCommand(new Document("collMod", table)
+                        .append("changeStreamPreAndPostImages", new Document("enabled", true)));
+                String source = """
+                        version: tapstate/v1
+                        kind: source
+                        id: join_input
+                        connector: mongodb
+                        config: %s
+                        mode: cdc
+                        tables: [orders, customers]
+                        """.formatted(JsonWriter.write(Map.of("isUri", true, "uri", storage.masterUri(), "preImage", true)));
+                apply(http, base, token, Map.of("input.tap.yml", source));
+                var port = NativeAppStorage.business(app).getBean(StorePort.class);
+                var id = new SourceField("_id", "long", TapstateType.INT64);
+                var code = new SourceField("code", "string", TapstateType.STRING);
+                port.schemas().save(new DiscoveredSourceModel("join_input", "mongodb", System.currentTimeMillis(),
+                        new SourceModel(List.of(new SourceTable("orders", List.of(id, code,
+                                new SourceField("amount", "long", TapstateType.INT64)), List.of("_id"), List.of()),
+                                new SourceTable("customers", List.of(id, code,
+                                        new SourceField("name", "string", TapstateType.STRING)), List.of("_id"), List.of())))));
+                String pipeline = """
+                        version: tapstate/v1
+                        kind: pipeline
+                        id: native_join
+                        source: [{id: join_input, srs: true}]
+                        settings: {read_mode: snapshot_and_cdc}
+                        transforms:
+                          - id: joined
+                            type: join
+                            from: {o: orders, c: customers}
+                            engine: builtin
+                            sql: SELECT o.amount AS amount, c.name AS customer_name FROM o LEFT JOIN c ON o.code = c.code
+                        serve:
+                          from: joined
+                          sync:
+                            - {id: out, source: views, rename: {prefix: result_}}
+                            - {id: peer, source: views, rename: {prefix: peer_}}
+                        """;
+                apply(http, base, token, Map.of("pipeline.tap.yml", pipeline));
+                database.createCollection("result_orders");
+                database.createCollection("peer_orders");
+                sign(http, base, token, keys, storage.masterDatabase());
+                request(http, base, token, "/api/pipelines/native_join:start", Map.of(), 200);
+                var targets = List.of(database.getCollection("result_orders"), database.getCollection("peer_orders"));
+                expectRows(targets, List.of(row(45L, "Alice"), row(45L, "Alice")));
+                var progress = raw.getDatabase(storage.cacheDatabase()).getCollection("join_progress");
+                var scope = new Document("_id.scope.pipelineId", "native_join");
+                await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
+                        assertThat(progress.find(scope).into(new ArrayList<>())).hasSize(2)
+                                .allSatisfy(checkpoint -> assertThat(checkpoint).containsEntry("complete", true)));
+                long originalScan = progress.find(scope).first().getLong("scan");
+                facts.updateOne(new Document("_id", 101L), new Document("$set", new Document("amount", 46L)));
+                expectRows(targets, List.of(row(46L, "Alice"), row(46L, "Alice")));
+                dimensions.updateOne(new Document("_id", 8L), new Document("$set", new Document("name", "Bob")));
+                expectRows(targets, List.of(row(46L, "Alice"), row(46L, "Bob")));
+                dimensions.deleteOne(new Document("_id", 7L));
+                expectRows(targets, List.of(row(46L, "Bob")));
+                request(http, base, token, "/api/pipelines/native_join:stop", Map.of("purgeState", false), 200);
+                await().atMost(Duration.ofSeconds(30)).until(() -> status(http, base, token).equals("STOPPED"));
+                sign(http, base, token, keys, storage.masterDatabase());
+                request(http, base, token, "/api/pipelines/native_join:start", Map.of(), 200);
+                dimensions.insertOne(new Document("_id", 9L).append("code", "C7").append("name", "Carol"));
+                expectRows(targets, List.of(row(46L, "Bob"), row(46L, "Carol")));
+                facts.deleteOne(new Document("_id", 101L));
+                expectRows(targets, List.of());
+                facts.insertOne(new Document("_id", 102L).append("code", "missing").append("amount", 99L));
+                expectRows(targets, List.of(row(99L, null)));
+                await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
+                        assertThat(progress.find(scope).into(new ArrayList<>())).hasSize(2).allSatisfy(checkpoint ->
+                                assertThat(checkpoint).containsEntry("complete", true).containsEntry("scan", originalScan)
+                                        .doesNotContainKeys("pending", "event", "fact")));
+            }
+        }
+    }
+
+    private static Document row(long amount, String name) {
+        return new Document("amount", amount).append("customer_name", name);
+    }
+
+    private static void expectRows(List<MongoCollection<Document>> targets, List<Document> expected) {
+        await().atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
+            for (var target : targets) {
+                var actual = target.find().into(new ArrayList<>());
+                actual.forEach(row -> row.remove("_id"));
+                assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
+            }
+        });
+    }
+
+    private static String status(HttpClient http, String base, String token) throws Exception {
+        var response = http.send(HttpRequest.newBuilder(URI.create(base + "/api/pipelines/native_join/status"))
+                .header("Authorization", "Bearer " + token).GET().build(), HttpResponse.BodyHandlers.ofString());
+        return String.valueOf(((Map<?, ?>) JsonReader.parse(response.body())).get("state"));
+    }
+
+    private static void apply(HttpClient http, String base, String token, Map<String, String> files) throws Exception {
+        request(http, base, token, "/api/artifacts:apply", Map.of("resolveStored", true, "drafts", files.entrySet().stream()
+                .map(file -> Map.of("source", file.getKey(), "content", file.getValue())).toList()), 200);
+    }
+
+    private static void sign(HttpClient http, String base, String token, KeyPair keys, String database) throws Exception {
+        for (var target : List.of(Map.entry("out", "result_orders"), Map.entry("peer", "peer_orders"))) {
+            var fields = new LinkedHashMap<String, Object>();
+            fields.put("step", "joined");
+            fields.put("node", target.getKey());
+            fields.put("destination", database + "/" + target.getValue());
+            fields.put("principal", "fixture-writer");
+            fields.put("allocation", database);
+            fields.put("expiresAt", Instant.now().plusSeconds(300).getEpochSecond());
+            var exported = request(http, base, token, "/api/pipelines/native_join:request-join-target", fields, 200);
+            var signer = Signature.getInstance("Ed25519");
+            signer.initSign(keys.getPrivate());
+            signer.update(((String) exported.get("statement")).getBytes(StandardCharsets.UTF_8));
+            fields.remove("allocation");
+            fields.remove("expiresAt");
+            fields.put("signature", Base64.getEncoder().encodeToString(signer.sign()));
+            request(http, base, token, "/api/pipelines/native_join:submit-join-receipt", fields, 204);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> request(HttpClient http, String base, String token, String path,
+            Object body, int expected) throws Exception {
+        var builder = HttpRequest.newBuilder(URI.create(base + path)).timeout(Duration.ofSeconds(60))
+                .header("Content-Type", "application/json");
+        if (token != null) builder.header("Authorization", "Bearer " + token);
+        var response = http.send(builder.POST(HttpRequest.BodyPublishers.ofString(JsonWriter.write(body))).build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).as("%s response %s", path, response.body()).isEqualTo(expected);
+        return response.body().isBlank() ? Map.of() : (Map<String, Object>) JsonReader.parse(response.body());
+    }
+}

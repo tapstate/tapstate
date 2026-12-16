@@ -1264,6 +1264,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.NativeReplicaJoinCdcIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A signed Join on the published MongoDB connector preserves both counted targets through snapshot, CDC and a stopped restart."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.NativeSrsManagementIT",
       "nightly": "feature",
       "reason": "F-COLLAB: Exercises original MongoDB replica rebuild and paused route handoff across the App, CACHE and connector boundaries."

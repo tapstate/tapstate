@@ -133,7 +133,7 @@ class DefaultKeyMoveRecoveryIT {
                 var membership = documents.pipelineMembership(PIPELINE, "recovery-mysql").get("_id", Document.class);
                 var offset = documents.consumerOffset(membership.getString("chain"), membership.getString("consumer"));
                 assertThat(offset.get("progress", Document.class).getList("snapshotCompletedTables", String.class))
-                        .doesNotContain(TABLE);
+                        .filteredOn(TABLE::equals).isEmpty();
                 assertThat(states.countDocuments(roots)).isZero();
                 assertThat(rows.countDocuments()).isZero();
                 assertThat(target.getCollection("system.profile").countDocuments(new Document("ns", database + "." + TABLE)

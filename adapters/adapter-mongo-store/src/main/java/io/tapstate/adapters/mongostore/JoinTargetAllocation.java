@@ -28,7 +28,22 @@ public final class JoinTargetAllocation {
 
     String principal() { return principal; }
 
-    public record Receipt(String allocation, long expiresAt, byte[] signature) {}
+    public record Receipt(String allocation, long expiresAt, byte[] signature) {
+        @Override public boolean equals(Object other) {
+            return other instanceof Receipt peer && expiresAt == peer.expiresAt
+                    && java.util.Objects.equals(allocation, peer.allocation)
+                    && java.util.Arrays.equals(signature, peer.signature);
+        }
+
+        @Override public int hashCode() {
+            return java.util.Objects.hash(allocation, expiresAt, java.util.Arrays.hashCode(signature));
+        }
+
+        @Override public String toString() {
+            return "Receipt[expiresAt=" + expiresAt
+                    + ", signatureBytes=" + (signature == null ? 0 : signature.length) + "]";
+        }
+    }
 
     byte[] statement(PipelineIntentScope scope, String step, MongoJoinResultStore.Challenge challenge,
             String contract, String allocation, long expiresAt) {

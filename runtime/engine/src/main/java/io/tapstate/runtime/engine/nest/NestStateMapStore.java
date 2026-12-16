@@ -46,7 +46,8 @@ final class NestStateMapStore implements MapStore<Object, Object>, MapLoaderLife
 
     private NestStateStats stats;
     private OperatorMapBindings bindings;
-    private volatile Class<?> expectedState;
+    private final java.util.concurrent.atomic.AtomicReference<Class<?>> expectedState =
+            new java.util.concurrent.atomic.AtomicReference<>();
     private NestStateIo.Committed committed = NestStateIo.Committed.NONE;
 
     NestStateMapStore(String namespace) {
@@ -247,11 +248,11 @@ final class NestStateMapStore implements MapStore<Object, Object>, MapLoaderLife
 
     private Object decode(byte[] bytes) {
         Object state = decodeState(namespace, bytes);
-        Class<?> type = expectedState;
+        Class<?> type = expectedState.get();
         if (type == null && bindings != null) {
             // An initializing map may have opened before its retained binding became visible.
             type = bindings.placementOf(namespace).map(NestStateMapStore::stateType).orElse(null);
-            expectedState = type;
+            expectedState.set(type);
         }
         if (type != null && !type.isInstance(state)) throw NestStateEncoding.unreadable(namespace, "operator-state-kind");
         return state;

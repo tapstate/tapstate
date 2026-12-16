@@ -8,6 +8,7 @@ import org.bson.Document;
 import org.bson.RawBsonDocument;
 import org.bson.types.Binary;
 
+import java.util.Arrays;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -85,11 +86,48 @@ public final class MongoJoinResultStore {
     /** The target authority must confirm the exact previous dispatch, even after process loss. */
     public record Challenge(String destination, String writer, String previous, long revision, String pending) {}
     public record Checkpoint(long prefix, long scan, String fact, boolean complete) {}
-    public record Effect(String operation, String fact, String identity, byte[] row, long desired, boolean keyed) {}
+    public record Effect(String operation, String fact, String identity, byte[] row, long desired, boolean keyed) {
+        @Override public boolean equals(Object other) {
+            return other instanceof Effect peer && Arrays.equals(row, peer.row)
+                    && desired == peer.desired
+                    && keyed == peer.keyed
+                    && Objects.equals(operation, peer.operation)
+                    && Objects.equals(fact, peer.fact)
+                    && Objects.equals(identity, peer.identity);
+        }
+
+        @Override public int hashCode() {
+            return Objects.hash(desired, keyed, operation, fact, identity, Arrays.hashCode(row));
+        }
+
+        @Override public String toString() {
+            return "Effect[rowBytes=" + rowBytes(row) + ", desired=" + desired + ", keyed=" + keyed + "]";
+        }
+    }
     public record Change(String fact, String identity, byte[] row, long count, boolean keyed) {
         public Change {
             if (count < 0 || keyed && count > 1) throw new IllegalArgumentException("invalid Join contribution");
         }
+
+        @Override public boolean equals(Object other) {
+            return other instanceof Change peer && Arrays.equals(row, peer.row)
+                    && count == peer.count
+                    && keyed == peer.keyed
+                    && Objects.equals(fact, peer.fact)
+                    && Objects.equals(identity, peer.identity);
+        }
+
+        @Override public int hashCode() {
+            return Objects.hash(count, keyed, fact, identity, Arrays.hashCode(row));
+        }
+
+        @Override public String toString() {
+            return "Change[rowBytes=" + rowBytes(row) + ", count=" + count + ", keyed=" + keyed + "]";
+        }
+    }
+
+    private static int rowBytes(byte[] row) {
+        return row == null ? 0 : row.length;
     }
 
     public static String retirementContract(String node) { return "retire/" + node; }
@@ -519,7 +557,21 @@ public final class MongoJoinResultStore {
         });
     }
 
-    public record Peer(String identity, byte[] before, long count) {}
+    public record Peer(String identity, byte[] before, long count) {
+        @Override public boolean equals(Object other) {
+            return other instanceof Peer peer && Arrays.equals(before, peer.before)
+                    && count == peer.count
+                    && Objects.equals(identity, peer.identity);
+        }
+
+        @Override public int hashCode() {
+            return Objects.hash(count, identity, Arrays.hashCode(before));
+        }
+
+        @Override public String toString() {
+            return "Peer[rowBytes=" + rowBytes(before) + ", count=" + count + "]";
+        }
+    }
 
     /** Page distinct committed images in the value index. The serialized writer cannot
      * settle another contribution while this operation is outstanding. */
@@ -661,7 +713,20 @@ public final class MongoJoinResultStore {
     }
 
     /** The old and proposed contributions stay fixed until the target and history both acknowledge. */
-    public record History(byte[] row, long occurrences) {}
+    public record History(byte[] row, long occurrences) {
+        @Override public boolean equals(Object other) {
+            return other instanceof History peer && Arrays.equals(row, peer.row)
+                    && occurrences == peer.occurrences;
+        }
+
+        @Override public int hashCode() {
+            return Objects.hash(occurrences, Arrays.hashCode(row));
+        }
+
+        @Override public String toString() {
+            return "History[rowBytes=" + rowBytes(row) + ", occurrences=" + occurrences + "]";
+        }
+    }
 
     public History history(String operation, String factStream) {
         return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {

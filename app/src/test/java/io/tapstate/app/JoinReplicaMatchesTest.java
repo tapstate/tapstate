@@ -180,9 +180,43 @@ class JoinReplicaMatchesTest {
         assertThat(pages.scans).isEqualTo(5);
     }
 
+    @Test void knownEmptyPagesAreReusableOnlyWhileTheReplicaRemainsReadable() {
+        var pages = new Pages();
+        var dimension = dimension("customers");
+        var plan = SqlFrontEnd.derive("SELECT o.id, c.label FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension), pages, new SrsReplicaScan.Budget(1, 4096));
+        assertThat(matches.prepare()).isTrue();
+        var controls = mock(io.tapstate.spi.store.SrsReplicaControlStore.class);
+        var id = dimension.table().id();
+        var anchor = new io.tapstate.spi.store.SrsTableCheckpoint(
+                new io.tapstate.spi.store.SrsModelKey("chain", "customers", "cache", 1, 1), -1);
+        var ready = io.tapstate.spi.store.SrsReplicaControl.reserved(id, id.shortName(0), 1)
+                .startBuild("writer", 1, anchor).finishScan("writer", anchor).publishReady("writer");
+        var unavailable = ready.beginWrite("writer", new io.tapstate.spi.store.SrsReplicaControl.Write("move", 0));
+        when(controls.load(id)).thenReturn(Optional.of(ready), Optional.of(ready), Optional.of(unavailable), Optional.empty());
+        var rows = new ArrayList<JoinReplicaMatches.Result>();
+        var fact = Map.<String, Object>of("id", 7, "code", "missing");
+        matches.withSharedLookup(controls, () -> {
+            assertThat(matches.enumerate(fact, rows::add)).isTrue();
+            assertThat(matches.enumerate(fact, rows::add)).isTrue();
+            assertThat(pages.scans).isOne();
+            assertThat(matches.enumerate(fact, rows::add)).isTrue();
+            assertThat(matches.enumerate(fact, rows::add)).isTrue();
+            assertThat(pages.scans).isEqualTo(3);
+        });
+        assertThat(rows).isEmpty();
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> matches.awaitApplied(Set.of("c"), 1, controls, () -> {}))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE));
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"false,false", "true,false", "false,true", "true,true"})
-    void factRemovalUsesOnlyTheOriginalAssignmentsBeforeAck(boolean interrupted, boolean widerKey) {
+    @org.junit.jupiter.params.provider.CsvSource({
+            "false,false,false", "true,false,false", "false,true,false", "true,true,false",
+            "false,false,true", "true,false,true"
+    })
+    void factCdcUsesOnlyVerifiedOriginalAssignmentsBeforeAck(boolean interrupted, boolean widerKey, boolean invalid) {
         var plan = SqlFrontEnd.derive("SELECT o.id, o.hub FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
                 new SrsReplicaScan.Budget(1, 4096));
@@ -207,7 +241,7 @@ class JoinReplicaMatchesTest {
         Object incomingId = widerKey ? (Object) 1L : 1;
         var row = Map.<String, Object>of("id", incomingId, "code", "C9");
         assertThat(identity.apply(row)).isEqualTo(one);
-        var delta = new RowDelta("id", List.of(), List.of("hub"));
+        var delta = new RowDelta("id", invalid ? List.of("payload.nested") : List.of(), List.of("hub"));
         var logged = new SrsLogRecord(null, io.tapstate.core.event.Op.UPDATE, 9, Map.of(), row, 1,
                 run.originalClaim(), 2, delta);
         var log = mock(SrsLogStore.class);
@@ -223,6 +257,15 @@ class JoinReplicaMatchesTest {
         var changes = new JoinReplicaChanges(prepared, load, state, "o", List.of("id"), identity, () -> {});
         var incoming = interrupted ? changes.interrupted().orElseThrow()
                 : Envelope.update(9, "orders", Map.of(), row, null).withOrder(new SourceOrder(2, 0));
+        if (invalid) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> changes.accept(incoming))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE));
+            assertThat(state.fact(one)).containsEntry("hub", 10).containsEntry("code", "C7");
+            verify(store, never()).stage(any());
+            verify(store, never()).finishEvent(any());
+            return;
+        }
         changes.accept(incoming);
         verify(store).finishEvent(event);
         assertThat(state.fact(one)).doesNotContainKey("hub").containsEntry("code", "C7");
