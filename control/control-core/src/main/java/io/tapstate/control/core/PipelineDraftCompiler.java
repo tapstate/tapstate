@@ -56,6 +56,9 @@ public final class PipelineDraftCompiler {
     private static final String PATH_ROOT_TRANSFORMS = "root.transforms";
     private static final String TRANSFORMS_SUFFIX = ".transforms";
     private static final String DUPLICATE_WIZARD_ID_PREFIX = "duplicate wizard id: ";
+    private static final String GENERATED_ALIAS_FALLBACK = "input";
+    private static final int MAX_GENERATED_ALIAS_LENGTH = 63;
+    private static final int SHORT_ALIAS_HASH_LENGTH = 8;
     private static final String UNION_INVALID_REFERENCE_MESSAGE =
             "wizard union input must be a source-qualified table reference";
     private static final int MAX_GRAPH_NODES = 512;
@@ -118,7 +121,7 @@ public final class PipelineDraftCompiler {
     public ModelBranch compileWizardRelationModel(PipelineDraft draft, String relationId) {
         var wizard = Objects.requireNonNull(draft.wizard(), "wizard payload");
         if (wizard.related().size() > MAX_WIZARD_RELATIONS) throw new IllegalArgumentException("too many wizard relations");
-        var sources = new LinkedHashMap<String, String>();
+        var sources = new LinkedHashMap<String, InputBinding>();
         var tables = new LinkedHashSet<String>();
         var unionSources = new LinkedHashSet<String>();
         collectUnionBindings(wizard.transforms(), unionSources);
@@ -129,7 +132,7 @@ public final class PipelineDraftCompiler {
                 selected = input;
             }
             if (input.source() != null && !input.source().isBlank()) {
-                sources.put(input.id(), input.source());
+                sources.put(input.id(), new InputBinding(input.source(), input.table()));
                 if (input.table() != null && !input.table().isBlank()) tables.add(input.source() + "." + input.table());
             }
             collectUnionBindings(input.transforms(), unionSources);
@@ -139,7 +142,8 @@ public final class PipelineDraftCompiler {
         requiredText(selected.table(), "relation table");
         var configs = new LinkedHashMap<>(wizard.sourceNodeConfigs());
         configs.keySet().retainAll(sources.keySet());
-        var binding = sourceBindings(sources, unionSources, configs, Map.of()).get(relationId);
+        var binding = sourceBindings(sources, unionSources, configs, Map.of(),
+                wizardReservedBindings(draft, wizard)).get(relationId);
         var steps = new ArrayList<Step>();
         var branchSourceIds = new LinkedHashSet<String>();
         checkModelDepth(selected.transforms().size());
@@ -219,10 +223,10 @@ public final class PipelineDraftCompiler {
         Map<String, List<PipelineDraft.Related>> childrenByParent = groupRelatedByParent(wizard.related());
         Map<String, String> relationPaths = relationPaths(root.id(), childrenByParent);
 
-        Map<String, String> inputSources = new LinkedHashMap<>();
+        Map<String, InputBinding> inputSources = new LinkedHashMap<>();
         Set<String> currentInputs = new LinkedHashSet<>();
         LinkedHashSet<String> unionSources = new LinkedHashSet<>();
-        inputSources.put(root.id(), root.sourceId());
+        inputSources.put(root.id(), new InputBinding(root.sourceId(), root.table()));
         currentInputs.add(root.sourceId() + "." + root.table());
         addUnionSources(root.preTransforms(), unionSources, PATH_ROOT_TRANSFORMS);
         for (PipelineDraft.Related related : wizard.related()) {
@@ -231,12 +235,13 @@ public final class PipelineDraftCompiler {
                     relationPath + ".source", "missing-relation-source", "relation source must be non-blank");
             String table = requiredWizardText(related.table(), "related table",
                     relationPath + ".table", "missing-relation-table", "relation table must be non-blank");
-            inputSources.put(related.id(), sourceId);
+            inputSources.put(related.id(), new InputBinding(sourceId, table));
             currentInputs.add(sourceId + "." + table);
             addUnionSources(related.preTransforms(), unionSources, relationPath + TRANSFORMS_SUFFIX);
         }
         addUnionSources(wizard.transforms(), unionSources, PATH_TRANSFORMS);
-        var bindings = sourceBindings(inputSources, unionSources, wizard.sourceNodeConfigs(), Map.of());
+        var bindings = sourceBindings(inputSources, unionSources, wizard.sourceNodeConfigs(), Map.of(),
+                wizardReservedBindings(draft, wizard));
 
         WizardBranches branches = new WizardBranches(
                 new LinkedHashMap<>(), new ArrayList<>(), new LinkedHashMap<>(), new LinkedHashMap<>());
@@ -580,8 +585,7 @@ public final class PipelineDraftCompiler {
             if (isNoOpMap(transform)) {
                 continue;
             }
-            String stepId = transformIndex == 1 ? owner + "__pre"
-                    : owner + "__pre__" + transformIndex + "__" + transform.id();
+            String stepId = preTransformStepId(owner, transformIndex, transform.id());
             Step step = compileTransform(
                     new PipelineDraft.Transform(stepId, transform.type(), transform.fields(), transform.softDelete()),
                     previous, currentInputs, pathPrefix + "[" + (transformIndex - 1) + "]");
@@ -733,35 +737,150 @@ public final class PipelineDraftCompiler {
         return Step.inline(transform.id(), from, body, Map.of());
     }
 
-    private static Map<String, SourceRef> sourceBindings(Map<String, String> nodes, Set<String> otherSources,
-            Map<String, Map<String, Object>> configs, Map<String, String> existingAliases) {
+    private record InputBinding(String source, String table) {}
+
+    private static Set<String> wizardReservedBindings(PipelineDraft draft, PipelineDraft.Wizard wizard) {
+        Set<String> reserved = new HashSet<>();
+        for (var input : wizardInputs(wizard)) {
+            addPreTransformStepIds(input, reserved);
+        }
+        if (!wizard.related().isEmpty()) {
+            reserved.add(draft.pipelineId() + "__nest");
+        }
+        for (var transform : wizard.transforms()) {
+            if (!isNoOpMap(transform)) {
+                reserved.add(transform.id());
+            }
+        }
+        return reserved;
+    }
+
+    private static void addPreTransformStepIds(WizardInput input, Set<String> reserved) {
+        int index = 0;
+        for (var transform : input.transforms()) {
+            int stepIndex = ++index;
+            if (!isNoOpMap(transform)) {
+                reserved.add(preTransformStepId(input.id(), stepIndex, transform.id()));
+            }
+        }
+    }
+
+    private static String preTransformStepId(String owner, int stepIndex, String transformId) {
+        return stepIndex == 1 ? owner + "__pre" : owner + "__pre__" + stepIndex + "__" + transformId;
+    }
+
+    private static Map<String, SourceRef> sourceBindings(Map<String, InputBinding> nodes, Set<String> otherSources,
+            Map<String, Map<String, Object>> configs, Map<String, String> existingAliases, Set<String> reservedNames) {
         if (!nodes.keySet().containsAll(configs.keySet())) {
             throw new IllegalArgumentException("sourceNodeConfigs must reference input nodes");
         }
         Map<String, Long> uses = nodes.values().stream().collect(java.util.stream.Collectors.groupingBy(
-                java.util.function.Function.identity(), java.util.stream.Collectors.counting()));
+                InputBinding::source, java.util.stream.Collectors.counting()));
         Set<String> occupied = new HashSet<>(otherSources);
-        nodes.forEach((node, source) -> {
+        nodes.forEach((node, input) -> {
             if (!existingAliases.containsKey(node)
-                    && !requiresSourceAlias(source, uses, otherSources, configs.getOrDefault(node, Map.of()))) {
-                occupied.add(source);
+                    && !requiresSourceAlias(input.source(), uses, otherSources, configs.getOrDefault(node, Map.of()))) {
+                occupied.add(input.source());
             }
         });
         for (String alias : existingAliases.values()) {
             if (!occupied.add(alias)) throw new IllegalArgumentException("duplicate source binding: " + alias);
         }
-        occupied.addAll(nodes.values()); // Generated names avoid all physical Source IDs as well.
+        // Generated names avoid physical Source IDs and pipeline step/view IDs so references never shadow them.
+        nodes.values().forEach(input -> occupied.add(input.source()));
+        occupied.addAll(reservedNames);
         Map<String, SourceRef> result = new LinkedHashMap<>();
-        nodes.forEach((node, source) -> {
+        nodes.forEach((node, input) -> {
             String alias = existingAliases.get(node);
             var config = configs.getOrDefault(node, Map.of());
-            if (alias == null && requiresSourceAlias(source, uses, otherSources, config)) {
-                alias = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText(node);
-                while (!occupied.add(alias)) alias += "_";
+            if (alias == null && requiresSourceAlias(input.source(), uses, otherSources, config)) {
+                alias = allocateSourceAlias(aliasBase(node, input), occupied);
             }
-            result.put(node, SourceRef.of(source, null, config, alias));
+            result.put(node, SourceRef.of(input.source(), null, config, alias));
         });
         return result;
+    }
+
+    private static String aliasBase(String nodeId, InputBinding input) {
+        String sourceSlug = sanitizeAliasPart(input.source());
+        String tableSlug = sanitizeAliasPart(input.table());
+        String left = sourceSlug.isEmpty() ? GENERATED_ALIAS_FALLBACK : sourceSlug;
+        if (!tableSlug.isEmpty()) {
+            return joinAliasParts(left, tableSlug);
+        }
+        String nodeSlug = sanitizeAliasPart(nodeId);
+        String right = nodeSlug.isEmpty() ? shortHash(nodeId) : nodeSlug;
+        return joinAliasParts(left, right);
+    }
+
+    private static String joinAliasParts(String left, String right) {
+        String prefix = isAsciiLetter(left.charAt(0)) ? "" : GENERATED_ALIAS_FALLBACK + "_";
+        int budget = MAX_GENERATED_ALIAS_LENGTH - prefix.length() - 1;
+        int leftLimit = Math.min(left.length(), budget - Math.min(right.length(), budget / 2));
+        int rightLimit = Math.min(right.length(), budget - leftLimit);
+        String leftPart = trimTrailingUnderscores(left.substring(0, leftLimit));
+        String rightPart = trimTrailingUnderscores(right.substring(0, rightLimit));
+        return prefix + leftPart + "_" + rightPart;
+    }
+
+    private static String allocateSourceAlias(String base, Set<String> occupied) {
+        if (occupied.add(base)) {
+            return base;
+        }
+        int suffix = 2;
+        String candidate = suffixedAlias(base, suffix);
+        while (!occupied.add(candidate)) {
+            candidate = suffixedAlias(base, ++suffix);
+        }
+        return candidate;
+    }
+
+    private static String suffixedAlias(String base, int suffix) {
+        String tail = "_" + suffix;
+        int stemLimit = Math.min(base.length(), MAX_GENERATED_ALIAS_LENGTH - tail.length());
+        return trimTrailingUnderscores(base.substring(0, stemLimit)) + tail;
+    }
+
+    private static String sanitizeAliasPart(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(raw.length());
+        boolean separatorPending = false;
+        for (int i = 0; i < raw.length(); i++) {
+            char ch = raw.charAt(i);
+            if (isAsciiAlphanumeric(ch)) {
+                if (separatorPending && !out.isEmpty()) {
+                    out.append('_');
+                }
+                out.append(Character.toLowerCase(ch));
+                separatorPending = false;
+            } else {
+                separatorPending = true;
+            }
+        }
+        return out.toString();
+    }
+
+    private static String trimTrailingUnderscores(String value) {
+        int end = value.length();
+        while (end > 0 && value.charAt(end - 1) == '_') {
+            end--;
+        }
+        return value.substring(0, end);
+    }
+
+    private static String shortHash(String nodeId) {
+        return io.tapstate.core.model.canonical.CanonicalHash.ofText(nodeId)
+                .substring(0, SHORT_ALIAS_HASH_LENGTH);
+    }
+
+    private static boolean isAsciiLetter(char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+    }
+
+    private static boolean isAsciiAlphanumeric(char ch) {
+        return isAsciiLetter(ch) || (ch >= '0' && ch <= '9');
     }
 
     private static boolean requiresSourceAlias(String source, Map<String, Long> uses, Set<String> otherSources,
@@ -891,21 +1010,45 @@ public final class PipelineDraftCompiler {
         PipelineDraft.Graph graph = Objects.requireNonNull(draft.graph(), "graph payload");
         String error = graphSizeError(graph);
         if (error != null) throw new IllegalArgumentException(error);
-        Map<String, String> inputSources = new LinkedHashMap<>();
+        Map<String, InputBinding> inputSources = new LinkedHashMap<>();
         Map<String, String> existingAliases = new LinkedHashMap<>();
         Map<String, PipelineDraft.Node> nodes = new LinkedHashMap<>();
+        Set<String> reservedNames = new HashSet<>();
         for (PipelineDraft.Node node : graph.nodes()) {
             if (nodes.put(node.id(), node) != null) {
                 throw new IllegalArgumentException("duplicate graph node: " + node.id());
             }
-            if ("source".equals(node.type()) && node.sourceId() != null && !node.sourceId().isBlank()) {
-                inputSources.put(node.id(), node.sourceId());
+            if (FIELD_SOURCE.equals(node.type()) && node.sourceId() != null && !node.sourceId().isBlank()) {
+                inputSources.put(node.id(), new InputBinding(node.sourceId(), graphSourceTableHint(node)));
                 String alias = optionalText(node.metadata(), "sourceAlias");
                 if (alias != null) existingAliases.put(node.id(), alias);
+            } else if (isGraphTransform(node)) {
+                reservedNames.add(graphStepId(node));
+            } else if ("view".equals(node.type())) {
+                reservedNames.add(graphViewId(node));
             }
         }
-        var bindings = sourceBindings(inputSources, Set.of(), graph.sourceNodeConfigs(), existingAliases);
+        var bindings = sourceBindings(inputSources, Set.of(), graph.sourceNodeConfigs(),
+                existingAliases, reservedNames);
         return indexGraphInputs(graph, requireCompleteEdges, nodes, bindings);
+    }
+
+    private static String graphSourceTableHint(PipelineDraft.Node node) {
+        Object configured = node.config().get("tables");
+        if (configured instanceof List<?> values && !values.isEmpty()) {
+            if (values.size() > 1) {
+                return null;
+            }
+            Object single = values.getFirst();
+            if (single instanceof String table && !table.isBlank()) {
+                return table;
+            }
+            if (single instanceof Map<?, ?> tableValue) {
+                return mapText(tableValue, FIELD_TABLE);
+            }
+            return null;
+        }
+        return node.table();
     }
 
     private static GraphInputs indexGraphInputs(PipelineDraft.Graph graph, boolean requireCompleteEdges,

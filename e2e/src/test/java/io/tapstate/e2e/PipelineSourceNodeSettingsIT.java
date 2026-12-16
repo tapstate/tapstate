@@ -303,6 +303,8 @@ class PipelineSourceNodeSettingsIT {
                     control.sourceRequest("GET", endpoint, null, null, 200).body());
             var sources = (List<?>) published.get("sources");
             assertThat(sources).hasSize(2);
+            assertThat(sources.stream().map(value -> (String) ((Map<?, ?>) value).get("alias")).toList())
+                    .containsExactly("shared_orders_orders", "shared_orders_items");
             assertThat(sources.stream().map(value -> ((Map<?, ?>) value).get("nodeConfig")).toList())
                     .isEqualTo(List.of(Map.of("fail_cdc", false), Map.of("fail_cdc", true)));
             control.lifecycle(pipeline, LifecycleVerb.START);
