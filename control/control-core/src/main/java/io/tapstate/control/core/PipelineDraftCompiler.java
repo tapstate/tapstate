@@ -904,8 +904,9 @@ public final class PipelineDraftCompiler {
             var input = request.nodes().get(node);
             var config = request.configs().getOrDefault(node, Map.of());
             if (requiresSourceAlias(input.source(), uses, request.otherSources(), config)) {
-                String stored = storedAliasFor(node, input, config, request, occupied, requireConfigMatch);
+                String stored = storedAliasFor(node, input, config, request, requireConfigMatch);
                 if (stored != null) {
+                    ensureStoredAliasAvailable(stored, input, occupied, request.reserved());
                     occupied.add(stored);
                     preserved.put(node, stored);
                 }
@@ -914,19 +915,19 @@ public final class PipelineDraftCompiler {
     }
 
     private static String storedAliasFor(String node, InputBinding input, Map<String, Object> config,
-            BindingRequest request, Set<String> occupied, boolean requireConfigMatch) {
+            BindingRequest request, boolean requireConfigMatch) {
         String legacyPrefix = GENERATED_ALIAS_FALLBACK + "_"
                 + io.tapstate.core.model.canonical.CanonicalHash.ofText(node);
         AliasParts parts = aliasParts(node, input);
         String storedReadable = null;
         for (SourceRef ref : request.existing().sources()) {
-            if (!matchesStoredSource(ref, input.source(), config, occupied, requireConfigMatch)) {
+            if (!matchesStoredSource(ref, input.source(), config, requireConfigMatch)) {
                 continue;
             }
             if (isLegacyGeneratedAlias(ref.alias(), legacyPrefix)) {
                 return ref.alias();
             }
-            if (storedReadable == null && isEligibleReadableAlias(ref.alias(), parts, input, request)) {
+            if (storedReadable == null && isStoredReadableAlias(ref.alias(), parts)) {
                 storedReadable = ref.alias();
             }
         }
@@ -934,18 +935,19 @@ public final class PipelineDraftCompiler {
     }
 
     private static boolean matchesStoredSource(SourceRef ref, String sourceId, Map<String, Object> config,
-            Set<String> occupied, boolean requireConfigMatch) {
+            boolean requireConfigMatch) {
         return sourceId.equals(ref.id())
                 && ref.alias() != null
-                && !occupied.contains(ref.alias())
                 && (!requireConfigMatch || ref.nodeConfig().equals(config));
     }
 
-    private static boolean isEligibleReadableAlias(String alias, AliasParts parts, InputBinding input,
-            BindingRequest request) {
-        return isStoredReadableAlias(alias, parts)
-                && !request.reserved().sourceSelectors().contains(alias)
-                && !isBlockedByExplicitFrom(alias, input.literalTables(), request.reserved().explicitFromTokens());
+    private static void ensureStoredAliasAvailable(String stored, InputBinding input, Set<String> occupied,
+            ReservedBindings reserved) {
+        if (occupied.contains(stored)
+                || reserved.sourceSelectors().contains(stored)
+                || isBlockedByExplicitFrom(stored, input.literalTables(), reserved.explicitFromTokens())) {
+            throw new IllegalArgumentException("stored source binding conflicts with draft identifier: " + stored);
+        }
     }
 
     private static boolean isStoredReadableAlias(String alias, AliasParts parts) {

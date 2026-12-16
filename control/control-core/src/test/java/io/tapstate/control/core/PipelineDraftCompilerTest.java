@@ -2482,27 +2482,72 @@ class PipelineDraftCompilerTest {
                         org.assertj.core.groups.Tuple.tuple(originalAlias, Map.of("preImage", false), "latest"),
                         org.assertj.core.groups.Tuple.tuple("crm", Map.of(), null));
 
-        // If a newly added step or dotted table occupies a stored alias, preservation yields to a collision suffix.
+        // Conflicting edits that would shadow an active stored binding are rejected instead of silently renaming it.
         var shadowedStep = new PipelineDraft.Node("f1", "filter", null, null,
                 Map.of("expr", "id > 0"), Map.of("stepId", originalAlias));
-        var shadowedDraft = dagDraft(new PipelineDraft.Graph(List.of(originalNode, siblingNode, shadowedStep, union),
-                List.of(new PipelineDraft.Edge("e1", "node095677", "f1"),
-                        new PipelineDraft.Edge("e2", "f1", "u1"),
-                        new PipelineDraft.Edge("e3", "sibling", "u1")),
-                new PipelineDraft.Viewport(0, 0, 1),
-                Map.of("node095677", Map.of("preImage", true))));
-        assertThat(compiler.compile(shadowedDraft, published).sourceBindings())
-                .containsExactly(originalAlias + "_2", "crm");
+        var shadowedDraft = new PipelineDraft("collision-safe", 1, 4, PipelineDraft.Mode.DAG, "collision-safe", "",
+                new PipelineDraft.Graph(List.of(originalNode, siblingNode, shadowedStep, union),
+                        List.of(new PipelineDraft.Edge("e1", "node095677", "f1"),
+                                new PipelineDraft.Edge("e2", "f1", "u1"),
+                                new PipelineDraft.Edge("e3", "sibling", "u1")),
+                        new PipelineDraft.Viewport(0, 0, 1),
+                        Map.of("node095677", Map.of("preImage", true))),
+                null, "h1", 1L, "h1", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", settings);
+        assertThatThrownBy(() -> compiler.compile(shadowedDraft, published))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("stored source binding conflicts with draft identifier: " + originalAlias);
 
         var dottedConflict = new PipelineDraft.Node("dotted", "source", "crm", originalAlias + ".orders",
                 Map.of(), Map.of());
-        var dottedConflictDraft = dagDraft(new PipelineDraft.Graph(List.of(originalNode, dottedConflict, union),
-                List.of(new PipelineDraft.Edge("e1", "node095677", "u1"),
-                        new PipelineDraft.Edge("e2", "dotted", "u1")),
-                new PipelineDraft.Viewport(0, 0, 1),
-                Map.of("node095677", Map.of("preImage", true))));
-        assertThat(compiler.compile(dottedConflictDraft, published).sourceBindings())
-                .containsExactly(originalAlias + "_2", "crm");
+        var dottedConflictDraft = new PipelineDraft("collision-safe", 1, 5, PipelineDraft.Mode.DAG, "collision-safe", "",
+                new PipelineDraft.Graph(List.of(originalNode, dottedConflict, union),
+                        List.of(new PipelineDraft.Edge("e1", "node095677", "u1"),
+                                new PipelineDraft.Edge("e2", "dotted", "u1")),
+                        new PipelineDraft.Viewport(0, 0, 1),
+                        Map.of("node095677", Map.of("preImage", true))),
+                null, "h1", 1L, "h1", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", settings);
+        assertThatThrownBy(() -> compiler.compile(dottedConflictDraft, published))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("stored source binding conflicts with draft identifier: " + originalAlias);
+
+        var explicitFromConflict = new PipelineDraft.Node("f2", "filter", null, null,
+                Map.of("from", originalAlias + ".other", "expr", "id > 0"), Map.of());
+        var explicitFromConflictDraft = new PipelineDraft("collision-safe", 1, 6, PipelineDraft.Mode.DAG,
+                "collision-safe", "",
+                new PipelineDraft.Graph(List.of(originalNode, siblingNode, explicitFromConflict, union),
+                        List.of(new PipelineDraft.Edge("e1", "node095677", "u1"),
+                                new PipelineDraft.Edge("e2", "sibling", "u1"),
+                                new PipelineDraft.Edge("e3", "f2", "u1")),
+                        new PipelineDraft.Viewport(0, 0, 1),
+                        Map.of("node095677", Map.of("preImage", true))),
+                null, "h1", 1L, "h1", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", settings);
+        assertThatThrownBy(() -> compiler.compile(explicitFromConflictDraft, published))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("stored source binding conflicts with draft identifier: " + originalAlias);
+
+        var explicitAliasHijack = new PipelineDraft.Node("other", "source", "crm", "items",
+                Map.of(), Map.of("sourceAlias", originalAlias));
+        var hijackDraft = new PipelineDraft("collision-safe", 1, 7, PipelineDraft.Mode.DAG, "collision-safe", "",
+                new PipelineDraft.Graph(List.of(originalNode, explicitAliasHijack, union),
+                        List.of(new PipelineDraft.Edge("e1", "node095677", "u1"),
+                                new PipelineDraft.Edge("e2", "other", "u1")),
+                        new PipelineDraft.Viewport(0, 0, 1),
+                        Map.of("node095677", Map.of("preImage", true))),
+                null, "h1", 1L, "h1", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", settings);
+        assertThatThrownBy(() -> compiler.compile(hijackDraft, published))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("stored source binding conflicts with draft identifier: " + originalAlias);
+
+        // Once nodeConfig is cleared and isolation is no longer needed, the stored alias is released cleanly.
+        var clearedConflictDraft = new PipelineDraft("collision-safe", 1, 8, PipelineDraft.Mode.DAG,
+                "collision-safe", "",
+                new PipelineDraft.Graph(List.of(originalNode, dottedConflict, union),
+                        List.of(new PipelineDraft.Edge("e1", "node095677", "u1"),
+                                new PipelineDraft.Edge("e2", "dotted", "u1")),
+                        new PipelineDraft.Viewport(0, 0, 1),
+                        Map.of()),
+                null, "h1", 1L, "h1", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test");
+        assertThat(compiler.compile(clearedConflictDraft, published).sourceBindings()).containsExactly("crm");
     }
 
     private static String expectedAlias(String stem, String nodeId) {
