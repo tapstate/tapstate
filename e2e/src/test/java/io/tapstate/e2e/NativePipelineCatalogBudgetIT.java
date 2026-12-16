@@ -89,7 +89,7 @@ class NativePipelineCatalogBudgetIT {
         }
     }
 
-    @Test void stoppedJoinExchangesAnOfflineReceiptWithoutStartingOrReadingOtherPipelines(@TempDir Path directory)
+    @Test void stoppedJoinExchangesAnOfflineReceiptWithoutStartingOrReadingOtherPipelines()
             throws Exception {
         READINGS.clear();
         var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();

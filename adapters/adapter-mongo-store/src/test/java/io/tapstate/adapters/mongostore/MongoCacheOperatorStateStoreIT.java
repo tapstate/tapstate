@@ -37,9 +37,17 @@ class MongoCacheOperatorStateStoreIT {
     private static final WorkloadOwner OWNER = new WorkloadOwner("node-a", "boot-a");
     private static final Runnable ACTIVE = () -> {};
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
-    void aReplayedRootSettlesTheOldConfirmedEffectUnderTheNewClaim(boolean deleted) {
+    @Test
+    void aDeletedRootReplayRetiresTheOldConfirmedEffectOnlyAfterCdcAcknowledgement() {
+        replayRootUnderNewClaim(true);
+    }
+
+    @Test
+    void anUnchangedRootReplaySettlesTheOldConfirmedEffectUnderTheNewClaim() {
+        replayRootUnderNewClaim(false);
+    }
+
+    private void replayRootUnderNewClaim(boolean deleted) {
         withFixture(f -> {
             var context = new SrsConsumerContext(new SrsConsumerKey("orders-chain", "orders", "source"), 1);
             var floors = Map.of("orders", 4L, "items", 100L);

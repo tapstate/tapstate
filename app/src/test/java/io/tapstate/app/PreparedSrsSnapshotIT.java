@@ -329,8 +329,23 @@ class PreparedSrsSnapshotIT {
         });
     }
 
-    @ParameterizedTest @ValueSource(strings = {"progress", "membership", "expired", "owner"})
-    void aChangedSuppliedArrivalCannotReadRowsOrPublishItsPin(String change) throws Exception {
+    @Test void arrivalCannotReadWhenTheConsumerProgressHasAdvanced() throws Exception {
+        assertStaleArrivalRefused("progress");
+    }
+
+    @Test void arrivalCannotPinWhenTheTableMembershipHasChanged() throws Exception {
+        assertStaleArrivalRefused("membership");
+    }
+
+    @Test void arrivalCannotReadWithAnExpiredOwner() throws Exception {
+        assertStaleArrivalRefused("expired");
+    }
+
+    @Test void arrivalCannotReadAfterTheOwnerHasBeenReplaced() throws Exception {
+        assertStaleArrivalRefused("owner");
+    }
+
+    private void assertStaleArrivalRefused(String change) throws Exception {
         withFixture(-1L, change.equals("owner"), f -> {
             var runtime = f.domain.runtimeSrs(f.run.cacheScope(), () -> {});
             SrsStoreViews views = (scope, guard) -> { guard.run(); return runtime; };
@@ -767,9 +782,15 @@ class PreparedSrsSnapshotIT {
         });
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void recoveryStartsAfterThePhysicalCeilingInEitherWriterReportOrder(boolean ceilingFirst) throws Exception {
+    @Test void recoveryStartsPastCeilingAfterTheCeilingReportArrivesFirst() throws Exception {
+        assertRecoveryStartsPastCeiling(true);
+    }
+
+    @Test void recoveryStartsPastCeilingAfterTheEpochEndReportArrivesFirst() throws Exception {
+        assertRecoveryStartsPastCeiling(false);
+    }
+
+    private void assertRecoveryStartsPastCeiling(boolean ceilingFirst) throws Exception {
         withFixture(f -> {
             var run = f.run;
             String table = "t1";
