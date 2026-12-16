@@ -402,7 +402,7 @@ final class StoreBackedPipelineCaptureCoordinator implements PipelineCaptureCoor
                 }
                 SourceCaptureResolution resolution = selected.orElseThrow();
                 CaptureRunSpec spec = deriveSpec(
-                        pipelineId, pipeline.settings(), source, resolution, srsSwitchOf(pipelineId, ref),
+                        pipelineId, pipeline.settings(), ref, source, resolution, srsSwitchOf(pipelineId, ref),
                         snapshotEpoch);
                 CaptureId captureId = CaptureId.of(spec);
                 if (managedOwnership && !ownedCaptures.containsKey(captureId) && !permits.containsKey(captureId)) {
@@ -1521,7 +1521,7 @@ final class StoreBackedPipelineCaptureCoordinator implements PipelineCaptureCoor
                     if (selected.isEmpty()) {
                         continue;
                     }
-                    CaptureRunSpec spec = deriveSpec(pipelineId, pipeline.settings(), source, selected.get(),
+                    CaptureRunSpec spec = deriveSpec(pipelineId, pipeline.settings(), ref, source, selected.get(),
                             srsSwitchOf(pipelineId, ref));
                     byChain.computeIfAbsent(spec.miningChainId(), ignored -> new ArrayList<>()).add(spec);
                 }
@@ -1562,15 +1562,20 @@ final class StoreBackedPipelineCaptureCoordinator implements PipelineCaptureCoor
     static CaptureRunSpec deriveSpec(
             String pipelineId, Settings settings, SourceResource source, SourceCaptureResolution resolution,
             boolean srsEnabled) {
-        return deriveSpec(pipelineId, settings, source, resolution, srsEnabled, 1L);
+        return deriveSpec(pipelineId, settings, null, source, resolution, srsEnabled, 1L);
+    }
+
+    static CaptureRunSpec deriveSpec(
+            String pipelineId, Settings settings, SourceRef reference, SourceResource source,
+            SourceCaptureResolution resolution, boolean srsEnabled) {
+        return deriveSpec(pipelineId, settings, reference, source, resolution, srsEnabled, 1L);
     }
 
     private static CaptureRunSpec deriveSpec(
-            String pipelineId, Settings settings, SourceResource source, SourceCaptureResolution resolution,
-            boolean srsEnabled, long snapshotEpoch) {
+            String pipelineId, Settings settings, SourceRef reference, SourceResource source,
+            SourceCaptureResolution resolution, boolean srsEnabled, long snapshotEpoch) {
         ReadMode readMode = readModeOf(settings);
-        String startFromRaw = settings != null && settings.startFrom() != null
-                ? settings.startFrom() : "latest";
+        String startFromRaw = io.tapstate.core.model.StartFromResolution.resolveRaw(settings, reference);
         String retention = source.srs() != null ? source.srs().retention() : null;
         return new CaptureRunSpec(
                 // Unscoped on purpose. The run scopes its own config to the pipeline and source it names,

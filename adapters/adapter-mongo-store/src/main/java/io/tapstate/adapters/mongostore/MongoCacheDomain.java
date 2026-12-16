@@ -1167,7 +1167,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             return value;
         }
         return new Observation(value.pipelineId(), value.state(), value.metrics(), value.snapshot(), value.positions(),
-                durable, value.observedAt(), value.facts(), value.initialLoad());
+                durable, value.observedAt(), value.facts(), value.initialLoad(), value.lastIncrementalEvent());
     }
 
     private java.util.Map<Object, Document> observationRows(com.mongodb.client.ClientSession session,
