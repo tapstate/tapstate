@@ -201,6 +201,87 @@ class DraftModelPlannerTest {
                 .get().satisfies(schema -> assertThat(schema.schema()).containsKey("id"));
     }
 
+    @Test
+    void wizardAndDagModelPlanningPreservesLegacyAliasesAndPropagatesTransientReadFailures() {
+        var store = new InMemoryStorePort();
+        seed(store, "crm", "orders", "policies");
+        store.artifacts().save(new SourceResource("atlas", null, "mongodb", Map.of("uri", "mongodb://test"),
+                SourceMode.CDC, List.of(), null, null));
+
+        String legacyOrders = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText("orders");
+        String legacyPolicy = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText("policy");
+        var storedWizard = new io.tapstate.core.model.PipelineResource("wiz_legacy", null, List.of(
+                io.tapstate.core.model.SourceRef.of("crm", true, Map.of("preImage", true), legacyOrders),
+                io.tapstate.core.model.SourceRef.of("crm", false, Map.of("preImage", false), legacyPolicy)),
+                List.of(), null, null, null, Map.of());
+        store.artifacts().save(storedWizard);
+        String wizardBaseHash = io.tapstate.core.model.canonical.CanonicalHash.of(storedWizard);
+
+        var root = new PipelineDraft.Root("orders", "crm", "orders", List.of("id"), List.of());
+        var policy = new PipelineDraft.Related("policy", "orders", "crm", "policies",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("id", "id")),
+                        PipelineDraft.Shape.OBJECT, "policy", List.of()), List.of());
+        var output = new PipelineDraft.Output("atlas", Map.of("sourceId", "atlas", "table", "customer_orders"));
+        var wizardDraft = new PipelineDraft("wiz_legacy", 1, 2, PipelineDraft.Mode.WIZARD, "wiz_legacy", null,
+                null, new PipelineDraft.Wizard(root, List.of(policy), List.of(), output,
+                        Map.of("orders", Map.of("preImage", true), "policy", Map.of("preImage", false))),
+                wizardBaseHash, 1L, wizardBaseHash, Instant.EPOCH, Instant.EPOCH.plusSeconds(1), "author");
+
+        var wizardPlanned = new DraftModelPlanner(store).plan(wizardDraft, Set.of("orders", "policy", "atlas_customer_orders"));
+        assertThat(wizardPlanned).hasSize(3).allSatisfy(plan -> {
+            assertThat(plan.diagnostic()).isNull();
+            assertThat(plan.deriveJson()).isNotNull();
+        });
+
+        // Pre-upgrade DAG draft without metadata.sourceAlias whose filter explicitly references the legacy alias.
+        String legacyDagNode = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText("n1");
+        var storedDag = new io.tapstate.core.model.PipelineResource("dag_legacy", null, List.of(
+                io.tapstate.core.model.SourceRef.of("crm", true, Map.of("preImage", true), legacyDagNode),
+                io.tapstate.core.model.SourceRef.bare("crm")),
+                List.of(), null, null, null, Map.of());
+        store.artifacts().save(storedDag);
+        String dagBaseHash = io.tapstate.core.model.canonical.CanonicalHash.of(storedDag);
+        var dagGraph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("n2", "source", "crm", "policies", Map.of(), Map.of()),
+                new PipelineDraft.Node("flt", "filter", null, null,
+                        Map.of("from", legacyDagNode + ".orders", "expr", "id > 0"), Map.of())),
+                List.of(new PipelineDraft.Edge("e1", "n1", "flt")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("n1", Map.of("preImage", true)));
+        var dagDraft = new PipelineDraft("dag_legacy", 1, 2, PipelineDraft.Mode.DAG, "dag_legacy", null,
+                dagGraph, null, dagBaseHash, 1L, dagBaseHash, Instant.EPOCH, Instant.EPOCH.plusSeconds(1), "author");
+        var dagPlanned = new DraftModelPlanner(store).plan(dagDraft, Set.of("flt"));
+        assertThat(dagPlanned).singleElement().satisfies(plan -> {
+            assertThat(plan.diagnostic()).isNull();
+            assertThat(plan.deriveJson()).isNotNull();
+            assertThat(plan.deriveJson().get()).contains("\"id\"");
+        });
+
+        // Transient artifact read failure must propagate; non-transient unreadable artifact degrades gracefully.
+        var failingArtifacts = Mockito.mock(io.tapstate.spi.store.ArtifactStore.class);
+        Mockito.when(failingArtifacts.get("wiz_legacy")).thenThrow(
+                new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "transient"), null));
+        var failingStore = Mockito.mock(StorePort.class);
+        Mockito.when(failingStore.artifacts()).thenReturn(failingArtifacts);
+        Mockito.when(failingStore.schemas()).thenReturn(store.schemas());
+        assertThatThrownBy(() -> new DraftModelPlanner(failingStore).plan(wizardDraft, Set.of("orders")))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.STORE_UNAVAILABLE));
+
+        var unreadableArtifacts = Mockito.mock(io.tapstate.spi.store.ArtifactStore.class);
+        Mockito.when(unreadableArtifacts.get("wiz_legacy")).thenThrow(
+                new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "wiz_legacy", "field", "body"), null));
+        Mockito.when(unreadableArtifacts.getAll(Mockito.anySet())).thenAnswer(
+                invocation -> store.artifacts().getAll(invocation.getArgument(0)));
+        Mockito.when(unreadableArtifacts.managedDefaultSourceId()).thenReturn(java.util.Optional.empty());
+        var degradedStore = Mockito.mock(StorePort.class);
+        Mockito.when(degradedStore.artifacts()).thenReturn(unreadableArtifacts);
+        Mockito.when(degradedStore.schemas()).thenReturn(store.schemas());
+        assertThat(new DraftModelPlanner(degradedStore).plan(wizardDraft, Set.of("orders")))
+                .singleElement().satisfies(plan -> assertThat(plan.diagnostic()).isNull());
+    }
+
     private static void seed(InMemoryStorePort store, String source, String... tables) {
         store.artifacts().save(new SourceResource(source, null, "mysql", Map.of("host", "test"), SourceMode.CDC,
                 java.util.Arrays.stream(tables).<TableRef>map(TableRef::literal).toList(), null, null));

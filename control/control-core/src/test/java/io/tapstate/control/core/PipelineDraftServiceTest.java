@@ -538,6 +538,68 @@ class PipelineDraftServiceTest {
                 .isEqualTo("TS0010023 at serve.sync");
     }
 
+    @Test
+    void previewPreviewCandidateAndPublishPreserveLegacyAliasesFromStoredArtifact() {
+        String legacyRoot = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText("orders");
+        String legacyPolicy = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText("policy");
+        PipelineResource stored = new PipelineResource("orders", null, List.of(
+                io.tapstate.core.model.SourceRef.of("crm", true, Map.of("preImage", true), legacyRoot),
+                io.tapstate.core.model.SourceRef.of("crm", false, Map.of("preImage", false), legacyPolicy)),
+                List.of(), null, null, null, Map.of());
+        String baseHash = io.tapstate.core.model.canonical.CanonicalHash.of(stored);
+        Map<String, Resource> storedResources = new LinkedHashMap<>();
+        storedResources.put(stored.id(), stored);
+        var artifactStore = new io.tapstate.spi.store.ArtifactStore() {
+            @Override public void saveAll(List<Resource> items) {
+                items.forEach(item -> storedResources.put(item.id(), item));
+            }
+            @Override public Optional<Resource> get(String id) {
+                return Optional.ofNullable(storedResources.get(id));
+            }
+            @Override public List<Resource> list() {
+                return List.copyOf(storedResources.values());
+            }
+        };
+        PipelineDraftService artifactAware = new PipelineDraftService(
+                store, new ArtifactQueryService(artifactStore), null, null);
+
+        var root = new PipelineDraft.Root("orders", "crm", "orders", List.of("id"), List.of());
+        var policy = new PipelineDraft.Related("policy", "orders", "crm", "policies",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                        PipelineDraft.Shape.OBJECT, "policy", List.of()), List.of());
+        var output = new PipelineDraft.Output("atlas", Map.of("sourceId", "atlas", "table", "customer_orders"));
+        PipelineDraft saved = new PipelineDraft("orders", 1, 2, PipelineDraft.Mode.WIZARD,
+                "Orders", "", null,
+                new PipelineDraft.Wizard(root, List.of(policy), List.of(), output,
+                        Map.of("orders", Map.of("preImage", true), "policy", Map.of("preImage", false))),
+                baseHash, 1L, baseHash, NOW, NOW, "alice");
+        store.seed(saved);
+
+        assertThat(artifactAware.preview("orders", 2).sourceBindings())
+                .containsExactly(legacyRoot, legacyPolicy);
+
+        PipelineDraft unfinishedCandidate = new PipelineDraft("orders", 1, 2, PipelineDraft.Mode.WIZARD,
+                "Orders", "", null,
+                new PipelineDraft.Wizard(root, List.of(policy), List.of(), null,
+                        Map.of("orders", Map.of("preImage", true), "policy", Map.of("preImage", false))),
+                baseHash, 1L, baseHash, NOW, NOW, "alice");
+        assertThat(artifactAware.previewCandidate("orders", unfinishedCandidate).sourceBindings())
+                .containsExactly(legacyRoot, legacyPolicy);
+
+        PipelineDraftService.PublishResult published = artifactAware.publish("orders", 2, baseHash, "alice");
+        assertThat(published.published()).isTrue();
+        assertThat(published.artifact().sourceBindings()).containsExactly(legacyRoot, legacyPolicy);
+
+        // Clearing policy's override drops its legacy alias cleanly while retaining orders's legacy alias.
+        PipelineDraft clearedPolicy = new PipelineDraft("orders", 1, 3, PipelineDraft.Mode.WIZARD,
+                "Orders", "", null,
+                new PipelineDraft.Wizard(root, List.of(policy), List.of(), output,
+                        Map.of("orders", Map.of("preImage", true))),
+                baseHash, 1L, baseHash, NOW, NOW, "alice");
+        store.seed(clearedPolicy);
+        assertThat(artifactAware.preview("orders", 3).sourceBindings()).containsExactly(legacyRoot, "crm");
+    }
+
     private static PipelineDraft draft(long revision, String updatedBy, String baseHash,
             Long publishedRevision, String publishedHash, Instant createdAt, Instant updatedAt) {
         return new PipelineDraft("orders", 1, revision, PipelineDraft.Mode.WIZARD,

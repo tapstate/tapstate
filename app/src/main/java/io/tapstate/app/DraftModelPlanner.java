@@ -5,6 +5,7 @@ import io.tapstate.control.core.DraftTableModels;
 import io.tapstate.control.core.PipelineDraftCompiler;
 import io.tapstate.control.core.PipelineDraftCompiler.ModelBranch;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.runtime.engine.nest.NestSettings;
 import io.tapstate.runtime.srs.SourcePlacement;
@@ -41,11 +42,12 @@ final class DraftModelPlanner {
         if (limit != null && requested == null) return List.of();
         var ids = PipelineDraftCompiler.modelNodeIds(draft);
         if (limit != null) return blocked(requested, ids, limit);
+        PipelineResource existing = existingPipeline(draft);
         Function<String, ModelBranch> compile;
         String duplicateOutput = null;
         if (draft.mode() == PipelineDraft.Mode.DAG) {
             try {
-                compile = compiler.prepareGraphModelBranches(draft);
+                compile = compiler.prepareGraphModelBranches(draft, existing);
             } catch (IllegalArgumentException invalidGraph) {
                 return blocked(requested == null ? ids : requested, ids, "invalid-draft-graph");
             }
@@ -56,8 +58,8 @@ final class DraftModelPlanner {
                     || wizard.related().stream().anyMatch(child -> target.equals(child.id())))) {
                 duplicateOutput = target;
             }
-            compile = id -> id.equals(target) ? compiler.compileWizardTargetModel(draft)
-                    : compiler.compileWizardRelationModel(draft, id);
+            compile = id -> id.equals(target) ? compiler.compileWizardTargetModel(draft, existing)
+                    : compiler.compileWizardRelationModel(draft, id, existing);
         }
 
         var result = new ArrayList<PlannedOutput>();
@@ -99,6 +101,23 @@ final class DraftModelPlanner {
             }
         });
         return DraftTableModels.withSummaries(result);
+    }
+
+    private PipelineResource existingPipeline(PipelineDraft draft) {
+        if (draft.baseArtifactHash() == null) {
+            return null;
+        }
+        try {
+            return store.artifacts().get(draft.pipelineId())
+                    .filter(PipelineResource.class::isInstance)
+                    .map(PipelineResource.class::cast)
+                    .orElse(null);
+        } catch (TapstateException failure) {
+            if (isTransientStoreFailure(failure)) {
+                throw failure;
+            }
+            return null;
+        }
     }
 
     static boolean isTransientStoreFailure(TapstateException failure) {

@@ -2105,6 +2105,164 @@ class PipelineDraftCompilerTest {
                 .containsExactly("crm_orders");
     }
 
+    @Test
+    void preservesLegacyHashedAliasesForExistingWizardAndDagPipelines() {
+        var template = wizardDraft();
+        var wizard = template.wizard();
+        String legacyOrders = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText("orders");
+        String legacyPolicy = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText("policy") + "_";
+        var existingWizard = new PipelineResource(template.pipelineId(), null, List.of(
+                SourceRef.of("crm", true, Map.of("preImage", true), legacyOrders),
+                SourceRef.of("crm", false, Map.of("preImage", false), legacyPolicy),
+                SourceRef.bare("crm")),
+                List.of(), null, null, null, Map.of());
+        var settings = new PipelineDraft.Settings(ReadMode.CDC_ONLY, "earliest",
+                Map.of(legacyOrders, "latest", legacyPolicy, "2026-12-14T10:00:00Z"));
+        var configured = new PipelineDraft(template.pipelineId(), template.schemaVersion(), template.revision(),
+                template.mode(), template.name(), template.description(), null,
+                new PipelineDraft.Wizard(wizard.root(), wizard.related(), wizard.transforms(), wizard.output(),
+                        Map.of("orders", Map.of("preImage", true), "policy", Map.of("preImage", false))),
+                "base-hash", 1L, "base-hash", template.createdAt(), template.updatedAt(), template.updatedBy(), settings);
+
+        PipelineResource compiled = compiler.compile(configured, existingWizard);
+        assertThat(compiled.sourceBindings()).containsExactly(legacyOrders, legacyPolicy, "crm");
+        assertThat(compiled.sources()).extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple(legacyOrders, "latest"),
+                        org.assertj.core.groups.Tuple.tuple(legacyPolicy, "2026-12-14T10:00:00Z"),
+                        org.assertj.core.groups.Tuple.tuple("crm", null));
+        assertThat(compiler.compileCandidate(configured, existingWizard).sourceBindings())
+                .containsExactly(legacyOrders, legacyPolicy, "crm");
+        assertThat(compiler.compileWizardTargetModel(configured, existingWizard).pipeline().sourceBindings())
+                .containsExactly(legacyOrders, legacyPolicy, "crm");
+        assertThat(compiler.compileWizardRelationModel(configured, "orders", existingWizard).pipeline().sourceBindings())
+                .containsExactly(legacyOrders);
+        assertThat(compiler.compileWizardRelationModel(configured, "policy", existingWizard).pipeline().sourceBindings())
+                .containsExactly(legacyPolicy);
+
+        // Clearing policy's override drops its legacy alias, while adding a new override on claim gets a readable alias.
+        var edited = new PipelineDraft(template.pipelineId(), template.schemaVersion(), template.revision(),
+                template.mode(), template.name(), template.description(), null,
+                new PipelineDraft.Wizard(wizard.root(), wizard.related(), wizard.transforms(), wizard.output(),
+                        Map.of("orders", Map.of("preImage", true), "claim", Map.of("preImage", false))),
+                "base-hash", 1L, "base-hash", template.createdAt(), template.updatedAt(), template.updatedBy());
+        assertThat(compiler.compile(edited, existingWizard).sourceBindings())
+                .containsExactly(legacyOrders, "crm", "crm_claims");
+
+        // Changing a node's physical Source ID does not reuse another source's legacy alias.
+        var movedRoot = new PipelineDraft.Root("orders", "erp", "orders", List.of("id"), List.of());
+        var erpSibling = new PipelineDraft.Related("erp-extra", "orders", "erp", "invoices",
+                wizard.related().getFirst().relation(), List.of());
+        var movedDraft = new PipelineDraft(template.pipelineId(), template.schemaVersion(), template.revision(),
+                template.mode(), template.name(), template.description(), null,
+                new PipelineDraft.Wizard(movedRoot, List.of(erpSibling), List.of(), wizard.output(),
+                        Map.of("orders", Map.of("preImage", true))),
+                "base-hash", 1L, "base-hash", template.createdAt(), template.updatedAt(), template.updatedBy());
+        assertThat(compiler.compile(movedDraft, existingWizard).sourceBindings())
+                .containsExactly("erp_orders", "erp");
+
+        // Pre-upgrade DAG drafts without metadata.sourceAlias retain their legacy alias even when referenced in from:.
+        String legacyGraphNode = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText("n1");
+        var existingDag = new PipelineResource("p1", null, List.of(
+                SourceRef.of("crm", true, Map.of("preImage", true), legacyGraphNode),
+                SourceRef.bare("crm")),
+                List.of(), null, null, null, Map.of());
+        var dagGraph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("n2", "source", "crm", "items", Map.of(), Map.of()),
+                new PipelineDraft.Node("f1", "filter", null, null,
+                        Map.of("from", legacyGraphNode + ".orders", "expr", "id > 0"), Map.of()),
+                new PipelineDraft.Node("u1", "union", null, null, Map.of(), Map.of())),
+                List.of(
+                        new PipelineDraft.Edge("e1", "n1", "f1"),
+                        new PipelineDraft.Edge("e2", "f1", "u1"),
+                        new PipelineDraft.Edge("e3", "n2", "u1")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("n1", Map.of("preImage", true)));
+        var dagCompiled = compiler.compile(dagDraft(dagGraph), existingDag);
+        assertThat(dagCompiled.sourceBindings()).containsExactly(legacyGraphNode, "crm");
+        assertThat(compiler.compileGraphModelBranch(dagDraft(dagGraph), "f1", existingDag).pipeline().sourceBindings())
+                .containsExactly(legacyGraphNode);
+
+        var clearedDagGraph = new PipelineDraft.Graph(dagGraph.nodes(), dagGraph.edges(), dagGraph.viewport(), Map.of());
+        assertThat(compiler.compile(dagDraft(clearedDagGraph), existingDag).sourceBindings()).containsExactly("crm");
+    }
+
+    @Test
+    void generatedAliasesAvoidTableNamesDottedTablePrefixesAndExplicitFromSelectors() {
+        // Dotted table selector: crm.orders must not claim crm_orders when another input selects crm_orders.orders.
+        var dottedGraph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("n2", "source", "crm", "crm_orders.orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("f1", "filter", null, null,
+                        Map.of("from", "crm_orders.orders", "expr", "id > 0"), Map.of())),
+                List.of(
+                        new PipelineDraft.Edge("e1", "n1", "f1"),
+                        new PipelineDraft.Edge("e2", "n2", "f1")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("n1", Map.of("preImage", true), "n2", Map.of("preImage", false)));
+
+        PipelineResource dottedCompiled = compiler.compile(dagDraft(dottedGraph));
+        var first = dottedCompiled.sources().get(0);
+        var second = dottedCompiled.sources().get(1);
+        assertThat(first.binding()).isEqualTo("crm_orders_2");
+        assertThat(second.binding()).isEqualTo("crm_crm_orders_orders");
+        assertThat(dottedCompiled.transforms().getFirst().from())
+                .isEqualTo(FromClause.list(FromRef.literal(second.binding() + ".crm_orders.orders")));
+
+        // Cross-source bare table selector: crm.orders must not hijack dw.crm_orders when a transform declares from: crm_orders.
+        var bareGraph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("n2", "source", "crm", "items", Map.of(), Map.of()),
+                new PipelineDraft.Node("n3", "source", "dw", "crm_orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("f1", "filter", null, null,
+                        Map.of("from", "crm_orders", "expr", "id > 0"), Map.of()),
+                new PipelineDraft.Node("u1", "union", null, null,
+                        Map.of("from", List.of("crm_items.raw", "crm_orders")), Map.of()),
+                new PipelineDraft.Node("n4", "source", "crm", null,
+                        Map.of("tables", List.of("events", Map.of("table", "crm_logs.raw"))), Map.of()),
+                new PipelineDraft.Node("j1", "join", null, null,
+                        Map.of("from", Map.of("a", "crm_events.raw", "b", "crm_orders"),
+                                "engine", "builtin", "sql", "SELECT a.id FROM a JOIN b ON a.id = b.id"), Map.of())),
+                List.of(
+                        new PipelineDraft.Edge("e1", "n1", "f1"),
+                        new PipelineDraft.Edge("e2", "n2", "u1"),
+                        new PipelineDraft.Edge("e3", "n3", "f1"),
+                        new PipelineDraft.Edge("e4", "n4", "j1")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("n1", Map.of("preImage", true), "n2", Map.of("preImage", false)));
+
+        PipelineResource bareCompiled = compiler.compile(dagDraft(bareGraph));
+        assertThat(bareCompiled.sourceBindings()).containsExactly("crm_orders_2", "crm_items_2", "dw", "crm");
+
+        // Wizard table names and dotted prefixes are also reserved; explicit sourceAlias in Graph stays preserved.
+        var template = wizardDraft();
+        var dottedRoot = new PipelineDraft.Root("r1", "crm", "orders", List.of("id"), List.of());
+        var dottedRel = new PipelineDraft.Related("r2", "r1", "crm", "crm_orders.orders",
+                template.wizard().related().getFirst().relation(), List.of());
+        var unionTransform = new PipelineDraft.Transform("u1", "union", Map.of("from", List.of("ext.crm_extra.rows")));
+        var extraRel = new PipelineDraft.Related("r3", "r1", "crm", "extra",
+                template.wizard().related().getFirst().relation(), List.of());
+        var wizardWithDotted = new PipelineDraft(template.pipelineId(), template.schemaVersion(), template.revision(),
+                template.mode(), template.name(), template.description(), null,
+                new PipelineDraft.Wizard(dottedRoot, List.of(dottedRel, extraRel), List.of(unionTransform),
+                        template.wizard().output(),
+                        Map.of("r1", Map.of("preImage", true), "r3", Map.of("preImage", false))),
+                null, null, null, template.createdAt(), template.updatedAt(), template.updatedBy());
+        assertThat(compiler.compile(wizardWithDotted).sourceBindings())
+                .containsExactly("crm_orders_2", "crm", "crm_extra_2", "ext");
+
+        var explicitGraph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of("sourceAlias", "crm_orders")),
+                new PipelineDraft.Node("n2", "source", "dw", "crm_orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("u1", "union", null, null, Map.of(), Map.of())),
+                List.of(
+                        new PipelineDraft.Edge("e1", "n1", "u1"),
+                        new PipelineDraft.Edge("e2", "n2", "u1")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        assertThat(compiler.compile(dagDraft(explicitGraph)).sourceBindings()).containsExactly("crm_orders", "dw");
+    }
+
     private static PipelineDraft.Related withPreTransforms(PipelineDraft.Related related,
             List<PipelineDraft.Transform> transforms) {
         return new PipelineDraft.Related(related.id(), related.parentId(), related.sourceId(), related.table(),

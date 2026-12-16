@@ -360,7 +360,7 @@ public final class PipelineDraftService {
         if (candidate.mode() == PipelineDraft.Mode.WIZARD && candidate.wizard() != null
                 && (candidate.wizard().output() == null || !hasDestination(candidate.wizard().output()))) {
             try {
-                PipelineResource partial = compiler.compileCandidate(transientDraft);
+                PipelineResource partial = compiler.compileCandidate(transientDraft, existingPipeline(transientDraft));
                 PipelineResource validationCandidate = withTemporaryValidationView(partial, candidate);
                 parser.parse(writer.write(validationCandidate));
                 validateAndPrepare(pipelineId, validationCandidate);
@@ -512,7 +512,7 @@ public final class PipelineDraftService {
 
     private PipelineResource compile(String pipelineId, PipelineDraft draft) {
         try {
-            PipelineResource candidate = compiler.compile(draft);
+            PipelineResource candidate = compiler.compile(draft, existingPipeline(draft));
             parser.parse(writer.write(candidate));
             return candidate;
         } catch (DslException diagnostic) {
@@ -525,6 +525,17 @@ public final class PipelineDraftService {
                             "reason", error.getMessage() == null ? "draft cannot be compiled" : error.getMessage()),
                     error);
         }
+    }
+
+    private PipelineResource existingPipeline(PipelineDraft draft) {
+        if (artifacts == null || draft.baseArtifactHash() == null) {
+            return null;
+        }
+        return artifacts.getResource(draft.pipelineId())
+                .map(StoredResource::resource)
+                .filter(PipelineResource.class::isInstance)
+                .map(PipelineResource.class::cast)
+                .orElse(null);
     }
 
     private PipelineResource validateAndPrepare(String pipelineId, PipelineResource candidate) {
