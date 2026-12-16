@@ -286,8 +286,45 @@ class NestRollupFieldsCdcIT {
         }, last::get);
     }
 
-    // ---- the numeric contract ---------------------------------------------------------------------------
+    // ---- rollup refusals --------------------------------------------------------------------------------
+    @ParameterizedTest
+    @EnumSource(Tiers.class)
+    void aMysqlZeroDatetimeNamesTheDeclaredRollupOrderingType(Tiers tier) throws Exception {
+        String suffix = tier.name().toLowerCase(Locale.ROOT);
+        String pipeline = "rollup_zero_" + suffix;
+        var mysql = SharedMySql.settings(pipeline + "_src");
+        sql(mysql, "CREATE TABLE tx (id INT PRIMARY KEY)",
+                "CREATE TABLE bets (id INT PRIMARY KEY, tx_id INT NOT NULL, game VARCHAR(32), placed_at DATETIME)",
+                "INSERT INTO tx VALUES (103)",
+                "INSERT INTO bets VALUES (1, 103, 'Old', '2025-12-01 00:00:00')");
+        String targetUri = SharedMongo.replicaSetUrl(pipeline + "_target");
+        var target = EndpointAddress.uri(targetUri);
+        var definition = rollupOver(pipeline, "bets", Map.of(
+                "last_game", Map.of("last", Map.of("value", "$game", "by", "$placed_at"))));
 
+        try (PreparedNativeStore storage = PreparedNativeStore.create(); MongoEndpoints mongo = new MongoEndpoints();
+                ServerHandle server = tier.launch(storage)) {
+            ControlPlane control = start(server, storage, mysql, List.of("tx", "bets"), targetUri, pipeline, definition);
+            Await.until("the two snapshots landed with the valid bet", () -> {
+                var snapshots = control.snapshotTables(pipeline);
+                return snapshots.size() == 2 && snapshots.values().stream().allMatch(TableSnapshot::landed)
+                        && mongo.fetch(target, pipeline + "_tx", Map.of("id", 103))
+                                .map(row -> "Old".equals(row.get("last_game"))).orElse(false);
+            }, () -> String.valueOf(control.snapshotTables(pipeline)));
+
+            sql(mysql, "SET SESSION sql_mode = ''",
+                    "INSERT INTO bets VALUES (61000001, 103, 'ZeroDate', '0000-00-00 00:00:00')");
+            Await.until("the failed pipeline publishes its rollup error",
+                    () -> control.state(pipeline).filter(PipelineState.FAILED::equals).isPresent()
+                            && control.failure(pipeline).isPresent(), () -> String.valueOf(control.failure(pipeline)));
+            var failure = control.failure(pipeline).orElseThrow();
+            assertThat(failure.code()).isEqualTo("TS0490034");
+            assertThat(failure.params()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                    "field", "last_game", "root", "[103]", "declared", "datetime", "actual", "String"));
+        }
+    }
+
+    // ---- the numeric contract ---------------------------------------------------------------------------
     @ParameterizedTest
     @EnumSource(Tiers.class)
     void decimalRollupsAreExactAndWhatCannotBeExactStopsTheDocumentWithACode(Tiers tier) throws Exception {
