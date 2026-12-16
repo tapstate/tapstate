@@ -1,17 +1,20 @@
 package io.tapstate.runtime.engine.nest;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.NestJoinSplit;
 import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import io.tapstate.core.event.ConvertedValue;
 import java.util.Objects;
 
 /** Reading the few things a nest vertex needs off an event, the same way at every vertex. */
@@ -121,6 +124,90 @@ final class NestKeys {
             }
         }
         return stripped.scale() < 0 ? stripped.setScale(0) : stripped;
+    }
+
+    /**
+     * Evaluates render-time extra equality predicates between a child row and its parent row under
+     * strict SQL null semantics ({@code null != null}) with {@link ConvertedValue} unwrapping and
+     * canonical decimal equality across numeric types (converting finite {@code double}/{@code float}
+     * via {@link BigDecimal#valueOf(double)} and {@link Float#toString(float)} rather than raw binary
+     * expansion so cross-database {@code 0.1d == NUMERIC 0.1} matches, while never coercing strings
+     * to numbers or equating {@code NaN}).
+     */
+    static boolean matchesPredicates(
+            Map<String, Object> childRow,
+            Map<String, Object> parentRow,
+            List<NestJoinSplit.MatchPredicate> predicates) {
+        if (predicates == null || predicates.isEmpty()) {
+            return true;
+        }
+        if (childRow == null || parentRow == null) {
+            return false;
+        }
+        for (NestJoinSplit.MatchPredicate predicate : predicates) {
+            Object childVal = ConvertedValue.unwrap(childRow.get(predicate.childField()));
+            Object parentVal = ConvertedValue.unwrap(parentRow.get(predicate.parentField()));
+            if (childVal == null || parentVal == null || !predicateValuesEqual(childVal, parentVal)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean predicateValuesEqual(Object left, Object right) {
+        if (isNaN(left) || isNaN(right)) {
+            return false;
+        }
+        if (left instanceof Number && right instanceof Number) {
+            return numbersEqual(left, right);
+        }
+        if (left instanceof byte[] leftBytes && right instanceof byte[] rightBytes) {
+            return Arrays.equals(leftBytes, rightBytes);
+        }
+        return left.equals(right);
+    }
+
+    private static boolean numbersEqual(Object left, Object right) {
+        if (isInfinite(left) || isInfinite(right)) {
+            return isInfinite(left) && isInfinite(right)
+                    && Double.compare(((Number) left).doubleValue(), ((Number) right).doubleValue()) == 0;
+        }
+        BigDecimal leftDec = toFiniteDecimal(left);
+        BigDecimal rightDec = toFiniteDecimal(right);
+        if (leftDec != null && rightDec != null) {
+            return leftDec.compareTo(rightDec) == 0;
+        }
+        return left.equals(right);
+    }
+
+    private static boolean isNaN(Object value) {
+        return (value instanceof Double d && Double.isNaN(d))
+                || (value instanceof Float f && Float.isNaN(f));
+    }
+
+    private static boolean isInfinite(Object value) {
+        return (value instanceof Double d && Double.isInfinite(d))
+                || (value instanceof Float f && Float.isInfinite(f));
+    }
+
+    private static BigDecimal toFiniteDecimal(Object value) {
+        if (value instanceof BigDecimal decimal) {
+            return decimal;
+        }
+        if (value instanceof BigInteger integer) {
+            return new BigDecimal(integer);
+        }
+        if (value instanceof Byte || value instanceof Short
+                || value instanceof Integer || value instanceof Long) {
+            return BigDecimal.valueOf(((Number) value).longValue());
+        }
+        if (value instanceof Double d) {
+            return BigDecimal.valueOf(d);
+        }
+        if (value instanceof Float f) {
+            return new BigDecimal(Float.toString(f));
+        }
+        return null;
     }
 
     /** The row an event carries: what it became, or what it was when that is all a deletion leaves. */
