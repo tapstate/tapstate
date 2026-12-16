@@ -20,6 +20,7 @@ import io.tapstate.spi.store.PipelineDraftSummary;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -373,9 +374,11 @@ public final class PipelineDraftService {
         return validateAndPrepare(pipelineId, compile(pipelineId, transientDraft));
     }
 
+    private static final String TABLE = "table";
+
     private static boolean hasDestination(PipelineDraft.Output output) {
         Object source = output.config().get("sourceId");
-        Object table = output.config().get("table");
+        Object table = output.config().get(TABLE);
         return source instanceof String s && !s.isBlank() && table instanceof String t && !t.isBlank();
     }
 
@@ -537,6 +540,11 @@ public final class PipelineDraftService {
         }
     }
 
+    private static final List<String> NEST_REASON_CONTEXT_KEYS = List.of(
+            TABLE, "fields", "parentKey", "rootAlias", "candidates", "children",
+            "occupiedBy", "parentPath", "alias", "embedPathA", "embedPathB",
+            "field", "level", "other");
+
     static String validationReason(ValidationDiagnostic diagnostic) {
         Object detail = diagnostic.params().get("detail");
         if (detail instanceof String message && !message.isBlank()) {
@@ -544,21 +552,44 @@ public final class PipelineDraftService {
         }
         StringBuilder reason = new StringBuilder(diagnostic.code());
         Object path = diagnostic.params().get("path");
-        if (path instanceof String value && !value.isBlank()) {
-            reason.append(" at ").append(value);
+        boolean hasPath = path instanceof String value && !value.isBlank();
+        if (hasPath) {
+            reason.append(" at ").append(path);
         }
         if (DslError.UPSERT_NEEDS_KEY.code().equals(diagnostic.code())) {
             Object source = diagnostic.params().get("source");
-            Object table = diagnostic.params().get("table");
+            Object table = diagnostic.params().get(TABLE);
             if (source instanceof String sourceId && table instanceof String tableName) {
                 reason.append(" (source: ").append(sourceId).append(", table: ").append(tableName).append(')');
             }
+        }
+        if (diagnostic.code().startsWith("TS049")) {
+            appendNestContext(reason, diagnostic, hasPath);
         }
         Object ref = diagnostic.params().get("ref");
         if (ref instanceof String value && !value.isBlank()) {
             reason.append(" (ref: ").append(value).append(')');
         }
         return reason.toString();
+    }
+
+    private static void appendNestContext(StringBuilder reason, ValidationDiagnostic diagnostic, boolean hasPath) {
+        if (!hasPath) {
+            Object embedPath = diagnostic.params().get("embedPath");
+            if (embedPath instanceof String value && !value.isBlank()) {
+                reason.append(" at ").append(value);
+            }
+        }
+        List<String> parts = new ArrayList<>();
+        for (String key : NEST_REASON_CONTEXT_KEYS) {
+            Object raw = diagnostic.params().get(key);
+            if (raw instanceof String value && !value.isBlank()) {
+                parts.add(key + ": " + value);
+            }
+        }
+        if (!parts.isEmpty()) {
+            reason.append(" (").append(String.join(", ", parts)).append(')');
+        }
     }
 
     private static PipelineDraft withActor(PipelineDraft draft, String principal) {

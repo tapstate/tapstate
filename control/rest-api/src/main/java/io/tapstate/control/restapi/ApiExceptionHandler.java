@@ -13,6 +13,8 @@ import io.tapstate.control.core.SourceError;
 import io.tapstate.control.core.StorageQuota;
 import io.tapstate.control.core.StartRefusal;
 import io.tapstate.control.core.CloudAuthenticationObserver;
+import io.tapstate.core.common.NestErrorDefinitions;
+import io.tapstate.core.common.ProductErrorDefinition;
 import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.alerting.AlertError;
@@ -29,6 +31,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
+import java.util.List;
 import java.util.Map;
 import java.util.HashMap;
 import java.util.Locale;
@@ -310,6 +313,22 @@ class ApiExceptionHandler {
         // First-party DSL errors use registered product codes. The REST boundary also keeps
         // external DSL validation failures client-attributable without registering their codes.
         for (DslError code : DslError.values()) statuses.put(code.code(), HttpStatus.BAD_REQUEST);
+        for (ProductErrorDefinition definition : List.of(
+                NestErrorDefinitions.SIBLING_EMBEDS_TARGET_DIFFERENT_PARENT_KEYS,
+                NestErrorDefinitions.EMBED_TARGET_NOT_PARENT_KEY,
+                NestErrorDefinitions.EMBED_PATH_CONFLICT,
+                NestErrorDefinitions.FLAT_EMBED_ALIAS_CONFLICT,
+                NestErrorDefinitions.FLAT_FIELD_CONFLICT,
+                NestErrorDefinitions.ROOT_KEY_REQUIRED,
+                NestErrorDefinitions.ARRAY_KEY_UNRESOLVABLE,
+                NestErrorDefinitions.KEY_AMBIGUOUS,
+                NestErrorDefinitions.REFERENCED_LEVEL_CARRIES_EMBEDS,
+                NestErrorDefinitions.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING,
+                NestErrorDefinitions.OR_ON_NOT_A_REFERENCE,
+                NestErrorDefinitions.ROLLUP_ON_REFERENCE_EMBED,
+                NestErrorDefinitions.ROLLUP_FIELD_CONFLICT)) {
+            statuses.put(definition.code(), HttpStatus.BAD_REQUEST);
+        }
         return Map.copyOf(statuses);
     }
 

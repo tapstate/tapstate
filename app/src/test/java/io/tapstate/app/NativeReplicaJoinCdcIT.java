@@ -6,6 +6,7 @@ import io.tapstate.control.core.StartCheckCode;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.spi.store.DiscoveredSourceModel;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SourceField;
 import io.tapstate.spi.store.SourceModel;
 import io.tapstate.spi.store.SourceTable;
@@ -164,11 +165,11 @@ class NativeReplicaJoinCdcIT {
     private static void start(HttpClient http, String base, String token) {
         String path = "/api/pipelines/native_join:start";
         var response = await("the signed Join start checks to finish").atMost(Duration.ofSeconds(30))
-                .until(() -> post(http, base, token, path, Map.of()), result -> !joinTargetCheckTimedOut(result));
+                .until(() -> post(http, base, token, path, Map.of()), result -> !retryableJoinTargetCheck(result));
         assertThat(response.statusCode()).as("%s response %s", path, response.body()).isEqualTo(200);
     }
 
-    private static boolean joinTargetCheckTimedOut(HttpResponse<String> response) {
+    private static boolean retryableJoinTargetCheck(HttpResponse<String> response) {
         if (response.statusCode() != 409) return false;
         var refusal = (Map<?, ?>) JsonReader.parse(response.body());
         if (!(refusal.get("startChecks") instanceof Map<?, ?> report)) return false;
@@ -176,10 +177,13 @@ class NativeReplicaJoinCdcIT {
                 .filter(row -> "BLOCK".equals(row.get("behavior"))).toList();
         if (blocks.size() != 1) return false;
         var block = blocks.getFirst();
-        return "join-target-identity".equals(block.get("check"))
-                && StartCheckCode.UNAVAILABLE.code().equals(block.get("code"))
-                && ((Map<?, ?>) block.get("params")).get("reason") instanceof String reason
-                && reason.startsWith("it did not answer during the remaining ");
+        if (!"join-target-identity".equals(block.get("check"))
+                || !StartCheckCode.UNAVAILABLE.code().equals(block.get("code"))) return false;
+        // Both refusals happened before START wrote the intent or consumed a signed receipt.
+        var params = (Map<?, ?>) block.get("params");
+        return IoError.WORKLOAD_CLAIM_FENCED.code().equals(params.get("reasonCode"))
+                || params.get("reason") instanceof String reason
+                        && reason.startsWith("it did not answer during the remaining ");
     }
 
     private static String status(HttpClient http, String base, String token) throws Exception {

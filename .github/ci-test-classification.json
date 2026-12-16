@@ -2944,6 +2944,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.NestExtraJoinPredicateIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Verifies Nest on: extra equality predicates in gathering and reference directions over real PostgreSQL CDC, MongoDB target writes, and candidate preview."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.NestFrontierDoesNotOutrunDeferredEventsIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aChangeHeldForAnAbsentParentOutlivesTheRunThatWasHoldingIt"

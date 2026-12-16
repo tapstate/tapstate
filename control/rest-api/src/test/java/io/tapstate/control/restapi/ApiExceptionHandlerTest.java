@@ -515,6 +515,34 @@ class ApiExceptionHandlerTest {
     }
 
     @Test
+    void preStartNestTopologyValidationErrorsMapToBadRequestWithRenderedCatalogMessage() {
+        for (var definition : List.of(
+                io.tapstate.core.common.NestErrorDefinitions.SIBLING_EMBEDS_TARGET_DIFFERENT_PARENT_KEYS,
+                io.tapstate.core.common.NestErrorDefinitions.EMBED_TARGET_NOT_PARENT_KEY,
+                io.tapstate.core.common.NestErrorDefinitions.EMBED_PATH_CONFLICT,
+                io.tapstate.core.common.NestErrorDefinitions.FLAT_EMBED_ALIAS_CONFLICT,
+                io.tapstate.core.common.NestErrorDefinitions.FLAT_FIELD_CONFLICT,
+                io.tapstate.core.common.NestErrorDefinitions.ROOT_KEY_REQUIRED,
+                io.tapstate.core.common.NestErrorDefinitions.ARRAY_KEY_UNRESOLVABLE,
+                io.tapstate.core.common.NestErrorDefinitions.KEY_AMBIGUOUS,
+                io.tapstate.core.common.NestErrorDefinitions.REFERENCED_LEVEL_CARRIES_EMBEDS,
+                io.tapstate.core.common.NestErrorDefinitions.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING,
+                io.tapstate.core.common.NestErrorDefinitions.OR_ON_NOT_A_REFERENCE,
+                io.tapstate.core.common.NestErrorDefinitions.ROLLUP_ON_REFERENCE_EMBED,
+                io.tapstate.core.common.NestErrorDefinitions.ROLLUP_FIELD_CONFLICT)) {
+            assertThat(ApiExceptionHandler.statusFor(new StubCode(definition.code())))
+                    .as(definition.code())
+                    .isEqualTo(HttpStatus.BAD_REQUEST);
+        }
+        ResponseEntity<ApiError> response = handler.handle(new TapstateException(
+                new StubCode(io.tapstate.core.common.NestErrorDefinitions.EMBED_TARGET_NOT_PARENT_KEY.code()),
+                Map.of("embedPath", "Discharge", "fields", "case_no", "parentKey", "hospital_code, case_no"), null));
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(response.getBody().code()).isEqualTo("TS0490002");
+        assertThat(response.getBody().message()).contains("Discharge").contains("hospital_code, case_no");
+    }
+
+    @Test
     void aMemberThatCannotReadTheClusterIsUnavailableRatherThanBroken() {
         // The three answers this has to be told apart from are a 500 (the server broke), a 200 with an
         // empty member list (the cluster is empty), and a 200 listing this member alone (it is in a
