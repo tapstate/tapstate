@@ -106,9 +106,26 @@ public final class Values {
 
     /** Two orderings compared left to right; a later entry only breaks ties of the earlier ones. */
     public static int compareAll(List<Object> a, List<Object> b) {
+        return compareAll(a, b, List.of());
+    }
+
+    static int compareAll(List<Object> a, List<Object> b, List<ValueType> declaredTypes) {
         int n = Math.min(a.size(), b.size());
         for (int i = 0; i < n; i++) {
-            int c = compare(a.get(i), b.get(i));
+            Object left = a.get(i);
+            Object right = b.get(i);
+            int c;
+            try {
+                c = compare(left, right);
+            } catch (AggregateFailure failure) {
+                if (i < declaredTypes.size() && declaredTypes.get(i).type() == TapstateType.DATETIME
+                        && ((left instanceof Instant && right instanceof String)
+                            || (right instanceof Instant && left instanceof String))) {
+                    throw new AggregateFailure(RollupError.VALUE_TYPE_MISMATCH,
+                            Map.of("declared", declaredTypes.get(i).spelled(), "actual", "String"));
+                }
+                throw failure;
+            }
             if (c != 0) {
                 return c;
             }
