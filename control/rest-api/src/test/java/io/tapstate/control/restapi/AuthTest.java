@@ -677,6 +677,78 @@ class AuthTest {
     }
 
     @Test
+    void staticImagesAreCachedWhileNonImagesAndErrorsStayUncached() {
+        ResponseEntity<byte[]> rootImage = client().get().uri("/tapstate-lockup-dark.svg")
+                .retrieve().toEntity(byte[].class);
+        assertThat(rootImage.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(rootImage.getHeaders().getCacheControl())
+                .contains("public", "max-age=3600", "stale-while-revalidate=86400")
+                .doesNotContain("no-store");
+        assertThat(rootImage.getHeaders().getPragma()).isNull();
+        assertThat(rootImage.getHeaders().getFirst(HttpHeaders.EXPIRES)).isNull();
+        long lastModified = rootImage.getHeaders().getLastModified();
+        assertThat(lastModified).isPositive();
+
+        HttpHeaders headHeaders = client().head().uri("/tapstate-lockup-dark.svg")
+                .exchange((request, response) -> {
+                    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+                    return HttpHeaders.copyOf(response.getHeaders());
+                });
+        assertThat(headHeaders.getCacheControl())
+                .contains("public", "max-age=3600", "stale-while-revalidate=86400")
+                .doesNotContain("no-store");
+        assertThat(headHeaders.getPragma()).isNull();
+        assertThat(headHeaders.getFirst(HttpHeaders.EXPIRES)).isNull();
+
+        HttpHeaders revalidated = client().get().uri("/tapstate-lockup-dark.svg")
+                .header(HttpHeaders.IF_MODIFIED_SINCE, rootImage.getHeaders().getFirst(HttpHeaders.LAST_MODIFIED))
+                .exchange((request, response) -> {
+                    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+                    return HttpHeaders.copyOf(response.getHeaders());
+                });
+        assertThat(revalidated.getCacheControl())
+                .contains("public", "max-age=3600", "stale-while-revalidate=86400")
+                .doesNotContain("no-store");
+        assertThat(revalidated.getPragma()).isNull();
+        assertThat(revalidated.getFirst(HttpHeaders.EXPIRES)).isNull();
+
+        ResponseEntity<byte[]> unversionedAsset = client().get().uri("/assets/connectors/overview/pg.svg")
+                .retrieve().toEntity(byte[].class);
+        assertThat(unversionedAsset.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(unversionedAsset.getHeaders().getCacheControl())
+                .contains("public", "max-age=3600", "stale-while-revalidate=86400")
+                .doesNotContain("no-store");
+        assertThat(unversionedAsset.getHeaders().getPragma()).isNull();
+        assertThat(unversionedAsset.getHeaders().getFirst(HttpHeaders.EXPIRES)).isNull();
+
+        ResponseEntity<byte[]> fingerprintedAsset = client().get().uri("/assets/logo-a1b2c3d4.svg")
+                .retrieve().toEntity(byte[].class);
+        assertThat(fingerprintedAsset.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(fingerprintedAsset.getHeaders().getCacheControl())
+                .contains("public", "max-age=31536000", "immutable")
+                .doesNotContain("no-store");
+        assertThat(fingerprintedAsset.getHeaders().getPragma()).isNull();
+        assertThat(fingerprintedAsset.getHeaders().getFirst(HttpHeaders.EXPIRES)).isNull();
+
+        String missingAssetCache = client().get().uri("/assets/missing-image.svg")
+                .exchange((request, response) -> {
+                    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+                    return response.getHeaders().getCacheControl();
+                });
+        assertThat(missingAssetCache).contains("no-store");
+
+        ResponseEntity<String> jsAsset = client().get().uri("/assets/app-a1b2c3d4.js")
+                .retrieve().toEntity(String.class);
+        assertThat(jsAsset.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(jsAsset.getHeaders().getCacheControl()).contains("no-store");
+
+        ResponseEntity<String> htmlAsset = client().get().uri("/assets/page.html")
+                .retrieve().toEntity(String.class);
+        assertThat(htmlAsset.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(htmlAsset.getHeaders().getCacheControl()).contains("no-store");
+    }
+
+    @Test
     void theControlFaceUsesThreeStatelessSecurityChainsInsteadOfTheLegacyInterceptor() {
         assertThat(context.getBeansOfType(SecurityFilterChain.class)).hasSize(3);
     }
