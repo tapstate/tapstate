@@ -38,6 +38,7 @@ public final class RollupCompiler {
         Set<String> references = new LinkedHashSet<>();
         String argument = null;
         List<String> by = new ArrayList<>();
+        List<ValueType> byTypes = new ArrayList<>();
         ValueType argumentType;
         if (field.argument() instanceof RollupPick pick) {
             argument = RollupExpressions.expressionOf(pick.value());
@@ -49,6 +50,7 @@ public final class RollupCompiler {
                     throw invalid(name, "by", written + " is " + order.spelled() + ", which has no order");
                 }
                 by.add(expr);
+                byTypes.add(order);
             }
         } else if (Boolean.TRUE.equals(field.argument())) {
             argumentType = ValueType.INT64;
@@ -82,7 +84,7 @@ public final class RollupCompiler {
         }
         return new RollupSpec(name, function, argument, by, filter, argumentType, resultType, field.type(),
                 defaultValue, references,
-                RollupGuidance.elementsPerDocument(scope.columnsKnown() ? scope.columns().size() : 0));
+                RollupGuidance.elementsPerDocument(scope.columnsKnown() ? scope.columns().size() : 0), byTypes);
     }
 
     private static ValueType typed(String name, String part, String expr, RollupScope scope, boolean predicate,
