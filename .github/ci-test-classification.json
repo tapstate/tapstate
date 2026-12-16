@@ -844,6 +844,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.adapters.pdk.MysqlTransactionResumeIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L2 capture adapter and MySQL GTID recovery, including delivery after reopening, exact replay of an interrupted transaction, and refusal of unverifiable binlog positions."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.adapters.pdk.RealConnectorBootstrapsOnHostIT",
       "nightly": "basic",
       "reason": "R-BASIC: Reviewed normal Pipeline lifecycle or supporting store/session/configuration guarantee. aRealConnectorConstructsOnTheHostRuntimeClasspath"
@@ -2869,6 +2875,12 @@
       "class": "io.tapstate.e2e.MySqlUnwindIdentityIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. exactNumericKeysWorkButBusinessPrefixAndCollatedConstraintsBlock"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.MysqlGtidRecoveryIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L3 recovery through the CLI and real MySQL and MongoDB connectors, with target rows and CDC acknowledgements across restart, rerun, and sequential Source reuse."
     },
     {
       "module": "e2e",

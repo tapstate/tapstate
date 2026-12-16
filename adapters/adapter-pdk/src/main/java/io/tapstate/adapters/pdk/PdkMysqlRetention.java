@@ -21,8 +21,7 @@ public final class PdkMysqlRetention {
                             connector.connector().getClass().getClassLoader());
                     var point = decode(value.getClass().getName(), PdkJsonProvider.parser().toJson(value));
                     connector.connector().init(connector.context());
-                    return point.retained(sql -> PdkIdentityIndexes.execute(connector, "executeQuery",
-                            Map.of("sql", sql, "batchSize", 256)));
+                    return point.retained(sql -> read(connector, sql));
                 });
             } finally {
                 connector.stopQuietly();
@@ -39,6 +38,10 @@ public final class PdkMysqlRetention {
     @FunctionalInterface
     interface Query {
         List<Map<Object, Object>> read(String sql) throws Throwable;
+    }
+
+    static List<Map<Object, Object>> read(PdkConnector connector, String sql) throws Throwable {
+        return PdkIdentityIndexes.execute(connector, "executeQuery", Map.of("sql", sql, "batchSize", 256));
     }
 
     record Point(String file, long position, boolean insideEvent) {
@@ -61,10 +64,14 @@ public final class PdkMysqlRetention {
                 if (position >= size) return position == size;
             }
             // Never read event Info into an error or reconstruct a resume token from this result.
-            var rows = query.read("SHOW BINLOG EVENTS IN '" + file + "' FROM " + position + " LIMIT 1");
+            var rows = events(query, position, 1);
             return rows.size() == 1 && file.equals(rows.getFirst().get("Log_name"))
                     && number(rows.getFirst().get("Pos")) == position
                     && number(rows.getFirst().get("End_log_pos")) > position;
+        }
+
+        List<Map<Object, Object>> events(Query query, long from, int limit) throws Throwable {
+            return query.read("SHOW BINLOG EVENTS IN '" + file + "' FROM " + from + " LIMIT " + limit);
         }
     }
 
@@ -73,7 +80,7 @@ public final class PdkMysqlRetention {
         if ("io.tapdata.connector.mysql.entity.MysqlBinlogPosition".equals(type)) {
             return new Point((String) doc.get("filename"), number(doc.get("position")), false);
         }
-        if (!"io.tapdata.connector.mysql.entity.MysqlStreamOffset".equals(type)
+        if (!MysqlTransactionResume.TYPE.equals(type)
                 || !(doc.get("name") instanceof String name) || name.isBlank()
                 || !(doc.get("offset") instanceof Map<?, ?> offsets) || offsets.size() != 1) {
             throw new IllegalArgumentException("expected one MySQL log partition");
@@ -87,7 +94,7 @@ public final class PdkMysqlRetention {
         return new Point((String) offset.get("file"), number(offset.get("pos")), events > 0 || rows > 0);
     }
 
-    private static long number(Object value) {
+    static long number(Object value) {
         if (value instanceof Number n) {
             long exact = new java.math.BigDecimal(n.toString()).longValueExact();
             if (exact >= 0) return exact;

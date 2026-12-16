@@ -18,7 +18,6 @@ import java.util.function.Supplier;
  * Each reader keeps its own state, including schema history, and its own isolated connector loader.
  */
 final class MysqlResumeOffset {
-    private static final String TYPE = "io.tapdata.connector.mysql.entity.MysqlStreamOffset";
     private static final String SERVER_NAME = "SERVER_NAME";
 
     private MysqlResumeOffset() {
@@ -33,7 +32,7 @@ final class MysqlResumeOffset {
             Supplier<JsonParser> parser, boolean allocateIdentity) {
         // No connector class is imported or scanned. Snapshot seams and every other offset retain
         // their original objects; this compatibility rule is specific to the MySQL offset contract.
-        if (offset == null || !TYPE.equals(offset.getClass().getName())) {
+        if (offset == null || !MysqlTransactionResume.TYPE.equals(offset.getClass().getName())) {
             return offset;
         }
         try {

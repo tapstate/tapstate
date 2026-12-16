@@ -1556,6 +1556,10 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             Map<String, TapTable> tables = connector.underLoader(
                     () -> prepareStreamForRead(connector, config, delivery, interrupted, captured));
             if (!prepareStreamHost(config, tables, delivery, preflight) || delivery.closed) return;
+            Object replay = resumeAt != null && MysqlTransactionResume.TYPE.equals(resumeAt.getClass().getName())
+                    ? connector.underLoader(() -> MysqlTransactionResume.forReplay(connector.connectorId(), resumeAt,
+                            PdkJsonProvider.parser(), sql -> PdkMysqlRetention.read(connector, sql))) : resumeAt;
+            if (delivery.closed) return;
             if (preflight != null) preflight.complete(null);
             Throwable downstreamFailure = connector.underLoader(() -> {
                 if (delivery.closed) return null;
@@ -1565,11 +1569,10 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 // snapshot read does, and derive a current stream position, or the tail cannot decode a
                 // change (null table map) or even position (a null offset drives a schema-only recovery
                 // that has no stored offset to recover from).
-                // Resuming uses the position the caller recorded; every other start asks the connector to
-                // name one, which also keeps a null offset out of the connector -- that drives a
-                // schema-only recovery with no stored offset to recover from. Which position it names is
-                // the instant it is handed: none for the present, the caller's for an instant start.
-                Object startOffset = resumeAt != null ? resumeAt : startOffset(connector, startAt);
+                // Resuming uses the verified replay position and reports the original durable anchor.
+                // Every other start asks the connector to name a position for the present or the given
+                // instant, keeping a null offset out of schema-only recovery.
+                Object startOffset = replay != null ? replay : startOffset(connector, startAt);
                 if (delivery.closed) return null;
                 notifyStreamStarted(connector, listener, resumePosition, startOffset);
                 Map<String, PdkRowSchema> declared = declaredTypes(tables);
