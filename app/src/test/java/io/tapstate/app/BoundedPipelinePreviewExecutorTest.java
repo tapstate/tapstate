@@ -540,9 +540,47 @@ class BoundedPipelinePreviewExecutorTest {
             Map<String, Object> singleLineOverlong = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
                     new TapstateException(ActuationError.PREVIEW_REFUSED,
                             Map.of("reason", "x".repeat(600)), null));
-            assertThat(String.valueOf(singleLineOverlong.get("reason")))
-                    .hasSize(516)
-                    .endsWith(" ...");
+            Map<String, Object> exactLimit = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new TapstateException(ActuationError.PREVIEW_REFUSED,
+                            Map.of("reason", "x".repeat(512)), null));
+            Map<String, Object> nearLimitMultiline = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new TapstateException(ActuationError.PREVIEW_REFUSED,
+                            Map.of("reason", "a".repeat(510) + "\nsecond-line"), null));
+            Map<String, Object> scriptCredentials = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new TapstateException(io.tapstate.adapters.transform.TransformError.SCRIPT_OUTPUT_INVALID,
+                            Map.of("detail", "output op 'password=sentinel {\"password\":\"json-secret\","
+                                    + " \"api_key\": \"key-123\", \"Authorization\": \"Bearer jwt-secret\"}' is invalid"),
+                            null));
+            long startedNanos = System.nanoTime();
+            Map<String, Object> longLetters = invoke(stream, "failurePayload", new Class<?>[] {Throwable.class},
+                    new TapstateException(io.tapstate.adapters.transform.TransformError.SCRIPT_OUTPUT_INVALID,
+                            Map.of("detail", "A".repeat(50_000)), null));
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> longParams = (Map<String, Object>) longLetters.get("params");
+
+            org.assertj.core.api.SoftAssertions.assertSoftly(softly -> {
+                softly.assertThat(String.valueOf(singleLineOverlong.get("reason")))
+                        .hasSize(512)
+                        .endsWith(" ...");
+                softly.assertThat(String.valueOf(exactLimit.get("reason")))
+                        .hasSize(512)
+                        .isEqualTo("x".repeat(512));
+                softly.assertThat(String.valueOf(nearLimitMultiline.get("reason")))
+                        .hasSize(512)
+                        .doesNotContain("second-line")
+                        .endsWith(" ...");
+                softly.assertThat(String.valueOf(scriptCredentials.get("reason")))
+                        .doesNotContain("sentinel", "json-secret", "key-123", "jwt-secret")
+                        .contains("<redacted>");
+                softly.assertThat(String.valueOf(scriptCredentials.get("params")))
+                        .doesNotContain("sentinel", "json-secret", "key-123", "jwt-secret")
+                        .contains("<redacted>");
+                softly.assertThat(elapsedMillis).isLessThan(500L);
+                softly.assertThat(String.valueOf(longParams.get("detail")))
+                        .hasSize(512)
+                        .endsWith(" ...");
+            });
         } finally {
             executor.close();
             member.shutdown();

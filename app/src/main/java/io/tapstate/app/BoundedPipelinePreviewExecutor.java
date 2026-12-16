@@ -14,8 +14,6 @@ import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.EventJsonValues;
-import io.tapstate.core.logging.MongoUriUserInfo;
-import io.tapstate.core.logging.SecretRedactor;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.SourceResource;
@@ -64,7 +62,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.regex.Pattern;
 
 /** Runs candidate Pipelines over exact bounded reads and request-private Jet state. */
 final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, AutoCloseable {
@@ -73,8 +70,6 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
     private static final String SAFE_FAILURE_REASON = "the preview could not be completed safely";
     private static final String FIELD_REASON = "reason";
     private static final String FIELD_TRUNCATED = "truncated";
-    private static final int MAX_DIAGNOSTIC_PARAMETER_LENGTH = 512;
-    private static final Pattern URI_USERINFO = Pattern.compile("([a-zA-Z][a-zA-Z0-9+.-]*+://)[^\\s/@?#]++@");
     private static final MessageCatalog MESSAGES = MessageCatalog.bundled();
 
     static final String LEASE_MAP = "__preview.leases";
@@ -926,7 +921,7 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
     private static String explicitReasonOrFallback(TapstateException coded) {
         Object reason = coded.args().get(FIELD_REASON);
         return reason instanceof String text && !text.isBlank()
-                ? sanitizeDiagnosticText(text) : SAFE_FAILURE_REASON;
+                ? PreviewDiagnosticSanitizer.sanitize(text) : SAFE_FAILURE_REASON;
     }
 
     private static Optional<Map<String, Object>> safeParameters(TapstateException coded) {
@@ -939,29 +934,9 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
             if (!coded.args().containsKey(name)) {
                 return Optional.empty();
             }
-            params.put(name, sanitizeDiagnosticText(String.valueOf(coded.args().get(name))));
+            params.put(name, PreviewDiagnosticSanitizer.sanitize(String.valueOf(coded.args().get(name))));
         }
         return Optional.of(Map.copyOf(params));
-    }
-
-    private static String sanitizeDiagnosticText(String text) {
-        String redacted = SecretRedactor.redactConnectionDiagnostic(text, List.of());
-        redacted = URI_USERINFO.matcher(redacted).replaceAll("$1" + MongoUriUserInfo.REDACTED + "@");
-        int newline = firstLineBreak(redacted);
-        boolean multiline = newline >= 0;
-        String firstLine = multiline ? redacted.substring(0, newline) : redacted;
-        boolean overlong = firstLine.length() > MAX_DIAGNOSTIC_PARAMETER_LENGTH;
-        String capped = overlong ? firstLine.substring(0, MAX_DIAGNOSTIC_PARAMETER_LENGTH) : firstLine;
-        return multiline || overlong ? capped + " ..." : capped;
-    }
-
-    private static int firstLineBreak(String text) {
-        int lf = text.indexOf('\n');
-        int cr = text.indexOf('\r');
-        if (lf < 0) {
-            return cr;
-        }
-        return cr < 0 ? lf : Math.min(lf, cr);
     }
 
     private static Map<String, Object> failure(String code, String reason) {
