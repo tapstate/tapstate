@@ -158,6 +158,24 @@ class ValidationMetadataBudgetTest {
         assertFourControlsFit(budget);
     }
 
+    @Test @org.junit.jupiter.api.Timeout(3)
+    void aStaticPairFitsBesideMaintenanceAndControlWithoutBorrowingTheirFrames() throws Exception {
+        var budget = new ValidationMetadataBudget();
+        var owner = new Object();
+        try (var control = budget.acquire(owner); var maintenance = budget.acquireMaintenance(owner)) {
+            var pair = budget.acquireRetainedBundleAfterControls(owner, 2, TimeUnit.SECONDS.toNanos(30), () -> {}, false);
+            try {
+                assertThat(pair).hasSize(2);
+                assertThat(budget.inUse()).isEqualTo(4);
+                assertThatThrownBy(() -> budget.acquire(owner)).isInstanceOf(TapstateException.class);
+            } finally { pair.forEach(ValidationMetadataBudget.Lease::close); }
+            control.requireRetained(owner);
+            maintenance.requireRetained(owner);
+            assertThat(budget.inUse()).isEqualTo(2);
+        }
+        assertFourControlsFit(budget);
+    }
+
     @Test void aFirstPairWaitsForMaintenanceWhileKeepingOneSlotForTheNativeProbe() throws Exception {
         var budget = new ValidationMetadataBudget();
         var owner = new Object();

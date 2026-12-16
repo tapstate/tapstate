@@ -79,6 +79,10 @@ public final class ValidationMetadataBudget {
     public List<Lease> acquireRetainedBundle(Object owner,int frames){return acquire(owner,Kind.RETAINED,frames);}
     /** Only transient response/discovery holders may defer a first bundle; native work still refuses immediately. */
     public List<Lease> acquireRetainedBundleAfterControls(Object owner,int frames,long timeoutNanos,Runnable active)throws InterruptedException{
+        return acquireRetainedBundleAfterControls(owner, frames, timeoutNanos, active, true);
+    }
+    public List<Lease> acquireRetainedBundleAfterControls(Object owner, int frames, long timeoutNanos,
+            Runnable active, boolean needsStartupProbe) throws InterruptedException {
         Objects.requireNonNull(active,"active metadata context");
         if(timeoutNanos<1||timeoutNanos>java.util.concurrent.TimeUnit.SECONDS.toNanos(30))throw new IllegalArgumentException("invalid metadata admission deadline");
         long deadline=System.nanoTime()+timeoutNanos;boolean pending=false;
@@ -90,8 +94,8 @@ public final class ValidationMetadataBudget {
                     if(System.nanoTime()-deadline>=0)throw frameLimit();
                     if(observed!=wakeGeneration)continue;
                     try {
-                        // A first pair also needs a work frame for its native preflight.
-                        if (frames == 2 && maintenanceFrames > 0) throw frameLimit();
+                        // Static direct-row preflight needs only the retained pair.
+                        if (needsStartupProbe && frames == 2 && maintenanceFrames > 0) throw frameLimit();
                         return acquire(owner,Kind.RETAINED,frames,pending);
                     } catch(TapstateException refused){
                         if(!transientControlsOnly(refused,pending))throw refused;

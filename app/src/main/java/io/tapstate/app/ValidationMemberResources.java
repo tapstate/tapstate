@@ -111,10 +111,18 @@ final class ValidationMemberResources implements AutoCloseable {
             catch(RuntimeException|Error failed){leases.forEach(io.tapstate.core.validation.ValidationMetadataBudget.Lease::close);throw failed;}
         }
         List<Metadata> admitRetainedMetadataAfterControls(int frames,long timeoutNanos,Runnable active,java.util.function.BooleanSupplier cancelled){
+            return admitRetainedMetadataAfterControls(frames, timeoutNanos, active, cancelled, true);
+        }
+        List<Metadata> admitRetainedMetadataAfterControls(int frames, long timeoutNanos, Runnable active,
+                java.util.function.BooleanSupplier cancelled, boolean needsStartupProbe) {
             require();
             // A waiting receiver keeps its own bounded worker allocation, even for a remote entry.
             try(var waiting=reserve(new ValidationLocalBudget.Amount(64L*1024,1,0,0),0)){
-                var leases=metadata.acquireRetainedBundleAfterControls(this,frames,timeoutNanos,()->{require();active.run();if(cancelled.getAsBoolean())throw new TapstateException(ValidationError.EXECUTION_CANCELLED,Map.of("node",state.key.node()),null);});
+                var leases = metadata.acquireRetainedBundleAfterControls(this, frames, timeoutNanos, () -> {
+                    require();
+                    active.run();
+                    if (cancelled.getAsBoolean()) throw new TapstateException(ValidationError.EXECUTION_CANCELLED, Map.of("node", state.key.node()), null);
+                }, needsStartupProbe);
                 try{require();return leases.stream().map(Metadata::new).toList();}
                 catch(RuntimeException|Error failed){leases.forEach(io.tapstate.core.validation.ValidationMetadataBudget.Lease::close);throw failed;}
             }catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new TapstateException(ValidationError.EXECUTION_CANCELLED,Map.of("node",state.key.node()),interrupted);}

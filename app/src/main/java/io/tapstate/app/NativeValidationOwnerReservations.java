@@ -211,7 +211,10 @@ final class NativeValidationOwnerReservations implements ValidationOwnerRouter.L
                         if(operation.quotaMetadata!=null){borrowed=current;borrowedGeneration=current.countingGeneration;frames=1;}
                     }
                 }
-                var metadata=resources.admitRetainedMetadataAfterControls(frames,Math.max(1,HANDOFF_NANOS-(handoffClock.getAsLong()-operation.created)),NativeValidationOwnerReservations.this::requireActive,operation.cancelled::get);operation.metadata=metadata.getFirst();
+                var metadata = resources.admitRetainedMetadataAfterControls(frames,
+                        Math.max(1, HANDOFF_NANOS - (handoffClock.getAsLong() - operation.created)),
+                        NativeValidationOwnerReservations.this::requireActive, operation.cancelled::get, !manualRows);
+                operation.metadata = metadata.getFirst();
                 if(metadata.size()==2)operation.quotaMetadata=metadata.getLast();
                 var task = task(request);
                 Runnable active = NativeValidationOwnerReservations.this::requireActive;
