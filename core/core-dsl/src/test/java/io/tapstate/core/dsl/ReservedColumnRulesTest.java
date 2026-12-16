@@ -24,7 +24,7 @@ class ReservedColumnRulesTest {
     private static DiscoveredTable events(Map<String, String> renamed) {
         return new DiscoveredTable("events",
                 Map.of("id", TapstateType.INT64, ReservedField.DEFAULT_SOURCE_RENAME, TapstateType.STRING),
-                List.of("id"), null, renamed);
+                List.of("id"), List.of(), null, renamed);
     }
 
     @Test

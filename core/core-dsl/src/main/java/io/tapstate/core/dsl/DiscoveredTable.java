@@ -21,13 +21,15 @@ import java.util.Objects;
  */
 public record DiscoveredTable(
         String name, Map<String, TapstateType> columns, List<String> primaryKey,
-        Long approximateRowCount, Map<String, String> renamedColumns) {
+        List<List<String>> uniqueIndexes, Long approximateRowCount, Map<String, String> renamedColumns) {
 
     public DiscoveredTable {
         Objects.requireNonNull(name, "name");
         columns = columns == null ? Map.of()
                 : Collections.unmodifiableMap(new LinkedHashMap<>(columns));
         primaryKey = primaryKey == null ? List.of() : List.copyOf(primaryKey);
+        uniqueIndexes = uniqueIndexes == null ? List.of()
+                : uniqueIndexes.stream().map(List::copyOf).toList();
         renamedColumns = renamedColumns == null ? Map.of()
                 : Collections.unmodifiableMap(new LinkedHashMap<>(renamedColumns));
     }
@@ -37,9 +39,17 @@ public record DiscoveredTable(
      * {@code renamedColumns} maps a column's name here to the name its source gives it, for the
      * columns where the two differ.
      */
-    public DiscoveredTable(String name, Map<String, TapstateType> columns, List<String> primaryKey,
+    public DiscoveredTable(
+            String name, Map<String, TapstateType> columns, List<String> primaryKey,
+            List<List<String>> uniqueIndexes, Long approximateRowCount) {
+        this(name, columns, primaryKey, uniqueIndexes, approximateRowCount, Map.of());
+    }
+
+    /** A table discovered with its primary key and optional row count, without separate unique indexes. */
+    public DiscoveredTable(
+            String name, Map<String, TapstateType> columns, List<String> primaryKey,
             Long approximateRowCount) {
-        this(name, columns, primaryKey, approximateRowCount, Map.of());
+        this(name, columns, primaryKey, List.of(), approximateRowCount);
     }
 
     /**
@@ -50,7 +60,7 @@ public record DiscoveredTable(
      * never saw.
      */
     public DiscoveredTable(String name, Map<String, TapstateType> columns, Long approximateRowCount) {
-        this(name, columns, List.of(), approximateRowCount);
+        this(name, columns, List.of(), List.of(), approximateRowCount);
     }
 
     /**
