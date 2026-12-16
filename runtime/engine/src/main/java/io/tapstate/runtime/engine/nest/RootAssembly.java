@@ -1088,14 +1088,19 @@ public final class RootAssembly implements Serializable {
     boolean takeTrackedLeaf(NestElement change) {
         LeafDeparture departure = leafDepartures == null ? null : leafDepartures.get(change.ref());
         if (departure == null || wins(change.order(), departure.order())) {
-            return take(change);
+            boolean accepted = take(change);
+            if (accepted && change.moves()) {
+                // A root handover may still carry an older row for the slot this rekey vacated.
+                recordLeafDeparture(change.movedFrom(), change);
+            }
+            return accepted;
         }
         // A later move already vacated the destination of this rekey. The rekey still empties its
         // old slot, with its own order so a subsequent reuse of that slot remains valid.
         return change.moves() && departTrackedLeaf(change.movedFrom(), change);
     }
 
-    private boolean departTrackedLeaf(ElementRef slot, NestElement change) {
+    private LeafDeparture recordLeafDeparture(ElementRef slot, NestElement change) {
         if (leafDepartures == null) leafDepartures = new LinkedHashMap<>();
         LeafDeparture previous = leafDepartures.get(slot);
         if (previous == null || wins(change.order(), previous.order())) {
@@ -1103,6 +1108,11 @@ public final class RootAssembly implements Serializable {
             change.positions().forEach((chain, position) -> covered.put(chain, position.order()));
             leafDepartures.put(slot, new LeafDeparture(change.order(), covered));
         }
+        return previous;
+    }
+
+    private boolean departTrackedLeaf(ElementRef slot, NestElement change) {
+        LeafDeparture previous = recordLeafDeparture(slot, change);
         Map<List<Object>, ElementNode> elements = children.get(slot.field());
         ElementNode prior = elements == null ? null : elements.get(slot.elementKey());
         boolean removed = prior != null && !prior.deleted() && wins(change.order(), prior.order());

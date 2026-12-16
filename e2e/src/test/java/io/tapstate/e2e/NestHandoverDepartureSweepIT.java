@@ -76,17 +76,23 @@ class NestHandoverDepartureSweepIT {
                 run.roots.add(insert(2, ROOT, Map.of("id", "c3")));
                 var older = policy("older", "c1", "p1");
                 var stays = policy("stays", "c1", "p2");
+                var olderRekeySlot = policy("older-rekey-slot", "c1", "p3");
+                run.leaves.add(insert(2, LEAF, olderRekeySlot));
                 run.leaves.add(insert(3, LEAF, older));
                 run.leaves.add(insert(4, LEAF, stays));
                 var departing = policy("departing", "c2", "p1");
                 var probe = policy("probe", "c3", "probe");
+                var rekeySource = policy("rekeying", "c2", "p3");
+                var rekeyed = policy("rekeying", "c2", "p4");
                 run.leaves.add(insert(5, LEAF, departing));
                 run.leaves.add(insert(6, LEAF, probe));
+                run.leaves.add(insert(7, LEAF, rekeySource));
                 run.leaves.add(move(8, LEAF, departing, policy("departing", "c3", "p1")));
+                run.leaves.add(move(9, LEAF, rekeySource, rekeyed));
                 JobWatch.until(job, Duration.ofSeconds(20),
-                        () -> run.policies("c1").size() == 2 && run.policies("c3").size() == 2,
+                        () -> run.policies("c1").size() == 3 && run.policies("c3").size() == 2,
                         () -> "initial documents " + run.documents);
-                run.leaves.add(positioned(Envelope.delete(9, LEAF, probe, null), LEAF, 9));
+                run.leaves.add(positioned(Envelope.delete(10, LEAF, probe, null), LEAF, 10));
                 JobWatch.until(job, Duration.ofSeconds(20), () -> run.probeTombstones == 1,
                         () -> "probe tombstones " + run.probeTombstones);
 
@@ -113,7 +119,12 @@ class NestHandoverDepartureSweepIT {
                 }
                 JobWatch.until(job, Duration.ofSeconds(20), () -> run.documents.containsKey("c2"),
                         () -> "documents after releasing the handover " + run.documents);
-                assertThat(run.policies("c2")).isEqualTo(List.of(stays));
+                assertThat(run.policies("c2")).isEqualTo(List.of(rekeyed, stays));
+
+                run.leaves.add(move(13, LEAF, rekeyed, rekeySource));
+                JobWatch.until(job, Duration.ofSeconds(20), () -> run.policies("c2").contains(rekeySource),
+                        () -> "documents after returning to the old slot " + run.documents);
+                assertThat(run.policies("c2")).isEqualTo(List.of(stays, rekeySource));
             } finally {
                 job.cancel();
             }
