@@ -2060,8 +2060,7 @@ class PipelineDraftCompilerTest {
         String longFirst = compiled.sources().get(8).alias();
         String longSecond = compiled.sources().get(9).alias();
         assertThat(longFirst).hasSizeLessThanOrEqualTo(63).contains("_table_").doesNotContain("__");
-        assertThat(longSecond).hasSizeLessThanOrEqualTo(63).endsWith("_2").doesNotContain("__");
-        assertThat(longSecond).isNotEqualTo(longFirst);
+        assertThat(longSecond).hasSizeLessThanOrEqualTo(63).endsWith("_2").doesNotContain("__").isNotEqualTo(longFirst);
         for (int i = 1; i < compiled.sources().size(); i++) {
             assertThat(compiled.sources().get(i).alias()).matches("^[a-z][a-z0-9_]*$");
         }
