@@ -99,6 +99,12 @@ final class NativeValidationMetadata {
         }catch(RuntimeException|Error failed){scope.record(failed);scope.close();throw failed;}
     }
 
+    private ValidationMemberResources.Metadata borrowStartupMetadata(ValidationMemberResources.Metadata retained) {
+        if (retained == null) throw invalid("startupMetadata");
+        retained.requireRetained(member);
+        return retained.retainIfAlive();
+    }
+
     private void requireOperators(ValidationSavedDeclarations saved, ValidationMethod method,
                                   ValidationMemberResources.Metadata retained, NativeValidationOwnerReservations.StartupCheck original) {
         var task = saved.original().task();
@@ -121,8 +127,7 @@ final class NativeValidationMetadata {
                 .map(ValidationSelectedDeclarations.Choice::outputId).distinct().toList());
         var inputs = new ValidationTaskStore.DeclarationInputs(selection,saved.original().configurationRevision(),
                 comparison.dependencyHashes(),saved.original().canonicalResources(),task.task().generation(),saved.artifacts().managedDefaultSourceId().orElse(null));
-        retained.requireRetained(member);
-        var borrowed=retained.retainIfAlive();
+        var borrowed = borrowStartupMetadata(retained);
         if (borrowed==null) throw invalid("startupMetadata");
         try (var scope=new Scope(borrowed,clock.instant().plusSeconds(4),method,
                 method == ValidationMethod.COUNT ? null : original)) {
@@ -143,8 +148,6 @@ final class NativeValidationMetadata {
 
     void requireSavedFull(ValidationSavedDeclarations saved,ValidationMethod method,ValidationMemberResources.Metadata retained,
                           NativeValidationOwnerReservations.StartupCheck original){
-        if (retained == null && (method == ValidationMethod.COUNT || saved.original().task().comparison().hasOperatorBindings()))
-            throw invalid("startupMetadata");
         var declarations=ValidationDirectMappings.declare(saved);
         if(saved.original().task().comparison().hasOperatorBindings()) {
             requireOperators(saved,method,retained,original);
@@ -157,8 +160,7 @@ final class NativeValidationMetadata {
         }
         // Share the reservation's retained definitions while the separate native probe is alive.
         // An independent outer frame here would compete with the entry's progress response.
-        retained.requireRetained(member);
-        var borrowed=retained.retainIfAlive();
+        var borrowed = borrowStartupMetadata(retained);
         if(borrowed==null)throw new IllegalStateException("startup metadata retired");
         try(var scope=new Scope(borrowed,clock.instant().plusSeconds(4),method)){
             scope.artifactStore=saved.artifacts();

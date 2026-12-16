@@ -878,6 +878,15 @@ class ValidationSelectedDeclarationsTest {
         var target = org.mockito.Mockito.mock(ConnectorRef.class);
         org.mockito.Mockito.when(original.contentHash()).thenReturn("a".repeat(64));
         org.mockito.Mockito.when(target.contentHash()).thenReturn("b".repeat(64));
+        var metadata = new NativeValidationMetadata(
+                org.mockito.Mockito.mock(io.tapstate.adapters.mongostore.MongoConfigurationDomain.class),
+                org.mockito.Mockito.mock(ValidationMemberResources.Member.class),
+                org.mockito.Mockito.mock(io.tapstate.adapters.pdk.ConnectorProvisioner.class), java.time.Clock.systemUTC());
+        assertThatThrownBy(() -> metadata.requireSavedFull(saved, ValidationMethod.COUNT, null, null))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ValidationError.INVALID_CONTRACT);
+                    assertThat(failure.args()).containsEntry("field", "metadata.startupMetadata");
+                });
         // A raw count needs no row transform, but both original connector bindings remain mandatory.
         assertThat(ValidationOperatorProgram.compile(saved, Map.of("input", original, "target", target))).isEmpty();
         assertThatThrownBy(() -> ValidationOperatorProgram.compile(saved, Map.of("input", original, "target", original)))

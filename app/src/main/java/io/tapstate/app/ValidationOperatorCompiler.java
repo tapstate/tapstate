@@ -149,10 +149,18 @@ final class ValidationOperatorCompiler {
                     nest == null ? null : nest.root().key());
             boolean staticMapKeys = !count && linear && output.sync()!=null && !output.steps().isEmpty()
                     && output.steps().values().stream().allMatch(ValidationSelectedDeclarations::staticMap);
-            var source = rangeSide != null ? rangeSide
-                    : count && preservesRoots && linear ? rawCount(scope, draft.source(), inputs.getFirst(), TextKeys.NONE)
-                    : side(scope,draft.source(),inputs.getFirst(),count && preservesRoots,
-                    replay || aggregate!=null ? physicalFields : count ? null : confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList(),false,staticMapKeys ? TextKeys.ALL : TextKeys.NONE);
+            var sourceText = staticMapKeys ? TextKeys.ALL : TextKeys.NONE;
+            var source = rangeSide;
+            if (source == null) {
+                if (count && preservesRoots && linear) {
+                    source = rawCount(scope, draft.source(), inputs.getFirst(), TextKeys.NONE);
+                } else {
+                    var sourceFields = physicalFields;
+                    if (!count && !replay && aggregate == null)
+                        sourceFields = confirmed.fields().stream().map(ValidationTaskCompiler.Pair::source).toList();
+                    source = side(scope, draft.source(), inputs.getFirst(), count && preservesRoots, sourceFields, false, sourceText);
+                }
+            }
             var lastWriter = replay ? output.routes().getFirst().steps().reversed().stream()
                     .map(step -> step.body()).filter(body -> !(body instanceof TransformBody.Filter)).findFirst().orElse(null) : null;
             boolean ordinalWrite = !count && replay && output.sync().writeMode()!=WriteMode.APPEND
@@ -164,7 +172,7 @@ final class ValidationOperatorCompiler {
                             || step.body() instanceof TransformBody.Filter
                             || step.body() instanceof TransformBody.MapProjection map && map.softDelete()==null
                             && map.fields().values().stream().noneMatch(FieldRule.Computed.class::isInstance));
-            var targetText = aggregate != null ? TextKeys.AGGREGATE : staticMapKeys ? TextKeys.ALL : TextKeys.NONE;
+            var targetText = aggregate != null ? TextKeys.AGGREGATE : sourceText;
             var target = count ? rawCount(scope, draft.target(), inputs.getLast(), targetText)
                     : side(scope, draft.target(), inputs.getLast(), false,
                             confirmed.fields().stream().map(ValidationTaskCompiler.Pair::target).toList(), ordinalWrite, targetText);
