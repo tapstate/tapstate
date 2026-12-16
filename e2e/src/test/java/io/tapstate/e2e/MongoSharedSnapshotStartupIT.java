@@ -7,9 +7,12 @@ import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.ChangeStreamPreAndPostImagesOptions;
 import com.mongodb.client.model.CreateCollectionOptions;
+import com.sun.jdi.ObjectReference;
+import com.sun.jdi.ThreadReference;
 import com.sun.jdi.VirtualMachine;
 import com.sun.jdi.event.BreakpointEvent;
 import com.sun.jdi.event.EventSet;
+import com.sun.jdi.event.MonitorContendedEnterEvent;
 import com.sun.jdi.request.EventRequest;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
@@ -17,9 +20,11 @@ import io.tapstate.testsupport.RequiresDocker;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 import org.bson.BsonDocument;
 import org.bson.Document;
@@ -30,6 +35,7 @@ import org.junit.jupiter.api.io.TempDir;
 class MongoSharedSnapshotStartupIT {
     @TempDir Path seeds;
     private static final int ROWS = 10_000;
+    private static final long OVERLAP_TIMEOUT_MILLIS = 10_000;
     private static final BenchmarkOperators MAP = new BenchmarkOperators(BsonDocument.parse("""
             {"spec":"specs/map-basic.json","workload_spec":{"scenario":{"graph":[{"id":"project"}]}}}
             """), ROWS, false);
@@ -90,7 +96,7 @@ class MongoSharedSnapshotStartupIT {
         }
     }
 
-    // Release two real retention reads as startup enters the coordinator, before the pin budget begins.
+    // Park both retention workers on the coordinator before releasing startup to submit the pin.
     private static void overlapMaintenance(RealProcessServer server, ControlPlane control, String id) throws Exception {
         var vm = server.attachDebugger();
         try {
@@ -107,26 +113,57 @@ class MongoSharedSnapshotStartupIT {
             start.enable();
             control.lifecycle(id, LifecycleVerb.START);
             var opening = awaitBreakpoint(vm, start);
-            first.resume();
-            second.resume();
-            opening.resume();
-            System.out.println("Released both maintenance workers and startup before pin submission");
+            var coordinator = opening.thread().frame(0).thisObject();
+            var contention = requests.createMonitorContendedEnterRequest();
+            contention.addClassFilter(type);
+            contention.setSuspendPolicy(EventRequest.SUSPEND_NONE);
+            contention.enable();
+            first.events().resume();
+            second.events().resume();
+            awaitMaintenanceContention(vm, coordinator, first.thread(), second.thread());
+            contention.disable();
+            opening.events().resume();
+            System.out.println("Both maintenance workers contended for the coordinator before startup resumed");
         } finally {
             vm.dispose();
         }
     }
 
-    private static EventSet awaitBreakpoint(VirtualMachine vm, EventRequest request) throws Exception {
+    private record Breakpoint(EventSet events, ThreadReference thread) {}
+
+    private static Breakpoint awaitBreakpoint(VirtualMachine vm, EventRequest request) throws Exception {
         while (true) {
-            var events = vm.eventQueue().remove(10000);
+            var events = vm.eventQueue().remove(OVERLAP_TIMEOUT_MILLIS);
             if (events == null) throw new IllegalStateException("Missing overlap at " + request);
             for (var event : events) {
                 if (event instanceof BreakpointEvent hit && event.request().equals(request)) {
                     System.out.println(hit.location() + " " + hit.thread().name());
-                    return events;
+                    return new Breakpoint(events, hit.thread());
                 }
             }
             events.resume();
+        }
+    }
+
+    private static void awaitMaintenanceContention(VirtualMachine vm, ObjectReference coordinator,
+            ThreadReference first, ThreadReference second) throws InterruptedException {
+        var pending = new HashSet<>(List.of(first, second));
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(OVERLAP_TIMEOUT_MILLIS);
+        while (!pending.isEmpty()) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) break;
+            var events = vm.eventQueue().remove(TimeUnit.NANOSECONDS.toMillis(remaining) + 1);
+            if (events == null) break;
+            for (var event : events) {
+                if (event instanceof MonitorContendedEnterEvent hit && coordinator.equals(hit.monitor())) {
+                    pending.remove(hit.thread());
+                }
+            }
+            events.resume();
+        }
+        if (!pending.isEmpty()) {
+            throw new AssertionError("Missing coordinator monitor contention from "
+                    + pending.stream().map(ThreadReference::name).toList());
         }
     }
 
