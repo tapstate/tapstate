@@ -45,7 +45,8 @@ import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class NestHandoverDepartureSweepIT {
     private static final String ROOT = "customer";
@@ -55,8 +56,9 @@ class NestHandoverDepartureSweepIT {
     private static final long LEAF_BOUND = FrontierOrders.pack(LEAF, FLOOR);
     private static volatile Scenario scenario;
 
-    @Test
-    void theSinkNeverRegainsAPolicyThatLeftWhileARootHandoverWasPending() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void theSinkNeverRegainsADepartedPolicyWhenTheSweepRuns(boolean sweepBeforeMove) {
         var run = new Scenario();
         scenario = run;
         var config = new Config().setClusterName(UUID.randomUUID().toString());
@@ -77,31 +79,38 @@ class NestHandoverDepartureSweepIT {
                 run.leaves.add(insert(3, LEAF, older));
                 run.leaves.add(insert(4, LEAF, stays));
                 var departing = policy("departing", "c2", "p1");
-                var probe = policy("probe", "c4", "probe");
+                var probe = policy("probe", "c3", "probe");
                 run.leaves.add(insert(5, LEAF, departing));
                 run.leaves.add(insert(6, LEAF, probe));
                 run.leaves.add(move(8, LEAF, departing, policy("departing", "c3", "p1")));
-                run.leaves.add(move(9, LEAF, probe, policy("probe", "c3", "probe")));
                 JobWatch.until(job, Duration.ofSeconds(20),
                         () -> run.policies("c1").size() == 2 && run.policies("c3").size() == 2,
                         () -> "initial documents " + run.documents);
+                run.leaves.add(positioned(Envelope.delete(9, LEAF, probe, null), LEAF, 9));
+                JobWatch.until(job, Duration.ofSeconds(20), () -> run.probeTombstones == 1,
+                        () -> "probe tombstones " + run.probeTombstones);
 
-                run.roots.add(move(10, ROOT, Map.of("id", "c1"), Map.of("id", "c2")));
-                JobWatch.until(job, Duration.ofSeconds(20), () -> run.waitingForParking,
-                        () -> "whether the receiver tried to collect the hidden handover " + run.waitingForParking);
+                var handover = move(10, ROOT, Map.of("id", "c1"), Map.of("id", "c2"));
+                if (!sweepBeforeMove) {
+                    run.roots.add(handover);
+                    JobWatch.until(job, Duration.ofSeconds(20), () -> run.waitingForParking,
+                            () -> "whether the receiver tried to collect the hidden handover " + run.waitingForParking);
+                }
                 assertThat(run.documents).doesNotContainKey("c2");
-                assertThat(run.rootState.load(List.of("c4"))).isNotNull();
 
                 run.leaves.add(new Watermark(LEAF_BOUND, AXES.axisOf(LEAF)));
                 JobWatch.until(job, Duration.ofSeconds(20), () -> run.leafBound == LEAF_BOUND,
                         () -> "sink leaf bound " + run.leafBound);
                 run.floorAdvanced = true;
                 run.now = 1_000;
-                // The rootless probe is reclaimed by the same sweep while c2 is still waiting.
-                JobWatch.until(job, Duration.ofSeconds(20), () -> run.rootState.load(List.of("c4")) == null,
-                        () -> "whether the unrelated departure remains " + (run.rootState.load(List.of("c4")) != null));
+                // Reclaiming an ordinary tombstone witnesses the sweep independently of leaf departures.
+                JobWatch.until(job, Duration.ofSeconds(20), () -> run.probeTombstones == 0,
+                        () -> "probe tombstones " + run.probeTombstones);
 
                 run.parkingVisible = true;
+                if (sweepBeforeMove) {
+                    run.roots.add(handover);
+                }
                 JobWatch.until(job, Duration.ofSeconds(20), () -> run.documents.containsKey("c2"),
                         () -> "documents after releasing the handover " + run.documents);
                 assertThat(run.policies("c2")).isEqualTo(List.of(stays));
@@ -162,7 +171,14 @@ class NestHandoverDepartureSweepIT {
         final Queue<Object> roots = new ConcurrentLinkedQueue<>();
         final Queue<Object> leaves = new ConcurrentLinkedQueue<>();
         final Map<Object, Map<String, Object>> documents = new ConcurrentHashMap<>();
-        final MemoryStore<RootAssembly> rootState = new MemoryStore<>();
+        final MemoryStore<RootAssembly> rootState = new MemoryStore<>() {
+            @Override
+            public void save(Object key, RootAssembly state) {
+                super.save(key, state);
+                if (List.of("c3").equals(key)) probeTombstones = state.tombstones();
+            }
+        };
+        volatile long probeTombstones;
         volatile boolean waitingForParking;
         volatile boolean parkingVisible;
         volatile boolean floorAdvanced;

@@ -2515,7 +2515,7 @@
     {
       "id": "mongo.nest.operator_state",
       "resourceVersion": 1,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "NEST",
@@ -2533,7 +2533,7 @@
       ],
       "recovery": "existing-operator-state-missing-objects-v1",
       "consistency": "existing-single-root-write",
-      "growth": "The missing-reference set is proportional to currently missing references of a root, stores no copied customer rows, and is cleared or recomputed when references complete, change or disappear. Direct leaf departures have a separate per-root budget of 20,000 distinct slots, using the default live document width as the count basis. Keep at most one record per slot and store keys and orders without row payloads. Reclaim only when the child chain's combined input frontier and durable replay floor are both strictly past the record and the root is not waiting to collect a handover. Stop with a capacity diagnostic if safe reclamation cannot restore the budget.",
+      "growth": "The missing-reference set is proportional to currently missing references of a root, stores no copied customer rows, and is cleared or recomputed when references complete, change or disappear. Direct leaf departures have a separate per-root budget of 20,000 distinct slots, using the default live document width as the count basis. Keep at most one record per slot and store keys and orders without row payloads. Retain the records at addresses that can receive root handovers, including after root deletion, because a future move can bring an older live row. Else reclaim only when the child chain's combined input frontier and durable replay floor are both strictly past the record. Stop with a capacity diagnostic if safe reclamation cannot restore the budget, including under sustained distinct-slot churn on roots that can receive handovers.",
       "evidence": [
         "runtime/engine/src/main/java/io/tapstate/runtime/engine/nest/RootAssembly.java",
         "runtime/engine/src/main/java/io/tapstate/runtime/engine/nest/AssemblerProcessor.java",
@@ -4170,7 +4170,7 @@
     {
       "id": "mongo.cache.nest_state",
       "resourceVersion": 1,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -4186,7 +4186,7 @@
       ],
       "recovery": "cache-nest-missing-objects-v1",
       "consistency": "cache-nest-single-root-v1",
-      "growth": "The live-element and ordinary deletion limits are independent of departure records. Bound one current output entry per explicit physical target and root by key widths and contributing source count. Omit history payloads for inferred keys. Retain complete typed values, original target identity and lossless source tokens. Count encoded history against root, handover and batch limits before release. The added set is proportional to currently missing references of each root, contains identities rather than copied customer rows, and is cleared or recomputed after completion, retargeting, deletion or subsequent root output; no extra per-event or per-run output history. Direct leaf departures have a separate per-root budget of 20,000 distinct slots, using the default live document width as the count basis. Keep at most one record per slot and store keys and orders without row payloads. Reclaim only when the child chain's combined input frontier and durable replay floor are both strictly past the record and the root is not waiting to collect a handover. Stop with a capacity diagnostic if safe reclamation cannot restore the budget.",
+      "growth": "The live-element and ordinary deletion limits are independent of departure records. Bound one current output entry per explicit physical target and root by key widths and contributing source count. Omit history payloads for inferred keys. Retain complete typed values, original target identity and lossless source tokens. Count encoded history against root, handover and batch limits before release. The added set is proportional to currently missing references of each root, contains identities rather than copied customer rows, and is cleared or recomputed after completion, retargeting, deletion or subsequent root output; no extra per-event or per-run output history. Direct leaf departures have a separate per-root budget of 20,000 distinct slots, using the default live document width as the count basis. Keep at most one record per slot and store keys and orders without row payloads. Retain the records at addresses that can receive root handovers, including after root deletion, because a future move can bring an older live row. Else reclaim only when the child chain's combined input frontier and durable replay floor are both strictly past the record. Stop with a capacity diagnostic if safe reclamation cannot restore the budget, including under sustained distinct-slot churn on roots that can receive handovers.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
         "runtime/engine/src/main/java/io/tapstate/runtime/engine/nest/RootAssembly.java",

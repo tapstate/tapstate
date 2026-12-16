@@ -212,6 +212,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      */
     private final NestStore<ParkedSubtree> parking;
 
+    /** A future root move can bring live rows whose original orders precede the leaf floors. */
+    private final boolean receivesRootHandovers;
+
     /**
      * Where what killed this vertex is written down before Jet is told, so a nest's own code reaches the
      * read faces rather than the generic engine failure. Resolved on the member in {@code init}; a vertex
@@ -410,6 +413,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         this.deadLetter = Objects.requireNonNull(deadLetter, "deadLetter");
         this.settleMissingReferencesOnComplete = settleMissingReferencesOnComplete;
         this.vertex = Objects.requireNonNull(vertex, "vertex");
+        this.receivesRootHandovers = parking != null && vertex.inbound().stream()
+                .anyMatch(edge -> edge.pathId().isEmpty() && edge.tracksKeyChanges());
         this.slots = List.copyOf(slots);
         this.hasReferenceSlots = containsReferenceSlot(this.slots);
         this.rollupBoundary = rollupBoundaryOf(this.slots);
@@ -586,6 +591,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 candidates.remove();
             } else if (assembly.rootPresent()) {
                 candidates.remove();
+            } else if (receivesRootHandovers && assembly.leafDepartureCount() > 0) {
+                // The address must retain its departures, even while it has no root.
+                candidates.remove();
             } else if (forgettable(assembly, candidate.getValue())) {
                 store.remove(candidate.getKey());
                 candidates.remove();
@@ -622,8 +630,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             RootAssembly assembly = store.load(key);
             keeping.removeFirst();
             if (assembly == null) continue;
-            // A handover can still deliver rows with their original orders below both leaf floors.
-            boolean forgotLeaves = assembly.leafDepartureCount() > 0 && !isOwedAHandOver(key)
+            boolean forgotLeaves = hasSweepableLeafDepartures(assembly) && !isOwedAHandOver(key)
                     && assembly.forgetLeafDeparturesBelow(leafFloor);
             if (forgotLeaves && assembly.leafDepartureCount() == 0 && assembly.neverHeldARootOrAnyChildren()) {
                 store.remove(key);
@@ -632,10 +639,14 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             if (assembly.forgetDeletionsBelow(sweepFloor) > 0 || forgotLeaves) {
                 store.save(key, assembly);
             }
-            if (assembly.tombstones() > 0 || assembly.leafDepartureCount() > 0) {
+            if (assembly.tombstones() > 0 || hasSweepableLeafDepartures(assembly)) {
                 keeping.addLast(key);
             }
         }
+    }
+
+    private boolean hasSweepableLeafDepartures(RootAssembly assembly) {
+        return !receivesRootHandovers && assembly.leafDepartureCount() > 0;
     }
 
     private ReplayFloor leafDepartureFloor(ReplayFloor durable) {
@@ -2156,14 +2167,16 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         store.holding(pending);
         NestLimits.refuse(vertex, key, pending, pendingLimit);
         if (refuseToKeepMoreDeletionsThanAllowed(key, document.assembly) > 0
-                || document.assembly.leafDepartureCount() > 0) keeping.add(key);
+                || hasSweepableLeafDepartures(document.assembly)) keeping.add(key);
         else keeping.remove(key);
     }
 
     private void refuseTooManyLeafDepartures(Object key, RootAssembly assembly, Map<Object, Touched> touched) {
         if (assembly.leafDepartureCount() <= LEAF_DEPARTURE_LIMIT) return;
-        Map<String, Optional<SourceOrder>> sampled = new LinkedHashMap<>();
-        assembly.forgetLeafDeparturesBelow(leafDepartureFloor(chain -> sampled.computeIfAbsent(chain, floor::of)));
+        if (!receivesRootHandovers) {
+            Map<String, Optional<SourceOrder>> sampled = new LinkedHashMap<>();
+            assembly.forgetLeafDeparturesBelow(leafDepartureFloor(chain -> sampled.computeIfAbsent(chain, floor::of)));
+        }
         if (assembly.leafDepartureCount() > LEAF_DEPARTURE_LIMIT) {
             // The drain still settles its other roots on failure. Leave this root at its durable version.
             touched.remove(key);

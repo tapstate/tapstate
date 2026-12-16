@@ -24,23 +24,20 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class AssemblerRetainsTrackedLeafDeparturesTest {
     private static final String ROOT = "customer";
     private static final String LEAVES = "policy";
     private static final Object OLD_ROOT = List.of("c1");
-    private static final NestTopology TOPOLOGY = NestTopology.compile("p", "doc",
-            nest(new NestRoot(ROOT, List.of("customer_id"), null, true, List.of(NestTreeFixtures.tracking(
-                    embed(LEAVES, "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no")))))),
-            tables());
-    private static final int DEPARTURES = TOPOLOGY.assembler().inbound().stream()
-            .filter(edge -> edge.carriesDepartures() && LEAVES.equals(edge.alias())).findFirst().orElseThrow().ordinal();
-    private static final int ROOT_DEPARTURES = TOPOLOGY.assembler().inbound().stream()
-            .filter(edge -> edge.carriesDepartures() && ROOT.equals(edge.alias())).findFirst().orElseThrow().ordinal();
+    private static final NestTopology TOPOLOGY = topology(true);
+    private static final int DEPARTURES = departureOrdinal(TOPOLOGY, LEAVES);
+    private static final int ROOT_DEPARTURES = departureOrdinal(TOPOLOGY, ROOT);
     private static final ChainAxes AXES = ChainAxes.assign(List.of(ROOT, LEAVES));
 
     private final Map<Object, byte[]> cold = new HashMap<>();
@@ -77,30 +74,51 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
         processor = assembler();
     }
 
+    private static NestTopology topology(boolean trackRoot) {
+        var leaves = NestTreeFixtures.tracking(
+                embed(LEAVES, "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no")));
+        return NestTopology.compile("p", "doc",
+                nest(new NestRoot(ROOT, List.of("customer_id"), null, trackRoot, List.of(leaves))), tables());
+    }
+
+    private static int departureOrdinal(NestTopology topology, String alias) {
+        return topology.assembler().inbound().stream()
+                .filter(edge -> edge.carriesDepartures() && alias.equals(edge.alias())).findFirst().orElseThrow().ordinal();
+    }
+
     private AssemblerProcessor assembler() throws Exception {
-        var assembler = new AssemblerProcessor(TOPOLOGY.assembler(), TOPOLOGY.slots(), store, "doc",
-                AXES, Map.of(0, List.of(ROOT), 1, List.of(LEAVES), DEPARTURES, List.of(LEAVES),
-                        ROOT_DEPARTURES, List.of(ROOT)),
+        return assembler(TOPOLOGY);
+    }
+
+    private AssemblerProcessor assembler(NestTopology topology) throws Exception {
+        var chainsByOrdinal = topology.assembler().inbound().stream()
+                .collect(Collectors.toMap(NestInbound::ordinal, edge -> List.of(edge.alias())));
+        var assembler = new AssemblerProcessor(topology.assembler(), topology.slots(), store, "doc",
+                AXES, chainsByOrdinal,
                 chain -> Optional.ofNullable(floor.get(chain)),
-                NestSettings.defaults().withTombstoneLimit(TOPOLOGY.assembler().mapName(), 1)
-                        .withMigrationBatchSize(TOPOLOGY.assembler().mapName(), 1),
+                NestSettings.defaults().withTombstoneLimit(topology.assembler().mapName(), 1)
+                        .withMigrationBatchSize(topology.assembler().mapName(), 1),
                 () -> time, NestSendPolicy.within(0), parking);
         assembler.init(outbox, new TestProcessorContext());
         return assembler;
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void oldRootStateOutlivesItsOwnReplayFloorUntilBothLeafEdgesAndTheChildFloorPass(boolean previouslyDeleted) {
+    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    void rootAddressesKeepDeparturesUntilBothLeafFloorsPassAndHandoversAreImpossible(
+            boolean previouslyDeleted, boolean trackRoot) throws Exception {
+        var topology = topology(trackRoot);
+        processor = assembler(topology);
+        int leafDepartures = departureOrdinal(topology, LEAVES);
         if (previouslyDeleted) {
             var fields = row("customer_id", "c1");
             feed(0, Envelope.insert(1, ROOT, fields, null).withOrder(order(1)));
             feed(0, Envelope.delete(2, ROOT, fields, null).withOrder(order(2)).withPositions(positions(ROOT, 2)));
         }
-        feed(DEPARTURES, move(4, "p1"));
+        feed(leafDepartures, move(4, "p1"));
         floor.put(ROOT, order(20));
         floor.put(LEAVES, order(20));
-        bound(DEPARTURES, 10);
+        bound(leafDepartures, 10);
         sweep();
         assertThat(store.load(OLD_ROOT).leafDepartureCount()).isOne();
 
@@ -117,11 +135,19 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
         floor.put(LEAVES, order(5));
         sweep();
         sweep();
-        assertThat(store.load(OLD_ROOT)).isNull();
+        if (trackRoot) {
+            assertThat(store.load(OLD_ROOT).leafDepartureCount()).isOne();
+        } else {
+            assertThat(store.load(OLD_ROOT)).isNull();
+        }
     }
 
-    @Test
-    void leafDeparturesHaveAnIndependentLimitAndOverflowKeepsTheDurableRoot() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void leafDepartureCapacityReclaimsPassedSlotsOnlyWhenRootTrackingIsOff(boolean trackRoot) throws Exception {
+        var topology = topology(trackRoot);
+        processor = assembler(topology);
+        int leafDepartures = departureOrdinal(topology, LEAVES);
         var root = new RootAssembly();
         root.applyRoot(row("customer_id", "c1"), order(1));
         var deleted = new ElementRef(List.of("policies"), null, List.of("deleted"), null);
@@ -132,15 +158,23 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
             root.departTrackedLeaf(new NestElement(slot, null, order(i + 3L), positions(LEAVES, i + 3L), slot));
         }
         store.save(OLD_ROOT, root);
-        feed(DEPARTURES, move(30_000, "at-limit"));
+        feed(leafDepartures, move(30_000, "at-limit"));
         assertThat(store.load(OLD_ROOT).leafDepartureCount()).isEqualTo(AssemblerProcessor.LEAF_DEPARTURE_LIMIT);
         assertThat(store.load(OLD_ROOT).tombstones()).isOne();
         assertThat((long) cold.get(OLD_ROOT).length).isLessThan(RootStateBatch.MAX_BYTES);
 
-        assertThatThrownBy(() -> feed(DEPARTURES, move(30_001, "overflow")))
-                .isInstanceOfSatisfying(TapstateException.class, failure ->
-                        assertThat(failure.code()).isEqualTo(NestError.LEAF_DEPARTURE_LIMIT_EXCEEDED));
-        assertThat(store.load(OLD_ROOT).leafDepartureCount()).isEqualTo(AssemblerProcessor.LEAF_DEPARTURE_LIMIT);
+        bound(1, 30_001);
+        bound(leafDepartures, 30_001);
+        floor.put(LEAVES, order(30_001));
+        if (trackRoot) {
+            assertThatThrownBy(() -> feed(leafDepartures, move(30_001, "overflow")))
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(NestError.LEAF_DEPARTURE_LIMIT_EXCEEDED));
+            assertThat(store.load(OLD_ROOT).leafDepartureCount()).isEqualTo(AssemblerProcessor.LEAF_DEPARTURE_LIMIT);
+        } else {
+            feed(leafDepartures, move(30_001, "overflow"));
+            assertThat(store.load(OLD_ROOT).leafDepartureCount()).isOne();
+        }
     }
 
     @Test
@@ -221,8 +255,9 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
                 .containsEntry("customer_id", "c2").containsEntry("policies", List.of(policy("c1", "stays"))));
     }
 
-    @Test
-    void aSweepCannotForgetDeparturesWhileTheDestinationAwaitsItsRootHandover() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aSweepCannotRestoreDepartedLeavesInARootHandover(boolean sweepBeforeMove) throws Exception {
         var leaving = assembler();
         var destination = List.of("c2");
         feed(leaving, 0, Envelope.insert(1, ROOT, row("customer_id", "c1"), null).withOrder(order(1)));
@@ -234,7 +269,9 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
 
         var handover = Envelope.update(10, ROOT, row("customer_id", "c1"), row("customer_id", "c2"), null)
                 .withOrder(order(10)).withPositions(positions(ROOT, 10));
-        assertThat(feed(0, handover)).isEmpty();
+        if (!sweepBeforeMove) {
+            assertThat(feed(0, handover)).isEmpty();
+        }
         assertThat(parking.count()).isZero();
 
         bound(1, 12);
@@ -242,6 +279,9 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
         floor.put(LEAVES, order(12));
         sweep();
 
+        if (sweepBeforeMove) {
+            assertThat(feed(0, handover)).isEmpty();
+        }
         feed(leaving, ROOT_DEPARTURES, handover);
         assertThat(parking.count()).isEqualTo(2);
         processor.tryProcess();
@@ -250,7 +290,7 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
                 .containsEntry("customer_id", "c2").containsEntry("policies", List.of(policy("c1", "stays"))));
         assertThat(parking.count()).isZero();
         sweep();
-        assertThat(store.load(destination).leafDepartureCount()).isZero();
+        assertThat(store.load(destination).leafDepartureCount()).isOne();
     }
 
     private void sweep() {
