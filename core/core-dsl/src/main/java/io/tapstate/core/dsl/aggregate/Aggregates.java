@@ -32,6 +32,12 @@ public final class Aggregates {
         return LIBRARY.get(function);
     }
 
+    /** A Nest fold can attribute an ordering refusal to the declared type of the {@code by} expression. */
+    public static Accumulator initRollup(RollupSpec spec) {
+        AggregateFunction function = of(spec.function());
+        return function instanceof Pick pick ? pick.init(spec.byTypes()) : function.init(spec.argumentType());
+    }
+
     private static Map<RollupFunction, AggregateFunction> library() {
         Map<RollupFunction, AggregateFunction> library = new EnumMap<>(RollupFunction.class);
         library.put(RollupFunction.COUNT, new Count());
@@ -406,6 +412,10 @@ public final class Aggregates {
         }
 
         public Accumulator init(ValueType argument) {
+            return init(List.of());
+        }
+
+        private Accumulator init(List<ValueType> byTypes) {
             int sign = function == RollupFunction.FIRST ? -1 : 1;
             return new Accumulator() {
                 private Contribution winner;
@@ -420,7 +430,7 @@ public final class Aggregates {
                         winner = input;
                         return;
                     }
-                    int byOrder = Values.compareAll(input.by(), winner.by());
+                    int byOrder = Values.compareAll(input.by(), winner.by(), byTypes);
                     int order = byOrder != 0 ? byOrder : Values.compareKeys(input.key(), winner.key());
                     if (Integer.signum(order) == sign) {
                         winner = input;

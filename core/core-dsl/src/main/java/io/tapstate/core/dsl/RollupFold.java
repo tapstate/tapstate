@@ -142,7 +142,7 @@ public final class RollupFold {
         Accumulator[] accumulators = new Accumulator[n];
         boolean[] incomplete = new boolean[n];
         for (int i = 0; i < n; i++) {
-            accumulators[i] = Aggregates.of(specs.get(i).function()).init(specs.get(i).argumentType());
+            accumulators[i] = Aggregates.initRollup(specs.get(i));
         }
         boolean needsBinding = false;
         for (RollupSpec spec : specs) {

@@ -14,8 +14,14 @@ import io.tapstate.core.model.RollupResultType;
 import io.tapstate.core.validation.ValidationError;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -30,6 +36,7 @@ import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 /**
  * The function library as a rollup applies it: SQL null semantics, a deterministic first and last, and
@@ -204,6 +211,98 @@ class RollupFieldsFoldExactlyTest {
                         .containsEntry("field", "n").containsEntry("root", "doc-1").containsEntry("to", "int64"));
         assertThatThrownBy(() -> compile("s", RollupField.of(RollupFunction.MAX, "$sku", null, RollupResultType.INT64, null)))
                 .satisfies(e -> assertThat(((TapstateException) e).args()).containsEntry("part", "type"));
+    }
+
+    @Test
+    void lastByReportsTheDeclaredOrderingTypeRegardlessOfElementKey() {
+        var bets = RollupScope.ofColumns(Map.of("game", ValueType.of(TapstateType.STRING),
+                "placed_at", ValueType.of(TapstateType.DATETIME)), true);
+        var last = RollupCompiler.compile("last_game",
+                field(RollupFunction.LAST, new RollupPick("$game", List.of("$placed_at"))), bets);
+        var old = element(1, row("game", "Old", "placed_at", Instant.parse("2025-12-01T00:00:00Z")));
+        var corrected = element(61000001, row("game", "ZeroDate",
+                "placed_at", Instant.parse("2026-01-01T00:00:00Z")));
+        assertThat(RollupFold.apply(List.of(last), List.of(old, corrected), "[103]"))
+                .containsEntry("last_game", "ZeroDate");
+
+        // The same zero datetime sorts after or before the valid row by element key alone.
+        var zero = row("game", "ZeroDate", "placed_at", "0000-00-00 00:00:00");
+        var failures = new ArrayList<Map<String, Object>>();
+        for (int key : List.of(61000001, 0)) {
+            var failure = catchThrowableOfType(TapstateException.class,
+                    () -> RollupFold.apply(List.of(last), List.of(old, element(key, zero)), "[103]"));
+            assertThat(failure).isNotNull();
+            assertThat(failure.code()).isEqualTo(RollupError.VALUE_TYPE_MISMATCH);
+            assertThat(failure.args()).containsEntry("root", "[103]").containsEntry("field", "last_game")
+                    .containsKeys("declared", "actual");
+            failures.add(failure.args());
+        }
+        assertThat(failures).as("last by placed_at must report its declared type and the offending value type")
+                .allSatisfy(args -> assertThat(List.of(args.get("declared").toString(), args.get("actual").toString()))
+                        .usingElementComparator(String.CASE_INSENSITIVE_ORDER)
+                        .containsExactly(bets.columns().get("placed_at").spelled(), "string"));
+    }
+
+    @Test
+    void datetimeDiagnosticsApplyOnlyWhenThatOrderingPartCannotBeCompared() throws Exception {
+        var scope = RollupScope.ofColumns(Map.of("game", ValueType.of(TapstateType.STRING),
+                "rank", ValueType.INT64, "placed_at", ValueType.of(TapstateType.DATETIME)), true);
+        var first = roundTrip(RollupCompiler.compile("first_game",
+                field(RollupFunction.FIRST, new RollupPick("$game", List.of("$rank", "$placed_at"))), scope));
+        var old = element(1, row("game", "Old", "rank", 1L, "placed_at", Instant.EPOCH));
+        var zero = element(2, row("game", "ZeroDate", "rank", 2L, "placed_at", "0000-00-00 00:00:00"));
+        assertThat(RollupFold.apply(List.of(first), List.of(zero), "[103]")).containsEntry("first_game", "ZeroDate");
+        assertThat(RollupFold.apply(List.of(first), List.of(old, zero), "[103]")).containsEntry("first_game", "Old");
+        var anotherZero = element(3, row("game", "Other", "rank", 2L, "placed_at", "0000-00-00 00:00:00"));
+        assertThat(RollupFold.apply(List.of(first), List.of(anotherZero, zero), "[103]"))
+                .containsEntry("first_game", "ZeroDate");
+        var nullDate = element(3, row("game", "NoDate", "rank", 0L));
+        assertThat(RollupFold.apply(List.of(first), List.of(old, nullDate), "[103]")).containsEntry("first_game", "Old");
+
+        var tied = element(2, row("game", "ZeroDate", "rank", 1L, "placed_at", "0000-00-00 00:00:00"));
+        assertThat(catchThrowableOfType(TapstateException.class,
+                () -> RollupFold.apply(List.of(first), List.of(old, tied), "[103]")).args())
+                .containsExactlyInAnyOrderEntriesOf(Map.of(
+                        "field", "first_game", "root", "[103]", "declared", "datetime", "actual", "String"));
+
+        var legacy = new RollupSpec(first.field(), first.function(), first.argument(), first.by(), first.filter(),
+                first.argumentType(), first.resultType(), first.convert(), first.defaultValue(), first.references(),
+                first.elementBoundary());
+        var unknown = RollupCompiler.compile("first_game",
+                field(RollupFunction.FIRST, new RollupPick("$game", List.of("$rank", "$placed_at"))),
+                RollupScope.ofColumns(Map.of("rank", ValueType.INT64), false));
+        for (var untyped : List.of(legacy, unknown)) {
+            assertThat(catchThrowableOfType(TapstateException.class,
+                    () -> RollupFold.apply(List.of(untyped), List.of(old, tied), "[103]")).args())
+                    .containsEntry("declared", "String").containsEntry("actual", "Instant");
+        }
+    }
+
+    @Test
+    void onlyTheExplicitZeroDatetimeTextIsExcludedByTheDocumentedFilter() {
+        var scope = RollupScope.ofColumns(Map.of("game", ValueType.of(TapstateType.STRING),
+                "placed_at", ValueType.of(TapstateType.DATETIME)), true);
+        var last = RollupCompiler.compile("last_game", RollupField.of(RollupFunction.LAST,
+                new RollupPick("$game", List.of("$placed_at")),
+                "=has(after.placed_at) && dyn(after.placed_at) != '0000-00-00 00:00:00'", null, null), scope);
+        var zero = element(2, row("game", "ZeroDate", "placed_at", "0000-00-00 00:00:00"));
+        assertThat(RollupFold.apply(List.of(last), List.of(zero), "[103]")).containsEntry("last_game", null);
+        var old = element(1, row("game", "Old", "placed_at", Instant.EPOCH));
+        assertThat(RollupFold.apply(List.of(last), List.of(old, zero), "[103]")).containsEntry("last_game", "Old");
+        var partial = element(2, row("game", "PartialDate", "placed_at", "2026-00-02 03:04:05"));
+        assertThatThrownBy(() -> RollupFold.apply(List.of(last), List.of(old, partial), "[103]"))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(RollupError.VALUE_TYPE_MISMATCH));
+    }
+
+    private static RollupSpec roundTrip(RollupSpec spec) throws IOException, ClassNotFoundException {
+        var bytes = new ByteArrayOutputStream();
+        try (var out = new ObjectOutputStream(bytes)) {
+            out.writeObject(spec);
+        }
+        try (var in = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            return (RollupSpec) in.readObject();
+        }
     }
 
     @Test
