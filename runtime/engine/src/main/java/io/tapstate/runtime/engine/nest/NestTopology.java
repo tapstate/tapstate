@@ -1,14 +1,19 @@
 package io.tapstate.runtime.engine.nest;
 
+import io.tapstate.core.common.NestErrorDefinitions;
+import io.tapstate.core.common.ProductErrorDefinition;
+import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
-import io.tapstate.core.model.Embed;
+import io.tapstate.core.dsl.NestJoinSplit;
+import io.tapstate.core.dsl.NestTableMeta;
+import io.tapstate.core.dsl.NestTopologyRules;
 import io.tapstate.core.dsl.RollupCompiler;
 import io.tapstate.core.dsl.aggregate.RollupError;
 import io.tapstate.core.dsl.aggregate.RollupScope;
 import io.tapstate.core.dsl.aggregate.RollupSpec;
-import io.tapstate.core.model.EmbedAs;
-import io.tapstate.core.model.RollupField;
+import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.NestRoot;
+import io.tapstate.core.model.RollupField;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.WriteMode;
 
@@ -20,7 +25,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.function.Function;
 
 /**
@@ -89,62 +93,40 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
             return new NestTopology(List.of(), List.of(), List.of(), List.of(), true);
         }
 
-        // The root is a level like any other: what identifies one of its rows is asked of the same four
-        // places, so a root over a table that declares a key need not repeat it. What differs is the
-        // ending. A root nothing identifies is the author's own missing declaration and says so; the
-        // refusal an embed gets names an array key and a path, neither of which a root has - it would
-        // arrive carrying the internal name of the root's own namespace in the slot meant for a path.
-        List<String> rootKey = keyOrNone(root.from(), root.key(), ROOT_NAMESPACE, tables);
-        if (rootKey == null) {
-            throw new TapstateException(NestError.ROOT_KEY_REQUIRED,
-                    Map.of("rootAlias", root.from()), null);
-        }
+        NestTopologyRules.Analysis analysis = NestTopologyRules.analyze(
+                nest, alias -> toTableMeta(tables.apply(alias)), true, NestTopology::errorCode);
+
         List<Node> top = new ArrayList<>();
         for (Embed embed : declared) {
-            top.add(node(embed, List.of(), root.from(), rootKey));
+            top.add(node(embed, List.of(), root.from(), analysis.nodes()));
         }
         List<Node> all = flatten(top);
 
-        checkPaths(top);
-        for (Node node : all) {
-            checkPaths(node.children());
-        }
-        // Which way each embed points, before anything asks: the readers below all branch on it, and an
-        // embed the level points at is not one of the things naming that level's identity.
-        for (Node node : all) {
-            node.referenced(referenced(node, tables));
-        }
-        checkFlatFieldConflicts(root.from(), List.of(), top, tables);
-        checkRollupFieldConflicts(root.from(), List.of(), top, tables);
         compileRollups(all, tables);
-        List<String> rootIdentity = identityOf(ROOT_NAMESPACE, rootKey, claimants(top));
-        for (Node node : all) {
-            if (!node.children().isEmpty()) {
-                List<Node> claiming = claimants(node.children());
-                // A level every child points at is identified by what those children agree on. A level
-                // none of them points at is identified by what identifies one of its own rows: it is
-                // still a level, it just has nobody naming it from below.
-                //
-                // What identifies a row, and never what the author wrote to tell its elements apart inside
-                // one document. The two are different keys and the difference only shows when this level
-                // points at something: what is recorded about who points where is written against this
-                // identity, and a number that restarts at one in every parent is the same value in every
-                // document - so the record of two elements in two documents is one entry, and an edit to
-                // the row they both name reaches whichever of them wrote that entry last. Every document
-                // is right until the moment such a row is edited, and then one of them silently is not.
-                node.identity(claiming.isEmpty()
-                        ? rowKeyOf(node, tables)
-                        : identityOf(render(node.pathId()), null, claiming));
-            }
-        }
-        for (Node node : all) {
-            node.arrayKey(resolveArrayKey(node, tables));
-        }
-        checkReferencedLevelsAreLeaves(all, tables);
-        checkAppendMode(root, all);
         checkVertexCount(all, resolverVertexLimit);
 
-        return assemble(pipelineId, nodeId, root, rootIdentity, top, all, tables);
+        return assemble(pipelineId, nodeId, root, analysis.rootIdentity(), top, all, tables);
+    }
+
+    private static NestTableMeta toTableMeta(NestTable table) {
+        return table == null ? null
+                : new NestTableMeta(table.name(), table.primaryKey(), table.uniqueIndexes(),
+                        new LinkedHashSet<>(table.fields()));
+    }
+
+    private static TapstateErrorCode errorCode(ProductErrorDefinition definition) {
+        if (definition == NestErrorDefinitions.ROLLUP_ON_REFERENCE_EMBED) {
+            return RollupError.ON_REFERENCE_EMBED;
+        }
+        if (definition == NestErrorDefinitions.ROLLUP_FIELD_CONFLICT) {
+            return RollupError.FIELD_CONFLICT;
+        }
+        for (NestError error : NestError.values()) {
+            if (error.code().equals(definition.code())) {
+                return error;
+            }
+        }
+        throw new IllegalStateException("unmapped nest error definition: " + definition.code());
     }
 
     /**
@@ -281,7 +263,8 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
                 // alternative has to wake exactly the documents naming it under that one, and a document
                 // whose first choice turns up later has to be told even though it rendered its second.
                 NestVertex pointing = vertexAt(vertices, node.parentPathId());
-                List<Map<String, String>> alternatives = node.embed().alternatives();
+                List<Map<String, String>> alternatives = node.embed().hasAlternatives()
+                        ? node.embed().alternatives() : List.of(node.split().keyPairs());
                 List<String> rowIdentity = node.embed().hasAlternatives() ? rowIdentityOrNone(node, tables) : List.of();
                 for (int i = 0; i < alternatives.size(); i++) {
                     List<String> pathId = alternativePathId(node.pathId(), i);
@@ -364,52 +347,25 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
     }
 
     /**
-     * Refuses a level the document points at that carries embeds of its own. Such a row belongs to no one
-     * document - the same row sits under however many point at it - so there is no document its children
-     * could be gathered under, and nothing says which of them a change beneath it should reach.
-     *
-     * <p>Refused rather than left to compile. The two directions are written identically, so this is an
-     * ordinary thing to write by accident; and left alone it builds a level whose rows are filed where the
-     * pointed-at rows themselves are kept, one namespace holding two unrelated kinds of state, while every
-     * document still goes out looking complete.
-     */
-    private static void checkReferencedLevelsAreLeaves(List<Node> all, Function<String, NestTable> tables) {
-        for (Node node : all) {
-            if (!node.referenced() || node.children().isEmpty()) {
-                continue;
-            }
-            List<String> beneath = new ArrayList<>();
-            for (Node child : node.children()) {
-                beneath.add(render(child.pathId()));
-            }
-            NestTable table = tables.apply(node.embed().from());
-            throw new TapstateException(NestError.REFERENCED_LEVEL_CARRIES_EMBEDS,
-                    Map.of("embedPath", render(node.pathId()),
-                            "table", table == null ? node.embed().from() : table.name(),
-                            "children", String.join(", ", beneath)), null);
-        }
-    }
-
-    /**
-     * The columns identifying the row an embed points at, in the order its {@code on} map wrote them. Both
-     * sides of the reference build their key by walking that same order - the row being pointed at off
+     * The columns identifying the row an embed points at, in the order its lookup key pairs wrote them.
+     * Both sides of the reference build their key by walking that same order - the row being pointed at off
      * these columns, the level pointing at it off the ones they are mapped to - so neither side has to know
      * anything about the other's table for the two keys to match.
      */
-    private static List<String> referenceIdentity(Map<String, String> on) {
-        return List.copyOf(on.keySet());
+    private static List<String> referenceIdentity(Map<String, String> keyPairs) {
+        return List.copyOf(keyPairs.keySet());
     }
 
     /** The columns on the pointing level that hold the reference, in that same order. */
-    private static List<String> referenceFields(Map<String, String> on) {
-        return List.copyOf(on.values());
+    private static List<String> referenceFields(Map<String, String> keyPairs) {
+        return List.copyOf(keyPairs.values());
     }
 
     private static NestVertex vertexOf(String pipelineId, String nodeId, Node node, List<String> parentIdentity,
             Function<String, NestTable> tables) {
         return new NestVertex(node.pathId(), vertexName(nodeId, node.pathId()),
                 mapName(pipelineId, nodeId, node.pathId()), node.identity(),
-                joinFields(node.embed(), parentIdentity),
+                joinFields(node, parentIdentity),
                 edgesOf(node.embed().from(), node.pathId(), node.arrayKey(), node.identity(), node.children(),
                         Boolean.TRUE.equals(node.embed().trackKeyChanges()), tables));
     }
@@ -437,7 +393,7 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
             boolean tracked = Boolean.TRUE.equals(child.embed().trackKeyChanges());
             edges.add(child.children().isEmpty()
                     ? new NestInbound(edges.size(), child.embed().from(), child.pathId(),
-                            joinFields(child.embed(), identity), child.arrayKey(), tracked,
+                            joinFields(child, identity), child.arrayKey(), tracked,
                             tableBehind(child.embed().from(), tracked, tables))
                     : new NestInbound(edges.size(), null, child.pathId(), List.of(), List.of()));
         }
@@ -485,13 +441,14 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
     }
 
     /**
-     * The child-side fields carrying this embed's join key, ordered to match the fields its parent is
-     * partitioned by, so a composite key reads off positionally on every edge alike.
+     * The child-side fields carrying this embed's routing join key, ordered to match the fields its
+     * parent is partitioned by, so a composite key reads off positionally on every edge alike.
      */
-    private static List<String> joinFields(Embed embed, List<String> identity) {
-        List<String> fields = new ArrayList<>();
+    private static List<String> joinFields(Node node, List<String> identity) {
+        Map<String, String> keyPairs = node.split().keyPairs();
+        List<String> fields = new ArrayList<>(identity.size());
         for (String parentField : identity) {
-            for (Map.Entry<String, String> pair : embed.on().entrySet()) {
+            for (Map.Entry<String, String> pair : keyPairs.entrySet()) {
                 if (pair.getValue().equals(parentField)) {
                     fields.add(pair.getKey());
                     break;
@@ -501,267 +458,7 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
         return fields;
     }
 
-    /**
-     * The field every child of one parent points at, which is that parent's identity. At the root the key
-     * the root declares joins the comparison, because the assembler is partitioned by it and an embed
-     * pointing anywhere else names a column the assembler has no way to look up.
-     */
-    private static List<String> identityOf(String owner, List<String> rootKey, List<Node> children) {
-        List<List<String>> claims = new ArrayList<>();
-        if (rootKey != null) {
-            claims.add(rootKey);
-        }
-        for (Node child : children) {
-            claims.add(List.copyOf(new LinkedHashSet<>(child.embed().on().values())));
-        }
-        List<String> chosen = claims.get(0);
-        Set<String> expected = new LinkedHashSet<>(chosen);
-        Set<String> named = new TreeSet<>();
-        boolean agreed = true;
-        for (List<String> claim : claims) {
-            named.addAll(claim);
-            agreed &= new LinkedHashSet<>(claim).equals(expected);
-        }
-        if (!agreed) {
-            throw new TapstateException(NestError.SIBLING_EMBEDS_TARGET_DIFFERENT_PARENT_KEYS,
-                    Map.of("embedPath", owner, "fields", String.join(", ", named)), null);
-        }
-        return chosen;
-    }
-
-    /**
-     * The children that say something about the identity of the level they hang under. A child the level
-     * points at says nothing about it: the column is a reference the level's rows carry, and reading it as
-     * the level's identity would regroup those rows by whatever they happen to refer to.
-     */
-    private static List<Node> claimants(List<Node> children) {
-        List<Node> claiming = new ArrayList<>();
-        for (Node child : children) {
-            if (!child.referenced()) {
-                claiming.add(child);
-            }
-        }
-        return claiming;
-    }
-
-    /**
-     * Which side of an embed's join carries the other's identity, read off the keys rather than declared.
-     *
-     * <p>The two directions are written identically - a pair of column names either way - so the question
-     * cannot be answered from the pair alone. It can be answered from what identifies a row: the side that
-     * names its own table's key is the side being pointed at, because a column that identifies a row names
-     * one row, and a column that does not names however many share it.
-     *
-     * <p>Both sides being keys is a one-to-one join read either way. It renders the same document both
-     * times, so the existing direction is taken and nothing about such a tree changes. Neither side being
-     * a key is the case with no answer at all, and it is refused: the tree would otherwise assemble
-     * documents grouped on a column many rows share, with every count where it should be and the contents
-     * wrong.
-     */
-    private static boolean referenced(Node node, Function<String, NestTable> tables) {
-        if (node.embed().hasAlternatives()) {
-            checkAlternativesPointAtTheChild(node, tables);
-            return true;
-        }
-        Set<String> childSide = new LinkedHashSet<>(node.embed().on().keySet());
-        Set<String> parentSide = new LinkedHashSet<>(node.embed().on().values());
-        List<String> parentKey =
-                keyOrNone(node.parentAlias(), node.parentKey(), render(node.parentPathId()), tables);
-        if (parentKey == null) {
-            // Nothing identifies the level above, so neither side of this join can be read as pointing at
-            // it and there is no direction to infer. The tree keeps the one it has always had rather than
-            // being refused for want of an answer it never needed - which is where every level a source
-            // discovered nothing about lands, an embed under a level fed by an earlier step among them.
-            return false;
-        }
-        // The parent side alone settles the existing direction, so the embed's own key is not asked for
-        // unless it has to be. Asking anyway would refuse a tree that is already answered - over a stream
-        // nothing discovered, say - for want of something the answer does not depend on.
-        if (parentSide.equals(new LinkedHashSet<>(parentKey))) {
-            return false;
-        }
-        if (childSide.equals(new LinkedHashSet<>(rowKeyOf(node, tables)))) {
-            return true;
-        }
-        throw new TapstateException(NestError.EMBED_TARGET_NOT_PARENT_KEY,
-                Map.of("embedPath", render(node.pathId()),
-                        "fields", String.join(", ", parentSide),
-                        "parentKey", String.join(", ", parentKey)), null);
-    }
-
-    /**
-     * Refuses an embed with alternatives where one of them matches on what identifies the parent. Such an
-     * alternative gathers child rows under the parent rather than pointing at one shared row, and an ordered
-     * choice "this match, or else that one" has no meaning where a match is a whole set of rows. Where
-     * nothing identifies the parent there is nothing to compare against, and every alternative is read as
-     * pointing at the child.
-     */
-    private static void checkAlternativesPointAtTheChild(Node node, Function<String, NestTable> tables) {
-        List<String> parentKey =
-                keyOrNone(node.parentAlias(), node.parentKey(), render(node.parentPathId()), tables);
-        if (parentKey == null) {
-            return;
-        }
-        for (Map<String, String> alternative : node.embed().alternatives()) {
-            if (new LinkedHashSet<>(alternative.values()).equals(new LinkedHashSet<>(parentKey))) {
-                throw new TapstateException(NestError.OR_ON_NOT_A_REFERENCE,
-                        Map.of("embedPath", render(node.pathId()),
-                                "fields", String.join(", ", alternative.values()),
-                                "parentKey", String.join(", ", parentKey)), null);
-            }
-        }
-    }
-
-    /**
-     * Refuses two embeds under one parent that claim the same place in the document, or one that claims a
-     * place inside the other's. Either way one would silently overwrite the other, and either way their
-     * paths from the root would render the same - which is also what keeps a rendered path unique.
-     */
-    private static void checkPaths(List<Node> children) {
-        Map<String, Node> stateSegments = new LinkedHashMap<>();
-        for (Node child : children) {
-            Node sameState = stateSegments.putIfAbsent(child.embed().treeSegment(), child);
-            if (sameState != null) {
-                if (sameState.embed().as() == EmbedAs.FLAT && child.embed().as() == EmbedAs.FLAT
-                        && sameState.embed().from().equals(child.embed().from())) {
-                    throw new TapstateException(NestError.FLAT_EMBED_ALIAS_CONFLICT,
-                            Map.of("parentPath", render(child.parentPathId()),
-                                    "alias", child.embed().from()), null);
-                }
-                throw new TapstateException(NestError.EMBED_PATH_CONFLICT,
-                        Map.of("path", child.embed().treeSegment(),
-                                "embedPathA", render(sameState.pathId()),
-                                "embedPathB", render(child.pathId())), null);
-            }
-        }
-        for (int i = 0; i < children.size(); i++) {
-            for (int j = i + 1; j < children.size(); j++) {
-                if (children.get(i).embed().path() == null || children.get(j).embed().path() == null) {
-                    continue;
-                }
-                List<String> a = segments(children.get(i).embed().path());
-                List<String> b = segments(children.get(j).embed().path());
-                int common = Math.min(a.size(), b.size());
-                if (a.subList(0, common).equals(b.subList(0, common))) {
-                    throw new TapstateException(NestError.EMBED_PATH_CONFLICT,
-                            Map.of("path", String.join(PATH_SEPARATOR, a.size() <= b.size() ? a : b),
-                                    "embedPathA", render(children.get(i).pathId()),
-                                    "embedPathB", render(children.get(j).pathId())), null);
-                }
-            }
-        }
-    }
-
-    /**
-     * Refuses every flat field collision the discovered models can already prove. A missing model is
-     * deliberately not an empty model: its field set contributes no preflight finding, and the renderer
-     * performs the same check against the actual row when it arrives.
-     */
-    private static void checkFlatFieldConflicts(String parentAlias, List<String> parentPathId,
-            List<Node> children, Function<String, NestTable> tables) {
-        Map<String, String> occupied = new LinkedHashMap<>();
-        NestTable parent = tables.apply(parentAlias);
-        if (parent != null) {
-            for (String field : new TreeSet<>(parent.fields())) {
-                occupied.putIfAbsent(field, render(parentPathId) + " row");
-            }
-        }
-        for (Node child : children) {
-            if (child.embed().path() != null) {
-                occupied.putIfAbsent(child.embed().path(), render(child.pathId()));
-            }
-        }
-        for (Node child : children) {
-            if (child.embed().as() != EmbedAs.FLAT) {
-                continue;
-            }
-            Map<String, String> contributed = knownFlatOutput(child, tables);
-            Map<String, String> conflicts = conflicts(contributed.keySet(), occupied);
-            if (!conflicts.isEmpty()) {
-                throw flatFieldConflict(child, conflicts);
-            }
-            contributed.keySet().forEach(field -> occupied.put(field, render(child.pathId())));
-        }
-        for (Node child : children) {
-            checkFlatFieldConflicts(child.embed().from(), child.pathId(), child.children(), tables);
-        }
-    }
-
-    /** Known output fields of one flat row, including the paths and flat fields nested inside it. */
-    private static Map<String, String> knownFlatOutput(Node node, Function<String, NestTable> tables) {
-        Map<String, String> output = new LinkedHashMap<>();
-        NestTable table = tables.apply(node.embed().from());
-        if (table != null) {
-            for (String field : new TreeSet<>(table.fields())) {
-                output.putIfAbsent(field, render(node.pathId()) + " row");
-            }
-        }
-        for (Node child : node.children()) {
-            Map<String, String> contributed = child.embed().as() == EmbedAs.FLAT
-                    ? knownFlatOutput(child, tables)
-                    : renderedOutput(child);
-            Map<String, String> collisions = conflicts(contributed.keySet(), output);
-            if (!collisions.isEmpty()) {
-                throw flatFieldConflict(child.embed().as() == EmbedAs.FLAT ? child : node, collisions);
-            }
-            contributed.forEach(output::put);
-        }
-        return output;
-    }
-
-    /** The fields a non-flat embed writes on its parent: its path, if it renders one, and its rollup fields. */
-    private static Map<String, String> renderedOutput(Node child) {
-        Map<String, String> output = new LinkedHashMap<>();
-        if (child.embed().path() != null) {
-            output.put(child.embed().path(), render(child.pathId()));
-        }
-        for (String field : child.embed().rollupFields().keySet()) {
-            output.put(field, render(child.pathId()) + " rollup field");
-        }
-        return output;
-    }
-
     // ---- rollup fields ----------------------------------------------------------------------------
-
-    /**
-     * Refuses a rollup field whose name is already taken where it lands: by a column of the parent row, an
-     * embed's path, a flat field, or another rollup field, from this embed or a sibling. The existing pass
-     * for flat fields, widened to the one namespace every field of a level shares. A model that was not
-     * discovered contributes nothing here, and the render checks the actual row the same way.
-     */
-    private static void checkRollupFieldConflicts(String parentAlias, List<String> parentPathId,
-            List<Node> children, Function<String, NestTable> tables) {
-        String level = parentPathId.isEmpty() ? ROOT_NAMESPACE : render(parentPathId);
-        Map<String, String> occupied = new LinkedHashMap<>();
-        NestTable parent = tables.apply(parentAlias);
-        if (parent != null) {
-            for (String field : new TreeSet<>(parent.fields())) {
-                occupied.putIfAbsent(field, level + " row");
-            }
-        }
-        for (Node child : children) {
-            if (child.embed().path() != null) {
-                occupied.putIfAbsent(child.embed().path(), render(child.pathId()));
-            } else if (child.embed().as() == EmbedAs.FLAT) {
-                knownFlatOutput(child, tables).keySet()
-                        .forEach(field -> occupied.putIfAbsent(field, render(child.pathId())));
-            }
-        }
-        for (Node child : children) {
-            for (String field : child.embed().rollupFields().keySet()) {
-                for (Map.Entry<String, String> taken : occupied.entrySet()) {
-                    if (pathsOverlap(field, taken.getKey())) {
-                        throw new TapstateException(RollupError.FIELD_CONFLICT,
-                                Map.of("field", field, "level", level, "other", taken.getValue()), null);
-                    }
-                }
-                occupied.put(field, render(child.pathId()) + " rollup field");
-            }
-        }
-        for (Node child : children) {
-            checkRollupFieldConflicts(child.embed().from(), child.pathId(), child.children(), tables);
-        }
-    }
 
     /**
      * Checks and types every rollup field of the tree, deepest first, so a level's scope already carries the
@@ -797,133 +494,9 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
         return element.build();
     }
 
-    /** Every candidate field that overlaps an occupied field, mapped to the existing owner. */
-    private static Map<String, String> conflicts(Set<String> candidates, Map<String, String> occupied) {
-        Map<String, String> found = new LinkedHashMap<>();
-        for (String candidate : new TreeSet<>(candidates)) {
-            for (String existing : new TreeSet<>(occupied.keySet())) {
-                if (pathsOverlap(candidate, existing)) {
-                    found.put(candidate, occupied.get(existing));
-                    break;
-                }
-            }
-        }
-        return found;
-    }
-
-    private static TapstateException flatFieldConflict(Node flat, Map<String, String> conflicts) {
-        return new TapstateException(NestError.FLAT_FIELD_CONFLICT,
-                Map.of("embedPath", render(flat.pathId()),
-                        "fields", String.join(", ", conflicts.keySet()),
-                        "occupiedBy", String.join(", ", new TreeSet<>(conflicts.values()))), null);
-    }
-
     /** Whether two dotted field paths claim the same place or one lies beneath the other. */
     static boolean pathsOverlap(String left, String right) {
-        List<String> a = segments(left);
-        List<String> b = segments(right);
-        int common = Math.min(a.size(), b.size());
-        return a.subList(0, common).equals(b.subList(0, common));
-    }
-
-    /**
-     * What tells one element of this embed apart from the others in the same array. It is allowed to be
-     * unique only within that array - an order's line numbers are the everyday case - so it is asked for
-     * separately from the row identity, and falls back to it when the author wrote nothing.
-     */
-    private static List<String> resolveArrayKey(Node node, Function<String, NestTable> tables) {
-        List<String> declared = node.embed().arrayKey();
-        if (declared != null && !declared.isEmpty()) {
-            return declared;
-        }
-        return rowKeyOf(node, tables);
-    }
-
-    /** What identifies one row of this embed's stream, wherever else that row may also appear. */
-    private static List<String> rowKeyOf(Node node, Function<String, NestTable> tables) {
-        return keyOf(node.embed().from(), node.embed().key(), render(node.pathId()), tables);
-    }
-
-    /**
-     * What identifies one row of a level, asked of four places in order: the key the level declares, the
-     * table's primary key, its one unique index, and then nothing - which refuses the tree rather than
-     * carrying an unknown identity into the assembly.
-     *
-     * <p>A declared key is taken as written and the schema is never consulted to second-guess it. A
-     * business identity and a physical primary key are allowed to differ, and only the author knows
-     * whether they do here; a check would have to call one of them wrong without being able to tell.
-     *
-     * <p>Two unique indexes are refused rather than resolved. Both identify a row equally well, so any
-     * rule for choosing settles the identity of a whole level on which index the source reported first -
-     * silently, and differently on a catalog that changes. The refusal names both and the level, because
-     * the rung that settles it is the first one and it is one line to write.
-     */
-    private static List<String> keyOf(String alias, List<String> declared, String owner,
-            Function<String, NestTable> tables) {
-        List<String> key = keyOrNone(alias, declared, owner, tables);
-        if (key == null) {
-            throw new TapstateException(NestError.ARRAY_KEY_UNRESOLVABLE,
-                    Map.of("embedPath", owner, "table", tables.apply(alias).name()), null);
-        }
-        return key;
-    }
-
-    /**
-     * The same four places, with the fourth answered rather than refused: null where nothing identifies a
-     * row here. Two callers want the two different endings. Carrying an unknown identity into the assembly
-     * is not something a level may do, so asking for one is a refusal; asking which way a join points is a
-     * question that simply has no answer without a key, and the tree that raised it was never relying on
-     * one - refusing there would turn every level a source discovered nothing about into a broken artifact.
-     *
-     * <p>An ambiguous key stays a refusal on both paths. Absence is a question with no answer; two answers
-     * is a choice, and nothing here is entitled to make it on the author's behalf.
-     */
-    private static List<String> keyOrNone(String alias, List<String> declared, String owner,
-            Function<String, NestTable> tables) {
-        if (declared != null && !declared.isEmpty()) {
-            return declared;
-        }
-        NestTable table = tables.apply(alias);
-        if (table == null) {
-            throw new IllegalStateException("nest alias '" + alias + "' resolves to no table");
-        }
-        if (!table.primaryKey().isEmpty()) {
-            return table.primaryKey();
-        }
-        List<List<String>> unique = table.uniqueIndexes();
-        if (unique.size() == 1) {
-            return unique.get(0);
-        }
-        if (unique.size() > 1) {
-            List<String> candidates = new ArrayList<>(unique.size());
-            for (List<String> index : unique) {
-                candidates.add("(" + String.join(", ", index) + ")");
-            }
-            throw new TapstateException(NestError.KEY_AMBIGUOUS,
-                    Map.of("embedPath", owner, "table", table.name(),
-                            "candidates", String.join(", ", candidates)), null);
-        }
-        return null;
-    }
-
-    /**
-     * Refuses an append-only root under a tree that tracks structural key changes. Moving a subtree has to
-     * hold emissions back until it lands, and holding them back is the one thing append-only forbids.
-     */
-    private static void checkAppendMode(NestRoot root, List<Node> all) {
-        if (!WriteMode.APPEND.yaml().equals(root.mode())) {
-            return;
-        }
-        for (Node node : all) {
-            if (Boolean.TRUE.equals(node.embed().trackKeyChanges())) {
-                throw new TapstateException(NestError.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING,
-                        Map.of("rootAlias", root.from(), "embedPath", render(node.pathId())), null);
-            }
-        }
-        if (Boolean.TRUE.equals(root.trackKeyChanges())) {
-            throw new TapstateException(NestError.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING,
-                    Map.of("rootAlias", root.from(), "embedPath", ROOT_NAMESPACE), null);
-        }
+        return NestTopologyRules.pathsOverlap(left, right);
     }
 
     /**
@@ -956,14 +529,20 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
         List<EmbedSlot> slots = new ArrayList<>();
         for (Node node : nodes) {
             Embed embed = node.embed();
-            slots.add(node.referenced()
-                    ? new EmbedSlot(embed.treeSegment(), embed.path(), render(node.pathId()), embed.as(),
-                            referenceFields(embed.on()),
-                            mapName(pipelineId, nodeId, node.pathId()),
-                            slotsOf(pipelineId, nodeId, node.children()), node.rollups(),
-                            alternativeReferences(pipelineId, nodeId, node))
-                    : new EmbedSlot(embed.treeSegment(), embed.path(), render(node.pathId()), embed.as(),
-                            null, null, slotsOf(pipelineId, nodeId, node.children()), node.rollups(), List.of()));
+            List<NestJoinSplit.MatchPredicate> predicates = node.split().extraPredicates();
+            if (node.referenced()) {
+                Map<String, String> primaryReference = embed.hasAlternatives()
+                        ? embed.on() : node.split().keyPairs();
+                slots.add(new EmbedSlot(embed.treeSegment(), embed.path(), render(node.pathId()), embed.as(),
+                        referenceFields(primaryReference),
+                        mapName(pipelineId, nodeId, node.pathId()),
+                        slotsOf(pipelineId, nodeId, node.children()), node.rollups(),
+                        alternativeReferences(pipelineId, nodeId, node), predicates));
+            } else {
+                slots.add(new EmbedSlot(embed.treeSegment(), embed.path(), render(node.pathId()), embed.as(),
+                        null, null, slotsOf(pipelineId, nodeId, node.children()), node.rollups(),
+                        List.of(), predicates));
+            }
         }
         return slots;
     }
@@ -1005,24 +584,23 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
         return pathId.isEmpty() ? ROOT_NAMESPACE : String.join(PATH_SEPARATOR, pathId);
     }
 
-    private static List<String> segments(String path) {
-        return List.of(path.split("\\" + PATH_SEPARATOR, -1));
-    }
-
     private static List<Embed> childrenOf(List<Embed> embeds) {
         return embeds == null ? List.of() : embeds;
     }
 
     private static Node node(Embed embed, List<String> parentPathId, String parentAlias,
-            List<String> parentKey) {
+            Map<List<String>, NestTopologyRules.AnalyzedNode> analyzed) {
         List<String> pathId = new ArrayList<>(parentPathId);
         pathId.add(embed.treeSegment());
+        List<String> immutablePath = List.copyOf(pathId);
         List<Node> children = new ArrayList<>();
         for (Embed child : childrenOf(embed.embed())) {
-            children.add(node(child, pathId, embed.from(), embed.key()));
+            children.add(node(child, immutablePath, embed.from(), analyzed));
         }
-        return new Node(embed, List.copyOf(pathId), parentPathId, parentAlias, parentKey,
-                List.copyOf(children));
+        NestTopologyRules.AnalyzedNode settled = Objects.requireNonNull(
+                analyzed.get(immutablePath), "missing analyzed nest node for " + immutablePath);
+        return new Node(embed, immutablePath, parentPathId, parentAlias,
+                List.copyOf(children), settled);
     }
 
     /** Every node of the tree, deepest first, so a vertex is built after everything that cascades into it. */
@@ -1041,32 +619,29 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
         private final Embed embed;
         private final List<String> pathId;
         private final List<String> parentPathId;
-        // The level this embed hangs under, named the way the compiler can ask about its key: the root is
-        // an alias and a declared key just as an enclosing embed is, so the deep case needs no second path.
         private final String parentAlias;
-        private final List<String> parentKey;
         private final List<Node> children;
-        private List<String> identity = List.of();
-        private List<String> arrayKey;
-        private boolean referenced;
+        private final List<String> identity;
+        private final List<String> arrayKey;
+        private final boolean referenced;
+        private final NestJoinSplit.SplitResult split;
         private List<RollupSpec> rollups = List.of();
 
         private Node(Embed embed, List<String> pathId, List<String> parentPathId, String parentAlias,
-                List<String> parentKey, List<Node> children) {
+                List<Node> children, NestTopologyRules.AnalyzedNode analyzed) {
             this.embed = embed;
             this.pathId = pathId;
             this.parentPathId = parentPathId;
             this.parentAlias = parentAlias;
-            this.parentKey = parentKey;
             this.children = children;
+            this.identity = analyzed.identity();
+            this.arrayKey = analyzed.arrayKey();
+            this.referenced = analyzed.referenced();
+            this.split = analyzed.split();
         }
 
         private String parentAlias() {
             return parentAlias;
-        }
-
-        private List<String> parentKey() {
-            return parentKey;
         }
 
         /** The rollup fields this embed writes on its parent, checked and typed; empty until compiled. */
@@ -1083,8 +658,8 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
             return referenced;
         }
 
-        private void referenced(boolean settled) {
-            this.referenced = settled;
+        private NestJoinSplit.SplitResult split() {
+            return split;
         }
 
         private Embed embed() {
@@ -1107,16 +682,8 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
             return identity;
         }
 
-        private void identity(List<String> settled) {
-            this.identity = settled;
-        }
-
         private List<String> arrayKey() {
             return arrayKey;
-        }
-
-        private void arrayKey(List<String> settled) {
-            this.arrayKey = settled;
         }
     }
 }

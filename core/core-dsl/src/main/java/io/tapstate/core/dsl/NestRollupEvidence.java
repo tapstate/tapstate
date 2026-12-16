@@ -15,7 +15,6 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /** Types visible to a Nest rollup over the captured inputs of one derivation. */
 final class NestRollupEvidence {
@@ -73,17 +72,26 @@ final class NestRollupEvidence {
     private Direction direction(Embed parent, Embed child) {
         if (child.as() == EmbedAs.FLAT || child.as() == EmbedAs.ROLLUP) return Direction.GATHERED;
         if (child.hasAlternatives()) return Direction.REFERENCE;
-        var parentKey = parent.key();
-        if (parentKey == null || parentKey.isEmpty()) {
-            var input = inputs.get(parent.from());
-            if (input == null) return Direction.UNKNOWN;
-            var available = input.identities().stream().filter(candidate -> candidate.unavailable() == null).toList();
-            var key = available.stream().filter(candidate -> candidate.sourceIdentity().kind() == NodeModelEvidence.Kind.PRIMARY_KEY)
-                    .findFirst().orElse(available.size() == 1 ? available.getFirst() : null);
-            if (key == null || key.outputNames().stream().anyMatch(names -> names.size() != 1)) return Direction.UNKNOWN;
-            parentKey = key.outputNames().stream().map(List::getFirst).toList();
+        var parentKey = resolveKey(parent);
+        if (parentKey == null) return Direction.UNKNOWN;
+        var childKey = resolveKey(child);
+        return NestJoinSplit.split(child.on(), parentKey, childKey)
+                .map(split -> split.isReference() ? Direction.REFERENCE : Direction.GATHERED)
+                .orElse(Direction.REFERENCE);
+    }
+
+    private List<String> resolveKey(Embed embed) {
+        var declared = embed.key();
+        if (declared != null && !declared.isEmpty()) {
+            return declared;
         }
-        return Set.copyOf(parentKey).equals(Set.copyOf(child.on().values())) ? Direction.GATHERED : Direction.REFERENCE;
+        var input = inputs.get(embed.from());
+        if (input == null) return null;
+        var available = input.identities().stream().filter(candidate -> candidate.unavailable() == null).toList();
+        var key = available.stream().filter(candidate -> candidate.sourceIdentity().kind() == NodeModelEvidence.Kind.PRIMARY_KEY)
+                .findFirst().orElse(available.size() == 1 ? available.getFirst() : null);
+        if (key == null || key.outputNames().stream().anyMatch(names -> names.size() != 1)) return null;
+        return key.outputNames().stream().map(List::getFirst).toList();
     }
 
     private static NodeModelEvidence.Nullability nullability(RollupSpec spec) {
