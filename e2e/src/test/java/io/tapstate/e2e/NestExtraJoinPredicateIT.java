@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -42,7 +43,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 class NestExtraJoinPredicateIT {
 
     private static final Duration TIMEOUT = Duration.ofSeconds(120);
-    private static final Duration POLL = Duration.ofMillis(250);
     private static final String SOURCE_ID = "src_hpi";
     private static final String TARGET_ID = "tgt_mongo";
     private static final String PIPELINE_BASE = "nest_extra_predicate";
@@ -120,23 +120,20 @@ class NestExtraJoinPredicateIT {
 
     private Document awaitCase(ControlPlane control, MongoEndpoints mongo, String targetUri,
             String caseNo, Predicate<Document> reached, String failureMessage) {
-        long deadline = System.nanoTime() + TIMEOUT.toNanos();
-        Document last = null;
-        while (System.nanoTime() - deadline < 0) {
+        AtomicReference<Document> last = new AtomicReference<>();
+        Await.until(failureMessage, TIMEOUT, () -> {
             for (Document doc : mongo.documents(EndpointAddress.uri(targetUri), CASE_TABLE)) {
                 if (caseNo.equals(String.valueOf(doc.get("case_no")))) {
-                    last = doc;
+                    last.set(doc);
                 }
             }
-            if (last != null && reached.test(last)) {
-                return last;
-            }
-            sleep();
-        }
-        throw new AssertionError(failureMessage + ": case " + caseNo + " is " + last
+            Document current = last.get();
+            return current != null && reached.test(current);
+        }, () -> "case " + caseNo + " is " + last.get()
                 + System.lineSeparator() + "  pipeline state: " + control.state(pipelineId)
                 + ", error count: " + control.errorCount(pipelineId)
                 + System.lineSeparator() + "  logs: " + control.logs(pipelineId));
+        return last.get();
     }
 
     private static List<String> dischargeSpecialties(Document doc) {
@@ -281,14 +278,5 @@ class NestExtraJoinPredicateIT {
                       write_mode: upsert
                 """
                 .formatted(id, SOURCE_ID, CASE_TABLE, DISCHARGE_TABLE, PATIENT_TABLE, TARGET_ID);
-    }
-
-    private static void sleep() {
-        try {
-            Thread.sleep(POLL.toMillis());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new AssertionError("interrupted while polling target", e);
-        }
     }
 }
