@@ -696,8 +696,20 @@ class PreparedSrsSnapshotIT {
                     System::nanoTime, () -> true)) {
                 hz.getUserContext().put(ExecutionAuthorization.USER_CONTEXT_KEY, authorization);
                 hz.getUserContext().put(SrsStoreViews.USER_CONTEXT_KEY, f.domain);
+                var afterBlockedLookup = new AtomicReference<Runnable>();
+                var actualRows = f.domain.srsReplicaLookup(cache, () -> {});
+                var lookup = org.mockito.Mockito.mock(io.tapstate.spi.store.SrsReplicaLookup.Bounded.class,
+                        org.mockito.AdditionalAnswers.delegatesTo(actualRows));
+                org.mockito.Mockito.doAnswer(invocation -> {
+                    var result = actualRows.matching(id, ready.generation(), 1, 100, List.of("_id"),
+                            List.of(Map.of("_id", 42)));
+                    if (result.isEmpty()) afterBlockedLookup.getAndSet(null).run();
+                    return result;
+                }).when(lookup).matching(org.mockito.ArgumentMatchers.eq(id), org.mockito.ArgumentMatchers.anyLong(),
+                        org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),
+                        org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.anyList());
                 hz.getUserContext().put(ScopedNestReplicaLookups.STORES, (ScopedNestReplicaLookups.OpenStores)
-                        (scope, active) -> new ScopedNestReplicaLookups.Stores(observed, f.domain.srsReplicaLookup(scope, active)));
+                        (scope, active) -> new ScopedNestReplicaLookups.Stores(observed, lookup));
                 var reader = lookups.bindSnapshot(hz, tree.assembler());
                 var root = Envelope.read(1, "t1", Map.of("_id", 101), null).withOrder(SourceOrder.snapshotRow(1));
                 var read = new java.util.concurrent.FutureTask<>(() -> reader.read(List.of(root)).orElseThrow());
@@ -722,6 +734,18 @@ class PreparedSrsSnapshotIT {
                     assembly.applyElement(new ElementRef(List.of("items"), null, List.of(42), null),
                             batch.getFirst().row().after(), SourceOrder.snapshotRow(1), batch.getFirst().row().positions());
                     assertThat(assembly.render(tree.slots())).contains(Map.of("_id", 101, "items", List.of(updated)));
+
+                    var current = controls.load(id).orElseThrow();
+                    var nextWrite = new SrsReplicaControl.Write("apply-through-101", 101);
+                    var pendingLookup = current.beginWrite("job", nextWrite);
+                    assertThat(controls.replace(current, pendingLookup)).isTrue();
+                    var latest = Map.<String, Object>of("_id", 42, "order_id", 101, "qty", 3);
+                    afterBlockedLookup.set(() -> {
+                        assertThat(rows.replaceOne(new Document("_id", 42), new Document(latest)).getModifiedCount()).isOne();
+                        assertThat(controls.replace(pendingLookup, pendingLookup.confirmWrite("job", nextWrite))).isTrue();
+                    });
+                    assertThat(reader.selected(1, Map.of(42, Map.of("_id", 42)))).containsEntry(42, latest);
+                    assertThat(afterBlockedLookup.get()).isNull();
                 } finally {
                     read.cancel(true);
                 }

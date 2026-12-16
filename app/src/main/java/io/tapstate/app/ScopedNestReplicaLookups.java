@@ -321,6 +321,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
 
         private void readBatch(Map<Object, Map<String, Object>> batch,
                 Map<Object, Map<String, Object>> resolved) {
+            long unreadableRevision = -1;
             for (;;) {
                 active.run();
                 try {
@@ -334,9 +335,12 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                             Map.of("source", id.sourceId(), "table", id.table()), invalid);
                 }
                 var control = stores.controls().load(id).orElseThrow(() -> unavailable(null));
-                if (!sameGeneration(control) || control.pendingWrite() == null
-                        && control.canRead(generation, input.keyVersion(), input.floor())) {
-                    throw unavailable(null);
+                if (!sameGeneration(control)) throw unavailable(null);
+                if (control.pendingWrite() == null && control.canRead(generation, input.keyVersion(), input.floor())) {
+                    // A write can settle between the lookup's snapshot and this control read.
+                    if (unreadableRevision == control.revision()) throw unavailable(null);
+                    unreadableRevision = control.revision();
+                    continue;
                 }
                 pause();
             }
