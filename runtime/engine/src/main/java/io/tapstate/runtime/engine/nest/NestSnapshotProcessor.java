@@ -12,6 +12,7 @@ import io.tapstate.core.event.PayloadBytes;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.lifecycle.Stage;
 import io.tapstate.core.lifecycle.Staged;
+import io.tapstate.runtime.engine.JetLiveExecution;
 import io.tapstate.runtime.engine.StageTimer;
 import java.io.Serializable;
 import java.util.ArrayDeque;
@@ -49,7 +50,8 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
     private RootMoveAcks.Inbox receipts;
     private FutureTask<Wave> reading;
     private NestFailureRecording failures = NestFailureRecording.of(null);
-    private StageTimer timer = StageTimer.none(Stage.NEST);
+    private Processor.Context context;
+    private StageTimer timer;
     private final ArrayDeque<RootMoveAcks.Ticket> pending = new ArrayDeque<>();
     private Wave wave;
     private final ArrayDeque<Envelope> staged = new ArrayDeque<>();
@@ -73,7 +75,7 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
 
     @Override protected void init(Processor.Context context) {
         failures = NestFailureRecording.of(context);
-        timer = StageTimer.of(stage(), context, StageTimer.Publication.WORKER);
+        this.context = context;
         receipts = new RootMoveAcks.Inbox(context.hazelcastInstance());
         rows = replicas.bindSnapshot(context.hazelcastInstance(), topology.assembler());
     }
@@ -108,6 +110,14 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
     }
 
     private void submit() {
+        if (timer == null) {
+            // Acquire the handles on the Jet processor thread before starting the worker.
+            var member = context.hazelcastInstance();
+            var execution = member != null && member.getConfig().getJetConfig().isEnabled()
+                    ? JetLiveExecution.current(member, context.jobId()) : java.util.OptionalLong.empty();
+            timer = execution.isPresent() && execution.getAsLong() == context.executionId()
+                    ? StageTimer.of(stage(), context, StageTimer.Publication.WORKER) : StageTimer.none(stage());
+        }
         var batch = List.copyOf(staged);
         reading = new FutureTask<>(() -> {
             long started = timer.begin();
