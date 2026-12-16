@@ -14,7 +14,7 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Locale;
-import java.util.regex.Pattern;
+import java.util.Set;
 
 /**
  * Applies public HTTP cache policies to successful, cookieless static image reads so browsers can
@@ -34,11 +34,10 @@ final class StaticImageCacheControlFilter extends OncePerRequestFilter {
             .cachePublic()
             .immutable();
 
-    private static final Pattern FINGERPRINTED_ASSET_IMAGE = Pattern.compile(
-            "^(?!.*(?:\\.\\.|//))/assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8,}\\.(?i:svg|png|ico|jpg|jpeg|webp|gif|avif|bmp)$");
-
-    private static final Pattern UNVERSIONED_ASSET_IMAGE = Pattern.compile(
-            "^(?!.*(?:\\.\\.|//))/assets/[A-Za-z0-9_.-][A-Za-z0-9_./-]*\\.(?i:svg|png|ico|jpg|jpeg|webp|gif|avif|bmp)$");
+    private static final String ASSETS_PREFIX = "/assets/";
+    private static final int MIN_FINGERPRINT_LENGTH = 8;
+    private static final Set<String> IMAGE_EXTENSIONS = Set.of(
+            "svg", "png", "ico", "jpg", "jpeg", "webp", "gif", "avif", "bmp");
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
@@ -65,17 +64,61 @@ final class StaticImageCacheControlFilter extends OncePerRequestFilter {
             return null;
         }
         String path = request.getServletPath();
-        if (path == null || path.isEmpty()) {
+        if (path == null || path.isEmpty() || path.contains("..") || path.contains("//")) {
             return null;
         }
-        if (FINGERPRINTED_ASSET_IMAGE.matcher(path).matches()) {
-            return FINGERPRINTED_IMAGE_CACHE.getHeaderValue();
+        if (path.startsWith(ASSETS_PREFIX)) {
+            return resolveAssetImageCacheControl(path.substring(ASSETS_PREFIX.length()));
         }
-        if (UNVERSIONED_ASSET_IMAGE.matcher(path).matches()
-                || PublicStaticResource.hasPublicRootImageName(path)) {
+        if (PublicStaticResource.hasPublicRootImageName(path)) {
             return UNVERSIONED_IMAGE_CACHE.getHeaderValue();
         }
         return null;
+    }
+
+    private static String resolveAssetImageCacheControl(String relativePath) {
+        if (relativePath.isEmpty() || relativePath.charAt(0) == '/'
+                || relativePath.charAt(relativePath.length() - 1) == '/') {
+            return null;
+        }
+        int dot = relativePath.lastIndexOf('.');
+        if (dot <= 0 || dot == relativePath.length() - 1) {
+            return null;
+        }
+        if (!hasSafeAssetCharacters(relativePath)) {
+            return null;
+        }
+        String extension = relativePath.substring(dot + 1).toLowerCase(Locale.ROOT);
+        if (!IMAGE_EXTENSIONS.contains(extension)) {
+            return null;
+        }
+        if (relativePath.indexOf('/') < 0 && hasFingerprintSuffix(relativePath.substring(0, dot))) {
+            return FINGERPRINTED_IMAGE_CACHE.getHeaderValue();
+        }
+        return UNVERSIONED_IMAGE_CACHE.getHeaderValue();
+    }
+
+    private static boolean hasSafeAssetCharacters(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (!isSafeAssetChar(c)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isSafeAssetChar(char c) {
+        return (c >= 'a' && c <= 'z')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9')
+                || c == '_' || c == '.' || c == '/' || c == '-';
+    }
+
+    private static boolean hasFingerprintSuffix(String stem) {
+        int lastDot = stem.lastIndexOf('.');
+        int firstDash = stem.indexOf('-', Math.max(1, lastDot + 1));
+        return firstDash >= 1 && stem.length() - (firstDash + 1) >= MIN_FINGERPRINT_LENGTH;
     }
 
     static boolean isImageContentType(String contentType) {

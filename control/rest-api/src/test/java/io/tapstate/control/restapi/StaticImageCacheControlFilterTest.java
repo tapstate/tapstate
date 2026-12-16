@@ -31,11 +31,17 @@ class StaticImageCacheControlFilterTest {
                 .isEqualTo(fingerprinted);
         assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/angular-html-C0-Hp2B2.png")))
                 .isEqualTo(fingerprinted);
+        assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/logo-1234.svg")))
+                .isEqualTo(unversioned);
+        assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/-a1b2c3d4.svg")))
+                .isEqualTo(unversioned);
 
         assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/index.html"))).isNull();
         assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/index-DGgRnAHe.js"))).isNull();
         assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/../tapstate-mark.svg"))).isNull();
         assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets//logo-a1b2c3d4.svg"))).isNull();
+        assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/bad$name.svg"))).isNull();
+        assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/noext"))).isNull();
         assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/api/sources/logo.svg"))).isNull();
 
         MockHttpServletRequest post = new MockHttpServletRequest("POST", "/tapstate-mark.svg");
@@ -90,12 +96,15 @@ class StaticImageCacheControlFilterTest {
         });
         assertThat(explicit.getHeader(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
 
+        MockHttpServletRequest failingRequest = get("/tapstate-mark.svg");
         MockHttpServletResponse failed = new MockHttpServletResponse();
-        assertThatThrownBy(() -> filter.doFilter(get("/tapstate-mark.svg"), failed, (req, res) -> {
+        jakarta.servlet.FilterChain failingChain = (req, res) -> {
             HttpServletResponse http = (HttpServletResponse) res;
             http.setContentType("image/svg+xml");
             throw new IllegalStateException("upstream failure");
-        })).isInstanceOf(IllegalStateException.class);
+        };
+        assertThatThrownBy(() -> filter.doFilter(failingRequest, failed, failingChain))
+                .isInstanceOf(IllegalStateException.class);
         assertThat(failed.getHeader(HttpHeaders.CACHE_CONTROL)).isNull();
     }
 
