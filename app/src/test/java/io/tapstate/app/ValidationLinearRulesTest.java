@@ -3,6 +3,7 @@ package io.tapstate.app;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.tapstate.adapters.transform.ValidationScript;
 import io.tapstate.adapters.transform.StatelessTransforms;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
@@ -658,7 +659,8 @@ class ValidationLinearRulesTest {
                   - { id: active, type: filter, from: src.orders, expr: 'after.id > 0' }
                   - { id: valid, type: filter, from: active, expr: 'after.id < 50' }
                   - { id: selected, type: filter, from: valid, expr: 'after.id != 7' }
-                serve: { from: selected, sync: [{ id: output, source: target }] }
+                  - { id: copied, type: js, from: selected, script: 'function process(r){return r;}' }
+                serve: { from: copied, sync: [{ id: output, source: target }] }
                 """);
         var first = Mockito.mock(TransformPort.class);
         var second = Mockito.mock(TransformPort.class);
@@ -667,13 +669,15 @@ class ValidationLinearRulesTest {
         var secondary = new IllegalStateException("second close");
         Mockito.doThrow(failure).when(first).close();
         Mockito.doThrow(secondary).when(second).close();
-        try (var transforms = Mockito.mockStatic(StatelessTransforms.class)) {
+        try (var transforms = Mockito.mockStatic(StatelessTransforms.class);
+             var scripts = Mockito.mockConstruction(ValidationScript.class)) {
             transforms.when(() -> StatelessTransforms.filter(Mockito.anyString()))
                     .thenReturn(first, second, third);
             var replay = new ValidationReplay(definition, List.of("id"), "orders", () -> {});
             assertThatThrownBy(replay::close).isSameAs(failure);
             Mockito.verify(second).close();
             Mockito.verify(third).close();
+            Mockito.verify(scripts.constructed().getFirst()).close();
             assertThat(failure.getSuppressed()).containsExactly(secondary);
 
             var preparation = new IllegalArgumentException("third step");
