@@ -89,6 +89,7 @@
     "io.tapstate.e2e.NestColdRootWakesCorrectlyIT": 93.012,
     "io.tapstate.e2e.NestConvergesWhenChildArrivesBeforeParentIT": 134.077,
     "io.tapstate.e2e.NestFrontierDoesNotOutrunDeferredEventsIT": 152.854,
+    "io.tapstate.e2e.NestHandoverDepartureSweepIT": null,
     "io.tapstate.e2e.NestHoldsMoreThanItsMemoryBudgetIT": 111.929,
     "io.tapstate.e2e.NestIdleInstanceDoesNotStallFrontierIT": 123.344,
     "io.tapstate.e2e.NestIsolatesSameLevelEmbedKeyspacesIT": 92.592,

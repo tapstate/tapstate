@@ -99,6 +99,8 @@ io.tapstate.runtime.engine.nest.RootAssembly :: field :: children :: java.util.M
 io.tapstate.runtime.engine.nest.RootAssembly :: field :: flatFields :: java.util.Map<java.lang.String, java.util.Set<java.lang.String>>
 io.tapstate.runtime.engine.nest.RootAssembly :: field :: fromRoot :: io.tapstate.runtime.engine.nest.RootAssembly$Absorbed
 io.tapstate.runtime.engine.nest.RootAssembly :: field :: heldElements :: java.util.List<io.tapstate.runtime.engine.nest.NestElement>
+# An older root has no recorded leaf departures. Loading it needs no state reset or migration.
+io.tapstate.runtime.engine.nest.RootAssembly :: field :: leafDepartures :: java.util.Map<io.tapstate.runtime.engine.nest.ElementRef, io.tapstate.runtime.engine.nest.RootAssembly$LeafDeparture>
 # Older bytes have no missing-object set. Null means pending re-determination on the next read,
 # never that a root was already emitted complete. The class identity remains readable.
 io.tapstate.runtime.engine.nest.RootAssembly :: field :: missingObjectReferences :: java.util.Set<io.tapstate.runtime.engine.nest.RootAssembly$MissingObjectReference>
@@ -116,6 +118,9 @@ io.tapstate.runtime.engine.nest.RootAssembly$ElementNode :: field :: deletedAt :
 io.tapstate.runtime.engine.nest.RootAssembly$ElementNode :: field :: fields :: java.util.Map<java.lang.String, java.lang.Object>
 io.tapstate.runtime.engine.nest.RootAssembly$ElementNode :: field :: order :: io.tapstate.core.event.SourceOrder
 io.tapstate.runtime.engine.nest.RootAssembly$ElementNode :: field :: replicaKey :: boolean
+io.tapstate.runtime.engine.nest.RootAssembly$LeafDeparture :: field :: covered :: java.util.Map<java.lang.String, io.tapstate.core.event.SourceOrder>
+io.tapstate.runtime.engine.nest.RootAssembly$LeafDeparture :: field :: order :: io.tapstate.core.event.SourceOrder
+io.tapstate.runtime.engine.nest.RootAssembly$LeafDeparture :: record :: uid=0
 io.tapstate.runtime.engine.nest.RootAssembly$MissingObjectReference :: field :: key :: java.util.List<java.lang.Object>
 io.tapstate.runtime.engine.nest.RootAssembly$MissingObjectReference :: field :: namespace :: java.lang.String
 io.tapstate.runtime.engine.nest.RootAssembly$MissingObjectReference :: field :: path :: java.util.List<java.lang.String>

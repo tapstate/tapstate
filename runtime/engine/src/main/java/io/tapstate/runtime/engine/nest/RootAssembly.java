@@ -150,6 +150,7 @@ public final class RootAssembly implements Serializable {
         missingObjectReferences = (Set<MissingObjectReference>) fields.get("missingObjectReferences", null);
         flatFields = (Map<String, Set<String>>) fields.get("flatFields", null);
         children = (Map<String, Map<List<Object>, ElementNode>>) fields.get("children", null);
+        leafDepartures = (Map<ElementRef, LeafDeparture>) fields.get("leafDepartures", null);
         byIdentity = (Map<List<String>, Map<Object, ElementNode>>) fields.get("byIdentity", null);
         waiting = (Map<WaitingOn, List<Pending>>) fields.get("waiting", null);
         fromRoot = (Absorbed) fields.get("fromRoot", null);
@@ -207,6 +208,12 @@ public final class RootAssembly implements Serializable {
                 "rootLowest", positions(fromRoot.lowest), "rootHighest", positions(fromRoot.highest),
                 "held", array(heldElements, NestStateEncoding::element), "history", history(outputHistory),
                 "nodes", nodes.documents);
+        if (leafDepartures != null) {
+            // Direct leaf slots only need their embed path and element key.
+            state.put("leafDepartures", entries(leafDepartures,
+                    slot -> doc("path", array(slot.pathId(), NestStateEncoding::value), "key", value(slot.elementKey())),
+                    departure -> doc("order", order(departure.order()), "covered", orders(departure.covered()))));
+        }
         if (pendingDelete != null) {
             state.put("pendingDelete", doc("version", i32(1), "root", value(pendingDelete.root()),
                     "emitted", !pendingDelete.before().isEmpty(), "before", value(pendingDelete.before()),
@@ -257,6 +264,15 @@ public final class RootAssembly implements Serializable {
         root.fromRoot.highest.putAll(readPositions(state.get("rootHighest")));
         root.heldElements = new ArrayList<>(readArray(state.get("held"), NestStateEncoding::readElement));
         root.outputHistory = readHistory(state.get("history"));
+        if (state.document().containsKey("leafDepartures")) {
+            root.leafDepartures = map(state.get("leafDepartures"), encoded -> {
+                var slot = fields(encoded);
+                return new ElementRef(strings(slot.get("path")), null, tuple(slot.get("key")), null);
+            }, encoded -> {
+                var departure = fields(encoded);
+                return new LeafDeparture(requiredOrder(departure.get("order")), readOrders(departure.get("covered")));
+            });
+        }
         if (state.document().containsKey("pendingDelete")) {
             var receipt = state.fields("pendingDelete");
             if (receipt.integer("version") != 1 || root.rootPresent || root.rootOrder == null || root.outputHistory == null
@@ -416,6 +432,11 @@ public final class RootAssembly implements Serializable {
     /** The embeds directly under the root: field name, then element key. */
     private Map<String, Map<List<Object>, ElementNode>> children = new LinkedHashMap<>();
 
+    /** The last tracked departure per direct leaf slot, retained at this root's address. Null on legacy roots. */
+    private Map<ElementRef, LeafDeparture> leafDepartures;
+
+    private record LeafDeparture(SourceOrder order, Map<String, SourceOrder> covered) implements Serializable { }
+
     /** Which element each identity value names, per embed — how a child finds the row it hangs under. */
     private Map<List<String>, Map<Object, ElementNode>> byIdentity = new LinkedHashMap<>();
 
@@ -482,6 +503,9 @@ public final class RootAssembly implements Serializable {
     void visitStoredOrders(java.util.function.BiConsumer<List<String>, SourceOrder> visitor) {
         visitor.accept(List.of(), rootOrder);
         visitStoredOrders(children, List.of(), visitor);
+        if (leafDepartures != null) {
+            leafDepartures.forEach((slot, departure) -> visitor.accept(slot.pathId(), departure.order()));
+        }
     }
 
     private static void visitStoredOrders(Map<String, Map<List<Object>, ElementNode>> children, List<String> parent,
@@ -1310,6 +1334,72 @@ public final class RootAssembly implements Serializable {
         return true;
     }
 
+    void departTrackedLeaf(NestElement change) {
+        departTrackedLeaf(change.movedFrom(), change);
+    }
+
+    boolean takeTrackedLeaf(NestElement change) {
+        LeafDeparture departure = leafDepartures == null ? null : leafDepartures.get(change.ref());
+        if (departure == null || wins(change.order(), departure.order())) {
+            boolean accepted = take(change);
+            if (accepted && change.moves()) {
+                // A root handover may still carry an older row for the slot this rekey vacated.
+                recordLeafDeparture(change.movedFrom(), change);
+            }
+            return accepted;
+        }
+        // A later move already vacated the destination of this rekey. The rekey still empties its
+        // old slot, with its own order so a subsequent reuse of that slot remains valid.
+        return change.moves() && departTrackedLeaf(change.movedFrom(), change);
+    }
+
+    private LeafDeparture recordLeafDeparture(ElementRef slot, NestElement change) {
+        if (leafDepartures == null) leafDepartures = new LinkedHashMap<>();
+        LeafDeparture previous = leafDepartures.get(slot);
+        if (previous == null || wins(change.order(), previous.order())) {
+            Map<String, SourceOrder> covered = new LinkedHashMap<>();
+            change.positions().forEach((chain, position) -> covered.put(chain, position.order()));
+            leafDepartures.put(slot, new LeafDeparture(change.order(), covered));
+        }
+        return previous;
+    }
+
+    private boolean departTrackedLeaf(ElementRef slot, NestElement change) {
+        LeafDeparture previous = recordLeafDeparture(slot, change);
+        Map<List<Object>, ElementNode> elements = children.get(slot.field());
+        ElementNode prior = elements == null ? null : elements.get(slot.elementKey());
+        boolean removed = prior != null && !prior.deleted() && wins(change.order(), prior.order());
+        if (removed) {
+            elements.remove(slot.elementKey());
+            if (elements.isEmpty()) children.remove(slot.field());
+            if (!rootPresent) {
+                // There is no document to send. These older versions of the slot are now superseded.
+                heldElements.removeIf(held -> held.ref().equals(slot) && wins(change.order(), held.order()));
+            }
+        }
+        if (rootPresent && (removed || previous != null && change.order().equals(previous.order()))) {
+            // A replay of the recorded removal may still owe the target its replacement document.
+            absorbed(change);
+        }
+        return removed;
+    }
+
+    int leafDepartureCount() {
+        return leafDepartures == null ? 0 : leafDepartures.size();
+    }
+
+    boolean forgetLeafDeparturesBelow(ReplayFloor floor) {
+        if (leafDepartures == null || !leafDepartures.values().removeIf(departure -> below(departure.covered(), floor))) {
+            return false;
+        }
+        if (leafDepartures.isEmpty()) leafDepartures = null;
+        return true;
+    }
+
+    boolean neverHeldARootOrAnyChildren() {
+        return rootOrder == null && children.isEmpty() && !holdsAnything();
+    }
+
     private boolean place(NestElement change) {
         ElementRef ref = change.ref();
         Map<String, Object> fields = change.fields();
@@ -1439,7 +1529,10 @@ public final class RootAssembly implements Serializable {
         if (!element.deleted() || !element.children().isEmpty()) {
             return false;
         }
-        Map<String, SourceOrder> covered = element.deletedAt();
+        return below(element.deletedAt(), floor);
+    }
+
+    private static boolean below(Map<String, SourceOrder> covered, ReplayFloor floor) {
         if (covered.isEmpty()) {
             return false;
         }
