@@ -31,7 +31,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class NestJoinSplitAndRulesTest {
 
     @Test
-    void splitsGatheringSupersetInParentKeyOrderWithExtraPredicatesInDeclarationOrder() {
+    void splitsGatheringSupersetInDeclarationOrderWithExtraPredicatesInDeclarationOrder() {
         Map<String, String> on = orderedMap(
                 "case_no", "case_no",
                 "hospital_code", "hospital_code",
@@ -45,11 +45,32 @@ class NestJoinSplitAndRulesTest {
         assertThat(split.isReference()).isFalse();
         assertThat(split.keyPairs().entrySet())
                 .containsExactly(
-                        Map.entry("hospital_code", "hospital_code"),
-                        Map.entry("case_no", "case_no"));
+                        Map.entry("case_no", "case_no"),
+                        Map.entry("hospital_code", "hospital_code"));
         assertThat(split.extraPredicates()).containsExactly(
                 new NestJoinSplit.MatchPredicate("specialty", "last_specialty"),
                 new NestJoinSplit.MatchPredicate("ward_code", "active_ward"));
+    }
+
+    @Test
+    void preservesExactChildReferenceDirectionBeforeGatheringSupersetOnKeepStateRestart() {
+        // Parent PK is [id], child PK is [id, tenant]; on: exactly matches childKey while also
+        // covering parentKey + extra column -> must stay REFERENCE (exact match wins over superset).
+        Map<String, String> exactChild = orderedMap("id", "id", "tenant", "tenant");
+        var keptReference = NestJoinSplit.split(exactChild, List.of("id"), List.of("tenant", "id")).orElseThrow();
+        assertThat(keptReference.direction()).isEqualTo(NestJoinSplit.Direction.REFERENCE);
+        assertThat(keptReference.keyPairs().entrySet())
+                .containsExactly(Map.entry("id", "id"), Map.entry("tenant", "tenant"));
+        assertThat(keptReference.extraPredicates()).isEmpty();
+
+        // When BOTH sides are proper supersets (neither is exact), gathering priority applies.
+        Map<String, String> bothSuperset = orderedMap("id", "id", "tenant", "tenant", "flag", "flag");
+        var gathered = NestJoinSplit.split(bothSuperset, List.of("id"), List.of("tenant", "id")).orElseThrow();
+        assertThat(gathered.direction()).isEqualTo(NestJoinSplit.Direction.GATHERED);
+        assertThat(gathered.keyPairs().entrySet()).containsExactly(Map.entry("id", "id"));
+        assertThat(gathered.extraPredicates()).containsExactly(
+                new NestJoinSplit.MatchPredicate("tenant", "tenant"),
+                new NestJoinSplit.MatchPredicate("flag", "flag"));
     }
 
     @Test
@@ -71,7 +92,7 @@ class NestJoinSplitAndRulesTest {
     }
 
     @Test
-    void splitsReferencedSupersetInChildKeyOrderAndPreservesNoParentKeyGathering() {
+    void splitsReferencedSupersetInDeclarationOrderAndPreservesNoParentKeyGathering() {
         Map<String, String> on = orderedMap(
                 "hospital_code", "hospital_code",
                 "patient_key", "patient_key",
@@ -85,6 +106,19 @@ class NestJoinSplitAndRulesTest {
         assertThat(refSplit.extraPredicates()).containsExactly(
                 new NestJoinSplit.MatchPredicate("hospital_code", "hospital_code"),
                 new NestJoinSplit.MatchPredicate("tenant", "tenant"));
+
+        // Composite reference preserves on: declaration order even when it differs from childKey order.
+        Map<String, String> compositeRef = orderedMap(
+                "id", "fk_id",
+                "extra", "extra",
+                "tenant", "fk_tenant");
+        var compositeRefSplit = NestJoinSplit.split(
+                compositeRef, List.of("root_pk"), List.of("tenant", "id")).orElseThrow();
+        assertThat(compositeRefSplit.direction()).isEqualTo(NestJoinSplit.Direction.REFERENCE);
+        assertThat(compositeRefSplit.keyPairs().entrySet())
+                .containsExactly(Map.entry("id", "fk_id"), Map.entry("tenant", "fk_tenant"));
+        assertThat(compositeRefSplit.extraPredicates())
+                .containsExactly(new NestJoinSplit.MatchPredicate("extra", "extra"));
 
         var keylessParentSplit = NestJoinSplit.split(on, null, List.of("patient_key")).orElseThrow();
         assertThat(keylessParentSplit.direction()).isEqualTo(NestJoinSplit.Direction.GATHERED);
@@ -347,6 +381,48 @@ class NestJoinSplitAndRulesTest {
 
         assertThat(model.fields().get("fee_total").type()).isEqualTo(TapstateType.INT64);
         assertThat(model.fields().get("all_notes").type()).isEqualTo(TapstateType.INT64);
+
+        // Reading a column directly through gathered child `notes` must be refused by RollupCompiler,
+        // proving NestRollupEvidence classified `notes` as GATHERED rather than REFERENCE.
+        Embed badDischarge = new Embed("d",
+                orderedMap("hospital_code", "hospital_code", "case_no", "case_no", "specialty", "active_spec"),
+                EmbedAs.ARRAY, "Discharge", null, List.of("discharge_id"), null, null,
+                List.of(refFee, gatheredNote),
+                Map.of("bad_direct", RollupField.of(RollupFunction.SUM, "$notes.amount", null, null, 0)));
+        Step badStep = Step.inline("nested",
+                FromClause.aliases(Map.of("o", FromRef.literal("o"), "d", FromRef.literal("d"),
+                        "n", FromRef.literal("n"), "f", FromRef.literal("f"))),
+                new TransformBody.Nest(null, null,
+                        new NestRoot("o", List.of("hospital_code", "case_no"), null, null, List.of(badDischarge))),
+                null);
+        PipelineResource badGraph = new PipelineResource("p", null,
+                List.of(SourceRef.bare("o"), SourceRef.bare("d"), SourceRef.bare("n"), SourceRef.bare("f")),
+                List.of(badStep), null, null, null, null);
+        assertThatThrownBy(() -> NodeModelDerivation.deriveWithEvidence(badGraph,
+                List.of(orders, discharges, notes, fees), Set.of("o", "d", "n", "f"), Map.of(), false,
+                Map.of("o", List.of(pkOrder), "d", List.of(pkDischarge),
+                        "n", List.of(pkNote), "f", List.of(pkFee))))
+                .isInstanceOfSatisfying(TapstateException.class, e ->
+                        assertThat(e.code()).isEqualTo(RollupError.EXPRESSION_INVALID));
+    }
+
+    @Test
+    void rejectsDiscoveredKeylessGatheredObjectAndFlatEmbedsBeforeStart() {
+        Map<String, NestTableMeta> meta = Map.of(
+                "c", new NestTableMeta("cpi_case", List.of("hospital_code", "case_no"), List.of(),
+                        Set.of("hospital_code", "case_no")),
+                "k", new NestTableMeta("keyless_detail", List.of(), List.of(),
+                        Set.of("ref_hosp", "ref_case", "note")));
+
+        Embed keylessObj = new Embed("k", orderedMap("ref_hosp", "hospital_code", "ref_case", "case_no"),
+                EmbedAs.OBJECT, "Detail", null, null, null, null, null);
+        assertNestError(new TransformBody.Nest(null, null, new NestRoot("c", null, null, null, List.of(keylessObj))),
+                meta, false, NestErrorDefinitions.ARRAY_KEY_UNRESOLVABLE.code());
+
+        Embed keylessFlat = new Embed("k", orderedMap("ref_hosp", "hospital_code", "ref_case", "case_no"),
+                EmbedAs.FLAT, null, null, null, null, null, null);
+        assertNestError(new TransformBody.Nest(null, null, new NestRoot("c", null, null, null, List.of(keylessFlat))),
+                meta, false, NestErrorDefinitions.ARRAY_KEY_UNRESOLVABLE.code());
     }
 
     private static void assertNestError(TransformBody.Nest nest, Map<String, NestTableMeta> meta,

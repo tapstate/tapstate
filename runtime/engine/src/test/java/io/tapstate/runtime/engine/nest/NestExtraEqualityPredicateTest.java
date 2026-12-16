@@ -379,6 +379,7 @@ class NestExtraEqualityPredicateTest {
                 .isTrue();
         assertThat(NestKeys.matchesPredicates(row("c", 1.5f), row("p", 1.5d), pred)).isTrue();
         assertThat(NestKeys.matchesPredicates(row("c", 1.5d), row("p", new BigDecimal("1.50")), pred)).isTrue();
+        assertThat(NestKeys.matchesPredicates(row("c", 0.1d), row("p", new BigDecimal("0.1")), pred)).isTrue();
         assertThat(NestKeys.matchesPredicates(row("c", -0.0d), row("p", 0.0d), pred)).isTrue();
         assertThat(NestKeys.matchesPredicates(
                 row("c", new ConvertedValue(new BigDecimal("10.00"), "10.00")),
@@ -421,6 +422,41 @@ class NestExtraEqualityPredicateTest {
                 List.of(new NestJoinSplit.MatchPredicate("specialty", "last_specialty")));
         assertThat(specialtiesOf(restored.render(List.of(slot)).orElseThrow(), "Discharge"))
                 .containsExactly("SPEC53");
+    }
+
+    @Test
+    void topologyPreservesOnDeclarationOrderForCompositeLookupsAndResolverIdentities() {
+        Map<String, NestTable> tables = Map.of(
+                "root", new NestTable("roots", List.of("id"), List.of(), List.of("id", "fk_id", "fk_tenant", "flag")),
+                "mid", new NestTable("mids", List.of("tenant", "mid_id"), List.of(),
+                        List.of("root_id", "tenant", "mid_id", "tag")),
+                "leaf", new NestTable("leaves", List.of("leaf_id"), List.of(),
+                        List.of("leaf_id", "mid_id", "tenant", "tag")),
+                "ref", new NestTable("refs", List.of("tenant", "id"), List.of(),
+                        List.of("tenant", "id", "flag")));
+
+        // on: declaration order (id, tenant) differs from PK order (tenant, id)
+        Embed refEmbed = new Embed("ref",
+                orderedMap("id", "fk_id", "flag", "flag", "tenant", "fk_tenant"),
+                EmbedAs.OBJECT, "Ref", null, null, null, null, null);
+        Embed leafEmbed = new Embed("leaf",
+                orderedMap("mid_id", "mid_id", "tag", "tag", "tenant", "tenant"),
+                EmbedAs.ARRAY, "Leaves", null, null, null, null, null);
+        Embed midEmbed = new Embed("mid",
+                orderedMap("root_id", "id"),
+                EmbedAs.ARRAY, "Mids", null, null, null, null, List.of(leafEmbed));
+
+        NestTopology topology = NestTopology.compile("p", "order_keep",
+                new TransformBody.Nest(null, null,
+                        new NestRoot("root", null, null, null, List.of(midEmbed, refEmbed))),
+                tables::get);
+
+        NestLookup lookup = topology.lookups().getFirst();
+        assertThat(lookup.partitionKey()).containsExactly("id", "tenant");
+        assertThat(lookup.referenceFields()).containsExactly("fk_id", "fk_tenant");
+
+        NestVertex midVertex = topology.vertexAt(List.of("Mids"));
+        assertThat(midVertex.partitionKey()).containsExactly("mid_id", "tenant");
     }
 
     private static EmbedSlot slotByPath(List<EmbedSlot> slots, String path) {

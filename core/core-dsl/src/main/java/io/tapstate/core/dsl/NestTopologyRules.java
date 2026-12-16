@@ -528,7 +528,7 @@ public final class NestTopologyRules {
         }
 
         private void resolveAgainstParentKey(TreeNode node, List<String> parentKey) {
-            if (NestJoinSplit.coversParentKey(node.embed.on(), parentKey)) {
+            if (NestJoinSplit.matchesParentKeyExactly(node.embed.on(), parentKey)) {
                 node.split = NestJoinSplit.split(node.embed.on(), parentKey, null).orElseThrow();
                 node.referenced = false;
                 node.directionKnown = true;
@@ -735,15 +735,7 @@ public final class NestTopologyRules {
         }
 
         private boolean requiresRowKeyCheck(TreeNode node) {
-            if (strictUndiscovered) {
-                return true;
-            }
-            if (node.directionKnown && node.referenced) {
-                return false;
-            }
-            return node.embed.as() == EmbedAs.ARRAY
-                    || node.embed.as() == EmbedAs.ROLLUP
-                    || !node.children.isEmpty();
+            return strictUndiscovered || !(node.directionKnown && node.referenced);
         }
 
         private List<TreeNode> claimants(List<TreeNode> children) {

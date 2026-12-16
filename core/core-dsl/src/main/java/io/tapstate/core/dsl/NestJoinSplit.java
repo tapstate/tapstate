@@ -15,20 +15,24 @@ import java.util.Set;
  * Deterministic splitter for a nest embed's {@code on:} mapping into a routing or lookup key plus
  * any extra render-time equality predicates.
  *
- * <p>Join direction is inferred strictly from resolved keys:
+ * <p>Join direction is inferred strictly from resolved keys, checking exact key matches ahead of
+ * proper supersets so existing persisted-state topologies never flip direction on restart:
  * <ul>
  *   <li>When no parent key is known, every {@code on:} pair acts as the gathering routing key with
  *       no extra predicates.</li>
- *   <li>When the parent side of {@code on:} covers every column of {@code parentKey}, the embed is
- *       gathered under the parent (preserving gathering priority on one-to-one joins); one entry is
- *       chosen per {@code parentKey} column in key order, and every remaining entry becomes an
- *       extra equality predicate in declaration order.</li>
- *   <li>Otherwise, when {@code childKey} is known and the child side of {@code on:} covers every
- *       column of {@code childKey}, the embed is a reference lookup keyed solely on
- *       {@code childKey}, with every remaining entry becoming an extra equality predicate in
- *       declaration order.</li>
+ *   <li>When the parent side of {@code on:} equals {@code parentKey}, the embed is gathered under
+ *       the parent (preserving gathering priority on exact one-to-one joins).</li>
+ *   <li>Else when {@code childKey} is known and the child side of {@code on:} equals
+ *       {@code childKey}, the embed is a reference lookup keyed on {@code childKey}.</li>
+ *   <li>Else when the parent side of {@code on:} is a superset of {@code parentKey}, the embed is
+ *       gathered under the parent (preserving gathering priority when both sides are supersets).</li>
+ *   <li>Else when {@code childKey} is known and the child side of {@code on:} is a superset of
+ *       {@code childKey}, the embed is a reference lookup keyed solely on {@code childKey}.</li>
  *   <li>When neither side covers its key, splitting returns empty so callers can refuse the join.</li>
  * </ul>
+ *
+ * <p>Both {@code keyPairs} and {@code extraPredicates} preserve {@code on:} declaration order so
+ * composite lookup and resolver tuple order stays stable across restarts.
  */
 public final class NestJoinSplit {
 
@@ -53,9 +57,9 @@ public final class NestJoinSplit {
     }
 
     /**
-     * Split outcome: the inferred direction, the ordered routing or lookup key pairs
-     * ({@code childField -> parentField}), and any remaining extra equality predicates in
-     * declaration order.
+     * Split outcome: the inferred direction, the routing or lookup key pairs
+     * ({@code childField -> parentField}) in {@code on:} declaration order, and any remaining extra
+     * equality predicates in declaration order.
      */
     public record SplitResult(
             Direction direction,
@@ -83,6 +87,13 @@ public final class NestJoinSplit {
         }
     }
 
+    /** Whether the parent side of {@code on} equals the exact column set of {@code parentKey}. */
+    public static boolean matchesParentKeyExactly(Map<String, String> on, List<String> parentKey) {
+        Objects.requireNonNull(on, "on");
+        return parentKey != null && !parentKey.isEmpty()
+                && Set.copyOf(on.values()).equals(Set.copyOf(parentKey));
+    }
+
     /** Whether the parent side of {@code on} covers every column of {@code parentKey}. */
     public static boolean coversParentKey(Map<String, String> on, List<String> parentKey) {
         Objects.requireNonNull(on, "on");
@@ -99,56 +110,56 @@ public final class NestJoinSplit {
         if (parentKey == null || parentKey.isEmpty()) {
             return Optional.of(new SplitResult(Direction.GATHERED, on, List.of()));
         }
-        if (on.values().containsAll(parentKey)) {
+        Set<String> parentKeySet = Set.copyOf(parentKey);
+        Set<String> parentSide = Set.copyOf(on.values());
+        if (parentSide.equals(parentKeySet)) {
             return Optional.of(splitGathered(on, parentKey));
         }
-        if (childKey != null && !childKey.isEmpty() && on.keySet().containsAll(childKey)) {
+        if (matchesChildKeyExactly(on, childKey)) {
+            return Optional.of(splitReference(on, childKey));
+        }
+        if (parentSide.containsAll(parentKeySet)) {
+            return Optional.of(splitGathered(on, parentKey));
+        }
+        if (coversChildKey(on, childKey)) {
             return Optional.of(splitReference(on, childKey));
         }
         return Optional.empty();
     }
 
+    private static boolean matchesChildKeyExactly(Map<String, String> on, List<String> childKey) {
+        return childKey != null && !childKey.isEmpty() && on.keySet().equals(Set.copyOf(childKey));
+    }
+
+    private static boolean coversChildKey(Map<String, String> on, List<String> childKey) {
+        return childKey != null && !childKey.isEmpty() && on.keySet().containsAll(childKey);
+    }
+
     private static SplitResult splitGathered(Map<String, String> on, List<String> parentKey) {
+        Set<String> remaining = new HashSet<>(parentKey);
         Map<String, String> keyPairs = new LinkedHashMap<>();
-        Set<String> usedChildCols = new HashSet<>();
-        for (String parentCol : parentKey) {
-            String childCol = firstUnusedChildFor(on, parentCol, usedChildCols);
-            if (childCol != null) {
-                keyPairs.put(childCol, parentCol);
-                usedChildCols.add(childCol);
-            }
-        }
-        return new SplitResult(Direction.GATHERED, keyPairs, remainingPredicates(on, usedChildCols));
-    }
-
-    private static SplitResult splitReference(Map<String, String> on, List<String> childKey) {
-        Map<String, String> keyPairs = new LinkedHashMap<>();
-        Set<String> usedChildCols = new HashSet<>();
-        for (String childCol : childKey) {
-            keyPairs.put(childCol, on.get(childCol));
-            usedChildCols.add(childCol);
-        }
-        return new SplitResult(Direction.REFERENCE, keyPairs, remainingPredicates(on, usedChildCols));
-    }
-
-    private static String firstUnusedChildFor(
-            Map<String, String> on, String parentCol, Set<String> usedChildCols) {
-        for (Map.Entry<String, String> entry : on.entrySet()) {
-            if (entry.getValue().equals(parentCol) && !usedChildCols.contains(entry.getKey())) {
-                return entry.getKey();
-            }
-        }
-        return null;
-    }
-
-    private static List<MatchPredicate> remainingPredicates(
-            Map<String, String> on, Set<String> usedChildCols) {
         List<MatchPredicate> predicates = new ArrayList<>();
         for (Map.Entry<String, String> entry : on.entrySet()) {
-            if (!usedChildCols.contains(entry.getKey())) {
+            if (remaining.remove(entry.getValue())) {
+                keyPairs.put(entry.getKey(), entry.getValue());
+            } else {
                 predicates.add(new MatchPredicate(entry.getKey(), entry.getValue()));
             }
         }
-        return predicates;
+        return new SplitResult(Direction.GATHERED, keyPairs, predicates);
+    }
+
+    private static SplitResult splitReference(Map<String, String> on, List<String> childKey) {
+        Set<String> remaining = new HashSet<>(childKey);
+        Map<String, String> keyPairs = new LinkedHashMap<>();
+        List<MatchPredicate> predicates = new ArrayList<>();
+        for (Map.Entry<String, String> entry : on.entrySet()) {
+            if (remaining.remove(entry.getKey())) {
+                keyPairs.put(entry.getKey(), entry.getValue());
+            } else {
+                predicates.add(new MatchPredicate(entry.getKey(), entry.getValue()));
+            }
+        }
+        return new SplitResult(Direction.REFERENCE, keyPairs, predicates);
     }
 }

@@ -129,7 +129,10 @@ final class NestKeys {
     /**
      * Evaluates render-time extra equality predicates between a child row and its parent row under
      * strict SQL null semantics ({@code null != null}) with {@link ConvertedValue} unwrapping and
-     * cross-type exact numeric equality (never coercing strings to numbers or equating {@code NaN}).
+     * canonical decimal equality across numeric types (converting finite {@code double}/{@code float}
+     * via {@link BigDecimal#valueOf(double)} and {@link Float#toString(float)} rather than raw binary
+     * expansion so cross-database {@code 0.1d == NUMERIC 0.1} matches, while never coercing strings
+     * to numbers or equating {@code NaN}).
      */
     static boolean matchesPredicates(
             Map<String, Object> childRow,

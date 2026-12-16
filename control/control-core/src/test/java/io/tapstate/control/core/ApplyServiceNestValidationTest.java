@@ -336,6 +336,9 @@ class ApplyServiceNestValidationTest {
         assertThat(PipelineDraftService.validationReason(new ValidationDiagnostic(
                 "TS0490006", Map.of("rootAlias", "cpi_case"))))
                 .isEqualTo("TS0490006 (rootAlias: cpi_case)");
+        assertThat(PipelineDraftService.validationReason(new ValidationDiagnostic(
+                "TS0490030", Map.of("field", "total", "level", "$root", "other", "the parent row"))))
+                .isEqualTo("TS0490030 (field: total, level: $root, other: the parent row)");
     }
 
     private static PipelineDraft wizardDraft(

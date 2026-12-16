@@ -542,7 +542,8 @@ public final class PipelineDraftService {
 
     private static final List<String> NEST_REASON_CONTEXT_KEYS = List.of(
             TABLE, "fields", "parentKey", "rootAlias", "candidates", "children",
-            "occupiedBy", "parentPath", "alias", "embedPathA", "embedPathB");
+            "occupiedBy", "parentPath", "alias", "embedPathA", "embedPathB",
+            "field", "level", "other");
 
     static String validationReason(ValidationDiagnostic diagnostic) {
         Object detail = diagnostic.params().get("detail");

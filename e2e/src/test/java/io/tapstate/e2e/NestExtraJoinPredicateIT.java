@@ -94,8 +94,10 @@ class NestExtraJoinPredicateIT {
                             new ControlPlane.PreviewDraft(TARGET_ID + ".tap.yml", targetDoc),
                             new ControlPlane.PreviewDraft(pipelineId + ".tap.yml", pipelineDoc)));
             assertThat(previewEvents)
-                    .as("preview must not report TS0490002 or fail on superset predicates")
-                    .noneMatch(event -> "error".equals(event.get("type")));
+                    .extracting(event -> event.get("kind"))
+                    .as("preview must complete without failing on superset predicates: %s", previewEvents)
+                    .contains("run.completed")
+                    .doesNotContain("run.failed");
 
             control.lifecycle(pipelineId, LifecycleVerb.START);
 
@@ -106,9 +108,12 @@ class NestExtraJoinPredicateIT {
             assertThat(patientNameOf(initial)).isEqualTo("Alice KWH");
 
             Document mismatchedRef = awaitCase(control, mongo, targetUri, "C002",
-                    doc -> dischargeSpecialties(doc).isEmpty() && !doc.containsKey("Patient"),
-                    "referenced Patient with mismatched hospital_code should be omitted");
-            assertThat(mismatchedRef.get("Patient")).isNull();
+                    doc -> doc.get("Discharge") instanceof List<?> list && list.isEmpty()
+                            && !doc.containsKey("Patient"),
+                    "referenced Patient with mismatched hospital_code should be omitted and NULL specialty must not match");
+            assertThat(mismatchedRef)
+                    .containsEntry("Discharge", List.of())
+                    .doesNotContainKey("Patient");
 
             updateParentSpecialty(pg, "KWH", "C001", "SPEC99");
             Document switched = awaitCase(control, mongo, targetUri, "C001",
