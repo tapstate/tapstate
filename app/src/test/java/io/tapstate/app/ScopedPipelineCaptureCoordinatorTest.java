@@ -11,6 +11,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import io.tapstate.core.model.*;
 import io.tapstate.core.model.canonical.SourceCaptureIdentity;
+import io.tapstate.runtime.scheduler.ConvergeStatus;
+import io.tapstate.runtime.scheduler.PipelineConverger;
+import io.tapstate.runtime.scheduler.RebuildAdmission;
 import io.tapstate.runtime.srs.*;
 import io.tapstate.spi.capture.*;
 import io.tapstate.spi.store.*;
@@ -455,38 +458,156 @@ class ScopedPipelineCaptureCoordinatorTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void stopClosesTheDisplacedCaptureWhenTheJetJobIsAbsent(boolean retainedStop) {
+    void stopClosesTheDisplacedCaptureWhenTheJetJobIsAbsent(boolean retainedStop) throws Exception {
         try (var f = new Fixture()) {
-            var original = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
-            original.startCapture("flow", f.snapshot(), f.models());
+            var physical = observeBoundedReader(f);
+            var original = startDisplacedCapture(f);
+            assertThat(physical.get().awaitLoaded(Duration.ofSeconds(5))).isTrue();
+            assertThat(physical.get().failure()).isEmpty();
+            assertThat(f.closedPorts).hasValue(1);
+
+            var stop = displacedStop(f, retainedStop, Clock.systemUTC());
+            stop.actuator().bindStopSubject("flow", stop.subject());
             assertThat(original.isCapturing("flow")).isTrue();
-
-            long firstSuccessor = PIPELINE.claimGeneration() + 1;
-            var successor = new WorkloadClaim(PIPELINE.key(), OWNER, retainedStop ? firstSuccessor + 1 : firstSuccessor,
-                    PIPELINE.executionGeneration(), PIPELINE.topologyRevision(), Instant.now().plusSeconds(60),
-                    PIPELINE.executionGeneration(), PIPELINE.claimGeneration(), Set.of(OWNER.nodeId()), 0, false);
-            var intent = new PipelineIntentSnapshot(SCOPE, 2, new DesiredState("flow", PipelineState.STOPPED, "hash", false));
-            var pass = new PipelineConvergencePass(intent, successor, f.pipelines, () -> {}, ignored -> {});
-            var engine = mock(io.tapstate.runtime.engine.Engine.class);
-            when(engine.captureRun("flow")).thenReturn(Optional.empty());
-            var ownership = mock(PipelineActuationOwnership.class);
-            when(ownership.proveClaim(SCOPE, WorkloadClaimFence.from(successor))).thenReturn(true);
-            var ports = new ScopedEngineLifecycleActuator.Ports((manifest, capacities, members, guard) -> {},
-                    ignored -> {}, (stopped, manifest) -> {}, (fixed, command) -> ExecutionPlanRecorder.NONE);
-            var actuator = new ScopedEngineLifecycleActuator(pass, engine, mock(DagSource.class), f.coordinator,
-                    ownership, "cache", ConnectorReadiness.NONE, Clock.systemUTC(), ports,
-                    new ScopedEngineLifecycleActuator.Submissions());
-
-            var subject = actuator.stopSubject("flow");
-            if (retainedStop) {
-                var reservedFence = new WorkloadClaimFence(PIPELINE.key(), OWNER, firstSuccessor,
-                        PIPELINE.executionGeneration(), PIPELINE.topologyRevision());
-                subject = new StopReservation.Subject(null, SCOPE, reservedFence);
-            }
-            actuator.bindStopSubject("flow", subject);
-            assertThat(actuator.closeForStop("flow", false)).isTrue();
+            assertThat(stop.actuator().closeForStop("flow", false)).isTrue();
             assertThat(original.isCapturing("flow")).as("the displaced local capture must close before Stop completes").isFalse();
         }
+    }
+
+    @Test void retainedStopRemainsPendingWhenTheDisplacedReaderExitsDuringClose() throws Exception {
+        var closeEntered = new CountDownLatch(1);
+        var releaseClose = new CountDownLatch(1);
+        var pendingClose = new AtomicReference<SnapshotSession.PendingClose>();
+        var clock = Clock.fixed(Instant.now(), ZoneOffset.UTC);
+        try (var f = new Fixture()) {
+            var physical = observeBoundedReader(f);
+            var port = spy(new Port("input", () -> {}, f.closedPorts, f.readRows, 1, f.closeFailure, null));
+            doAnswer(open -> {
+                var batch = spy((CaptureBatch) open.callRealMethod());
+                doAnswer(close -> {
+                    closeEntered.countDown();
+                    try {
+                        assertThat(releaseClose.await(15, TimeUnit.SECONDS)).as("batch close was released").isTrue();
+                    } catch (InterruptedException stopObservedPending) {
+                        // Stop interrupts the reader after observing its in-flight batch close.
+                    }
+                    return close.callRealMethod();
+                }).when(batch).close();
+                return batch;
+            }).when(port).snapshotOnly(any());
+            f.portOverride.set(port);
+            doAnswer(call -> {
+                try {
+                    return call.callRealMethod();
+                } catch (SnapshotSession.PendingClose pending) {
+                    pendingClose.set(pending);
+                    throw pending;
+                }
+            }).when(f.runtime).stopSnapshot(any());
+
+            try {
+                var original = startDisplacedCapture(f);
+                var stop = displacedStop(f, true, clock);
+                var intent = stop.pass().intent();
+                var running = new CheckpointDoc("flow", "RUNNING", 4, clock.instant());
+                var stopped = new CheckpointDoc("flow", "STOPPED", 5, clock.instant());
+                var permit = new StopReservation.StopPermit(intent.intentRevision(), running.epoch(), UUID.randomUUID());
+                var reservation = new StopReservation(permit, stop.subject(), null, false);
+                var completed = new StopReservation(permit, stop.subject(), null, true);
+                var state = mock(StateStore.class, withSettings().extraInterfaces(
+                        StateStore.MetricReader.class, StateStore.StopReservations.class));
+                var reads = (StateStore.MetricReader) state;
+                var writes = (StateStore.StopReservations) state;
+                var intents = mock(PipelineIntentStore.class);
+                when(f.pipelines.pipelineStates(SCOPE)).thenReturn(state);
+                when(f.pipelines.pipelineStates(eq(SCOPE), eq(stop.pass().claim()), any())).thenReturn(state);
+                when(reads.readForMetrics("flow")).thenReturn(Optional.of(
+                        new ResumeMetrics.Checkpoint(running, null, 0, null, null, reservation)));
+                when(intents.acquireStopCompletion(intent, permit)).thenReturn(true);
+                when(writes.completeStop("flow", permit, clock.instant())).thenAnswer(call -> {
+                    assertThat(original.isCapturing("flow"))
+                            .as("the displaced capture must retire before committing STOPPED").isFalse();
+                    return new CasOutcome.Applied(stopped);
+                });
+                when(writes.retireStop("flow", completed)).thenReturn(true);
+                var converger = new PipelineConverger(new InMemoryDesiredStore(), stop.pass().state(), stop.actuator(), clock);
+
+                assertThat(closeEntered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(f.closedPorts).hasValue(0);
+                var first = converger.convergeScoped(intent, stop.pass().state(), stop.actuator(),
+                        RebuildAdmission.never(), ignored -> {}, () -> true, true, ignored -> null, intents);
+                assertThat(physical.get().awaitLoaded(Duration.ZERO)).isTrue();
+                assertThat(physical.get().failure()).isEmpty();
+                assertThat(pendingClose.get()).isNotNull();
+                assertThat(pendingClose.get().completion().toCompletableFuture()).isCompleted();
+                assertThat(first.status()).isEqualTo(ConvergeStatus.STOP_PENDING);
+                assertThat(first.checkpoint()).contains(running);
+                assertThat(first.failure()).isEmpty();
+                assertThat(original.isCapturing("flow")).isTrue();
+                verify(intents, never()).acquireStopCompletion(any(), any());
+                verify(writes, never()).reserveStop(any(), any(), any(), any());
+                verify(writes, never()).completeStop(any(), any(), any());
+                verify(writes, never()).retireStop(any(), any());
+
+                var retry = converger.convergeScoped(intent, stop.pass().state(), stop.actuator(),
+                        RebuildAdmission.never(), ignored -> {}, () -> true, true, ignored -> null, intents);
+                assertThat(retry.status()).isEqualTo(ConvergeStatus.CONVERGED);
+                assertThat(retry.checkpoint()).contains(stopped);
+                assertThat(original.isCapturing("flow")).isFalse();
+                assertThat(f.closedPorts).hasValue(1);
+                var completion = inOrder(intents, state);
+                completion.verify(intents).acquireStopCompletion(intent, permit);
+                completion.verify(writes).completeStop("flow", permit, clock.instant());
+                completion.verify(intents).releaseStopCompletion(intent, permit);
+                completion.verify(writes).retireStop("flow", completed);
+                verify(writes, never()).reserveStop(any(), any(), any(), any());
+            } finally {
+                releaseClose.countDown();
+            }
+        }
+    }
+
+    private static AtomicReference<CaptureRun> observeBoundedReader(Fixture f) {
+        var physical = new AtomicReference<CaptureRun>();
+        doAnswer(call -> {
+            var started = (CaptureRun) call.callRealMethod();
+            physical.set(started);
+            return started;
+        }).when(f.runtime).beginSnapshotOnly(any(), anyLong(), any(), any(), any());
+        return physical;
+    }
+
+    private static PipelineCaptureCoordinator startDisplacedCapture(Fixture f) {
+        var original = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+        original.startCapture("flow", f.snapshot(), f.models());
+        assertThat(original.isCapturing("flow")).isTrue();
+        return original;
+    }
+
+    private record DisplacedStop(PipelineConvergencePass pass, ScopedEngineLifecycleActuator actuator,
+            StopReservation.Subject subject) {}
+
+    private static DisplacedStop displacedStop(Fixture f, boolean retainedStop, Clock clock) {
+        long firstSuccessor = PIPELINE.claimGeneration() + 1;
+        var successor = new WorkloadClaim(PIPELINE.key(), OWNER, retainedStop ? firstSuccessor + 1 : firstSuccessor,
+                PIPELINE.executionGeneration(), PIPELINE.topologyRevision(), clock.instant().plusSeconds(60),
+                PIPELINE.executionGeneration(), PIPELINE.claimGeneration(), Set.of(OWNER.nodeId()), 0, false);
+        var intent = new PipelineIntentSnapshot(SCOPE, 2, new DesiredState("flow", PipelineState.STOPPED, "hash", false));
+        var pass = new PipelineConvergencePass(intent, successor, f.pipelines, () -> {}, ignored -> {});
+        var engine = mock(io.tapstate.runtime.engine.Engine.class);
+        when(engine.captureRun("flow")).thenReturn(Optional.empty());
+        var ownership = mock(PipelineActuationOwnership.class);
+        when(ownership.proveClaim(SCOPE, WorkloadClaimFence.from(successor))).thenReturn(true);
+        var ports = new ScopedEngineLifecycleActuator.Ports((manifest, capacities, members, guard) -> {},
+                ignored -> {}, (stopped, manifest) -> {}, (fixed, command) -> ExecutionPlanRecorder.NONE);
+        var actuator = new ScopedEngineLifecycleActuator(pass, engine, mock(DagSource.class), f.coordinator,
+                ownership, "cache", ConnectorReadiness.NONE, clock, ports, new ScopedEngineLifecycleActuator.Submissions());
+        if (retainedStop) {
+            var reservedFence = new WorkloadClaimFence(PIPELINE.key(), OWNER, firstSuccessor,
+                    PIPELINE.executionGeneration(), PIPELINE.topologyRevision());
+            return new DisplacedStop(pass, actuator, new StopReservation.Subject(null, SCOPE, reservedFence));
+        }
+        return new DisplacedStop(pass, actuator, actuator.stopSubject("flow"));
     }
 
     @Test void aCrossOwnerStopWaitsForTheOriginalCaptureClose() throws Exception {
