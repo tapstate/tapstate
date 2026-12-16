@@ -798,8 +798,11 @@ public final class PipelineDraftCompiler {
 
     private static void addUnionTableRefs(List<?> refs, Set<String> names) {
         for (Object ref : refs) {
-            if (ref instanceof String text && text.indexOf('.') > 0) {
-                addSelectorToken(text.substring(text.indexOf('.') + 1), names);
+            if (ref instanceof String text && !text.startsWith(".")) {
+                int dot = text.indexOf('.');
+                if (dot >= 0) {
+                    addSelectorToken(text.substring(dot + 1), names);
+                }
             }
         }
     }
@@ -911,9 +914,11 @@ public final class PipelineDraftCompiler {
             return;
         }
         reserved.add(token);
-        int dot = token.indexOf('.');
-        if (dot > 0) {
-            reserved.add(token.substring(0, dot));
+        if (!token.startsWith(".")) {
+            int dot = token.indexOf('.');
+            if (dot >= 0) {
+                reserved.add(token.substring(0, dot));
+            }
         }
     }
 
@@ -1323,9 +1328,6 @@ public final class PipelineDraftCompiler {
     private PipelineResource compileGraph(PipelineDraft draft, PipelineResource existing) {
         var graph = draft.graph();
         var prepared = graphInputs(draft, true, existing);
-        var nodes = prepared.nodes();
-        var bindings = prepared.bindings();
-        var inputs = prepared.inputs();
         Map<String, Step.Inline> steps = new LinkedHashMap<>();
         Map<String, List<String>> outputs = new LinkedHashMap<>();
         Set<String> visiting = new HashSet<>();
@@ -1336,50 +1338,64 @@ public final class PipelineDraftCompiler {
                 if (view != null) {
                     throw new IllegalArgumentException("graph has more than one view node");
                 }
-                List<String> refs = graphOutputs(node.id(), prepared, outputs, visiting, steps);
-                if (refs.size() != 1) {
-                    throw new IllegalArgumentException("view node requires exactly one input: " + node.id());
-                }
-                String use = optionalText(node.config(), "use");
-                String viewId = graphViewId(node);
-                view = use == null
-                        ? new ViewBlock.Inline(viewId, graphFromRef(refs.getFirst()),
-                                optionalText(node.config(), "primaryKey", "primary_key"), null,
-                                declaredWriteMode(node.config(), node.id()), onFullLoad(node.config(), node.id()))
-                        : new ViewBlock.Use(viewId, use, graphFromRef(refs.getFirst()));
+                view = compileGraphView(node, graphOutputs(node.id(), prepared, outputs, visiting, steps));
             } else if ("target".equals(node.type())) {
                 if (serve != null) {
                     throw new IllegalArgumentException("graph has more than one target node");
                 }
-                List<String> refs = graphOutputs(node.id(), prepared, outputs, visiting, steps);
-                if (refs.isEmpty()) {
-                    throw new IllegalArgumentException("target node requires an input: " + node.id());
-                }
-                String targetSource = requiredNodeText(node.sourceId(), "target source", node.id());
-                RenameSpec rename = graphTargetRename(node, nodes, inputs, bindings, steps);
-                Set<String> occupiedIds = new HashSet<>(nodes.keySet());
-                for (PipelineDraft.Node candidate : graph.nodes()) {
-                    if ("view".equals(candidate.type())) {
-                        String viewId = optionalText(candidate.metadata(), "viewId");
-                        if (viewId != null) {
-                            occupiedIds.add(viewId);
-                        }
-                    }
-                }
-                String serveId = node.id() + "__serve";
-                while (occupiedIds.contains(serveId)) {
-                    serveId += "_";
-                }
-                serve = new ServeBlock.Inline(serveId,
-                        new FromClause.Flow(refs.stream().map(PipelineDraftCompiler::graphFromRef).toList()),
-                        List.of(syncTarget(node.id(), targetSource, writeMode(node.config(), node.id()), rename, node.config())), null, null);
+                serve = compileGraphServe(graph, node, prepared,
+                        graphOutputs(node.id(), prepared, outputs, visiting, steps), steps);
             } else {
                 graphOutputs(node.id(), prepared, outputs, visiting, steps);
             }
         }
         return new PipelineResource(draft.pipelineId(), metadata(draft),
-                applySourceStartFrom(sourceRefs(bindings, Set.of()), draft),
+                applySourceStartFrom(sourceRefs(prepared.bindings(), Set.of()), draft),
                 List.copyOf(steps.values()), view, serve, compileSettings(draft), Map.of());
+    }
+
+    private static ViewBlock compileGraphView(PipelineDraft.Node node, List<String> refs) {
+        if (refs.size() != 1) {
+            throw new IllegalArgumentException("view node requires exactly one input: " + node.id());
+        }
+        String use = optionalText(node.config(), "use");
+        String viewId = graphViewId(node);
+        return use == null
+                ? new ViewBlock.Inline(viewId, graphFromRef(refs.getFirst()),
+                        optionalText(node.config(), "primaryKey", "primary_key"), null,
+                        declaredWriteMode(node.config(), node.id()), onFullLoad(node.config(), node.id()))
+                : new ViewBlock.Use(viewId, use, graphFromRef(refs.getFirst()));
+    }
+
+    private static ServeBlock compileGraphServe(PipelineDraft.Graph graph, PipelineDraft.Node node,
+            GraphInputs prepared, List<String> refs, Map<String, Step.Inline> steps) {
+        if (refs.isEmpty()) {
+            throw new IllegalArgumentException("target node requires an input: " + node.id());
+        }
+        String targetSource = requiredNodeText(node.sourceId(), "target source", node.id());
+        RenameSpec rename = graphTargetRename(node, prepared.nodes(), prepared.inputs(), prepared.bindings(), steps);
+        String serveId = allocateServeId(graph, prepared.nodes().keySet(), node.id());
+        return new ServeBlock.Inline(serveId,
+                new FromClause.Flow(refs.stream().map(PipelineDraftCompiler::graphFromRef).toList()),
+                List.of(syncTarget(node.id(), targetSource, writeMode(node.config(), node.id()), rename, node.config())),
+                null, null);
+    }
+
+    private static String allocateServeId(PipelineDraft.Graph graph, Set<String> nodeIds, String targetNodeId) {
+        Set<String> occupiedIds = new HashSet<>(nodeIds);
+        for (PipelineDraft.Node candidate : graph.nodes()) {
+            if ("view".equals(candidate.type())) {
+                String viewId = optionalText(candidate.metadata(), "viewId");
+                if (viewId != null) {
+                    occupiedIds.add(viewId);
+                }
+            }
+        }
+        String serveId = targetNodeId + "__serve";
+        while (occupiedIds.contains(serveId)) {
+            serveId += "_";
+        }
+        return serveId;
     }
 
     private static Settings compileSettings(PipelineDraft draft) {

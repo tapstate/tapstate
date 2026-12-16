@@ -16,11 +16,17 @@ import io.tapstate.spi.store.StorePort;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 
 /** Saved refreshes and candidate queries plan from the same captured sources and compiler mappings. */
 final class DraftModelPlanner {
+    private static final String UNKNOWN_DRAFT_NODE = "unknown-draft-node";
+    private static final String INCOMPLETE_DRAFT_NODE = "incomplete-draft-node";
+
+    private record BranchCompiler(Function<String, ModelBranch> compile, String duplicateOutput) {}
+
     private final StorePort store;
     private final StoreBackedDagSource dag;
     private final PipelineDraftCompiler compiler = new PipelineDraftCompiler();
@@ -42,65 +48,85 @@ final class DraftModelPlanner {
         if (limit != null && requested == null) return List.of();
         var ids = PipelineDraftCompiler.modelNodeIds(draft);
         if (limit != null) return blocked(requested, ids, limit);
-        PipelineResource existing = existingPipeline(draft);
-        Function<String, ModelBranch> compile;
-        String duplicateOutput = null;
-        if (draft.mode() == PipelineDraft.Mode.DAG) {
-            try {
-                compile = compiler.prepareGraphModelBranches(draft, existing);
-            } catch (IllegalArgumentException invalidGraph) {
-                return blocked(requested == null ? ids : requested, ids, "invalid-draft-graph");
-            }
-        } else {
-            var wizard = draft.wizard();
-            String target = PipelineDraftCompiler.wizardModelTarget(wizard);
-            if (target != null && (wizard.root() != null && target.equals(wizard.root().id())
-                    || wizard.related().stream().anyMatch(child -> target.equals(child.id())))) {
-                duplicateOutput = target;
-            }
-            compile = id -> id.equals(target) ? compiler.compileWizardTargetModel(draft, existing)
-                    : compiler.compileWizardRelationModel(draft, id, existing);
+        var selected = requested == null ? ids : requested;
+        BranchCompiler branchCompiler = branchCompiler(draft, existingPipeline(draft));
+        if (branchCompiler == null) {
+            return blocked(selected, ids, "invalid-draft-graph");
         }
 
         var result = new ArrayList<PlannedOutput>();
         var inputs = new DraftModelInputs(store.artifacts(), store.schemas());
         var branches = new java.util.LinkedHashMap<String, ModelBranch>();
         var sourceIds = new java.util.LinkedHashSet<String>();
-        for (String id : requested == null ? ids : requested) {
-            if (id.equals(duplicateOutput)) {
-                result.add(unresolved(id, "duplicate-wizard-output-identity"));
-                continue;
-            }
-            if (!ids.contains(id)) {
-                result.add(unresolved(id, "unknown-draft-node"));
-                continue;
-            }
-            try {
-                var branch = compile.apply(id);
-                branches.put(id, branch);
-                sourceIds.addAll(branch.pipeline().sourceIds());
-            } catch (IllegalArgumentException incomplete) {
-                result.add(unresolved(id, "incomplete-draft-node"));
-            } catch (TapstateException failure) {
-                if (isTransientStoreFailure(failure)) throw failure;
-                result.add(unresolved(id, failure.code().code()));
-            }
+        for (String id : selected) {
+            compileRequestedBranch(id, ids, branchCompiler, branches, sourceIds, result);
         }
         inputs.captureDefinitions(sourceIds);
         var captured = dag.forDraftModels(inputs);
-        branches.forEach((id, branch) -> {
-            try {
-                result.addAll(captured.draftModelOutputs(id, branch, inputs, table));
-            } catch (IllegalArgumentException incomplete) {
-                result.add(unresolved(id, "incomplete-draft-node"));
-            } catch (StoreBackedDagSource.NestAliasConflictException conflict) {
-                result.add(unresolved(id, "conflicting-nest-alias"));
-            } catch (TapstateException failure) {
-                if (isTransientStoreFailure(failure)) throw failure;
-                result.add(unresolved(id, failure.code().code()));
-            }
-        });
+        branches.forEach((id, branch) -> collectBranchOutputs(captured, inputs, table, id, branch, result));
         return DraftTableModels.withSummaries(result);
+    }
+
+    private BranchCompiler branchCompiler(PipelineDraft draft, PipelineResource existing) {
+        if (draft.mode() == PipelineDraft.Mode.DAG) {
+            try {
+                return new BranchCompiler(compiler.prepareGraphModelBranches(draft, existing), null);
+            } catch (IllegalArgumentException invalidGraph) {
+                return null;
+            }
+        }
+        var wizard = draft.wizard();
+        String target = PipelineDraftCompiler.wizardModelTarget(wizard);
+        String duplicateOutput = wizardDuplicateOutput(wizard, target);
+        return new BranchCompiler(
+                id -> id.equals(target) ? compiler.compileWizardTargetModel(draft, existing)
+                        : compiler.compileWizardRelationModel(draft, id, existing),
+                duplicateOutput);
+    }
+
+    private static String wizardDuplicateOutput(PipelineDraft.Wizard wizard, String target) {
+        if (target == null) {
+            return null;
+        }
+        boolean collidesWithRoot = wizard.root() != null && target.equals(wizard.root().id());
+        boolean collidesWithRelated = wizard.related().stream().anyMatch(child -> target.equals(child.id()));
+        return collidesWithRoot || collidesWithRelated ? target : null;
+    }
+
+    private static void compileRequestedBranch(String id, Set<String> knownIds, BranchCompiler branchCompiler,
+            Map<String, ModelBranch> branches, Set<String> sourceIds, List<PlannedOutput> result) {
+        if (id.equals(branchCompiler.duplicateOutput())) {
+            result.add(unresolved(id, "duplicate-wizard-output-identity"));
+            return;
+        }
+        if (!knownIds.contains(id)) {
+            result.add(unresolved(id, UNKNOWN_DRAFT_NODE));
+            return;
+        }
+        try {
+            var branch = branchCompiler.compile().apply(id);
+            branches.put(id, branch);
+            sourceIds.addAll(branch.pipeline().sourceIds());
+        } catch (IllegalArgumentException incomplete) {
+            result.add(unresolved(id, INCOMPLETE_DRAFT_NODE));
+        } catch (TapstateException failure) {
+            if (isTransientStoreFailure(failure)) throw failure;
+            result.add(unresolved(id, failure.code().code()));
+        }
+    }
+
+    private static void collectBranchOutputs(StoreBackedDagSource captured, DraftModelInputs inputs,
+            String table, String id, ModelBranch branch, List<PlannedOutput> result) {
+        try {
+            result.addAll(captured.draftModelOutputs(id, branch, inputs, table));
+        } catch (IllegalArgumentException incomplete) {
+            result.add(unresolved(id, INCOMPLETE_DRAFT_NODE));
+        } catch (StoreBackedDagSource.NestAliasConflictException conflict) {
+            result.add(unresolved(id, "conflicting-nest-alias"));
+        } catch (TapstateException failure) {
+            if (isTransientStoreFailure(failure)) throw failure;
+            result.add(unresolved(id, failure.code().code()));
+        }
     }
 
     private PipelineResource existingPipeline(PipelineDraft draft) {
@@ -131,7 +157,7 @@ final class DraftModelPlanner {
     }
 
     private static List<PlannedOutput> blocked(Set<String> selected, Set<String> known, String diagnostic) {
-        return selected.stream().map(id -> unresolved(id, known.contains(id) ? diagnostic : "unknown-draft-node")).toList();
+        return selected.stream().map(id -> unresolved(id, known.contains(id) ? diagnostic : UNKNOWN_DRAFT_NODE)).toList();
     }
 
     private static PlannedOutput unresolved(String id, String code) {
