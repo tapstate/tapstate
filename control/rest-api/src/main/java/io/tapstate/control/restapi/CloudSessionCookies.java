@@ -1,10 +1,13 @@
 package io.tapstate.control.restapi;
 
+import io.tapstate.control.core.CloudSessionService;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.ResponseCookie;
 
+import java.time.Duration;
 import java.util.Collections;
+import java.util.Objects;
 import java.util.Optional;
 
 /** Host-only, server-managed Cloud cookies and same-origin protection for cookie-authenticated writes. */
@@ -15,9 +18,14 @@ final class CloudSessionCookies {
     private CloudSessionCookies() { }
 
     static String set(String token) {
-        // A browser-session cookie: the server, not a fixed client Max-Age, owns the sliding idle window.
+        return set(token, CloudSessionService.ABSOLUTE_TTL);
+    }
+
+    static String set(String token, Duration maxAge) {
+        Objects.requireNonNull(maxAge, "maxAge");
+        long seconds = Math.max(1L, maxAge.toSeconds());
         return ResponseCookie.from(NAME, token).httpOnly(true).secure(true).sameSite("Lax").path("/")
-                .build().toString();
+                .maxAge(seconds).build().toString();
     }
 
     static String clear() {

@@ -37,12 +37,27 @@ final class BootstrapCloudSessions implements CloudSessionStore, AutoCloseable {
     }
     @Override public synchronized Optional<CloudSessionRecord> authenticate(CloudSessionIdentity expected, String jwt,
             String secretHash, Instant now, Instant idleExpiresAt) {
+        return authenticate(expected, jwt, secretHash, now, idleExpiresAt, null);
+    }
+    @Override public synchronized Optional<CloudSessionRecord> authenticate(CloudSessionIdentity expected, String jwt,
+            String secretHash, Instant now, Instant idleExpiresAt, Instant createdAfter) {
         active(); var original = sessions.get(jwt);
         if (!identity.equals(expected) || original == null || original.revoked() || revoked.contains(jwt)
                 || !sameSecret(original.secretHash(), secretHash) || !original.idleExpiresAt().isAfter(now)) return Optional.empty();
+        Instant candidateIdle = idleExpiresAt;
+        if (createdAfter != null) {
+            if (!createdAfter.isBefore(now) || !original.createdAt().isAfter(createdAfter)) return Optional.empty();
+            Instant absoluteExpires = original.createdAt().plus(java.time.Duration.between(createdAfter, now));
+            if (candidateIdle.isAfter(absoluteExpires)) candidateIdle = absoluteExpires;
+        }
+        Instant nextIdle = candidateIdle.isAfter(original.idleExpiresAt()) ? candidateIdle : original.idleExpiresAt();
+        if (createdAfter != null) {
+            Instant absoluteExpires = original.createdAt().plus(java.time.Duration.between(createdAfter, now));
+            if (nextIdle.isAfter(absoluteExpires)) nextIdle = absoluteExpires;
+        }
         var touched = new CloudSessionRecord(original.identity(), original.jwtId(), original.secretHash(), original.userId(),
                 original.scope(), false, original.createdAt(), now.isAfter(original.lastUsedAt()) ? now : original.lastUsedAt(),
-                idleExpiresAt.isAfter(original.idleExpiresAt()) ? idleExpiresAt : original.idleExpiresAt(), original.clusterContext());
+                nextIdle, original.clusterContext());
         sessions.put(jwt, touched); return Optional.of(touched);
     }
     @Override public synchronized boolean logout(CloudSessionIdentity expected, String jwt, String secretHash, Instant now) {
