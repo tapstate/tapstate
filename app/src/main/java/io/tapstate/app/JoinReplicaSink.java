@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import com.hazelcast.function.SupplierEx;
 import com.hazelcast.core.HazelcastInstance;
+import io.tapstate.adapters.mongostore.MongoJoinResultStore;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
@@ -112,12 +113,19 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
                             java.util.concurrent.ForkJoinPool.commonPool(), state));
                 }
                 guard.run();
-                var checkpoint = prepared.results().admit(proof.challenge(), proof.receipt(), target.contract(), prepared.anchors());
-                for (var next : others) {
-                    var submitted = next.proof();
-                    var other = next.prepared().results().admit(submitted.challenge(), submitted.receipt(),
-                            next.target().contract(), next.prepared().anchors());
-                    if (!checkpoint.equals(other)) throw NativeJoinTargetApplications.refused(prepared.pipeline());
+                MongoJoinResultStore.Checkpoint checkpoint;
+                if (others.isEmpty()) {
+                    checkpoint = prepared.results().admit(proof.challenge(), proof.receipt(), target.contract(), prepared.anchors());
+                } else {
+                    var roster = new java.util.ArrayList<MongoJoinResultStore.Admission>();
+                    roster.add(new MongoJoinResultStore.Admission(prepared.results(), proof.challenge(), proof.receipt(),
+                            target.contract(), prepared.anchors()));
+                    for (var next : others) {
+                        var submitted = next.proof();
+                        roster.add(new MongoJoinResultStore.Admission(next.prepared().results(), submitted.challenge(),
+                                submitted.receipt(), next.target().contract(), next.prepared().anchors()));
+                    }
+                    checkpoint = prepared.results().admitTogether(roster);
                 }
                 candidate.coordinate(step, fact.stream(), peers);
                 coordinated = true;

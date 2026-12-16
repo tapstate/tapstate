@@ -107,8 +107,13 @@ class PreparedSrsSnapshotIT {
             }).when(target).reconcile(org.mockito.ArgumentMatchers.anyMap(), org.mockito.ArgumentMatchers.anyLong(),
                     org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
             java.util.function.Supplier<Optional<JoinReplicaPreparation>> open = () ->
-                    JoinReplicaPreparation.prepare(f.domain, settings, "join", plan, inputs, "physical", authority, () -> {});
+                    JoinReplicaPreparation.prepare(f.domain, settings, "join", plan, inputs, "physical", authority, (replica, chain) -> {}, () -> {});
             assertThat(open.get()).isEmpty();
+            org.mockito.Mockito.when(settings.get(identity)).thenReturn(Optional.empty());
+            assertThatThrownBy(open::get).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
+            org.mockito.Mockito.when(settings.get(identity)).thenReturn(
+                    Optional.of(new SrsReplicaSettingsStore.Settings(identity, true, key, 1)));
             f.database.getCollection(reserved.collection()).insertMany(List.of(
                     new org.bson.Document("_id", 1).append("code", 7),
                     new org.bson.Document("_id", 2).append("code", 7)));
@@ -132,7 +137,7 @@ class PreparedSrsSnapshotIT {
             signer.update(pending);
             java.util.function.Supplier<JoinReplicaPreparation.Authorized> submitted = () ->
                     JoinReplicaPreparation.submitted(f.domain, settings, "join", plan, inputs, destination,
-                            issuer.getPublic(), () -> {}).orElseThrow();
+                            issuer.getPublic(), (replica, chain) -> {}, () -> {}).orElseThrow();
             assertThatThrownBy(submitted::get).isInstanceOf(TapstateException.class);
             var signature = signer.sign();
             requestStore.submit(destination.contract(), signature);

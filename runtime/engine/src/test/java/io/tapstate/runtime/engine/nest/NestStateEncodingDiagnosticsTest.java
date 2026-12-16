@@ -25,7 +25,7 @@ class NestStateEncodingDiagnosticsTest {
     @Test void typedPrivateRowRoundTripsWithItsOriginalFieldOrderAndConversionMetadata() {
         var instant = java.time.Instant.parse("2026-12-11T01:02:03.123456789Z");
         var converted = new io.tapstate.core.event.ConvertedValue(
-                new Bytes((byte) 4, new byte[]{1, 2}), "BINARY", "TapBinary", "source metadata", null);
+                new Bytes((byte) 4, new byte[]{1, 2}), "BINARY", "TapBinary", "source metadata\uD800", null);
         var row = new java.util.LinkedHashMap<String, Object>();
         row.put("$numberInt", "ordinary source field");
         row.put("explicitNull", null);
@@ -52,9 +52,10 @@ class NestStateEncodingDiagnosticsTest {
         var second = new NestElement(reference, null, new SourceOrder(1, 18), positions);
         var move = new ParkedSubtree.Move(List.of(41), List.of(42), order,
                 new RootMoveAcks.Ticket(new java.util.UUID(2, 3), new java.util.UUID(5, 7), 11));
-        var target = new NestBinding.OutputTarget("sink", "orders", "source", List.of("id"), List.of());
+        var target = new NestBinding.OutputTarget("sink\uD800", "orders\uD800", "source\uD800",
+                List.of("id\uD800"), List.of("conflict\uD800"));
         var history = NestOutputHistory.initialized(Map.of(target,
-                new NestOutputHistory.Last(true, Map.of("id", 41L), positions)));
+                new NestOutputHistory.Last(true, Map.of("id\uD800", 41L), positions)));
         var parked = new ParkedSubtree(List.of(first, second), 2, new ParkedSubtree.Transfer(move, history));
 
         assertThat(NestStateEncoding.decode("parking", NestStateEncoding.encode(parked))).isEqualTo(parked);
@@ -75,6 +76,42 @@ class NestStateEncodingDiagnosticsTest {
                         assertThat(error.getCause()).isNull();
                     });
         }
+    }
+
+    @Test void arraysKeepTheirLeafTypeAndDimensions() {
+        for (Object array : List.of(new int[][]{{1, 2}, {3}}, new Short[]{1, 2},
+                new java.time.Instant[]{java.time.Instant.EPOCH}, new String[][]{{"x"}})) {
+            var restored = (Map<?, ?>) NestStateEncoding.decode("lookup", NestStateEncoding.encode(Map.of("v", array)));
+            assertThat(java.util.Objects.deepEquals(restored.get("v"), array)).isTrue();
+        }
+    }
+
+    @Test void restoredReferenceTuplesAddressTheSameHazelcastEntry() {
+        var key = NestKeys.stateKeyOf(Map.of("id", 41), List.of("id"), "nest.test", "source", "root");
+        var restored = NestStateEncoding.decodeRoute(NestStateEncoding.encodeRoute(key));
+        var serialization = new com.hazelcast.internal.serialization.impl.DefaultSerializationServiceBuilder().build();
+        try {
+            com.hazelcast.internal.serialization.Data restoredData = serialization.toData(restored);
+            com.hazelcast.internal.serialization.Data originalData = serialization.toData(key);
+            assertThat(restoredData).isEqualTo(originalData);
+        } finally {
+            serialization.dispose();
+        }
+    }
+
+    @Test void deeplyNestedSourceMapsRoundTrip() {
+        Object nested = "leaf";
+        for (int i = 0; i < 75; i++) nested = Map.of("level", nested);
+        var row = Map.of("v", nested);
+        assertThat(NestStateEncoding.decode("lookup", NestStateEncoding.encode(row))).isEqualTo(row);
+    }
+
+    @Test void elementPathsPreserveUtf16CodeUnits() {
+        var path = List.of("items\uD800");
+        var ref = new ElementRef(path, 1, List.of(2), null);
+        var parked = new ParkedSubtree(List.of(new NestElement(ref, Map.of("id", 2),
+                new SourceOrder(1, 1), Map.of())), 1, null);
+        assertThat(NestStateEncoding.decode("parking", NestStateEncoding.encode(parked))).isEqualTo(parked);
     }
 
     @Test void unsupportedKeyNamesItsSourceFieldAndPurpose() {

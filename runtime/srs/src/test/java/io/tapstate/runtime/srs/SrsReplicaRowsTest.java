@@ -22,6 +22,21 @@ class SrsReplicaRowsTest {
     private static final long GENERATION = 3;
     private static final long SEQUENCE = 18;
 
+    @Test
+    void selectedLookupAcceptsANullSingleColumnIdentity() {
+        var rows = new SrsReplicaRows(TARGET, List.of(ID), ID, PRESERVED);
+        var source = java.util.Collections.<String, Object>singletonMap(ID, null);
+        var physical = rows.snapshot(Envelope.read(1, "orders", source, null)).after();
+        io.tapstate.spi.store.SrsReplicaLookup store = (id, generation, keyVersion, required, index, equalities) -> {
+            assertThat(equalities).containsExactly(source);
+            return java.util.Optional.of(List.of(physical));
+        };
+        var id = new io.tapstate.spi.store.SrsReplicaId(new io.tapstate.spi.store.CacheBusinessScope("site", 1, "cache"),
+                "source", "capture", "sales", "", "orders");
+        assertThat(new SrsReplicaLookup(store, rows).selected(id, 1, 1, -1, Map.of("picked", source)))
+                .contains(Map.of("picked", source));
+    }
+
     @Test void aStableSourceKeyCanDifferFromThePhysicalReplicaIdentity() {
         var rows = new SrsReplicaRows(TARGET, List.of("id"), ID, PRESERVED);
         var original = Map.<String, Object>of("id", 2, "name", "bo");

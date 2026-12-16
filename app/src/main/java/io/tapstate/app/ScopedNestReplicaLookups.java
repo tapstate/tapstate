@@ -334,7 +334,8 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                             Map.of("source", id.sourceId(), "table", id.table()), invalid);
                 }
                 var control = stores.controls().load(id).orElseThrow(() -> unavailable(null));
-                if (!sameGeneration(control) || control.canRead(generation, input.keyVersion(), input.floor())) {
+                if (!sameGeneration(control) || control.pendingWrite() == null
+                        && control.canRead(generation, input.keyVersion(), input.floor())) {
                     throw unavailable(null);
                 }
                 pause();
@@ -359,7 +360,8 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 var control = stores.controls().load(id).orElse(null);
                 if (control != null && (generation != 0 ? !sameGeneration(control)
                         : control.keyVersion() != input.keyVersion())) throw unavailable(null);
-                if (control != null && control.canRead(control.generation(), input.keyVersion(), required)) {
+                if (control != null && control.pendingWrite() == null
+                        && control.canRead(control.generation(), input.keyVersion(), required)) {
                     generation = control.generation();
                     applied = control.acknowledgedThrough();
                     if (lookup == null) {

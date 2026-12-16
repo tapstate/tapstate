@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Executor;
+import java.util.function.BiConsumer;
 
 /** Resolve only this pipeline's pinned snapshot and its original capture coordinates. */
 record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore results,
@@ -73,16 +74,16 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
 
     static Optional<Authorized> submitted(MongoCacheDomain cache, SrsReplicaSettingsStore settings,
             String step, JoinPlan plan, Map<String, Input> inputs, Target target, java.security.PublicKey publicKey,
-            Runnable active) {
+            BiConsumer<SrsReplicaId, String> requireHealthy, Runnable active) {
         var run = inputs.get(plan.factSource().name()).binding().run();
         var proof = cache.submittedJoinTarget(run.scope(), run.originalClaim(), step, target.contract(), publicKey, active);
-        return prepare(cache, settings, step, plan, inputs, proof.challenge().destination(), proof.authority(), active)
+        return prepare(cache, settings, step, plan, inputs, proof.challenge().destination(), proof.authority(), requireHealthy, active)
                 .map(prepared -> new Authorized(prepared, proof, target));
     }
 
     static Optional<JoinReplicaPreparation> prepare(MongoCacheDomain cache, SrsReplicaSettingsStore settings,
             String step, JoinPlan plan, Map<String, Input> inputs, String destination,
-            JoinTargetAllocation authority, Runnable active) {
+            JoinTargetAllocation authority, BiConsumer<SrsReplicaId, String> requireHealthy, Runnable active) {
         var fact = inputs.get(plan.factSource().name()).binding().run();
         var stores = cache.runtimeSrs(fact.cacheScope(), active);
         var controls = cache.srsReplicaControls(fact.cacheScope(), active);
@@ -113,7 +114,7 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
             long keyVersion = 0;
             if (!alias.equals(plan.factSource())) {
                 var configured = settings.get(identity).filter(SrsReplicaSettingsStore.Settings::enabled);
-                if (configured.isEmpty()) return Optional.empty();
+                if (configured.isEmpty()) throw unavailable(run.miningChainId());
                 if (input.replayKey() != null && (!identity.equals(input.identity())
                         || !input.replayKey().equals(DimensionKey.proven(model.table().primaryKey(), configured.get()))))
                     throw unavailable(run.miningChainId());
@@ -124,7 +125,10 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                 var current = controls.load(id).orElse(null);
                 keyVersion = configured.get().keyVersion();
                 if (current == null || !current.canRead(current.generation(), keyVersion, floor)
-                        || current.pendingWrite() != null) return Optional.empty();
+                        || current.pendingWrite() != null) {
+                    requireHealthy.accept(id, run.miningChainId());
+                    return Optional.empty();
+                }
                 generation = current.generation();
                 var rows = NativeSrsReplicaCoordinator.target(model.table(), key, current.collection()).rows();
                 dimensions.put(alias.name(), new JoinReplicaMatches.Dimension(
@@ -144,7 +148,13 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
         }
         var lookup = (SrsReplicaScan) cache.srsReplicaLookup(fact.cacheScope(), active);
         var matches = new JoinReplicaMatches(plan, dimensions, lookup, new SrsReplicaScan.Budget(256, 1024 * 1024));
-        if (!matches.prepare()) return Optional.empty();
+        if (!matches.prepare()) {
+            for (var dimension : dimensions.values()) {
+                var id = dimension.table().id();
+                requireHealthy.accept(id, fact.miningChainId());
+            }
+            return Optional.empty();
+        }
         return Optional.of(new JoinReplicaPreparation(matches, results, Map.copyOf(anchors),
                 fact.scope().pipelineId(), Map.copyOf(inputs), stores, controls));
     }

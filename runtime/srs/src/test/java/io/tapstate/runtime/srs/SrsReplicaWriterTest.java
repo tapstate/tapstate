@@ -100,6 +100,23 @@ class SrsReplicaWriterTest {
         assertThat(store.current.pendingWrite()).isNotNull();
     }
 
+    @Test
+    void firstGroupRejectionReleasesAnIntentContainingALaterKeyMove() {
+        var store = new Control(catchingUp());
+        var target = new Target(store);
+        var writer = new SrsReplicaWriter(store, target, OWNER);
+        var before = Envelope.insert(1, "orders", Map.of("key", "first"), null);
+        var delete = Envelope.delete(2, "orders", Map.of("key", "old"), null);
+        var insert = Envelope.insert(2, "orders", Map.of("key", "new"), null);
+        var completion = writer.replay(store.current, 5,
+                List.of(List.of(before), List.of(delete, insert))).toCompletableFuture();
+        target.replies.getFirst().completeExceptionally(rejected());
+        assertThatThrownBy(completion::join).hasCauseInstanceOf(SinkWriteNotApplied.class);
+        assertThat(target.calls).containsExactly(List.of(before));
+        assertThat(store.current.acknowledgedThrough()).isEqualTo(4);
+        assertThat(store.current.pendingWrite()).isNull();
+    }
+
     private static SinkWriteNotApplied rejected() {
         return new SinkWriteNotApplied(new TapstateException(CaptureError.SRS_NOT_RECOVERABLE,
                 Map.of("chain", "capture"), null));

@@ -2,12 +2,14 @@ package io.tapstate.runtime.engine.join;
 
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.jet.core.AbstractProcessor;
+import com.hazelcast.jet.core.Processor;
 import com.hazelcast.jet.core.Watermark;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.lifecycle.Stage;
 import io.tapstate.core.lifecycle.Staged;
+import io.tapstate.runtime.engine.StageTimer;
 import io.tapstate.runtime.engine.ChainAxes;
 import io.tapstate.runtime.engine.FrontierOrders;
 import io.tapstate.runtime.engine.LevelBounds;
@@ -39,6 +41,7 @@ public record ReplicaSnapshotInputs(JoinStoresBinding state, Map<String, Long> e
         private final ChainAxes axes;
         private final Map<String, Watermark> arrived = new LinkedHashMap<>();
         private final ArrayDeque<Watermark> outgoing = new ArrayDeque<>();
+        private StageTimer timer = StageTimer.none(Stage.JOIN);
 
         Gather(String pipeline, String step, Map<String, Long> epochs, Map<Integer, List<String>> inputs, ChainAxes axes) {
             this.pipeline = pipeline;
@@ -52,7 +55,20 @@ public record ReplicaSnapshotInputs(JoinStoresBinding state, Map<String, Long> e
 
         @Override public Stage stage() { return Stage.JOIN; }
 
+        @Override protected void init(Processor.Context context) {
+            timer = StageTimer.of(stage(), context);
+        }
+
         @Override protected boolean tryProcess(int ordinal, Object item) {
+            long started = timer.begin();
+            try {
+                return gather(ordinal, item);
+            } finally {
+                timer.end(started);
+            }
+        }
+
+        private boolean gather(int ordinal, Object item) {
             if (!(item instanceof Envelope event) || !inputs.get(ordinal).contains(event.src())
                     || event.position() == null || event.position().order() == null) throw refused();
             var order = event.position().order();

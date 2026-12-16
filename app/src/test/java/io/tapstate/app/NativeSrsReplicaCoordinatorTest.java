@@ -73,6 +73,43 @@ class NativeSrsReplicaCoordinatorTest {
     }
 
     @Test
+    void snapshotPreparationStopsWaitingForAReplicaWithAKnownPlacementFailure() {
+        var fixture = new Fixture();
+        when(fixture.controls.reserveFirst(ID, 1)).thenThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                Map.of("id", TABLE, "field", "collection"), null));
+        fixture.reconcile();
+        var run = new SrsConsumerRun(new PipelineIntentScope("cluster", 1, "cache", "flow", 1),
+                CHAIN, SOURCE, 1, "owner", "boot", 1, 1, 0);
+        var logged = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of(TABLE, 100L), CHAIN, CAPTURE);
+        var table = new SourceTable(TABLE, List.of(new SourceField("_id", "objectId")), List.of("_id"), List.of());
+        var child = new OperatorCoordinatePlan.SnapshotChild("step", "assembler", SOURCE, "customers", TABLE,
+                TABLE, 1, List.of("_id"), 100);
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        Runnable guard = () -> {
+            if (attempts.incrementAndGet() > 1) throw new AssertionError("waited again after the placement failure");
+        };
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> fixture.coordinator.prepareSnapshot(child, fixture.source, table, logged, guard))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+    }
+
+    @Test
+    void anIncompleteSnapshotRowRetainsTheRegisteredReplicaDiagnostic() {
+        var control = new SrsReplicaControl(ID, ID.shortName(0), 1, 1, 1,
+                SrsReplicaControl.Phase.BUILDING, "writer", null, ANCHOR, null, -1, HOME);
+        var rows = new io.tapstate.runtime.srs.SrsReplicaRows(control.collection(), List.of("_id"), "_id", "source_id");
+        var row = new io.tapstate.core.event.Envelope(io.tapstate.core.event.Op.READ, 0L, TABLE, null,
+                Map.of("code", 7), null);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NativeSrsReplicaTable.snapshotRow(control, rows, row))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(IoError.SRS_REPLICA_INSERT_AFTER_INCOMPLETE);
+                    assertThat(error.args()).containsEntry("source", SOURCE).containsEntry("table", TABLE)
+                            .containsEntry("sequence", ANCHOR.sequence()).containsEntry("fields", "_id");
+                });
+    }
+
+    @Test
     void aLegacyWriterBlocksPlacementUntilItDrains() {
         var fixture = new Fixture();
         var legacy = new SrsReplicaControl(ID, ID.shortName(0), 1, 1, 1, SrsReplicaControl.Phase.READY,
@@ -179,7 +216,7 @@ class NativeSrsReplicaCoordinatorTest {
             var cache = mock(MongoCacheDomain.class);
             when(bound.cache()).thenReturn(cache);
             when(bound.preparation()).thenReturn(CACHE);
-            when(cache.srsReplicaControls(CACHE.businessScope(), ACTIVE)).thenReturn(controls);
+            when(cache.srsReplicaControls(eq(CACHE.businessScope()), any(Runnable.class))).thenReturn(controls);
             when(controls.placeDrained(anyMap())).thenReturn(true);
             var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class), log, mock(SrsConsumerStore.class));
             when(cache.runtimeSrs(CACHE.businessScope(), ACTIVE)).thenReturn(stores);

@@ -84,17 +84,21 @@ public final class SrsReplicaWriter {
         var pending = control.beginWrite(owner, operation);
         if (!store.replace(control, pending)) throw fenced();
         CompletionStage<Void> landed = CompletableFuture.completedFuture(null);
+        var attempted = new java.util.concurrent.atomic.AtomicInteger();
         for (List<Envelope> group : groups) {
             if (group.isEmpty()) continue;
-            landed = landed.thenCompose(ignored -> sink.write(group).thenAccept(result -> {
-                if (result.acknowledgedRows() != group.size()) {
-                    throw unrecoverable(control);
-                }
-            }));
+            landed = landed.thenCompose(ignored -> {
+                attempted.incrementAndGet();
+                return sink.write(group).thenAccept(result -> {
+                    if (result.acknowledgedRows() != group.size()) {
+                        throw unrecoverable(control);
+                    }
+                });
+            });
         }
         return landed.whenComplete((ignored, failure) -> {
             // A receipt for one sink call says nothing about any earlier call in this intent.
-            if (groups.size() == 1 && provedNotApplied(failure)
+            if (attempted.get() == 1 && provedNotApplied(failure)
                     && !store.replace(pending, pending.rejectWrite(owner, operation))) {
                 throw fenced();
             }

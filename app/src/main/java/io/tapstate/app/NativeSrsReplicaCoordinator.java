@@ -33,7 +33,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     private final Map<SrsReplicaId, SrsReplicaJob> running = new HashMap<>();
     private final Map<String, SrsReplicaJob> jobs = new HashMap<>();
     private final Map<SrsReplicaId, String> homes = new HashMap<>();
-    private final Map<SrsReplicaId, io.tapstate.core.lifecycle.ObservationFailure> placementFailures = new HashMap<>();
+    private final Map<SrsReplicaId, TapstateException> placementFailures = new HashMap<>();
     private final Map<SrsReplicaId, CompletableFuture<SrsReplicaControl>> handoffs = new HashMap<>();
 
     NativeSrsReplicaCoordinator(MongoConfigurationDomain configuration, StorageRuntime.Bound bound, ThreeLayerStorePort port,
@@ -86,7 +86,8 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         for (;;) {
             current.run();
             var control = controls.load(input.id()).orElse(null);
-            if (control != null && control.canRead(control.generation(), input.keyVersion(), floor)) {
+            if (control != null && control.pendingWrite() == null
+                    && control.canRead(control.generation(), input.keyVersion(), floor)) {
                 var projection = target(model, setting.rowKey(), control.collection());
                 var index = child.association().stream().map(projection.rows()::lookupField).toList();
                 if (!index.equals(List.of("_id")) && projection.model().indexes().stream().noneMatch(i -> i.fields().equals(index))) {
@@ -95,7 +96,10 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 return new ScopedNestReplicaLookups.SnapshotInput(input, child.ordinal(), child.stream(),
                         control.generation(), logged.snapshotEpoch(), child.maxRows(), ScopedNestReplicaLookups.TREE_BYTES);
             }
-            if (control != null && control.keyVersion() > input.keyVersion()) throw ThreeLayerStorePort.refused();
+            requireHealthy(input.id(), logged.run().miningChainId());
+            if (configuration.srsReplicaSettings().get(identity).filter(SrsReplicaSettingsStore.Settings::enabled)
+                    .map(SrsReplicaSettingsStore.Settings::keyVersion).orElse(-1L) != input.keyVersion()
+                    || control != null && control.keyVersion() > input.keyVersion()) throw ThreeLayerStorePort.refused();
             try {
                 Thread.sleep(100);
             } catch (InterruptedException stopped) {
@@ -264,7 +268,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 } catch (TapstateException unproved) {
                     if (unproved.code() != IoError.DOCUMENT_UNREADABLE || !"collection".equals(unproved.args().get("field")))
                         throw unproved;
-                    placementFailures.computeIfAbsent(id, ignored -> PipelineFailures.of(id.sourceId(), unproved, Map.of("truncated", true)));
+                    placementFailures.putIfAbsent(id, unproved);
                     continue;
                 }
             }
@@ -368,13 +372,26 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 .map(setting -> setting.identity().table()).collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
 
+    private Optional<Throwable> jobFailure(SrsReplicaId id) {
+        var job = running.get(id);
+        return job == null ? Optional.empty() : job.failure(id.table())
+                .filter(cause -> !(cause instanceof SrsReplicaControlStore.InitialBuildDeferred));
+    }
+
+    synchronized void requireHealthy(SrsReplicaId id, String chain) {
+        var placementFailure = placementFailures.get(id);
+        if (placementFailure != null) throw placementFailure;
+        jobFailure(id).ifPresent(failure -> {
+            Throwable cause = failure instanceof InitializationFailed initialization ? initialization.getCause() : failure;
+            if (cause instanceof TapstateException coded) throw coded;
+            throw new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", chain), cause);
+        });
+    }
+
     synchronized io.tapstate.core.lifecycle.ObservationFailure failure(SrsReplicaId id) {
         var placementFailure = placementFailures.get(id);
-        if (placementFailure != null) return placementFailure;
-        var job = running.get(id);
-        if (job == null) return null;
-        return job.failure(id.table())
-                .filter(cause -> !(cause instanceof SrsReplicaControlStore.InitialBuildDeferred)).map(failure -> {
+        if (placementFailure != null) return PipelineFailures.of(id.sourceId(), placementFailure, Map.of("truncated", true));
+        return jobFailure(id).map(failure -> {
             Throwable cause = failure instanceof InitializationFailed initialization ? initialization.getCause() : failure;
             if (cause instanceof TapstateException rejected && (NativeSrsReplicaTable.isImageFailure(rejected.code())
                     || failure instanceof InitializationFailed initialization && initialization.missingTarget())) {

@@ -139,7 +139,7 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
         }).toList();
         return StoreIo.call(() -> transact(id, false, session -> {
             SrsReplicaControl held = load(session, id);
-            if (held == null || !held.canRead(generation, keyVersion, requiredSequence)) return Optional.empty();
+            if (held == null || held.pendingWrite() != null || !held.canRead(generation, keyVersion, requiredSequence)) return Optional.empty();
             if (filters.isEmpty()) return Optional.of(noPredicates);
             var index = new Document();
             fields.forEach(field -> index.append(field, 1));

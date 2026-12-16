@@ -30,7 +30,7 @@ public final class SrsReplicaLookup {
         selected.forEach((key, row) ->
                 bySelection.put(key, rows.identity(row, SrsReplicaRows.Reason.UPDATE_KEY_UNPROVEN)));
         var predicates = bySelection.values().stream().distinct()
-                .map(value -> Map.of(identity, value)).toList();
+                .map(value -> java.util.Collections.singletonMap(identity, value)).toList();
         return store.matching(id, generation, keyVersion, requiredSequence, List.of(identity), predicates)
                 .map(matches -> {
                     Map<Bytes, Map<String, Object>> byIdentity = new HashMap<>();
@@ -45,7 +45,7 @@ public final class SrsReplicaLookup {
     }
 
     private static Bytes identityKey(String field, Object value) {
-        return new Bytes((byte) 0, RowKeyV1.encode(Map.of(field, value)));
+        return new Bytes((byte) 0, RowKeyV1.encode(java.util.Collections.singletonMap(field, value)));
     }
 
     public Optional<List<Map<String, Object>>> matching(SrsReplicaId id, long generation, long keyVersion,

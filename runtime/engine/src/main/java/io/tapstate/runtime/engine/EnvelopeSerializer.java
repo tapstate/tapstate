@@ -40,7 +40,8 @@ public final class EnvelopeSerializer implements StreamSerializer<Envelope> {
     /** The type id for this serializer; must be unique across the platform's Hazelcast serialization config. */
     public static final int TYPE_ID = 10002;
 
-    // An older reader must reject a guarded delete instead of silently dropping its condition.
+    // Older readers reject events whose conditions or update evidence they cannot preserve.
+    private static final String DELTA = "row-with-delta";
     private static final String GUARDED_DELETE = "delete-with-owner";
     private static final int ABSENT = -1;
 
@@ -51,7 +52,10 @@ public final class EnvelopeSerializer implements StreamSerializer<Envelope> {
 
     @Override
     public void write(ObjectDataOutput out, Envelope envelope) throws IOException {
-        out.writeString(envelope.deleteOwnerFields().isEmpty() ? envelope.op().symbol() : GUARDED_DELETE);
+        boolean delta = envelope.rowDelta() != null;
+        String symbol = envelope.deleteOwnerFields().isEmpty() ? envelope.op().symbol() : GUARDED_DELETE;
+        out.writeString(delta ? DELTA : symbol);
+        if (delta) out.writeString(symbol);
         out.writeLong(envelope.ts());
         out.writeString(envelope.src());
         writeRow(out, envelope.before());
@@ -62,11 +66,20 @@ public final class EnvelopeSerializer implements StreamSerializer<Envelope> {
         if (!envelope.deleteOwnerFields().isEmpty()) {
             writeNames(out, new LinkedHashSet<>(envelope.deleteOwnerFields()));
         }
+        if (delta) {
+            var evidence = envelope.rowDelta();
+            out.writeString(evidence.stableKey());
+            writeNames(out, new LinkedHashSet<>(evidence.assignments()));
+            writeNames(out, new LinkedHashSet<>(evidence.removals()));
+            out.writeBoolean(evidence.completeImages());
+        }
     }
 
     @Override
     public Envelope read(ObjectDataInput in) throws IOException {
         String symbol = in.readString();
+        boolean delta = DELTA.equals(symbol);
+        if (delta) symbol = in.readString();
         boolean guarded = GUARDED_DELETE.equals(symbol);
         Op op = guarded ? Op.DELETE : Op.fromSymbol(symbol);
         long ts = in.readLong();
@@ -77,7 +90,10 @@ public final class EnvelopeSerializer implements StreamSerializer<Envelope> {
         Map<String, ChainPosition> positions = readPositions(in);
         Set<String> removed = readNames(in);
         Envelope row = new Envelope(op, ts, src, before, after, schema, positions, removed);
-        return guarded ? row.withDeleteOwnerFields(List.copyOf(readNames(in))) : row;
+        if (guarded) row = row.withDeleteOwnerFields(List.copyOf(readNames(in)));
+        if (delta) row = row.withRowDelta(new io.tapstate.core.event.RowDelta(in.readString(),
+                List.copyOf(readNames(in)), List.copyOf(readNames(in)), in.readBoolean()));
+        return row;
     }
 
     /**

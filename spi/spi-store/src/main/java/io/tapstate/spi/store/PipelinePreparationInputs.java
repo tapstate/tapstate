@@ -52,7 +52,7 @@ public record PipelinePreparationInputs(String pipelineHash,Map<String,String> s
     public static PipelineResource withDirectRoutes(PipelineResource pipeline, Set<String> bindings) {
         if (bindings.isEmpty()) return pipeline;
         var references = pipeline.sources().stream().map(ref -> bindings.contains(ref.binding())
-                ? SourceRef.of(ref.id(), false, ref.nodeConfig(), ref.alias()) : ref).toList();
+                ? SourceRef.of(ref.id(), false, ref.nodeConfig(), ref.alias(), ref.startFrom()) : ref).toList();
         return new PipelineResource(pipeline.id(), pipeline.metadata(), references, pipeline.transforms(), pipeline.view(),
                 pipeline.serve(), pipeline.settings(), pipeline.experimental());
     }

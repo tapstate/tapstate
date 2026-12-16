@@ -42,7 +42,8 @@ final class MongoSrsBatchCheckpointStore implements SrsBatchCheckpointStore {
     private final MongoDatabase database;
     private final CacheBusinessScope scope;
     private final Runnable requireActive;
-    private final Map<String, Document> pruneAfter = new java.util.concurrent.ConcurrentHashMap<>();
+    private record PruneCursor(long revision, Document after, Document through) { }
+    private final Map<String, PruneCursor> pruneAfter = new java.util.concurrent.ConcurrentHashMap<>();
 
     MongoSrsBatchCheckpointStore(MongoClient client, MongoDatabase database, CacheBusinessScope scope, Runnable requireActive) {
         this.client = client;
@@ -94,7 +95,8 @@ final class MongoSrsBatchCheckpointStore implements SrsBatchCheckpointStore {
     @Override public void prune(String chain, long policyRevision, Instant now, WorkloadClaimFence fence) {
         requireActive.run();
         var chains = new MongoSrsChainStore(client, database, scope);
-        var after = pruneAfter.get(chain);
+        var cursor = pruneAfter.get(chain);
+        var after = cursor != null && cursor.revision() == policyRevision ? cursor : null;
         var next = StoreIo.call(() -> {
             try (var session = client.startSession()) {
                 return session.withTransaction(() -> {
@@ -103,10 +105,17 @@ final class MongoSrsBatchCheckpointStore implements SrsBatchCheckpointStore {
                     var root = chains.reserveRetentionRevision(session, chain, policyRevision, fence);
                     if (root == null) return after;
                     var policy = MongoSrsChainStore.readRetentionPolicy(root).orElseThrow();
-                    var range = new Document("$lt", batchId(chain, Long.MAX_VALUE, Long.MAX_VALUE));
-                    if (after == null) range.append("$gte", batchId(chain, 0, Long.MIN_VALUE));
-                    else range.append("$gt", after);
                     var collection = SystemCollections.SRS_BATCH_CHECKPOINTS.on(database);
+                    var originalRange = new Document("$gte", batchId(chain, 0, Long.MIN_VALUE))
+                            .append("$lt", batchId(chain, Long.MAX_VALUE, Long.MAX_VALUE));
+                    var last = after == null ? collection.find(session, new Document("_id", originalRange)
+                                    .append("captureId", fence.key().resourceId()))
+                            .sort(new Document("_id", -1)).limit(1).first() : null;
+                    if (after == null && last == null) return null;
+                    var through = after == null ? last.get("_id", Document.class) : after.through();
+                    var range = new Document("$lte", through);
+                    if (after == null) range.append("$gte", batchId(chain, 0, Long.MIN_VALUE));
+                    else range.append("$gt", after.after());
                     var page = collection.find(session, new Document("_id", range)
                                     .append("captureId", fence.key().resourceId()))
                             .sort(new Document("_id", 1)).limit(PRUNE_PAGE).into(new ArrayList<>());
@@ -120,7 +129,9 @@ final class MongoSrsBatchCheckpointStore implements SrsBatchCheckpointStore {
                     }
                     if (!remove.isEmpty()) collection.deleteMany(session, new Document("_id", new Document("$in", remove)));
                     requireActive.run();
-                    return page.size() == PRUNE_PAGE ? page.getLast().get("_id", Document.class) : null;
+                    // A finite pass revisits retained rows even while new batches keep arriving.
+                    return page.size() == PRUNE_PAGE && !page.getLast().get("_id", Document.class).equals(through)
+                            ? new PruneCursor(policyRevision, page.getLast().get("_id", Document.class), through) : null;
                 }, TRANSACTION);
             }
         });

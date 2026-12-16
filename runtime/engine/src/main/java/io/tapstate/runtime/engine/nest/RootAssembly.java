@@ -196,12 +196,12 @@ public final class RootAssembly implements Serializable {
     Map<String, Object> coldState() {
         var nodes = new ColdNodes();
         var state = doc("rootRow", value(rootFields), "rootOrder", order(rootOrder), "rootPresent", rootPresent,
-                "flatFields", flatFields == null ? null : entries(flatFields, key -> key, keys -> List.copyOf(keys)),
+                "flatFields", flatFields == null ? null : entries(flatFields, NestStateEncoding::value, keys -> array(keys, NestStateEncoding::value)),
                 "missing", missingObjectReferences == null ? null : array(missingObjectReferences,
-                        ref -> doc("path", ref.path(), "namespace", ref.namespace(), "key", value(ref.key()))),
+                        ref -> doc("path", array(ref.path(), NestStateEncoding::value), "namespace", value(ref.namespace()), "key", value(ref.key()))),
                 "children", nodes.encodeChildren(children),
-                "byIdentity", entries(byIdentity, path -> path, index -> entries(index, NestStateEncoding::value, nodes::id)),
-                "waiting", entries(waiting, on -> doc("path", on.pathId(), "identity", value(on.identity())),
+                "byIdentity", entries(byIdentity, path -> array(path, NestStateEncoding::value), index -> entries(index, NestStateEncoding::value, nodes::id)),
+                "waiting", entries(waiting, on -> doc("path", array(on.pathId(), NestStateEncoding::value), "identity", value(on.identity())),
                         bucket -> array(bucket, pending -> doc("held", element(pending.held()),
                                 "node", pending.node() == null ? null : nodes.id(pending.node())))),
                 "rootLowest", positions(fromRoot.lowest), "rootHighest", positions(fromRoot.highest),
@@ -376,11 +376,11 @@ public final class RootAssembly implements Serializable {
         }
 
         Object encodeChildren(Map<String, Map<List<Object>, ElementNode>> children) {
-            return entries(children, slot -> slot, child -> entries(child, NestStateEncoding::value, this::id));
+            return entries(children, NestStateEncoding::value, child -> entries(child, NestStateEncoding::value, this::id));
         }
 
         static Map<String, Map<List<Object>, ElementNode>> decodeChildren(Object encoded, Function<Object, ElementNode> link) {
-            return map(encoded, slot -> (String) slot, children -> map(children, NestStateEncoding::tuple, link));
+            return map(encoded, NestStateEncoding::string, children -> map(children, NestStateEncoding::tuple, link));
         }
     }
 

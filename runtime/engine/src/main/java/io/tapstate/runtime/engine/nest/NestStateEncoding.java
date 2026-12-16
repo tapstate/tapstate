@@ -120,7 +120,7 @@ final class NestStateEncoding {
 
     static List<String> strings(Object value) { return readArray(value, NestStateEncoding::string); }
 
-    static String string(Object value) { return Objects.requireNonNull((String) value); }
+    static String string(Object value) { return Objects.requireNonNull((String) (value instanceof String ? value : readValue(value))); }
 
     @SuppressWarnings("unchecked")
     static List<Object> tuple(Object value) { return (List<Object>) Objects.requireNonNull(readValue(value)); }
@@ -175,7 +175,7 @@ final class NestStateEncoding {
     }
 
     static Object orders(Map<String, SourceOrder> orders) {
-        return entries(orders, name -> name, NestStateEncoding::order);
+        return entries(orders, NestStateEncoding::text, NestStateEncoding::order);
     }
 
     static Map<String, SourceOrder> readOrders(Object value) {
@@ -196,7 +196,7 @@ final class NestStateEncoding {
     }
 
     private static Object ref(ElementRef ref) {
-        return ref == null ? null : doc("path", ref.pathId(), "parent", value(ref.parentIdentity()),
+        return ref == null ? null : doc("path", array(ref.pathId(), NestStateEncoding::text), "parent", value(ref.parentIdentity()),
                 "key", value(ref.elementKey()), "identity", value(ref.identity()));
     }
 
@@ -234,8 +234,8 @@ final class NestStateEncoding {
 
     static Object history(NestOutputHistory history) {
         return history == null ? null : doc("version", i32(history.version()), "outputs", entries(history.outputs(),
-                target -> doc("node", target.node(), "table", target.table(), "origin", target.origin(),
-                        "key", target.key(), "conflicts", target.conflicts()),
+                target -> doc("node", text(target.node()), "table", text(target.table()), "origin", text(target.origin()),
+                        "key", array(target.key(), NestStateEncoding::text), "conflicts", array(target.conflicts(), NestStateEncoding::text)),
                 last -> doc("visible", last.visible(), "values", value(last.values()), "positions", positions(last.positions()))));
     }
 
@@ -256,7 +256,13 @@ final class NestStateEncoding {
      * User maps are encoded as ordered pairs, so arbitrary column names cannot be mistaken for
      * metadata or Extended JSON types. Only values with no exact BSON scalar need a tag.
      */
-    static Object value(Object value) {
+    static Object value(Object value) { return value(value, 0); }
+
+    private static Object value(Object value, int depth) {
+        if (depth == 24 && (value instanceof Map || value instanceof Collection
+                || value instanceof ConvertedValue || value != null && value.getClass().isArray())) {
+            return tagged("subtree", JsonWriter.write(value(value, 0)));
+        }
         return switch (value) {
             case null -> null;
             case String s -> text(s);
@@ -272,9 +278,9 @@ final class NestStateEncoding {
             case Character c -> tagged("char", i32(c));
             case Bytes bytes -> tagged("bytes", binary(bytes.tag(), bytes.value()));
             case byte[] bytes -> binary((byte) 0, bytes);
-            case ConvertedValue converted -> doc("type", "converted", "value", value(converted.value()),
-                    "origin", converted.originType(), "kind", converted.valueKind(),
-                    "description", converted.typeDescription(), "temporal", converted.temporalDescription());
+            case ConvertedValue converted -> doc("type", "converted", "value", value(converted.value(), depth + 1),
+                    "origin", text(converted.originType()), "kind", text(converted.valueKind()),
+                    "description", text(converted.typeDescription()), "temporal", text(converted.temporalDescription()));
             case Instant instant -> doc("type", "instant", "seconds", i64(instant.getEpochSecond()), "nanos", i32(instant.getNano()));
             case LocalDate date -> tagged("localDate", date.toString());
             case LocalTime time -> tagged("localTime", time.toString());
@@ -288,36 +294,51 @@ final class NestStateEncoding {
             case java.sql.Date date -> tagged("sqlDate", i64(date.getTime()));
             case java.sql.Time time -> tagged("sqlTime", i64(time.getTime()));
             case Date date -> tagged("date", i64(date.getTime()));
-            case List<?> list -> array(list, NestStateEncoding::value);
-            case Set<?> set -> tagged("set", array(set, NestStateEncoding::value));
-            case Map<?, ?> map -> tagged("map", entries(map, NestStateEncoding::value, NestStateEncoding::value));
+            case List<?> list -> array(list, item -> value(item, depth + 1));
+            case Set<?> set -> tagged("set", array(set, item -> value(item, depth + 1)));
+            case Map<?, ?> map -> tagged("map", entries(map, item -> value(item, depth + 1), item -> value(item, depth + 1)));
             default -> {
                 if (!value.getClass().isArray()) throw unsupported(value);
-                yield encodedArray(value);
+                yield encodedArray(value, depth);
             }
         };
     }
 
-    private static Object encodedArray(Object value) {
+    private static Object encodedArray(Object value, int depth) {
         Class<?> component = value.getClass().componentType();
-        String kind = component.getName();
-        if (!ARRAY_TYPES.containsKey(kind)) throw unsupported(value);
+        String kind = component.getTypeName();
+        Class<?> leaf = component;
+        while (leaf.isArray()) leaf = leaf.componentType();
+        if (!ARRAY_TYPES.containsKey(leaf.getName())) throw unsupported(value);
         int size = java.lang.reflect.Array.getLength(value);
         var items = new ArrayList<>(size);
-        for (int i = 0; i < size; i++) items.add(value(java.lang.reflect.Array.get(value, i)));
+        for (int i = 0; i < size; i++) items.add(value(java.lang.reflect.Array.get(value, i), depth + 1));
         return doc("type", "array", "component", kind, "value", items);
     }
 
-    private static final Map<String, Class<?>> ARRAY_TYPES = Map.ofEntries(
-            Map.entry("boolean", boolean.class), Map.entry("short", short.class), Map.entry("int", int.class),
-            Map.entry("long", long.class), Map.entry("char", char.class), Map.entry("float", float.class),
-            Map.entry("double", double.class), Map.entry("java.lang.Object", Object.class),
-            Map.entry("java.lang.String", String.class), Map.entry("java.lang.Integer", Integer.class),
-            Map.entry("java.lang.Long", Long.class), Map.entry("java.lang.Double", Double.class),
-            Map.entry("java.math.BigDecimal", BigDecimal.class));
+    private static final Map<String, Class<?>> ARRAY_TYPES = java.util.stream.Stream.<Class<?>>of(
+            byte.class, boolean.class, short.class, int.class, long.class, char.class, float.class, double.class,
+            Boolean.class, Byte.class, Short.class, Integer.class, Long.class, Character.class, Float.class,
+            Double.class, String.class, Object.class, BigDecimal.class, BigInteger.class,
+            Instant.class, LocalDate.class, LocalTime.class, LocalDateTime.class, OffsetTime.class,
+            OffsetDateTime.class, ZonedDateTime.class, Year.class, UUID.class, Date.class,
+            java.sql.Timestamp.class, java.sql.Date.class, java.sql.Time.class, Bytes.class,
+            ConvertedValue.class, Map.class, List.class, Set.class)
+            .collect(java.util.stream.Collectors.toUnmodifiableMap(Class::getName, type -> type));
+
+    private static Class<?> component(String name) {
+        int dimensions = name.indexOf('[');
+        if (dimensions < 0) return Objects.requireNonNull(ARRAY_TYPES.get(name));
+        Class<?> type = Objects.requireNonNull(ARRAY_TYPES.get(name.substring(0, dimensions)));
+        for (int i = dimensions; i < name.length(); i += 2) {
+            if (!name.startsWith("[]", i)) throw new IllegalArgumentException();
+            type = type.arrayType();
+        }
+        return type;
+    }
 
     private static Object readArrayValue(String kind, Object raw) {
-        Class<?> component = Objects.requireNonNull(ARRAY_TYPES.get(kind));
+        Class<?> component = component(kind);
         var items = (List<?>) raw;
         var value = java.lang.reflect.Array.newInstance(component, items.size());
         for (int i = 0; i < items.size(); i++) java.lang.reflect.Array.set(value, i, readValue(items.get(i)));
@@ -327,6 +348,7 @@ final class NestStateEncoding {
     private static Object tagged(String type, Object value) { return doc("type", type, "value", value); }
 
     private static Object text(String value) {
+        if (value == null) return null;
         for (int i = 0; i < value.length(); i++) {
             char unit = value.charAt(i);
             if (!Character.isSurrogate(unit)) continue;
@@ -365,7 +387,10 @@ final class NestStateEncoding {
             case null -> null;
             case String s -> s;
             case Boolean b -> b;
-            case List<?> list -> readArray((Object) list, NestStateEncoding::readValue);
+            // Match the routing tuple representation used by NestKeys. Hazelcast keys compare
+            // serialized data, so another List implementation would miss an already resident root.
+            case List<?> list -> Collections.unmodifiableList(new ArrayList<>(
+                    readArray((Object) list, NestStateEncoding::readValue)));
             case Map<?, ?> map -> {
                 var data = fields(map);
                 if (map.size() == 1) {
@@ -384,11 +409,12 @@ final class NestStateEncoding {
                 String type = data.text("type");
                 if ("instant".equals(type)) yield Instant.ofEpochSecond(data.number("seconds"), data.integer("nanos"));
                 if ("converted".equals(type)) {
-                    yield new ConvertedValue(readValue(data.get("value")), (String) data.get("origin"),
-                            (String) data.get("kind"), (String) data.get("description"), (String) data.get("temporal"));
+                    yield new ConvertedValue(readValue(data.get("value")), (String) readValue(data.get("origin")),
+                            (String) readValue(data.get("kind")), (String) readValue(data.get("description")), (String) readValue(data.get("temporal")));
                 }
                 Object raw = data.get("value");
                 yield switch (type) {
+                    case "subtree" -> readValue(JsonReader.parseUnique(string(raw)));
                     case "array" -> readArrayValue(data.text("component"), raw);
                     case "utf16" -> readText(raw);
                     case "short" -> Short.parseShort(Integer.toString(readInt(raw)));

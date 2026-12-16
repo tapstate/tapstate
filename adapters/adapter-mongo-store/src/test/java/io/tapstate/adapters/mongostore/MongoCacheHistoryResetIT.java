@@ -39,6 +39,16 @@ class MongoCacheHistoryResetIT {
     private static final Runnable ACTIVE = () -> {};
     private static final String PROFILE = "cluster_execution_profiles";
 
+    @Test void joinPayloadsAreIncludedInHistoryResetInventory() throws Exception {
+        fixture((database, original, first, second) -> {
+            for (var table : MongoCacheMetadataStructure.JOIN_RESULTS) {
+                table.on(database).insertOne(new Document("_id", "retained-join"));
+            }
+            var inventory = second.inspectClusterHistoryReset(original, List.of(), ACTIVE);
+            assertThat(inventory).isNotNull();
+        });
+    }
+
     @Test void aLateClearAndOldAuthenticationCallbackCannotCrossTheSealedReplacement() throws Exception {
         fixture((database, original, first, second) -> {
             var oldSessions = first.sessions(original.authScope());

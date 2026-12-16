@@ -472,6 +472,7 @@ final class MongoCacheHistoryReset {
         tables.add(SystemCollections.SRS_REPLICA_CONTROL);
         tables.addAll(MongoCacheMetadataStructure.SRS_LOG_MANAGEMENT_TABLES);
         tables.addAll(MongoCacheMetadataStructure.NEST_LOAD_TABLES);
+        tables.addAll(MongoCacheMetadataStructure.JOIN_RESULTS);
         return List.copyOf(tables);
     }
 

@@ -12,6 +12,7 @@ import io.tapstate.core.event.PayloadBytes;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.lifecycle.Stage;
 import io.tapstate.core.lifecycle.Staged;
+import io.tapstate.runtime.engine.StageTimer;
 import java.io.Serializable;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -48,6 +49,7 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
     private RootMoveAcks.Inbox receipts;
     private FutureTask<Wave> reading;
     private NestFailureRecording failures = NestFailureRecording.of(null);
+    private StageTimer timer = StageTimer.none(Stage.NEST);
     private final ArrayDeque<RootMoveAcks.Ticket> pending = new ArrayDeque<>();
     private Wave wave;
     private final ArrayDeque<Envelope> staged = new ArrayDeque<>();
@@ -67,8 +69,11 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
 
     @Override public Stage stage() { return Stage.NEST; }
 
+    @Override public boolean isCooperative() { return true; }
+
     @Override protected void init(Processor.Context context) {
         failures = NestFailureRecording.of(context);
+        timer = StageTimer.of(stage(), context, StageTimer.Publication.WORKER);
         receipts = new RootMoveAcks.Inbox(context.hazelcastInstance());
         rows = replicas.bindSnapshot(context.hazelcastInstance(), topology.assembler());
     }
@@ -104,7 +109,14 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
 
     private void submit() {
         var batch = List.copyOf(staged);
-        reading = new FutureTask<>(() -> read(batch));
+        reading = new FutureTask<>(() -> {
+            long started = timer.begin();
+            try {
+                return read(batch);
+            } finally {
+                timer.end(started);
+            }
+        });
         Thread.ofVirtual().name("nest-snapshot-lookup").start(reading);
     }
 

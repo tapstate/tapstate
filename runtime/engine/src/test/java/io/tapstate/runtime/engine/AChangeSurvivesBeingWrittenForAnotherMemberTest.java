@@ -48,6 +48,12 @@ class AChangeSurvivesBeingWrittenForAnotherMemberTest {
         assertThat(roundTrip(original).deleteOwnerFields()).isEmpty();
     }
 
+    @Test void sparseUpdateEvidenceSurvivesTheMemberBoundary() {
+        var row = Envelope.update(7, "orders", Map.of("id", 1), Map.of("id", 1, "name", "new"), null)
+                .withRowDelta(new io.tapstate.core.event.RowDelta("id", java.util.List.of("name"), java.util.List.of("old")));
+        assertThat(roundTrip(row).rowDelta()).isEqualTo(row.rowDelta());
+    }
+
     private Envelope roundTrip(Envelope envelope) {
         return serialization.toObject(serialization.toData(envelope));
     }

@@ -3516,6 +3516,13 @@ final class StoreBackedDagSource implements DagSource {
         for (var sync : ((ServeBlock.Inline) pipeline.serve()).sync()) {
             var node = syncNodeId(sync);
             var resolved = TargetModelResolver.syncTargets(verified.streams(), verified.streams().keySet(), sync, owners);
+            var original = resolved.get(step);
+            if (inferred && original != null) {
+                var selected = verified.keys().get(new MatchTarget(node, original.name()));
+                if (selected != null && !selected.fields().equals(original.writeKey())) {
+                    throw unverifiedSelection(scope.pipelineId(), node, original.name());
+                }
+            }
             var target = verified.bind(node, resolved).get(step);
             if (target == null || target.matchOriginHash() == null || target.unwindIdentity() != null) {
                 throw ThreeLayerStorePort.refused();

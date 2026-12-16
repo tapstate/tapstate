@@ -293,6 +293,40 @@ class MongoCacheSrsStoresIT {
         });
     }
 
+    @Test void rejectedPeerDoesNotConsumeTheFirstJoinAdmission() throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        withFixture("joint-admission", f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            var anchors = Map.of("orders", "chain/1/10");
+            var leader = f.domain.joinResults(pipeline.scope(), pipeline.fence(), "join", "orders",
+                    new JoinTargetAllocation(issuer.getPublic(), "orders"), ACTIVE);
+            var peer = f.domain.joinResults(pipeline.scope(), pipeline.fence(), "join", "copy",
+                    new JoinTargetAllocation(issuer.getPublic(), "copy"), ACTIVE);
+            long expiry = Instant.now().plusSeconds(120).getEpochSecond();
+            var request = leader.prepare("orders", "grant", expiry);
+            peer.prepare("copy", "grant", expiry);
+            JoinTargetAllocation.Receipt receipt;
+            try {
+                var signer = java.security.Signature.getInstance("Ed25519");
+                signer.initSign(issuer.getPrivate());
+                signer.update(request);
+                receipt = new JoinTargetAllocation.Receipt("grant", expiry, signer.sign());
+            } catch (java.security.GeneralSecurityException failure) {
+                throw new AssertionError(failure);
+            }
+            var primaryChallenge = leader.challenge();
+            var peerChallenge = peer.challenge();
+            code(() -> leader.admitTogether(List.of(
+                    new MongoJoinResultStore.Admission(leader, primaryChallenge, receipt, "orders", anchors),
+                    new MongoJoinResultStore.Admission(peer, peerChallenge, receipt, "copy", anchors))),
+                    IoError.JOIN_TARGET_UNPROVEN);
+            assertThat(leader.challenge()).isEqualTo(primaryChallenge);
+            assertThat(leader.pendingRequest().orElseThrow()).isEqualTo(request);
+            assertThat(peer.challenge()).isEqualTo(peerChallenge);
+        });
+    }
+
     @Test void bothJoinDestinationsKeepTheSameInputUntilTheLastTargetConfirms() throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         withFixture(f -> {
@@ -805,12 +839,18 @@ class MongoCacheSrsStoresIT {
             assertThat(lookup.matching(id, 1, 1, -1, List.of("_id"), List.of(Map.of("_id", "missing"))))
                     .contains(List.of());
 
+            var pendingRead = ready.beginWrite(ready.writer(), new SrsReplicaControl.Write("read-race", 0));
+            assertThat(store.replace(ready, pendingRead)).isTrue();
+            assertThat(lookup.matching(id, 1, 1, -1, byId, firstRow)).isEmpty();
+            assertThat(store.replace(pendingRead, pendingRead.rejectWrite(ready.writer(), pendingRead.pendingWrite()))).isTrue();
+
+            var readable = store.load(id).orElseThrow();
             long required = 0;
-            assertThat(lookup.matching(id, ready.generation(), 1, required, byId, firstRow)).isEmpty();
+            assertThat(lookup.matching(id, readable.generation(), 1, required, byId, firstRow)).isEmpty();
             var write = new SrsReplicaControl.Write("apply-first-change", required);
-            var pending = ready.beginWrite("job", write);
-            assertThat(store.replace(ready, pending)).isTrue();
-            for (var denied : List.of(ready, pending)) {
+            var pending = readable.beginWrite("job", write);
+            assertThat(store.replace(readable, pending)).isTrue();
+            for (var denied : List.of(readable, pending)) {
                 assertThatThrownBy(() -> store.precedingRows(denied, List.of("a")))
                         .isInstanceOfSatisfying(TapstateException.class, failure -> {
                             assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
@@ -819,22 +859,22 @@ class MongoCacheSrsStoresIT {
             }
             assertThat(physical.updateOne(new Document("_id", "a"), new Document("$set", new Document("state", "updated")))
                     .getModifiedCount()).isOne();
-            assertThat(lookup.matching(id, ready.generation(), 1, required, byId, firstRow)).isEmpty();
+            assertThat(lookup.matching(id, readable.generation(), 1, required, byId, firstRow)).isEmpty();
 
             var applied = pending.confirmWrite("job", write);
             assertThat(store.replace(pending, applied)).isTrue();
             assertThat(store.load(id)).contains(applied);
-            assertThat(applied.generation()).isEqualTo(ready.generation());
-            assertThat(applied.collection()).isEqualTo(ready.collection());
+            assertThat(applied.generation()).isEqualTo(readable.generation());
+            assertThat(applied.collection()).isEqualTo(readable.collection());
             var expected = Map.<String, Object>of("_id", "a", "category", 10, "state", "updated");
             assertThat(store.precedingRows(applied, List.of("a"))).containsExactly(expected);
-            assertThat(lookup.matching(id, ready.generation(), 1, required, byId, firstRow))
+            assertThat(lookup.matching(id, readable.generation(), 1, required, byId, firstRow))
                     .contains(List.of(expected));
-            assertThat(lookup.matching(id, ready.generation(), 1, required, List.of("category"),
+            assertThat(lookup.matching(id, readable.generation(), 1, required, List.of("category"),
                     List.of(Map.of("category", 10))).orElseThrow())
                     .containsExactlyInAnyOrder(expected, Map.of("_id", "b", "category", 10));
             assertThat(store.targetExists(applied)).isTrue();
-            assertThatThrownBy(() -> store.targetExists(ready)).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> store.targetExists(readable)).isInstanceOf(TapstateException.class);
 
             physical.drop();
             assertThat(store.targetExists(applied)).isFalse();
@@ -1112,7 +1152,29 @@ class MongoCacheSrsStoresIT {
             assertThat(detail.lastEventTime()).isEqualTo(old - 1);
             assertThat(detail.dailyCounts()).containsEntry(today, 3L);
 
-            index.prune(CHAIN, reduced.revision(), saved.checkpointAt().plus(Duration.ofDays(2)), f.capture);
+            var batchRows = SystemCollections.SRS_BATCH_CHECKPOINTS.on(f.database);
+            var retainedBatch = batchRows.find().first();
+            for (int batch = 10; batch < 266; batch++) {
+                var row = new Document(retainedBatch);
+                row.put("_id", new Document("chain", CHAIN).append("epoch", 1L).append("batch", (long) batch));
+                row.put("token", "seed-" + batch);
+                row.put("tokenHash", new org.bson.types.Binary(new byte[] {(byte) batch, (byte) (batch >> 8)}));
+                batchRows.insertOne(row);
+            }
+            index.prune(CHAIN, reduced.revision(), saved.checkpointAt(), f.capture);
+            for (int pass = 0; pass < 4; pass++) {
+                var arriving = new ArrayList<Document>();
+                for (int offset = 0; offset < 128; offset++) {
+                    var row = new Document(retainedBatch);
+                    row.put("_id", new Document("chain", CHAIN).append("epoch", 1L)
+                            .append("batch", 1000L + pass * 128 + offset));
+                    row.put("token", "arriving-" + pass + "-" + offset);
+                    row.put("tokenHash", new org.bson.types.Binary(new byte[] {42, (byte) pass, (byte) offset, 99}));
+                    arriving.add(row);
+                }
+                batchRows.insertMany(arriving);
+                index.prune(CHAIN, reduced.revision(), saved.checkpointAt().plus(Duration.ofDays(2)), f.capture);
+            }
             assertThat(index.exact(CHAIN, "capture", "first", Set.of("orders"))).isEmpty();
             assertThat(stores.chains().statuses(Set.of(CHAIN, "unused-chain")))
                     .containsExactlyEntriesOf(Map.of(CHAIN, new SrsChainStore.Status(f.capture.key().resourceId(), true, false)));

@@ -105,8 +105,10 @@ final class ThreeLayerStorePort implements StorePort {
         var run = inputs.get(plan.factSource().name()).binding().run();
         if (!business().equals(run.cacheScope())) throw refused();
         var key = NativeJoinTargetApplications.verificationKey(joinPublicKey, run.scope().pipelineId());
+        var replicas = srsReplicas.get();
+        if (replicas == null) throw refused();
         return JoinReplicaPreparation.submitted(bound.cache(), configuration.srsReplicaSettings(), step, plan,
-                inputs, target, key, () -> { active(); guard.run(); });
+                inputs, target, key, replicas::requireHealthy, () -> { active(); guard.run(); });
     }
 
     SrsReplicaLookup replicaLookup() {

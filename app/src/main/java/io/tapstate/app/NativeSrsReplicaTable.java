@@ -120,7 +120,7 @@ final class NativeSrsReplicaTable {
             return new SrsReplicaTableRun(controls, held, held.writer(), sink,
                     () -> source.snapshotOnly(input.capture().forStreams(List.of(input.stream()))),
                     () -> target.prepare(config(output, physical.model(), OnFullLoad.CLEAR, true), targets),
-                    () -> requireCheckpoint(held.id(), input), ring, srs.log(), eventModels, physical.rows()::snapshot,
+                    () -> requireCheckpoint(held.id(), input), ring, srs.log(), eventModels, row -> snapshotRow(held, physical.rows(), row),
                     (current, batch) -> replayBatch(current, input, physical.rows(), evidence, batch), batchSize);
         };
     }
@@ -149,7 +149,7 @@ final class NativeSrsReplicaTable {
                 selectedIds.put(batchKey(keys.previous()), keys.previous());
                 selectedIds.put(batchKey(keys.next()), keys.next());
             } catch (SrsReplicaRows.Failure invalid) {
-                throw replayFailure(current, input, event.sequence(), invalid);
+                throw imageFailure(current.id(), event.sequence(), invalid);
             }
         }
         var preceding = new HashMap<String, Map<String, Object>>();
@@ -189,7 +189,7 @@ final class NativeSrsReplicaTable {
                 }
                 resolved.add(writes);
             } catch (SrsReplicaRows.Failure invalid) {
-                throw replayFailure(current, input, event.sequence(), invalid);
+                throw imageFailure(current.id(), event.sequence(), invalid);
             }
         }
         return resolved;
@@ -199,13 +199,20 @@ final class NativeSrsReplicaTable {
         return new Envelope(item.op(), item.ts(), input.stream(), item.before(), item.after(), null);
     }
 
-    private static TapstateException replayFailure(SrsReplicaControl current, ReplicaSource input, long sequence,
-            SrsReplicaRows.Failure invalid) {
+    static Envelope snapshotRow(SrsReplicaControl current, SrsReplicaRows rows, Envelope row) {
+        try {
+            return rows.snapshot(row);
+        } catch (SrsReplicaRows.Failure invalid) {
+            throw imageFailure(current.id(), current.replayAnchor().sequence(), invalid);
+        }
+    }
+
+    private static TapstateException imageFailure(SrsReplicaId id, long sequence, SrsReplicaRows.Failure invalid) {
         var code = IMAGE_FAILURE_CODES.getOrDefault(invalid.reason(), IoError.SRS_REPLICA_EVENT_UNPROVEN);
         var contextName = code == IoError.SRS_REPLICA_EVENT_UNPROVEN ? "reason" : "fields";
         String context = code == IoError.SRS_REPLICA_EVENT_UNPROVEN
                 ? invalid.reason().name() : String.join(", ", invalid.fields());
-        return new TapstateException(code, Map.of("source", current.id().sourceId(), "table", input.stream(),
+        return new TapstateException(code, Map.of("source", id.sourceId(), "table", id.table(),
                 "sequence", sequence, contextName, context), invalid);
     }
 

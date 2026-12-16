@@ -216,38 +216,64 @@ public final class MongoJoinResultStore {
                 old == null ? null : old.getString("pending"));
     }
 
+    public record Admission(MongoJoinResultStore store, Challenge challenge, JoinTargetAllocation.Receipt receipt,
+            String contract, Map<String, String> anchors) {}
+
     public Checkpoint admit(Challenge expected, JoinTargetAllocation.Receipt receipt,
             String contract, Map<String, String> anchors) {
+        return admitTogether(java.util.List.of(new Admission(this, expected, receipt, contract, anchors)));
+    }
+
+    /** Publish the whole target roster under the original execution in one CACHE transaction. */
+    public Checkpoint admitTogether(java.util.List<Admission> roster) {
+        var destinations = new java.util.HashSet<String>();
+        if (roster.isEmpty() || roster.getFirst().store() != this) throw refused();
+        for (var entry : roster) {
+            var peer = entry.store();
+            if (!access.scope.equals(peer.access.scope) || !run.get("step").equals(peer.run.get("step"))
+                    || !destinations.add(peer.destination) || peer != this && !access.sameWriter(peer.access)) throw refused();
+        }
         var saved = write(session -> {
-            var old = owner(session);
-            var pending = application(old);
-            if (contract.startsWith("retire/") || pending == null || writer != null || !challenge(old).equals(expected)
-                    || expected.writer().equals(expected.previous()) || contract.isBlank() || anchors.isEmpty()) throw refused();
-            verify(expected, contract, pending, receipt);
-            var pin = anchors.entrySet().stream().sorted(Map.Entry.comparingByKey())
-                    .map(e -> new Document("source", e.getKey()).append("position", e.getValue())).toList();
-            var state = progress.find(session, new Document("_id", run)).first();
-            if (expected.previous() == null) {
-                if (state != null || old.containsKey("allocation") || old.containsKey("pending")
-                        || expected.revision() != 0) throw refused();
-                state = new Document("_id", run).append("version", 1).append("contract", contract)
-                        .append("anchors", pin).append("prefix", 0L).append("scan", 0L).append("fragment", 0L)
-                        .append("items", 0L).append("bytes", 0L).append("complete", false);
-                progress.insertOne(session, state);
-            } else if (!receipt.allocation().equals(old.get("allocation")) || state == null
-                    || !contract.equals(state.get("contract")) || !pin.equals(state.get("anchors"))
-                    || !Objects.equals(old.get("pending"), state.get("pending"))) {
-                throw refused();
+            Checkpoint checkpoint = null;
+            for (var entry : roster) {
+                var next = entry.store().admit(session, entry.challenge(), entry.receipt(), entry.contract(), entry.anchors());
+                if (checkpoint == null) checkpoint = next;
+                else if (!checkpoint.equals(next)) throw refused();
             }
-            old.remove("application");
-            old.put("writer", expected.writer());
-            old.put("allocation", receipt.allocation());
-            saveOwner(session, old);
-            return checkpoint(state);
+            return checkpoint;
         });
-        // Only this successful CAS caller owns the writer. Observing a public challenge never does.
-        writer = expected.writer();
+        // A failed roster never acquires a local writer or consumes an admission receipt.
+        roster.forEach(entry -> entry.store().writer = entry.challenge().writer());
         return saved;
+    }
+
+    private Checkpoint admit(ClientSession session, Challenge expected, JoinTargetAllocation.Receipt receipt,
+            String contract, Map<String, String> anchors) {
+        var old = owner(session);
+        var pending = application(old);
+        if (contract.startsWith("retire/") || pending == null || writer != null || !challenge(old).equals(expected)
+                || expected.writer().equals(expected.previous()) || contract.isBlank() || anchors.isEmpty()) throw refused();
+        verify(expected, contract, pending, receipt);
+        var pin = anchors.entrySet().stream().sorted(Map.Entry.comparingByKey())
+                .map(e -> new Document("source", e.getKey()).append("position", e.getValue())).toList();
+        var state = progress.find(session, new Document("_id", run)).first();
+        if (expected.previous() == null) {
+            if (state != null || old.containsKey("allocation") || old.containsKey("pending")
+                    || expected.revision() != 0) throw refused();
+            state = new Document("_id", run).append("version", 1).append("contract", contract)
+                    .append("anchors", pin).append("prefix", 0L).append("scan", 0L).append("fragment", 0L)
+                    .append("items", 0L).append("bytes", 0L).append("complete", false);
+            progress.insertOne(session, state);
+        } else if (!receipt.allocation().equals(old.get("allocation")) || state == null
+                || !contract.equals(state.get("contract")) || !pin.equals(state.get("anchors"))
+                || !Objects.equals(old.get("pending"), state.get("pending"))) {
+            throw refused();
+        }
+        old.remove("application");
+        old.put("writer", expected.writer());
+        old.put("allocation", receipt.allocation());
+        saveOwner(session, old);
+        return checkpoint(state);
     }
 
     public Checkpoint checkpoint() {
