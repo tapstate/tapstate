@@ -115,7 +115,8 @@ final class NativeCdcStartAssessment {
         long epoch = chainState.epoch();
         var confirmed = progress.map(SrsConsumerProgress::ringDoneThrough).orElseGet(Map::of);
         boolean changesOnly = pipeline.settings() != null && pipeline.settings().readMode() == ReadMode.CDC_ONLY;
-        var initial = progress.isEmpty() && changesOnly ? ScopedPipelineCaptureCoordinator.sourceStart(pipeline) : null;
+        var initial = progress.isEmpty() && changesOnly
+                ? ScopedPipelineCaptureCoordinator.sourceStart(pipeline, pipeline.sourceReference(binding)) : null;
         var tables = new LinkedHashMap<String, List<StoreBackedDagSource.CdcStartInput>>();
         inputs.forEach(input -> tables.computeIfAbsent(input.table(), ignored -> new ArrayList<>()).add(input));
         var pending = new LinkedHashMap<List<StoreBackedDagSource.CdcStartInput>, Future<List<StartFinding>>>();
@@ -175,8 +176,9 @@ final class NativeCdcStartAssessment {
         var ref = local.resolve(config.connectorId());
         var settings = pipeline.settings();
         var mode = settings == null || settings.readMode() == null ? ReadMode.SNAPSHOT_AND_CDC : settings.readMode();
-        var direct = DirectChannelPreparation.of(scope, input.source(), pipeline.sourceReference(selection.sourceId()),
-                mode, settings == null ? null : settings.startFrom(), selection.tables());
+        var sourceRef = pipeline.sourceReference(selection.sourceId());
+        var direct = DirectChannelPreparation.of(scope, input.source(), sourceRef,
+                mode, io.tapstate.core.model.StartFromResolution.resolveExplicit(pipeline, sourceRef), selection.tables());
         var progress = store.startPlanningDirect(direct);
         Map<String, Map<io.tapstate.core.event.Op, CdcEventCapability>> evidence;
         if (progress.isEmpty() && mode == ReadMode.CDC_ONLY) {
@@ -184,7 +186,7 @@ final class NativeCdcStartAssessment {
             var global = notes.open(ThreeLayerStorePort.startGlobalNotes(scope));
             try (var probe = new PdkCapturePort(ignored -> ref)) {
                 evidence = probe.cdcCapabilitiesWithGlobalNotes(config,
-                        ScopedPipelineCaptureCoordinator.sourceStart(pipeline), notes, global, verify);
+                        ScopedPipelineCaptureCoordinator.sourceStart(pipeline, sourceRef), notes, global, verify);
             }
         } else if (progress.isPresent() && progress.orElseThrow().resumeToken() != null) {
             var retained = progress.orElseThrow();

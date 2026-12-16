@@ -46,6 +46,9 @@ final class JetDeliveryGauge implements DeliveryGauge {
     /** What a per-table newest-settled event time is named, with the table appended. */
     static final String REACHED_PREFIX = "outEventTime.";
 
+    /** What a per-source-binding newest-settled incremental event time is named, with the binding appended. */
+    static final String INCREMENTAL_PREFIX = "incEventTime.";
+
     /** What the moment this sink began counting is named. One per sink, with nothing appended. */
     static final String SINCE_METRIC = "outCountingSince";
 
@@ -62,6 +65,7 @@ final class JetDeliveryGauge implements DeliveryGauge {
     private final Map<String, JobStatistic> deliveredByKey = new HashMap<>();
     private final Map<String, JobStatistic> carriedByTable = new HashMap<>();
     private final Map<String, JobStatistic> reachedByTable = new HashMap<>();
+    private final Map<String, JobStatistic> incrementalBySource = new HashMap<>();
     private final Map<String, JobStatistic> durationParts = new HashMap<>();
     private final Map<String, JobStatistic> waitingByName = new HashMap<>();
     static final String OLDEST_PENDING_CDC = "cdcOldestPendingWriteEventTime";
@@ -108,6 +112,12 @@ final class JetDeliveryGauge implements DeliveryGauge {
     public void reached(Map<String, Long> newestEventTimeByTable) {
         newestEventTimeByTable.forEach((table, eventTime) ->
                 reachedByTable.computeIfAbsent(table, JetDeliveryGauge::reachedMetricFor).set(eventTime));
+    }
+
+    @Override
+    public void incrementalReached(Map<String, Long> lastIncrementalEventBySource) {
+        lastIncrementalEventBySource.forEach((binding, eventTime) ->
+                incrementalBySource.computeIfAbsent(binding, JetDeliveryGauge::incrementalMetricFor).set(eventTime));
     }
 
     @Override
@@ -204,6 +214,15 @@ final class JetDeliveryGauge implements DeliveryGauge {
         return table.isEmpty() ? null : table;
     }
 
+    /** The source binding an incremental event-time reading named {@code metric} concerns, or {@code null}. */
+    static String incrementalSourceOf(String metric) {
+        if (!metric.startsWith(INCREMENTAL_PREFIX)) {
+            return null;
+        }
+        String binding = metric.substring(INCREMENTAL_PREFIX.length());
+        return binding.isEmpty() ? null : binding;
+    }
+
     /** The table a duration count named {@code metric} concerns, or {@code null} when it is not one. */
     static String durationCountTableOf(String metric) {
         return tableAfter(metric, DURATION_COUNT_PREFIX);
@@ -261,5 +280,9 @@ final class JetDeliveryGauge implements DeliveryGauge {
 
     private static JobStatistic reachedMetricFor(String table) {
         return new JobStatistic(REACHED_PREFIX + table);
+    }
+
+    private static JobStatistic incrementalMetricFor(String binding) {
+        return new JobStatistic(INCREMENTAL_PREFIX + binding);
     }
 }

@@ -143,6 +143,9 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     // derived from them: a count says how much arrived and this says how current it is, and a table that
     // is being written steadily with hours-old events reads healthy on the first and not on the second.
     private final Map<String, Long> newestSettledEventTime = new LinkedHashMap<>();
+    // Newest target-confirmed incremental event timestamp per SourceRef.binding(), epoch milliseconds.
+    private final Map<String, Long> lastIncrementalBySource = new LinkedHashMap<>();
+    private Map<String, String> sourceByChain = Map.of();
     // Payload bytes settled per table, kept beside the counts for the reason the event times are: how
     // many rows arrived and how much data they were are different questions, and a table whose rows
     // doubled in width answers the first identically.
@@ -344,12 +347,20 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
 
     static ProcessorMetaSupplier metaSupplier(String vertexName, SupplierEx<? extends SinkWriter> writerFactory,
             int maxRecords, long maxWaitMillis, Map<String, SinkTarget> selectedTargets) {
+        return metaSupplier(vertexName, writerFactory, maxRecords, maxWaitMillis, selectedTargets, Map.of());
+    }
+
+    static ProcessorMetaSupplier metaSupplier(String vertexName, SupplierEx<? extends SinkWriter> writerFactory,
+            int maxRecords, long maxWaitMillis, Map<String, SinkTarget> selectedTargets,
+            Map<String, String> sourceByChain) {
         Objects.requireNonNull(vertexName, "vertexName");
         Objects.requireNonNull(writerFactory, "writerFactory");
+        Map<String, String> bindings = sourceByChain == null ? Map.of() : Map.copyOf(sourceByChain);
         SupplierEx<Processor> supplier = () -> new SinkProcessor(openWriter(writerFactory,0,0), null, null,
                 DEFAULT_MAX_IN_FLIGHT, maxRecords, FrontierGauge.none(), new JetDeliveryGauge(),
                 System::currentTimeMillis, null, true, null, maxWaitMillis, System::nanoTime)
-                .withSerialMatchFields(vertexName, selectedTargets);
+                .withSerialMatchFields(vertexName, selectedTargets)
+                .withSourceByChain(bindings);
         return ProcessorMetaSupplier.forceTotalParallelismOne(ProcessorSupplier.of(supplier), vertexName);
     }
 
@@ -406,13 +417,22 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             SinkAckFactory sinkAckFactory, SupplierEx<SinkFrontier> frontierFactory,
             SupplierEx<LevelBounds> edgesFactory, int maxRecords, long maxWaitMillis,
             Map<String, List<String>> assembledOutputs, Map<String, SinkTarget> selectedTargets) {
+        return metaSupplier(vertexName, writerFactory, sinkAckFactory, frontierFactory, edgesFactory,
+                maxRecords, maxWaitMillis, assembledOutputs, selectedTargets, Map.of());
+    }
+
+    static ProcessorMetaSupplier metaSupplier(String vertexName, SupplierEx<? extends SinkWriter> writerFactory,
+            SinkAckFactory sinkAckFactory, SupplierEx<SinkFrontier> frontierFactory,
+            SupplierEx<LevelBounds> edgesFactory, int maxRecords, long maxWaitMillis,
+            Map<String, List<String>> assembledOutputs, Map<String, SinkTarget> selectedTargets,
+            Map<String, String> sourceByChain) {
         Objects.requireNonNull(vertexName, "vertexName");
         Objects.requireNonNull(writerFactory, "writerFactory");
         Objects.requireNonNull(sinkAckFactory, "sinkAckFactory");
         Objects.requireNonNull(frontierFactory, "frontierFactory");
         return ProcessorMetaSupplier.forceTotalParallelismOne(
                 new AckSinkSupplier(writerFactory, sinkAckFactory, frontierFactory, edgesFactory, vertexName, true,
-                        maxRecords, maxWaitMillis, assembledOutputs, selectedTargets),
+                        maxRecords, maxWaitMillis, assembledOutputs, selectedTargets, false, sourceByChain),
                 vertexName);
     }
 
@@ -442,12 +462,21 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             SupplierEx<SinkFrontier> frontierFactory, SupplierEx<LevelBounds> edgesFactory, int plannedMembers,
             int maxRecords, long maxWaitMillis, Map<String, List<String>> assembledOutputs,
             Map<String, SinkTarget> nativeTargets, boolean laneCoordination) {
+        return nativeMetaSupplier(vertexName, writerFactory, sinkAckFactory, frontierFactory, edgesFactory,
+                plannedMembers, maxRecords, maxWaitMillis, assembledOutputs, nativeTargets, laneCoordination, Map.of());
+    }
+
+    static ProcessorMetaSupplier nativeMetaSupplier(String vertexName,
+            SupplierEx<? extends SinkWriter> writerFactory, SinkAckFactory sinkAckFactory,
+            SupplierEx<SinkFrontier> frontierFactory, SupplierEx<LevelBounds> edgesFactory, int plannedMembers,
+            int maxRecords, long maxWaitMillis, Map<String, List<String>> assembledOutputs,
+            Map<String, SinkTarget> nativeTargets, boolean laneCoordination, Map<String, String> sourceByChain) {
         Objects.requireNonNull(vertexName, "vertexName");
         Objects.requireNonNull(writerFactory, "writerFactory");
         ProcessorSupplier supplier = new AckSinkSupplier(writerFactory,sinkAckFactory,
                 sinkAckFactory==null?()->null:Objects.requireNonNull(frontierFactory,"frontierFactory"),
                 edgesFactory, vertexName, false, maxRecords, maxWaitMillis, assembledOutputs, nativeTargets,
-                laneCoordination);
+                laneCoordination, sourceByChain);
         return PlannedMembersGuard.of(ProcessorMetaSupplier.of(supplier), plannedMembers);
     }
 
@@ -656,6 +685,11 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         return this;
     }
 
+    SinkProcessor withSourceByChain(Map<String, String> sourceByChain) {
+        this.sourceByChain = sourceByChain == null ? Map.of() : Map.copyOf(sourceByChain);
+        return this;
+    }
+
     SinkProcessor withSerialMatchFields(String node, Map<String, SinkTarget> targets) {
         if (!targets.isEmpty()) {
             keyMove = row -> {
@@ -698,7 +732,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             if (queuedMove != null && canDispatchMove()) {
                 if (!inFlight.isEmpty()) return wrote;
                 var batch = queuedMove.rows();
-                inFlight.add(dispatch(batch, positionsOf(batch), DeliveredRows.of(batch), queuedMove.order(),
+                inFlight.add(dispatch(batch, positionsOf(batch), DeliveredRows.of(batch, sourceByChain), queuedMove.order(),
                         queuedMove.replies(), EngineError.KEY_MOVE_WRITE_UNCONFIRMED, queuedMove.waiting()));
                 queuedMove = null;
                 return true;
@@ -731,7 +765,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         // envelopes themselves until then would keep a batch's worth of rows alive for the length of a
         // write; this keeps one number per table and operation in it instead.
         var positions = positionsOf(batch);
-        var delivered = DeliveredRows.of(batch);
+        var delivered = DeliveredRows.of(batch, sourceByChain);
         return dispatch(batch, positions, delivered, firstOrder, List.of(),
                 laneCoordination ? EngineError.KEY_MOVE_WRITE_UNCONFIRMED : EngineError.SINK_WRITE_UNCONFIRMED, wait);
     }
@@ -1032,7 +1066,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             // succeeded, which is the boundary the count is defined at. A row counted on hand-off would be
             // counted again when a failed write was retried, and would already have been counted for a
             // write that never succeeded at all.
-            batch.delivered().foldInto(deliveredByTableAndOp, settledBytes, newestSettledEventTime);
+            batch.delivered().foldInto(deliveredByTableAndOp, settledBytes, newestSettledEventTime, lastIncrementalBySource);
             settledRowTotal += batch.delivered().outputRows();
             settledByteTotal += batch.delivered().outputBytes();
             // Measured against the clock at this line and no earlier one: a row's delivery is how long it
@@ -1102,6 +1136,9 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         delivery.delivered(deliveredByTableAndOp);
         delivery.carried(settledBytes);
         delivery.reached(newestSettledEventTime);
+        if (!lastIncrementalBySource.isEmpty()) {
+            delivery.incrementalReached(lastIncrementalBySource);
+        }
         Map<String, HistogramValue> durations = new LinkedHashMap<>();
         for (String table : touched) {
             DurationTotals totals = settledDurations.get(table);
@@ -1260,18 +1297,20 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
      */
     private record DeliveredRows(Map<String, Map<String, Long>> rows, Map<String, Long> bytes,
             Map<String, Long> newestEventTime, Map<String, List<Long>> eventTimes, List<Long> cdcTimes,
-            int rowCount, long oldestCdcTimestamp, int outputRows, long outputBytes) {
+            int rowCount, long oldestCdcTimestamp, int outputRows, long outputBytes,
+            Map<String, Long> lastIncrementalBySource) {
 
         /** The tables this batch settled rows of, which are the ones whose readings have moved. */
         Set<String> tables() {
             return rows.keySet();
         }
 
-        static DeliveredRows of(List<Envelope> batch) {
+        static DeliveredRows of(List<Envelope> batch, Map<String, String> sourceByChain) {
             Map<String, Map<String, Long>> rows = new LinkedHashMap<>();
             Map<String, Long> bytes = new LinkedHashMap<>();
             Map<String, Long> newest = new LinkedHashMap<>();
             Map<String, List<Long>> stamps = new LinkedHashMap<>();
+            Map<String, Long> lastIncremental = new LinkedHashMap<>();
             List<Long> cdcTimes = new ArrayList<>();
             int rowCount = 0;
             long oldestCdcTimestamp = Long.MAX_VALUE;
@@ -1297,9 +1336,33 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
                     cdcTimes.add(event.ts());
                     oldestCdcTimestamp = Math.min(oldestCdcTimestamp, event.ts());
                 }
+                recordIncrementalEventTime(event, sourceByChain, lastIncremental);
             }
             return new DeliveredRows(rows, bytes, newest, stamps, cdcTimes, rowCount, oldestCdcTimestamp,
-                    batch.size(), outputBytes);
+                    batch.size(), outputBytes, lastIncremental);
+        }
+
+        private static void recordIncrementalEventTime(Envelope event, Map<String, String> sourceByChain,
+                Map<String, Long> lastIncremental) {
+            if (sourceByChain.isEmpty() || event.ts() <= 0 || event.op() == Op.READ || event.op() == Op.DDL) {
+                return;
+            }
+            if (!event.positions().isEmpty()) {
+                for (Map.Entry<String, ChainPosition> entry : event.positions().entrySet()) {
+                    ChainPosition position = entry.getValue();
+                    if (position != null && position.order() != null && position.order().seq() >= 0) {
+                        String binding = sourceByChain.get(entry.getKey());
+                        if (binding != null) {
+                            lastIncremental.merge(binding, event.ts(), Math::max);
+                        }
+                    }
+                }
+                return;
+            }
+            String binding = sourceByChain.get(event.src());
+            if (binding != null) {
+                lastIncremental.merge(binding, event.ts(), Math::max);
+            }
         }
 
         private static boolean hasCdcTimestamp(Envelope event) {
@@ -1312,12 +1375,13 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         }
 
         void foldInto(Map<String, Map<String, Long>> totals, Map<String, Long> bytesByTable,
-                Map<String, Long> newestByTable) {
+                Map<String, Long> newestByTable, Map<String, Long> incrementalBySource) {
             rows.forEach((table, byOp) -> byOp.forEach((op, count) ->
                     totals.computeIfAbsent(table, ignored -> new LinkedHashMap<>())
                             .merge(op, count, Long::sum)));
             bytes.forEach((table, size) -> bytesByTable.merge(table, size, Long::sum));
             newestEventTime.forEach((table, ts) -> newestByTable.merge(table, ts, Math::max));
+            lastIncrementalBySource.forEach((binding, ts) -> incrementalBySource.merge(binding, ts, Math::max));
         }
 
         CdcDeliveryTotals addCdcDurations(CdcDeliveryTotals previous, long settledAtMillis) {
@@ -1407,6 +1471,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         private final Map<String, List<String>> assembledOutputs;
         private final Map<String, SinkTarget> writeTargets;
         private final boolean laneCoordination;
+        private final Map<String, String> sourceByChain;
         private transient SinkAck sinkAck;
         private transient int memberIndex;
         private transient Set<String> completedSnapshotInputs;
@@ -1417,16 +1482,17 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
                 int maxRecords, long maxWaitMillis, Map<String, List<String>> assembledOutputs,
                 Map<String, SinkTarget> writeTargets) {
             this(writerFactory, sinkAckFactory, frontierFactory, edgesFactory, vertexName, totalOne,
-                    maxRecords, maxWaitMillis, assembledOutputs, writeTargets, false);
+                    maxRecords, maxWaitMillis, assembledOutputs, writeTargets, false, Map.of());
         }
 
         AckSinkSupplier(SupplierEx<? extends SinkWriter> writerFactory,
                 SinkAckFactory sinkAckFactory, SupplierEx<SinkFrontier> frontierFactory,
                 SupplierEx<LevelBounds> edgesFactory, String vertexName, boolean totalOne,
                 int maxRecords, long maxWaitMillis, Map<String, List<String>> assembledOutputs,
-                Map<String, SinkTarget> writeTargets, boolean laneCoordination) {
+                Map<String, SinkTarget> writeTargets, boolean laneCoordination, Map<String, String> sourceByChain) {
             this.writeTargets = Map.copyOf(writeTargets);
             this.laneCoordination = laneCoordination;
+            this.sourceByChain = sourceByChain == null ? Map.of() : Map.copyOf(sourceByChain);
             this.writerFactory = writerFactory;
             this.sinkAckFactory = sinkAckFactory;
             this.frontierFactory = frontierFactory;
@@ -1464,7 +1530,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
                     new JetDeliveryGauge(), System::currentTimeMillis, vertexName, totalOne,
                     edgesFactory == null ? null : edgesFactory.get(), maxWaitMillis, System::nanoTime)
                     .withAssembledOutputs(assembledOutputs)
-                    .withCompletedSnapshotInputs(completedSnapshotInputs);
+                    .withCompletedSnapshotInputs(completedSnapshotInputs)
+                    .withSourceByChain(sourceByChain);
                 if (totalOne) processor.withSerialMatchFields(vertexName, writeTargets);
                 else processor.withNativeTargets(writeTargets);
                 return laneCoordination ? processor.withLaneCoordination() : processor;

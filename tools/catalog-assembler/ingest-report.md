@@ -1,9 +1,7 @@
 # Connector catalog ingest report
 
-Spec SHA: `938676d`
-Capability SHA: `cc13816`
-
-> The capability face comes from an earlier upstream revision than the spec face: modes, sink and write semantics were derived at `cc13816`, while the structure below was read at `938676d`. A full refresh brings them back together.
+Spec SHA: `b65aab2`
+Capability SHA: `b65aab2`
 Ingested connectors: 82
 
 ## Unclassified — no resolvable mode (need tapstate.modes)
