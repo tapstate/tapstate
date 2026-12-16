@@ -374,9 +374,11 @@ public final class PipelineDraftService {
         return validateAndPrepare(pipelineId, compile(pipelineId, transientDraft));
     }
 
+    private static final String TABLE = "table";
+
     private static boolean hasDestination(PipelineDraft.Output output) {
         Object source = output.config().get("sourceId");
-        Object table = output.config().get("table");
+        Object table = output.config().get(TABLE);
         return source instanceof String s && !s.isBlank() && table instanceof String t && !t.isBlank();
     }
 
@@ -539,7 +541,7 @@ public final class PipelineDraftService {
     }
 
     private static final List<String> NEST_REASON_CONTEXT_KEYS = List.of(
-            "table", "fields", "parentKey", "rootAlias", "candidates", "children",
+            TABLE, "fields", "parentKey", "rootAlias", "candidates", "children",
             "occupiedBy", "parentPath", "alias", "embedPathA", "embedPathB");
 
     static String validationReason(ValidationDiagnostic diagnostic) {
@@ -555,7 +557,7 @@ public final class PipelineDraftService {
         }
         if (DslError.UPSERT_NEEDS_KEY.code().equals(diagnostic.code())) {
             Object source = diagnostic.params().get("source");
-            Object table = diagnostic.params().get("table");
+            Object table = diagnostic.params().get(TABLE);
             if (source instanceof String sourceId && table instanceof String tableName) {
                 reason.append(" (source: ").append(sourceId).append(", table: ").append(tableName).append(')');
             }

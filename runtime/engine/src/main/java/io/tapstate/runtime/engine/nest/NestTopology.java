@@ -229,6 +229,14 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
         throw new IllegalArgumentException("no stream feeds " + pathId);
     }
 
+    private record AssemblyContext(
+            String pipelineId,
+            String nodeId,
+            List<NestVertex> vertices,
+            Map<List<String>, List<String>> identities,
+            Function<String, NestTable> tables) {
+    }
+
     private static NestTopology assemble(String pipelineId, String nodeId, NestRoot root,
             List<String> rootIdentity, List<Node> top, List<Node> all, Function<String, NestTable> tables) {
         Map<List<String>, List<String>> identities = new LinkedHashMap<>();
@@ -237,7 +245,6 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
             identities.put(node.pathId(), node.identity());
         }
         List<NestVertex> vertices = new ArrayList<>();
-        List<NestStream> streams = new ArrayList<>();
         for (Node node : all) {
             if (!node.children().isEmpty()) {
                 vertices.add(vertexOf(pipelineId, nodeId, node, identities.get(node.parentPathId()), tables));
@@ -249,46 +256,58 @@ public record NestTopology(List<NestVertex> vertices, List<NestStream> streams, 
                 edgesOf(root.from(), List.of(), List.of(), rootIdentity, top,
                         Boolean.TRUE.equals(root.trackKeyChanges()), tables)));
 
+        List<NestStream> streams = new ArrayList<>();
         streams.add(new NestStream(root.from(), List.of(), 0, assemblerName, null));
         List<NestLookup> lookups = new ArrayList<>();
+        AssemblyContext context = new AssemblyContext(pipelineId, nodeId, vertices, identities, tables);
         for (Node node : all) {
             if (node.referenced()) {
-                // A row the level points at goes to a place of its own rather than into any document: it
-                // is one row shared by however many documents name it, so it enters the tree once and is
-                // read from there. It takes no hops - nothing cascades from it, and the read that finds it
-                // happens where the document is rendered rather than on the way in.
-                //
-                // One place per way of matching it. Each alternative keys the same rows by different columns,
-                // so each needs its own filing and its own record of who points where: a row edited under one
-                // alternative has to wake exactly the documents naming it under that one, and a document
-                // whose first choice turns up later has to be told even though it rendered its second.
-                NestVertex pointing = vertexAt(vertices, node.parentPathId());
-                List<Map<String, String>> alternatives = node.embed().hasAlternatives()
-                        ? node.embed().alternatives() : List.of(node.split().keyPairs());
-                List<String> rowIdentity = node.embed().hasAlternatives() ? rowIdentityOrNone(node, tables) : List.of();
-                for (int i = 0; i < alternatives.size(); i++) {
-                    List<String> pathId = alternativePathId(node.pathId(), i);
-                    NestLookup lookup = new NestLookup(pathId, node.embed().from(),
-                            lookupName(nodeId, pathId), mapName(pipelineId, nodeId, pathId),
-                            referenceIdentity(alternatives.get(i)), node.parentAlias(),
-                            referenceFields(alternatives.get(i)), identities.get(node.parentPathId()),
-                            node.parentPathId(), touchOrdinal(pointing, pathId),
-                            node.embed().hasAlternatives(), rowIdentity);
-                    lookups.add(lookup);
-                    streams.add(new NestStream(node.embed().from(), pathId, 0, lookup.name(), null));
-                }
-                continue;
+                addReferencedLookups(node, context, lookups, streams);
+            } else {
+                streams.add(gatheredStreamOf(nodeId, node));
             }
-            boolean leaf = node.children().isEmpty();
-            int depth = node.pathId().size();
-            String entry = leaf
-                    ? vertexName(nodeId, node.parentPathId())
-                    : vertexName(nodeId, node.pathId());
-            streams.add(new NestStream(node.embed().from(), node.pathId(), leaf ? depth - 1 : depth,
-                    entry, node.arrayKey()));
         }
         return new NestTopology(vertices, streams, slotsOf(pipelineId, nodeId, top), lookups,
                 !WriteMode.APPEND.yaml().equals(root.mode()));
+    }
+
+    private static void addReferencedLookups(
+            Node node, AssemblyContext context, List<NestLookup> lookups, List<NestStream> streams) {
+        // A row the level points at goes to a place of its own rather than into any document: it
+        // is one row shared by however many documents name it, so it enters the tree once and is
+        // read from there. It takes no hops - nothing cascades from it, and the read that finds it
+        // happens where the document is rendered rather than on the way in.
+        //
+        // One place per way of matching it. Each alternative keys the same rows by different columns,
+        // so each needs its own filing and its own record of who points where: a row edited under one
+        // alternative has to wake exactly the documents naming it under that one, and a document
+        // whose first choice turns up later has to be told even though it rendered its second.
+        NestVertex pointing = vertexAt(context.vertices(), node.parentPathId());
+        List<Map<String, String>> alternatives = node.embed().hasAlternatives()
+                ? node.embed().alternatives() : List.of(node.split().keyPairs());
+        List<String> rowIdentity = node.embed().hasAlternatives()
+                ? rowIdentityOrNone(node, context.tables()) : List.of();
+        for (int i = 0; i < alternatives.size(); i++) {
+            List<String> pathId = alternativePathId(node.pathId(), i);
+            NestLookup lookup = new NestLookup(pathId, node.embed().from(),
+                    lookupName(context.nodeId(), pathId), mapName(context.pipelineId(), context.nodeId(), pathId),
+                    referenceIdentity(alternatives.get(i)), node.parentAlias(),
+                    referenceFields(alternatives.get(i)), context.identities().get(node.parentPathId()),
+                    node.parentPathId(), touchOrdinal(pointing, pathId),
+                    node.embed().hasAlternatives(), rowIdentity);
+            lookups.add(lookup);
+            streams.add(new NestStream(node.embed().from(), pathId, 0, lookup.name(), null));
+        }
+    }
+
+    private static NestStream gatheredStreamOf(String nodeId, Node node) {
+        boolean leaf = node.children().isEmpty();
+        int depth = node.pathId().size();
+        String entry = leaf
+                ? vertexName(nodeId, node.parentPathId())
+                : vertexName(nodeId, node.pathId());
+        return new NestStream(node.embed().from(), node.pathId(), leaf ? depth - 1 : depth,
+                entry, node.arrayKey());
     }
 
     /**

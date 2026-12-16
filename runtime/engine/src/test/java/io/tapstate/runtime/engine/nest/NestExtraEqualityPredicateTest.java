@@ -365,7 +365,7 @@ class NestExtraEqualityPredicateTest {
                 row("specialty", "SPEC53"), at(2), noPositions());
 
         Map<String, Object> rendered = assembly.render(List.of(shadowing, predicated)).orElseThrow();
-        assertThat(rendered.get("last_specialty")).isEqualTo(List.of());
+        assertThat(rendered).containsEntry("last_specialty", List.of());
         assertThat(specialtiesOf(rendered, "Discharge")).containsExactly("SPEC53");
     }
 

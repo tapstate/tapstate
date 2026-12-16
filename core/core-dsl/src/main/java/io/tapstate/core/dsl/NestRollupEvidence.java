@@ -15,6 +15,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /** Types visible to a Nest rollup over the captured inputs of one derivation. */
 final class NestRollupEvidence {
@@ -73,25 +74,25 @@ final class NestRollupEvidence {
         if (child.as() == EmbedAs.FLAT || child.as() == EmbedAs.ROLLUP) return Direction.GATHERED;
         if (child.hasAlternatives()) return Direction.REFERENCE;
         var parentKey = resolveKey(parent);
-        if (parentKey == null) return Direction.UNKNOWN;
+        if (parentKey.isEmpty()) return Direction.UNKNOWN;
         var childKey = resolveKey(child);
-        return NestJoinSplit.split(child.on(), parentKey, childKey)
+        return NestJoinSplit.split(child.on(), parentKey.get(), childKey.orElse(null))
                 .map(split -> split.isReference() ? Direction.REFERENCE : Direction.GATHERED)
                 .orElse(Direction.REFERENCE);
     }
 
-    private List<String> resolveKey(Embed embed) {
+    private Optional<List<String>> resolveKey(Embed embed) {
         var declared = embed.key();
         if (declared != null && !declared.isEmpty()) {
-            return declared;
+            return Optional.of(declared);
         }
         var input = inputs.get(embed.from());
-        if (input == null) return null;
+        if (input == null) return Optional.empty();
         var available = input.identities().stream().filter(candidate -> candidate.unavailable() == null).toList();
         var key = available.stream().filter(candidate -> candidate.sourceIdentity().kind() == NodeModelEvidence.Kind.PRIMARY_KEY)
                 .findFirst().orElse(available.size() == 1 ? available.getFirst() : null);
-        if (key == null || key.outputNames().stream().anyMatch(names -> names.size() != 1)) return null;
-        return key.outputNames().stream().map(List::getFirst).toList();
+        if (key == null || key.outputNames().stream().anyMatch(names -> names.size() != 1)) return Optional.empty();
+        return Optional.of(key.outputNames().stream().map(List::getFirst).toList());
     }
 
     private static NodeModelEvidence.Nullability nullability(RollupSpec spec) {

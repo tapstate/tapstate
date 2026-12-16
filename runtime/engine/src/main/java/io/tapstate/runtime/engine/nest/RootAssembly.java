@@ -1367,7 +1367,7 @@ public final class RootAssembly implements Serializable {
     private void renderInto(Map<String, Object> document, Map<String, Object> parentFields,
             Map<String, Map<List<Object>, ElementNode>> held, List<EmbedSlot> slots, RenderContext context) {
         if (slots.isEmpty()) return;
-        Map<String, String> occupied = initOccupied(document, slots);
+        Map<String, String> occupied = needsOccupancyTracking(slots) ? initOccupied(document) : null;
         for (EmbedSlot slot : slots) {
             if (slot.as() != EmbedAs.FLAT) {
                 renderNonFlatSlot(document, parentFields, held, slot, context, occupied);
@@ -1380,17 +1380,21 @@ public final class RootAssembly implements Serializable {
         }
     }
 
-    private static Map<String, String> initOccupied(Map<String, Object> document, List<EmbedSlot> slots) {
+    private static boolean needsOccupancyTracking(List<EmbedSlot> slots) {
         for (EmbedSlot slot : slots) {
             if (slot.as() == EmbedAs.FLAT || slot.as() == EmbedAs.ROLLUP || !slot.rollups().isEmpty()) {
-                Map<String, String> occupied = new LinkedHashMap<>();
-                for (String field : document.keySet()) {
-                    occupied.put(field, "the parent row");
-                }
-                return occupied;
+                return true;
             }
         }
-        return null;
+        return false;
+    }
+
+    private static Map<String, String> initOccupied(Map<String, Object> document) {
+        Map<String, String> occupied = new LinkedHashMap<>();
+        for (String field : document.keySet()) {
+            occupied.put(field, "the parent row");
+        }
+        return occupied;
     }
 
     private void renderNonFlatSlot(Map<String, Object> document, Map<String, Object> parentFields,

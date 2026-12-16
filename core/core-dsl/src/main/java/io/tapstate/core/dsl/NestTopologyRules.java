@@ -48,6 +48,10 @@ public final class NestTopologyRules {
     public static final String ROOT_NAMESPACE = "$root";
 
     private static final String PATH_SEPARATOR = ".";
+    private static final String ARG_EMBED_PATH = "embedPath";
+    private static final String ARG_FIELDS = "fields";
+    private static final String ARG_ROOT_ALIAS = "rootAlias";
+    private static final String ARG_TABLE = "table";
 
     private NestTopologyRules() {
     }
@@ -187,10 +191,6 @@ public final class NestTopologyRules {
             case Step.Use use -> byId.get(use.use()) instanceof TransformResource definition
                     ? definition.body() : null;
         };
-    }
-
-    private static List<Embed> childrenOf(List<Embed> embeds) {
-        return embeds == null ? List.of() : embeds;
     }
 
     /** Non-enum adapter over {@link ProductErrorDefinition} to avoid duplicate error-code enums. */
@@ -389,7 +389,7 @@ public final class NestTopologyRules {
             }
             KeyResolution rootRes = resolveKey(root.from(), root.key(), ROOT_NAMESPACE);
             if (rootRes.isKeyless()) {
-                throw error(NestErrorDefinitions.ROOT_KEY_REQUIRED, Map.of("rootAlias", root.from()));
+                throw error(NestErrorDefinitions.ROOT_KEY_REQUIRED, Map.of(ARG_ROOT_ALIAS, root.from()));
             }
             List<String> rootKey = rootRes.key();
             List<TreeNode> top = buildTop(declared, root.from(), rootKey);
@@ -415,6 +415,10 @@ public final class NestTopologyRules {
                         node.pathId, node.split, node.referenced, node.identity, node.arrayKey));
             }
             return new Analysis(rootKey, rootIdentity, analyzed);
+        }
+
+        private static List<Embed> childrenOf(List<Embed> embeds) {
+            return embeds == null ? List.of() : embeds;
         }
 
         private List<TreeNode> buildTop(List<Embed> declared, String rootAlias, List<String> rootKey) {
@@ -540,8 +544,8 @@ public final class NestTopologyRules {
             if (split.isEmpty()) {
                 Set<String> parentSide = new LinkedHashSet<>(node.embed.on().values());
                 throw error(NestErrorDefinitions.EMBED_TARGET_NOT_PARENT_KEY,
-                        Map.of("embedPath", renderPath(node.pathId),
-                                "fields", String.join(", ", parentSide),
+                        Map.of(ARG_EMBED_PATH, renderPath(node.pathId),
+                                ARG_FIELDS, String.join(", ", parentSide),
                                 "parentKey", String.join(", ", parentKey)));
             }
             node.split = split.get();
@@ -559,8 +563,8 @@ public final class NestTopologyRules {
             for (Map<String, String> alternative : node.embed.alternatives()) {
                 if (NestJoinSplit.coversParentKey(alternative, parentKey)) {
                     throw error(NestErrorDefinitions.OR_ON_NOT_A_REFERENCE,
-                            Map.of("embedPath", renderPath(node.pathId),
-                                    "fields", String.join(", ", alternative.values()),
+                            Map.of(ARG_EMBED_PATH, renderPath(node.pathId),
+                                    ARG_FIELDS, String.join(", ", alternative.values()),
                                     "parentKey", String.join(", ", parentKey)));
                 }
             }
@@ -669,7 +673,7 @@ public final class NestTopologyRules {
                         || !node.embed.rollupFields().isEmpty();
                 if (node.directionKnown && node.referenced && hasRollup) {
                     throw error(NestErrorDefinitions.ROLLUP_ON_REFERENCE_EMBED,
-                            Map.of("embedPath", renderPath(node.pathId)));
+                            Map.of(ARG_EMBED_PATH, renderPath(node.pathId)));
                 }
             }
         }
@@ -708,21 +712,25 @@ public final class NestTopologyRules {
 
         private void resolveArrayKeys(List<TreeNode> all) {
             for (TreeNode node : all) {
-                List<String> declared = node.embed.arrayKey();
-                if (declared != null && !declared.isEmpty()) {
-                    node.arrayKey = declared;
-                    continue;
-                }
-                if (!requiresRowKeyCheck(node)) {
-                    continue;
-                }
-                KeyResolution keyRes = resolveKey(
-                        node.embed.from(), node.embed.key(), renderPath(node.pathId));
-                if (keyRes.key() != null) {
-                    node.arrayKey = keyRes.key();
-                } else if (keyRes.isKeyless()) {
-                    throw arrayKeyUnresolvable(node);
-                }
+                resolveArrayKey(node);
+            }
+        }
+
+        private void resolveArrayKey(TreeNode node) {
+            List<String> declared = node.embed.arrayKey();
+            if (declared != null && !declared.isEmpty()) {
+                node.arrayKey = declared;
+                return;
+            }
+            if (!requiresRowKeyCheck(node)) {
+                return;
+            }
+            KeyResolution keyRes = resolveKey(
+                    node.embed.from(), node.embed.key(), renderPath(node.pathId));
+            if (keyRes.key() != null) {
+                node.arrayKey = keyRes.key();
+            } else if (keyRes.isKeyless()) {
+                throw arrayKeyUnresolvable(node);
             }
         }
 
@@ -766,7 +774,7 @@ public final class NestTopologyRules {
             }
             if (!agreed) {
                 throw error(NestErrorDefinitions.SIBLING_EMBEDS_TARGET_DIFFERENT_PARENT_KEYS,
-                        Map.of("embedPath", owner, "fields", String.join(", ", named)));
+                        Map.of(ARG_EMBED_PATH, owner, ARG_FIELDS, String.join(", ", named)));
             }
             return chosen;
         }
@@ -781,8 +789,8 @@ public final class NestTopologyRules {
                     beneath.add(renderPath(child.pathId));
                 }
                 throw error(NestErrorDefinitions.REFERENCED_LEVEL_CARRIES_EMBEDS,
-                        Map.of("embedPath", renderPath(node.pathId),
-                                "table", tableNameOf(node.embed.from()),
+                        Map.of(ARG_EMBED_PATH, renderPath(node.pathId),
+                                ARG_TABLE, tableNameOf(node.embed.from()),
                                 "children", String.join(", ", beneath)));
             }
         }
@@ -794,12 +802,12 @@ public final class NestTopologyRules {
             for (TreeNode node : all) {
                 if (Boolean.TRUE.equals(node.embed.trackKeyChanges())) {
                     throw error(NestErrorDefinitions.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING,
-                            Map.of("rootAlias", root.from(), "embedPath", renderPath(node.pathId)));
+                            Map.of(ARG_ROOT_ALIAS, root.from(), ARG_EMBED_PATH, renderPath(node.pathId)));
                 }
             }
             if (Boolean.TRUE.equals(root.trackKeyChanges())) {
                 throw error(NestErrorDefinitions.APPEND_MODE_CONFLICTS_WITH_KEY_TRACKING,
-                        Map.of("rootAlias", root.from(), "embedPath", ROOT_NAMESPACE));
+                        Map.of(ARG_ROOT_ALIAS, root.from(), ARG_EMBED_PATH, ROOT_NAMESPACE));
             }
         }
 
@@ -833,19 +841,19 @@ public final class NestTopologyRules {
                 candidates.add("(" + String.join(", ", index) + ")");
             }
             return error(NestErrorDefinitions.KEY_AMBIGUOUS,
-                    Map.of("embedPath", owner, "table", tableName,
+                    Map.of(ARG_EMBED_PATH, owner, ARG_TABLE, tableName,
                             "candidates", String.join(", ", candidates)));
         }
 
         private TapstateException arrayKeyUnresolvable(TreeNode node) {
             return error(NestErrorDefinitions.ARRAY_KEY_UNRESOLVABLE,
-                    Map.of("embedPath", renderPath(node.pathId), "table", tableNameOf(node.embed.from())));
+                    Map.of(ARG_EMBED_PATH, renderPath(node.pathId), ARG_TABLE, tableNameOf(node.embed.from())));
         }
 
         private TapstateException flatFieldConflict(TreeNode flat, Map<String, String> found) {
             return error(NestErrorDefinitions.FLAT_FIELD_CONFLICT,
-                    Map.of("embedPath", renderPath(flat.pathId),
-                            "fields", String.join(", ", found.keySet()),
+                    Map.of(ARG_EMBED_PATH, renderPath(flat.pathId),
+                            ARG_FIELDS, String.join(", ", found.keySet()),
                             "occupiedBy", String.join(", ", new TreeSet<>(found.values()))));
         }
 
