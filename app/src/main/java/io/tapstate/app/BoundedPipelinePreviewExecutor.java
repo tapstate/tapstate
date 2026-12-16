@@ -21,6 +21,7 @@ import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.ViewBlock;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.messages.MessageCatalog;
 import io.tapstate.runtime.engine.DagTraceBinding;
 import io.tapstate.runtime.engine.FiniteEnvelopeSourceProcessor;
 import io.tapstate.runtime.engine.nest.NestSettings;
@@ -29,6 +30,7 @@ import io.tapstate.runtime.probe.PipelinePreviewProbe;
 import io.tapstate.runtime.probe.PipelinePreviewRequest;
 import io.tapstate.runtime.probe.PipelinePreviewStream;
 import io.tapstate.spi.capture.BoundedQueryCancellation;
+import io.tapstate.spi.capture.BoundedSnapshotQueryPort;
 import io.tapstate.spi.store.StorePort;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -46,7 +48,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
@@ -63,6 +67,10 @@ import java.util.concurrent.atomic.AtomicReference;
 final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, AutoCloseable {
 
     private static final String DEADLINE_REASON = "the preview exceeded its 45 second execution deadline";
+    private static final String SAFE_FAILURE_REASON = "the preview could not be completed safely";
+    private static final String FIELD_REASON = "reason";
+    private static final String FIELD_TRUNCATED = "truncated";
+    private static final MessageCatalog MESSAGES = MessageCatalog.bundled();
 
     static final String LEASE_MAP = "__preview.leases";
     private static final Logger LOG = LoggerFactory.getLogger(BoundedPipelinePreviewExecutor.class);
@@ -79,9 +87,12 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
     private final NestSettings nestSettings;
     private final Clock clock;
     private final PreviewSelectionPlanner planner;
-    private final PdkBoundedSnapshotQueryPort snapshotQueries;
+    private final Runnable snapshotQueriesCleanup;
     private final PdkTargetPreviewRenderer targetPreviewRenderer;
     private final ExecutorService workers;
+
+    private record RuntimeResources(ExecutorService workers, BoundedSnapshotQueryPort snapshotQueries,
+            Runnable cleanup) { }
 
     BoundedPipelinePreviewExecutor(StorePort storePort, ConnectorProvisioner connectors,
             HazelcastInstance member, NestSettings nestSettings, Clock clock) {
@@ -91,16 +102,33 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
     /** Owns the supplied workers and shuts them down when this executor closes. */
     BoundedPipelinePreviewExecutor(StorePort storePort, ConnectorProvisioner connectors,
             HazelcastInstance member, NestSettings nestSettings, Clock clock, ExecutorService workers) {
+        this(storePort, connectors, member, nestSettings, clock, pdkResources(connectors, workers));
+    }
+
+    BoundedPipelinePreviewExecutor(StorePort storePort, ConnectorProvisioner connectors,
+            HazelcastInstance member, NestSettings nestSettings, Clock clock,
+            BoundedSnapshotQueryPort snapshotQueries) {
+        this(storePort, connectors, member, nestSettings, clock,
+                new RuntimeResources(newWorkers(), Objects.requireNonNull(snapshotQueries, "snapshotQueries"), () -> { }));
+    }
+
+    private BoundedPipelinePreviewExecutor(StorePort storePort, ConnectorProvisioner connectors,
+            HazelcastInstance member, NestSettings nestSettings, Clock clock, RuntimeResources resources) {
         this.storePort = Objects.requireNonNull(storePort, "storePort");
         this.connectors = Objects.requireNonNull(connectors, "connectors");
         this.member = Objects.requireNonNull(member, "member");
         this.nestSettings = Objects.requireNonNull(nestSettings, "nestSettings");
         this.clock = Objects.requireNonNull(clock, "clock");
-        this.snapshotQueries = new PdkBoundedSnapshotQueryPort(connectors);
-        this.planner = new PreviewSelectionPlanner(snapshotQueries,
+        this.planner = new PreviewSelectionPlanner(resources.snapshotQueries(),
                 new PreviewSampleCache(member), clock);
+        this.snapshotQueriesCleanup = resources.cleanup();
         this.targetPreviewRenderer = new PdkTargetPreviewRenderer(connectors);
-        this.workers = Objects.requireNonNull(workers, "workers");
+        this.workers = Objects.requireNonNull(resources.workers(), "workers");
+    }
+
+    private static RuntimeResources pdkResources(ConnectorProvisioner connectors, ExecutorService workers) {
+        PdkBoundedSnapshotQueryPort queries = new PdkBoundedSnapshotQueryPort(connectors);
+        return new RuntimeResources(workers, queries, queries::close);
     }
 
     private static ThreadPoolExecutor newWorkers() {
@@ -149,7 +177,7 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
     @Override
     public void close() {
         workers.shutdownNow();
-        snapshotQueries.close();
+        snapshotQueriesCleanup.run();
     }
 
     private final class PreviewStream extends PipelinePreviewStream {
@@ -308,99 +336,152 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
             return observed;
         }
 
-        private void execute() {
+        private record PreparedCandidate(ReadOnlyArtifactSnapshot snapshot,
+                List<StoreBackedTargetIdentities.Resolved> identities, StoreBackedDagSource dagSource,
+                DraftPreviewModels editModels, PipelineResource executionPipeline, DAG dag) { }
+
+        private record PreviewOutput(String resultFormat, List<Map<String, Object>> documents,
+                List<Map<String, Object>> logicalDocuments, List<Map<String, Object>> trace,
+                int rootRows, DraftPreviewModels editModels) { }
+
+        private boolean beginExecution() {
             synchronized (this) {
                 if (cancelled.get()) {
                     finished.set(true);
                     releaseLease();
-                    return;
+                    return false;
                 }
                 workerStarted = true;
+                return true;
             }
-            PipelineResource executionPipeline = null;
+        }
+
+        private PreparedCandidate prepareCandidate() throws InterruptedException {
+            checkActive();
+            List<Resource> resources = parseCandidate();
+            ReadOnlyArtifactSnapshot snapshot = ReadOnlyArtifactSnapshot.overlay(
+                    storePort.artifacts(), resources);
+            Resource candidate = snapshot.get(request.pipelineId()).orElse(null);
+            if (!(candidate instanceof PipelineResource original)) {
+                throw refused("pipelineId does not identify a compiled Pipeline resource");
+            }
+            PipelineResource inlined = PipelineInlining.inline(original, snapshot);
+            PipelineResource selected = selectOutput(inlined, request.outputId());
+            List<StoreBackedTargetIdentities.Resolved> identities = assessIdentities(selected, snapshot);
+            var pruned = pruneToOutput(selected);
+            StoreBackedDagSource dagSource = new StoreBackedDagSource(storePort, nestSettings, snapshot);
             DraftPreviewModels editModels = null;
+            boolean explicitMatch = pruned.serve() instanceof ServeBlock.Inline serve
+                    && serve.sync() != null && serve.sync().stream().anyMatch(SyncElement::hasMatchFields);
+            if (request.draftModel() != null || explicitMatch) {
+                var inputs = new DraftModelInputs(snapshot, storePort.schemas());
+                dagSource = dagSource.forDraftModels(inputs);
+                if (request.draftModel() != null) {
+                    editModels = DraftPreviewModels.capture(storePort, dagSource, inputs, pruned, request.outputId(),
+                            request.draftModel(), this::checkActive);
+                }
+            }
+            PipelineResource executionPipeline = isolatedPipeline(pruned);
+            DAG dag = buildPreviewDag(dagSource, executionPipeline, editModels);
+            checkActive();
+            return new PreparedCandidate(snapshot, identities, dagSource, editModels, executionPipeline, dag);
+        }
+
+        private DAG buildPreviewDag(
+                StoreBackedDagSource dagSource, PipelineResource executionPipeline, DraftPreviewModels editModels) {
+            DagTraceBinding traceBinding = new DagTraceBinding(
+                    nodeId -> PreviewTraceProcessor.metaSupplier(
+                            "preview.trace." + digest(nodeId), nodeId, traceMapName),
+                    (nodeId, alias) -> PreviewTraceProcessor.inputMetaSupplier(
+                            "preview.trace.input." + digest(nodeId + "\u0000" + alias),
+                            nodeId, alias, traceMapName));
+            return dagSource.previewDag(
+                    executionPipeline, inputMapName, resultMapName, traceBinding, executionId, editModels);
+        }
+
+        private void emitSampleCompleted(String sampleId, PreviewSelectionPlanner.Sample sample) {
+            emit("sample.completed", Map.ofEntries(
+                    Map.entry("sampleId", sampleId),
+                    Map.entry("complete", true),
+                    Map.entry("cacheHit", sample.cacheHit()),
+                    Map.entry("cachedReads", sample.cachedReads()),
+                    Map.entry("rootRows", sample.rootRows()),
+                    Map.entry("inputRows", sample.inputRows()),
+                    Map.entry("inputBytes", sample.inputBytes()),
+                    Map.entry("queryCount", sample.queryCount()),
+                    Map.entry("rootSourceKeys", sample.rootSourceKeys()),
+                    Map.entry("rootTruncated", sample.rootTruncated()),
+                    Map.entry("repeatable", sample.repeatable())));
+        }
+
+        private PreviewOutput executeJob(PreparedCandidate prepared, PreviewSelectionPlanner.Sample sample)
+                throws Exception {
+            JobConfig config = new JobConfig()
+                    .setName(executionId)
+                    .setProcessingGuarantee(com.hazelcast.jet.config.ProcessingGuarantee.NONE)
+                    .setSplitBrainProtection(true)
+                    .setAutoScaling(false);
+            Job submitted = member.getJet().newJob(prepared.dag(), config);
+            job.set(submitted);
+            waitForJob(submitted);
+            List<Map<String, Object>> logicalDocuments = readLogicalDocuments();
+            List<Map<String, Object>> documents = readDocuments(prepared.identities());
+            PdkTargetPreviewRenderer.Result rendered = targetPreviewRenderer.render(
+                    selectedTarget(prepared.executionPipeline(), prepared.snapshot()), documents, this::checkActive);
+            documents = rendered.documents();
+            if (EventJsonValues.encodedSize(documents, MAX_RESULT_BYTES)
+                    + EventJsonValues.encodedSize(logicalDocuments, MAX_RESULT_BYTES) > MAX_RESULT_BYTES) {
+                throw refused("the final preview result exceeds the 8 MiB response limit");
+            }
+            List<Map<String, Object>> trace = readTrace(prepared.executionPipeline());
+            return new PreviewOutput(rendered.format(), documents, logicalDocuments, trace,
+                    sample.rootRows(), prepared.editModels());
+        }
+
+        private void publishOutcome(Throwable failure, PreviewOutput output) {
+            if (failure != null) {
+                emit("run.failed", failurePayload(failure));
+                return;
+            }
+            for (Map<String, Object> node : output.trace()) {
+                emit("step.completed", node);
+            }
+            var resultPayload = new LinkedHashMap<String, Object>(Map.of(
+                    "format", output.resultFormat(),
+                    "documents", output.documents(),
+                    "logicalDocuments", output.logicalDocuments(),
+                    "complete", true,
+                    "rowCount", output.documents().size(),
+                    "rootRows", output.rootRows(),
+                    FIELD_TRUNCATED, false));
+            if (output.editModels() != null) {
+                resultPayload.put("models", output.editModels().identities());
+            }
+            emit("result.completed", resultPayload);
+            emit("run.completed", Map.of("rowCount", output.documents().size()));
+        }
+
+        private void execute() {
+            if (!beginExecution()) {
+                return;
+            }
             Throwable failure = null;
-            List<Map<String, Object>> documents = List.of();
-            List<Map<String, Object>> logicalDocuments = List.of();
-            List<Map<String, Object>> trace = List.of();
-            String resultFormat = PdkTargetPreviewRenderer.LOGICAL_JSON;
-            PreviewSelectionPlanner.Sample sample = null;
+            PreviewOutput output = null;
             Set<String> stateMaps = Set.of();
-            boolean retainLease = false;
+            boolean retainLease;
             try {
-                checkActive();
-                List<Resource> resources = parseCandidate();
-                ReadOnlyArtifactSnapshot snapshot = ReadOnlyArtifactSnapshot.overlay(
-                        storePort.artifacts(), resources);
-                Resource candidate = snapshot.get(request.pipelineId()).orElse(null);
-                if (!(candidate instanceof PipelineResource original)) {
-                    throw refused("pipelineId does not identify a compiled Pipeline resource");
-                }
-                PipelineResource inlined = PipelineInlining.inline(original, snapshot);
-                PipelineResource selected = selectOutput(inlined, request.outputId());
-                List<StoreBackedTargetIdentities.Resolved> identities = assessIdentities(selected, snapshot);
-                var pruned = pruneToOutput(selected);
-                StoreBackedDagSource dagSource = new StoreBackedDagSource(storePort, nestSettings, snapshot);
-                boolean explicitMatch = pruned.serve() instanceof ServeBlock.Inline serve
-                        && serve.sync() != null && serve.sync().stream().anyMatch(SyncElement::hasMatchFields);
-                if (request.draftModel() != null || explicitMatch) {
-                    var inputs = new DraftModelInputs(snapshot, storePort.schemas());
-                    dagSource = dagSource.forDraftModels(inputs);
-                    if (request.draftModel() != null) {
-                        editModels = DraftPreviewModels.capture(storePort, dagSource, inputs, pruned, request.outputId(),
-                                request.draftModel(), this::checkActive);
-                    }
-                }
-                executionPipeline = isolatedPipeline(pruned);
+                PreparedCandidate prepared = prepareCandidate();
                 String sampleId = request.sampleId() == null ? request.runId() : request.sampleId();
-                sample = planner.load(request.principal(), request.pipelineId(), sampleId,
-                        executionPipeline, dagSource, request.rootLimit(),
+                PreviewSelectionPlanner.Sample sample = planner.load(request.principal(), request.pipelineId(),
+                        sampleId, prepared.executionPipeline(), prepared.dagSource(), request.rootLimit(),
                         request.deadline(), queryCancellation);
                 stageSampleInputs(sample.rowsBySourceKey());
                 checkActive();
-                stateMaps = dagSource.previewStateMapNames(executionPipeline);
+                stateMaps = prepared.dagSource().previewStateMapNames(prepared.executionPipeline());
                 cacheHit = sample.cacheHit();
-                emit("sample.completed", Map.ofEntries(
-                        Map.entry("sampleId", sampleId),
-                        Map.entry("complete", true),
-                        Map.entry("cacheHit", sample.cacheHit()),
-                        Map.entry("cachedReads", sample.cachedReads()),
-                        Map.entry("rootRows", sample.rootRows()),
-                        Map.entry("inputRows", sample.inputRows()),
-                        Map.entry("inputBytes", sample.inputBytes()),
-                        Map.entry("queryCount", sample.queryCount()),
-                        Map.entry("rootSourceKeys", sample.rootSourceKeys()),
-                        Map.entry("rootTruncated", sample.rootTruncated()),
-                        Map.entry("repeatable", sample.repeatable())));
-
-                DagTraceBinding traceBinding = new DagTraceBinding(
-                        nodeId -> PreviewTraceProcessor.metaSupplier(
-                                "preview.trace." + digest(nodeId), nodeId, traceMapName),
-                        (nodeId, alias) -> PreviewTraceProcessor.inputMetaSupplier(
-                                "preview.trace.input." + digest(nodeId + "\u0000" + alias),
-                                nodeId, alias, traceMapName));
-                DAG dag = dagSource.previewDag(
-                        executionPipeline, inputMapName, resultMapName, traceBinding, executionId, editModels);
+                emitSampleCompleted(sampleId, sample);
                 checkActive();
-                JobConfig config = new JobConfig()
-                        .setName(executionId)
-                        .setProcessingGuarantee(com.hazelcast.jet.config.ProcessingGuarantee.NONE)
-                        .setSplitBrainProtection(true)
-                        .setAutoScaling(false);
-                Job submitted = member.getJet().newJob(dag, config);
-                job.set(submitted);
-                waitForJob(submitted);
-                logicalDocuments = readLogicalDocuments();
-                documents = readDocuments(identities);
-                PdkTargetPreviewRenderer.Result rendered = targetPreviewRenderer.render(
-                        selectedTarget(executionPipeline, snapshot), documents, this::checkActive);
-                documents = rendered.documents();
-                resultFormat = rendered.format();
-                if (EventJsonValues.encodedSize(documents, MAX_RESULT_BYTES)
-                        + EventJsonValues.encodedSize(logicalDocuments, MAX_RESULT_BYTES) > MAX_RESULT_BYTES) {
-                    throw refused("the final preview result exceeds the 8 MiB response limit");
-                }
-                trace = readTrace(executionPipeline);
+                output = executeJob(prepared, sample);
             } catch (Exception problem) {
                 failure = observedFailure(problem);
             } finally {
@@ -415,24 +496,7 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                 if (cancelled.get()) {
                     return;
                 }
-                if (failure != null) {
-                    emit("run.failed", failurePayload(failure));
-                    return;
-                }
-                for (Map<String, Object> node : trace) {
-                    emit("step.completed", node);
-                }
-                var resultPayload = new LinkedHashMap<String, Object>(Map.of(
-                        "format", resultFormat,
-                        "documents", documents,
-                        "logicalDocuments", logicalDocuments,
-                        "complete", true,
-                        "rowCount", documents.size(),
-                        "rootRows", sample == null ? 0 : sample.rootRows(),
-                        "truncated", false));
-                if (editModels != null) resultPayload.put("models", editModels.identities());
-                emit("result.completed", resultPayload);
-                emit("run.completed", Map.of("rowCount", documents.size()));
+                publishOutcome(failure, output);
             } finally {
                 finished.set(true);
             }
@@ -633,7 +697,7 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                     } else if (raw.containsKey("rowsSeen")) {
                         node.outputRows = number(raw.get("rowsSeen"));
                         node.sampleBytes = number(raw.get("sampleBytes"));
-                        node.truncated = Boolean.TRUE.equals(raw.get("truncated"));
+                        node.truncated = Boolean.TRUE.equals(raw.get(FIELD_TRUNCATED));
                         node.pointerPatterns = strings(raw.get("pointerPatterns"));
                         node.pointerPatternsComplete = Boolean.TRUE.equals(raw.get("pointerPatternsComplete"));
                     } else {
@@ -663,7 +727,7 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
                 node.put("countComplete", true);
                 node.put("sampleCount", traceNode.samples.size());
                 node.put("sampleBytes", traceNode.sampleBytes);
-                node.put("truncated", traceNode.truncated);
+                node.put(FIELD_TRUNCATED, traceNode.truncated);
                 node.put("samples", List.copyOf(traceNode.samples));
                 node.put("pointerPatterns", traceNode.pointerPatterns);
                 node.put("pointerPatternsComplete", traceNode.pointerPatternsComplete);
@@ -733,24 +797,33 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
         }
 
         private Map<String, Object> failurePayload(Throwable problem) {
-            if (problem instanceof TapstateException coded) {
-                if (coded.code() == ActuationError.PREVIEW_ASSOCIATION_KEY_DROPPED
-                        || coded.code() == io.tapstate.control.core.PipelineDraftError.REVISION_CONFLICT
-                        || coded.code() == io.tapstate.control.core.PipelineDraftError.NOT_FOUND) {
-                    String message = io.tapstate.messages.MessageCatalog.bundled()
-                            .render(coded.code(), coded.args()).message();
-                    return Map.of("code", coded.code().code(), "reason", message, "params", coded.args());
-                }
-                Object reason = coded.args().get("reason");
-                return failure(coded.code().code(), reason instanceof String text
-                        ? text : "the preview could not be completed safely");
+            TapstateException coded = problem instanceof TapstateException direct ? direct : codedCause(problem);
+            if (coded == null) {
+                return failure(ActuationError.PREVIEW_REFUSED.code(), SAFE_FAILURE_REASON);
             }
-            return failure(ActuationError.PREVIEW_REFUSED.code(),
-                    "the preview could not be completed safely");
+            if (coded.code() == ActuationError.PREVIEW_REFUSED) {
+                return failure(coded.code().code(), explicitReasonOrFallback(coded));
+            }
+            return codedFailurePayload(coded);
         }
 
-        private Map<String, Object> failure(String code, String reason) {
-            return Map.of("code", code, "reason", reason);
+        private Map<String, Object> codedFailurePayload(TapstateException coded) {
+            String code = coded.code().code();
+            Optional<Map<String, Object>> safeParams = safeParameters(coded);
+            Optional<MessageCatalog.Rendered> rendered = safeParams
+                    .flatMap(params -> MESSAGES.renderComplete(code, params));
+            if (rendered.isEmpty()) {
+                return failure(code, explicitReasonOrFallback(coded));
+            }
+            MessageCatalog.Rendered text = rendered.orElseThrow();
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("code", code);
+            payload.put(FIELD_REASON, text.message());
+            if (text.solution() != null && !text.solution().isBlank()) {
+                payload.put("solution", text.solution());
+            }
+            payload.put("params", safeParams.orElseThrow());
+            return Map.copyOf(payload);
         }
 
         private PipelinePreviewEvent event(String kind, Map<String, Object> payload) {
@@ -843,6 +916,27 @@ final class BoundedPipelinePreviewExecutor implements PipelinePreviewProbe, Auto
 
     private static TapstateException refused(String reason) {
         return new TapstateException(ActuationError.PREVIEW_REFUSED, Map.of("reason", reason), null);
+    }
+
+    private static String explicitReasonOrFallback(TapstateException coded) {
+        Object reason = coded.args().get(FIELD_REASON);
+        return reason instanceof String text && !text.isBlank()
+                ? PreviewDiagnosticSanitizer.sanitize(text) : SAFE_FAILURE_REASON;
+    }
+
+    private static Optional<Map<String, Object>> safeParameters(TapstateException coded) {
+        Set<String> declared = coded.code().placeholders();
+        if (declared.isEmpty()) {
+            return Optional.of(Map.of());
+        }
+        Map<String, Object> params = new LinkedHashMap<>();
+        for (String name : new TreeSet<>(declared)) {
+            if (!coded.args().containsKey(name)) {
+                return Optional.empty();
+            }
+            params.put(name, PreviewDiagnosticSanitizer.sanitize(String.valueOf(coded.args().get(name))));
+        }
+        return Optional.of(Map.copyOf(params));
     }
 
     private static Map<String, Object> failure(String code, String reason) {
