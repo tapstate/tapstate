@@ -317,8 +317,9 @@ final class PdkValidationSession {
                 var codecs = new PdkValidationCodecs(connectorId, codecBinding, opened.codecs(),
                         PdkBsonDecimal.usesBsonModel(artifact.className()));
                 var admittedDecoder = Objects.requireNonNull(admission.prepare(model, codecs), "admitted decoder");
-                if (scan instanceof Scan direct && direct.bindAfterDiscovery()
-                        && !model.getNameFieldMap().keySet().containsAll(scan.ascendingKeys())) throw protocol();
+                var modelFields = model.getNameFieldMap();
+                if (modelFields == null || scan instanceof Scan direct && direct.bindAfterDiscovery()
+                        && !modelFields.keySet().containsAll(scan.ascendingKeys())) throw protocol();
                 decoder = raw -> {
                     ValidationValues.Row decoded = admittedDecoder.decode(raw);
                     if (scan instanceof Lookup lookup) {
@@ -328,8 +329,8 @@ final class PdkValidationSession {
                     return decoded;
                 };
                 checkAlive(opened);
-                var fields = scan.projection().isEmpty() ? model.getNameFieldMap().values()
-                        : scan.projection().stream().map(model.getNameFieldMap()::get).toList();
+                var fields = scan.projection().isEmpty() ? modelFields.values()
+                        : scan.projection().stream().map(modelFields::get).toList();
                 if(paged&&fields.size()>maxNativeFields)
                     throw new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,Map.of("limit","validation.nativeFields"),null);
                 if (scan instanceof Metadata) return null;

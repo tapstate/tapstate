@@ -221,7 +221,7 @@ public final class ValidationNestTree {
                 || !root.root().outputId().equals(scope.output()) || !root.root().ancestors().isEmpty()) throw invalid("root");
         Objects.requireNonNull(rootRule, "rootRule"); Objects.requireNonNull(targetRule, "targetRule");
         if (sourceQuery.readId().equals(targetQuery.readId())) throw invalid("rootReadIds");
-        var session = new Session(root, sourceQuery.readId(), clock, requireAuthorized, method);
+        var session = new Session(root, sourceQuery.readId(), clock, requireAuthorized, method, ordered);
         try {
             var nodes = new IdentityHashMap<ValidationValues.Row, Node>();
             return ValidationRootReader.read(root, method, session.query(sourceQuery, true), session.query(targetQuery, false),
@@ -275,7 +275,7 @@ public final class ValidationNestTree {
 
     private long countRows(ValidationObservation root, String sourceReadId, ValidationValues.Row raw,
             Clock clock, Runnable guard, Rule source, String ordinal) {
-        var session = new Session(root, sourceReadId, clock, guard, ValidationMethod.COUNT);
+        var session = new Session(root, sourceReadId, clock, guard, ValidationMethod.COUNT, false);
         try {
             session.budget.row(root);
             session.budget.reserve(raw.accountedBytes() + rootStages.prefixBytes());
@@ -320,7 +320,9 @@ public final class ValidationNestTree {
         private final ValidationMethod method;
         private final Set<String> unkeyedReads = new HashSet<>();
         private final Map<Finding, ValidationRootReader.SourceIssue> issues = new LinkedHashMap<>();
-        Session(ValidationObservation root, String read, Clock clock, Runnable authorized, ValidationMethod method) {
+        private final boolean ordered;
+        Session(ValidationObservation root, String read, Clock clock, Runnable authorized, ValidationMethod method, boolean ordered) {
+            this.ordered = ordered;
             this.method = method;
             this.root = root; this.clock = Objects.requireNonNull(clock, "clock"); this.authorized = Objects.requireNonNull(authorized, "authorized");
             budget = new ValidationNestBudget(root, read, new ValidationNestBudget.Limits(limits.bytes(), limits.operations(), limits.queries(), limits.rows(), limits.depth()), "nestTree");
@@ -566,7 +568,7 @@ public final class ValidationNestTree {
                     names = new ArrayList<>(claimed);
                 } else if (relation.shape() == EmbedAs.ROLLUP && method == ValidationMethod.FULL_COLUMN) {
                     budget.depth(depth + 1);
-                    projected.put(owner, rollup(scope, original, input, relation, binding, contribution));
+                    projected.put(owner, rollup(scope, original, input, binding, contribution));
                 }
                 // A rollup contributes declared fields even when its source collection is empty.
                 for (String name : names) {
@@ -719,21 +721,22 @@ public final class ValidationNestTree {
         }
 
         Map<String, Object> rollup(ValidationNestScope scope, SampledSide parent, ValidationStaticMap.Projection input,
-                ValidationNestRelations.Relation relation, Binding binding, Contribution contribution) {
+                Binding binding, Contribution contribution) {
             var elements = new ArrayList<RollupElement>();
+            var affected = locations(scope, contribution.fields());
             var source = readContribution(scope, input, binding, (readId, raw) -> {
                 var row = classify(binding.rule(), scope, readId, raw);
+                for (var cause : row.source().uncertainty()) {
+                    issue(new ValidationRootReader.SourceIssue(cause, Optional.empty(), affected));
+                }
                 if (row.source().row().disposition() == ValidationRelationRows.Disposition.INCLUDED) {
                     var physical = row.source().row().physical().orElseThrow(() -> invalid("rollupIdentity"));
                     addRollupElement(elements, physical.actualKey(), row.projection().row(), contribution);
                 }
                 return row.source().row();
             });
-            if (!prepareContribution(scope, parent, source.preparation(), locations(scope, contribution.fields()))) return Map.of();
-            if (source.rows().isPresent() && !source.rows().orElseThrow().participationComplete()) {
-                blockRollupFields(scope, relation, contribution);
-                return Map.of();
-            }
+            if (!prepareContribution(scope, parent, source.preparation(), affected)) return Map.of();
+            if (source.rows().isPresent() && !source.rows().orElseThrow().participationComplete()) return Map.of();
             return fold(contribution.rollups(), elements);
         }
 
@@ -1018,8 +1021,14 @@ public final class ValidationNestTree {
             budget.operations(limits.checkOperations());
             var sourceSample = Optional.of(node.original).filter(sample -> !unkeyedReads.contains(sample.readId()));
             if (result.method() == ValidationMethod.FULL_COLUMN) {
-                // Descendant checks belong to the Nest. The final root is the output of the saved map.
-                if (atRoot) rootStages.computed().ifPresent(selection -> result.comparisonRule(selection.stepId()));
+                // Descendants retain the Nest rule. Only the final root uses the trailing step.
+                if (atRoot) {
+                    var rule = rootStages.computed().map(MemberProjection::stepId);
+                    if (ordered) rule = rule.or(() -> rootStages.outputMap().map(ValidationStaticMap::node))
+                            .or(() -> filter.filter(value -> !value.predicates().isEmpty())
+                                    .map(value -> value.predicates().getLast().node()));
+                    rule.ifPresent(result::comparisonRule);
+                }
                 ValidationFieldCheck.checkComposed(node.scope, expected.row(), target, sourceSample, Optional.empty(),
                         atRoot ? generatedId : Optional.empty(), compatible,
                         new ValidationValueComparison.TraversalLimits(limits.row(), limits.checkOperations()),

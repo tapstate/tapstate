@@ -217,6 +217,7 @@ import java.util.concurrent.TimeoutException;
                             table.add(new TapField("amount", fixed ? "decimal(34,9)" : "double")
                                     .tapType(new TapNumber().fixed(fixed).precision(34).scale(9)));
                         } else table.add(new TapField("opaque", "unavailable-driver-type"));
+                        if (mode(c).equals("null-fields")) table.setNameFieldMap(null);
                         consumer.accept(List.of(table));
                         if (mode(c).equals("duplicate-model")) {
                             try { consumer.accept(List.of(table)); } catch (RuntimeException ignored) {}
@@ -575,6 +576,24 @@ import java.util.concurrent.TimeoutException;
              }, () -> { })) {
             assertCode(cursor, ValidationError.VALUE_TYPE_UNSUPPORTED);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aMissingFieldMapRejectsTheReadBeforeAnyQuery(boolean clearedDuringAdmission) {
+        var probe = new Probe("fields", clearedDuringAdmission ? "normal" : "null-fields");
+        var admissions = new AtomicInteger();
+        try (var io = Executors.newSingleThreadExecutor();
+             var cursor = scan(probe, io, (model, codecs) -> {
+                 admissions.incrementAndGet();
+                 model.setNameFieldMap(null);
+                 return decoder(model, codecs);
+             }, () -> {})) {
+            assertCode(cursor, ValidationError.READ_PROTOCOL_VIOLATION);
+        }
+        assertThat(admissions).hasValue(clearedDuringAdmission ? 1 : 0);
+        assertThat(probe.queries).hasValue(0);
+        assertThat(probe.stops.get()).isPositive();
     }
 
     @Test void missingProjectedModelFieldFailsBeforeAdmissionOrQuery() {

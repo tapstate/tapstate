@@ -372,6 +372,67 @@ class ValidationNestTreeTest {
         }
     }
 
+    @Test void orderedRootOperandsNameTheLastFilter() {
+        var f = new Fixture();
+        f.noChildren = true;
+        f.predicate = "after.id == 102";
+        var target = new HashMap<>(order());
+        target.put("label", "wrong");
+        try (var merge = new ValidationOrderedMerge(
+                new ValidationOrderedGroups("source", f.cursor("root", List.of(order())),
+                        row -> new ValidationOrderedGroups.Key(key(102), identity("root", 102)), ROW.bytes(), CLOCK),
+                new ValidationOrderedGroups("target", f.cursor("target", List.of(target)),
+                        row -> new ValidationOrderedGroups.Key(key(102), identity("target", 102)), ROW.bytes(), CLOCK));
+             var pair = merge.next().orElseThrow()) {
+            var result = f.tree().readOrdered(ROOT, pair, ValidationMethod.FULL_COLUMN, CLOCK, () -> {}, f.rule("root"),
+                    raw -> new ValidationRootReader.Target(raw, identity("target", 102)));
+            assertThat(result.operands()).singleElement().satisfies(operand -> {
+                assertThat(operand.finding().location().fieldPath()).containsExactly("label");
+                assertThat(operand.ruleStepId()).isEqualTo("eligible");
+            });
+        }
+    }
+
+    @Test void uncertainRollupParticipationBlocksTheTotalAndPreservesOtherComparisons() {
+        var f = new Fixture();
+        f.data.put("items", List.of(rootItem(11), rootItem(12)));
+        var items = new Embed("items", Map.of("customer_id", "id"), EmbedAs.ROLLUP, null, List.of("id"), null,
+                true, true, List.of(), Map.of("n", RollupField.of(RollupFunction.COUNT, true, null, null, null)));
+        var plan = ValidationNestRelations.compileFull("tree", new NestRoot("root", List.of("id"), null, null, List.of(items)),
+                f.data.keySet(), Map.of(), new ValidationNestRelations.Limits(16, 8, 1024 * 1024));
+        var bindings = new LinkedHashMap<List<String>, ValidationNestTree.Binding>();
+        f.bind(plan.children(), bindings);
+        var path = plan.children().getFirst().treePath();
+        var original = bindings.get(path);
+        var cause = new Finding(Kind.SOURCE_FIELD_MISSING, new Location(ROOT.root(), List.of("eligible")));
+        bindings.put(path, new ValidationNestTree.Binding(original.lookup(), original.queries(), (context, raw) -> {
+            var row = original.rule().apply(context, raw);
+            if (raw.fields().get("id").equals(11)) return row;
+            return new ValidationNestTree.Row(new ValidationRootReader.Source(new ValidationRelationReader.Evaluation(
+                    ValidationRelationRows.Disposition.INDETERMINATE, row.projection().row(), row.source().row().physical()),
+                    List.of(cause)), row.projection());
+        }, Optional.empty()));
+        var type = io.tapstate.core.dsl.aggregate.ValueType.INT64;
+        var spec = new io.tapstate.core.dsl.aggregate.RollupSpec("n", RollupFunction.COUNT, null, List.of(), null,
+                type, type, null, null, Set.of());
+        var tree = ValidationNestTree.forFull(new ValidationNestObjectProjection.Scope(ROOT.run(), "mapping", "output"), plan,
+                new ValidationNestObjectProjection.RootKeys(ID, ID), bindings,
+                new ValidationNestTree.Limits(ROW, f.bytes, 64 * 1024 * 1024, 100_000, 20, 100, 8, 20,
+                        new Limits(4 * 1024 * 1024, 100, 100, 256, 20)), Set.of(), String::equals, Optional.empty(),
+                Map.of(path, new ValidationNestTree.Contribution(List.of("n"), List.of(spec))));
+        var target = new HashMap<>(order());
+        target.put("n", 99L);
+        target.put("label", "wrong");
+        var result = tree.read(ROOT, new ValidationRootReader.Query("root-source", "v1", () -> f.cursor("root", List.of(order()))),
+                new ValidationRootReader.Query("target", "v1", () -> f.cursor("target", List.of(target))),
+                CLOCK, () -> {}, f.rule("root"), raw -> new ValidationRootReader.Target(raw, identity("target", 102)));
+        assertThat(result.findings()).containsKey(cause);
+        assertThat(result.notCompared()).anySatisfy(skipped -> assertThat(skipped.location().fieldPath()).containsExactly("n"));
+        assertThat(result.findings().keySet()).filteredOn(finding -> finding.kind() == Kind.TARGET_VALUE)
+                .singleElement().satisfies(finding -> assertThat(finding.location().fieldPath()).containsExactly("label"));
+        assertThat(f.cursors).allSatisfy(cursor -> assertThat(cursor.closed).isTrue());
+    }
+
     private static final class Fixture {
         final Map<String, List<Map<String, Object>>> data = new HashMap<>();
         final List<String> opened = new ArrayList<>(); final List<Cursor> cursors = new ArrayList<>();

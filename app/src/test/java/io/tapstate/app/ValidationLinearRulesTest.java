@@ -3,6 +3,7 @@ package io.tapstate.app;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.tapstate.adapters.transform.StatelessTransforms;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.dsl.ValidationDeclarations;
@@ -13,6 +14,7 @@ import io.tapstate.runtime.engine.validation.ValidationRootReader;
 import io.tapstate.runtime.engine.validation.ValidationOrderedGroups;
 import io.tapstate.runtime.engine.validation.ValidationOrderedMerge;
 import io.tapstate.spi.store.ValidationRowCursor;
+import io.tapstate.spi.transform.TransformPort;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -21,6 +23,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 class ValidationLinearRulesTest {
     private static final ValidationValues.Limits ROW = new ValidationValues.Limits(8192, 256, 20);
@@ -645,6 +648,42 @@ class ValidationLinearRulesTest {
             assertThat(rows).hasSize(2);
             assertThat(rows.getFirst().fields()).containsEntry("outerIndex",0L).containsEntry("innerIndex",1L).containsEntry("b",6L);
             assertThat(rows.getLast().fields()).containsEntry("outerIndex",1L).containsEntry("innerIndex",1L).containsEntry("a",4L);
+        }
+    }
+
+    @Test
+    void replayAttemptsEveryCloseAndPreservesTheFirstFailure() {
+        var definition = declarations("""
+                transforms:
+                  - { id: active, type: filter, from: src.orders, expr: 'after.id > 0' }
+                  - { id: valid, type: filter, from: active, expr: 'after.id < 50' }
+                  - { id: selected, type: filter, from: valid, expr: 'after.id != 7' }
+                serve: { from: selected, sync: [{ id: output, source: target }] }
+                """);
+        var first = Mockito.mock(TransformPort.class);
+        var second = Mockito.mock(TransformPort.class);
+        var third = Mockito.mock(TransformPort.class);
+        var failure = new IllegalStateException("first close");
+        var secondary = new IllegalStateException("second close");
+        Mockito.doThrow(failure).when(first).close();
+        Mockito.doThrow(secondary).when(second).close();
+        try (var transforms = Mockito.mockStatic(StatelessTransforms.class)) {
+            transforms.when(() -> StatelessTransforms.filter(Mockito.anyString()))
+                    .thenReturn(first, second, third);
+            var replay = new ValidationReplay(definition, List.of("id"), "orders", () -> {});
+            assertThatThrownBy(replay::close).isSameAs(failure);
+            Mockito.verify(second).close();
+            Mockito.verify(third).close();
+            assertThat(failure.getSuppressed()).containsExactly(secondary);
+
+            var preparation = new IllegalArgumentException("third step");
+            transforms.when(() -> StatelessTransforms.filter(Mockito.anyString()))
+                    .thenReturn(first, second).thenThrow(preparation);
+            assertThatThrownBy(() -> new ValidationReplay(definition, List.of("id"), "orders", () -> {}))
+                    .isSameAs(preparation);
+            Mockito.verify(first, Mockito.times(2)).close();
+            Mockito.verify(second, Mockito.times(2)).close();
+            assertThat(preparation.getSuppressed()).containsExactly(failure, secondary);
         }
     }
 

@@ -267,6 +267,55 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void joinLookupsMustAllStartAtTheFact() {
+        for (String parent : List.of("o", "i")) {
+            var declaration = inputs("""
+                    transforms: [{id: assembled, from: {o: input.orders, i: input.items, m: input.more}, type: join, engine: builtin,
+                                  sql: 'SELECT o.id FROM o INNER JOIN i ON o.id = i.order_id INNER JOIN m ON %s.id = m.order_id'}]
+                    serve: {from: assembled, sync: [{id: out, source: target}]}
+                    """.formatted(parent), false);
+            var selected = ValidationSelectedDeclarations.preflight(declaration, List.of(choice("orders")));
+            var draft = selected.operatorMappings().getFirst();
+            var output = selected.mapping(draft.mappingId());
+            var step = ValidationSelectedDeclarations.singleOperator(output).orElseThrow();
+            var tables = ValidationSelectedDeclarations.physicalAliases(output, step, selected.artifacts()).orElseThrow();
+            var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+            org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+            var observed = new HashMap<String, ValidationJoinPreflight.Model>();
+            var inputs = new ArrayList<ValidationEvaluation.Input>();
+            var fields = List.of("id", "order_id").stream().map(name -> new io.tapstate.spi.store.SourceField(
+                    name, "BIGINT", io.tapstate.core.common.TapstateType.INT64)).toList();
+            for (var alias : List.of("o", "i", "m", "out")) {
+                boolean target = alias.equals("out");
+                var table = target ? draft.target() : tables.get(alias);
+                var model = new io.tapstate.spi.store.SourceTable(table.table(), fields, List.of("id"), List.of());
+                var hash = (target ? "b" : "a").repeat(64);
+                var metadata = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
+                        new io.tapstate.adapters.pdk.PdkValidationReads.Binding("version", "codec"));
+                var side = new NativeValidationMetadata.Side(metadata, null, hash);
+                if (!target) observed.put(alias, new ValidationJoinPreflight.Model(model, "version", "codec", hash, true));
+                org.mockito.Mockito.when(scope.operatorModel(table)).thenReturn(side);
+                if (alias.equals("o")) org.mockito.Mockito.when(scope.operatorModel(draft.source())).thenReturn(side);
+                inputs.add(new ValidationEvaluation.Input(target ? "TARGET" : alias.equals("o") ? "SOURCE" : "DEPENDENCY",
+                        table.sourceId(), table.database(), table.schema(), table.table(), hash, true, true, true, true, true, true,
+                        List.of(new ValidationEvaluation.Index(List.of("id"), true)), "ORDERED_SCAN"));
+            }
+            var evidence = ValidationJoinPreflight.inspect(step, draft, tables, observed,
+                    plan -> org.mockito.Mockito.when(scope.join(draft.mappingId())).thenReturn(plan));
+            assertThat(evidence.findings()).isEmpty();
+            assertThat(evidence.relations()).extracting(ValidationEvaluation.Relation::parentAlias).containsExactly("o", parent);
+            org.mockito.Mockito.when(scope.relations(draft.mappingId())).thenReturn(evidence);
+            org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(inputs);
+            var key = new ValidationTaskCompiler.Confirmation(UUID.randomUUID(), List.of(new ValidationTaskCompiler.Pair("id", "id")));
+            for (var method : ValidationMethod.values()) {
+                org.mockito.Mockito.when(scope.method()).thenReturn(method);
+                var compiled = ValidationOperatorCompiler.compile(scope, method == ValidationMethod.COUNT ? Map.of()
+                        : Map.of(draft.mappingId(), key), null, List.of(draft.mappingId()));
+                assertThat(compiled != null).as("%s parent %s", method, parent).isEqualTo(parent.equals("o"));
+            }
+        }
+    }
+
     @Test void innerCountRequiresAReadableDimensionOnlyWhenItsIdentityIsKnown() {
         var missing = countJoin("INNER", true, true, false);
         assertThat(missing.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);

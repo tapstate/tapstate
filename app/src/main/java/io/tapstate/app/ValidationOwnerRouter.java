@@ -248,6 +248,8 @@ final class ValidationOwnerRouter implements AutoCloseable {
                 }
                 tried.add(selected);
                 var destination = before.members.get(selected.node);
+                // The full-column shortcuts rely on a single local member. With multiple members,
+                // even a local destination uses the regular fenced RPC. Only COUNT has a wire hint.
                 var attempt = before.members.size() == 1 && destination.localMember()
                         ? invokeLocal(request, selected, before.revision, start)
                         : invoke(request, selected, before.revision, destination, deadline, start == ManualStart.COUNT);

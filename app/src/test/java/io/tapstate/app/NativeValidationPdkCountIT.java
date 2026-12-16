@@ -1036,6 +1036,11 @@ class NativeValidationPdkCountIT {
                                 assertThat(difference).isEqualTo(root(differences, "orders", 102));
                                 var operands = payload.getList("operands", Document.class);
                                 assertThat(operands).hasSize(twoNests ? 3 : 2);
+                                assertThat(operands).allSatisfy(operand -> {
+                                    var location = operand.getEmbedded(List.of("finding", "location"), Document.class);
+                                    boolean atRoot = location.get("scope", Document.class).getList("ancestors", Document.class).isEmpty();
+                                    assertThat(operand.getString("ruleStepId")).isEqualTo(atRoot ? "priced" : "assembled");
+                                });
                                 assertComposedValue(operands, "total", List.of(), List.of(), "349", "999");
                                 assertComposedValue(operands, "amount", List.of("items", "parts"), List.of("11", "501"), "349", "999");
                                 if (twoNests) assertComposedValue(operands, "fee", List.of("shipments"), List.of("77"), "20", "25");

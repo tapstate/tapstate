@@ -17,7 +17,7 @@ import static io.tapstate.app.ValidationOperatorProgram.ROW;
 final class ValidationReplay implements AutoCloseable {
     private static final long WINDOW = 4L * 1024 * 1024;
     private final List<Operation> operations=new ArrayList<>();
-    private final List<AutoCloseable> resources=new ArrayList<>();
+    private final List<Runnable> resources=new ArrayList<>();
     private final String source;
     private final List<String> parentFields;
     private final List<String> projectedParentFields;
@@ -56,7 +56,7 @@ final class ValidationReplay implements AutoCloseable {
                 var body=step.body();
                 if(body instanceof TransformBody.Js js) {
                     var script=new ValidationScript(js.script(),guard,WINDOW,256);
-                    resources.add(script);
+                    resources.add(script::close);
                     operations.add(new Operation(body, false, event->script.replay(event.src(),event.after())));
                     continue;
                 }
@@ -97,7 +97,10 @@ final class ValidationReplay implements AutoCloseable {
                             && !((TransformBody.MapProjection) step.body()).fields().containsKey(keys.getLast()));
             if(!append && (outputFields.size()<primary.size() || !outputFields.subList(0,primary.size()).equals(projectedParentFields)))
                 throw identity();
-        }catch(RuntimeException|Error failed){close();throw failed;}
+        } catch (RuntimeException | Error failure) {
+            closeResources(failure);
+            throw failure;
+        }
     }
 
     List<String> outputFields() {
@@ -270,9 +273,21 @@ final class ValidationReplay implements AutoCloseable {
         return expressionScalar(value);
     }
     @Override public void close() {
-        for(var item:resources)try{item.close();}
-        catch(RuntimeException failed){throw failed;}
-        catch(Exception failure){throw new IllegalStateException(failure);}
+        closeResources(null);
+    }
+
+    private void closeResources(Throwable original) {
+        var failures = new ValidationFailureLatch();
+        if (original != null) failures.record(original);
+        for (var close : resources) {
+            try { close.run(); }
+            catch (RuntimeException | Error failure) {
+                failures.record(failure);
+                ValidationFailureLatch.addContext(failures.get(), failure);
+            }
+        }
+        if (failures.get() instanceof Error fatal) throw fatal;
+        if (failures.get() instanceof RuntimeException failure) throw failure;
     }
     private static TapstateException limit(){
         return new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,Map.of("limit","validation.replay"),null);
