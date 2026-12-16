@@ -661,6 +661,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                     var prepare = pending;
                     pending = () -> {
                         if (prepare != null) prepare.run();
+                        synchronized (this) {
+                            opening.waitingForNestReplicas = true;
+                        }
                         prepareNestReads(opening, inputs);
                     };
                 }
@@ -688,6 +691,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 synchronized (this) {
                     var original = sessions.get(run.original);
                     original.starting = false;
+                    original.waitingForNestReplicas = false;
                     if (failure != null) {
                         failed = original;
                         failed.ended.set(true);
@@ -2185,6 +2189,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         RetainedDirectCaptures readers;
         CompletableFuture<Void> handoffFinished;
         boolean starting = true;
+        boolean waitingForNestReplicas;
         boolean stopping;
         PipelineConnectorExecutions.Selection selection = PipelineConnectorExecutions.Selection.EMPTY;
         boolean replaysKeyedCopies;
@@ -2939,7 +2944,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if (owner.opener != null || owner.ended.get()) return false;
         for (var original : owner.sessions) {
             var session = sessions.get(original);
-            if (session != null && session.starting && !session.ended.get() && session.failure.get() == null) return true;
+            // A startup that finished opening capture needs maintenance to make its replicas ready.
+            if (session != null && session.starting && !session.waitingForNestReplicas
+                    && !session.ended.get() && session.failure.get() == null) return true;
         }
         return false;
     }
