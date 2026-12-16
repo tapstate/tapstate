@@ -49,6 +49,8 @@ public final class PipelineDraftCompiler {
     private static final String FIELD_SOURCE_ID = "sourceId";
     private static final String FIELD_DESTINATION_ID = "destinationId";
     private static final String FIELD_SOURCE = "source";
+    private static final String NODE_TYPE_TARGET = "target";
+    private static final String OUTPUT_KIND_ATLAS = "atlas";
     private static final String FIELD_TABLE = "table";
     private static final String FIELD_TABLES = "tables";
     private static final String FIELD_DESTINATION_TABLE = "destinationTable";
@@ -431,7 +433,7 @@ public final class PipelineDraftCompiler {
                     FIELD_DESTINATION_TABLE, "missing-destination",
                     "destination requires destinationSourceId and destinationTable");
         }
-        if (!"atlas".equals(output.kind()) && !FIELD_SOURCE.equals(output.kind())) {
+        if (!OUTPUT_KIND_ATLAS.equals(output.kind()) && !FIELD_SOURCE.equals(output.kind())) {
             throw new WizardFailure("unsupported wizard output: " + output.kind(),
                     "destinationSourceId", "unsupported-output-kind", "unsupported wizard destination kind");
         }
@@ -444,7 +446,7 @@ public final class PipelineDraftCompiler {
         }
         String syncId = wizardSyncId(output.config());
         RenameSpec rename = wizardRename(inputTable, destinationTable);
-        String serveId = "atlas".equals(output.kind()) ? "atlas" : "target";
+        String serveId = OUTPUT_KIND_ATLAS.equals(output.kind()) ? OUTPUT_KIND_ATLAS : NODE_TYPE_TARGET;
         return new ServeBlock.Inline(serveId, FromClause.list(FromRef.literal(from)),
                 List.of(syncTarget(syncId, destinationId, outputWriteMode(output.config()), rename, output.config())), null, null);
     }
@@ -1294,12 +1296,12 @@ public final class PipelineDraftCompiler {
         var refs = graphOutputs(nodeId, graph, outputs, new HashSet<>(), steps);
         if (refs.isEmpty()) throw new IllegalArgumentException("node requires an input: " + nodeId);
         var active = modelBindings(graph, outputs.keySet(), steps);
-        var rename = "target".equals(selected.type())
+        var rename = NODE_TYPE_TARGET.equals(selected.type())
                 ? graphTargetRename(selected, graph.nodes(), graph.inputs(), graph.bindings(), steps) : null;
         var pipeline = new PipelineResource(draft.pipelineId(), metadata(draft), sourceRefs(active, Set.of()),
                 List.copyOf(steps.values()), null, null, null, Map.of());
         return new ModelBranch(pipeline, refs.stream().map(PipelineDraftCompiler::graphFromRef).toList(), rename,
-                !"source".equals(selected.type()) && !"target".equals(selected.type()));
+                !FIELD_SOURCE.equals(selected.type()) && !NODE_TYPE_TARGET.equals(selected.type()));
     }
 
     private static Map<String, SourceRef> modelBindings(GraphInputs graph, Set<String> walked,
@@ -1339,7 +1341,7 @@ public final class PipelineDraftCompiler {
                     throw new IllegalArgumentException("graph has more than one view node");
                 }
                 view = compileGraphView(node, graphOutputs(node.id(), prepared, outputs, visiting, steps));
-            } else if ("target".equals(node.type())) {
+            } else if (NODE_TYPE_TARGET.equals(node.type())) {
                 if (serve != null) {
                     throw new IllegalArgumentException("graph has more than one target node");
                 }
@@ -1502,7 +1504,7 @@ public final class PipelineDraftCompiler {
             return;
         }
         PipelineDraft.Node node = nodes.get(nodeId);
-        if ("source".equals(node.type())) {
+        if (FIELD_SOURCE.equals(node.type())) {
             for (SourceTableSelection selection : sourceTableSelections(node)) {
                 tables.add(selection.renameKey());
             }
@@ -1591,12 +1593,12 @@ public final class PipelineDraftCompiler {
         }
         PipelineDraft.Node node = nodes.get(nodeId);
         if (node == null) throw new IllegalArgumentException("unknown graph input: " + nodeId);
-        if ("target".equals(node.type()) && java.util.stream.Stream.concat(visiting.stream(), outputs.keySet().stream())
-                .anyMatch(id -> !nodeId.equals(id) && "target".equals(nodes.get(id).type()))) {
+        if (NODE_TYPE_TARGET.equals(node.type()) && java.util.stream.Stream.concat(visiting.stream(), outputs.keySet().stream())
+                .anyMatch(id -> !nodeId.equals(id) && NODE_TYPE_TARGET.equals(nodes.get(id).type()))) {
             throw new IllegalArgumentException("graph has more than one target node");
         }
         List<String> result;
-        if ("source".equals(node.type())) {
+        if (FIELD_SOURCE.equals(node.type())) {
             requiredNodeText(node.sourceId(), "source id", node.id());
             String sourceId = bindings.get(node.id()).binding();
             result = sourceTableSelections(node).stream()
@@ -1622,7 +1624,7 @@ public final class PipelineDraftCompiler {
             }
             refs.addAll(upstream);
         }
-        if ("view".equals(node.type()) || "target".equals(node.type())) return List.copyOf(refs);
+        if ("view".equals(node.type()) || NODE_TYPE_TARGET.equals(node.type())) return List.copyOf(refs);
         if (!isGraphTransform(node)) throw new IllegalArgumentException("unsupported graph node: " + node.type());
         FromClause from = graphTransformFrom(node, refs, graph);
         // An explicit step reference can be the only link to its producer.
