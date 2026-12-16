@@ -1102,3 +1102,21 @@ each pipeline source continues from its own recorded per-table progress in the
 durable change log. With SRS disabled, each source uses its own capture channel
 and saved source checkpoint. Both paths can replay unconfirmed records; delivery
 remains at-least-once.
+
+### Start a fresh run after a failure
+
+If recovery requires a rebuild, correct the cause of the failure and apply any
+pipeline definition changes. Then run:
+
+```sh
+tapstate restart <pipeline-id> --rerun
+```
+
+Review the start checks and confirm the state clear. The command stops the failed run,
+discards its saved position and accumulated pipeline state, and starts a fresh run
+using the applied definition. The new run takes a fresh snapshot if its read mode
+includes one.
+
+The stop leaves existing target rows in place. If the fresh run takes a full load,
+each target's [`on_full_load` policy](#existing-rows-in-the-target) governs whether
+its rows are kept, cleared before loading, or cause the start to be refused.
