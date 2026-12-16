@@ -21,6 +21,7 @@ import java.util.Set;
  * @param resultType the type of the field's value after any {@code type:} conversion
  * @param references the reference paths the field's expressions read
  * @param elementBoundary how many elements its level should hold per document, for the level's row width
+ * @param byTypes    declared ordering types for diagnostics, empty when absent in an older job
  */
 public record RollupSpec(
         String field,
@@ -33,9 +34,17 @@ public record RollupSpec(
         RollupResultType convert,
         Object defaultValue,
         Set<String> references,
-        long elementBoundary) implements Serializable {
+        long elementBoundary,
+        List<ValueType> byTypes) implements Serializable {
 
     private static final long serialVersionUID = 1L;
+
+    public RollupSpec(String field, RollupFunction function, String argument, List<String> by, String filter,
+            ValueType argumentType, ValueType resultType, RollupResultType convert, Object defaultValue,
+            Set<String> references, long elementBoundary) {
+        this(field, function, argument, by, filter, argumentType, resultType, convert, defaultValue, references,
+                elementBoundary, List.of());
+    }
 
     /**
      * A field computed outside any nest level, such as an aggregate step's: it renders no document, so no
@@ -54,6 +63,7 @@ public record RollupSpec(
         Objects.requireNonNull(argumentType, "argumentType");
         Objects.requireNonNull(resultType, "resultType");
         by = by == null ? List.of() : List.copyOf(by);
+        byTypes = byTypes == null ? List.of() : List.copyOf(byTypes);
         references = references == null ? Set.of() : Set.copyOf(references);
     }
 }
