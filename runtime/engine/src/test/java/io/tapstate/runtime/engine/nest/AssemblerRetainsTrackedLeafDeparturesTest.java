@@ -16,6 +16,7 @@ import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.model.EmbedAs;
+import io.tapstate.core.model.NestRoot;
 import io.tapstate.runtime.engine.ChainAxes;
 import io.tapstate.runtime.engine.FrontierOrders;
 import java.util.ArrayList;
@@ -33,16 +34,19 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
     private static final String LEAVES = "policy";
     private static final Object OLD_ROOT = List.of("c1");
     private static final NestTopology TOPOLOGY = NestTopology.compile("p", "doc",
-            nest(ROOT, List.of("customer_id"), NestTreeFixtures.tracking(
-                    embed(LEAVES, "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no")))),
+            nest(new NestRoot(ROOT, List.of("customer_id"), null, true, List.of(NestTreeFixtures.tracking(
+                    embed(LEAVES, "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no")))))),
             tables());
     private static final int DEPARTURES = TOPOLOGY.assembler().inbound().stream()
-            .filter(NestInbound::carriesDepartures).findFirst().orElseThrow().ordinal();
+            .filter(edge -> edge.carriesDepartures() && LEAVES.equals(edge.alias())).findFirst().orElseThrow().ordinal();
+    private static final int ROOT_DEPARTURES = TOPOLOGY.assembler().inbound().stream()
+            .filter(edge -> edge.carriesDepartures() && ROOT.equals(edge.alias())).findFirst().orElseThrow().ordinal();
     private static final ChainAxes AXES = ChainAxes.assign(List.of(ROOT, LEAVES));
 
     private final Map<Object, byte[]> cold = new HashMap<>();
     private final Map<String, SourceOrder> floor = new HashMap<>();
     private final TestOutbox outbox = new TestOutbox(128);
+    private final HeapNestStore<ParkedSubtree> parking = new HeapNestStore<>();
     private final NestStore<RootAssembly> store = new NestStore<>() {
         @Override
         public RootAssembly load(Object key) {
@@ -70,11 +74,19 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
 
     @BeforeEach
     void initialize() throws Exception {
-        processor = new AssemblerProcessor(TOPOLOGY.assembler(), TOPOLOGY.slots(), store, "doc",
-                AXES, Map.of(0, List.of(ROOT), 1, List.of(LEAVES), DEPARTURES, List.of(LEAVES)),
+        processor = assembler();
+    }
+
+    private AssemblerProcessor assembler() throws Exception {
+        var assembler = new AssemblerProcessor(TOPOLOGY.assembler(), TOPOLOGY.slots(), store, "doc",
+                AXES, Map.of(0, List.of(ROOT), 1, List.of(LEAVES), DEPARTURES, List.of(LEAVES),
+                        ROOT_DEPARTURES, List.of(ROOT)),
                 chain -> Optional.ofNullable(floor.get(chain)),
-                NestSettings.defaults().withTombstoneLimit(TOPOLOGY.assembler().mapName(), 1), () -> time);
-        processor.init(outbox, new TestProcessorContext());
+                NestSettings.defaults().withTombstoneLimit(TOPOLOGY.assembler().mapName(), 1)
+                        .withMigrationBatchSize(TOPOLOGY.assembler().mapName(), 1),
+                () -> time, NestSendPolicy.within(0), parking);
+        assembler.init(outbox, new TestProcessorContext());
+        return assembler;
     }
 
     @ParameterizedTest
@@ -165,6 +177,50 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
                 .isEqualTo(List.of(policy("c2", "p1"), after));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rootHandoverCannotRestoreLeavesThatAlreadyLeftItsDestination(boolean rootArrivalFirst) throws Exception {
+        var receiving = assembler();
+        feed(0, Envelope.insert(1, ROOT, row("customer_id", "c1"), null).withOrder(order(1)));
+        feed(0, Envelope.insert(2, ROOT, row("customer_id", "c3"), null).withOrder(order(2)));
+        feed(1, Envelope.insert(3, LEAVES, policy("c1", "p1"), null).withOrder(order(3)));
+        feed(1, Envelope.insert(4, LEAVES, policy("c1", "p2"), null).withOrder(order(4)));
+        feed(1, Envelope.insert(5, LEAVES, policy("c1", "stays"), null).withOrder(order(5)));
+        var firstMove = move(6, "p1");
+        var secondMove = move(7, "p2");
+        // Both departures from c1 are still queued when the root hands over its tree.
+        feed(receiving, 1, firstMove);
+        feed(receiving, 1, secondMove);
+        var onward = move(8, "p1", "c2", "c3");
+        var onwardAgain = move(9, "p2", "c2", "c3");
+        feed(receiving, DEPARTURES, onward);
+        feed(receiving, DEPARTURES, onwardAgain);
+        feed(1, onward);
+        var latestOwner = feed(1, onwardAgain).getFirst();
+
+        var handover = Envelope.update(10, ROOT, row("customer_id", "c1"), row("customer_id", "c2"), null)
+                .withOrder(order(10)).withPositions(positions(ROOT, 10));
+        if (rootArrivalFirst) {
+            assertThat(feed(receiving, 0, handover)).isEmpty();
+        }
+        feed(ROOT_DEPARTURES, handover);
+        assertThat(parking.count()).isEqualTo(3);
+        List<Envelope> received;
+        if (rootArrivalFirst) {
+            receiving.tryProcess();
+            received = drainDocuments();
+        } else {
+            received = feed(receiving, 0, handover);
+        }
+        feed(DEPARTURES, firstMove);
+        feed(DEPARTURES, secondMove);
+
+        assertThat(latestOwner.after()).containsEntry("customer_id", "c3")
+                .containsEntry("policies", List.of(policy("c3", "p1"), policy("c3", "p2")));
+        assertThat(received).singleElement().satisfies(document -> assertThat(document.after())
+                .containsEntry("customer_id", "c2").containsEntry("policies", List.of(policy("c1", "stays"))));
+    }
+
     private void sweep() {
         time += 1_000;
         processor.tryProcess();
@@ -177,15 +233,29 @@ class AssemblerRetainsTrackedLeafDeparturesTest {
         outbox.drainQueueAndReset(0, new ArrayList<>(), false);
     }
 
-    private void feed(int ordinal, Envelope event) {
+    private List<Envelope> feed(int ordinal, Envelope event) {
+        return feed(processor, ordinal, event);
+    }
+
+    private List<Envelope> feed(AssemblerProcessor assembler, int ordinal, Envelope event) {
         TestInbox inbox = new TestInbox();
         inbox.queue().add(event);
-        processor.process(ordinal, inbox);
-        outbox.drainQueueAndReset(0, new ArrayList<>(), false);
+        assembler.process(ordinal, inbox);
+        return drainDocuments();
+    }
+
+    private List<Envelope> drainDocuments() {
+        var sent = new ArrayList<>();
+        outbox.drainQueueAndReset(0, sent, false);
+        return sent.stream().filter(Envelope.class::isInstance).map(Envelope.class::cast).toList();
     }
 
     private static Envelope move(long sequence, String id) {
-        return Envelope.update(sequence, LEAVES, policy("c1", id), policy("c2", id), null)
+        return move(sequence, id, "c1", "c2");
+    }
+
+    private static Envelope move(long sequence, String id, String from, String to) {
+        return Envelope.update(sequence, LEAVES, policy(from, id), policy(to, id), null)
                 .withOrder(order(sequence)).withPositions(positions(LEAVES, sequence));
     }
 

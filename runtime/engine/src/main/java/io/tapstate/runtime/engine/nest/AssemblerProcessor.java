@@ -1826,12 +1826,13 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             }
             if (!assembly.rootSentAt(move.order())) assembly.outputHistory(transfer.history());
         }
-        waiting.changes().forEach(assembly::take);
+        // A parked row keeps its original order. A newer departure at the receiving root still wins.
+        waiting.changes().forEach(assembly::takeTrackedLeaf);
         for (int piece = 1; piece <= waiting.batches(); piece++) {
             ParkedSubtree more = parking.load(at.piece(piece));
             if (move != null && more == null) throw RootMoveAcks.unconfirmed(vertex);
             if (more != null) {
-                more.changes().forEach(assembly::take);
+                more.changes().forEach(assembly::takeTrackedLeaf);
             }
         }
     }
