@@ -47,6 +47,26 @@ class ValidationLinearRulesTest {
     }
 
     @Test
+    void aParentRenameCannotAuthorizeShiftedElementKeysOrOrdinals() {
+        var parent = row(Map.of("id", 7L, "items", List.of(Map.of("sku", 1L), Map.of("sku", 2L))));
+        for (String locator : List.of("sku", "seq")) {
+            var definition = declarations("""
+                    transforms:
+                      - {id: expanded, from: src.orders, type: unwind, path: items, %s}
+                      - {id: priced, from: expanded, type: map, fields: {new_id: $id, %s: '=after.%s + 1'}}
+                    serve: {from: priced, sync: [{id: output, source: target, match_fields: [new_id, %s]}]}
+                    """.formatted(locator.equals("sku") ? "element_key: sku" : "include_array_index: seq",
+                            locator, locator, locator));
+            assertThatThrownBy(() -> {
+                try (var replay = new ValidationReplay(definition, List.of("id"), "orders", () -> {})) {
+                    replay.applyForPairing(parent);
+                }
+            }).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.args()).containsEntry("field", "validation.replayIdentity"));
+        }
+    }
+
+    @Test
     void computedMapRetainsTheRenamedPhysicalParentKey() {
         for (String match : List.of("", ", match_fields: [new_id]")) {
             var definition = declarations("""

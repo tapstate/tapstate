@@ -49,10 +49,13 @@ final class ValidationReplay implements AutoCloseable {
         this.guard=guard;
         var keys=new ArrayList<>(primary);
         var steps = output.routes().getFirst().steps();
+        List<String> parentAtExpansion = null;
+        boolean locatorWritten = false;
         try {
             for(var step:steps) {
                 var body=step.body();
                 if(body instanceof TransformBody.Js js) {
+                    if (parentAtExpansion != null) locatorWritten = true;
                     var script=new ValidationScript(js.script(),guard,WINDOW,256);
                     resources.add(script);
                     operations.add(new Operation(body, false, event->script.replay(event.src(),event.after())));
@@ -62,11 +65,14 @@ final class ValidationReplay implements AutoCloseable {
                     case TransformBody.Unwind unwind -> {
                         String locator = UnwindWriteKeys.elementLocator(unwind);
                         if (locator == null || keys.contains(locator)) throw identity();
+                        if (!append && parentAtExpansion == null) parentAtExpansion = List.copyOf(keys);
                         var spec=UnwindSpec.from(unwind,keys);
                         keys.add(locator);
                         yield StatelessTransforms.unwind(spec);
                     }
                     case TransformBody.MapProjection map -> {
+                        if (parentAtExpansion != null && !Collections.disjoint(
+                                keys.subList(primary.size(), keys.size()), map.outputFields().keySet())) locatorWritten = true;
                         if (!append) renameParentKeys(keys, map);
                         if (steps.size() == 1 && map.softDelete() == null) {
                             for (String key : parentFields) {
@@ -85,6 +91,9 @@ final class ValidationReplay implements AutoCloseable {
             }
             outputFields=output.sync().matchFieldsForTable(io.tapstate.core.model.TableRename.apply(source,output.sync().rename())).orElse(List.copyOf(keys));
             projectedParentFields = List.copyOf(keys.subList(0, primary.size()));
+            // A post-expansion parent rename must leave every declared locator intact.
+            if (parentAtExpansion != null && !parentAtExpansion.equals(projectedParentFields)
+                    && (locatorWritten || !outputFields.equals(keys))) throw identity();
             pairByElementKey = !append && steps.stream().anyMatch(step -> step.body() instanceof TransformBody.Unwind unwind
                     && unwind.elementKey() != null && outputFields.contains(unwind.elementKey()));
             reportElementDuplicates = pairByElementKey && outputFields.equals(keys) && keys.size() == primary.size() + 1
