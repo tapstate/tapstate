@@ -15,29 +15,50 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Map;
 
-/** Cluster-local sliding sessions: the Cloud JWT lifetime is relevant only when the login is created. */
+/** Cluster-local sliding sessions bounded by an absolute lifetime ceiling. */
 public final class CloudSessionService {
 
-    public static final Duration IDLE_TTL = Duration.ofMinutes(30);
+    public static final Duration IDLE_TTL = Duration.ofDays(7);
+    public static final Duration ABSOLUTE_TTL = Duration.ofDays(7);
     private static final String PREFIX = "tcs_";
     private final CloudSessionStore sessions;
     private final CloudSessionIdentity identity;
     private final TokenSecrets secrets;
     private final Clock clock;
     private final CloudAuthenticationObserver observer;
+    private final Duration idleTtl;
+    private final Duration absoluteTtl;
 
     public CloudSessionService(
             CloudSessionStore sessions, CloudSessionIdentity identity, TokenSecrets secrets, Clock clock) {
-        this(sessions, identity, secrets, clock, CloudAuthenticationObserver.NONE);
+        this(sessions, identity, secrets, clock, CloudAuthenticationObserver.NONE, IDLE_TTL, ABSOLUTE_TTL);
     }
 
     public CloudSessionService(CloudSessionStore sessions, CloudSessionIdentity identity, TokenSecrets secrets,
             Clock clock, CloudAuthenticationObserver observer) {
+        this(sessions, identity, secrets, clock, observer, IDLE_TTL, ABSOLUTE_TTL);
+    }
+
+    public CloudSessionService(CloudSessionStore sessions, CloudSessionIdentity identity, TokenSecrets secrets,
+            Clock clock, CloudAuthenticationObserver observer, Duration idleTtl, Duration absoluteTtl) {
         this.sessions = Objects.requireNonNull(sessions, "sessions");
         this.identity = Objects.requireNonNull(identity, "identity");
         this.secrets = Objects.requireNonNull(secrets, "secrets");
         this.clock = Objects.requireNonNull(clock, "clock");
         this.observer = Objects.requireNonNull(observer, "observer");
+        this.idleTtl = requirePositive(idleTtl, "idleTtl");
+        this.absoluteTtl = requirePositive(absoluteTtl, "absoluteTtl");
+        if (this.idleTtl.compareTo(this.absoluteTtl) > 0) {
+            throw new IllegalArgumentException("Cloud session idleTtl must not exceed absoluteTtl");
+        }
+    }
+
+    public Duration idleTtl() {
+        return idleTtl;
+    }
+
+    public Duration absoluteTtl() {
+        return absoluteTtl;
     }
 
     public CloudSessionIdentity identity() {
@@ -81,16 +102,18 @@ public final class CloudSessionService {
                     email == null || email.isBlank() ? null : email);
         }
         GeneratedSecret secret = secrets.generate();
-        var expires = now.plus(IDLE_TTL);
+        var idleExpires = now.plus(idleTtl);
+        var absoluteExpires = now.plus(absoluteTtl);
         CloudSessionRecord record = new CloudSessionRecord(identity, login.jwtId(), secret.secretHash(),
-                login.userId(), login.scope().name(), false, now, now, expires, clusterContext);
+                login.userId(), login.scope().name(), false, now, now, idleExpires, clusterContext);
         if (!sessions.create(record)) {
             observer.sessionRejected(CloudAuthenticationObserver.SessionRejection.DUPLICATE_OR_REVOKED_JTI);
             return Optional.empty();
         }
         String id = Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(login.jwtId().getBytes(StandardCharsets.UTF_8));
-        return Optional.of(new CreatedCloudSession(PREFIX + id + "." + secret.secret(), expires));
+        return Optional.of(new CreatedCloudSession(
+                PREFIX + id + "." + secret.secret(), idleExpires, absoluteExpires, absoluteTtl));
     }
 
     /** Every successful local authentication refreshes idle expiry, without consulting Cloud or the JWT. */
@@ -113,8 +136,16 @@ public final class CloudSessionService {
         return parse(cookie).flatMap(parsed -> {
             var now = clock.instant();
             return sessions.authenticate(identity, parsed.jwtId(), secrets.hash(parsed.secret()),
-                    now, now.plus(IDLE_TTL));
+                    now, now.plus(idleTtl), now.minus(absoluteTtl));
         });
+    }
+
+    private static Duration requirePositive(Duration value, String name) {
+        Objects.requireNonNull(value, name);
+        if (value.isZero() || value.isNegative()) {
+            throw new IllegalArgumentException(name + " must be positive");
+        }
+        return value;
     }
 
     public boolean logout(String cookie) {

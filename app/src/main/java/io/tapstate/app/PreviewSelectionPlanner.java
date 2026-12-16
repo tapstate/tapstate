@@ -224,7 +224,7 @@ final class PreviewSelectionPlanner {
                         ambiguousTableNames.add(tableName);
                     }
                 }
-                tablesByName.put(table.sourceId() + "." + table.schema().name(), table);
+                tablesByName.put(table.sourceBinding() + "." + tableName, table);
             });
             if (pipeline.transforms() != null) {
                 pipeline.transforms().forEach(step -> steps.put(step.id(), step));

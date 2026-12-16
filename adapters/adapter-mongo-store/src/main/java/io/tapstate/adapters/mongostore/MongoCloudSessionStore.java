@@ -92,6 +92,35 @@ public final class MongoCloudSessionStore implements CloudSessionStore {
     }
 
     @Override
+    public Optional<CloudSessionRecord> authenticate(
+            CloudSessionIdentity identity, String jwtId, String secretHash,
+            Instant now, Instant idleExpiresAt, Instant createdAfter) {
+        requireMutationArguments(secretHash, now);
+        Objects.requireNonNull(idleExpiresAt, "idleExpiresAt");
+        Objects.requireNonNull(createdAfter, "createdAfter");
+        if (!createdAfter.isBefore(now)) {
+            return Optional.empty();
+        }
+        long nowMillis = now.toEpochMilli();
+        long createdAfterMillis = createdAfter.toEpochMilli();
+        long absoluteTtlMillis = Math.subtractExact(nowMillis, createdAfterMillis);
+        Bson filter = Filters.and(contextFilter(identity, jwtId),
+                Filters.eq("secretHash", secretHash),
+                Filters.eq("revoked", false),
+                Filters.gt("idleExpiresAt", nowMillis),
+                Filters.gt("createdAt", createdAfterMillis));
+        // Keep sliding refresh monotonic while clamping idleExpiresAt to createdAt + absoluteTtl in one command.
+        List<Bson> update = List.of(new Document("$set", new Document()
+                .append("lastUsedAt", new Document("$max", List.of("$lastUsedAt", nowMillis)))
+                .append("idleExpiresAt", new Document("$min", List.of(
+                        new Document("$max", List.of("$idleExpiresAt", idleExpiresAt.toEpochMilli())),
+                        new Document("$add", List.of("$createdAt", absoluteTtlMillis)))))));
+        Document touched = StoreIo.call(DOCUMENT_NAME,
+                () -> collection.findOneAndUpdate(filter, update, RETURN_AFTER));
+        return touched == null ? Optional.empty() : toRecord(touched);
+    }
+
+    @Override
     public boolean logout(CloudSessionIdentity identity, String jwtId, String secretHash, Instant now) {
         requireMutationArguments(secretHash, now);
         // Revocation does not depend on the original Cloud JWT expiry or on a still-active idle window.
