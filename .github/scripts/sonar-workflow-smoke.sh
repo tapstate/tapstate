@@ -113,6 +113,7 @@ assert 'sonar-version.sh release "${GITHUB_REF_NAME#v}" "$GITHUB_SHA"' in analyz
 assert 'steps.analyze.outcome' in build and 'steps.guard.outputs.run' in build
 comment=step(build,'Comment quality gate on PR')
 assert "steps.analyze.outcome != 'skipped'" in comment and 'always()' in comment
+assert '          SONAR_OUTCOME: ${{ steps.analyze.outcome }}' in comment.splitlines()
 assert 'types=BUG' not in comment, 'PR comment must not hide non-BUG findings'
 assert 'resolved=false&ps=100' in comment
 upload=step(build,'Upload SonarQube PR findings report')
@@ -152,14 +153,27 @@ with tempfile.TemporaryDirectory() as tmp:
 url="${*: -1}"
 printf '%s\n' "$url" >> "$CAPTURED_CURL_URLS"
 case "$url" in
-  *project_status*)
-    printf '%s' '{"projectStatus":{"status":"ERROR","conditions":[{"status":"ERROR","metricKey":"new_maintainability_rating","actualValue":"3","comparator":"GT","errorThreshold":"1"}]}}'
+  */api/ce/task\?id=current-task)
+    case "${CE_STATUS:-FAILED}" in
+      TIMEOUT) exit 28 ;;
+      SUCCESS) printf '%s' '{"task":{"status":"SUCCESS","analysisId":"current-analysis"}}' ;;
+      *)       printf '%s' '{"task":{"status":"FAILED"}}' ;;
+    esac
+    exit
     ;;
+  *project_status\?analysisId=current-analysis) status="${ANALYSIS_GATE_STATUS:-ERROR}" ;;
+  *project_status\?projectKey=tapstate\&pullRequest=540) status="${PR_GATE_STATUS:-ERROR}" ;;
   *issues/search*p=*)
     cat "page-${url##*&p=}.json"
+    exit
     ;;
   *) exit 2 ;;
 esac
+if [ "$status" = ERROR ]; then
+  printf '%s' '{"projectStatus":{"status":"ERROR","conditions":[{"status":"ERROR","metricKey":"new_maintainability_rating","actualValue":"3","comparator":"GT","errorThreshold":"1"}]}}'
+else
+  printf '{"projectStatus":{"status":"%s"}}' "$status"
+fi
 """)
     curl.chmod(0o755)
     gh=tmp/'gh'
@@ -184,7 +198,7 @@ case "$*" in
     [[ "${REJECT_COMMENT:-false}" != true ]] || exit 1
     jq -je '.body | strings' "$6" > "$CAPTURED_COMMENT"
     (( $(wc -c < "$CAPTURED_COMMENT") <= 61440 ))
-    printf '%s\n' "$3" > comment-method
+    printf '%s\n' "$3" >> comment-method
     ;;
   *) exit 2 ;;
 esac
@@ -194,7 +208,7 @@ esac
     curl_urls=tmp/'curl-urls'
     outputs=tmp/'outputs'
     report=tmp/'sonar-pr-findings.md'
-    env=dict(os.environ,PATH=str(tmp)+os.pathsep+os.environ['PATH'],SONAR_TOKEN='token',
+    env=dict(os.environ,PATH=str(tmp)+os.pathsep+os.environ['PATH'],SONAR_TOKEN='token', SONAR_OUTCOME='success',
              SONAR_HOST_URL='https://sonar.example.invalid',GH_TOKEN='token',PR_NUMBER='540',
              GITHUB_REPOSITORY='tapstate/tapstate',EXPECTED_HEAD_SHA='a'*40,GITHUB_RUN_ID='123',GITHUB_RUN_ATTEMPT='1',CAPTURED_COMMENT=str(captured),
              CAPTURED_CURL_URLS=str(curl_urls),GITHUB_OUTPUT=str(outputs),RUNNER_TEMP=str(tmp))
@@ -206,12 +220,13 @@ esac
         return subprocess.run(['bash','-e','-c',script(comment)],env={**env,**extra},
                               cwd=tmp,capture_output=True,text=True,timeout=15)
 
-    run=run_comment()
+    run=run_comment(PR_GATE_STATUS='OK')
     assert run.returncode==0,run.stdout+run.stderr
     body=captured.read_text()
     assert (tmp/'comment-method').read_text().strip()=='POST'
     assert not outputs.read_text() and not report.exists()
     assert 'Analyzed PR head `'+('a'*40)+'`' in body and '/actions/runs/123/attempts/1' in body
+    assert 'SonarQube quality gate: **passed**' in body
     assert 'Open unresolved issues:' in body
     for finding in ['java:S1000','java:S1099','java:S2095','java:S3649']:
         assert finding in body, 'PR comment omitted '+finding
@@ -222,6 +237,33 @@ esac
     for extra in ({'LIVE_HEAD_SHA': 'b'*40}, {'LIVE_HEAD_FAIL': 'true'}):
         run=run_comment(**extra)
         assert run.returncode==0 and not captured.exists(), 'old or unknown head must not replace the current PR decoration'
+
+    ce_url='https://sonar.example.invalid/api/ce/task?id=current-task'
+    gate_url='https://sonar.example.invalid/api/qualitygates/project_status?analysisId=current-analysis'
+    unverified='The quality gate for this run could not be verified.'
+    def check_diagnostic(message, method, urls, **extra):
+        run=run_comment(SONAR_OUTCOME='failure', PR_GATE_STATUS='OK', **extra)
+        assert run.returncode==0, run.stdout+run.stderr
+        assert captured.exists(), 'a failed scan must publish a diagnostic for the current head'
+        assert (tmp/'comment-method').read_text().splitlines()==[method]
+        body=captured.read_text()
+        assert '<!-- sonarqube-gate -->' in body and message in body, body
+        assert 'PR head `'+('a'*40)+'`' in body and '/actions/runs/123/attempts/1' in body
+        for stale in ('Analyzed PR head', 'SonarQube quality gate:', 'Failing conditions:', 'Open unresolved issues:'):
+            assert stale not in body, body
+        assert not outputs.read_text() and not report.exists()
+        assert (curl_urls.read_text().splitlines() if curl_urls.exists() else [])==urls
+
+    check_diagnostic(unverified, 'POST', [])
+    task_file=tmp/'target/sonar/report-task.txt'
+    task_file.parent.mkdir(parents=True)
+    task_file.write_text('ceTaskId=current-task\n')
+    check_diagnostic('SonarQube analysis processing failed.', 'PATCH', [ce_url], EXISTING_COMMENT_ID='42')
+    check_diagnostic(unverified, 'PATCH', [ce_url], EXISTING_COMMENT_ID='42', CE_STATUS='TIMEOUT')
+    check_diagnostic('The SonarQube scanner step failed.', 'PATCH', [ce_url, gate_url],
+                     EXISTING_COMMENT_ID='42', CE_STATUS='SUCCESS', ANALYSIS_GATE_STATUS='OK')
+    run=run_comment(SONAR_OUTCOME='failure', EXISTING_COMMENT_ID='42', CHANGED_HEAD_SHA='b'*40)
+    assert run.returncode==0 and not captured.exists() and not outputs.read_text() and not report.exists()
 
     # The UTF-8 report exceeds the budget even though its character count fits.
     message='\U0001F642'*180
@@ -246,6 +288,16 @@ esac
     for finding in ['java:S1000','java:S1099','java:S2095','java:S3649']:
         assert finding in full
     assert 'java:S3649' not in body
+
+    # A nonzero scanner outcome also covers a completed analysis with a genuine red gate.
+    run=run_comment(SONAR_OUTCOME='failure', CE_STATUS='SUCCESS', PR_GATE_STATUS='OK', EXISTING_COMMENT_ID='42')
+    assert run.returncode==0, run.stdout+run.stderr
+    assert (tmp/'comment-method').read_text().splitlines()==['PATCH']
+    requests=curl_urls.read_text().splitlines()
+    assert requests[:2]==[ce_url, gate_url] and requests[2:]==issue_requests, requests
+    assert captured.read_text()==body and report.read_text()==full
+    assert 'SonarQube quality gate: **failed**' in body and 'new_maintainability_rating' in body
+    assert outputs.read_text().splitlines()==[f'findings_path={report}', 'findings_name=sonar-pr-findings-attempt-1']
 
     run=run_comment(CHANGED_HEAD_SHA='b'*40)
     assert run.returncode==0 and not captured.exists() and not outputs.read_text()
@@ -356,7 +408,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for ref_type, ref_name in [('branch','main')]:
         args=Path(tmp)/'args'
         env=dict(os.environ,PATH=tmp+os.pathsep+os.environ['PATH'],SONAR_TOKEN='token',SONAR_HOST_URL='https://example.invalid',RUNNER_TEMP=tmp,GITHUB_REF_TYPE=ref_type,GITHUB_REF_NAME=ref_name,GITHUB_EVENT_NAME='pull_request' if ref_type=='branch' else 'push',GITHUB_REF='refs/pull/1/merge' if ref_type=='branch' else 'refs/tags/'+ref_name,RECORDED_ARGS=str(args))
-        run=subprocess.run(['bash','-e','-c',script(analyze)],env=env,capture_output=True,text=True)
+        run=subprocess.run(['bash','-e','-c',script(analyze)],cwd=tmp,env=env,capture_output=True,text=True)
         assert run.returncode==0,run.stderr
         values=args.read_text().splitlines()
         assert 'sonar:sonar' in values and 'verify' not in values
@@ -365,8 +417,12 @@ with tempfile.TemporaryDirectory() as tmp:
         assert '-Dsonar.qualitygate.wait=true' in values, 'scanner must wait for the measured quality gate'
         assert not any(arg.startswith('-Dsonar.projectVersion=') for arg in values)
     recorder.write_text('#!/usr/bin/env bash\nexit 23\n')
-    run=subprocess.run(['bash','-e','-c',script(analyze)],env=env,capture_output=True,text=True)
-    assert run.returncode!=0, 'scanner failure was suppressed before the required check could see it'
+    stale_task=Path(tmp)/'target/sonar/report-task.txt'
+    stale_task.parent.mkdir(parents=True)
+    stale_task.write_text('ceTaskId=earlier-task\n')
+    run=subprocess.run(['bash','-e','-c',script(analyze)],cwd=tmp,env=env,capture_output=True,text=True)
+    assert run.returncode==23, 'scanner failure was suppressed before the required check could see it'
+    assert not stale_task.exists(), 'a failure before upload must not reuse an earlier PR task'
 revision_controls=0
 with tempfile.TemporaryDirectory(prefix='sonar-revision-') as temporary:
     directory=Path(temporary); repo=directory/'repo'; repo.mkdir(); commands=directory/'bin'; commands.mkdir()
@@ -428,5 +484,5 @@ printf '%s' "${GH_TOKEN+present}${GITHUB_TOKEN+present}" > "$SCANNER_AUTH"
     revision_controls+=1
     calls=[json.loads(line) for line in api_log.read_text().splitlines()]
     assert calls and all(row==['api','--method','GET','repos/tapstate/tapstate/git/ref/heads/main','--jq','.object.sha'] for row in calls)
-print(f'sonar-workflow smoke: 7 event/ref cases, 29 runtime cases, {revision_controls} revision-order controls and {lock_mutations} lock mutations passed, including bounded comments and reports for complete and interrupted pagination')
+print(f'sonar-workflow smoke: 7 event/ref cases, 35 runtime cases, {revision_controls} revision-order controls and {lock_mutations} lock mutations passed, including failed scans, completed red gates, and bounded findings reports')
 PY
