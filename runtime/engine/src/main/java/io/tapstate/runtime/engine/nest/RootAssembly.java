@@ -106,7 +106,7 @@ public final class RootAssembly implements Serializable {
     // Null on legacy bytes. Only creation of a new root may initialize a never-emitted history.
     private transient NestOutputHistory outputHistory;
 
-    // Keep the UID 2 field list for ordinary roots. Only selected targets need extension data.
+    // Keep UID 2 readable. Only selected targets need output-history extension data.
     @Serial
     private void writeObject(ObjectOutputStream out) throws IOException {
         out.defaultWriteObject();
@@ -123,6 +123,7 @@ public final class RootAssembly implements Serializable {
         missingObjectReferences = (Set<MissingObjectReference>) fields.get("missingObjectReferences", null);
         flatFields = (Map<String, Set<String>>) fields.get("flatFields", null);
         children = (Map<String, Map<List<Object>, ElementNode>>) fields.get("children", null);
+        leafDepartures = (Map<ElementRef, LeafDeparture>) fields.get("leafDepartures", null);
         byIdentity = (Map<List<String>, Map<Object, ElementNode>>) fields.get("byIdentity", null);
         waiting = (Map<WaitingOn, List<Pending>>) fields.get("waiting", null);
         fromRoot = (Absorbed) fields.get("fromRoot", null);
@@ -188,6 +189,11 @@ public final class RootAssembly implements Serializable {
     /** The embeds directly under the root: field name, then element key. */
     private Map<String, Map<List<Object>, ElementNode>> children = new LinkedHashMap<>();
 
+    /** The last tracked departure per direct leaf slot, retained at this root's address. Null on legacy roots. */
+    private Map<ElementRef, LeafDeparture> leafDepartures;
+
+    private record LeafDeparture(SourceOrder order, Map<String, SourceOrder> covered) implements Serializable { }
+
     /** Which element each identity value names, per embed — how a child finds the row it hangs under. */
     private Map<List<String>, Map<Object, ElementNode>> byIdentity = new LinkedHashMap<>();
 
@@ -249,6 +255,9 @@ public final class RootAssembly implements Serializable {
     void visitStoredOrders(java.util.function.BiConsumer<List<String>, SourceOrder> visitor) {
         visitor.accept(List.of(), rootOrder);
         visitStoredOrders(children, List.of(), visitor);
+        if (leafDepartures != null) {
+            leafDepartures.forEach((slot, departure) -> visitor.accept(slot.pathId(), departure.order()));
+        }
     }
 
     private static void visitStoredOrders(Map<String, Map<List<Object>, ElementNode>> children, List<String> parent,
@@ -787,7 +796,8 @@ public final class RootAssembly implements Serializable {
         Map<String, Object> document = new LinkedHashMap<>(rootFields);
         this.foldTimer = foldTimer;
         try {
-            renderInto(document, children, slots, resolved, true, root, RollupLevel.ROOT);
+            renderInto(document, rootFields, children, slots,
+                    new RenderContext(resolved, root, RollupLevel.ROOT, true));
         } finally {
             this.foldTimer = null;
         }
@@ -803,6 +813,18 @@ public final class RootAssembly implements Serializable {
     /** The level a rollup field lands on, as a refusal names it. */
     private record RollupLevel(String name) {
         static final RollupLevel ROOT = new RollupLevel("$root");
+    }
+
+    /** Immutable per-level context carried through one render pass; never serialized in state. */
+    private record RenderContext(
+            Map<String, Map<Object, Map<String, Object>>> resolved,
+            String root,
+            RollupLevel level,
+            boolean rememberTopLevelFlatFields) {
+
+        RenderContext child(String diagnosticPath) {
+            return new RenderContext(resolved, root, new RollupLevel(diagnosticPath), false);
+        }
     }
 
     /**
@@ -920,38 +942,49 @@ public final class RootAssembly implements Serializable {
             boolean forLookup) {
         for (EmbedSlot slot : slots) {
             if (slot.isReference()) {
-                // An alternative settles the way an object does, whatever the slot's shape: a document whose
-                // first choice is absent renders its second, and its first choice turning up later redraws it.
-                // Waiting for ever on every alternative instead would hold back each document whose row is
-                // named by only one of them, which is every document an author writes alternatives for.
-                boolean settles = slot.as() == EmbedAs.OBJECT || slot.hasAlternatives();
-                for (EmbedSlot.Reference reference : slot.references()) {
-                    if (settles && (allowMissingObjects
-                            || completedObjectLookups.contains(reference.lookupMap()))) {
-                        continue;
-                    }
-                    List<Object> key = NestKeys.valuesOf(fields, reference.referenceFields(),
-                            reference.lookupMap());
-                    if (!key.contains(null)) {
-                        if (forLookup) {
-                            NestKeys.requireStateKey(key, reference.referenceFields(), reference.lookupMap(),
-                                    reference.lookupMap(), "reference link");
-                        }
-                        needed.computeIfAbsent(reference.lookupMap(), namespace -> new LinkedHashSet<>())
-                                .add(key);
-                    }
-                }
+                collectReferenceSlot(fields, slot, needed, allowMissingObjects, completedObjectLookups, forLookup);
                 continue;
             }
-            Map<List<Object>, ElementNode> elements = held.get(slot.stateField());
-            if (elements == null) {
+            collectChildReferences(fields, held.get(slot.stateField()), slot, needed, allowMissingObjects,
+                    completedObjectLookups, forLookup);
+        }
+    }
+
+    private static void collectReferenceSlot(Map<String, Object> fields, EmbedSlot slot,
+            Map<String, Set<List<Object>>> needed, boolean allowMissingObjects, Set<String> completedObjectLookups,
+            boolean forLookup) {
+        // An alternative settles the way an object does, whatever the slot's shape: a document whose
+        // first choice is absent renders its second, and its first choice turning up later redraws it.
+        // Waiting for ever on every alternative instead would hold back each document whose row is
+        // named by only one of them, which is every document an author writes alternatives for.
+        boolean settles = slot.as() == EmbedAs.OBJECT || slot.hasAlternatives();
+        for (EmbedSlot.Reference reference : slot.references()) {
+            if (settles && (allowMissingObjects || completedObjectLookups.contains(reference.lookupMap()))) {
                 continue;
             }
-            for (ElementNode element : elements.values()) {
-                if (!element.deleted()) {
-                    collectReferences(element.fields(), element.children(), slot.children(), needed,
-                            allowMissingObjects, completedObjectLookups, forLookup);
+            List<Object> key = NestKeys.valuesOf(fields, reference.referenceFields(), reference.lookupMap());
+            if (!key.contains(null)) {
+                if (forLookup) {
+                    NestKeys.requireStateKey(key, reference.referenceFields(), reference.lookupMap(),
+                            reference.lookupMap(), "reference link");
                 }
+                needed.computeIfAbsent(reference.lookupMap(), namespace -> new LinkedHashSet<>()).add(key);
+            }
+        }
+    }
+
+    private static void collectChildReferences(Map<String, Object> fields,
+            Map<List<Object>, ElementNode> elements, EmbedSlot slot,
+            Map<String, Set<List<Object>>> needed, boolean allowMissingObjects, Set<String> completedObjectLookups,
+            boolean forLookup) {
+        if (elements == null) {
+            return;
+        }
+        for (ElementNode element : elements.values()) {
+            if (!element.deleted()
+                    && NestKeys.matchesPredicates(element.fields(), fields, slot.matchPredicates())) {
+                collectReferences(element.fields(), element.children(), slot.children(), needed,
+                        allowMissingObjects, completedObjectLookups, forLookup);
             }
         }
     }
@@ -1012,22 +1045,29 @@ public final class RootAssembly implements Serializable {
             List<String> path = new ArrayList<>(parentPath);
             path.add(slot.stateField());
             if (slot.isReference()) {
-                if (slot.as() == EmbedAs.OBJECT || slot.hasAlternatives()) {
-                    for (EmbedSlot.Reference reference : slot.references()) {
-                        List<Object> key = NestKeys.valuesOf(fields, reference.referenceFields(),
-                                reference.lookupMap());
-                        if (!key.contains(null) && (resolved == null
-                                || !resolved.getOrDefault(reference.lookupMap(), Map.of()).containsKey(key))) {
-                            into.add(new MissingObjectReference(path, reference.lookupMap(), key));
-                        }
-                    }
-                }
+                collectObjectReferenceSlot(fields, slot, path, into, resolved);
                 continue;
             }
             for (ElementNode element : held.getOrDefault(slot.stateField(), Map.of()).values()) {
-                if (!element.deleted()) {
+                if (!element.deleted()
+                        && NestKeys.matchesPredicates(element.fields(), fields, slot.matchPredicates())) {
                     collectObjectReferences(element.fields(), element.children(), slot.children(), path, into, resolved);
                 }
+            }
+        }
+    }
+
+    private static void collectObjectReferenceSlot(Map<String, Object> fields, EmbedSlot slot,
+            List<String> path, Set<MissingObjectReference> into,
+            Map<String, Map<Object, Map<String, Object>>> resolved) {
+        if (slot.as() != EmbedAs.OBJECT && !slot.hasAlternatives()) {
+            return;
+        }
+        for (EmbedSlot.Reference reference : slot.references()) {
+            List<Object> key = NestKeys.valuesOf(fields, reference.referenceFields(), reference.lookupMap());
+            if (!key.contains(null) && (resolved == null
+                    || !resolved.getOrDefault(reference.lookupMap(), Map.of()).containsKey(key))) {
+                into.add(new MissingObjectReference(path, reference.lookupMap(), key));
             }
         }
     }
@@ -1070,6 +1110,72 @@ public final class RootAssembly implements Serializable {
         }
         absorbed(change);
         return true;
+    }
+
+    void departTrackedLeaf(NestElement change) {
+        departTrackedLeaf(change.movedFrom(), change);
+    }
+
+    boolean takeTrackedLeaf(NestElement change) {
+        LeafDeparture departure = leafDepartures == null ? null : leafDepartures.get(change.ref());
+        if (departure == null || wins(change.order(), departure.order())) {
+            boolean accepted = take(change);
+            if (accepted && change.moves()) {
+                // A root handover may still carry an older row for the slot this rekey vacated.
+                recordLeafDeparture(change.movedFrom(), change);
+            }
+            return accepted;
+        }
+        // A later move already vacated the destination of this rekey. The rekey still empties its
+        // old slot, with its own order so a subsequent reuse of that slot remains valid.
+        return change.moves() && departTrackedLeaf(change.movedFrom(), change);
+    }
+
+    private LeafDeparture recordLeafDeparture(ElementRef slot, NestElement change) {
+        if (leafDepartures == null) leafDepartures = new LinkedHashMap<>();
+        LeafDeparture previous = leafDepartures.get(slot);
+        if (previous == null || wins(change.order(), previous.order())) {
+            Map<String, SourceOrder> covered = new LinkedHashMap<>();
+            change.positions().forEach((chain, position) -> covered.put(chain, position.order()));
+            leafDepartures.put(slot, new LeafDeparture(change.order(), covered));
+        }
+        return previous;
+    }
+
+    private boolean departTrackedLeaf(ElementRef slot, NestElement change) {
+        LeafDeparture previous = recordLeafDeparture(slot, change);
+        Map<List<Object>, ElementNode> elements = children.get(slot.field());
+        ElementNode prior = elements == null ? null : elements.get(slot.elementKey());
+        boolean removed = prior != null && !prior.deleted() && wins(change.order(), prior.order());
+        if (removed) {
+            elements.remove(slot.elementKey());
+            if (elements.isEmpty()) children.remove(slot.field());
+            if (!rootPresent) {
+                // There is no document to send. These older versions of the slot are now superseded.
+                heldElements.removeIf(held -> held.ref().equals(slot) && wins(change.order(), held.order()));
+            }
+        }
+        if (rootPresent && (removed || previous != null && change.order().equals(previous.order()))) {
+            // A replay of the recorded removal may still owe the target its replacement document.
+            absorbed(change);
+        }
+        return removed;
+    }
+
+    int leafDepartureCount() {
+        return leafDepartures == null ? 0 : leafDepartures.size();
+    }
+
+    boolean forgetLeafDeparturesBelow(ReplayFloor floor) {
+        if (leafDepartures == null || !leafDepartures.values().removeIf(departure -> below(departure.covered(), floor))) {
+            return false;
+        }
+        if (leafDepartures.isEmpty()) leafDepartures = null;
+        return true;
+    }
+
+    boolean neverHeldARootOrAnyChildren() {
+        return rootOrder == null && children.isEmpty() && !holdsAnything();
     }
 
     private boolean place(NestElement change) {
@@ -1201,7 +1307,10 @@ public final class RootAssembly implements Serializable {
         if (!element.deleted() || !element.children().isEmpty()) {
             return false;
         }
-        Map<String, SourceOrder> covered = element.deletedAt();
+        return below(element.deletedAt(), floor);
+    }
+
+    private static boolean below(Map<String, SourceOrder> covered, ReplayFloor floor) {
         if (covered.isEmpty()) {
             return false;
         }
@@ -1333,142 +1442,161 @@ public final class RootAssembly implements Serializable {
         return parent == null ? null : parent.children();
     }
 
-    private void renderInto(Map<String, Object> document,
-            Map<String, Map<List<Object>, ElementNode>> held, List<EmbedSlot> slots,
-            Map<String, Map<Object, Map<String, Object>>> resolved, boolean rememberTopLevelFlatFields,
-            String root, RollupLevel level) {
+    private void renderInto(Map<String, Object> document, Map<String, Object> parentFields,
+            Map<String, Map<List<Object>, ElementNode>> held, List<EmbedSlot> slots, RenderContext context) {
         if (slots.isEmpty()) return;
-        boolean needsCollisionTracking = false;
+        Map<String, String> occupied = needsOccupancyTracking(slots) ? initOccupied(document) : null;
         for (EmbedSlot slot : slots) {
-            if (slot.as() == EmbedAs.FLAT || slot.as() == EmbedAs.ROLLUP || !slot.rollups().isEmpty()) {
-                needsCollisionTracking = true;
-                break;
+            if (slot.as() != EmbedAs.FLAT) {
+                renderNonFlatSlot(document, parentFields, held, slot, context, occupied);
             }
-        }
-        Map<String, String> occupied = needsCollisionTracking ? new LinkedHashMap<>() : null;
-        if (occupied != null) {
-            for (String field : document.keySet()) occupied.put(field, "the parent row");
         }
         for (EmbedSlot slot : slots) {
             if (slot.as() == EmbedAs.FLAT) {
-                continue;
-            }
-            if (occupied != null && slot.path() != null) {
-                occupied.putIfAbsent(slot.path(), slot.diagnosticPath());
-            }
-            if (slot.isReference()) {
-                // Read off the row this level already carries. The columns holding the reference are ones
-                // the row has anyway, so pointing at something costs the document no bytes of its own.
-                // A row that is not filed at all has not been fetched; one filed and empty has been
-                // deleted. Neither is something to render, and frozen at its last value is the one thing
-                // it must not be: the source no longer has that row, so neither may the document.
-                Map<String, Object> row = pointedAt(document, slot, resolved);
-                boolean live = row != null;
-                // The shape is whatever `as` says, here exactly as for a gathered embed. Which side of the
-                // join carries the other's identity decides where a row is read from - it does not decide,
-                // and is not decided by, what the row looks like once it is in. An array holds the one row
-                // pointed at and stays an empty array when there is none; an object goes missing instead,
-                // which is the whole of the difference between the two shapes.
-                switch (slot.as()) {
-                    case ARRAY -> {
-                        List<Map<String, Object>> pointedAt = new ArrayList<>();
-                        if (live) {
-                            pointedAt.add(new LinkedHashMap<>(row));
-                        }
-                        document.put(slot.path(), pointedAt);
-                    }
-                    case OBJECT -> {
-                        if (live) {
-                            document.put(slot.path(), new LinkedHashMap<>(row));
-                        }
-                    }
-                    case FLAT -> throw new IllegalStateException("flat slots are rendered in the flat pass");
-                    case ROLLUP -> throw new IllegalStateException("a rollup level is never a reference");
-                }
-                continue;
-            }
-            Map<List<Object>, ElementNode> elements = held.get(slot.stateField());
-            switch (slot.as()) {
-                case ARRAY -> {
-                    if (slot.rollups().isEmpty()) {
-                        document.put(slot.path(), liveOf(elements, slot, resolved, root));
-                    } else {
-                        List<RollupElement> live = liveElementsOf(elements, slot, resolved, root);
-                        List<Map<String, Object>> rendered = new ArrayList<>(live.size());
-                        for (RollupElement element : live) {
-                            rendered.add(element.rendered());
-                        }
-                        document.put(slot.path(), rendered);
-                        writeRollups(document, slot, live, root, level, occupied);
-                    }
-                }
-                case ROLLUP -> writeRollups(document, slot, liveElementsOf(elements, slot, resolved, root), root,
-                        level, occupied);
-                case OBJECT -> latestOf(elements)
-                        .ifPresent(element -> document.put(slot.path(), renderOne(element, slot, resolved, root)));
-                case FLAT -> throw new IllegalStateException("flat slots are rendered in the flat pass");
+                renderFlatSlot(document, parentFields, held, slot, context, occupied);
             }
         }
+    }
+
+    private static boolean needsOccupancyTracking(List<EmbedSlot> slots) {
         for (EmbedSlot slot : slots) {
-            if (slot.as() != EmbedAs.FLAT) {
-                continue;
+            if (slot.as() == EmbedAs.FLAT || slot.as() == EmbedAs.ROLLUP || !slot.rollups().isEmpty()) {
+                return true;
             }
-            Map<String, Object> flat = null;
-            if (slot.isReference()) {
-                Map<String, Object> row = pointedAt(document, slot, resolved);
-                if (row != null) {
-                    flat = new LinkedHashMap<>(row);
+        }
+        return false;
+    }
+
+    private static Map<String, String> initOccupied(Map<String, Object> document) {
+        Map<String, String> occupied = new LinkedHashMap<>();
+        for (String field : document.keySet()) {
+            occupied.put(field, "the parent row");
+        }
+        return occupied;
+    }
+
+    private void renderNonFlatSlot(Map<String, Object> document, Map<String, Object> parentFields,
+            Map<String, Map<List<Object>, ElementNode>> held, EmbedSlot slot, RenderContext context,
+            Map<String, String> occupied) {
+        if (occupied != null && slot.path() != null) {
+            occupied.putIfAbsent(slot.path(), slot.diagnosticPath());
+        }
+        if (slot.isReference()) {
+            renderReferenceSlot(document, parentFields, slot, context.resolved());
+            return;
+        }
+        renderGatheredSlot(document, parentFields, held.get(slot.stateField()), slot, context, occupied);
+    }
+
+    private static void renderReferenceSlot(Map<String, Object> document, Map<String, Object> parentFields,
+            EmbedSlot slot, Map<String, Map<Object, Map<String, Object>>> resolved) {
+        Map<String, Object> row = pointedAt(parentFields, slot, resolved);
+        boolean live = row != null;
+        switch (slot.as()) {
+            case ARRAY -> {
+                List<Map<String, Object>> pointedAt = new ArrayList<>();
+                if (live) {
+                    pointedAt.add(new LinkedHashMap<>(row));
                 }
-            } else {
-                Map<List<Object>, ElementNode> elements = held.get(slot.stateField());
-                Optional<ElementNode> only = onlyLiveFlat(elements, slot);
-                if (only.isPresent()) {
-                    flat = renderOne(only.get(), slot, resolved, root);
+                document.put(slot.path(), pointedAt);
+            }
+            case OBJECT -> {
+                if (live) {
+                    document.put(slot.path(), new LinkedHashMap<>(row));
                 }
             }
-            if (flat != null) {
-                mergeFlat(document, flat, slot, occupied, rememberTopLevelFlatFields);
+            case FLAT -> throw new IllegalStateException("flat slots are rendered in the flat pass");
+            case ROLLUP -> throw new IllegalStateException("a rollup level is never a reference");
+        }
+    }
+
+    private void renderGatheredSlot(Map<String, Object> document, Map<String, Object> parentFields,
+            Map<List<Object>, ElementNode> elements, EmbedSlot slot, RenderContext context,
+            Map<String, String> occupied) {
+        switch (slot.as()) {
+            case ARRAY -> renderGatheredArray(document, parentFields, elements, slot, context, occupied);
+            case ROLLUP -> writeRollups(document, slot, liveElementsOf(elements, parentFields, slot, context),
+                    context.root(), context.level(), occupied);
+            case OBJECT -> latestOf(elements, parentFields, slot)
+                    .ifPresent(element -> document.put(slot.path(), renderOne(element, slot, context)));
+            case FLAT -> throw new IllegalStateException("flat slots are rendered in the flat pass");
+        }
+    }
+
+    private void renderGatheredArray(Map<String, Object> document, Map<String, Object> parentFields,
+            Map<List<Object>, ElementNode> elements, EmbedSlot slot, RenderContext context,
+            Map<String, String> occupied) {
+        if (slot.rollups().isEmpty()) {
+            document.put(slot.path(), liveOf(elements, parentFields, slot, context));
+            return;
+        }
+        List<RollupElement> live = liveElementsOf(elements, parentFields, slot, context);
+        List<Map<String, Object>> rendered = new ArrayList<>(live.size());
+        for (RollupElement element : live) {
+            rendered.add(element.rendered());
+        }
+        document.put(slot.path(), rendered);
+        writeRollups(document, slot, live, context.root(), context.level(), occupied);
+    }
+
+    private void renderFlatSlot(Map<String, Object> document, Map<String, Object> parentFields,
+            Map<String, Map<List<Object>, ElementNode>> held, EmbedSlot slot, RenderContext context,
+            Map<String, String> occupied) {
+        Map<String, Object> flat = null;
+        if (slot.isReference()) {
+            Map<String, Object> row = pointedAt(parentFields, slot, context.resolved());
+            if (row != null) {
+                flat = new LinkedHashMap<>(row);
             }
+        } else {
+            Optional<ElementNode> only = onlyLiveFlat(held.get(slot.stateField()), parentFields, slot);
+            if (only.isPresent()) {
+                flat = renderOne(only.get(), slot, context);
+            }
+        }
+        if (flat != null) {
+            mergeFlat(document, flat, slot, occupied, context.rememberTopLevelFlatFields());
         }
     }
 
     /**
      * The live row a referenced slot shows, or null where it shows none: the first of its references, in the
-     * order they were declared, whose row is filed and not deleted. A slot with no alternatives has one
-     * reference, so this is exactly the read it always made.
+     * order they were declared, whose row is filed, not deleted, and satisfies every extra equality
+     * predicate against the pointing parent row.
      */
     private static Map<String, Object> pointedAt(Map<String, Object> fields, EmbedSlot slot,
             Map<String, Map<Object, Map<String, Object>>> resolved) {
         for (EmbedSlot.Reference reference : slot.references()) {
             List<Object> key = NestKeys.valuesOf(fields, reference.referenceFields(), reference.lookupMap());
             Map<String, Object> row = resolved.getOrDefault(reference.lookupMap(), Map.of()).get(key);
-            if (row != null && !row.isEmpty()) {
+            if (row != null && !row.isEmpty()
+                    && NestKeys.matchesPredicates(row, fields, slot.matchPredicates())) {
                 return row;
             }
         }
         return null;
     }
 
-    private Map<String, Object> renderOne(ElementNode element, EmbedSlot slot,
-            Map<String, Map<Object, Map<String, Object>>> resolved, String root) {
+    private Map<String, Object> renderOne(ElementNode element, EmbedSlot slot, RenderContext context) {
         var childSlots = slot.children();
         if (childSlots.isEmpty()) return new LinkedHashMap<>(element.fields());
         var rendered = LinkedHashMap.<String, Object>newLinkedHashMap(element.fields().size() + childSlots.size());
         rendered.putAll(element.fields());
-        renderInto(rendered, element.children(), childSlots, resolved, false, root,
-                new RollupLevel(slot.diagnosticPath()));
+        renderInto(rendered, element.fields(), element.children(), childSlots,
+                context.child(slot.diagnosticPath()));
         return rendered;
     }
 
-    private List<Map<String, Object>> liveOf(Map<List<Object>, ElementNode> elements, EmbedSlot slot,
-            Map<String, Map<Object, Map<String, Object>>> resolved, String root) {
+    private List<Map<String, Object>> liveOf(Map<List<Object>, ElementNode> elements,
+            Map<String, Object> parentFields, EmbedSlot slot, RenderContext context) {
         // The state may include tombstones, so limit how much space we reserve speculatively.
         List<Map<String, Object>> live = elements == null ? new ArrayList<>()
                 : new ArrayList<>(Math.min(elements.size(), 64));
         if (elements != null) {
             for (ElementNode element : elements.values()) {
-                if (!element.deleted()) {
-                    live.add(renderOne(element, slot, resolved, root));
+                if (!element.deleted()
+                        && NestKeys.matchesPredicates(element.fields(), parentFields, slot.matchPredicates())) {
+                    live.add(renderOne(element, slot, context));
                 }
             }
         }
@@ -1476,36 +1604,25 @@ public final class RootAssembly implements Serializable {
     }
 
     /**
-     * The live elements of a level a rollup folds over: each rendered exactly as the array would show it -
-     * references resolved, its own levels' rollups written - with its key and the references it names that
-     * rendered absent. A reference that names nothing (its own key and every alternative's all null) is
-     * not missing; it was never there.
+     * The live elements of a level a rollup folds over: each matching element rendered exactly as the array
+     * would show it - references resolved, its own levels' rollups written - with its key and the references
+     * it names that rendered absent. A reference that names nothing (its own key and every alternative's all
+     * null) is not missing; it was never there.
      */
-    private List<RollupElement> liveElementsOf(Map<List<Object>, ElementNode> elements, EmbedSlot slot,
-            Map<String, Map<Object, Map<String, Object>>> resolved, String root) {
+    private List<RollupElement> liveElementsOf(Map<List<Object>, ElementNode> elements,
+            Map<String, Object> parentFields, EmbedSlot slot, RenderContext context) {
         List<RollupElement> live = new ArrayList<>();
         if (elements == null) {
             return live;
         }
         for (Map.Entry<List<Object>, ElementNode> entry : elements.entrySet()) {
             ElementNode element = entry.getValue();
-            if (element.deleted()) {
+            if (element.deleted()
+                    || !NestKeys.matchesPredicates(element.fields(), parentFields, slot.matchPredicates())) {
                 continue;
             }
-            Map<String, Object> rendered = renderOne(element, slot, resolved, root);
-            Set<String> missing = new LinkedHashSet<>();
-            for (EmbedSlot child : slot.children()) {
-                if (!child.isReference() || child.path() == null) {
-                    continue;
-                }
-                if (namesNothing(element.fields(), child)) {
-                    continue;
-                }
-                Object at = rendered.get(child.path());
-                if (at == null || (at instanceof List<?> list && list.isEmpty())) {
-                    missing.add(child.path());
-                }
-            }
+            Map<String, Object> rendered = renderOne(element, slot, context);
+            Set<String> missing = missingReferencesOf(element.fields(), rendered, slot.children());
             // A value a connector converted travels in a carrier, which orders and adds as nothing at all: a
             // rollup reads the value inside, while the array keeps the carrier the target is owed.
             @SuppressWarnings("unchecked")
@@ -1513,6 +1630,21 @@ public final class RootAssembly implements Serializable {
             live.add(new RollupElement(entry.getKey(), rendered, plain, missing));
         }
         return live;
+    }
+
+    private static Set<String> missingReferencesOf(
+            Map<String, Object> elementFields, Map<String, Object> rendered, List<EmbedSlot> children) {
+        Set<String> missing = new LinkedHashSet<>();
+        for (EmbedSlot child : children) {
+            if (!child.isReference() || child.path() == null || namesNothing(elementFields, child)) {
+                continue;
+            }
+            Object at = rendered.get(child.path());
+            if (at == null || (at instanceof List<?> list && list.isEmpty())) {
+                missing.add(child.path());
+            }
+        }
+        return missing;
     }
 
     /**
@@ -1553,14 +1685,15 @@ public final class RootAssembly implements Serializable {
         }
     }
 
-    /** The one live row of a flat embed, refusing a one-to-many relationship at runtime. */
+    /** The one live matching row of a flat embed, refusing a one-to-many relationship at runtime. */
     private static Optional<ElementNode> onlyLiveFlat(
-            Map<List<Object>, ElementNode> elements, EmbedSlot slot) {
+            Map<List<Object>, ElementNode> elements, Map<String, Object> parentFields, EmbedSlot slot) {
         ElementNode found = null;
         int live = 0;
         if (elements != null) {
             for (ElementNode element : elements.values()) {
-                if (!element.deleted()) {
+                if (!element.deleted()
+                        && NestKeys.matchesPredicates(element.fields(), parentFields, slot.matchPredicates())) {
                     found = element;
                     live++;
                 }
@@ -1606,11 +1739,14 @@ public final class RootAssembly implements Serializable {
         return flatFields;
     }
 
-    private static Optional<ElementNode> latestOf(Map<List<Object>, ElementNode> elements) {
+    private static Optional<ElementNode> latestOf(
+            Map<List<Object>, ElementNode> elements, Map<String, Object> parentFields, EmbedSlot slot) {
         ElementNode latest = null;
         if (elements != null) {
             for (ElementNode element : elements.values()) {
-                if (!element.deleted() && (latest == null || element.order().compareTo(latest.order()) > 0)) {
+                if (!element.deleted()
+                        && NestKeys.matchesPredicates(element.fields(), parentFields, slot.matchPredicates())
+                        && (latest == null || element.order().compareTo(latest.order()) > 0)) {
                     latest = element;
                 }
             }
