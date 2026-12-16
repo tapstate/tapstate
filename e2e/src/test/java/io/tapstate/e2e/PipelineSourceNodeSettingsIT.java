@@ -304,9 +304,9 @@ class PipelineSourceNodeSettingsIT {
             var sources = (List<?>) published.get("sources");
             assertThat(sources).hasSize(2);
             String expectedOrdersAlias = "shared_orders_orders_"
-                    + io.tapstate.core.model.canonical.CanonicalHash.ofText("orders").substring(0, 8);
+                    + io.tapstate.core.model.canonical.CanonicalHash.ofText("orders").substring(0, 32);
             String expectedItemsAlias = "shared_orders_items_"
-                    + io.tapstate.core.model.canonical.CanonicalHash.ofText("items").substring(0, 8);
+                    + io.tapstate.core.model.canonical.CanonicalHash.ofText("items").substring(0, 32);
             assertThat(sources.stream().map(value -> (String) ((Map<?, ?>) value).get("alias")).toList())
                     .containsExactly(expectedOrdersAlias, expectedItemsAlias);
             assertThat(sources.stream().map(value -> ((Map<?, ?>) value).get("nodeConfig")).toList())

@@ -2056,7 +2056,7 @@ class PipelineDraftCompilerTest {
         PipelineResource compiled = compiler.compile(dagDraft(graph));
 
         assertThat(compiled.sources().get(0).alias()).isEqualTo(legacyHashedAlias);
-        assertThat(compiled.sources().get(1).alias()).isEqualTo(expectedAlias("input_123_db_public_order_items", "dotted"));
+        assertThat(compiled.sources().get(1).alias()).isEqualTo(expectedAlias("input_123_db_public_order_item", "dotted"));
         assertThat(compiled.sources().get(2).alias()).isEqualTo(expectedAlias("input_123_db", "multi-table"));
         assertThat(compiled.sources().get(3).alias()).isEqualTo(expectedAlias("input_123_db_shipments", "single-list"));
         assertThat(compiled.sources().get(4).alias()).isEqualTo(expectedAlias("input_123_db_invoices", "single-map"));
@@ -2074,7 +2074,7 @@ class PipelineDraftCompilerTest {
             assertThat(compiled.sources().get(i).alias()).matches("^[a-z][a-z0-9_]*$");
         }
 
-        // Collision on an already-63-char alias keeps suffix within 63 chars with no double underscores.
+        // Collision on an already-63-char alias keeps the full fingerprint and suffix within 63 chars.
         var collidingLong = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("long-1", "source", longSource, longTable, Map.of(), Map.of()),
                 new PipelineDraft.Node("blocker", "source", longSource, "other", Map.of(),
@@ -2083,8 +2083,20 @@ class PipelineDraftCompilerTest {
                 List.of(new PipelineDraft.Edge("e1", "long-1", "u1"), new PipelineDraft.Edge("e2", "blocker", "u1")),
                 new PipelineDraft.Viewport(0, 0, 1),
                 Map.of("long-1", Map.of("batch", 7)));
-        String suffixedLong = compiler.compile(dagDraft(collidingLong)).sources().getFirst().alias();
-        assertThat(suffixedLong).hasSizeLessThanOrEqualTo(63).endsWith("_2").doesNotContain("__").isNotEqualTo(longFirst);
+        PipelineResource suffixedCompiled = compiler.compile(dagDraft(collidingLong));
+        String suffixedLong = suffixedCompiled.sources().getFirst().alias();
+        assertThat(suffixedLong).hasSizeLessThanOrEqualTo(63)
+                .endsWith("_" + shortHashOf("long-1") + "_2")
+                .doesNotContain("__").isNotEqualTo(longFirst);
+        var unblockedLong = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("long-1", "source", longSource, longTable, Map.of(), Map.of()),
+                new PipelineDraft.Node("other", "source", longSource, "other", Map.of(), Map.of()),
+                new PipelineDraft.Node("u1", "union", null, null, Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("e1", "long-1", "u1"), new PipelineDraft.Edge("e2", "other", "u1")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("long-1", Map.of("batch", 7)));
+        assertThat(compiler.compile(dagDraft(unblockedLong), suffixedCompiled).sources().getFirst().alias())
+                .isEqualTo(suffixedLong);
     }
 
     @Test
@@ -2409,12 +2421,96 @@ class PipelineDraftCompilerTest {
         assertThat(compiler.compile(multiDraft).sourceBindings()).containsExactly(multiAlias, "crm");
     }
 
+    @Test
+    void sharedShortHashPrefixInsertionPreservesNodeOwnershipAndStartFrom() {
+        // node075259 and node095677 share the same 8-hex SHA-256 prefix (2f836953) and node075259 sorts earlier.
+        assertThat(io.tapstate.core.model.canonical.CanonicalHash.ofText("node075259").substring(0, 8))
+                .isEqualTo(io.tapstate.core.model.canonical.CanonicalHash.ofText("node095677").substring(0, 8));
+
+        String originalAlias = expectedAlias("crm_orders", "node095677");
+        String insertedAlias = expectedAlias("crm_orders", "node075259");
+        assertThat(insertedAlias).isNotEqualTo(originalAlias);
+
+        var originalNode = new PipelineDraft.Node("node095677", "source", "crm", "orders", Map.of(), Map.of());
+        var insertedNode = new PipelineDraft.Node("node075259", "source", "crm", "orders", Map.of(), Map.of());
+        var siblingNode = new PipelineDraft.Node("sibling", "source", "crm", "items", Map.of(), Map.of());
+        var union = new PipelineDraft.Node("u1", "union", null, null, Map.of(), Map.of());
+        var settings = new PipelineDraft.Settings(ReadMode.CDC_ONLY, "earliest", Map.of(originalAlias, "latest"));
+
+        var initialDraft = new PipelineDraft("collision-safe", 1, 1, PipelineDraft.Mode.DAG, "collision-safe", "",
+                new PipelineDraft.Graph(List.of(originalNode, siblingNode, union),
+                        List.of(new PipelineDraft.Edge("e1", "node095677", "u1"),
+                                new PipelineDraft.Edge("e2", "sibling", "u1")),
+                        new PipelineDraft.Viewport(0, 0, 1),
+                        Map.of("node095677", Map.of("preImage", true))),
+                null, null, null, null, java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", settings);
+        PipelineResource published = compiler.compile(initialDraft);
+        assertThat(published.sources()).extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple(originalAlias, "latest"),
+                        org.assertj.core.groups.Tuple.tuple("crm", null));
+
+        // Inserting earlier-sorting node075259 with the same source, table, and nodeConfig must not steal ownership.
+        var insertedDraft = new PipelineDraft("collision-safe", 1, 2, PipelineDraft.Mode.DAG, "collision-safe", "",
+                new PipelineDraft.Graph(List.of(insertedNode, originalNode, siblingNode, union),
+                        List.of(new PipelineDraft.Edge("e0", "node075259", "u1"),
+                                new PipelineDraft.Edge("e1", "node095677", "u1"),
+                                new PipelineDraft.Edge("e2", "sibling", "u1")),
+                        new PipelineDraft.Viewport(0, 0, 1),
+                        Map.of("node075259", Map.of("preImage", true), "node095677", Map.of("preImage", true))),
+                null, "h1", 1L, "h1", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", settings);
+        assertThat(compiler.compile(insertedDraft, published).sources())
+                .extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple(insertedAlias, null),
+                        org.assertj.core.groups.Tuple.tuple(originalAlias, "latest"),
+                        org.assertj.core.groups.Tuple.tuple("crm", null));
+
+        // Editing the original node's nodeConfig while inserting node075259 still keeps node095677's stored alias.
+        var editedConfigDraft = new PipelineDraft("collision-safe", 1, 3, PipelineDraft.Mode.DAG, "collision-safe", "",
+                new PipelineDraft.Graph(List.of(insertedNode, originalNode, siblingNode, union),
+                        List.of(new PipelineDraft.Edge("e0", "node075259", "u1"),
+                                new PipelineDraft.Edge("e1", "node095677", "u1"),
+                                new PipelineDraft.Edge("e2", "sibling", "u1")),
+                        new PipelineDraft.Viewport(0, 0, 1),
+                        Map.of("node075259", Map.of("preImage", true), "node095677", Map.of("preImage", false))),
+                null, "h1", 1L, "h1", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", settings);
+        assertThat(compiler.compile(editedConfigDraft, published).sources())
+                .extracting(SourceRef::binding, SourceRef::nodeConfig, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple(insertedAlias, Map.of("preImage", true), null),
+                        org.assertj.core.groups.Tuple.tuple(originalAlias, Map.of("preImage", false), "latest"),
+                        org.assertj.core.groups.Tuple.tuple("crm", Map.of(), null));
+
+        // If a newly added step or dotted table occupies a stored alias, preservation yields to a collision suffix.
+        var shadowedStep = new PipelineDraft.Node("f1", "filter", null, null,
+                Map.of("expr", "id > 0"), Map.of("stepId", originalAlias));
+        var shadowedDraft = dagDraft(new PipelineDraft.Graph(List.of(originalNode, siblingNode, shadowedStep, union),
+                List.of(new PipelineDraft.Edge("e1", "node095677", "f1"),
+                        new PipelineDraft.Edge("e2", "f1", "u1"),
+                        new PipelineDraft.Edge("e3", "sibling", "u1")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("node095677", Map.of("preImage", true))));
+        assertThat(compiler.compile(shadowedDraft, published).sourceBindings())
+                .containsExactly(originalAlias + "_2", "crm");
+
+        var dottedConflict = new PipelineDraft.Node("dotted", "source", "crm", originalAlias + ".orders",
+                Map.of(), Map.of());
+        var dottedConflictDraft = dagDraft(new PipelineDraft.Graph(List.of(originalNode, dottedConflict, union),
+                List.of(new PipelineDraft.Edge("e1", "node095677", "u1"),
+                        new PipelineDraft.Edge("e2", "dotted", "u1")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("node095677", Map.of("preImage", true))));
+        assertThat(compiler.compile(dottedConflictDraft, published).sourceBindings())
+                .containsExactly(originalAlias + "_2", "crm");
+    }
+
     private static String expectedAlias(String stem, String nodeId) {
         return stem + "_" + shortHashOf(nodeId);
     }
 
     private static String shortHashOf(String nodeId) {
-        return io.tapstate.core.model.canonical.CanonicalHash.ofText(nodeId).substring(0, 8);
+        return io.tapstate.core.model.canonical.CanonicalHash.ofText(nodeId).substring(0, 32);
     }
 
     private static PipelineDraft.Related withPreTransforms(PipelineDraft.Related related,

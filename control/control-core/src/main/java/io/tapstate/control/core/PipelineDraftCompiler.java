@@ -61,7 +61,7 @@ public final class PipelineDraftCompiler {
     private static final String DUPLICATE_WIZARD_ID_PREFIX = "duplicate wizard id: ";
     private static final String GENERATED_ALIAS_FALLBACK = "input";
     private static final int MAX_GENERATED_ALIAS_LENGTH = 63;
-    private static final int SHORT_ALIAS_HASH_LENGTH = 8;
+    private static final int NODE_FINGERPRINT_LENGTH = 32;
     private static final String UNION_INVALID_REFERENCE_MESSAGE =
             "wizard union input must be a source-qualified table reference";
     private static final int MAX_GRAPH_NODES = 512;
@@ -853,7 +853,7 @@ public final class PipelineDraftCompiler {
             var input = nodes.get(node);
             var config = configs.getOrDefault(node, Map.of());
             if (requiresSourceAlias(input.source(), uses, otherSources, config)) {
-                String alias = allocateSourceAlias(aliasBase(node, input), input.literalTables(),
+                String alias = allocateSourceAlias(aliasParts(node, input), input.literalTables(),
                         occupied, request.reserved().explicitFromTokens());
                 allocated.put(node, alias);
             }
@@ -890,47 +890,66 @@ public final class PipelineDraftCompiler {
             return Map.of();
         }
         Map<String, String> preserved = new LinkedHashMap<>();
+        preserveMatchingStoredAliases(request, orderedNodeIds, uses, occupied, preserved, true);
+        preserveMatchingStoredAliases(request, orderedNodeIds, uses, occupied, preserved, false);
+        return preserved;
+    }
+
+    private static void preserveMatchingStoredAliases(BindingRequest request, List<String> orderedNodeIds,
+            Map<String, Long> uses, Set<String> occupied, Map<String, String> preserved, boolean requireConfigMatch) {
         for (String node : orderedNodeIds) {
+            if (preserved.containsKey(node) || request.existingAliases().containsKey(node)) {
+                continue;
+            }
             var input = request.nodes().get(node);
             var config = request.configs().getOrDefault(node, Map.of());
-            if (!request.existingAliases().containsKey(node)
-                    && requiresSourceAlias(input.source(), uses, request.otherSources(), config)) {
-                String stored = storedAliasFor(node, input, request);
-                if (stored != null && occupied.add(stored)) {
+            if (requiresSourceAlias(input.source(), uses, request.otherSources(), config)) {
+                String stored = storedAliasFor(node, input, config, request, occupied, requireConfigMatch);
+                if (stored != null) {
+                    occupied.add(stored);
                     preserved.put(node, stored);
                 }
             }
         }
-        return preserved;
     }
 
-    private static String storedAliasFor(String node, InputBinding input, BindingRequest request) {
+    private static String storedAliasFor(String node, InputBinding input, Map<String, Object> config,
+            BindingRequest request, Set<String> occupied, boolean requireConfigMatch) {
         String legacyPrefix = GENERATED_ALIAS_FALLBACK + "_"
                 + io.tapstate.core.model.canonical.CanonicalHash.ofText(node);
-        String readableBase = aliasBase(node, input);
+        AliasParts parts = aliasParts(node, input);
         String storedReadable = null;
         for (SourceRef ref : request.existing().sources()) {
-            if (!input.source().equals(ref.id())) {
+            if (!matchesStoredSource(ref, input.source(), config, occupied, requireConfigMatch)) {
                 continue;
             }
             if (isLegacyGeneratedAlias(ref.alias(), legacyPrefix)) {
                 return ref.alias();
             }
-            if (storedReadable == null && isStoredReadableAlias(ref.alias(), readableBase)
-                    && !request.reserved().sourceSelectors().contains(ref.alias())
-                    && !isBlockedByExplicitFrom(ref.alias(), input.literalTables(),
-                            request.reserved().explicitFromTokens())) {
+            if (storedReadable == null && isEligibleReadableAlias(ref.alias(), parts, input, request)) {
                 storedReadable = ref.alias();
             }
         }
         return storedReadable;
     }
 
-    private static boolean isStoredReadableAlias(String alias, String base) {
-        if (alias == null) {
-            return false;
-        }
-        if (alias.equals(base)) {
+    private static boolean matchesStoredSource(SourceRef ref, String sourceId, Map<String, Object> config,
+            Set<String> occupied, boolean requireConfigMatch) {
+        return sourceId.equals(ref.id())
+                && ref.alias() != null
+                && !occupied.contains(ref.alias())
+                && (!requireConfigMatch || ref.nodeConfig().equals(config));
+    }
+
+    private static boolean isEligibleReadableAlias(String alias, AliasParts parts, InputBinding input,
+            BindingRequest request) {
+        return isStoredReadableAlias(alias, parts)
+                && !request.reserved().sourceSelectors().contains(alias)
+                && !isBlockedByExplicitFrom(alias, input.literalTables(), request.reserved().explicitFromTokens());
+    }
+
+    private static boolean isStoredReadableAlias(String alias, AliasParts parts) {
+        if (alias.equals(parts.base())) {
             return true;
         }
         int underscore = alias.lastIndexOf('_');
@@ -938,7 +957,7 @@ public final class PipelineDraftCompiler {
             return false;
         }
         int suffix = parseCollisionSuffix(alias.substring(underscore + 1));
-        return suffix >= 2 && alias.equals(suffixedAlias(base, suffix));
+        return suffix >= 2 && alias.equals(parts.suffixed(suffix));
     }
 
     private static int parseCollisionSuffix(String text) {
@@ -955,7 +974,7 @@ public final class PipelineDraftCompiler {
     }
 
     private static boolean isLegacyGeneratedAlias(String alias, String prefix) {
-        if (alias == null || !alias.startsWith(prefix)) {
+        if (!alias.startsWith(prefix)) {
             return false;
         }
         for (int i = prefix.length(); i < alias.length(); i++) {
@@ -979,10 +998,22 @@ public final class PipelineDraftCompiler {
         }
     }
 
-    private static String aliasBase(String nodeId, InputBinding input) {
+    private record AliasParts(String stem, String fingerprint) {
+        String base() {
+            return stem + "_" + fingerprint;
+        }
+
+        String suffixed(int suffix) {
+            String tail = "_" + fingerprint + "_" + suffix;
+            int stemLimit = Math.min(stem.length(), MAX_GENERATED_ALIAS_LENGTH - tail.length());
+            return trimTrailingUnderscores(stem.substring(0, stemLimit)) + tail;
+        }
+    }
+
+    private static AliasParts aliasParts(String nodeId, InputBinding input) {
         String sourceSlug = sanitizeAliasPart(input.source());
         String tableSlug = sanitizeAliasPart(input.table());
-        return aliasStem(sourceSlug, tableSlug) + "_" + shortHash(nodeId);
+        return new AliasParts(aliasStem(sourceSlug, tableSlug), nodeFingerprint(nodeId));
     }
 
     private static String aliasStem(String sourceSlug, String tableSlug) {
@@ -991,7 +1022,7 @@ public final class PipelineDraftCompiler {
         }
         String left = sourceSlug.isEmpty() ? GENERATED_ALIAS_FALLBACK : sourceSlug;
         String prefix = isAsciiLetter(left.charAt(0)) ? "" : GENERATED_ALIAS_FALLBACK + "_";
-        int stemBudget = MAX_GENERATED_ALIAS_LENGTH - prefix.length() - 1 - SHORT_ALIAS_HASH_LENGTH;
+        int stemBudget = MAX_GENERATED_ALIAS_LENGTH - prefix.length() - 1 - NODE_FINGERPRINT_LENGTH;
         if (tableSlug.isEmpty()) {
             return prefix + trimTrailingUnderscores(left.substring(0, Math.min(left.length(), stemBudget)));
         }
@@ -1003,15 +1034,16 @@ public final class PipelineDraftCompiler {
         return prefix + leftPart + "_" + rightPart;
     }
 
-    private static String allocateSourceAlias(String base, Set<String> nodeTables, Set<String> occupied,
+    private static String allocateSourceAlias(AliasParts parts, Set<String> nodeTables, Set<String> occupied,
             Set<String> explicitFromTokens) {
+        String base = parts.base();
         if (!isBlockedByExplicitFrom(base, nodeTables, explicitFromTokens) && occupied.add(base)) {
             return base;
         }
         int suffix = 2;
-        String candidate = suffixedAlias(base, suffix);
+        String candidate = parts.suffixed(suffix);
         while (isBlockedByExplicitFrom(candidate, nodeTables, explicitFromTokens) || !occupied.add(candidate)) {
-            candidate = suffixedAlias(base, ++suffix);
+            candidate = parts.suffixed(++suffix);
         }
         return candidate;
     }
@@ -1031,12 +1063,6 @@ public final class PipelineDraftCompiler {
             }
         }
         return false;
-    }
-
-    private static String suffixedAlias(String base, int suffix) {
-        String tail = "_" + suffix;
-        int stemLimit = Math.min(base.length(), MAX_GENERATED_ALIAS_LENGTH - tail.length());
-        return trimTrailingUnderscores(base.substring(0, stemLimit)) + tail;
     }
 
     private static String sanitizeAliasPart(String raw) {
@@ -1068,9 +1094,9 @@ public final class PipelineDraftCompiler {
         return value.substring(0, end);
     }
 
-    private static String shortHash(String nodeId) {
+    private static String nodeFingerprint(String nodeId) {
         return io.tapstate.core.model.canonical.CanonicalHash.ofText(nodeId)
-                .substring(0, SHORT_ALIAS_HASH_LENGTH);
+                .substring(0, NODE_FINGERPRINT_LENGTH);
     }
 
     private static boolean isAsciiLetter(char ch) {
