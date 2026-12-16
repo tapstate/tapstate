@@ -247,7 +247,10 @@ public enum NestError implements TapstateErrorCode {
     REFERENCE_TRACKING_REQUIRES_BEFORE_IMAGE(NestErrorDefinitions.REFERENCE_TRACKING_REQUIRES_BEFORE_IMAGE),
 
     UNSUPPORTED_KEY_TYPE(NestErrorDefinitions.UNSUPPORTED_KEY_TYPE),
-    STATE_VALUE_NOT_SERIALIZABLE(NestErrorDefinitions.STATE_VALUE_NOT_SERIALIZABLE);
+    STATE_VALUE_NOT_SERIALIZABLE(NestErrorDefinitions.STATE_VALUE_NOT_SERIALIZABLE),
+
+    /** The source replay window still needs too many distinct leaf departures under one root. */
+    LEAF_DEPARTURE_LIMIT_EXCEEDED(NestErrorDefinitions.LEAF_DEPARTURE_LIMIT_EXCEEDED);
 
     private final ProductErrorDefinition definition;
 
