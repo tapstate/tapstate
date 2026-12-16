@@ -129,18 +129,20 @@ class NativeNodeLifecycleIT {
             assertThat(rule.getString("incarnation")).isNotBlank();
         });
 
-        // A sampling tick may persist a clear evaluation for this binding before or after the first observation.
+        // The independent sampler may record a healthy reading or a threshold breach that has not opened an episode.
         var cacheStateId = new Document("authorityId", scope.authorityId()).append("clusterId", scope.clusterId())
                 .append("resourceKind", "cluster-storage").append("resourceId", "cache")
                 .append("resourceIncarnation", cache.cacheIncarnation() + ":" + cache.bindingVersion())
                 .append("typeId", CacheRtt.TYPE).append("qualifier", rules.getFirst().getString("incarnation"));
-        var clearCacheState = new Document("_id", cacheStateId).append("status", AlertSnapshot.Status.CLEAR.name())
-                .append("episodeSequence", 0L).append("episodeNumber", null)
-                .append("pendingSince", null).append("recoverySince", null);
         assertThat(SystemCollections.ALERT_INSTANCES.on(db).find()
-                .projection(include("_id", "status", "episodeSequence", "episodeNumber", "pendingSince", "recoverySince"))
-                .limit(2)).as("only a clear CACHE RTT evaluation may be stored %s", phase)
-                .hasSizeLessThanOrEqualTo(1).allSatisfy(state -> assertThat(state).isEqualTo(clearCacheState));
+                .projection(include("_id", "status", "episodeSequence", "episodeNumber"))
+                .limit(2)).as("only an episode-free CACHE RTT evaluation may be stored %s", phase)
+                .hasSizeLessThanOrEqualTo(1).allSatisfy(state -> {
+                    assertThat(state).containsEntry("_id", cacheStateId)
+                            .containsEntry("episodeSequence", 0L).containsEntry("episodeNumber", null);
+                    assertThat(state.getString("status"))
+                            .isIn(AlertSnapshot.Status.CLEAR.name(), AlertSnapshot.Status.PENDING.name());
+                });
         assertThat(SystemCollections.ALERT_EPISODES.on(db).find())
                 .as("alert episodes %s", phase).isEmpty();
     }
