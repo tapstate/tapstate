@@ -148,13 +148,21 @@ def replay(workflow, directory):
     published = directory / "published"
     if not published.exists():
         require(comment.read_text() == previous, "comment changed without a captured publication")
-        print(f"Prior comment still names {PREVIOUS_HEAD}.")
-        return 0
+        print(f"FAIL: No diagnostic edit was captured. Prior comment still names {PREVIOUS_HEAD}.")
+        return 1
     body = comment.read_text()
     print(f"Captured {published.read_text()} of PR #1040 comment:\n{body}", end="")
     if PASSED in body and f"`{HEAD}`" in body:
         print("FAIL: The comment attributed a passing quality gate to the head whose CE task failed.")
         return 1
+    attempt_url = (
+        f"https://github.com/{env['GITHUB_REPOSITORY']}/actions/runs/"
+        f"{env['GITHUB_RUN_ID']}/attempts/{env['GITHUB_RUN_ATTEMPT']}"
+    )
+    for expected in ("SonarQube analysis processing failed.", f"PR head `{HEAD}`", f"]({attempt_url})"):
+        if expected not in body:
+            print(f"FAIL: The captured comment is missing {expected!r}.")
+            return 1
     return 0
 
 
