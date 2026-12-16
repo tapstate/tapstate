@@ -85,6 +85,7 @@
     "io.tapstate.e2e.MongoTargetPreparationPoliciesIT": 1.204,
     "io.tapstate.e2e.MongoUnwindIdentityIT": 16.873,
     "io.tapstate.e2e.MySqlUnwindIdentityIT": 1.446,
+    "io.tapstate.e2e.MysqlGtidRecoveryIT": 223.341,
     "io.tapstate.e2e.MysqlReadReconnectIT": 96.136,
     "io.tapstate.e2e.NestColdRootWakesCorrectlyIT": 93.012,
     "io.tapstate.e2e.NestConvergesWhenChildArrivesBeforeParentIT": 134.077,
