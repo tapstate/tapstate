@@ -113,6 +113,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     /** How many records of deleted elements one document here may keep once what may go has gone. */
     private final long tombstoneLimit;
+    // Independent of the ordinary deletion budget. A record holds only one leaf address and its orders.
+    static final int LEAF_DEPARTURE_LIMIT = 20_000;
 
     /** How many changes one entry of the parking area carries. Read once, where everything else is chosen. */
     private final long migrationBatch;
@@ -146,7 +148,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     private static final int MAX_SNAPSHOT_LOOKAHEAD = 4_096;
 
     /**
-     * Keys keeping the record of a deletion, which is where the sweep that drops them has to look. Kept for
+     * Keys keeping a deletion or leaf departure, which is where the sweep that drops them has to look. Kept for
      * the same reason as {@link #holding}: the store cannot be asked which of its keys hold anything.
      *
      * <p>A restart starts it empty, and unlike {@link #holding} the keys do not all come back on their own —
@@ -209,6 +211,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      * document gaining it takes it, and the sweeps here walk the keys of documents.
      */
     private final NestStore<ParkedSubtree> parking;
+
+    /** A future root move can bring live rows whose original orders precede the leaf floors. */
+    private final boolean receivesRootHandovers;
 
     /**
      * Where what killed this vertex is written down before Jet is told, so a nest's own code reaches the
@@ -408,6 +413,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         this.deadLetter = Objects.requireNonNull(deadLetter, "deadLetter");
         this.settleMissingReferencesOnComplete = settleMissingReferencesOnComplete;
         this.vertex = Objects.requireNonNull(vertex, "vertex");
+        this.receivesRootHandovers = parking != null && vertex.inbound().stream()
+                .anyMatch(edge -> edge.pathId().isEmpty() && edge.tracksKeyChanges());
         this.slots = List.copyOf(slots);
         this.hasReferenceSlots = containsReferenceSlot(this.slots);
         this.rollupBoundary = rollupBoundaryOf(this.slots);
@@ -584,6 +591,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 candidates.remove();
             } else if (assembly.rootPresent()) {
                 candidates.remove();
+            } else if (receivesRootHandovers && assembly.leafDepartureCount() > 0) {
+                // The address must retain its departures, even while it has no root.
+                candidates.remove();
             } else if (forgettable(assembly, candidate.getValue())) {
                 store.remove(candidate.getKey());
                 candidates.remove();
@@ -613,18 +623,37 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         // A sweep uses one durable position per stream. Retained keys rotate so later candidates get a turn.
         Map<String, Optional<SourceOrder>> sampled = new LinkedHashMap<>();
         ReplayFloor sweepFloor = stream -> sampled.computeIfAbsent(stream, floor::of);
+        ReplayFloor leafFloor = leafDepartureFloor(sweepFloor);
         int candidates = Math.min(keeping.size(), TOMBSTONE_SWEEP_ROOTS);
         for (int i = 0; i < candidates; i++) {
             Object key = keeping.getFirst();
             RootAssembly assembly = store.load(key);
-            if (assembly != null && assembly.forgetDeletionsBelow(sweepFloor) > 0) {
+            keeping.removeFirst();
+            if (assembly == null) continue;
+            boolean forgotLeaves = hasSweepableLeafDepartures(assembly) && !isOwedAHandOver(key)
+                    && assembly.forgetLeafDeparturesBelow(leafFloor);
+            if (forgotLeaves && assembly.leafDepartureCount() == 0 && assembly.neverHeldARootOrAnyChildren()) {
+                store.remove(key);
+                continue;
+            }
+            if (assembly.forgetDeletionsBelow(sweepFloor) > 0 || forgotLeaves) {
                 store.save(key, assembly);
             }
-            keeping.removeFirst();
-            if (assembly != null && assembly.tombstones() > 0) {
+            if (assembly.tombstones() > 0 || hasSweepableLeafDepartures(assembly)) {
                 keeping.addLast(key);
             }
         }
+    }
+
+    private boolean hasSweepableLeafDepartures(RootAssembly assembly) {
+        return !receivesRootHandovers && assembly.leafDepartureCount() > 0;
+    }
+
+    private ReplayFloor leafDepartureFloor(ReplayFloor durable) {
+        // A durable floor rules out restart replay. The combined input bound also rules out an
+        // older arrival still queued on the other edge of this execution.
+        return chain -> bounds == null ? Optional.empty() : bounds.lastOfferedOn(chain).flatMap(input ->
+                durable.of(chain).map(replay -> input.compareTo(replay) < 0 ? input : replay));
     }
 
     /**
@@ -636,7 +665,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      * whereas dropping it late costs one entry until the next sweep.
      */
     private boolean forgettable(RootAssembly assembly, Map<String, ChainPosition> covered) {
-        if (!assembly.lowestHeldByChain().isEmpty()) {
+        if (assembly.leafDepartureCount() > 0 || !assembly.lowestHeldByChain().isEmpty()) {
             return false;
         }
         for (Map.Entry<String, ChainPosition> position : covered.entrySet()) {
@@ -1576,24 +1605,16 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         Touched document = touched(key, touched);
         document.ts = event.ts();
         document.inputBytes = Math.max(0, document.inputBytes) + PayloadBytes.of(event);
-        settle(key, document, edge.carriesDepartures()
-                ? new NestElement(ref, null, order, event.positions(), from, true)
-                : new NestElement(ref, NestKeys.isDeletion(event) ? null : row, order,
-                        event.positions(), from, false));
-        // A leaf hanging straight off the root belongs to whichever document its join key names, so a row
-        // re-pointed at another root has to be taken out of the one it was in. Both are held here, so the
-        // pair needs no routing: this vertex is where the two keys would have met anyway.
-        //
-        // The arriving half claims no hand-over, whatever the join key did. Everything that reaches this
-        // vertex as a row of its own is a leaf of the tree - anything with children below it arrives having
-        // cascaded, already routed, and is settled above - and a leaf has no subtree for the half it left
-        // behind to park. The half that stays behind agrees: it parks only what the document actually holds
-        // beneath the element, which for a leaf is nothing.
-        //
-        // Claiming one anyway is the exact failure the flag exists to prevent, arrived at from the other
-        // side: the document is owed something nobody will ever send, so it is stored and never emitted,
-        // the element is in neither document downstream, and the change that started the move goes on
-        // holding the frontier down - with the run reporting RUNNING and no error.
+        if (edge.carriesDepartures()) {
+            document.assembly.departTrackedLeaf(new NestElement(ref, null, order, event.positions(), from, true));
+        } else {
+            // The old slot belongs to the old root on a cross-root move. A same-root rekey can move it here.
+            var arrival = new NestElement(ref, NestKeys.isDeletion(event) ? null : row, order,
+                    event.positions(), departed ? null : from);
+            if (edge.tracksKeyChanges()) document.assembly.takeTrackedLeaf(arrival);
+            else document.assembly.take(arrival);
+        }
+        refuseTooManyLeafDepartures(key, document.assembly, touched);
     }
 
     /**
@@ -1818,12 +1839,13 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             }
             if (!assembly.rootSentAt(move.order())) assembly.outputHistory(transfer.history());
         }
-        waiting.changes().forEach(assembly::take);
+        // A parked row keeps its original order. A newer departure at the receiving root still wins.
+        waiting.changes().forEach(assembly::takeTrackedLeaf);
         for (int piece = 1; piece <= waiting.batches(); piece++) {
             ParkedSubtree more = parking.load(at.piece(piece));
             if (move != null && more == null) throw RootMoveAcks.unconfirmed(vertex);
             if (more != null) {
-                more.changes().forEach(assembly::take);
+                more.changes().forEach(assembly::takeTrackedLeaf);
             }
         }
     }
@@ -2144,8 +2166,24 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         // Report the violating reading before refusing it, as on the individual write path.
         store.holding(pending);
         NestLimits.refuse(vertex, key, pending, pendingLimit);
-        if (refuseToKeepMoreDeletionsThanAllowed(key, document.assembly) > 0) keeping.add(key);
+        if (refuseToKeepMoreDeletionsThanAllowed(key, document.assembly) > 0
+                || hasSweepableLeafDepartures(document.assembly)) keeping.add(key);
         else keeping.remove(key);
+    }
+
+    private void refuseTooManyLeafDepartures(Object key, RootAssembly assembly, Map<Object, Touched> touched) {
+        if (assembly.leafDepartureCount() <= LEAF_DEPARTURE_LIMIT) return;
+        if (!receivesRootHandovers) {
+            Map<String, Optional<SourceOrder>> sampled = new LinkedHashMap<>();
+            assembly.forgetLeafDeparturesBelow(leafDepartureFloor(chain -> sampled.computeIfAbsent(chain, floor::of)));
+        }
+        if (assembly.leafDepartureCount() > LEAF_DEPARTURE_LIMIT) {
+            // The drain still settles its other roots on failure. Leave this root at its durable version.
+            touched.remove(key);
+            throw new TapstateException(NestError.LEAF_DEPARTURE_LIMIT_EXCEEDED,
+                    Map.of("namespace", vertex.mapName(), "key", String.valueOf(key),
+                            "departures", assembly.leafDepartureCount(), "limit", LEAF_DEPARTURE_LIMIT), null);
+        }
     }
 
     /** Bounded replacement writes for independent roots ready to be saved together. */
