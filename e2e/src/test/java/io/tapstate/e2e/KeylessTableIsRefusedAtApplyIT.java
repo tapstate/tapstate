@@ -107,6 +107,99 @@ class KeylessTableIsRefusedAtApplyIT {
         }
     }
 
+    @Test
+    @DisplayName("a nest with a keyed root and a keyless embedded child is accepted on upsert")
+    void aNestWithAKeyedRootAndKeylessEmbeddedChildIsAcceptedOnUpsert() throws Exception {
+        try (var sql = DriverManager.getConnection(mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
+                var ddl = sql.createStatement();
+                var storage = PreparedNativeStore.create();
+                var server = Tiers.IN_PROCESS.launch(storage)) {
+            ddl.execute("CREATE TABLE IF NOT EXISTS nest_cases (seq BIGINT PRIMARY KEY, label VARCHAR(64))");
+            ControlPlane control = NumericSource.connected(server, storage);
+            Map<String, Object> config = NumericSource.config(mysql);
+            String target = SharedMongo.replicaSetUrl("keyless_child_nest_target");
+
+            control.discoverSchema(SOURCE_ID, "mysql", config);
+
+            Map<String, String> validNest = new LinkedHashMap<>();
+            validNest.put("src_keyless.tap.yml", """
+                    version: tapstate/v1
+                    kind: source
+                    id: %s
+                    connector: mysql
+                    config: { host: %s, port: %s, database: %s, username: %s, password: %s }
+                    mode: cdc
+                    tables: [ nest_cases, %s ]
+                    """.formatted(SOURCE_ID, config.get("host"), config.get("port"), config.get("database"),
+                    config.get("username"), config.get("password"), KEYLESS));
+            validNest.put("tgt_keyless.tap.yml", """
+                    version: tapstate/v1
+                    kind: source
+                    id: %s
+                    connector: mongodb
+                    config: { uri: "%s" }
+                    """.formatted(TARGET_ID, target));
+            validNest.put("pipeline.tap.yml", """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: nested_upsert_pipeline
+                    source: %s
+                    transforms:
+                      - id: case_nest
+                        type: nest
+                        from:
+                          root: %s.nest_cases
+                          child: %s.%s
+                        root:
+                          from: root
+                          embed:
+                            - from: child
+                              on: { seq: seq }
+                              as: object
+                              path: event_detail
+                    serve:
+                      from: case_nest
+                      sync:
+                        - id: out
+                          source: %s
+                          write_mode: upsert
+                    """.formatted(SOURCE_ID, SOURCE_ID, SOURCE_ID, KEYLESS, TARGET_ID));
+
+            assertThatCode(() -> control.apply(validNest)).doesNotThrowAnyException();
+
+            Map<String, String> keylessRootNest = new LinkedHashMap<>(validNest);
+            keylessRootNest.put("pipeline.tap.yml", """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: keyless_root_nest_pipeline
+                    source: %s
+                    transforms:
+                      - id: broken_nest
+                        type: nest
+                        from:
+                          root: %s.%s
+                          child: %s.nest_cases
+                        root:
+                          from: root
+                          embed:
+                            - from: child
+                              on: { seq: seq }
+                              as: object
+                              path: case_detail
+                    serve:
+                      from: broken_nest
+                      sync:
+                        - id: out
+                          source: %s
+                          write_mode: upsert
+                    """.formatted(SOURCE_ID, SOURCE_ID, KEYLESS, SOURCE_ID, TARGET_ID));
+
+            ControlPlane.Refusal refusal = control.applyExpectingRefusal(keylessRootNest);
+            assertThat(refusal.code()).isEqualTo(UPSERT_NEEDS_KEY);
+            assertThat(refusal.params()).containsEntry("table", KEYLESS);
+        }
+    }
+
     /**
      * Pinned as it behaves, not as it ought to: a unique index over a non-null column could carry an
      * upsert, and is refused anyway, because the connector counts only a primary-key constraint as a

@@ -316,6 +316,8 @@ final class MongoCachePipelineRebuilds implements PipelineCacheRebuilds {
         MongoOperatorInventory.insertInitial(session, database, target, original.preparationId());
         MongoPipelineSourcePreparations.insertInitial(session, database, target, request.inputs());
         MongoSnapshotStateStore.insertInitial(session, database, target);
+        MongoCachePipelineObservationStore.carryLastIncrementalEventOnRebuild(
+                session, database, old, target, epoch, nextClaim, ctx.touchTime());
         active(original);
         return receipt;
     }

@@ -178,7 +178,8 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             String capture=switch(mode){
                 case SHARED_SRS -> SourceCaptureIdentity.sharedCapture(chain);
                 case SNAPSHOT_ONLY -> SourceCaptureIdentity.snapshotCapture(chain,tables);
-                case DIRECT -> SourceCaptureIdentity.directCapture(direct,pipeline.id(),reference.binding(),pipeline.settings()==null?null:pipeline.settings().startFrom(),tables);
+                case DIRECT -> SourceCaptureIdentity.directCapture(direct,pipeline.id(),reference.binding(),
+                        io.tapstate.core.model.StartFromResolution.resolveExplicit(pipeline,reference),tables);
             };
             var preparation=new CapturePreparation(scope,mode,chain,capture,SourceCaptureIdentity.physical(source.connector(),settings),operation);
             var table=SystemCollections.CAPTURE_PREPARATIONS.on(database);var existing=table.find(session,new Document("_id",MongoCapturePreparationFacts.id(scope,capture))).first();

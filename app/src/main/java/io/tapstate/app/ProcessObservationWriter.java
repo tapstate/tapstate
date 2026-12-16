@@ -630,6 +630,9 @@ final class ProcessObservationWriter implements AutoCloseable {
                 }
                 @Override public void afterSave(Runnable action) { committed.add(action); }
                 @Override public Optional<Observation> read(String pipeline) { return destination.read(pipeline); }
+                @Override public Optional<io.tapstate.core.lifecycle.LastIncrementalEvent> latestIncrementalEvent(String pipeline) {
+                    return destination.latestIncrementalEvent(pipeline);
+                }
                 @Override public Optional<Observation> beforeCompletion(String pipeline, long checkpointEpoch) {
                     return destination.beforeCompletion(pipeline, checkpointEpoch);
                 }
@@ -648,6 +651,10 @@ final class ProcessObservationWriter implements AutoCloseable {
         if (value.initialLoad() != null) {
             bytes += 160 + stringBytes(value.initialLoad().runKey()) + stringBytes(value.initialLoad().readMode());
             for (var key : value.initialLoad().tables().keySet()) bytes += 160 + stringBytes(key);
+        }
+        if (value.lastIncrementalEvent() != null) {
+            bytes += 96;
+            for (var key : value.lastIncrementalEvent().bySource().keySet()) bytes += 96 + stringBytes(key);
         }
         for (var fact : value.facts()) {
             bytes += 128 + stringBytes(fact.name()) + stringBytes(fact.unit());

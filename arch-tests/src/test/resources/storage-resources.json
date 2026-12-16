@@ -2389,14 +2389,14 @@
     {
       "id": "mongo.store.pipeline_drafts",
       "resourceVersion": 1,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "LEGACY",
       "database": "STORE",
       "physicalNames": [
         "pipeline_drafts"
       ],
-      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape. The model worker subscribes to committed draft changes before reading bounded revision-only pages for restart recovery. Target configs may store an ordered matchFields list and matchFieldsByTable overrides keyed by final target table. Omitting both preserves inferred matching for existing drafts. A Wizard may store the optional snapshot_only read mode. Drafts that omit it preserve the default Pipeline read mode.",
+      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape. The model worker subscribes to committed draft changes before reading bounded revision-only pages for restart recovery. Target configs may store an ordered matchFields list and matchFieldsByTable overrides keyed by final target table. Omitting both preserves inferred matching for existing drafts. Both DAG and Wizard drafts may store an optional top-level settings object (readMode, startFrom, sourceStartFrom keyed by source binding); legacy wizard.readMode is lifted on read and drafts omitting settings retain their existing shape and default Pipeline read mode.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoPipelineDraftStore"
       ],
@@ -3204,14 +3204,14 @@
     {
       "id": "mongo.config.pipeline_drafts",
       "resourceVersion": 1,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "pipeline_drafts"
       ],
-      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape. The model worker subscribes to committed draft changes before reading bounded revision-only pages for restart recovery. Target configs may store an ordered matchFields list and matchFieldsByTable overrides keyed by final target table. Omitting both preserves inferred matching for existing drafts. A Wizard may store the optional snapshot_only read mode. Drafts that omit it preserve the default Pipeline read mode.",
+      "responsibility": "Unpublished authored Pipeline drafts and publication revisions. Wizard Map transforms may carry an optional softDelete column beside their field rules. Wizard Nest relations may carry ordered alternative groups of child-to-parent field pairs. Drafts without these options retain their existing shape. The model worker subscribes to committed draft changes before reading bounded revision-only pages for restart recovery. Target configs may store an ordered matchFields list and matchFieldsByTable overrides keyed by final target table. Omitting both preserves inferred matching for existing drafts. Both DAG and Wizard drafts may store an optional settings object (readMode, startFrom, sourceStartFrom keyed by source binding) inside the encrypted draft body while keeping the summary payload unchanged; legacy wizard.readMode is lifted on read and drafts omitting settings retain their existing shape and default Pipeline read mode.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoConfigurationDraftStore"
       ],
@@ -3910,14 +3910,14 @@
     {
       "id": "mongo.cache.pipeline_observation",
       "resourceVersion": 4,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "pipeline_observation"
       ],
-      "responsibility": "Latest scoped Pipeline observation, optional current-run initial-load projection and an optional already-redacted bounded failure diagnostic captured from the actual runtime exception. Existing failure code and named parameters remain authoritative for the original outcome; missing historical cause facts stay unknown. An optional private producer-window proof travels with the latest resumed result. The existing full key identifies its physical scope, epoch and claim; the private fields do not grant execution authority.",
+      "responsibility": "Latest scoped Pipeline observation, optional current-run initial-load projection, optional target-confirmed lastIncrementalEvent watermarks (pipeline minimum at and per-source-binding bySource) carried across stopped/paused/failed/clear-state transitions until pipeline deletion, and an optional already-redacted bounded failure diagnostic captured from the actual runtime exception. Existing failure code and named parameters remain authoritative for the original outcome; missing historical cause facts stay unknown. An optional private producer-window proof travels with the latest resumed result. The existing full key identifies its physical scope, epoch and claim; the private fields do not grant execution authority.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCachePipelineObservationStore"
       ],
@@ -3926,7 +3926,7 @@
       ],
       "recovery": "cache-observation-resume-window-v4",
       "consistency": "cache-observation-resume-window-v4",
-      "growth": "Keep one latest document per original composite run key, with prior run keys reaped by the existing cadence and bounded cleanup; no new history, collection or cleanup task. Each optional failure.diagnostic adds at most 256 KiB complete encoded BSON including UTF-8, keys, arrays and envelope overhead, 64 exception nodes, depth 32, 32 parameters or positional arguments per node, 4096 characters per text value, 32 stack frames per node and 128 logical references total. Existing metric and initial-load budgets remain unchanged; total incremental cost is bounded per retained observation, not per processed row. The complete resumeWindow BSON wrapper is limited to 256 bytes, including keys and envelope overhead. Store only fixed-width version, revision and Job identifiers and at most three fixed producer slots. An encoding that exceeds the bound reports DOCUMENT_TOO_LARGE and withholds the affected continuation result without stopping the Job. No per-series identifiers, raw metric copies, public API fields or additional indexes are introduced.",
+      "growth": "Keep one latest document per original composite run key, with prior run keys reaped by the existing cadence and bounded cleanup; no new history, collection or cleanup task. Each optional failure.diagnostic adds at most 256 KiB complete encoded BSON including UTF-8, keys, arrays and envelope overhead, 64 exception nodes, depth 32, 32 parameters or positional arguments per node, 4096 characters per text value, 32 stack frames per node and 128 logical references total. Each optional lastIncrementalEvent sub-document is bounded to at most 16 KiB encoded BSON and holds one timestamp per pipeline source binding plus the pipeline minimum, adding no extra collection, index or status-read commands. Existing metric and initial-load budgets remain unchanged; total incremental cost is bounded per retained observation, not per processed row. The complete resumeWindow BSON wrapper is limited to 256 bytes, including keys and envelope overhead. Store only fixed-width version, revision and Job identifiers and at most three fixed producer slots. An encoding that exceeds the bound reports DOCUMENT_TOO_LARGE and withholds the affected continuation result without stopping the Job. No per-series identifiers, raw metric copies, public API fields or additional indexes are introduced.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/ResumeSubmissionRecoveryIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCachePipelineStoresIT.java",

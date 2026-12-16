@@ -51,6 +51,13 @@ interface DeliveryGauge {
     void reached(Map<String, Long> newestEventTimeByTable);
 
     /**
+     * For each source binding, the newest settled incremental event time (epoch milliseconds).
+     * Bindings with no settled incremental event are absent.
+     */
+    default void incrementalReached(Map<String, Long> lastIncrementalEventBySource) {
+    }
+
+    /**
      * Takes the reading of how long settled rows took, per table: from the moment the source stamped a
      * row to the moment its write was confirmed, bucketed over the registered bounds, accumulated since
      * the run began. Taken at the same moment as the counts and off the same rows, so a row is in this
