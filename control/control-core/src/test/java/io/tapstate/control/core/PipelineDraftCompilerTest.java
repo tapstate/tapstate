@@ -307,12 +307,14 @@ class PipelineDraftCompilerTest {
 
         PipelineResource compiled = compiler.compile(configured);
 
+        String expectedOrders = expectedAlias("crm_orders", "orders");
+        String expectedPolicy = expectedAlias("crm_policies", "policy");
         assertThat(compiled.sourceIds()).containsExactly("crm", "crm", "crm");
-        assertThat(compiled.sourceBindings()).containsExactly("crm_orders", "crm_policies", "crm");
+        assertThat(compiled.sourceBindings()).containsExactly(expectedOrders, expectedPolicy, "crm");
         var root = compiled.sources().get(0);
         var policy = compiled.sources().get(1);
-        assertThat(root.alias()).isEqualTo("crm_orders");
-        assertThat(policy.alias()).isEqualTo("crm_policies");
+        assertThat(root.alias()).isEqualTo(expectedOrders);
+        assertThat(policy.alias()).isEqualTo(expectedPolicy);
         assertThat(compiled.sources().get(2).alias()).isNull();
         assertThat(root.nodeConfig()).containsExactlyEntriesOf(Map.of("preImage", true));
         assertThat(policy.nodeConfig()).containsExactlyEntriesOf(Map.of("preImage", false));
@@ -815,8 +817,8 @@ class PipelineDraftCompilerTest {
         var pipeline = compiler.compile(dagDraft(graph));
         var orders = pipeline.sources().get(0);
         var items = pipeline.sources().get(1);
-        assertThat(orders.binding()).isEqualTo("crm_orders");
-        assertThat(items.binding()).isEqualTo("crm_items");
+        assertThat(orders.binding()).isEqualTo(expectedAlias("crm_orders", "input-orders"));
+        assertThat(items.binding()).isEqualTo(expectedAlias("crm_items", "input-items"));
         assertThat(orders.nodeConfig()).containsEntry("preImage", true);
         assertThat(items.nodeConfig()).containsEntry("preImage", false);
         assertThat(((FromClause.Flow) pipeline.transforms().getFirst().from()).refs())
@@ -1924,10 +1926,12 @@ class PipelineDraftCompilerTest {
 
         PipelineResource compiled = compiler.compile(draft);
 
-        assertThat(compiled.sourceBindings()).containsExactly("hpi_cpi_case", "hpi_discharge_information");
+        String expectedRoot = expectedAlias("hpi_cpi_case", "root");
+        String expectedDischarge = expectedAlias("hpi_discharge_information", "rel-discharge");
+        assertThat(compiled.sourceBindings()).containsExactly(expectedRoot, expectedDischarge);
         String yaml = new CanonicalWriter().write(compiled);
         PipelineResource reparsed = (PipelineResource) new DslParser().parse(yaml);
-        assertThat(reparsed.sourceBindings()).containsExactly("hpi_cpi_case", "hpi_discharge_information");
+        assertThat(reparsed.sourceBindings()).containsExactly(expectedRoot, expectedDischarge);
         var hpiSource = new DslParser().parse("""
                 version: tapstate/v1
                 kind: source
@@ -1959,7 +1963,10 @@ class PipelineDraftCompilerTest {
                 new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("parent_id", "id")),
                         PipelineDraft.Shape.ARRAY, "second_copy", List.of("id")),
                 List.of());
-        var shadowStep = new PipelineDraft.Transform("hpi_cpi_case_2", "filter", Map.of("expr", "id > 0"));
+        String r0Base = expectedAlias("hpi_cpi_case", "r0");
+        String r1Base = expectedAlias("hpi_cpi_case", "r1");
+        String r2Base = expectedAlias("hpi_cpi_case", "r2");
+        var shadowStep = new PipelineDraft.Transform(r1Base, "filter", Map.of("expr", "id > 0"));
         var wizard = new PipelineDraft.Wizard(root, List.of(dup1, dup2), List.of(shadowStep),
                 template.wizard().output(),
                 Map.of("r0", Map.of("preImage", true), "r1", Map.of("preImage", false), "r2", Map.of("batch", 10)));
@@ -1967,26 +1974,27 @@ class PipelineDraftCompilerTest {
                 null, wizard, null, null, null, template.createdAt(), template.updatedAt(), template.updatedBy());
 
         PipelineResource compiled = compiler.compile(draft);
-        assertThat(compiled.sourceBindings()).containsExactly("hpi_cpi_case", "hpi_cpi_case_3", "hpi_cpi_case_4");
+        assertThat(compiled.sourceBindings()).containsExactly(r0Base, r1Base + "_2", r2Base);
 
         // Relation model compilation must agree with full Wizard compilation for every input.
         assertThat(compiler.compileWizardRelationModel(draft, "r0").pipeline().sourceBindings())
-                .containsExactly("hpi_cpi_case");
+                .containsExactly(r0Base);
         assertThat(compiler.compileWizardRelationModel(draft, "r1").pipeline().sourceBindings())
-                .containsExactly("hpi_cpi_case_3");
+                .containsExactly(r1Base + "_2");
         assertThat(compiler.compileWizardRelationModel(draft, "r2").pipeline().sourceBindings())
-                .containsExactly("hpi_cpi_case_4");
+                .containsExactly(r2Base);
 
         // Graph mode avoids physical Source IDs, existing explicit aliases, and transform/view step IDs.
+        String s1Base = expectedAlias("crm_orders", "s1");
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("s1", "source", "crm", "orders", Map.of(), Map.of()),
-                new PipelineDraft.Node("s2", "source", "crm", "orders", Map.of(), Map.of("sourceAlias", "crm_orders_2")),
-                new PipelineDraft.Node("s3", "source", "crm_orders", "audit", Map.of(), Map.of()),
+                new PipelineDraft.Node("s2", "source", "crm", "orders", Map.of(), Map.of("sourceAlias", s1Base + "_2")),
+                new PipelineDraft.Node("s3", "source", s1Base, "audit", Map.of(), Map.of()),
                 new PipelineDraft.Node("f1", "filter", null, null,
-                        Map.of("expr", "id > 0"), Map.of("stepId", "crm_orders_3")),
+                        Map.of("expr", "id > 0"), Map.of("stepId", s1Base + "_3")),
                 new PipelineDraft.Node("u1", "union", null, null, Map.of(), Map.of()),
                 new PipelineDraft.Node("v1", "view", null, null, Map.of("primaryKey", "id"),
-                        Map.of("viewId", "crm_orders_4"))),
+                        Map.of("viewId", s1Base + "_4"))),
                 List.of(
                         new PipelineDraft.Edge("e1", "s1", "f1"),
                         new PipelineDraft.Edge("e2", "f1", "u1"),
@@ -1997,7 +2005,7 @@ class PipelineDraftCompilerTest {
                 Map.of("s1", Map.of("preImage", true), "s2", Map.of("preImage", false)));
 
         PipelineResource graphCompiled = compiler.compile(dagDraft(graph));
-        assertThat(graphCompiled.sourceBindings()).containsExactly("crm_orders_5", "crm_orders_2", "crm_orders");
+        assertThat(graphCompiled.sourceBindings()).containsExactly(s1Base + "_5", s1Base + "_2", s1Base);
     }
 
     @Test
@@ -2047,23 +2055,36 @@ class PipelineDraftCompilerTest {
 
         PipelineResource compiled = compiler.compile(dagDraft(graph));
 
-        String expectedBangHash = io.tapstate.core.model.canonical.CanonicalHash.ofText("!!!").substring(0, 8);
         assertThat(compiled.sources().get(0).alias()).isEqualTo(legacyHashedAlias);
-        assertThat(compiled.sources().get(1).alias()).isEqualTo("input_123_db_public_order_items");
-        assertThat(compiled.sources().get(2).alias()).isEqualTo("input_123_db_multi_table");
-        assertThat(compiled.sources().get(3).alias()).isEqualTo("input_123_db_shipments");
-        assertThat(compiled.sources().get(4).alias()).isEqualTo("input_123_db_invoices");
-        assertThat(compiled.sources().get(5).alias()).isEqualTo("input_events");
-        assertThat(compiled.sources().get(6).alias()).isEqualTo("input_non_ascii_src_2");
-        assertThat(compiled.sources().get(7).alias()).isEqualTo("input_" + expectedBangHash);
+        assertThat(compiled.sources().get(1).alias()).isEqualTo(expectedAlias("input_123_db_public_order_items", "dotted"));
+        assertThat(compiled.sources().get(2).alias()).isEqualTo(expectedAlias("input_123_db", "multi-table"));
+        assertThat(compiled.sources().get(3).alias()).isEqualTo(expectedAlias("input_123_db_shipments", "single-list"));
+        assertThat(compiled.sources().get(4).alias()).isEqualTo(expectedAlias("input_123_db_invoices", "single-map"));
+        assertThat(compiled.sources().get(5).alias()).isEqualTo(expectedAlias("input_events", "non-ascii-src"));
+        assertThat(compiled.sources().get(6).alias()).isEqualTo(expectedAlias("input", "non-ascii-src-2"));
+        assertThat(compiled.sources().get(7).alias()).isEqualTo(expectedAlias("input", "!!!"));
 
         String longFirst = compiled.sources().get(8).alias();
         String longSecond = compiled.sources().get(9).alias();
-        assertThat(longFirst).hasSizeLessThanOrEqualTo(63).contains("_table_").doesNotContain("__");
-        assertThat(longSecond).hasSizeLessThanOrEqualTo(63).endsWith("_2").doesNotContain("__").isNotEqualTo(longFirst);
+        assertThat(longFirst).hasSizeLessThanOrEqualTo(63).contains("_table_")
+                .endsWith("_" + shortHashOf("long-1")).doesNotContain("__");
+        assertThat(longSecond).hasSizeLessThanOrEqualTo(63).contains("_table_")
+                .endsWith("_" + shortHashOf("long-2")).doesNotContain("__").isNotEqualTo(longFirst);
         for (int i = 1; i < compiled.sources().size(); i++) {
             assertThat(compiled.sources().get(i).alias()).matches("^[a-z][a-z0-9_]*$");
         }
+
+        // Collision on an already-63-char alias keeps suffix within 63 chars with no double underscores.
+        var collidingLong = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("long-1", "source", longSource, longTable, Map.of(), Map.of()),
+                new PipelineDraft.Node("blocker", "source", longSource, "other", Map.of(),
+                        Map.of("sourceAlias", longFirst)),
+                new PipelineDraft.Node("u1", "union", null, null, Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("e1", "long-1", "u1"), new PipelineDraft.Edge("e2", "blocker", "u1")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("long-1", Map.of("batch", 7)));
+        String suffixedLong = compiler.compile(dagDraft(collidingLong)).sources().getFirst().alias();
+        assertThat(suffixedLong).hasSizeLessThanOrEqualTo(63).endsWith("_2").doesNotContain("__").isNotEqualTo(longFirst);
     }
 
     @Test
@@ -2102,7 +2123,7 @@ class PipelineDraftCompilerTest {
                 template.baseArtifactHash(), template.publishedDraftRevision(), template.publishedArtifactHash(),
                 template.createdAt(), template.updatedAt(), template.updatedBy());
         assertThat(compiler.compileWizardRelationModel(editingDraft, "orders").pipeline().sourceBindings())
-                .containsExactly("crm_orders");
+                .containsExactly(expectedAlias("crm_orders", "orders"));
     }
 
     @Test
@@ -2147,7 +2168,7 @@ class PipelineDraftCompilerTest {
                         Map.of("orders", Map.of("preImage", true), "claim", Map.of("preImage", false))),
                 "base-hash", 1L, "base-hash", template.createdAt(), template.updatedAt(), template.updatedBy());
         assertThat(compiler.compile(edited, existingWizard).sourceBindings())
-                .containsExactly(legacyOrders, "crm", "crm_claims");
+                .containsExactly(legacyOrders, "crm", expectedAlias("crm_claims", "claim"));
 
         // Changing a node's physical Source ID does not reuse another source's legacy alias.
         var movedRoot = new PipelineDraft.Root("orders", "erp", "orders", List.of("id"), List.of());
@@ -2159,7 +2180,7 @@ class PipelineDraftCompilerTest {
                         Map.of("orders", Map.of("preImage", true))),
                 "base-hash", 1L, "base-hash", template.createdAt(), template.updatedAt(), template.updatedBy());
         assertThat(compiler.compile(movedDraft, existingWizard).sourceBindings())
-                .containsExactly("erp_orders", "erp");
+                .containsExactly(expectedAlias("erp_orders", "orders"), "erp");
 
         // Pre-upgrade DAG drafts without metadata.sourceAlias retain their legacy alias even when referenced in from:.
         String legacyGraphNode = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText("n1");
@@ -2190,12 +2211,15 @@ class PipelineDraftCompilerTest {
 
     @Test
     void generatedAliasesAvoidTableNamesDottedTablePrefixesAndExplicitFromSelectors() {
-        // Dotted table selector: crm.orders must not claim crm_orders when another input selects crm_orders.orders.
+        String n1Base = expectedAlias("crm_orders", "n1");
+        String n2Base = expectedAlias("crm_items", "n2");
+
+        // Dotted table selector: crm.orders must not claim n1Base when another input selects n1Base.orders.
         var dottedGraph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of()),
-                new PipelineDraft.Node("n2", "source", "crm", "crm_orders.orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("n2", "source", "crm", n1Base + ".orders", Map.of(), Map.of()),
                 new PipelineDraft.Node("f1", "filter", null, null,
-                        Map.of("from", "crm_orders.orders", "expr", "id > 0"), Map.of())),
+                        Map.of("from", n1Base + ".orders", "expr", "id > 0"), Map.of())),
                 List.of(
                         new PipelineDraft.Edge("e1", "n1", "f1"),
                         new PipelineDraft.Edge("e2", "n2", "f1")),
@@ -2205,24 +2229,24 @@ class PipelineDraftCompilerTest {
         PipelineResource dottedCompiled = compiler.compile(dagDraft(dottedGraph));
         var first = dottedCompiled.sources().get(0);
         var second = dottedCompiled.sources().get(1);
-        assertThat(first.binding()).isEqualTo("crm_orders_2");
-        assertThat(second.binding()).isEqualTo("crm_crm_orders_orders");
+        assertThat(first.binding()).isEqualTo(n1Base + "_2");
+        assertThat(second.binding()).endsWith("_" + shortHashOf("n2"));
         assertThat(dottedCompiled.transforms().getFirst().from())
-                .isEqualTo(FromClause.list(FromRef.literal(second.binding() + ".crm_orders.orders")));
+                .isEqualTo(FromClause.list(FromRef.literal(second.binding() + "." + n1Base + ".orders")));
 
-        // Cross-source bare table selector: crm.orders must not hijack dw.crm_orders when a transform declares from: crm_orders.
+        // Cross-source bare table selector and non-matching explicit from prefixes still block colliding aliases.
         var bareGraph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of()),
                 new PipelineDraft.Node("n2", "source", "crm", "items", Map.of(), Map.of()),
-                new PipelineDraft.Node("n3", "source", "dw", "crm_orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("n3", "source", "dw", n1Base, Map.of(), Map.of()),
                 new PipelineDraft.Node("f1", "filter", null, null,
-                        Map.of("from", "crm_orders", "expr", "id > 0"), Map.of()),
+                        Map.of("from", n1Base, "expr", "id > 0"), Map.of()),
                 new PipelineDraft.Node("u1", "union", null, null,
-                        Map.of("from", List.of("crm_items.raw", "crm_orders")), Map.of()),
+                        Map.of("from", List.of(n2Base + ".raw", n1Base)), Map.of()),
                 new PipelineDraft.Node("n4", "source", "crm", null,
                         Map.of("tables", List.of("events", Map.of("table", "crm_logs.raw"))), Map.of()),
                 new PipelineDraft.Node("j1", "join", null, null,
-                        Map.of("from", Map.of("a", "crm_events.raw", "b", "crm_orders"),
+                        Map.of("from", Map.of("a", n2Base + ".other", "b", n1Base),
                                 "engine", "builtin", "sql", "SELECT a.id FROM a JOIN b ON a.id = b.id"), Map.of())),
                 List.of(
                         new PipelineDraft.Edge("e1", "n1", "f1"),
@@ -2233,14 +2257,16 @@ class PipelineDraftCompilerTest {
                 Map.of("n1", Map.of("preImage", true), "n2", Map.of("preImage", false)));
 
         PipelineResource bareCompiled = compiler.compile(dagDraft(bareGraph));
-        assertThat(bareCompiled.sourceBindings()).containsExactly("crm_orders_2", "crm_items_2", "dw", "crm");
+        assertThat(bareCompiled.sourceBindings()).containsExactly(n1Base + "_2", n2Base + "_2", "dw", "crm");
 
         // Wizard table names and dotted prefixes are also reserved; explicit sourceAlias in Graph stays preserved.
         var template = wizardDraft();
+        String r1Base = expectedAlias("crm_orders", "r1");
+        String r3Base = expectedAlias("crm_extra", "r3");
         var dottedRoot = new PipelineDraft.Root("r1", "crm", "orders", List.of("id"), List.of());
-        var dottedRel = new PipelineDraft.Related("r2", "r1", "crm", "crm_orders.orders",
+        var dottedRel = new PipelineDraft.Related("r2", "r1", "crm", r1Base + ".orders",
                 template.wizard().related().getFirst().relation(), List.of());
-        var unionTransform = new PipelineDraft.Transform("u1", "union", Map.of("from", List.of("ext.crm_extra.rows")));
+        var unionTransform = new PipelineDraft.Transform("u1", "union", Map.of("from", List.of("ext." + r3Base + ".rows")));
         var extraRel = new PipelineDraft.Related("r3", "r1", "crm", "extra",
                 template.wizard().related().getFirst().relation(), List.of());
         var wizardWithDotted = new PipelineDraft(template.pipelineId(), template.schemaVersion(), template.revision(),
@@ -2250,7 +2276,7 @@ class PipelineDraftCompilerTest {
                         Map.of("r1", Map.of("preImage", true), "r3", Map.of("preImage", false))),
                 null, null, null, template.createdAt(), template.updatedAt(), template.updatedBy());
         assertThat(compiler.compile(wizardWithDotted).sourceBindings())
-                .containsExactly("crm_orders_2", "crm", "crm_extra_2", "ext");
+                .containsExactly(r1Base + "_2", "crm", r3Base + "_2", "ext");
 
         var explicitGraph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of("sourceAlias", "crm_orders")),
@@ -2261,6 +2287,134 @@ class PipelineDraftCompilerTest {
                         new PipelineDraft.Edge("e2", "n2", "u1")),
                 new PipelineDraft.Viewport(0, 0, 1));
         assertThat(compiler.compile(dagDraft(explicitGraph)).sourceBindings()).containsExactly("crm_orders", "dw");
+    }
+
+    @Test
+    void nodeReorderingAndEarlyInsertionKeepSourceAliasesAndStartFromStable() {
+        String n1Alias = expectedAlias("crm_orders", "n1");
+        String n2Alias = expectedAlias("crm_orders", "n2");
+        String n0Alias = expectedAlias("crm_orders", "n0");
+
+        var node1 = new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of());
+        var node2 = new PipelineDraft.Node("n2", "source", "crm", "orders", Map.of(), Map.of());
+        var node0 = new PipelineDraft.Node("n0", "source", "crm", "orders", Map.of(), Map.of());
+        var union = new PipelineDraft.Node("u1", "union", null, null, Map.of(), Map.of());
+        var settings = new PipelineDraft.Settings(ReadMode.CDC_ONLY, "earliest",
+                Map.of(n1Alias, "latest", n2Alias, "2026-12-14T10:00:00Z"));
+        Map<String, Map<String, Object>> twoConfigs = Map.of(
+                "n1", Map.of("preImage", true), "n2", Map.of("preImage", false));
+
+        var original = new PipelineDraft("reordered", 1, 1, PipelineDraft.Mode.DAG, "reordered", "",
+                new PipelineDraft.Graph(List.of(node1, node2, union),
+                        List.of(new PipelineDraft.Edge("e1", "n1", "u1"), new PipelineDraft.Edge("e2", "n2", "u1")),
+                        new PipelineDraft.Viewport(0, 0, 1), twoConfigs),
+                null, null, null, null, java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", settings);
+        PipelineResource firstCompiled = compiler.compile(original);
+        assertThat(firstCompiled.sources()).extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple(n1Alias, "latest"),
+                        org.assertj.core.groups.Tuple.tuple(n2Alias, "2026-12-14T10:00:00Z"));
+
+        // Reordering [n2, n1] preserves exact node->alias and node->startFrom ownership.
+        var swapped = new PipelineDraft("reordered", 1, 2, PipelineDraft.Mode.DAG, "reordered", "",
+                new PipelineDraft.Graph(List.of(node2, node1, union),
+                        List.of(new PipelineDraft.Edge("e1", "n2", "u1"), new PipelineDraft.Edge("e2", "n1", "u1")),
+                        new PipelineDraft.Viewport(0, 0, 1), twoConfigs),
+                null, "h1", 1L, "h1", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", settings);
+        PipelineResource swappedCompiled = compiler.compile(swapped, firstCompiled);
+        assertThat(swappedCompiled.sources()).extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple(n2Alias, "2026-12-14T10:00:00Z"),
+                        org.assertj.core.groups.Tuple.tuple(n1Alias, "latest"));
+
+        // Inserting a third same-table node at index 0 leaves n1 and n2 aliases and startFrom untouched.
+        var inserted = new PipelineDraft("reordered", 1, 3, PipelineDraft.Mode.DAG, "reordered", "",
+                new PipelineDraft.Graph(List.of(node0, node2, node1, union),
+                        List.of(new PipelineDraft.Edge("e0", "n0", "u1"),
+                                new PipelineDraft.Edge("e1", "n2", "u1"),
+                                new PipelineDraft.Edge("e2", "n1", "u1")),
+                        new PipelineDraft.Viewport(0, 0, 1),
+                        Map.of("n0", Map.of("batch", 10), "n1", Map.of("preImage", true), "n2", Map.of("preImage", false))),
+                null, "h1", 1L, "h1", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", settings);
+        assertThat(compiler.compile(inserted, firstCompiled).sources())
+                .extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple(n0Alias, null),
+                        org.assertj.core.groups.Tuple.tuple(n2Alias, "2026-12-14T10:00:00Z"),
+                        org.assertj.core.groups.Tuple.tuple(n1Alias, "latest"));
+
+        // A previously published suffixed readable alias stays sticky across recompiles until nodeConfig is cleared.
+        var storedSuffixed = new PipelineResource("reordered", null, List.of(
+                SourceRef.of("crm", true, Map.of("preImage", true), n1Alias + "_2"),
+                SourceRef.of("crm", false, Map.of("preImage", false), n2Alias)),
+                List.of(), null, null, null, Map.of());
+        assertThat(compiler.compile(swapped, storedSuffixed).sourceBindings())
+                .containsExactly(n2Alias, n1Alias + "_2");
+        var clearedN1 = new PipelineDraft("reordered", 1, 4, PipelineDraft.Mode.DAG, "reordered", "",
+                new PipelineDraft.Graph(List.of(node2, node1, union),
+                        List.of(new PipelineDraft.Edge("e1", "n2", "u1"), new PipelineDraft.Edge("e2", "n1", "u1")),
+                        new PipelineDraft.Viewport(0, 0, 1), Map.of("n2", Map.of("preImage", false))),
+                null, "h1", 1L, "h1", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test");
+        assertThat(compiler.compile(clearedN1, storedSuffixed).sourceBindings())
+                .containsExactly(n2Alias, "crm");
+    }
+
+    @Test
+    void selfReferencingTransformFromKeepsOwnGeneratedAliasStableAcrossRecompileAndReorder() {
+        String n1Alias = expectedAlias("crm_orders", "n1");
+        var n1 = new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of());
+        var n2 = new PipelineDraft.Node("n2", "source", "crm", "items", Map.of(), Map.of());
+        var filter = new PipelineDraft.Node("f1", "filter", null, null,
+                Map.of("from", n1Alias + ".orders", "expr", "id > 0"), Map.of());
+        var union = new PipelineDraft.Node("u1", "union", null, null, Map.of(), Map.of());
+        var edges = List.of(
+                new PipelineDraft.Edge("e1", "n1", "f1"),
+                new PipelineDraft.Edge("e2", "f1", "u1"),
+                new PipelineDraft.Edge("e3", "n2", "u1"));
+        Map<String, Map<String, Object>> configs = Map.of("n1", Map.of("preImage", true));
+
+        // Without existing published artifact.
+        var draft = dagDraft(new PipelineDraft.Graph(List.of(n1, n2, filter, union), edges,
+                new PipelineDraft.Viewport(0, 0, 1), configs));
+        PipelineResource first = compiler.compile(draft);
+        assertThat(first.sourceBindings()).containsExactly(n1Alias, "crm");
+        assertThat(first.transforms().getFirst().from())
+                .isEqualTo(FromClause.list(FromRef.literal(n1Alias + ".orders")));
+
+        // With existing published artifact supplied.
+        PipelineResource second = compiler.compile(draft, first);
+        assertThat(second.sourceBindings()).containsExactly(n1Alias, "crm");
+        assertThat(second.transforms().getFirst().from())
+                .isEqualTo(FromClause.list(FromRef.literal(n1Alias + ".orders")));
+
+        // With graph.nodes reordered so filter and sibling precede n1.
+        var reordered = dagDraft(new PipelineDraft.Graph(List.of(n2, filter, n1, union), edges,
+                new PipelineDraft.Viewport(0, 0, 1), configs));
+        PipelineResource third = compiler.compile(reordered, first);
+        assertThat(third.sourceBindings()).containsExactly("crm", n1Alias);
+        assertThat(third.transforms().getFirst().from())
+                .isEqualTo(FromClause.list(FromRef.literal(n1Alias + ".orders")));
+
+        // Multi-table configured input referenced by its own alias also stays stable.
+        String multiAlias = expectedAlias("crm", "m1");
+        var multi = new PipelineDraft.Node("m1", "source", "crm", null,
+                Map.of("tables", List.of("orders", "items")), Map.of());
+        var multiFilter = new PipelineDraft.Node("mf", "filter", null, null,
+                Map.of("from", multiAlias + ".orders", "expr", "id > 0"), Map.of());
+        var multiDraft = dagDraft(new PipelineDraft.Graph(List.of(multi, n2, multiFilter, union),
+                List.of(new PipelineDraft.Edge("e1", "m1", "mf"),
+                        new PipelineDraft.Edge("e2", "mf", "u1"),
+                        new PipelineDraft.Edge("e3", "n2", "u1")),
+                new PipelineDraft.Viewport(0, 0, 1), Map.of("m1", Map.of("preImage", true))));
+        assertThat(compiler.compile(multiDraft).sourceBindings()).containsExactly(multiAlias, "crm");
+    }
+
+    private static String expectedAlias(String stem, String nodeId) {
+        return stem + "_" + shortHashOf(nodeId);
+    }
+
+    private static String shortHashOf(String nodeId) {
+        return io.tapstate.core.model.canonical.CanonicalHash.ofText(nodeId).substring(0, 8);
     }
 
     private static PipelineDraft.Related withPreTransforms(PipelineDraft.Related related,
