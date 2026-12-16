@@ -273,7 +273,7 @@ class ConnectorApiTest {
                     return response.getHeaders().getCacheControl();
                 });
 
-        assertThat(cacheControl).contains("no-store");
+        assertThat(cacheControlDirectives(cacheControl)).contains("no-store");
     }
 
     @Test
@@ -286,11 +286,7 @@ class ConnectorApiTest {
         ResponseEntity<byte[]> first = client().get().uri("/connector-icons/orders")
                 .retrieve().toEntity(byte[].class);
         assertThat(first.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(first.getHeaders().getCacheControl())
-                .contains("public", "max-age=3600", "stale-while-revalidate=86400")
-                .doesNotContain("no-store");
-        assertThat(first.getHeaders().getPragma()).isNull();
-        assertThat(first.getHeaders().getFirst(HttpHeaders.EXPIRES)).isNull();
+        assertPublicImageCacheHeaders(first.getHeaders());
         String etag = first.getHeaders().getETag();
         assertThat(etag).isNotBlank().startsWith("\"").endsWith("\"");
 
@@ -300,11 +296,7 @@ class ConnectorApiTest {
                     assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
                     return HttpHeaders.copyOf(response.getHeaders());
                 });
-        assertThat(revalidated.getCacheControl())
-                .contains("public", "max-age=3600", "stale-while-revalidate=86400")
-                .doesNotContain("no-store");
-        assertThat(revalidated.getPragma()).isNull();
-        assertThat(revalidated.getFirst(HttpHeaders.EXPIRES)).isNull();
+        assertPublicImageCacheHeaders(revalidated);
         assertThat(revalidated.get(HttpHeaders.ETAG)).containsExactly(etag);
 
         HttpHeaders head = client().head().uri("/connector-icons/orders")
@@ -312,9 +304,7 @@ class ConnectorApiTest {
                     assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
                     return HttpHeaders.copyOf(response.getHeaders());
                 });
-        assertThat(head.getCacheControl())
-                .contains("public", "max-age=3600", "stale-while-revalidate=86400")
-                .doesNotContain("no-store");
+        assertPublicImageCacheHeaders(head);
         assertThat(head.getETag()).isEqualTo(etag);
 
         registry.clear();
@@ -327,6 +317,20 @@ class ConnectorApiTest {
         assertThat(updated.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(updated.getBody()).containsExactly(1, 2, 3, 4);
         assertThat(updated.getHeaders().getETag()).isNotBlank().isNotEqualTo(etag);
+    }
+
+    private static void assertPublicImageCacheHeaders(HttpHeaders headers) {
+        assertThat(cacheControlDirectives(headers.getCacheControl()))
+                .containsExactlyInAnyOrder("public", "max-age=3600", "stale-while-revalidate=86400");
+        assertThat(headers.getPragma()).isNull();
+        assertThat(headers.getFirst(HttpHeaders.EXPIRES)).isNull();
+    }
+
+    private static List<String> cacheControlDirectives(String header) {
+        assertThat(header).isNotBlank();
+        return java.util.Arrays.stream(header.split(","))
+                .map(String::trim)
+                .toList();
     }
 
     @Test

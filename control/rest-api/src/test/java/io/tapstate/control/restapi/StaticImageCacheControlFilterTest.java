@@ -17,27 +17,26 @@ class StaticImageCacheControlFilterTest {
     private final StaticImageCacheControlFilter filter = new StaticImageCacheControlFilter();
 
     @Test
-    void classifiesRootUnversionedAndFingerprintedStaticImages() {
-        String unversioned = StaticImageCacheControlFilter.UNVERSIONED_IMAGE_CACHE.getHeaderValue();
-        String fingerprinted = StaticImageCacheControlFilter.FINGERPRINTED_IMAGE_CACHE.getHeaderValue();
+    void classifiesPackagedRootAndAssetStaticImagesWithUniformPublicPolicy() {
+        String cached = StaticImageCacheControlFilter.PUBLIC_IMAGE_CACHE.getHeaderValue();
 
-        assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/tapstate-mark.svg"))).isEqualTo(unversioned);
-        assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/favicon.ico"))).isEqualTo(unversioned);
+        assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/tapstate-mark.svg"))).isEqualTo(cached);
+        assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/favicon.ico"))).isEqualTo(cached);
         assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/connectors/overview/pg.svg")))
-                .isEqualTo(unversioned);
-        assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/connectors/overview/sqlserver-enterprise.svg")))
-                .isEqualTo(unversioned);
+                .isEqualTo(cached);
+        assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/sqlserver-enterprise.svg")))
+                .isEqualTo(cached);
         assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/logo-a1b2c3d4.svg")))
-                .isEqualTo(fingerprinted);
+                .isEqualTo(cached);
         assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/angular-html-C0-Hp2B2.png")))
-                .isEqualTo(fingerprinted);
+                .isEqualTo(cached);
         assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/logo-1234.svg")))
-                .isEqualTo(unversioned);
-        assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/-a1b2c3d4.svg")))
-                .isEqualTo(unversioned);
+                .isEqualTo(cached);
 
         assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/index.html"))).isNull();
         assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/index-DGgRnAHe.js"))).isNull();
+        assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/.svg"))).isNull();
+        assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/connectors/.svg"))).isNull();
         assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/../tapstate-mark.svg"))).isNull();
         assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets//logo-a1b2c3d4.svg"))).isNull();
         assertThat(StaticImageCacheControlFilter.resolveCacheControl(get("/assets/bad$name.svg"))).isNull();
@@ -81,11 +80,19 @@ class StaticImageCacheControlFilterTest {
         assertThat(error.getHeader(HttpHeaders.CACHE_CONTROL)).isNull();
 
         MockHttpServletResponse redirect = new MockHttpServletResponse();
-        filter.doFilter(get("/tapstate-mark.svg"), redirect, (req, res) -> {
-            HttpServletResponse http = (HttpServletResponse) res;
-            http.sendRedirect("/login");
-        });
+        filter.doFilter(get("/tapstate-mark.svg"), redirect, (req, res) ->
+                ((HttpServletResponse) res).sendRedirect("/login"));
         assertThat(redirect.getHeader(HttpHeaders.CACHE_CONTROL)).isNull();
+
+        MockHttpServletResponse redirectWithStatus = new MockHttpServletResponse();
+        filter.doFilter(get("/tapstate-mark.svg"), redirectWithStatus, (req, res) ->
+                ((HttpServletResponse) res).sendRedirect("/login", HttpServletResponse.SC_TEMPORARY_REDIRECT));
+        assertThat(redirectWithStatus.getHeader(HttpHeaders.CACHE_CONTROL)).isNull();
+
+        MockHttpServletResponse redirectWithBuffer = new MockHttpServletResponse();
+        filter.doFilter(get("/tapstate-mark.svg"), redirectWithBuffer, (req, res) ->
+                ((HttpServletResponse) res).sendRedirect("/login", false));
+        assertThat(redirectWithBuffer.getHeader(HttpHeaders.CACHE_CONTROL)).isNull();
 
         MockHttpServletResponse explicit = new MockHttpServletResponse();
         filter.doFilter(get("/tapstate-mark.svg"), explicit, (req, res) -> {
@@ -111,13 +118,13 @@ class StaticImageCacheControlFilterTest {
     @Test
     void setsPublicCacheHeaderOnSuccessfulImageAndNotModifiedResponses() throws Exception {
         MockHttpServletResponse ok = new MockHttpServletResponse();
-        filter.doFilter(get("/assets/logo-a1b2c3d4.svg"), ok, (req, res) -> {
+        filter.doFilter(get("/assets/sqlserver-enterprise.svg"), ok, (req, res) -> {
             HttpServletResponse http = (HttpServletResponse) res;
             http.setContentType("image/svg+xml");
             http.getOutputStream().write("<svg/>".getBytes(StandardCharsets.UTF_8));
         });
         assertThat(ok.getHeader(HttpHeaders.CACHE_CONTROL))
-                .isEqualTo(StaticImageCacheControlFilter.FINGERPRINTED_IMAGE_CACHE.getHeaderValue());
+                .isEqualTo(StaticImageCacheControlFilter.PUBLIC_IMAGE_CACHE.getHeaderValue());
 
         MockHttpServletResponse notModified = new MockHttpServletResponse();
         filter.doFilter(get("/tapstate-mark.svg"), notModified, (req, res) -> {
@@ -125,7 +132,7 @@ class StaticImageCacheControlFilterTest {
             http.setStatus(HttpServletResponse.SC_NOT_MODIFIED);
         });
         assertThat(notModified.getHeader(HttpHeaders.CACHE_CONTROL))
-                .isEqualTo(StaticImageCacheControlFilter.UNVERSIONED_IMAGE_CACHE.getHeaderValue());
+                .isEqualTo(StaticImageCacheControlFilter.PUBLIC_IMAGE_CACHE.getHeaderValue());
     }
 
     private static MockHttpServletRequest get(String path) {

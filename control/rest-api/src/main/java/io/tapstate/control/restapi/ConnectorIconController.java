@@ -40,12 +40,12 @@ class ConnectorIconController {
         String etag = contentEtag(icon.mediaType(), bytes);
         if (request.checkNotModified(etag)) {
             return ResponseEntity.status(HttpStatus.NOT_MODIFIED)
-                    .cacheControl(StaticImageCacheControlFilter.UNVERSIONED_IMAGE_CACHE)
+                    .cacheControl(StaticImageCacheControlFilter.PUBLIC_IMAGE_CACHE)
                     .eTag(etag)
                     .build();
         }
         return ResponseEntity.ok()
-                .cacheControl(StaticImageCacheControlFilter.UNVERSIONED_IMAGE_CACHE)
+                .cacheControl(StaticImageCacheControlFilter.PUBLIC_IMAGE_CACHE)
                 .eTag(etag)
                 .contentType(MediaType.parseMediaType(icon.mediaType()))
                 .body(bytes);

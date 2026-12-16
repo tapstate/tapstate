@@ -26,21 +26,21 @@ class APackagedRootImagesArePublicWithoutAuthenticationIT {
             assertThat(image.statusCode()).isEqualTo(200);
             assertThat(image.headers().firstValue("Content-Type")).contains("image/svg+xml");
             assertThat(image.body()).contains("e2e-public-image");
-            assertUnversionedImageCache(image);
+            assertPublicImageCache(image);
             String lastModified = image.headers().firstValue("Last-Modified").orElseThrow();
 
             var revalidated = http.send(HttpRequest.newBuilder(server.baseUrl().resolve("/future-brand-image.svg"))
                             .timeout(Duration.ofSeconds(10)).header("If-Modified-Since", lastModified).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(revalidated.statusCode()).isEqualTo(304);
-            assertUnversionedImageCache(revalidated);
+            assertPublicImageCache(revalidated);
 
             var head = http.send(HttpRequest.newBuilder(server.baseUrl().resolve("/future-brand-image.svg"))
                             .timeout(Duration.ofSeconds(10)).method("HEAD", HttpRequest.BodyPublishers.noBody()).build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(head.statusCode()).isEqualTo(200);
             assertThat(head.headers().firstValue("Content-Type")).contains("image/svg+xml");
-            assertUnversionedImageCache(head);
+            assertPublicImageCache(head);
             assertThat(head.body()).isEmpty();
 
             var nestedAssetImage = http.send(HttpRequest.newBuilder(
@@ -49,33 +49,33 @@ class APackagedRootImagesArePublicWithoutAuthenticationIT {
                     HttpResponse.BodyHandlers.ofString());
             assertThat(nestedAssetImage.statusCode()).isEqualTo(200);
             assertThat(nestedAssetImage.body()).contains("e2e-overview-pg");
-            assertUnversionedImageCache(nestedAssetImage);
+            assertPublicImageCache(nestedAssetImage);
 
-            var fingerprintedImage = http.send(HttpRequest.newBuilder(
+            var flatAssetImage = http.send(HttpRequest.newBuilder(
                                     server.baseUrl().resolve("/assets/logo-a1b2c3d4.svg"))
                             .timeout(Duration.ofSeconds(10)).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
-            assertThat(fingerprintedImage.statusCode()).isEqualTo(200);
-            assertThat(fingerprintedImage.body()).contains("e2e-fingerprinted-logo");
-            assertFingerprintedImageCache(fingerprintedImage);
+            assertThat(flatAssetImage.statusCode()).isEqualTo(200);
+            assertThat(flatAssetImage.body()).contains("e2e-fingerprinted-logo");
+            assertPublicImageCache(flatAssetImage);
 
             var missingImage = http.send(HttpRequest.newBuilder(server.baseUrl().resolve("/assets/missing.svg"))
                             .timeout(Duration.ofSeconds(10)).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(missingImage.statusCode()).isEqualTo(404);
-            assertThat(missingImage.headers().firstValue("Cache-Control").orElse("")).contains("no-store");
+            assertNoStoreCache(missingImage);
 
             var indexHtml = http.send(HttpRequest.newBuilder(server.baseUrl().resolve("/index.html"))
                             .timeout(Duration.ofSeconds(10)).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(indexHtml.statusCode()).isEqualTo(200);
-            assertThat(indexHtml.headers().firstValue("Cache-Control").orElse("")).contains("no-store");
+            assertNoStoreCache(indexHtml);
 
             var assetJs = http.send(HttpRequest.newBuilder(server.baseUrl().resolve("/assets/web-packaging.js"))
                             .timeout(Duration.ofSeconds(10)).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             assertThat(assetJs.statusCode()).isEqualTo(200);
-            assertThat(assetJs.headers().firstValue("Cache-Control").orElse("")).contains("no-store");
+            assertNoStoreCache(assetJs);
 
             var api = http.send(HttpRequest.newBuilder(server.baseUrl().resolve("/api/sources"))
                             .timeout(Duration.ofSeconds(10)).GET().build(),
@@ -85,19 +85,22 @@ class APackagedRootImagesArePublicWithoutAuthenticationIT {
         }
     }
 
-    private static void assertUnversionedImageCache(HttpResponse<String> response) {
-        assertThat(response.headers().firstValue("Cache-Control").orElse(""))
-                .contains("public", "max-age=3600", "stale-while-revalidate=86400")
-                .doesNotContain("no-store");
+    private static void assertPublicImageCache(HttpResponse<String> response) {
+        assertThat(cacheControlDirectives(response))
+                .containsExactlyInAnyOrder("public", "max-age=3600", "stale-while-revalidate=86400");
         assertThat(response.headers().firstValue("Pragma")).isEmpty();
         assertThat(response.headers().firstValue("Expires")).isEmpty();
     }
 
-    private static void assertFingerprintedImageCache(HttpResponse<String> response) {
-        assertThat(response.headers().firstValue("Cache-Control").orElse(""))
-                .contains("public", "max-age=31536000", "immutable")
-                .doesNotContain("no-store");
-        assertThat(response.headers().firstValue("Pragma")).isEmpty();
-        assertThat(response.headers().firstValue("Expires")).isEmpty();
+    private static void assertNoStoreCache(HttpResponse<String> response) {
+        assertThat(cacheControlDirectives(response)).contains("no-store");
+    }
+
+    private static java.util.List<String> cacheControlDirectives(HttpResponse<String> response) {
+        String header = response.headers().firstValue("Cache-Control").orElse("");
+        assertThat(header).isNotBlank();
+        return java.util.Arrays.stream(header.split(","))
+                .map(String::trim)
+                .toList();
     }
 }

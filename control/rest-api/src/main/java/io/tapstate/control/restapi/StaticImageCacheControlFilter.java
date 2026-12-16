@@ -17,8 +17,13 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * Applies public HTTP cache policies to successful, cookieless static image reads so browsers can
+ * Applies a public HTTP cache policy to successful, cookieless static image reads so browsers can
  * reuse packaged UI icons and branding assets across client-side route transitions.
+ *
+ * <p>All packaged static images share the one-hour public policy with stale-while-revalidate and
+ * conditional revalidation rather than inferring one-year {@code immutable} caching from filenames,
+ * because web asset staging preserves arbitrary filenames without a separate immutable-asset
+ * manifest.
  *
  * <p>Error responses, non-image resources, SPA document forwards, and responses that emit cookies
  * are left without a public cache header so Spring Security's default {@code no-store} policy
@@ -26,16 +31,11 @@ import java.util.Set;
  */
 final class StaticImageCacheControlFilter extends OncePerRequestFilter {
 
-    static final CacheControl UNVERSIONED_IMAGE_CACHE = CacheControl.maxAge(Duration.ofHours(1))
+    static final CacheControl PUBLIC_IMAGE_CACHE = CacheControl.maxAge(Duration.ofHours(1))
             .cachePublic()
             .staleWhileRevalidate(Duration.ofHours(24));
 
-    static final CacheControl FINGERPRINTED_IMAGE_CACHE = CacheControl.maxAge(Duration.ofDays(365))
-            .cachePublic()
-            .immutable();
-
     private static final String ASSETS_PREFIX = "/assets/";
-    private static final int MIN_FINGERPRINT_LENGTH = 8;
     private static final Set<String> IMAGE_EXTENSIONS = Set.of(
             "svg", "png", "ico", "jpg", "jpeg", "webp", "gif", "avif", "bmp");
 
@@ -68,34 +68,31 @@ final class StaticImageCacheControlFilter extends OncePerRequestFilter {
             return null;
         }
         if (path.startsWith(ASSETS_PREFIX)) {
-            return resolveAssetImageCacheControl(path.substring(ASSETS_PREFIX.length()));
+            return isStaticAssetImagePath(path.substring(ASSETS_PREFIX.length()))
+                    ? PUBLIC_IMAGE_CACHE.getHeaderValue()
+                    : null;
         }
         if (PublicStaticResource.hasPublicRootImageName(path)) {
-            return UNVERSIONED_IMAGE_CACHE.getHeaderValue();
+            return PUBLIC_IMAGE_CACHE.getHeaderValue();
         }
         return null;
     }
 
-    private static String resolveAssetImageCacheControl(String relativePath) {
+    private static boolean isStaticAssetImagePath(String relativePath) {
         if (relativePath.isEmpty() || relativePath.charAt(0) == '/'
                 || relativePath.charAt(relativePath.length() - 1) == '/') {
-            return null;
+            return false;
         }
+        int lastSlash = relativePath.lastIndexOf('/');
         int dot = relativePath.lastIndexOf('.');
-        if (dot <= 0 || dot == relativePath.length() - 1) {
-            return null;
+        if (dot <= lastSlash + 1 || dot == relativePath.length() - 1) {
+            return false;
         }
         if (!hasSafeAssetCharacters(relativePath)) {
-            return null;
+            return false;
         }
         String extension = relativePath.substring(dot + 1).toLowerCase(Locale.ROOT);
-        if (!IMAGE_EXTENSIONS.contains(extension)) {
-            return null;
-        }
-        if (relativePath.indexOf('/') < 0 && hasFingerprintSuffix(relativePath.substring(0, dot))) {
-            return FINGERPRINTED_IMAGE_CACHE.getHeaderValue();
-        }
-        return UNVERSIONED_IMAGE_CACHE.getHeaderValue();
+        return IMAGE_EXTENSIONS.contains(extension);
     }
 
     private static boolean hasSafeAssetCharacters(String value) {
@@ -113,12 +110,6 @@ final class StaticImageCacheControlFilter extends OncePerRequestFilter {
                 || (c >= 'A' && c <= 'Z')
                 || (c >= '0' && c <= '9')
                 || c == '_' || c == '.' || c == '/' || c == '-';
-    }
-
-    private static boolean hasFingerprintSuffix(String stem) {
-        int lastDot = stem.lastIndexOf('.');
-        int firstDash = stem.indexOf('-', Math.max(1, lastDot + 1));
-        return firstDash >= 1 && stem.length() - (firstDash + 1) >= MIN_FINGERPRINT_LENGTH;
     }
 
     static boolean isImageContentType(String contentType) {
@@ -200,6 +191,18 @@ final class StaticImageCacheControlFilter extends OncePerRequestFilter {
         public void sendRedirect(String location) throws IOException {
             delegate.disableCaching();
             super.sendRedirect(location);
+        }
+
+        @Override
+        public void sendRedirect(String location, boolean clearBuffer) throws IOException {
+            delegate.disableCaching();
+            super.sendRedirect(location, clearBuffer);
+        }
+
+        @Override
+        public void sendRedirect(String location, int sc) throws IOException {
+            delegate.disableCaching();
+            super.sendRedirect(location, sc);
         }
 
         @Override
