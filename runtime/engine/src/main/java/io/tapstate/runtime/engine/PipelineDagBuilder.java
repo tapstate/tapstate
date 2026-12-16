@@ -388,6 +388,7 @@ public final class PipelineDagBuilder {
         PipelineChains chains = frontier == null ? null : new PipelineChains();
 
         Map<String, String> metricsSourceNodes = new LinkedHashMap<>();
+        Map<String, String> sourceBindingByChain = new LinkedHashMap<>();
         for (String sourceId : pipeline.sourceBindings()) {
             List<String> sourceKeys = bindings.sourceKeys().apply(sourceId);
             if (sourceKeys == null || sourceKeys.isEmpty()) {
@@ -398,15 +399,19 @@ public final class PipelineDagBuilder {
                 byKey.put(sourceKey, source);
                 drawn.add(sourceKey, sourceKey);
                 metricsSourceNodes.put(sourceKey, "source:" + sourceId);
+                sourceBindingByChain.put(sourceKey, sourceId);
                 attachTrace(dag, sourceKey, source, trace, outboundOrdinal, inboundOrdinal, shape);
                 // Per vertex rather than per source: a source reading several tables reads several chains,
                 // and a bound carrying one of their names for all of them would say how far one table had
                 // travelled about changes of a table nobody had read.
                 if (chains != null) {
-                    chains.source(sourceKey, frontier.chainOf(sourceKey));
+                    String chain = frontier.chainOf(sourceKey);
+                    chains.source(sourceKey, chain);
+                    sourceBindingByChain.put(chain, sourceId);
                 }
             }
         }
+        Map<String, String> sinkSourceByChain = Map.copyOf(sourceBindingByChain);
         Set<String> rawSources = Set.copyOf(byKey.keySet());
         Map<String, SourcePreflightStart.SerialPort> serialPorts = new HashMap<>();
         // The numbering comes from the binding rather than from what was accumulated here, because the
@@ -575,7 +580,7 @@ public final class PipelineDagBuilder {
             }
             if (shape.isNative(sink.name())) {
                 drawNativeSink(dag, sink, sinkAck, axes, chains, assembledStreams, shape, byKey, outboundOrdinal, inboundOrdinal,
-                        startsTheRun ? roster : null);
+                        startsTheRun ? roster : null, sinkSourceByChain);
                 drawn.add(sink.name(), ROUTE_VERTEX_PREFIX + sink.name());
                 drawn.add(sink.name(), sink.name());
                 startsTheRun = false;
@@ -587,7 +592,8 @@ public final class PipelineDagBuilder {
             var targets = shape.sinkTargets().getOrDefault(sink.name(), Map.of());
             ProcessorMetaSupplier supplier = preparingTargets(sinkVertex(sink.name(), sink.writers(), sinkAck, axes,
                     assembled || severalPaths, chains == null ? null : chains.perOrdinal(sink.upstream()),
-                    chains == null ? Map.of() : chains.assembledOutputs(sink.upstream()), sink.batch(), targets),
+                    chains == null ? Map.of() : chains.assembledOutputs(sink.upstream()), sink.batch(), targets,
+                    sinkSourceByChain),
                     sink, targets);
             if (startsTheRun) {
                 supplier = WriterRunStart.of(supplier, sinkAck, roster);
@@ -1038,7 +1044,7 @@ public final class PipelineDagBuilder {
     private static void drawNativeSink(DAG dag, SinkNode sink, SinkAckFactory sinkAck, ChainAxes axes,
             PipelineChains chains, Set<String> assembledStreams, ExecutionShape shape, Map<String, Vertex> byKey,
             Map<Vertex, Integer> outboundOrdinal, Map<Vertex, Integer> inboundOrdinal,
-            SinkAckFactory.RunWriters startsTheRun) {
+            SinkAckFactory.RunWriters startsTheRun, Map<String, String> sourceByChain) {
         String name = sink.name();
         Map<String, SinkTarget> targets = shape.sinkTargetsOf(name);
         int local = shape.localOf(name);
@@ -1066,7 +1072,7 @@ public final class PipelineDagBuilder {
         ProcessorMetaSupplier writers = SinkProcessor.nativeMetaSupplier(name, sink.writers(),
                 sinkAck, () -> SettledFloor.forRoutedWriter(axes, SettledFloor.DEFAULT_MAX_ENTRIES_PER_CHAIN), edges,
                 shape.plannedMembers(), sink.batch().effectiveMaxRecords(), sink.batch().effectiveMaxWaitMillis(),
-                assembledOutputs, targets, coordinated);
+                assembledOutputs, targets, coordinated, sourceByChain);
         if (!coordinated) writers = preparingTargets(writers, sink, targets);
         if (startsTheRun != null) {
             writers = WriterRunStart.of(writers, sinkAck, startsTheRun);
@@ -1199,10 +1205,11 @@ public final class PipelineDagBuilder {
     private static ProcessorMetaSupplier sinkVertex(String vertexName,
             SupplierEx<? extends SinkWriter> writerFactory,
             SinkAckFactory sinkAck, ChainAxes axes, boolean assembled, Map<Integer, List<String>> chainsByOrdinal,
-            Map<String, List<String>> assembledOutputs, BatchSpec batch, Map<String, SinkTarget> selectedTargets) {
+            Map<String, List<String>> assembledOutputs, BatchSpec batch, Map<String, SinkTarget> selectedTargets,
+            Map<String, String> sourceByChain) {
         if (sinkAck == null) {
             return SinkProcessor.metaSupplier(vertexName, writerFactory, batch.effectiveMaxRecords(),
-                    batch.effectiveMaxWaitMillis(), selectedTargets);
+                    batch.effectiveMaxWaitMillis(), selectedTargets, sourceByChain);
         }
         SupplierEx<SinkFrontier> frontier = assembled
                 ? () -> new SettledFloor(axes, SettledFloor.DEFAULT_MAX_ENTRIES_PER_CHAIN)
@@ -1211,7 +1218,8 @@ public final class PipelineDagBuilder {
                 ? null
                 : () -> new LevelBounds(chainsByOrdinal, axes, LevelBounds.HOLDS_NOTHING);
         return SinkProcessor.metaSupplier(vertexName, writerFactory, sinkAck, frontier, edges,
-                batch.effectiveMaxRecords(), batch.effectiveMaxWaitMillis(), assembledOutputs, selectedTargets);
+                batch.effectiveMaxRecords(), batch.effectiveMaxWaitMillis(), assembledOutputs, selectedTargets,
+                sourceByChain);
     }
 
     /**

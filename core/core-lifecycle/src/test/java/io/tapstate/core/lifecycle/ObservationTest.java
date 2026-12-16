@@ -152,4 +152,77 @@ class ObservationTest {
         assertThat(unavailable.rowsTotal()).isNull();
         assertThat(unavailable.donePct()).isNull();
     }
+
+    @Test
+    void lastIncrementalEventEnforcesInvariantsAndMergesMonotonically() {
+        Instant t1 = Instant.parse("2026-12-14T10:00:00.123456Z");
+        Instant t2 = Instant.parse("2026-12-14T10:05:00.456789Z");
+        Instant t1Millis = Instant.parse("2026-12-14T10:00:00.123Z");
+        Instant t2Millis = Instant.parse("2026-12-14T10:05:00.456Z");
+
+        assertThat(LastIncrementalEvent.of(null)).isNull();
+        assertThat(LastIncrementalEvent.of(Map.of())).isNull();
+        assertThatThrownBy(() -> new LastIncrementalEvent(t1Millis, Map.of()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new LastIncrementalEvent(t1Millis, Map.of("  ", t1Millis)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new LastIncrementalEvent(t2Millis, Map.of("src_a", t1Millis, "src_b", t2Millis)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> LastIncrementalEvent.of(Map.of("  ", t1Millis)))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        LastIncrementalEvent initial = LastIncrementalEvent.of(Map.of("src_b", t2, "src_a", t1));
+        assertThat(initial.at()).isEqualTo(t1Millis);
+        assertThat(initial.bySource()).containsExactly(
+                Map.entry("src_a", t1Millis), Map.entry("src_b", t2Millis));
+
+        assertThat(LastIncrementalEvent.merge(initial, null)).isSameAs(initial);
+        assertThat(LastIncrementalEvent.merge(initial, Map.of())).isSameAs(initial);
+
+        Map<String, Long> ignoredOnly = new HashMap<>();
+        ignoredOnly.put(null, 1000L);
+        ignoredOnly.put("   ", 1000L);
+        ignoredOnly.put("src_a", null);
+        ignoredOnly.put("src_b", 0L);
+        ignoredOnly.put("src_c", -5L);
+        assertThat(LastIncrementalEvent.merge(null, ignoredOnly)).isNull();
+        assertThat(LastIncrementalEvent.merge(initial, ignoredOnly)).isSameAs(initial);
+
+        assertThat(LastIncrementalEvent.merge(initial, Map.of("src_a", t1Millis.toEpochMilli() - 1000L)))
+                .isSameAs(initial);
+        LastIncrementalEvent advanced = LastIncrementalEvent.merge(
+                initial, Map.of("src_a", t2Millis.toEpochMilli() + 1000L));
+        assertThat(advanced.at()).isEqualTo(t2Millis);
+        assertThat(advanced.bySource()).containsEntry("src_a", t2Millis.plusSeconds(1));
+    }
+
+    @Test
+    void deliveryReadingIsEmptyReflectsIncrementalWatermarksAndTotals() {
+        assertThat(DeliveryReading.NONE.isEmpty()).isTrue();
+        DeliveryReading withNullIncremental = new DeliveryReading(
+                Map.of(), Map.of(), Map.of(), null, Map.of(), null, null, null, null);
+        assertThat(withNullIncremental.lastIncrementalEventBySource()).isEmpty();
+        assertThat(withNullIncremental.isEmpty()).isTrue();
+
+        DeliveryReading withIncremental = new DeliveryReading(
+                Map.of(), Map.of(), Map.of(), null, Map.of(), null, null, null, Map.of("src_a", 1234L));
+        assertThat(withIncremental.isEmpty()).isFalse();
+
+        DeliveryReading withRows = new DeliveryReading(
+                Map.of("t", Map.of("insert", 1L)), Map.of(), Map.of(), Instant.EPOCH);
+        assertThat(withRows.isEmpty()).isFalse();
+
+        DeliveryReading withBytes = new DeliveryReading(
+                Map.of(), Map.of("t", 10L), Map.of(), Instant.EPOCH);
+        assertThat(withBytes.isEmpty()).isFalse();
+
+        DeliveryReading withNewest = new DeliveryReading(
+                Map.of(), Map.of(), Map.of("t", 1000L), null);
+        assertThat(withNewest.isEmpty()).isFalse();
+
+        DeliveryReading withPending = new DeliveryReading(
+                Map.of(), Map.of(), Map.of(), null, Map.of(), null,
+                new PendingCdcWrite(1L, Instant.EPOCH));
+        assertThat(withPending.isEmpty()).isFalse();
+    }
 }

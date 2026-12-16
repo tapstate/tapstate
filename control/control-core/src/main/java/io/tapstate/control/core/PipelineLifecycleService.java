@@ -80,10 +80,15 @@ public final class PipelineLifecycleService {
 
     DesiredState start(String principal, String pipelineId, String expectedContentHash,
             Map<String, Object> detail, Startable checked, StartPlan plan) {
+        return start(principal, pipelineId, expectedContentHash, detail, checked, plan, null);
+    }
+
+    DesiredState start(String principal, String pipelineId, String expectedContentHash,
+            Map<String, Object> detail, Startable checked, StartPlan plan, String analyticsActorId) {
         Objects.requireNonNull(expectedContentHash, "expectedContentHash");
         return apply(principal, pipelineId, LifecycleVerb.START, false, expectedContentHash, detail,
                 checked.intent().scope().isPresent() && expectedContentHash.equals(checked.artifact().contentHash())
-                        ? checked : null, plan);
+                        ? checked : null, plan, analyticsActorId);
     }
 
     /**
@@ -187,11 +192,12 @@ public final class PipelineLifecycleService {
 
     private DesiredState apply(String principal, String pipelineId, LifecycleVerb verb, boolean purgeState,
             String expectedContentHash, Map<String, Object> detail) {
-        return apply(principal, pipelineId, verb, purgeState, expectedContentHash, detail, null, null);
+        return apply(principal, pipelineId, verb, purgeState, expectedContentHash, detail, null, null, null);
     }
 
     private DesiredState apply(String principal, String pipelineId, LifecycleVerb verb, boolean purgeState,
-            String expectedContentHash, Map<String, Object> detail, Startable checked, StartPlan plan) {
+            String expectedContentHash, Map<String, Object> detail, Startable checked, StartPlan plan,
+            String analyticsActorId) {
         Objects.requireNonNull(principal, "principal");
         Objects.requireNonNull(pipelineId, "pipelineId");
 
@@ -210,7 +216,7 @@ public final class PipelineLifecycleService {
         DesiredState next = nextIntent(pipelineId, verb, purgeState, latestArtifact, observed);
         return auditGate.dispatch(OPERATIONS.get(verb),
                 new AuditContext(principal, pipelineId, expectedContentHash, detail),
-                () -> saveIntent(next, verb, expectedContentHash, checked, plan, observed));
+                () -> saveIntent(next, verb, expectedContentHash, checked, plan, observed, analyticsActorId));
     }
 
     private record ObservedIntent(Optional<DesiredState> prior, Optional<CheckpointDoc> checkpoint,
@@ -335,9 +341,11 @@ public final class PipelineLifecycleService {
     private record RunRevision(String revision, String assemblyRevision, boolean reassemble) { }
 
     private DesiredState saveIntent(DesiredState next, LifecycleVerb verb, String expectedContentHash, Startable checked, StartPlan plan,
-            ObservedIntent observed) {
-        var preparation = checked == null || plan == null
+            ObservedIntent observed, String analyticsActorId) {
+        var rawPreparation = checked == null || plan == null
                 ? Optional.<DesiredStore.StartPreparation>empty() : plan.preparation().get();
+        var preparation = analyticsActorId == null ? rawPreparation
+                : rawPreparation.map(value -> value.withAnalyticsActorId(analyticsActorId));
         if (checked != null && preparation.isPresent()
                 && desired.commitRetainedStart(next, checked.intent(), preparation.orElseThrow())) {
             return next;
@@ -360,10 +368,10 @@ public final class PipelineLifecycleService {
             return next;
         }
         if (checked == null) {
-            if (verb == LifecycleVerb.START) desired.saveExplicitStart(next);
+            if (verb == LifecycleVerb.START) desired.saveExplicitStart(next, analyticsActorId);
             else desired.save(next);
         } else {
-            desired.saveStart(next, checked.intent(), preparation);
+            desired.saveStart(next, checked.intent(), preparation, analyticsActorId);
         }
         return next;
     }

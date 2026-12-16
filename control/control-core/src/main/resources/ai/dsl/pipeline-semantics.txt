@@ -113,9 +113,10 @@ Rules run in declaration order. Declared outputs come first, followed by
 unlisted input fields in input order. An output wins over a pass-through field
 with the same name. A rename consumes its source name. A rename whose source is
 missing produces nothing and does not suppress an unrelated same-named input.
-Map normally projects the `after` image. Explicit matching also needs the
-previous projected values for deletes and moves. Keep the input columns needed
-to reconstruct them. DDL does not carry row values.
+Map normally projects the `after` image. Proven-unique explicit matching also
+needs the previous projected values for deletes and key changes; non-unique
+matching needs previous projected values for deletes. Keep the input columns
+needed to reconstruct them. DDL does not carry row values.
 
 ### JavaScript
 
@@ -205,9 +206,10 @@ surfaces:
 
 ### Destination match fields
 
-Use explicit keys only on a sync element whose effective write mode is
-`upsert`. Select final, top-level output fields after all transformations.
-Resolve each destination independently.
+Use explicit keys (`match_fields` and `match_fields_by_table`) and optional
+`create_match_index: true` only on a sync element whose effective write mode is
+`upsert` (rejected on `write_mode: append`). Select final, top-level output
+fields after all transformations. Resolve each destination independently.
 
 1. Apply the table rename. Use an exact final name in `match_fields_by_table`.
    An unknown override is an error. Check the entire mapping after renaming.
@@ -216,27 +218,45 @@ Resolve each destination independently.
 3. With neither selection, keep that table's inferred key. To restore inference,
    remove the applicable setting. Empty lists and empty override maps are invalid.
 
-Use an ordered list even for one field. Reject blanks, duplicates and partial
-keys. For example, after mapping `external_id` to `order_no`, a unique pair
-`(tenant_id, external_id)` becomes `match_fields: [tenant_id, order_no]`.
-Preserve this order across all inputs writing the same physical table.
-Prove uniqueness across their combined output as well as within each input.
-A matching choice creates no constraint. Verify a complete unique key, required
-non-null scalar fields, compatible comparison rules and a compatible unique
-constraint on the destination. An ordinary index cannot establish uniqueness.
+Use an ordered list even for one field. Reject blanks, duplicates, absent fields,
+and container fields (`json`, `map`, `array`). Any top-level non-container scalar
+output field is accepted. For example, after mapping `external_id` to `order_no`,
+a unique pair `(tenant_id, external_id)` becomes `match_fields: [tenant_id, order_no]`.
+When every field is required, non-null, integer or string, and the ordered tuple
+matches a proven unique candidate identity across a distinct physical target
+table (backed by a compatible destination unique constraint; an ordinary index
+cannot establish uniqueness), updates that change the key split into a delete of
+the old key followed by an upsert of the new key through standard connector
+writes (original target `_id` values are not preserved across key changes).
+Non-unique scalar selections (including partial or reordered keys, nullable or
+conditional fields, non-integer/non-string scalars, unproven JavaScript outputs,
+or shared multi-stream tables) are accepted and execute as plain upserts keyed
+strictly on the `after` image without modifying or deleting previous-key rows.
+Deletes match by the `before` image and stop if any selected match field is
+missing or null.
 
-The editor analyzes JavaScript syntax without executing a script. Check every
-reachable return and each `ctx.emit` at the point of emission. A field may be
-conditional or have an unknown type. Multiple emissions may repeat an otherwise
-unique source key. Keep unproven choices unresolved until the output model
-establishes a complete identity. A sample cannot establish that guarantee.
+Set optional `create_match_index: true` (default `false`; valid only in `upsert`
+mode) to request index creation on the effective target write key during target
+preparation. Proven unique keys create a unique index; non-unique match fields
+create a non-unique index. Connectors without index-creation support log a
+warning and skip index creation without failing pipeline start.
+
+The editor analyzes JavaScript syntax (AST) without executing a script. Check
+every reachable return and each `ctx.emit` at the point of emission. A field may
+be conditional or have an unknown type, and multiple emissions may repeat an
+otherwise unique source key. Unproven or non-unique top-level scalar fields may
+still be chosen as non-unique match fields (plain upsert by `after`), while
+absent and container fields remain rejected. A sample cannot establish
+uniqueness.
 
 For Filter, compare visibility before and after the change. An entering row
 upserts, a leaving row deletes by the old key, and a row outside both times
-produces no write. For a row visible both times, project both images through
-Map and compare the ordered output keys. A changed value requires a move.
-A source delete uses the old projected key. See `runtime-support.md` for
-missing images, Nest history and recovery.
+produces no write. For a row visible both times with a proven unique match key,
+project both images through Map and compare the ordered output keys: a changed
+value deletes the old key and upserts the new key. For non-unique match fields,
+updates upsert strictly by the `after` image. A source delete uses the old
+projected key. See `runtime-support.md` for missing images, Nest history, and
+recovery.
 
 ## View
 

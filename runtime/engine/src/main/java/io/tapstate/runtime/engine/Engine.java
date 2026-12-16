@@ -1218,15 +1218,17 @@ public final class Engine {
     }
 
     private static DeliveryReading deliveryIn(JobMetrics metrics, RateSample.StartupEvidence evidence, boolean includePending) {
+        Map<String, Long> incrementalBySource = highestIn(metrics, JetDeliveryGauge::incrementalSourceOf);
         OptionalLong since = deliveryStart(metrics);
         if (since.isEmpty()) {
-            return evidence == null ? DeliveryReading.NONE
-                    : new DeliveryReading(Map.of(), Map.of(), Map.of(), null, Map.of(), null, null, evidence);
+            return evidence == null && incrementalBySource.isEmpty() ? DeliveryReading.NONE
+                    : new DeliveryReading(Map.of(), Map.of(), Map.of(), null, Map.of(), null, null,
+                            evidence, incrementalBySource);
         }
         return new DeliveryReading(deliveredRowsIn(metrics), settledBytesIn(metrics),
                 highestIn(metrics, JetDeliveryGauge::reachedTableOf),
                 Instant.ofEpochMilli(since.getAsLong()), settledDurationsIn(metrics), cdcDeliveryIn(metrics),
-                includePending ? pendingCdcWriteIn(metrics, Instant.now()) : null, evidence);
+                includePending ? pendingCdcWriteIn(metrics, Instant.now()) : null, evidence, incrementalBySource);
     }
 
     static Instant outboundZeroAt(JobMetrics metrics, String execution, Set<String> participants) {

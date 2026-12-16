@@ -89,14 +89,16 @@ class SingleWritePathRulesTest {
         int targetArguments = call.getTarget().getRawParameterTypes().size();
         String origin = call.getOrigin().getName();
         if (owner.isEquivalentTo(DesiredStore.class) && origin.equals("saveExplicitStart")) {
-            return originArguments == 1 && call.getName().equals("save") && targetArguments == 1;
+            return originArguments == 1 && call.getName().equals("save") && targetArguments == 1
+                    || originArguments == 2 && call.getName().equals("saveExplicitStart") && targetArguments == 1;
         }
         if (!origin.equals("saveStart")) {
             return false;
         }
         if (owner.isEquivalentTo(DesiredStore.class)) {
             return originArguments == 2 && call.getName().equals("save") && targetArguments == 1
-                    || originArguments == 3 && call.getName().equals("saveStart") && targetArguments == 2;
+                    || originArguments == 3 && call.getName().equals("saveStart") && targetArguments == 2
+                    || originArguments == 4 && call.getName().equals("saveStart") && targetArguments == 3;
         }
         // The native store's two-argument overload forwards to its own three-argument overload.
         return originArguments == 2 && call.getName().equals("saveStart") && targetArguments == 3

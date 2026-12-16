@@ -210,13 +210,126 @@ class CloudAuthApiTest {
         assertThat(response.getHeader(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
         assertThat(response.getHeader("Referrer-Policy")).isEqualTo("no-referrer");
         String cookie = response.getHeader(HttpHeaders.SET_COOKIE);
-        assertThat(cookie).contains(CloudSessionCookies.NAME + "=tcs_", "Path=/", "Secure", "HttpOnly", "SameSite=Lax")
-                .doesNotContain("Domain=", "Max-Age=", "raw-cloud-jwt-sentinel", "short-code");
+        assertThat(cookie).isNotNull().doesNotContain("Domain=", "raw-cloud-jwt-sentinel", "short-code");
+        String[] parts = cookie.split(";\\s*");
+        assertThat(parts[0]).startsWith(CloudSessionCookies.NAME + "=tcs_");
+        var attributes = java.util.Arrays.asList(java.util.Arrays.copyOfRange(parts, 1, parts.length));
+        assertThat(attributes.stream().filter(attr -> !attr.startsWith("Expires=")).toList())
+                .containsExactlyInAnyOrder("Path=/", "Max-Age=604800", "Secure", "HttpOnly", "SameSite=Lax");
+        assertThat(attributes.stream().filter(attr -> attr.startsWith("Expires=")).toList())
+                .singleElement().asString().endsWith(" GMT");
         assertThat(response.getContentAsString()).isEmpty();
         clock.now = NOW.plusSeconds(20 * 60);
         assertThat(authentication.authenticate(cookieValue(cookie))).isPresent();
         assertThat(exchanges.get()).isEqualTo(1);
         assertThat(validations.get()).isEqualTo(1);
+    }
+
+    @Test
+    void handoffCookieMaxAgeFollowsConfiguredSessionLifetime() throws Exception {
+        CloudSessionService customSessions = new CloudSessionService(store, IDENTITY, new TokenSecrets() {
+            @Override public GeneratedSecret generate() { return new GeneratedSecret("unused", "local-secret", "hash-local-secret"); }
+            @Override public String hash(String raw) { return "hash-" + raw; }
+            @Override public boolean matches(String raw, String hash) { return hash(raw).equals(hash); }
+        }, clock, io.tapstate.control.core.CloudAuthenticationObserver.NONE,
+                java.time.Duration.ofHours(12), java.time.Duration.ofDays(3));
+        CloudAuthenticationService customAuth = new CloudAuthenticationService(
+                (code, cluster) -> "raw-cloud-jwt-sentinel",
+                (jwt, deployment, audience) -> Optional.of(new CloudLoginIdentity(
+                        IDENTITY, "stable-user", "jti-custom", Scope.WRITE, NOW.plusSeconds(900))),
+                customSessions);
+        DefaultListableBeanFactory localBeans = new DefaultListableBeanFactory();
+        localBeans.registerSingleton("mode", AuthenticationMode.CLOUD);
+        localBeans.registerSingleton("cloudAuthentication", customAuth);
+        MockMvc mvc = controllerMvc(localBeans);
+
+        var response = mvc.perform(handoff("short-code"))
+                .andExpect(status().isFound()).andReturn().getResponse();
+        assertThat(response.getHeader(HttpHeaders.SET_COOKIE))
+                .contains(CloudSessionCookies.NAME + "=tcs_", "Max-Age=259200", "Path=/", "Secure", "HttpOnly", "SameSite=Lax")
+                .doesNotContain("Domain=");
+    }
+
+    @ParameterizedTest
+    @MethodSource("validNextTargets")
+    void handoffRedirectsToValidatedRelativeWorkbenchTarget(String next, String expectedLocation) throws Exception {
+        MockMvc mvc = mvc(AuthenticationMode.CLOUD, true, false);
+        var response = mvc.perform(handoff("short-code").param("next", next))
+                .andExpect(status().isFound()).andReturn().getResponse();
+        assertThat(response.getHeader(HttpHeaders.LOCATION)).isEqualTo(expectedLocation);
+        assertThat(response.getHeader(HttpHeaders.SET_COOKIE))
+                .contains(CloudSessionCookies.NAME + "=tcs_", "Max-Age=604800");
+    }
+
+    private static Stream<Arguments> validNextTargets() {
+        return Stream.of(
+                Arguments.of("/", "/"),
+                Arguments.of("/pipelines", "/pipelines"),
+                Arguments.of("/pipelines/", "/pipelines/"),
+                Arguments.of("/pipelines?status=running&page=2", "/pipelines?status=running&page=2"),
+                Arguments.of("/pipelines/p1/monitoring?tab=metrics#lag", "/pipelines/p1/monitoring?tab=metrics#lag"),
+                Arguments.of("/overview", "/overview"),
+                Arguments.of("/sources/s1/my%20table?q=hello world#row 1", "/sources/s1/my%20table?q=hello%20world#row%201"),
+                Arguments.of("/views/v1", "/views/v1"),
+                Arguments.of("/destinations/d1", "/destinations/d1"),
+                Arguments.of("/settings/general", "/settings/general"),
+                Arguments.of("/alerts?severity=high", "/alerts?severity=high"),
+                Arguments.of("/health", "/health"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidNextTargets")
+    void handoffFallsBackToRootForRejectedOrMaliciousNextTargets(String next) throws Exception {
+        MockMvc mvc = mvc(AuthenticationMode.CLOUD, true, false);
+        var response = mvc.perform(handoff("short-code").param("next", next))
+                .andExpect(status().isFound()).andReturn().getResponse();
+        assertThat(response.getHeader(HttpHeaders.LOCATION)).isEqualTo("/");
+        assertThat(response.getHeader(HttpHeaders.SET_COOKIE))
+                .contains(CloudSessionCookies.NAME + "=tcs_", "Max-Age=604800");
+    }
+
+    private static Stream<String> invalidNextTargets() {
+        return Stream.of(
+                "",
+                " ",
+                "//evil.example",
+                "//evil.example/pipelines",
+                "https://evil.example/pipelines",
+                "http://cluster.example/pipelines",
+                "javascript:alert(1)",
+                "/%2fevil",
+                "/%252fevil",
+                "/\\evil",
+                "/%5cevil",
+                "/%255cevil",
+                "/pipelines/../auth/exchange",
+                "/pipelines/%2e%2e/auth/exchange",
+                "/pipelines/%252e%252e/auth",
+                "/pipelines/./runs",
+                "/pipelines//runs",
+                "/auth",
+                "/auth/exchange",
+                "/AUTH/exchange",
+                "/login",
+                "/signed-out",
+                "/api/sources",
+                "/actuator/health",
+                "/unknown-section",
+                "/pipelines-extra",
+                "/pipelines/%ZZ",
+                "/pipelines\r\nX-Injected: 1",
+                "/pipelines?q=ok\nX-Injected: 1");
+    }
+
+    @Test
+    void handoffFallsBackToRootWhenNextExceedsMaxLength() throws Exception {
+        MockMvc mvc = mvc(AuthenticationMode.CLOUD, true, false);
+        String oversized = "/pipelines?q=" + "a".repeat(ExchangeRedirectTarget.MAX_LENGTH);
+        var response = mvc.perform(handoff("short-code").param("next", oversized))
+                .andExpect(status().isFound()).andReturn().getResponse();
+        assertThat(response.getHeader(HttpHeaders.LOCATION)).isEqualTo("/");
+        assertThat(response.getHeader(HttpHeaders.SET_COOKIE))
+                .contains(CloudSessionCookies.NAME + "=tcs_", "Max-Age=604800");
     }
 
     @Test

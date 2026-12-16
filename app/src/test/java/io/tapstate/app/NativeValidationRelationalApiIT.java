@@ -1,10 +1,13 @@
 package io.tapstate.app;
 
 import com.mongodb.client.MongoClients;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.pdk.ConnectorArtifactRegistrar;
 import io.tapstate.adapters.pdk.LocalConnectorArtifacts;
 import io.tapstate.control.core.*;
 import io.tapstate.core.model.*;
+import io.tapstate.core.validation.ValidationError;
 import io.tapstate.spi.store.*;
 import io.tapstate.testsupport.RequiresDocker;
 import java.math.BigDecimal;
@@ -418,10 +421,14 @@ class NativeValidationRelationalApiIT {
 
     private void exercise(String kind,Map<String,Object> source,boolean textOnly,boolean wide,boolean smallerCap,boolean duplicatePages,String nested,GenericContainer sql)throws Exception{
         var storage=NativeAppStorage.createOnPremWithAdmin(MONGO,"relational_http","admin",PASSWORD);
-        try(var schema=io.tapstate.adapters.mongostore.MongoConfigurationDomain.prepareValidationSchema(
-                new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(),null,Duration.ofSeconds(5)),storage.clusterId(),UUID.randomUUID());
+        var configuration = new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
+        try(var schema=MongoConfigurationDomain.prepareValidationSchema(configuration,storage.clusterId(),UUID.randomUUID());
                 var cache=io.tapstate.adapters.mongostore.MongoCacheDomain.connect(new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,storage.cacheUri(),storage.cacheDatabase(),null),Duration.ofSeconds(5),"relational-http-fixture")){
             schema.prepareCache(cache);while(!schema.advance(20).ready()){}
+        }
+        if ("json".equals(nested)) {
+            assertThat(MongoConfigurationDomain.prepareValidationAlerts(configuration, storage.clusterId(),
+                    "fixture-installation", StorageBinding.Mode.OP, UUID.randomUUID()).ready()).isTrue();
         }
         var targetName="relational_http_"+UUID.randomUUID().toString().replace("-","");
         try(var observer=MongoClients.create(storage.configurationUri())){
@@ -513,13 +520,28 @@ class NativeValidationRelationalApiIT {
                         var saved=post(http,write,"save",Map.of("input",input,"fingerprint",evaluated.get("fingerprint"),"commandId",UUID.randomUUID().toString(),"historyLimit",10,"scheduleEnabled",false));
                         var operation=Map.<String,Object>of("context",evaluated.get("context"),"pipeline","flow","task","full_column","taskGeneration",saved.get("taskGeneration"),"revision","1","sequence","1","command",UUID.randomUUID().toString());
                         var report=runWithFailure(http,write,read,operation);
-                        assertThat(report).containsEntry("terminal","FAILED");assertThat(report.get("result").toString()).startsWith("INCOMPLETE");
+                        assertThat(report).containsEntry("terminal", "FAILED").containsEntry("result", "INCOMPLETE")
+                                .containsEntry("closed", true);
+                        assertThat((Map<String, Object>) report.get("failure"))
+                                .containsEntry("code", ValidationError.VALUE_LIMIT_EXCEEDED.code())
+                                .containsEntry("params", Map.of("limit", "bytes"));
+                        assertThat(post(http, read, "progress", operation)).containsEntry("original", operation)
+                                .containsEntry("state", "FAILED").containsEntry("admitted", true);
                     }
                     for(String method:List.of("COUNT","UNIQUE_KEY")){
                         String task=method.toLowerCase(Locale.ROOT);var input=selection(task,method);var evaluated=post(http,write,"evaluate",input);
                         var saved=post(http,write,"save",Map.of("input",input,"fingerprint",evaluated.get("fingerprint"),"commandId",UUID.randomUUID().toString(),"historyLimit",10,"scheduleEnabled",false));
                         var operation=Map.<String,Object>of("context",evaluated.get("context"),"pipeline","flow","task",task,"taskGeneration",saved.get("taskGeneration"),"revision","1","sequence","1","command",UUID.randomUUID().toString());
-                        assertThat(run(http,write,read,operation)).containsEntry("result","COMPLETE_NO_ISSUES_OBSERVED").containsEntry("rootCount","0");
+                        var report = run(http, write, read, operation);
+                        assertThat(report).containsEntry("result", "COMPLETE_NO_ISSUES_OBSERVED").containsEntry("rootCount", "0");
+                        if ("json".equals(nested) && "COUNT".equals(method)) {
+                            assertThat((List<Map<String, Object>>) report.get("counts")).hasSize(2)
+                                    .allSatisfy(count -> assertThat(count).containsEntry("source", "2")
+                                            .containsEntry("target", "2").containsEntry("difference", "0"));
+                        }
+                    }
+                    if ("json".equals(nested)) {
+                        verifyScalarColumns(http, write, read);
                     }
                     assertThat(StoredArtifacts.requireSource(artifacts,"input").config()).isEqualTo(source);
                     return;
@@ -627,6 +649,26 @@ class NativeValidationRelationalApiIT {
             }finally{for(var name:List.of(targetName,storage.configurationDatabase(),storage.cacheDatabase(),storage.masterDatabase()))observer.getDatabase(name).drop();}
         }
     }
+    private static void verifyScalarColumns(RestClient http, String write, String read) {
+        String task = "scalar_columns";
+        var input = new LinkedHashMap<>(selection(task, "FULL_COLUMN"));
+        var mappings = (List<Map<String, Object>>) input.get("mappings");
+        input.put("mappings", mappings.stream().filter(mapping -> "items".equals(mapping.get("mappingId"))).toList());
+        var confirmations = (Map<String, Object>) input.get("confirmations");
+        input.put("confirmations", Map.of("items", confirmations.get("items")));
+        var evaluated = post(http, write, "evaluate", input);
+        var saved = post(http, write, "save", Map.of("input", input, "fingerprint", evaluated.get("fingerprint"),
+                "commandId", UUID.randomUUID().toString(), "historyLimit", 10, "scheduleEnabled", false));
+        var operation = Map.<String, Object>of("context", evaluated.get("context"), "pipeline", "flow",
+                "task", task, "taskGeneration", saved.get("taskGeneration"), "revision", "1", "sequence", "1",
+                "command", UUID.randomUUID().toString());
+        var report = run(http, write, read, operation);
+        assertThat(report).containsEntry("method", "FULL_COLUMN").containsEntry("result", "COMPLETE_NO_ISSUES_OBSERVED")
+                .containsEntry("rootCount", "0");
+        assertThat((List<Map<String, Object>>) report.get("mappings")).singleElement()
+                .satisfies(mapping -> assertThat(mapping).containsEntry("id", "items"));
+    }
+
     private static void collectMultiplicity(Object value,List<String> counts){
         if(value instanceof Map<?,?> map){
             if("occurrences".equals(map.get("name"))&&map.get("value") instanceof Map<?,?> scalar)counts.add(String.valueOf(scalar.get("value")));
