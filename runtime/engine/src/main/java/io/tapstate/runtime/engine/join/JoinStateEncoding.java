@@ -137,14 +137,14 @@ public final class JoinStateEncoding {
     }
 
     private static Object value(Object item, int depth) {
+        if (item == null) return null;
         // A nested map adds three BSON levels. Bound each segment, retaining the same typed
         // representation inside deep subtrees without changing ordinary flat rows.
         if (depth == 24 && (item instanceof Map || item instanceof Collection
-                || item instanceof ConvertedValue || item != null && item.getClass().isArray())) {
+                || item instanceof ConvertedValue || item.getClass().isArray())) {
             return tag("subtree", JsonWriter.write(value(item, 0)));
         }
         return switch (item) {
-            case null -> null;
             case Boolean b -> b;
             case String s -> text(s);
             case Integer i -> integer(i);

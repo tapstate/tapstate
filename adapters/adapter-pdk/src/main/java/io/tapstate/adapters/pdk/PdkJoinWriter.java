@@ -257,7 +257,8 @@ public final class PdkJoinWriter implements AutoCloseable {
     private static Object carryBinary(Object value, boolean counted) {
         return switch (value) {
             case Bytes bytes -> new ConvertedValue(bytes, null, "TapBinaryValue", null, null);
-            case ConvertedValue c when counted -> {
+            case ConvertedValue c -> {
+                if (!counted) yield c;
                 if (c.value() instanceof Bytes bytes) yield carryBinary(bytes, true);
                 // Preserve origins needed to restore other native types, including nested identifiers.
                 var inner = countedValue(c.value());

@@ -128,7 +128,7 @@ final class NestStateEncoding {
     @SuppressWarnings("unchecked")
     static Map<String, Object> row(Object value) {
         if (value == null) return null;
-        Map<?, ?> map = (Map<?, ?>) readValue(value);
+        Map<?, ?> map = (Map<?, ?>) Objects.requireNonNull(readValue(value));
         map.keySet().forEach(NestStateEncoding::string);
         return (Map<String, Object>) map;
     }
@@ -259,12 +259,12 @@ final class NestStateEncoding {
     static Object value(Object value) { return value(value, 0); }
 
     private static Object value(Object value, int depth) {
+        if (value == null) return null;
         if (depth == 24 && (value instanceof Map || value instanceof Collection
-                || value instanceof ConvertedValue || value != null && value.getClass().isArray())) {
+                || value instanceof ConvertedValue || value.getClass().isArray())) {
             return tagged("subtree", JsonWriter.write(value(value, 0)));
         }
         return switch (value) {
-            case null -> null;
             case String s -> text(s);
             case Boolean b -> b;
             case Integer i -> i32(i);

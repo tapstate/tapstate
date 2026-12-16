@@ -363,9 +363,13 @@ class MongoCacheSrsStoresIT {
             var copy = acquire.apply("copy");
             resumed.coordinate(List.of(copy));
             assertThat(copy.pending().orElseThrow().operation()).isEqualTo(pending.operation());
+            assertThat(resumed.recoveryInput("41")).containsExactly(row);
+            code(() -> resumed.recoveryInput("another-fact"), IoError.DOCUMENT_UNREADABLE);
             copy.committed(pending.operation());
             copy.settle(pending.operation());
             resumed.confirmPrivate("41", true);
+            assertThat(resumed.nextCoveredFact(null)).contains("41");
+            assertThat(resumed.nextCoveredFact("41")).isEmpty();
             resumed.finishScan(scan);
             assertThat(copy.checkpoint()).isEqualTo(resumed.checkpoint());
             var event = new MongoJoinResultStore.Event("orders", 1, 11);

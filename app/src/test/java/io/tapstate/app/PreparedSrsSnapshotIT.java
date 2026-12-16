@@ -220,8 +220,43 @@ class PreparedSrsSnapshotIT {
                 assertThat(restart.prepared().results().checkpoint().complete()).isTrue();
                 assertThat(restart.prepared().results().reclaim()).isZero();
                 assertThat(privateState.fact("42")).isEqualTo(fact);
+                verifyReplayedFactChanges(restart.prepared(), resumed, privateState, totals);
             }
         });
+    }
+
+    private static void verifyReplayedFactChanges(JoinReplicaPreparation prepared, JoinReplicaFullLoad resumed,
+            io.tapstate.runtime.engine.join.JoinStores state, List<Long> targetCounts) {
+        var change = new JoinReplicaChanges(prepared, resumed, state, "o", List.of("id"),
+                row -> row.get("id").toString(), () -> {});
+        var newRow = Map.<String, Object>of("id", 44, "code", 7, "unchanged", "kept", "scratch", "remove");
+        var inserted = Envelope.insert(1L, "t1", newRow, null).withOrder(new SourceOrder(1, 0));
+        change.accept(inserted);
+        assertThat(state.fact("44")).isEqualTo(newRow);
+        assertThat(targetCounts.getLast()).isEqualTo(4L);
+        int afterInsert = targetCounts.size();
+        change.accept(inserted);
+        assertThat(targetCounts).hasSize(afterInsert);
+
+        var key = Map.<String, Object>of("id", 44);
+        var sparse = Envelope.update(2L, "t1", key, Map.of("id", 44, "code", 99), null)
+                .withOrder(new SourceOrder(1, 1))
+                .withRowDelta(new io.tapstate.core.event.RowDelta("id", List.of("code"), List.of("scratch"), false));
+        change.accept(sparse);
+        assertThat(state.fact("44")).containsExactlyInAnyOrderEntriesOf(
+                Map.of("id", 44, "code", 99, "unchanged", "kept"));
+        assertThat(targetCounts.getLast()).isEqualTo(2L);
+
+        change.accept(Envelope.delete(3L, "t1", key, null).withOrder(new SourceOrder(1, 2)));
+        assertThat(state.fact("44")).isNull();
+        assertThat(state.fact("42")).containsEntry("code", 7);
+        assertThat(prepared.results().openEvent()).isEmpty();
+        assertThatThrownBy(() -> change.accept(Envelope.insert(5L, "t1", newRow, null)
+                .withOrder(new SourceOrder(1, 4))))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.JOIN_TARGET_UNPROVEN));
+        assertThat(state.fact("44")).isNull();
+        assertThat(targetCounts.getLast()).isEqualTo(2L);
     }
 
     @Test void aFreshArrivalReceiptSkipsItsDuplicateReadAndStillPinsBeforeRows() throws Exception {

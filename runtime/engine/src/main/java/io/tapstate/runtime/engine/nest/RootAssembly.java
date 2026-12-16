@@ -331,7 +331,7 @@ public final class RootAssembly implements Serializable {
         var nodes = new LinkedHashMap<Object, List<ElementNode>>();
         for (var root : roots) {
             if (!root.rootPresent && !transferring) continue;
-            var parent = transfer == null ? root.children : root.nodeAt(transfer).children();
+            var parent = transfer == null ? root.children : Objects.requireNonNull(root.nodeAt(transfer), "verified transfer subtree").children();
             for (var slot : slotsAt(parent, path, !transferring)) {
                 for (var node : slot.values()) {
                     if (!node.replicaKey || node.image != null) continue;

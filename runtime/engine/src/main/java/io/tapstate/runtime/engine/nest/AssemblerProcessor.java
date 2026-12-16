@@ -789,8 +789,13 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     AssemblerProcessor withReplicaSnapshotRows(NestBinding.ReplicaSnapshotRows snapshotRows) {
         replicaSnapshotRows = snapshotRows;
-        snapshotBranches = snapshotRows == null ? List.of() : snapshotRows.branches();
         retainedChildKeys.clear();
+        if (snapshotRows == null) {
+            snapshotBranches = List.of();
+            coveredSnapshotOrdinals = Set.of();
+            return this;
+        }
+        snapshotBranches = snapshotRows.branches();
         for (var branch : snapshotBranches) {
             if (branch.lookup() != null) continue;
             var fields = new LinkedHashSet<>(snapshotRows.rowKey(branch.ordinal()));
@@ -800,7 +805,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             }
             retainedChildKeys.put(branch.ordinal(), List.copyOf(fields));
         }
-        coveredSnapshotOrdinals = snapshotRows == null || !snapshotBranches.isEmpty()
+        coveredSnapshotOrdinals = !snapshotBranches.isEmpty()
                 ? Set.of() : Set.copyOf(snapshotRows.coveredOrdinals());
         return this;
     }

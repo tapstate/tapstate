@@ -40,6 +40,41 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 class RootStateBatchTest {
+    @Test void preparedReferenceRowsShareLookupRegistrationAndKeepUnmatchedParents() {
+        var topology = NestTopology.compile("p", "doc", nest("policy", List.of("policy_id"),
+                embed("customer", "customer_id", "customer_id", EmbedAs.OBJECT, "customer", List.of())), tables());
+        var branches = topology.snapshotBranches();
+        assertThat(branches).hasSize(1);
+        var branch = branches.getFirst();
+        assertThat(branch.lookup()).isNotNull();
+        NestBinding.ReplicaSnapshotRows rows = new NestBinding.ReplicaSnapshotRows() {
+            @Override public Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                throw new AssertionError("already supplied the prepared read");
+            }
+            @Override public List<NestTopology.Branch> branches() { return branches; }
+            @Override public List<String> rowKey(int ordinal) { return List.of("customer_id"); }
+        };
+        var roots = List.of(
+                Envelope.read(1, "policy", row("policy_id", "P1", "customer_id", "C1"), null).withOrder(SNAPSHOT),
+                Envelope.read(1, "policy", row("policy_id", "P2", "customer_id", "C1"), null).withOrder(SNAPSHOT),
+                Envelope.read(1, "policy", row("policy_id", "P3", "customer_id", "missing"), null).withOrder(SNAPSHOT));
+        var selected = Envelope.read(1, "customer", row("customer_id", "C1", "name", "Alice"), null).withOrder(SNAPSHOT);
+        var wave = NestSnapshotProcessor.assemble(topology, roots,
+                List.of(new NestBinding.SnapshotChild(branch.ordinal(), selected)), rows);
+        assertThat(wave.roots()).hasSize(3);
+        var lookup = branch.lookup().mapName();
+        for (int i = 0; i < 2; i++) {
+            assertThat(wave.roots().get(i).f1().references().get(lookup).get(List.of("C1")))
+                    .isEqualTo(selected.after());
+        }
+        assertThat(wave.roots().get(2).f1().references().get(lookup).get(List.of("missing"))).isEmpty();
+        assertThat(wave.registrations()).hasSize(2);
+        var shared = wave.registrations().stream().map(NestSnapshotProcessor.Send::registration)
+                .filter(registration -> registration.key().equals(List.of("C1"))).findFirst().orElseThrow();
+        assertThat(shared.referrers()).containsExactly(List.of("P1"), List.of("P2"));
+        assertThat(shared.selection()).containsEntry("customer_id", "C1");
+    }
+
     @Test
     void commitsAtSixteenDistinctKeysOrThirtyMilliseconds() {
         var clock = new AtomicLong();

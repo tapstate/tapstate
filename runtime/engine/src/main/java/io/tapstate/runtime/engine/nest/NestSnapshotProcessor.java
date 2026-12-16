@@ -113,7 +113,7 @@ final class NestSnapshotProcessor extends AbstractProcessor implements Staged {
         if (timer == null) {
             // Acquire the handles on the Jet processor thread before starting the worker.
             var member = context.hazelcastInstance();
-            var execution = member != null && member.getConfig().getJetConfig().isEnabled()
+            var execution = member.getConfig().getJetConfig().isEnabled()
                     ? JetLiveExecution.current(member, context.jobId()) : java.util.OptionalLong.empty();
             timer = execution.isPresent() && execution.getAsLong() == context.executionId()
                     ? StageTimer.of(stage(), context, StageTimer.Publication.WORKER) : StageTimer.none(stage());

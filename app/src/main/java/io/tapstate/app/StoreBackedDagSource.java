@@ -1815,6 +1815,7 @@ final class StoreBackedDagSource implements DagSource {
         Map<String, String> sourceIds = sourceIdByTable(pipeline, sourceVertices);
         var replacements = new LinkedHashMap<String, String>();
         if (replicaSnapshot) {
+            var pass = java.util.Objects.requireNonNull(operators, "replica Join requires a scoped execution").pass();
             requireDirectJoin(pipeline, compiledJoins, serving.landing());
             String step = compiledJoins.keySet().iterator().next();
             for (var output : ((ServeBlock.Inline) pipeline.serve()).sync()) {
@@ -1822,13 +1823,13 @@ final class StoreBackedDagSource implements DagSource {
                 var resolved = verifiedPlan.bind(syncNodeId(output), TargetModelResolver.syncTargets(
                         serving.targets(), serving.landing(), output, sourceIds));
                 var target = joinTargetBinding(pipeline, output, resolved.get(step));
-                var first = ((ThreeLayerStorePort) storePort).requireSubmittedJoin(operators.pass(), step, target.contract());
+                var first = ((ThreeLayerStorePort) storePort).requireSubmittedJoin(pass, step, target.contract());
                 if (!(sinkWriterBinder instanceof PdkSinkWriterBinder binder) || binder.provisioner == null)
                     throw NativeJoinTargetApplications.refused(pipelineId);
                 new io.tapstate.adapters.pdk.PdkSinkPort(binder.provisioner)
                         .withCatalogFallback(io.tapstate.adapters.mongostore.MongoTargetCatalogProbe::read)
                         .checkJoinTarget(target.config(), target.table(), first);
-                if (first && operators.pass().scope().stateGeneration() > 1)
+                if (first && pass.scope().stateGeneration() > 1)
                     replacements.put(syncNodeId(output), target.contract());
             }
         } else requireFactKeyPublishedWhereAWriteMatchesOnIt(pipeline, compiledJoins, serving.streams());
@@ -4136,8 +4137,9 @@ final class StoreBackedDagSource implements DagSource {
         var run = children.getFirst().replica().run();
         var root = sources.values().stream().filter(v -> v.sourceId().equals(run.sourceId())
                 && !capture.replicaCoveredTables(v.sourceId()).contains(v.table())).toList();
-        if (root.size() != 1 || !root.getFirst().stream().equals(root.getFirst().table())
-                || !tableForVertex(root.getFirst()).primaryKey().equals(owner.partitionKey())) return null;
+        if (root.size() != 1 || !root.getFirst().stream().equals(root.getFirst().table())) return null;
+        var rootTable = tableForVertex(root.getFirst());
+        if (rootTable == null || !rootTable.primaryKey().equals(owner.partitionKey())) return null;
         var target = ViewTargetResolver.resolve(view, viewStoreId());
         return new ScopedNestLoad(run, ref.ref(), owner.name(), root.getFirst().table(), target.collection(), view.primaryKey());
     }

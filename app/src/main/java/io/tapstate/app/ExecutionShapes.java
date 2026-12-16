@@ -344,11 +344,12 @@ final class ExecutionShapes {
     private static NodeParallelism planned(String pipelineId, ParallelismPlanner.Decision decision) {
         return switch (decision) {
             case ParallelismPlanner.Planned planned -> planned.parallelism();
-            case ParallelismPlanner.Refused refused when refused.singleton() != null ->
+            case ParallelismPlanner.Refused refused -> {
+                if (refused.singleton() != null) {
                     throw new TapstateException(ActuationError.PARALLELISM_NEEDS_A_KEY, Map.of(
                             "pipeline", pipelineId, "node", refused.node(), "requested", refused.requested(),
                             "reason", refused.singleton().id()), null);
-            case ParallelismPlanner.Refused refused -> {
+                }
                 StringJoiner candidates = new StringJoiner("; ");
                 refused.brokenLimits().forEach((local, limit) ->
                         candidates.add(local + " per member breaks " + limit));

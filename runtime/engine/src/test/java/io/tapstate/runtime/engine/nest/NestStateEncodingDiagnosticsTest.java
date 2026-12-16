@@ -13,6 +13,67 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class NestStateEncodingDiagnosticsTest {
+    @Test void malformedTypedColdValuesFailWithoutExposingTheirContents() {
+        var invalid = List.of(
+                "{\"type\":\"array\",\"component\":\"java.lang.Runtime\",\"value\":[]}",
+                "{\"type\":\"array\",\"component\":\"int[wrong]\",\"value\":[]}",
+                "{\"type\":\"utf16\",\"value\":{\"$binary\":{\"base64\":\"AA==\",\"subType\":\"00\"}}}",
+                "{\"type\":\"utf16\",\"value\":{\"$binary\":{\"base64\":\"AAA=\",\"subType\":\"01\"}}}",
+                "{\"type\":\"set\",\"value\":[true,true]}",
+                "{\"type\":\"localDate\",\"value\":\"private-invalid-date\"}",
+                "{\"type\":\"unrecognized\",\"value\":\"private-value\"}");
+        for (String value : invalid) {
+            String payload = "{\"kind\":\"lookup\",\"payloadVersion\":{\"$numberInt\":\"1\"},\"payload\":{\"type\":\"map\",\"value\":[[\"value\"," + value + "]]}}";
+            assertThatThrownBy(() -> NestStateEncoding.decode("lookup", payload.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.DOCUMENT_UNREADABLE);
+                        assertThat(failure.getCause()).isNull();
+                        assertThat(failure.args().toString()).doesNotContain("private-invalid-date", "private-value");
+                    });
+        }
+    }
+
+    @Test void coldRowsPreserveSupportedScalarTypesAndExactTemporalValues() {
+        var instant = java.time.Instant.parse("2026-12-16T01:02:03.123456789Z");
+        var values = java.util.Arrays.asList(null, true, "plain", "paired \uD83D\uDE00", "unpaired \uD800",
+                3, 4L, 1.25D, (short) 2, (byte) 1, 1.5F, '\uD800',
+                new java.math.BigInteger("123456789012345678901"), new java.math.BigDecimal("1.2300"),
+                instant, java.time.LocalDate.of(2026, 12, 16), java.time.LocalTime.of(1, 2, 3, 123),
+                java.time.LocalDateTime.of(2026, 12, 16, 1, 2, 3, 123),
+                java.time.OffsetTime.parse("01:02:03.000000123+08:00"),
+                java.time.OffsetDateTime.parse("2026-12-16T01:02:03.000000123+08:00"),
+                java.time.ZonedDateTime.parse("2026-12-16T01:02:03.000000123+08:00[Asia/Shanghai]"),
+                java.time.Year.of(2026), new java.util.UUID(7, 11), new java.util.Date(123456789L),
+                java.sql.Timestamp.from(instant), new java.sql.Date(123456789L), new java.sql.Time(123456789L));
+        for (Object original : values) {
+            var row = new java.util.LinkedHashMap<String, Object>();
+            row.put("value", original);
+            byte[] encoded = NestStateEncoding.encode(row);
+            var restored = (Map<?, ?>) NestStateEncoding.decode("lookup", encoded);
+            assertThat(restored.containsKey("value")).isTrue();
+            Object actual = restored.get("value");
+            assertThat(actual).isEqualTo(original);
+            if (original != null) assertThat(actual.getClass()).isEqualTo(original.getClass());
+        }
+    }
+
+    @Test void coldRowsRetainPrimitiveAndNullableWrapperArrayTypes() {
+        for (Object original : java.util.List.of(new boolean[]{true, false}, new short[]{1, 2},
+                new long[]{1, 2}, new char[]{'x', '\uD800'}, new float[]{1.5F}, new double[]{1.25D},
+                new Boolean[]{true, null}, new Byte[]{1, null}, new Short[]{2, null},
+                new Character[]{'x', null}, new Float[]{1.5F, null}, new Double[]{1.25D, null},
+                new java.math.BigInteger[]{java.math.BigInteger.TEN, null},
+                new java.time.LocalDate[]{java.time.LocalDate.of(2026, 12, 16), null},
+                new Object[][]{{1, "x"}, {null, true}})) {
+            var row = Map.<String, Object>of("value", original);
+            byte[] encoded = NestStateEncoding.encode(row);
+            var restored = (Map<?, ?>) NestStateEncoding.decode("lookup", encoded);
+            Object actual = restored.get("value");
+            assertThat(actual.getClass()).isEqualTo(original.getClass());
+            assertThat(java.util.Objects.deepEquals(actual, original)).isTrue();
+        }
+    }
+
     @Test void aValueTheColdFormatCannotEncodeReportsItsOwnCode() {
         var root = new RootAssembly();
         root.applyRoot(Map.of("value", new Object()), new SourceOrder(1, 1));

@@ -244,8 +244,8 @@ final class JoinReplicaMatches {
         if (shared == null) return store.snapshot(indexes, view -> expand(view, fact, sources, new ArrayList<>(), stage));
         // Sample before opening the snapshot. A newer revision cannot be assigned to an older page.
         var table = aliases.getFirst().dimension().table();
-        var held = shared.controls.load(table.id()).orElse(null);
-        long stamp = table.readable(held) ? held.revision() : -1;
+        long stamp = shared.controls.load(table.id())
+                .filter(table::readable).map(io.tapstate.spi.store.SrsReplicaControl::revision).orElse(-1L);
         return store.snapshot(indexes, view -> {
             SrsReplicaScan.View lookup = (index, equality, limit, emit) ->
                     shared.scan(stamp, view, index, equality, limit, emit);

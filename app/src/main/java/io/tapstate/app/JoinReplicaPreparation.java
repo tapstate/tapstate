@@ -147,7 +147,7 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                     snapshot.snapshotEpoch(), snapshot.sourcePosition(), pinnedFloor, generation, keyVersion)));
         }
         var lookup = (SrsReplicaScan) cache.srsReplicaLookup(fact.cacheScope(), active);
-        var matches = new JoinReplicaMatches(plan, dimensions, lookup, new SrsReplicaScan.Budget(256, 1024 * 1024));
+        var matches = new JoinReplicaMatches(plan, dimensions, lookup, new SrsReplicaScan.Budget(256, 1024L * 1024));
         if (!matches.prepare()) {
             for (var dimension : dimensions.values()) {
                 var id = dimension.table().id();

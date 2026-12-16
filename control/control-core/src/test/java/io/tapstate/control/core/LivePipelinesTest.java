@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -180,8 +181,9 @@ class LivePipelinesTest {
     void aRunningDirectPipelineDoesNotBlockSharedLogShutdown() {
         state.put("p1", PipelineState.RUNNING);
         desired.put("p1", PipelineState.RUNNING);
-        live.refuseBufferingChangeWhileLive(source("orders", true), source("orders", false),
-                List.of(source("orders", true), pipelineWithSwitch("p1", "orders", false)));
+        assertThatCode(() -> live.refuseBufferingChangeWhileLive(source("orders", true), source("orders", false),
+                List.of(source("orders", true), pipelineWithSwitch("p1", "orders", false))))
+                .doesNotThrowAnyException();
     }
 
     @Test
