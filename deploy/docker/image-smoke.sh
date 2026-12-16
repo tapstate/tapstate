@@ -108,7 +108,7 @@ is_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || e
 run_image_maven() {
   local remaining
   if [[ -z ${TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS:-} ]]; then
-    "$@"
+    "$@" -q
     return
   fi
 
@@ -118,12 +118,16 @@ run_image_maven() {
     return 124
   fi
   # Give active transfers time to finish while bounding stalled requests and server backoff.
-  timeout --verbose --kill-after=10s "${remaining}s" "$@" \
+  local started=$SECONDS
+  bold "Running Maven ${!#} (${remaining}s left in the Maven budget)"
+  timeout --verbose --kill-after=10s "${remaining}s" "$@" -B -ntp \
     --settings "$TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS" \
+    -Dmaven.repo.local="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:?Maven dependency cache path is required}" \
     -Daether.transport.http.connectTimeout=10000 \
     -Daether.transport.http.requestTimeout=60000 \
     -Daether.transport.http.retryHandler.count.central=2 \
-    -Daether.transport.http.retryHandler.intervalMax.central=30000
+    -Daether.transport.http.retryHandler.intervalMax.central=30000 || return
+  bold "Maven ${!#} completed in $(( SECONDS - started ))s"
 }
 
 if [[ $DO_BUILD -eq 1 ]]; then
@@ -165,8 +169,11 @@ COMPILER
   # one and make the Dockerfile's single-file COPY glob match two files and fail.
   bold "building boot jar (mvn -pl app -am clean package -DskipTests)…"
   maven_budget_minutes=20
+  if [[ -n ${TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS:-} && ${TAPSTATE_IMAGE_SMOKE_MAVEN_CACHE_HIT:-} != true ]]; then
+    maven_budget_minutes=35
+  fi
   maven_deadline=$(( SECONDS + maven_budget_minutes * 60 ))
-  ( cd "$REPO_ROOT" && run_image_maven mvn -q -pl app -am clean )
+  ( cd "$REPO_ROOT" && run_image_maven mvn -pl app -am clean )
   ( cd "$REPO_ROOT" && bash scripts/prepare-web-assets.sh \
       --web-root "$WEB" \
       --web-revision "$WEB_REVISION" \
@@ -174,7 +181,7 @@ COMPILER
       --tapstate-revision "$TAPSTATE_REVISION" \
       --release-version "$RELEASE_VERSION" \
       --output app/target/generated-resources/tapstate-web )
-  ( cd "$REPO_ROOT" && run_image_maven mvn -q -pl app -am -DskipTests package )
+  ( cd "$REPO_ROOT" && run_image_maven mvn -pl app -am -DskipTests package )
   bold "building image $IMAGE (docker build -f $DOCKERFILE)…"
   FILES_SHA256="$(sed -n 's/^files.sha256=//p' "$REPO_ROOT/app/target/generated-resources/tapstate-web/META-INF/tapstate-web.properties")"
   ( cd "$REPO_ROOT" && docker build -f "$DOCKERFILE" -t "$IMAGE" \

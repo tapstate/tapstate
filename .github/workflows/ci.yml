@@ -1268,7 +1268,13 @@ jobs:
         with:
           distribution: temurin
           java-version: "21.0.13+9.0.LTS"
-          cache: maven
+          cache: ${{ matrix.arch == 'arm64' && 'maven' || '' }}
+      - uses: actions/cache/restore@v4
+        id: image-maven-cache
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (matrix.arch == 'amd64') }}
+        with:
+          path: ${{ runner.temp }}/image-smoke-m2
+          key: image-smoke-maven-v1-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('**/pom.xml', '.mvn/**', '.github/scripts/connector-maven-inputs.py', '.github/workflows/ci.yml') }}
       - name: Verify exact Java build
         if: needs.shard-plan.outputs.docs-only != 'true'
         shell: bash
@@ -1281,11 +1287,18 @@ jobs:
         if: needs.shard-plan.outputs.docs-only != 'true'
         env:
           TAPSTATE_TEST_CLOUD_RELEASE_DIR: ${{ runner.temp }}/image-test-release
+          TAPSTATE_IMAGE_SMOKE_MAVEN_CACHE_HIT: ${{ steps.image-maven-cache.outputs.cache-hit }}
         run: |
           if [[ "$RUNNER_ARCH" == X64 ]]; then
             settings="$RUNNER_TEMP/image-smoke-maven-settings.xml"
             python3 .github/scripts/connector-maven-inputs.py mirror-settings "$HOME/.m2/settings.xml" "$settings"
             export TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS="$settings"
+            export TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY="$RUNNER_TEMP/image-smoke-m2"
           fi
           python3 deploy/cloud/prepare-test-inputs.py --output "$TAPSTATE_TEST_CLOUD_RELEASE_DIR"
           bash deploy/docker/image-smoke.sh --build
+      - uses: actions/cache/save@v4
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (matrix.arch == 'amd64' && steps.image-maven-cache.outputs.cache-hit != 'true') }}
+        with:
+          path: ${{ runner.temp }}/image-smoke-m2
+          key: ${{ steps.image-maven-cache.outputs.cache-primary-key }}
