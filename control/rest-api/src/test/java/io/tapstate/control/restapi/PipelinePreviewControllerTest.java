@@ -187,6 +187,70 @@ class PipelinePreviewControllerTest {
     }
 
     @Test
+    void localizesAnyRegisteredCatalogFailureIncludingReasonAndSolution() throws IOException {
+        var nestDef = io.tapstate.core.common.NestErrorDefinitions.EMBED_TARGET_NOT_PARENT_KEY;
+        var nestParams = Map.<String, Object>of("embedPath", "items", "fields", "case_no",
+                "parentKey", "hospital_code, case_no");
+        var nestFailure = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", nestDef.code(), "reason", "Original reason", "params", nestParams));
+        var json = new ObjectMapper();
+        for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
+            var output = new ByteArrayOutputStream();
+            PipelinePreviewController.writeEvents(json, output, new TestSession(nestFailure), locale);
+            var payload = json.readTree(output.toByteArray()).get("payload");
+            var expected = io.tapstate.messages.MessageCatalog.bundled().render(nestDef.code(), nestParams, locale);
+            assertThat(payload.get("code").asText()).isEqualTo(nestDef.code());
+            assertThat(payload.get("params")).isEqualTo(json.valueToTree(nestParams));
+            assertThat(payload.get("reason").asText()).isEqualTo(expected.message());
+            assertThat(payload.get("solution").asText()).isEqualTo(expected.solution());
+        }
+
+        var numericDef = io.tapstate.core.common.NestErrorDefinitions.RESOLVER_VERTEX_LIMIT_EXCEEDED;
+        var numericParams = Map.<String, Object>of("vertices", 33, "limit", 32);
+        var numericFailure = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", numericDef.code(), "reason", "Original limit", "params", numericParams));
+        var numericOutput = new ByteArrayOutputStream();
+        PipelinePreviewController.writeEvents(json, numericOutput, new TestSession(numericFailure), Locale.SIMPLIFIED_CHINESE);
+        var numericPayload = json.readTree(numericOutput.toByteArray()).get("payload");
+        var expectedNumeric = io.tapstate.messages.MessageCatalog.bundled()
+                .render(numericDef.code(), numericParams, Locale.SIMPLIFIED_CHINESE);
+        assertThat(numericPayload.get("reason").asText()).isEqualTo(expectedNumeric.message());
+        assertThat(numericPayload.get("solution").asText()).isEqualTo(expectedNumeric.solution());
+
+        var unknownFailure = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", "TS9999999", "reason", "Unregistered reason", "params", Map.of("k", "v")));
+        var unknownOutput = new ByteArrayOutputStream();
+        PipelinePreviewController.writeEvents(json, unknownOutput, new TestSession(unknownFailure), Locale.SIMPLIFIED_CHINESE);
+        var unknownPayload = json.readTree(unknownOutput.toByteArray()).get("payload");
+        assertThat(unknownPayload.get("reason").asText()).isEqualTo("Unregistered reason");
+        assertThat(unknownPayload.has("solution")).isFalse();
+
+        var nonScalarParams = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", nestDef.code(), "reason", "Original non-scalar",
+                        "params", Map.of("embedPath", List.of("items"), "fields", "case_no", "parentKey", "k")));
+        var nonScalarOutput = new ByteArrayOutputStream();
+        PipelinePreviewController.writeEvents(json, nonScalarOutput, new TestSession(nonScalarParams), Locale.SIMPLIFIED_CHINESE);
+        assertThat(json.readTree(nonScalarOutput.toByteArray()).get("payload").get("reason").asText())
+                .isEqualTo("Original non-scalar");
+
+        var noParams = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", ActuationErrorDefinitions.PREVIEW_REFUSED.code(), "reason", "Explicit refusal"));
+        var noParamsOutput = new ByteArrayOutputStream();
+        PipelinePreviewController.writeEvents(json, noParamsOutput, new TestSession(noParams), Locale.SIMPLIFIED_CHINESE);
+        var noParamsPayload = json.readTree(noParamsOutput.toByteArray()).get("payload");
+        assertThat(noParamsPayload.get("reason").asText()).isEqualTo("Explicit refusal");
+        assertThat(noParamsPayload.has("solution")).isFalse();
+
+        var booleanParam = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", io.tapstate.core.common.PipelineDraftErrorDefinitions.NOT_FOUND.code(),
+                        "reason", "Original", "params", Map.of("id", true)));
+        var booleanOutput = new ByteArrayOutputStream();
+        PipelinePreviewController.writeEvents(json, booleanOutput, new TestSession(booleanParam), Locale.ENGLISH);
+        assertThat(json.readTree(booleanOutput.toByteArray()).get("payload").get("reason").asText())
+                .contains("true");
+    }
+
+    @Test
     void keepsTheServletOutputOpenForEveryEventUntilItsOwnerClosesIt() throws IOException {
         ObjectMapper json = new ObjectMapper();
         TestSession session = new TestSession(event("sample.completed"), event("run.completed"));

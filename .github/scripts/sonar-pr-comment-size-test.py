@@ -103,6 +103,7 @@ Path('accepted-comment.md').write_text(body, encoding='utf-8')
                     "LC_ALL": "C",
                     "SONAR_HOST_URL": "https://sonar.example.invalid",
                     "SONAR_TOKEN": "fixture-token",
+                    "SONAR_OUTCOME": "success",
                     "GH_TOKEN": "fixture-token",
                     "GITHUB_REPOSITORY": "fixture/repo",
                     "GITHUB_RUN_ID": "123",
