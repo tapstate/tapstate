@@ -21,13 +21,22 @@ import java.util.Objects;
  */
 public record DiscoveredTable(
         String name, Map<String, TapstateType> columns, List<String> primaryKey,
-        Long approximateRowCount) {
+        List<List<String>> uniqueIndexes, Long approximateRowCount) {
 
     public DiscoveredTable {
         Objects.requireNonNull(name, "name");
         columns = columns == null ? Map.of()
                 : Collections.unmodifiableMap(new LinkedHashMap<>(columns));
         primaryKey = primaryKey == null ? List.of() : List.copyOf(primaryKey);
+        uniqueIndexes = uniqueIndexes == null ? List.of()
+                : uniqueIndexes.stream().map(List::copyOf).toList();
+    }
+
+    /** A table discovered with its primary key and optional row count, without separate unique indexes. */
+    public DiscoveredTable(
+            String name, Map<String, TapstateType> columns, List<String> primaryKey,
+            Long approximateRowCount) {
+        this(name, columns, primaryKey, List.of(), approximateRowCount);
     }
 
     /**
@@ -38,7 +47,7 @@ public record DiscoveredTable(
      * never saw.
      */
     public DiscoveredTable(String name, Map<String, TapstateType> columns, Long approximateRowCount) {
-        this(name, columns, List.of(), approximateRowCount);
+        this(name, columns, List.of(), List.of(), approximateRowCount);
     }
 
     /**
