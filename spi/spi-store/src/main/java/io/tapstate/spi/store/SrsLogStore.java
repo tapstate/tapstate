@@ -1,5 +1,8 @@
 package io.tapstate.spi.store;
 
+import io.tapstate.core.event.CdcEventCapability;
+import io.tapstate.core.event.Op;
+
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +36,20 @@ public interface SrsLogStore {
      * run is safe to admit to the ring.
      */
     void storeAll(String ring, long firstSeq, List<SrsLogRecord> records);
+
+    /** Declares optional capabilities before the exact fenced reader starts writing this ring. */
+    default void declareCdcCapabilities(String ring, long epoch, WorkloadClaimFence fence,
+            Map<Op, CdcEventCapability> evidence) {}
+
+    /** Reads covered subranges within an already resolved physical replay window. Gaps are unknown. */
+    default List<SrsCdcCapabilityRange> cdcCapabilityRanges(String ring, long first, long last) {
+        return List.of();
+    }
+
+    /** Reads the current writer's proof for the tail of an already verified physical ring. */
+    default Map<Op, CdcEventCapability> activeCdcCapabilities(String ring, long epoch) {
+        return Map.of();
+    }
 
     /** The change at {@code seq} of {@code ring}, or empty when the log holds none there. */
     Optional<SrsLogRecord> load(String ring, long seq);

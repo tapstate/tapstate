@@ -139,7 +139,7 @@ class StorageAuthenticationLatencyIT {
     void healthyCloudAuthenticationDoesNotRepeatAuthorityBetweenItsSessionReads() {
         withCloud(Change.NONE, fixture -> {
             var admin = fixture.raw.getDatabase("admin");
-            String namespace = fixture.cacheDatabase + "." + SystemCollections.CACHE_IDENTITY.collectionName();
+            String namespace = fixture.cacheDatabase + "." + SystemCollections.CLOUD_SESSIONS.collectionName();
             admin.runCommand(new Document("configureFailPoint", "failCommand")
                     .append("mode", "alwaysOn").append("data", new Document("failCommands", List.of("findAndModify"))
                             .append("namespace", namespace).append("blockConnection", true).append("blockTimeMS", 2300)));
@@ -157,7 +157,7 @@ class StorageAuthenticationLatencyIT {
         withCloud(Change.NONE, fixture -> {
             var proof = fixture.authentication.credentials().authenticateContext(fixture.cookie).orElseThrow();
             var admin = fixture.raw.getDatabase("admin");
-            String namespace = fixture.cacheDatabase + "." + SystemCollections.CACHE_IDENTITY.collectionName();
+            String namespace = fixture.cacheDatabase + "." + SystemCollections.CLOUD_SESSIONS.collectionName();
             admin.runCommand(new Document("configureFailPoint", "failCommand")
                     .append("mode", "alwaysOn").append("data", new Document("failCommands", List.of("findAndModify"))
                             .append("namespace", namespace).append("blockConnection", true).append("blockTimeMS", 2300)));
@@ -208,7 +208,7 @@ class StorageAuthenticationLatencyIT {
     void healthyCloudSessionReadsRetainTheirDeadlineWithSlowRoundTrips() {
         withCloud(Change.NONE, fixture -> {
             var admin = fixture.raw.getDatabase("admin");
-            String namespace = fixture.cacheDatabase + "." + SystemCollections.CACHE_IDENTITY.collectionName();
+            String namespace = fixture.cacheDatabase + "." + SystemCollections.CLOUD_SESSIONS.collectionName();
             long before = ((Number) admin.runCommand(new Document("configureFailPoint", "failCommand")
                     .append("mode", "alwaysOn").append("data", new Document("failCommands", List.of("findAndModify"))
                             .append("namespace", namespace).append("blockConnection", true).append("blockTimeMS", 1300)))

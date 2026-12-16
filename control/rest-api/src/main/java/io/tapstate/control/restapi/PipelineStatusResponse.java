@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import io.tapstate.control.core.PipelineCatalogItem;
 import io.tapstate.control.core.PipelineStatus;
 import io.tapstate.control.core.ConnectorUsageQuery;
+import io.tapstate.core.lifecycle.LastIncrementalEvent;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.messages.MessageCatalog;
 
@@ -34,7 +35,16 @@ record PipelineStatusResponse(
         ExecutionPlanResponse plan,
         List<String> awaitingRebalance,
         ApiError intentReadFailure,
-        List<ConnectorUsageQuery.Version> connectorVersions, PipelineCatalogItem.StopState stopState) {
+        List<ConnectorUsageQuery.Version> connectorVersions,
+        PipelineCatalogItem.StopState stopState,
+        LastIncrementalEventResponse lastIncrementalEvent) {
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    record LastIncrementalEventResponse(Instant at, Map<String, Instant> bySource) {
+        static LastIncrementalEventResponse of(LastIncrementalEvent watermark) {
+            return watermark == null ? null : new LastIncrementalEventResponse(watermark.at(), watermark.bySource());
+        }
+    }
 
     static PipelineStatusResponse of(PipelineStatus status, MessageCatalog catalog) {
         return of(status, catalog, Clock.systemUTC(), Locale.ENGLISH);
@@ -52,7 +62,8 @@ record PipelineStatusResponse(
                 observedAt == null ? null
                         : Math.max(0, Duration.between(observedAt, clock.instant()).toMillis()),
                 null, status.observedState(), false, ExecutionPlanResponse.of(status.plan()),
-                status.awaitingRebalance().isEmpty() ? null : status.awaitingRebalance(), null, null, null);
+                status.awaitingRebalance().isEmpty() ? null : status.awaitingRebalance(), null, null, null,
+                LastIncrementalEventResponse.of(status.lastIncrementalEvent()));
     }
 
     static PipelineStatusResponse of(
@@ -65,13 +76,15 @@ record PipelineStatusResponse(
         PipelineCatalogItem.Status status = item.status();
         Instant observedAt = runtime.observedAt();
         return new PipelineStatusResponse(item.id(), runtime.state(), status.displayState(),
-                ApiError.from(runtime.failure(), catalog, locale),
+                ApiError.from(status.startAdmissionFailure() != null ? status.startAdmissionFailure() : runtime.failure(), catalog, locale),
                 observedAt, observedAt == null ? null
                         : Math.max(0, Duration.between(observedAt, Clock.systemUTC().instant()).toMillis()),
                 status.desiredState(), runtime.observedState(), item.hasArtifact(),
                 ExecutionPlanResponse.of(runtime.plan()),
                 runtime.awaitingRebalance().isEmpty() ? null : runtime.awaitingRebalance(),
-                ApiError.from(status.intentReadFailure(), catalog, locale), null, status.stopState());
+                ApiError.from(status.intentReadFailure(), catalog, locale), null, status.stopState(),
+                LastIncrementalEventResponse.of(runtime.lastIncrementalEvent() != null
+                        ? runtime.lastIncrementalEvent() : status.lastIncrementalEvent()));
     }
 
     static PipelineStatusResponse of(PipelineCatalogItem item, MessageCatalog catalog) {
@@ -102,12 +115,14 @@ record PipelineStatusResponse(
                 ApiError.from(status.failure(), catalog, locale), observedAt, observedAt == null ? null
                         : Math.max(0, Duration.between(observedAt, clock.instant()).toMillis()),
                 status.desiredState(), status.observedState(), item.hasArtifact(), null, null,
-                ApiError.from(status.intentReadFailure(), catalog, locale), null, status.stopState());
+                ApiError.from(status.intentReadFailure(), catalog, locale), null, status.stopState(),
+                LastIncrementalEventResponse.of(status.lastIncrementalEvent()));
     }
 
     PipelineStatusResponse withConnectorVersions(List<ConnectorUsageQuery.Version> versions) {
         return new PipelineStatusResponse(pipelineId, state, displayState, failure, observedAt, observedAgeMillis,
-                desiredState, observedState, hasArtifact, plan, awaitingRebalance, intentReadFailure, List.copyOf(versions), stopState);
+                desiredState, observedState, hasArtifact, plan, awaitingRebalance, intentReadFailure,
+                List.copyOf(versions), stopState, lastIncrementalEvent);
     }
 
     private static boolean knownTransition(PipelineCatalogItem.UiState state) {

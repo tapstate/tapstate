@@ -110,6 +110,10 @@ final class PipelineConvergencePass {
             requirePipeline(pipelineId);
             return views.pipelineObservations(scope()).read(pipelineId);
         }
+        @Override public Optional<io.tapstate.core.lifecycle.LastIncrementalEvent> latestIncrementalEvent(String pipelineId) {
+            requirePipeline(pipelineId);
+            return views.pipelineObservations(scope()).latestIncrementalEvent(pipelineId);
+        }
         @Override public void save(Observation value) {
             WorkloadClaimFence original = claim.get();
             requirePipeline(value.pipelineId());

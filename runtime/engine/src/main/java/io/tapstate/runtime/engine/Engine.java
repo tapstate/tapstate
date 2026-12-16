@@ -12,6 +12,8 @@ import com.hazelcast.jet.core.metrics.Measurement;
 import com.hazelcast.jet.core.metrics.MetricNames;
 import com.hazelcast.jet.core.metrics.MetricTags;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.CheckpointJobReadings;
+import io.tapstate.core.lifecycle.PipelineNodeMetrics;
 import io.tapstate.core.lifecycle.CdcDeliveryTotals;
 import io.tapstate.core.lifecycle.HistogramBounds;
 import io.tapstate.core.lifecycle.CaptureReading;
@@ -79,6 +81,7 @@ public final class Engine {
 
     /** Reserved job metadata carrying the submitting caller's immutable complete execution identity. */
     public static final String RUN_IDENTITY_ARGUMENT = io.tapstate.core.lifecycle.ExecutionFailureRecorder.EXECUTION_IDENTITY_ARGUMENT;
+    static final String NODE_METRICS_DEFINITION = "tapstate.node-metrics-definition";
     public static final String OPERATOR_MANIFEST_ARGUMENT = "tapstate.operator-manifest";
 
     private final HazelcastInstance member;
@@ -165,19 +168,32 @@ public final class Engine {
     /** Submits under one immutable execution identity, refusing an active same-name job from another run. */
     public Run submitRun(String pipelineId, DAG dag, Map<String, String> stateDatabases, NestSettings settings,
             java.io.Serializable originalIdentity) {
-        return submitRun(pipelineId, dag, stateDatabases, settings, originalIdentity, null);
+        return submitRun(pipelineId, dag, stateDatabases, settings, originalIdentity, null, null, false);
     }
 
     /** New operator-state runs carry their original complete placement set in immutable job metadata. */
     public Run submitRun(String pipelineId, DAG dag, Map<String, String> stateDatabases, NestSettings settings,
             OperatorRunManifest original) {
+        return submitRun(pipelineId, dag, stateDatabases, settings, original, null, false);
+    }
+
+    public Run submitRun(String pipelineId, DAG dag, Map<String, String> stateDatabases, NestSettings settings,
+            OperatorRunManifest original, PipelineNodeMetrics.Definition metricsDefinition) {
+        return submitRun(pipelineId, dag, stateDatabases, settings, original, metricsDefinition, false);
+    }
+
+    /** Enables bounded terminal metric capture only for explicitly finite, node-observed jobs. */
+    public Run submitRun(String pipelineId, DAG dag, Map<String, String> stateDatabases, NestSettings settings,
+            OperatorRunManifest original, PipelineNodeMetrics.Definition metricsDefinition, boolean retainTerminalMetrics) {
         Objects.requireNonNull(original, "original");
         if (!original.pipelineId().equals(pipelineId)) throw new IllegalArgumentException("operator manifest belongs to another pipeline");
-        return submitRun(pipelineId, dag, stateDatabases, settings, original.executionIdentity(), original);
+        return submitRun(pipelineId, dag, stateDatabases, settings, original.executionIdentity(), original, metricsDefinition,
+                metricsDefinition != null && retainTerminalMetrics);
     }
 
     private Run submitRun(String pipelineId, DAG dag, Map<String, String> stateDatabases, NestSettings settings,
-            java.io.Serializable originalIdentity, OperatorRunManifest manifest) {
+            java.io.Serializable originalIdentity, OperatorRunManifest manifest,
+            PipelineNodeMetrics.Definition metricsDefinition, boolean retainTerminalMetrics) {
         Objects.requireNonNull(originalIdentity, "originalIdentity");
         refuseIfLost(pipelineId);
         Job previous = jobNamed(pipelineId);
@@ -191,7 +207,7 @@ public final class Engine {
             throw runRefused(pipelineId);
         }
         configureNestState(stateDatabases, settings);
-        Job submitted = submitJob(pipelineId, dag, originalIdentity, manifest);
+        Job submitted = submitJob(pipelineId, dag, originalIdentity, manifest, metricsDefinition, retainTerminalMetrics);
         JobConfig config;
         try {
             config = submitted.getConfig();
@@ -268,6 +284,9 @@ public final class Engine {
 
     public record RunMetrics(long jobId, OperatorRunManifest manifest, CaptureReading captured,
             DeliveryReading delivered, StageReading stages, long executionId) {}
+
+    public record CompletedNodeMetrics(PipelineNodeMetrics.Graph graph, Instant observedThrough,
+            List<PipelineNodeMetrics.Minute> minutes) {}
 
     private record PausedMetrics(long revision, long executionId, Map<ResumeMetrics.Producer, Long> starts) {}
 
@@ -355,6 +374,30 @@ public final class Engine {
             var collected = job.getMetrics();
             return Optional.of(new RunMetrics(jobId(), manifest, SourceArrivals.reading(collected),
                     deliveryIn(collected), stageDurationsIn(collected), sampledExecution(collected)));
+        }
+
+        /** Captures sealed node readings and the immutable definition from the same execution. */
+        public Optional<CompletedNodeMetrics> nodeMetrics() {
+            boolean completedWithRetainedMetrics = completed() && job.getConfig().isStoreMetricsAfterJobCompletion();
+            if ((!isCarryingAJob() && !completedWithRetainedMetrics)
+                    || !(job.getConfig().getArgument(NODE_METRICS_DEFINITION) instanceof PipelineNodeMetrics.Definition definition)) {
+                return Optional.empty();
+            }
+            var collected = job.getMetrics();
+            long executionId = sampledExecution(collected);
+            if (executionId == 0) return Optional.empty();
+            var starts = collected.get(MetricNames.EXECUTION_START_TIME);
+            var participants = starts.stream().map(point -> point.tag(MetricTags.ADDRESS))
+                    .filter(Objects::nonNull).collect(java.util.stream.Collectors.toSet());
+            if (participants.size() != definition.plannedMembers()) return Optional.empty();
+            long earliestStart = starts.stream().mapToLong(Measurement::value).min().orElseThrow();
+            // A participant reports -1 until its execution starts. The retained graph's start is immutable.
+            if (earliestStart < 0) return Optional.empty();
+            Instant startedAt = Instant.ofEpochMilli(earliestStart);
+            var execution = new PipelineNodeMetrics.Execution(jobId(), executionId);
+            var graph = definition.forExecution(execution, startedAt);
+            var minutes = NodeMetricReads.completed(collected, execution, startedAt);
+            return Optional.of(new CompletedNodeMetrics(graph, Instant.now(), minutes));
         }
 
         public void rememberMetricPause(long revision, long execution, Map<ResumeMetrics.Producer, Long> starts) {
@@ -506,9 +549,10 @@ public final class Engine {
      * no engine-side re-planning of a changed cluster, and a previous run that has to be over first -- is
      * carried here, so an overload cannot be added that quietly starts a run without any of it.
      */
-    private Job submitJob(String pipelineId, DAG dag) { return submitJob(pipelineId, dag, null, null); }
+    private Job submitJob(String pipelineId, DAG dag) { return submitJob(pipelineId, dag, null, null, null, false); }
 
-    private Job submitJob(String pipelineId, DAG dag, java.io.Serializable originalIdentity, OperatorRunManifest manifest) {
+    private Job submitJob(String pipelineId, DAG dag, java.io.Serializable originalIdentity,
+            OperatorRunManifest manifest, PipelineNodeMetrics.Definition metricsDefinition, boolean retainTerminalMetrics) {
         if (originalIdentity == null) JobFailureRegistry.of(member).clear(pipelineId);
         awaitPreviousRunOver(pipelineId);
         JobConfig config = new JobConfig()
@@ -521,9 +565,11 @@ public final class Engine {
                 // nothing anywhere able to tell the new run from the old one it replaced. Off, a run whose
                 // members changed ends, and what starts in its place is submitted deliberately, once, by
                 // whoever holds the pipeline.
-                .setAutoScaling(false);
+                .setAutoScaling(false)
+                .setStoreMetricsAfterJobCompletion(metricsDefinition != null && retainTerminalMetrics);
         if (originalIdentity != null) config.setArgument(RUN_IDENTITY_ARGUMENT, originalIdentity);
         if (manifest != null) config.setArgument(OPERATOR_MANIFEST_ARGUMENT, manifest);
+        if (metricsDefinition != null) config.setArgument(NODE_METRICS_DEFINITION, metricsDefinition);
         return member.getJet().newJobIfAbsent(dag, config);
     }
 
@@ -829,8 +875,12 @@ public final class Engine {
      * namespace are two pieces of work, so their readings add.
      */
     private Map<String, Long> byNamespace(String pipelineId, Function<String, String> subjectOf) {
+        return sumByNamespace(byChain(pipelineId, subjectOf));
+    }
+
+    private static Map<String, Long> sumByNamespace(Map<String, Long> subjects) {
         Map<String, Long> perNamespace = new HashMap<>();
-        byChain(pipelineId, subjectOf).forEach((subject, reading) ->
+        subjects.forEach((subject, reading) ->
                 perNamespace.merge(JoinRecomputeMetricNames.namespaceOf(subject), reading, Long::sum));
         return perNamespace;
     }
@@ -1168,15 +1218,17 @@ public final class Engine {
     }
 
     private static DeliveryReading deliveryIn(JobMetrics metrics, RateSample.StartupEvidence evidence, boolean includePending) {
+        Map<String, Long> incrementalBySource = highestIn(metrics, JetDeliveryGauge::incrementalSourceOf);
         OptionalLong since = deliveryStart(metrics);
         if (since.isEmpty()) {
-            return evidence == null ? DeliveryReading.NONE
-                    : new DeliveryReading(Map.of(), Map.of(), Map.of(), null, Map.of(), null, null, evidence);
+            return evidence == null && incrementalBySource.isEmpty() ? DeliveryReading.NONE
+                    : new DeliveryReading(Map.of(), Map.of(), Map.of(), null, Map.of(), null, null,
+                            evidence, incrementalBySource);
         }
         return new DeliveryReading(deliveredRowsIn(metrics), settledBytesIn(metrics),
                 highestIn(metrics, JetDeliveryGauge::reachedTableOf),
                 Instant.ofEpochMilli(since.getAsLong()), settledDurationsIn(metrics), cdcDeliveryIn(metrics),
-                includePending ? pendingCdcWriteIn(metrics, Instant.now()) : null, evidence);
+                includePending ? pendingCdcWriteIn(metrics, Instant.now()) : null, evidence, incrementalBySource);
     }
 
     static Instant outboundZeroAt(JobMetrics metrics, String execution, Set<String> participants) {
@@ -1238,6 +1290,18 @@ public final class Engine {
     private Map<String, Long> byChain(String pipelineId, Function<String, String> chainOf) {
         Job job = liveJob(pipelineId);
         return job == null ? Map.of() : highestIn(job.getMetrics(), chainOf);
+    }
+
+    public CheckpointJobReadings checkpointJobReadings(String pipelineId) {
+        Job job = liveJob(pipelineId);
+        if (job == null) return new CheckpointJobReadings(Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of());
+        JobMetrics collected = job.getMetrics();
+        return new CheckpointJobReadings(highestIn(collected, FrontierMetricNames::chainOf),
+                highestIn(collected, FrontierMetricNames::stalledChainOf),
+                highestIn(collected, NestDeadLetterMetricNames::namespaceOf),
+                sumByNamespace(highestIn(collected, JoinRecomputeMetricNames::doneSubjectOf)),
+                sumByNamespace(highestIn(collected, JoinRecomputeMetricNames::expectedSubjectOf)),
+                highestIn(collected, AggregateMetricNames::readingOf));
     }
 
     /**

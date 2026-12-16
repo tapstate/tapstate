@@ -57,9 +57,18 @@ public interface PipelineIntentStore {
     }
 
     /** Carries optional analytics through the existing intent CAS. */
-    record RunAnalytics(Instant startingAt, boolean stoppedAfterFailure, PipelineRunAttempt.Dimensions dimensions) {
+    record RunAnalytics(Instant startingAt, boolean stoppedAfterFailure, PipelineRunAttempt.Dimensions dimensions,
+            String analyticsActorId) {
+        public RunAnalytics {
+            analyticsActorId = PipelineRunAttempt.sanitizeActorId(analyticsActorId);
+        }
+
         public RunAnalytics(Instant startingAt, boolean stoppedAfterFailure) {
-            this(startingAt, stoppedAfterFailure, PipelineRunAttempt.Dimensions.EMPTY);
+            this(startingAt, stoppedAfterFailure, PipelineRunAttempt.Dimensions.EMPTY, null);
+        }
+
+        public RunAnalytics(Instant startingAt, boolean stoppedAfterFailure, PipelineRunAttempt.Dimensions dimensions) {
+            this(startingAt, stoppedAfterFailure, dimensions, null);
         }
 
         public static final RunAnalytics NONE = new RunAnalytics(null, false);
@@ -153,6 +162,16 @@ public interface PipelineIntentStore {
         failStart(pending, error, params);
         return Optional.empty();
     }
+
+    /** Records the point after which an exact explicit start may have effects. */
+    default boolean admitStartEffects(PipelineIntentSnapshot original) { return false; }
+
+    /** Records a terminal refusal only while the original explicit start still has no effects. */
+    default boolean refuseStartBeforeEffects(PipelineIntentSnapshot original,
+            io.tapstate.core.lifecycle.ObservationFailure refusal) { return false; }
+
+    /** The latest intent is readable but cannot be acted on or sent through a rebuild fallback. */
+    default boolean hasStartRefusal(String pipelineId) { return false; }
 
     /** Only the current native full-recovery permission may publish its first RUNNING intent. */
     default boolean startRecovered(CacheRecoveryStore.FullPreparation confirmation,long expectedIntentRevision,String pipelineHash) {

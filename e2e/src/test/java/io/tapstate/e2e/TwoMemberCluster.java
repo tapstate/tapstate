@@ -86,6 +86,11 @@ final class TwoMemberCluster implements AutoCloseable {
                 arguments, arguments);
     }
 
+    static TwoMemberCluster startObserved(PreparedNativeStore storage, Duration ttl) {
+        return start(storage.configurationUri(), storage.clusterId(), ttl, true, true, Map.of(), storage,
+                List.of(), List.of(), ProcessKeyAttempts.LIVE);
+    }
+
     static TwoMemberCluster startReleased(PreparedNativeStore storage, Duration nodeSessionTtl, Path release) {
         return start(storage.configurationUri(), storage.clusterId(), nodeSessionTtl, true, true, Map.of(), storage,
                 List.of(), List.of(), List.of(), release);
@@ -486,6 +491,7 @@ final class TwoMemberCluster implements AutoCloseable {
                 // Exactly two is what this profile is for, and it is checked against the bootstrap
                 // count rather than assumed from the name - the default count is three.
                 "--tapstate.cluster.profile=process-failure-only",
+                ClusterMemberJvm.COOPERATIVE_THREADS,
                 "--tapstate.cluster.bootstrap-min-members=2",
                 // Where it really listens, which is also the only kind of URL it is allowed
                 // to advertise: a member that named the loopback here is refused at startup.

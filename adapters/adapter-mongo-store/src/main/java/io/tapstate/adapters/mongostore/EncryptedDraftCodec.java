@@ -4,6 +4,7 @@ import com.mongodb.client.ClientSession;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftSummary;
 import org.bson.BSONException;
@@ -53,6 +54,9 @@ final class EncryptedDraftCodec {
         Document all = MongoPipelineDraftStore.toDocument(draft);
         String bodyField = draft.mode() == PipelineDraft.Mode.DAG ? "graph" : "wizard";
         Document body = new Document(bodyField, all.remove(bodyField));
+        if (all.containsKey("settings")) {
+            body.append("settings", all.remove("settings"));
+        }
         all.remove("_id"); all.remove("revision");
         byte[] summaryBytes = bytes(all);
         byte[] bodyBytes = bytes(body);
@@ -73,11 +77,11 @@ final class EncryptedDraftCodec {
             Document metadata = decrypt(row, "summary", revision);
             PipelineDraftSummary summary = metadata(metadata, id, revision, row.getDate("updatedAt"), false);
             Document body = decrypt(row, "body", revision);
-            keys(body, summary.mode() == PipelineDraft.Mode.DAG ? "graph" : "wizard");
+            keysWithOptional(body, Set.of("settings"), summary.mode() == PipelineDraft.Mode.DAG ? "graph" : "wizard");
             validateBody(body, summary.mode());
             metadata.putAll(body);
             metadata.put("_id", id); metadata.put("revision", revision);
-            return MongoPipelineDraftStore.fromDocument(metadata);
+            return MongoPipelineDraftStore.fromDocument(PipelineDraftMigrations.migrate(metadata));
         } catch (BSONException | CodecConfigurationException | IllegalArgumentException | ArithmeticException
                  | ClassCastException | NullPointerException | IndexOutOfBoundsException | BufferUnderflowException invalid) {
             throw diagnostic(id, IoError.DOCUMENT_UNREADABLE);
@@ -107,7 +111,9 @@ final class EncryptedDraftCodec {
         try {
             long revision = header(row, true);
             Document body = decrypt(row, "body", revision);
-            if (body.size() != 1 || !(body.get("graph") instanceof Document || body.get("wizard") instanceof Document)) invalid();
+            boolean hasPayload = body.get("graph") instanceof Document || body.get("wizard") instanceof Document;
+            boolean validKeys = body.size() == 1 || (body.size() == 2 && body.get("settings") instanceof Document);
+            if (!hasPayload || !validKeys) invalid();
         } catch (BSONException | CodecConfigurationException | IllegalArgumentException | ClassCastException
                  | IndexOutOfBoundsException | BufferUnderflowException invalid) {
             throw diagnostic(id, IoError.DOCUMENT_UNREADABLE);
@@ -130,6 +136,14 @@ final class EncryptedDraftCodec {
             throw new TapstateException(StoreError.SOURCE_CONFIG_KEYRING_INVALID, Map.of(), null);
         }
         return cipher;
+    }
+
+    void verifyKeyForDeletion(ClientSession session) {
+        SourceConfigCipher cipher = ciphers.currentForWrite();
+        if (ciphers.requiresWriteFence()
+                && !ciphers.verifyKeyInTransaction(new SourceConfigWriteScope(session), cipher.activeKeyId())) {
+            throw new TapstateException(StoreError.SOURCE_CONFIG_KEYRING_INVALID, Map.of(), null);
+        }
     }
 
     private Document decrypt(Document row, String part, long revision) {
@@ -157,7 +171,10 @@ final class EncryptedDraftCodec {
 
     private static PipelineDraftSummary metadata(Document metadata, String id, long revision, Date updatedAt, boolean full) {
         Set<String> fields = new java.util.HashSet<>(METADATA);
-        if (full) { fields.add("_id"); fields.add("revision"); fields.add(metadata.containsKey("graph") ? "graph" : "wizard"); }
+        if (full) {
+            fields.add("_id"); fields.add("revision"); fields.add(metadata.containsKey("graph") ? "graph" : "wizard");
+            if (metadata.containsKey("settings")) fields.add("settings");
+        }
         if (revision < 1 || revision == Long.MAX_VALUE || !metadata.keySet().equals(fields) || !Integer.valueOf(PipelineDraft.CURRENT_SCHEMA_VERSION).equals(metadata.get("schemaVersion"))
                 || !(metadata.get("createdAt") instanceof Date created) || !(metadata.get("updatedAt") instanceof Date updated)
                 || !updated.equals(updatedAt) || !(metadata.get("updatedBy") instanceof String author) || author.isBlank()) invalid();
@@ -175,11 +192,14 @@ final class EncryptedDraftCodec {
     }
 
     private static void validateBody(Document body, PipelineDraft.Mode mode) {
+        if (body.containsKey("settings")) {
+            validateSettings(body.get("settings"));
+        }
         String field = mode == PipelineDraft.Mode.DAG ? "graph" : "wizard";
         Document value = body.get(field, Document.class);
         if (value == null) invalid();
         if (mode == PipelineDraft.Mode.DAG) {
-            payloadKeys(value, "nodes", "edges", "viewport");
+            payloadKeys(value, false, "nodes", "edges", "viewport");
             for (Document node : documents(value, "nodes")) {
                 keys(node, "id", "type", "sourceId", "table", "config", "metadata");
                 normalize(node, "config"); normalize(node, "metadata");
@@ -187,7 +207,7 @@ final class EncryptedDraftCodec {
             for (Document edge : documents(value, "edges")) keys(edge, "id", "source", "target");
             keys(value.get("viewport", Document.class), "x", "y", "zoom");
         } else {
-            payloadKeys(value, "root", "related", "transforms", "output");
+            payloadKeys(value, true, "root", "related", "transforms", "output");
             if (value.get("root") != null) {
                 Document root = value.get("root", Document.class);
                 keys(root, "id", "sourceId", "table", "key", "preTransforms"); strings(root, "key"); transforms(root, "preTransforms");
@@ -218,8 +238,42 @@ final class EncryptedDraftCodec {
             }
         }
     }
-    private static void payloadKeys(Document value, String... required) {
+    private static void validateSettings(Object raw) {
+        if (!(raw instanceof Document settings)) {
+            invalid();
+            return;
+        }
+        keysWithOptional(settings, Set.of("readMode", "startFrom", "sourceStartFrom"));
+        if (settings.containsKey("readMode") && !isValidReadMode(settings.get("readMode"))) {
+            invalid();
+        }
+        if (settings.containsKey("startFrom") && !(settings.get("startFrom") instanceof String)) {
+            invalid();
+        }
+        if (settings.containsKey("sourceStartFrom")) {
+            if (!(settings.get("sourceStartFrom") instanceof Document bySource)) {
+                invalid();
+                return;
+            }
+            for (Object item : bySource.values()) {
+                if (!(item instanceof String)) invalid();
+            }
+        }
+    }
+
+    private static boolean isValidReadMode(Object value) {
+        if (!(value instanceof String text)) return false;
+        for (ReadMode mode : ReadMode.values()) {
+            if (mode.yaml().equals(text)) return true;
+        }
+        return false;
+    }
+
+    private static void payloadKeys(Document value, boolean wizard, String... required) {
         var keys = new java.util.HashSet<>(value.keySet());
+        if (wizard && keys.remove("readMode") && !isValidReadMode(value.get("readMode"))) {
+            invalid();
+        }
         if (keys.remove("sourceNodeConfigs")) {
             if (!(value.get("sourceNodeConfigs") instanceof Document configs)) {
                 invalid();

@@ -79,7 +79,7 @@ class CapturePositionContractGateTest {
                 .contains("cdc(java.lang.Object, java.lang.Object)");
 
         assertThat(render(List.of(CapturePort.class)))
-                .filteredOn(line -> line.contains(" :: method :: cdc("))
+                .filteredOn(line -> line.contains(" :: method :: cdc(") && line.contains("CaptureListener)"))
                 .singleElement(org.assertj.core.api.InstanceOfAssertFactories.STRING)
                 .contains("io.tapstate.spi.capture.CaptureStart");
     }

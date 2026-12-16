@@ -192,6 +192,188 @@
       "visibleWhen": null
     },
     {
+      "name": "configureRawRedoReader",
+      "type": "boolean",
+      "label": {
+        "en_US": "Configure Reader (raw-redo only)"
+      },
+      "required": false,
+      "default": "false",
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "rawRedoSourceId",
+      "type": "string",
+      "label": {
+        "en_US": "Reader source ID"
+      },
+      "required": false,
+      "default": null,
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "rawRedoReaderId",
+      "type": "string",
+      "label": {
+        "en_US": "Reader ID"
+      },
+      "required": false,
+      "default": null,
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "rawRedoReaderHost",
+      "type": "string",
+      "label": {
+        "en_US": "Reader host name or IP"
+      },
+      "required": false,
+      "default": null,
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "rawRedoReaderPort",
+      "type": "number",
+      "label": {
+        "en_US": "Reader port"
+      },
+      "required": false,
+      "default": null,
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "rawRedoUseMtls",
+      "type": "boolean",
+      "label": {
+        "en_US": "Enable mTLS"
+      },
+      "required": false,
+      "default": null,
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "rawRedoReaderConfigDigest",
+      "type": "string",
+      "label": {
+        "en_US": "Reader configuration SHA-256"
+      },
+      "required": false,
+      "default": null,
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "rawRedoClientIdentityFormat",
+      "type": "string",
+      "label": {
+        "en_US": "Engine client identity"
+      },
+      "required": false,
+      "default": "pkcs12",
+      "secret": false,
+      "options": [
+        {
+          "value": "pkcs12",
+          "label": {
+            "en_US": "PKCS#12 (.p12)"
+          }
+        },
+        {
+          "value": "pem",
+          "label": {
+            "en_US": "PEM"
+          }
+        }
+      ],
+      "visibleWhen": null
+    },
+    {
+      "name": "rawRedoReaderTrust",
+      "type": "string",
+      "label": {
+        "en_US": "Reader server trust"
+      },
+      "required": false,
+      "default": "engine",
+      "secret": false,
+      "options": [
+        {
+          "value": "engine",
+          "label": {
+            "en_US": "Use Engine trust store"
+          }
+        },
+        {
+          "value": "upload",
+          "label": {
+            "en_US": "Upload Reader CA"
+          }
+        }
+      ],
+      "visibleWhen": null
+    },
+    {
+      "name": "rawRedoClientCertPem",
+      "type": "string",
+      "label": {
+        "en_US": "Engine client certificate chain (PEM)"
+      },
+      "required": false,
+      "default": null,
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "rawRedoClientKeyPassword",
+      "type": "string",
+      "label": {
+        "en_US": "PKCS#12 bundle password"
+      },
+      "required": false,
+      "default": null,
+      "secret": true,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "rawRedoReaderCaPem",
+      "type": "string",
+      "label": {
+        "en_US": "Upload Reader CA"
+      },
+      "required": false,
+      "default": null,
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
+      "name": "privateKey",
+      "type": "string",
+      "label": {
+        "en_US": "Engine client private key (PEM) or identity bundle (.p12)"
+      },
+      "required": false,
+      "default": null,
+      "secret": true,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
       "name": "rawLogServerHost",
       "type": "string",
       "label": {
@@ -516,7 +698,7 @@
   ],
   "provenance": {
     "specPath": "connectors/oracle-connector/src/main/resources/spec_oracle.json",
-    "specContentHash": "d5435821dd4ea5e2",
+    "specContentHash": "41b4b63193f00fa7",
     "pdkApiVersion": null,
     "requiredLevel": null,
     "modeSource": {

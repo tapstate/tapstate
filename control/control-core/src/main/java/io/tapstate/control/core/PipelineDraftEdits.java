@@ -65,7 +65,7 @@ final class PipelineDraftEdits {
                 draft.description(), graph, wizard, toHash,
                 publishedHere ? Long.valueOf(revision) : draft.publishedDraftRevision(),
                 publishedHere ? toHash : draft.publishedArtifactHash(),
-                draft.createdAt(), at, principal);
+                draft.createdAt(), at, principal, draft.settings());
     }
 
     private static PipelineDraft.Graph sourceReadMode(PipelineDraft.Graph graph, String binding, String sourceId, boolean shared) {
@@ -113,7 +113,7 @@ final class PipelineDraftEdits {
         }
         return new PipelineDraft.Wizard(wizard.root(), wizard.related(), wizard.transforms(),
                 new PipelineDraft.Output(wizard.output().kind(), with(wizard.output().config(), policy)),
-                wizard.sourceNodeConfigs());
+                wizard.sourceNodeConfigs(), wizard.readMode());
     }
 
     private static Map<String, Object> with(Map<String, Object> config, String policy) {

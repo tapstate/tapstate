@@ -451,7 +451,7 @@ class ControlPlaneConfiguration {
                 stateDatabasePolicy == StateDatabasePolicy.CLOUD ? DeploymentProfile.CLOUD : DeploymentProfile.ON_PREM,
                 connectorCatalogView::detail, connectionProbe);
         return cloudProductOutcomes == null ? service : service.onPipelineCreatedWithDefinition(cloudProductOutcomes::created)
-                .onPipelineCreationAttempt(cloudProductOutcomes::beginPipelineCreation);
+                .onPipelineCreationContextAttempt(cloudProductOutcomes::beginPipelineCreationWithContext);
     }
 
     /** Preserves the direct assembly seam used by focused on-prem wiring tests. */
@@ -743,7 +743,7 @@ class ControlPlaneConfiguration {
                         : failure -> ConnectionDiagnosticCatalog.bundled().snapshot(failure,
                                 org.springframework.context.i18n.LocaleContextHolder.getLocale()));
         return cloudProductOutcomes == null ? service : service.onPublishedResult(cloudProductOutcomes::connection)
-                .onRequestedTest(cloudProductOutcomes::beginConnectionTest);
+                .onRequestedTestWithContext(cloudProductOutcomes::beginConnectionTestWithContext);
     }
 
     @Bean
@@ -885,7 +885,7 @@ class ControlPlaneConfiguration {
             StorePort storePort, ArtifactQueryService artifacts, AuditGate auditGate, ApplyService applyService) {
         var service = new PipelineDraftService(storePort.drafts(), artifacts, auditGate, applyService);
         return cloudProductOutcomes == null ? service
-                : service.onFirstPublicationAttempt(cloudProductOutcomes::beginPipelineCreation);
+                : service.onFirstPublicationContextAttempt(cloudProductOutcomes::beginPipelineCreationWithContext);
     }
 
     @Bean
@@ -939,6 +939,12 @@ class ControlPlaneConfiguration {
     }
 
     @Bean
+    io.tapstate.control.core.PipelineNodeHistoryQuery pipelineNodeHistoryQuery(
+            ArtifactQueryService artifacts, StorePort store, Clock clock) {
+        return new NativeNodeHistoryQuery(artifacts, store instanceof ThreeLayerStorePort scoped ? scoped : null, clock);
+    }
+
+    @Bean
     PipelineExplainService pipelineExplainService(
             ArtifactQueryService artifactQueryService, StorePort storePort, Clock clock,
             ObjectProvider<HazelcastInstance> member) {
@@ -976,8 +982,8 @@ class ControlPlaneConfiguration {
     }
 
     @Bean
-    PipelineWriteTargets pipelineWriteTargets(StorePort storePort, CloudRuntimeSettings cloud) {
-        return new StoreBackedPipelineWriteTargets(storePort, cloud.cloud());
+    PipelineWriteTargets pipelineWriteTargets(StorePort storePort, CloudRuntimeSettings cloud, ConnectorProvisioner connectors) {
+        return new StoreBackedPipelineWriteTargets(storePort, cloud.cloud(), connectors);
     }
 
     /**
@@ -1001,6 +1007,9 @@ class ControlPlaneConfiguration {
                 new StoreBackedTargetIdentities(storePort, connectorProvisioner)));
         if (storePort instanceof ThreeLayerStorePort nativeStore && nativeStore.signedJoins())
             checks.add(new JoinTargetCheck(nativeStore, connectorProvisioner));
+        if (storePort instanceof ThreeLayerStorePort nativeStore && nativeStore.cdcStartAdmissionEnabled()) {
+            checks.add(new io.tapstate.control.core.CdcStartCheck());
+        }
         StartCheckEvaluator evaluator = new StartCheckEvaluator(checks,
                 planner,
                 new DataBrowserTargetProbe(dataBrowserService),
@@ -1009,7 +1018,27 @@ class ControlPlaneConfiguration {
         // A definition a start's answer changes is written together with the pipeline's draft, so the
         // editor's next publish neither undoes the answer nor is refused for being based on the old one.
         return new PipelineStartService(lifecycle, evaluator,
-                new DraftSyncingDefinitionWriter(applyService, storePort.drafts(), auditGate, clock));
+                new DraftSyncingDefinitionWriter(applyService, storePort.drafts(), auditGate, clock),
+                ControlPlaneConfiguration::logAcceptedCdcWarnings);
+    }
+
+    private static void logAcceptedCdcWarnings(io.tapstate.spi.store.PipelineIntentScope scope,
+            List<io.tapstate.control.core.StartFinding> findings) {
+        var log = org.slf4j.LoggerFactory.getLogger("io.tapstate.app.CdcStartAdmission");
+        var pipelineKey = io.tapstate.core.logging.PipelineAttribution.MDC_KEY;
+        var generationKey = io.tapstate.core.logging.PipelineAttribution.STATE_GENERATION_MDC_KEY;
+        var previousPipeline = org.slf4j.MDC.get(pipelineKey);
+        var previousGeneration = org.slf4j.MDC.get(generationKey);
+        org.slf4j.MDC.put(pipelineKey, scope.pipelineId());
+        org.slf4j.MDC.put(generationKey, Long.toString(scope.stateGeneration()));
+        try {
+            findings.forEach(finding -> log.warn("CDC startup warning {}: {}", finding.code().code(), finding.params()));
+        } finally {
+            if (previousPipeline == null) org.slf4j.MDC.remove(pipelineKey);
+            else org.slf4j.MDC.put(pipelineKey, previousPipeline);
+            if (previousGeneration == null) org.slf4j.MDC.remove(generationKey);
+            else org.slf4j.MDC.put(generationKey, previousGeneration);
+        }
     }
 
     @Bean

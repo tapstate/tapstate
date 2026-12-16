@@ -2,6 +2,9 @@ package io.tapstate.runtime.srs;
 
 import io.tapstate.runtime.engine.StageTimer;
 import com.hazelcast.function.SupplierEx;
+import com.hazelcast.internal.metrics.DynamicMetricsProvider;
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
 import com.hazelcast.jet.core.AbstractProcessor;
 import com.hazelcast.jet.core.Processor;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
@@ -64,7 +67,7 @@ import java.util.function.LongConsumer;
  * log and read-cursor sink are resolved on the
  * member the processor runs on, so nothing but serializable coordinates crosses the wire.
  */
-public final class SrsSourceProcessor extends AbstractProcessor implements Staged, HoldsChangesForLoads, SourceKeyMovePreflight {
+public final class SrsSourceProcessor extends AbstractProcessor implements Staged, HoldsChangesForLoads, SourceKeyMovePreflight, DynamicMetricsProvider {
 
     @Override
     public Stage stage() {
@@ -101,6 +104,12 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
             copyDeltaAllowed = check.permitsKeyOnlyUpdate(src, ringTail.copyDeltaKey());
         }
     }
+    @Override
+    public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
+        if (preflight instanceof DynamicMetricsProvider provider) provider.provideDynamicMetrics(descriptor, context);
+        publishedTimer.get().collectSource(descriptor, context);
+    }
+
     private int admittedRows;
     private final boolean bounded;
     // The most changes one pass reads from the ring and sends on before yielding: the batch the source's author
@@ -173,6 +182,9 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
 
     // Times each read of the ring that produced something, which is this stage's unit of work.
     private StageTimer timer = StageTimer.none(Stage.SOURCE);
+    // Publish once to the metrics thread while keeping reads on the processor thread local.
+    private final java.util.concurrent.atomic.AtomicReference<StageTimer> publishedTimer =
+            new java.util.concurrent.atomic.AtomicReference<>(timer);
     private SourceArrivals arrivals = SourceArrivals.of(null);
     private java.util.function.Consumer<Throwable> failures;
 
@@ -204,7 +216,8 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     }
 
     private void initialize(Context context) {
-        this.timer = StageTimer.of(stage(), context);
+        this.timer = StageTimer.of(stage(), context).withSourceObservation(context);
+        publishedTimer.set(timer);
         this.arrivals = SourceArrivals.of(context);
         // Take what the capture side has already buffered for this ring before opening the ring reader, so
         // the source emits every snapshot row (op r, no source position) ahead of the first cdc change -- the
@@ -235,7 +248,9 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
             holding = true;
             nextLookNanos = System.nanoTime();
         }
+        long initialRead = timer.beginSourceRead();
         drainBuffered();
+        timer.endSourceRead(initialRead);
         if (ringTail != null) {
             // Both of these are local lookups. Where the reader starts is not -- it is a guarded operation on
             // the ring -- and it is deliberately left to the first pass below. Asking for it here would put
@@ -330,6 +345,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         // not a unit and is not timed, or the distribution would be swamped by the idle polls between rows.
         long started = timer.begin();
         int pendingBefore = pending.size();
+        long readStarted = timer.beginSourceRead();
         // Whatever the capture has handed over since the last pass, ahead of the ring as always.
         drainBuffered();
         // A durable record keeps the generation it was captured under. Replacing the member does not make
@@ -343,6 +359,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
                     SourceOrder order = orderOf(item, seq);
                     Envelope row = SrsProjection.toEnvelope(item, src, order);
                     arrivals.received(src, row);
+                    timer.sourceRead(row);
                     var delta = item.rowDelta();
                     if (ringTail.nest() != null && delta != null) {
                         pending.add(SrsProjection.nestUpdate(row, delta, ringTail.nest()));
@@ -361,6 +378,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
                 waitOut(refusal);
             }
         }
+        timer.endSourceRead(readStarted);
         if (pending.size() > pendingBefore) {
             timer.end(started);
         }
@@ -373,6 +391,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         return completedInput;
     }
     @Override public void close() {
+        timer.stopSource();
         var observer = initialObserver; initialObserver = null;
         if (observer != null) try { observer.ended(observedJob, observedExecution, src, observedIndex, completedInput); }
         catch (RuntimeException failedObservation) { System.getLogger(SrsSourceProcessor.class.getName()).log(System.Logger.Level.WARNING, "initial-load end observation failed", failedObservation); }
@@ -477,6 +496,7 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
         }
         for (Envelope row : rows) {
             arrivals.received(src, row);
+            timer.sourceRead(row);
             if (holding && (!held.isEmpty() || !isLoadRow(row))) {
                 held.add(row);
             } else {
@@ -645,9 +665,9 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
             Envelope row = pending.peek();
             if (preparedRows != null) {
                 if (pendingEmission == null) pendingEmission = preparedRows.emission(projectForCopy(row));
-                if (!tryEmit(pendingEmission)) return false;
+                if (!offerRow(row, pendingEmission)) return false;
                 pendingEmission = null;
-            } else if (!tryEmit(projectForCopy(row))) return false;
+            } else if (!offerRow(row, projectForCopy(row))) return false;
             pending.remove();
             admittedRows--;
             boolean epochEnded = admittedRows == 0 && !pending.isEmpty();
@@ -665,6 +685,12 @@ public final class SrsSourceProcessor extends AbstractProcessor implements Stage
     // The source preflight sees the original images. The pure Copy gets the sparse write afterward.
     private Envelope projectForCopy(Envelope row) {
         return copyDeltaAllowed ? SrsProjection.copyWithVerifiedRemovals(row, ringTail.copyDeltaKey()) : row;
+    }
+
+    private boolean offerRow(Envelope row, Object item) {
+        boolean accepted = tryEmit(item);
+        timer.sourceOffered(row, accepted);
+        return accepted;
     }
 
     /** A watermark for the first capture generation must leave before a later generation is admitted. */

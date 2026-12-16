@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import actions_delivery
@@ -837,6 +837,58 @@ class NotificationTest(unittest.TestCase):
             self.assertEqual(len(expected) + 1, send.call_count)
             read_artifact.assert_not_called()
 
+    def test_published_recovery_delivers_before_the_workflow_completes(self):
+        control = actions_delivery.control
+        nightly, run, now = scheduled(21)
+        run_id = run["id"]
+        repository = {"id": 42, "default_branch": "main"}
+        run.update(path=control.PERFORMANCE, head_branch="main", head_repository={"id": 42},
+                   event="workflow_dispatch", status="in_progress")
+        tags = {}
+        webhook = "https://example.invalid/webhook"
+        args = (REPOSITORY, repository, run_id, webhook, now)
+
+        def publish(_, key, value, sha):
+            return tags.setdefault(key, (value, sha))
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(control, "record", side_effect=lambda _, key: tags.get(key)), \
+                patch.object(control, "publish", side_effect=publish), \
+                patch.object(actions_watch, "api", return_value=run), \
+                patch.object(actions_watch, "read_scheduled_report") as read_artifact, \
+                patch.object(actions_watch, "urlopen", return_value=BytesIO(b'{"code":0}')) as send:
+            with self.assertRaisesRegex(ValueError, "no Nightly registration"):
+                actions_delivery.deliver_one(*args, published_report=True)
+            actions_delivery.register(REPOSITORY, run_id, nightly["id"], "2026-11-21", run["head_sha"])
+            with self.assertRaisesRegex(ValueError, "no saved notification result"):
+                actions_delivery.deliver_one(*args, published_report=True)
+            send.assert_not_called()
+
+            folder = Path(directory)
+            report = raw_results(folder / "inputs", nightly, run, {CASE_IDS[4]: (175, 180)}, self.cases)
+            report_path = folder / "report.json"
+            runner.write_json(report_path, report)
+            actions_delivery.snapshot(REPOSITORY, repository, run_id, report_path, now)
+            self.assertEqual("running", actions_delivery.deliver_one(*args))
+            send.assert_not_called()
+
+            event = folder / "event.json"
+            runner.write_json(event, {"repository": repository})
+            with patch.dict(actions_delivery.os.environ, {
+                "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_EVENT_PATH": str(event), "GITHUB_RUN_ID": str(run_id),
+                "PERFORMANCE_FEISHU_WEBHOOK": webhook,
+            }), patch.object(actions_delivery.sys, "argv", ["actions_delivery.py", "--published-report"]):
+                self.assertEqual(0, actions_delivery.main())
+            result, sha = tags[actions_delivery.key("result", run_id)]
+            self.assertEqual(result["card"], json.loads(send.call_args.args[0].data))
+            self.assertEqual(({"status": "accepted", "result_sha256": catalog.digest(result)}, sha),
+                             tags[actions_delivery.key("done", run_id)])
+
+            run["status"] = "completed"
+            self.assertEqual("settled", actions_delivery.deliver_one(*args))
+            send.assert_called_once()
+            read_artifact.assert_not_called()
+
     def test_missing_report_waits_for_indexing_and_writes_an_alert_on_generation_failure(self):
         control = actions_delivery.control
         nightly, run, now = scheduled(21)
@@ -1082,6 +1134,25 @@ class NotificationTest(unittest.TestCase):
                         actions_watch.send(output, "https://example.invalid")
                     state = catalog.read_json(output / "state.json")
             self.assertEqual("missing-handoff", state["active"]["workflow"]["reason"])
+
+    def test_expanded_performance_report_can_exceed_the_general_artifact_limit(self):
+        _, run, _ = scheduled(21)
+        fixture = {"payload": "x" * actions_watch.ARTIFACT_LIMIT}
+        buffer = BytesIO()
+        with ZipFile(buffer, "w", compression=ZIP_DEFLATED) as zipped:
+            zipped.writestr("report.json", json.dumps(fixture))
+        archive = buffer.getvalue()
+        report = {"id": 10, "name": actions_watch.REPORT_NAME, "expired": False,
+                  "workflow_run": {"id": run["id"], "head_sha": run["head_sha"]},
+                  "size_in_bytes": len(archive), "digest": f"sha256:{sha256(archive).hexdigest()}",
+                  "created_at": run["run_started_at"]}
+        other = {**report, "id": 11, "name": "performance-notification-state"}
+        with patch.object(actions_watch, "api", return_value={"artifacts": [report, other]}), \
+                patch.object(actions_watch.subprocess, "check_output", return_value=archive):
+            self.assertEqual(fixture, actions_watch.artifact(REPOSITORY, run, report["name"], "report.json"))
+            self.assertEqual({}, actions_watch.artifact(REPOSITORY, run, other["name"], "report.json"))
+            with patch.object(actions_watch, "REPORT_MEMBER_LIMIT", actions_watch.ARTIFACT_LIMIT):
+                self.assertEqual({}, actions_watch.artifact(REPOSITORY, run, report["name"], "report.json"))
 
     def test_artifact_bytes_are_bound_to_original_attempt_and_verified_digest(self):
         _, run, _ = scheduled(21)

@@ -827,7 +827,7 @@ class PreparedSrsSnapshotIT {
                 domain.prepareFirstAuth(binding.firstCreation().orElseThrow()); var scope = domain.prepareInitialBusiness(binding.preparation(),() -> {});
                 if (transferOwner) {
                     // Releasing an executed claim records its final authorization in the prepared capacity ledger.
-                    configuration.bindings().complete(setup);
+                    configuration.bindings().complete(binding.binding().setup());
                     configuration.firstAdmin().create(configuration.firstAdmin().load().orElseThrow().scope(),
                             new User("admin", "fixture-hash", "admin"));
                     configuration.prepareClusterRecoveryStorage(binding.preparation(), domain, () -> {});

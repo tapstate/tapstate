@@ -56,7 +56,8 @@ manifest = {"batches": [{"index": 0, "entries": entries}], "unallocated": [],
 manifest["manifest_sha256"] = catalog.digest(manifest)
 result = report.reconcile(manifest, [])
 snapshots, cdc = result["snapshot_coverage"], result["cdc_coverage"]
-assert (len(snapshots), len(cdc), len(snapshots.keys() & cdc.keys())) == (38, 29, 0)
+assert (len(snapshots), len(cdc), len(snapshots.keys() & cdc.keys())) == (37, 29, 0)
+assert "join.snapshot.basic.wide@2" in paused and "join.snapshot.basic.wide" not in snapshots
 assert "join.lifecycle.release.standard" in cdc
 """
         subprocess.run([sys.executable, "-B", "-c", code], cwd=BENCHMARKS, check=True)

@@ -1289,7 +1289,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             String token = source.direct.resumeToken();
             source.start =
                     token == null
-                            ? sourceStart(pipeline)
+                            ? sourceStart(pipeline, pipeline.sourceReference(source.id))
                             : CaptureStart.resume(new SourcePosition(token));
         }
         return direct;
@@ -1409,7 +1409,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             var sampled = consumers.startupSnapshot(context, rings).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
             chain = sampled.chain();
             requirePublishedTables(source, chain, sampled.published());
-            var start = session.snapshot ? StartFrom.latest() : readStart(pipeline);
+            var start = session.snapshot ? StartFrom.latest() : readStart(pipeline, pipeline.sourceReference(source.id));
             var bounds = chain.pendingFreshFull() == null && !(start instanceof StartFrom.At)
                     ? Optional.of(sampled.bounds()) : Optional.<Map<String, SrsLogBounds>>empty();
             progress = stores.sources().withCaptureStartup(stores.scope(),
@@ -1418,7 +1418,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             chain = source.srs.chains().load(source.prepared.chainId()).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
             if (chain.epoch() == 0 || !chain.servingTables().containsAll(rings.keySet())) throw awaiting(source);
             requirePublishedTables(source, chain, source.srs.models().publishedForNewSnapshot(source.prepared.chainId(), rings));
-            var start = session.snapshot ? StartFrom.latest() : readStart(pipeline);
+            var start = session.snapshot ? StartFrom.latest() : readStart(pipeline, pipeline.sourceReference(source.id));
             progress = prepareInitialArrivals(session, source, chain, start,
                     consumers.progress(context).orElseThrow(ScopedPipelineCaptureCoordinator::refused), Optional.empty(), false);
         }
@@ -1511,7 +1511,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             SrsChainState before,
             SrsConsumerProgress retained) {
         if (!session.snapshot
-                && readStart(pipeline) instanceof StartFrom.At at
+                && readStart(pipeline, pipeline.sourceReference(source.id)) instanceof StartFrom.At at
                 && at.instant().isBefore(execution.clock().instant())
                 && !retained.ringDoneThrough().keySet().containsAll(source.selected.tables())
                 && (before.epoch() == 0
@@ -2935,8 +2935,19 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
     }
 
+    private boolean awaitingStartupOpener(Owner owner) {
+        if (owner.opener != null || owner.ended.get()) return false;
+        for (var original : owner.sessions) {
+            var session = sessions.get(original);
+            if (session != null && session.starting && !session.ended.get() && session.failure.get() == null) return true;
+        }
+        return false;
+    }
+
     private void scheduleMaintenance(Owner owner) {
         if (ownerOperations.isShutdown() || owner.stopping) return;
+        // A multi-source start can release the monitor while closing an earlier source's mismatched tail.
+        if (awaitingStartupOpener(owner)) return;
         var physical = owner.physical;
         var current = owner.controlStores;
         if (owner.ended.get() || owner.drainingReports() || owner.retry.waiting() || current == null
@@ -3435,11 +3446,14 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         if(failure instanceof RuntimeException runtime)throw runtime;
         if(failure instanceof Error error)throw error;
     }
-    private static StartFrom readStart(PipelineResource pipeline) {
-        var settings=pipeline.settings();return StartFrom.parse(settings==null || settings.startFrom()==null?"latest":settings.startFrom());
+    private static StartFrom readStart(PipelineResource pipeline, SourceRef reference) {
+        return StartFrom.parse(io.tapstate.core.model.StartFromResolution.resolveRaw(pipeline, reference));
     }
-    private static CaptureStart sourceStart(PipelineResource pipeline) {
-        var start=readStart(pipeline);
+    static CaptureStart sourceStart(PipelineResource pipeline) {
+        return sourceStart(pipeline, null);
+    }
+    static CaptureStart sourceStart(PipelineResource pipeline, SourceRef reference) {
+        var start=readStart(pipeline, reference);
         return switch(start) {
             case StartFrom.Earliest ignored -> CaptureStart.earliest();
             case StartFrom.Latest ignored -> CaptureStart.present();

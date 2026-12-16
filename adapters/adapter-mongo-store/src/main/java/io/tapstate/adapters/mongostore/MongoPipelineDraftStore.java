@@ -15,6 +15,7 @@ import com.mongodb.client.model.ReplaceOptions;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import io.tapstate.spi.store.PipelineDraftStore;
@@ -497,6 +498,9 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
         } else {
             document.append("wizard", wizardDocument(draft.wizard()));
         }
+        if (draft.settings() != null) {
+            document.append("settings", settingsDocument(draft.settings()));
+        }
         return document;
     }
 
@@ -508,7 +512,7 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
         return new PipelineDraft(draft.pipelineId(), draft.schemaVersion(), revision, draft.mode(), draft.name(),
                 draft.description(), draft.graph(), draft.wizard(), draft.baseArtifactHash(),
                 draft.publishedDraftRevision(), draft.publishedArtifactHash(), draft.createdAt(),
-                draft.updatedAt(), draft.updatedBy());
+                draft.updatedAt(), draft.updatedBy(), draft.settings());
     }
 
     static PipelineDraft fromDocument(Document document) {
@@ -516,16 +520,70 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                 ? PipelineDraft.Mode.WIZARD : PipelineDraft.Mode.DAG;
         Date createdAt = document.getDate("createdAt");
         Date updatedAt = document.getDate("updatedAt");
+        PipelineDraft.Wizard wizard = mode == PipelineDraft.Mode.WIZARD ? wizard(document.get("wizard", Document.class)) : null;
+        PipelineDraft.Settings settings = settings(document.get("settings", Document.class));
+        if (settings == null && wizard != null && wizard.readMode() != null) {
+            settings = new PipelineDraft.Settings(wizard.readMode(), null, Map.of());
+        }
         return new PipelineDraft(
                 document.getString("_id"),
                 document.getInteger("schemaVersion", PipelineDraft.CURRENT_SCHEMA_VERSION),
                 document.getLong(REVISION), mode, document.getString("name"), document.getString("description"),
                 mode == PipelineDraft.Mode.DAG ? graph(document.get("graph", Document.class)) : null,
-                mode == PipelineDraft.Mode.WIZARD ? wizard(document.get("wizard", Document.class)) : null,
+                wizard,
                 document.getString("baseArtifactHash"), document.getLong("publishedDraftRevision"),
                 document.getString("publishedArtifactHash"),
                 (createdAt == null ? Instant.EPOCH : createdAt.toInstant()),
-                (updatedAt == null ? Instant.EPOCH : updatedAt.toInstant()), document.getString("updatedBy"));
+                (updatedAt == null ? Instant.EPOCH : updatedAt.toInstant()), document.getString("updatedBy"),
+                settings);
+    }
+
+    private static Document settingsDocument(PipelineDraft.Settings settings) {
+        Document document = new Document();
+        if (settings.readMode() != null) {
+            document.put("readMode", settings.readMode().yaml());
+        }
+        if (settings.startFrom() != null) {
+            document.put("startFrom", settings.startFrom());
+        }
+        if (!settings.sourceStartFrom().isEmpty()) {
+            Document bySource = new Document();
+            settings.sourceStartFrom().forEach(bySource::put);
+            document.put("sourceStartFrom", bySource);
+        }
+        return document;
+    }
+
+    private static PipelineDraft.Settings settings(Document document) {
+        if (document == null) {
+            return null;
+        }
+        String rawReadMode = document.getString("readMode");
+        ReadMode readMode = rawReadMode == null ? null : parseReadMode(rawReadMode);
+        String startFrom = document.getString("startFrom");
+        Map<String, String> sourceStartFrom = new LinkedHashMap<>();
+        Object rawSources = document.get("sourceStartFrom");
+        if (rawSources != null) {
+            if (!(rawSources instanceof Document sources)) {
+                throw new IllegalArgumentException("invalid draft sourceStartFrom");
+            }
+            sources.forEach((binding, value) -> {
+                if (!(value instanceof String text)) {
+                    throw new IllegalArgumentException("invalid draft sourceStartFrom value");
+                }
+                sourceStartFrom.put(binding, text);
+            });
+        }
+        return PipelineDraft.Settings.normalize(new PipelineDraft.Settings(readMode, startFrom, sourceStartFrom));
+    }
+
+    private static ReadMode parseReadMode(String raw) {
+        for (ReadMode mode : ReadMode.values()) {
+            if (mode.yaml().equals(raw)) {
+                return mode;
+            }
+        }
+        throw new IllegalArgumentException("invalid draft read mode: " + raw);
     }
 
     private static Document graphDocument(PipelineDraft.Graph graph) {
@@ -552,6 +610,9 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
                 .append("transforms", wizard.transforms().stream().map(MongoPipelineDraftStore::transformDocument).toList())
                 .append("output", wizard.output() == null ? null
                         : new Document("kind", wizard.output().kind()).append("config", new Document(wizard.output().config())));
+        if (wizard.readMode() != null) {
+            document.put("readMode", wizard.readMode().yaml());
+        }
         return withSourceNodeConfigs(document, wizard.sourceNodeConfigs());
     }
 
@@ -630,12 +691,14 @@ public final class MongoPipelineDraftStore implements PipelineDraftStore {
             return new PipelineDraft.Wizard(null, List.of(), List.of(), null);
         }
         Document root = document.get("root", Document.class);
+        String readMode = document.getString("readMode");
+        ReadMode parsedReadMode = readMode == null ? null : parseReadMode(readMode);
         return new PipelineDraft.Wizard(root == null ? null
                 : new PipelineDraft.Root(root.getString("id"), root.getString("sourceId"),
                         root.getString("table"), strings(root.get("key")), transforms(root.get("preTransforms"))),
                 documents(document, "related").stream().map(MongoPipelineDraftStore::related).toList(),
                 transforms(document.get("transforms")), output(document.get("output", Document.class)),
-                sourceNodeConfigs(document));
+                sourceNodeConfigs(document), parsedReadMode);
     }
 
     private static PipelineDraft readDraft(Document document) {

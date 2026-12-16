@@ -254,7 +254,7 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
             if (row == null || deleted(row)) return PipelineDraftMutation.NOT_FOUND;
             var current = codec.summary(row);
             if (current.revision() != expectedRevision) return PipelineDraftMutation.REVISION_CONFLICT;
-            codec.cipherForWrite(session);
+            codec.verifyKeyForDeletion(session);
             drafts.replaceOne(session, new Document("_id", id).append("revision", expectedRevision).append("deleted", false),
                     new Document("_id", id).append("formatVersion", 1).append("revision", expectedRevision)
                             .append("deleted", true).append("updatedAt", deletedAt));
@@ -284,7 +284,8 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
                 if (generation == 0) return new Published(PipelineDraftMutation.ARTIFACT_CONFLICT, 0);
                 var published = new PipelineDraft(current.pipelineId(), current.schemaVersion(), current.revision(), current.mode(),
                         current.name(), current.description(), current.graph(), current.wizard(), publication.publishedArtifactHash(),
-                        publication.expectedDraftRevision(), publication.publishedArtifactHash(), current.createdAt(), publication.publishedAt(), publication.updatedBy());
+                        publication.expectedDraftRevision(), publication.publishedArtifactHash(), current.createdAt(), publication.publishedAt(), publication.updatedBy(),
+                        current.settings());
                 drafts.replaceOne(session, new Document("_id", current.pipelineId()).append("revision", current.revision()).append("deleted", false),
                         codec.encode(published, session));
                 return new Published(PipelineDraftMutation.PUBLISHED, generation);
@@ -372,6 +373,6 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
     private static PipelineDraft withRevision(PipelineDraft draft, long revision) {
         return new PipelineDraft(draft.pipelineId(), draft.schemaVersion(), revision, draft.mode(), draft.name(), draft.description(),
                 draft.graph(), draft.wizard(), draft.baseArtifactHash(), draft.publishedDraftRevision(), draft.publishedArtifactHash(),
-                draft.createdAt(), draft.updatedAt(), draft.updatedBy());
+                draft.createdAt(), draft.updatedAt(), draft.updatedBy(), draft.settings());
     }
 }

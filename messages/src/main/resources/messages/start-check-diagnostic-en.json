@@ -46,5 +46,13 @@
   "TS0290012": {
     "message": "Keep the rows already in {target} and start anyway",
     "solution": "Confirm the consequences of keeping existing rows before selecting this action."
+  },
+  "TS0290013": {
+    "message": "The selected CDC input for {source}/{table} cannot supply the previous values that {step} needs for {operation}.",
+    "solution": "Use a source that supplies the required previous values, or select a compatible retained range."
+  },
+  "TS0290014": {
+    "message": "Could not verify the previous values that {step} needs for {operation} from {source}/{table}.",
+    "solution": "Review the source capabilities and the selected replay range. Check the pipeline logs if an event later lacks the required values."
   }
 }

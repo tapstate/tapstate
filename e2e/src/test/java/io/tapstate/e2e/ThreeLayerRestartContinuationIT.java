@@ -408,8 +408,13 @@ class ThreeLayerRestartContinuationIT {
                 assertThat(first.isAlive()).isFalse();
                 java.util.function.Consumer<RealProcessServer> verifyResume = resumed -> {
                     var control = login(resumed);
-                    awaitRows(mongo, source, target, "all outage changes to resume after normal login",
-                            together ? BOUND : Duration.ofSeconds(120));
+                    try {
+                        awaitRows(mongo, source, target, "all outage changes to resume after normal login",
+                                together ? BOUND : Duration.ofSeconds(120));
+                    } catch (AssertionError failure) {
+                        FailureScene.writeMemberLogs(cluster, Map.of("restored", resumed.output()));
+                        throw failure;
+                    }
                     Await.answered("the original target position to advance after restoration", BOUND,
                             () -> control.durablePosition(PIPELINE, TABLE).filter(value -> !value.equals(acknowledged)));
                     mongo.insert(source, TABLE, List.of(Map.of("id", 9L, "seq", 999L)));

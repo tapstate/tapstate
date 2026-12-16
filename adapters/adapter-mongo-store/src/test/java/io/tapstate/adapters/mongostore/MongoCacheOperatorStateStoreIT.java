@@ -392,6 +392,7 @@ class MongoCacheOperatorStateStoreIT {
 
     @Test void stoppedNestRejectsAnUnretiredProcessWriterEvenWhenTheCheckpointSaysStopped() {
         withFixture(f -> {
+            MongoPreparedPipelineHistoryFixture.seed(f.client, f.database, SCOPE);
             var claims = f.domain.workloadClaims(BUSINESS);
             assertThat(claims.release(f.claim)).isTrue();
             var ttl = Duration.ofSeconds(30);
@@ -441,6 +442,7 @@ class MongoCacheOperatorStateStoreIT {
 
     @Test void executionBoundNestReusesProofAcrossTheTimedWindowAndFencesStaleWrites() {
         withFixture(f -> {
+            MongoPreparedPipelineHistoryFixture.seed(f.client, f.database, SCOPE);
             var placement = f.at(OperatorPlacement.Resource.NEST_STATE);
             var namespace = placement.mapName();
             var writer = (MongoCacheOperatorStateStore) f.domain.executionBoundNestState(placement, WorkloadClaimFence.from(f.claim), ACTIVE);
@@ -460,15 +462,7 @@ class MongoCacheOperatorStateStoreIT {
 
     @Test void processOwnedStateFencesEachPlacementAndRejectsAnInFlightOldWriter() {
         withFixture(f -> {
-            // Releasing the original execution records its final authorization in the pipeline history.
-            try (var session = f.client.startSession()) {
-                session.withTransaction(() -> {
-                    var preparation = f.claims().find(session, new Document("_id", MongoWorkloadClaimStore.id(KEY)))
-                            .first().get("pipelinePreparation", Document.class);
-                    new MongoCacheClusterHistory(f.database).seedPipeline(session, SCOPE, preparation.getString("preparationId"));
-                    return null;
-                });
-            }
+            MongoPreparedPipelineHistoryFixture.seed(f.client, f.database, SCOPE);
             var claims = f.domain.workloadClaims(BUSINESS);
             assertThat(claims.release(f.claim)).isTrue();
             var ttl = Duration.ofSeconds(30);
@@ -1324,6 +1318,7 @@ class MongoCacheOperatorStateStoreIT {
     }
     @Test void aReleasedOriginalClaimCannotWriteThePreparedExtraDatabase() {
         withFixture(f -> withExtra(f,(bound,target) -> {
+            MongoPreparedPipelineHistoryFixture.seed(f.client, f.database, SCOPE);
             var fence = WorkloadClaimFence.from(f.claim);
             bound.prepareOperatorDatabase(SCOPE,target.getName(),fence,UUID.randomUUID().toString(),ACTIVE);
             bound.nestShapes(SCOPE,target.getName(),fence,ACTIVE).recordIfAbsent("extra-step",Set.of("root"));
@@ -1432,6 +1427,7 @@ class MongoCacheOperatorStateStoreIT {
     }
     @Test void defaultDatabasePreparationVerifiesExistingSchemaWithoutOperatorIdentityOrRegistration() {
         withFixture(f -> {
+            MongoPreparedPipelineHistoryFixture.seed(f.client, f.database, SCOPE);
             var fence = WorkloadClaimFence.from(f.claim);
             var inventory = SystemCollections.CACHE_OPERATOR_CLEANUP.on(f.database).find().first();
             f.domain.prepareOperatorDatabase(SCOPE,f.database.getName(),fence,UUID.randomUUID().toString(),ACTIVE);

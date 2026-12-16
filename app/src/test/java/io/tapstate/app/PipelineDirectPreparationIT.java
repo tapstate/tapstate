@@ -1838,7 +1838,7 @@ class PipelineDirectPreparationIT {
                 var committed = configuration.bindings().commitWithFirstCache(setup, StorageBinding.Mode.OP, cacheConnection, master);
                 var business = committed.preparation().businessScope(); cache.prepareFirstAuth(committed.firstCreation().orElseThrow()); cache.prepareInitialBusiness(committed.preparation(),ACTIVE);
                 if (clusterHistory) {
-                    configuration.bindings().complete(setup);
+                    configuration.bindings().complete(committed.binding().setup());
                     configuration.firstAdmin().create(configuration.firstAdmin().load().orElseThrow().scope(), new User("admin", "fixture-hash", "admin"));
                     configuration.prepareClusterRecoveryStorage(committed.preparation(), cache, ACTIVE);
                 }

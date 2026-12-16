@@ -96,6 +96,49 @@ class PipelineRepresentationTest {
     }
 
     @Test
+    void projectsAndRoundTripsPerSourceStartFromAcrossAliasedSources() {
+        PipelineResource model = new PipelineResource(
+                "p_sync",
+                null,
+                List.of(
+                        SourceRef.of("crm", true, Map.of(), null, "latest"),
+                        SourceRef.of("crm", false, Map.of(), "crm_hist", "2026-12-14T10:00:00+08:00")),
+                List.of(),
+                new ViewBlock.Inline("view", FromRef.literal("crm.orders"), "id", null),
+                null,
+                new Settings(null, null, null, null, ReadMode.CDC_ONLY, "2026-12-14T08:00:00Z"),
+                null);
+
+        PipelineView projected = representation.toView(
+                model,
+                "e".repeat(64),
+                List.of(
+                        new PipelineSourceSummary("crm", null, "mysql"),
+                        new PipelineSourceSummary("crm", null, "mysql")));
+
+        assertThat(projected.sources()).extracting(PipelineSourceSummary::alias, PipelineSourceSummary::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple(null, "latest"),
+                        org.assertj.core.groups.Tuple.tuple("crm_hist", "2026-12-14T10:00:00+08:00"));
+        assertThat(projected.settings()).containsEntry("readMode", "CDC_ONLY")
+                .containsEntry("startFrom", "2026-12-14T08:00:00Z");
+
+        PipelineResource roundTripped = representation.toModel(new PipelineInput(
+                projected.id(),
+                projected.metadata(),
+                new ArrayList<Object>(projected.sources()),
+                projected.transforms(),
+                projected.view(),
+                projected.serve(),
+                projected.settings(),
+                projected.experimental()), model);
+        assertThat(roundTripped.sources()).extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple("crm", "latest"),
+                        org.assertj.core.groups.Tuple.tuple("crm_hist", "2026-12-14T10:00:00+08:00"));
+    }
+
+    @Test
     void mapsTheCompleteEditorPayloadToTheCanonicalPipelineModel() {
         Map<String, Object> mapFields = new LinkedHashMap<>();
         mapFields.put("removed", false);

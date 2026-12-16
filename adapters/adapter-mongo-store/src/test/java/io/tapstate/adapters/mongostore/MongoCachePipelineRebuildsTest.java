@@ -14,6 +14,9 @@ import io.tapstate.spi.store.WorkloadOwner;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 import java.time.Duration;
@@ -79,11 +82,15 @@ class MongoCachePipelineRebuildsTest {
         var rowGen4 = claimRow(7L, 2L, GEN4_PREP, markerGen2, retiredGen3);
         assertThat(MongoCachePipelineRebuilds.requirePriorMarker(rowGen4, gen4, GEN4_PREP, state)).isFalse();
 
-        // Missing or non-document pipelineRetirement rejects mismatched target scope.
+        // Ordinary marker validation requires evidence of retirement for an earlier generation.
         assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, null), gen3, GEN3_PREP, state);
+        // A recorded retirement that is not a document stays unreadable instead of being ignored.
         var badRetirement = new Document(claimRow(6L, 2L, GEN3_PREP, markerGen2, null))
                 .append("pipelineRetirement", "not-a-doc");
         assertUnreadable(badRetirement, gen3, GEN3_PREP, state);
+        var nullRetirement = new Document(claimRow(6L, 2L, GEN3_PREP, markerGen2, null))
+                .append("pipelineRetirement", null);
+        assertUnreadable(nullRetirement, gen3, GEN3_PREP, state);
 
         // Non-advancing generation, different business, or different pipeline in retirement.
         var wrongBusinessRetired = retiredState(new PipelineIntentScope(CLUSTER, 1, "other-cache", PIPELINE, 2),
@@ -129,6 +136,80 @@ class MongoCachePipelineRebuildsTest {
         assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, retiredAtLiveClaimGen), gen3, GEN3_PREP, state);
         var retiredAheadExecGen = retiredState(gen2, GEN2_PREP, 5L, 6L, claimFence(4L, 3L));
         assertUnreadable(claimRow(6L, 2L, GEN3_PREP, markerGen2, retiredAheadExecGen), gen3, GEN3_PREP, state);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"preparationId, false", "preparationId, true",
+            "previousPreparationId, false", "previousPreparationId, true"})
+    void clearingValidationRetainsInvalidPreparationIdCause(String field, boolean wrongType) {
+        var gen4 = scope(4);
+        var marker = rebuildMarker(scope(2), scope(3), GEN3_PREP, GEN2_PREP,
+                3L, 4L, claimFence(2L, 1L));
+        Object invalidId = wrongType ? 8675309 : "invalid-uuid";
+        marker.put(field, invalidId);
+        var row = claimRow(7L, 2L, GEN4_PREP, marker, null);
+        var before = row.toJson();
+        var state = stateDoc(10L, 10L);
+        var stateBefore = state.toJson();
+        assertThatThrownBy(() -> MongoCachePipelineRebuilds.requirePriorMarkerForClearing(
+                row, gen4, GEN4_PREP, state))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(
+                            java.util.Map.of("id", PIPELINE, "field", "pipeline-rebuild"));
+                    assertThat(row.toJson()).isEqualTo(before);
+                    assertThat(state.toJson()).isEqualTo(stateBefore);
+                    assertThat(failure.getMessage()).doesNotContain(invalidId.toString());
+                    assertThat(failure.getCause()).isInstanceOf(IllegalArgumentException.class)
+                            .hasMessage("Invalid UUID in rebuild marker field " + field);
+                    assertThat(failure.getCause().getMessage()).doesNotContain(invalidId.toString());
+                });
+    }
+
+    @Test void clearingValidationIgnoresAnEarlierGenerationMarkerWithoutRetirement() {
+        var gen2 = scope(2);
+        var gen3 = scope(3);
+        var gen4 = scope(4);
+        var gen5 = scope(5);
+        var state = stateDoc(10L, 10L);
+
+        // A never-deleted pipeline at generation 4 still holding the completed 2 -> 3 marker.
+        var markerGen3 = rebuildMarker(gen2, gen3, GEN3_PREP, GEN2_PREP, 3L, 4L, claimFence(2L, 1L));
+        assertThatCode(() -> MongoCachePipelineRebuilds.requirePriorMarkerForClearing(
+                claimRow(7L, 2L, GEN4_PREP, markerGen3, null), gen4, GEN4_PREP, state)).doesNotThrowAnyException();
+        assertThatCode(() -> MongoCachePipelineRebuilds.requirePriorMarkerForClearing(
+                claimRow(7L, 2L, GEN4_PREP, markerGen3, null), gen5, GEN4_PREP, state)).doesNotThrowAnyException();
+        var sameExecution = rebuildMarker(gen2, gen3, GEN3_PREP, GEN2_PREP, 3L, 4L, claimFence(2L, 2L));
+        assertThatCode(() -> MongoCachePipelineRebuilds.requirePriorMarkerForClearing(
+                claimRow(7L, 2L, GEN4_PREP, sameExecution, null), gen4, GEN4_PREP, state)).doesNotThrowAnyException();
+
+        var nullRetirement = claimRow(7L, 2L, GEN4_PREP, markerGen3, null).append("pipelineRetirement", null);
+        assertUnreadableDuringClearing(nullRetirement, gen4, GEN4_PREP, state);
+        var malformedRetirement = claimRow(7L, 2L, GEN4_PREP, markerGen3, null).append("pipelineRetirement", "not-a-doc");
+        assertUnreadableDuringClearing(malformedRetirement, gen4, GEN4_PREP, state);
+
+        // Counters that reach the live checkpoint or claim do not prove an earlier generation.
+        var epochAtLive = rebuildMarker(gen2, gen3, GEN3_PREP, GEN2_PREP, 10L, 4L, claimFence(2L, 1L));
+        assertUnreadableDuringClearing(claimRow(7L, 2L, GEN4_PREP, epochAtLive, null), gen4, GEN4_PREP, state);
+        var fenceAtLive = rebuildMarker(gen2, gen3, GEN3_PREP, GEN2_PREP, 3L, 10L, claimFence(2L, 1L));
+        assertUnreadableDuringClearing(claimRow(7L, 2L, GEN4_PREP, fenceAtLive, null), gen4, GEN4_PREP, state);
+        var claimAtLive = rebuildMarker(gen2, gen3, GEN3_PREP, GEN2_PREP, 3L, 4L, claimFence(7L, 1L));
+        assertUnreadableDuringClearing(claimRow(7L, 2L, GEN4_PREP, claimAtLive, null), gen4, GEN4_PREP, state);
+        var executionAboveLive = rebuildMarker(gen2, gen3, GEN3_PREP, GEN2_PREP, 3L, 4L, claimFence(2L, 3L));
+        assertUnreadableDuringClearing(claimRow(7L, 2L, GEN4_PREP, executionAboveLive, null), gen4, GEN4_PREP, state);
+
+        // A future generation, another business scope or another pipeline is never an earlier marker.
+        var futureMarker = rebuildMarker(gen4, gen5, GEN4_PREP, GEN3_PREP, 3L, 4L, claimFence(2L, 1L));
+        assertUnreadableDuringClearing(claimRow(7L, 2L, GEN4_PREP, futureMarker, null), gen4, GEN4_PREP, state);
+        var otherCache = rebuildMarker(new PipelineIntentScope(CLUSTER, 1, "other-cache", PIPELINE, 2),
+                new PipelineIntentScope(CLUSTER, 1, "other-cache", PIPELINE, 3), GEN3_PREP, GEN2_PREP, 3L, 4L, claimFence(2L, 1L));
+        assertUnreadableDuringClearing(claimRow(7L, 2L, GEN4_PREP, otherCache, null), gen4, GEN4_PREP, state);
+        var otherBinding = rebuildMarker(new PipelineIntentScope(CLUSTER, 2, CACHE, PIPELINE, 2),
+                new PipelineIntentScope(CLUSTER, 2, CACHE, PIPELINE, 3), GEN3_PREP, GEN2_PREP, 3L, 4L, claimFence(2L, 1L));
+        assertUnreadableDuringClearing(claimRow(7L, 2L, GEN4_PREP, otherBinding, null), gen4, GEN4_PREP, state);
+        var otherPipeline = rebuildMarker(new PipelineIntentScope(CLUSTER, 1, CACHE, "other", 2),
+                new PipelineIntentScope(CLUSTER, 1, CACHE, "other", 3), GEN3_PREP, GEN2_PREP, 3L, 4L, claimFence(2L, 1L));
+        assertUnreadableDuringClearing(claimRow(7L, 2L, GEN4_PREP, otherPipeline, null), gen4, GEN4_PREP, state);
     }
 
     @Test void requirePriorMarkerRejectsStructurallyCorruptedMarkers() {
@@ -213,6 +294,32 @@ class MongoCachePipelineRebuildsTest {
                 });
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"preparationId", "previousPreparationId"})
+    void detachGuardPreservesTheExistingDiagnosticForInvalidPreparationIds(String field) {
+        var gen2 = scope(2);
+        var marker = rebuildMarker(scope(1), gen2, GEN2_PREP, PREV_PREP, 3L, 4L, claimFence(2L, 1L));
+        marker.put(field, "invalid-uuid");
+        var row = claimRow(6L, 2L, GEN2_PREP, marker, null);
+
+        assertThatThrownBy(() -> MongoSrsConsumerStore.requireDetachWithoutActiveRebuild(
+                row, gen2, stateDoc(10L, 10L), "chain-1"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
+                    assertThat(failure.args()).containsExactlyInAnyOrderEntriesOf(
+                            java.util.Map.of("id", PIPELINE, "field", "pipeline-rebuild"));
+                    assertThat(failure).hasNoCause().hasMessageNotContaining("invalid-uuid");
+                });
+    }
+
+    @Test void detachGuardRejectsAnEarlierGenerationMarkerWithoutRetirement() {
+        var marker = rebuildMarker(scope(1), scope(2), GEN2_PREP, PREV_PREP, 3L, 4L, claimFence(2L, 1L));
+        var neverDeleted = claimRow(6L, 2L, GEN3_PREP, marker, null);
+
+        assertUnreadable(() -> MongoSrsConsumerStore.requireDetachWithoutActiveRebuild(
+                neverDeleted, scope(3), stateDoc(10L, 10L), "chain-1"));
+    }
+
     @Test void issuePipelineLeaseAppliesOptionalUnsetFieldsAtomically() {
         @SuppressWarnings("unchecked")
         MongoCollection<Document> collection = mock(MongoCollection.class);
@@ -288,7 +395,15 @@ class MongoCachePipelineRebuildsTest {
     }
 
     private static void assertUnreadable(Document row, PipelineIntentScope scope, String prepId, Document state) {
-        assertThatThrownBy(() -> MongoCachePipelineRebuilds.requirePriorMarker(row, scope, prepId, state))
+        assertUnreadable(() -> MongoCachePipelineRebuilds.requirePriorMarker(row, scope, prepId, state));
+    }
+
+    private static void assertUnreadableDuringClearing(Document row, PipelineIntentScope scope, String prepId, Document state) {
+        assertUnreadable(() -> MongoCachePipelineRebuilds.requirePriorMarkerForClearing(row, scope, prepId, state));
+    }
+
+    private static void assertUnreadable(Runnable action) {
+        assertThatThrownBy(action::run)
                 .isInstanceOfSatisfying(TapstateException.class, failure -> {
                     assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE);
                     assertThat(failure.args()).containsEntry("id", PIPELINE).containsEntry("field", "pipeline-rebuild");

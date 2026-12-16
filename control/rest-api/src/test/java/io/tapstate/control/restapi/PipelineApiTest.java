@@ -1693,10 +1693,14 @@ class PipelineApiTest {
                 context.getBean("requestMappingHandlerMapping", RequestMappingHandlerMapping.class);
 
         List<String> projectedPipelineVerbs = new ArrayList<>();
+        List<String> historyRoutes = new ArrayList<>();
         mapping.getHandlerMethods().forEach((info, handler) -> {
             Verb verb = handler.getMethodAnnotation(Verb.class);
             if (verb != null && verb.value().startsWith("pipeline.")) {
                 projectedPipelineVerbs.add(verb.value());
+                if ("pipeline.metrics.history".equals(verb.value())) {
+                    historyRoutes.addAll(info.getPatternValues());
+                }
                 var operation = registry.resolve(verb.value());
                 if (!cliExposed.contains(verb.value())) {
                     if ("pipeline.delete".equals(verb.value())) {
@@ -1725,10 +1729,13 @@ class PipelineApiTest {
                         "pipeline.status", "pipeline.run-progress",
                         "pipeline.metrics", "pipeline.snapshot", "pipeline.logs", "pipeline.log-level", "pipeline.logs",
 
-                        "pipeline.metrics.history", "pipeline.explain",
+                        "pipeline.metrics.history", "pipeline.metrics.history", "pipeline.explain",
                         "pipeline.position", "pipeline.set-position",
                         "pipeline.derived-schema", "pipeline.accept-derived-schema",
                         "pipeline.aggregate-check", "pipeline.aggregate-repair");
+
+        assertThat(historyRoutes).containsExactlyInAnyOrder(
+                "/api/pipelines/{id}/metrics/history", "/api/pipelines/{id}/metrics/node-history");
 
         // The other direction, and it is the one that was missing. Above, every projected verb is checked
         // to be a registered one; nothing checked that every registered one is projected. A controller

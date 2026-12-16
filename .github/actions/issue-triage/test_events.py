@@ -293,6 +293,21 @@ class NativeEventTests(TestCase):
         self.assertTrue(any("sole assignee=feynmx" in str(call) for call in log.call_args_list))
         self.assertFalse(any("::warning::" in str(call) for call in log.call_args_list))
 
+    @patch("triage.converse", return_value={"label": "enhancement", "evidence": "Faster snapshot",
+                                           "needs_info": False, "reply": ""})
+    def test_performance_opening_schedules_without_adding_a_type_label(self, ai):
+        self.api.issue.update(title="Faster snapshot", body="Faster snapshot completion.",
+                              labels=[{"name": "performance"}], assignees=[{"login": "owner"}])
+        self.run_event()
+        self.assertEqual(self.api.writes, [{"milestone": 17}])
+        self.assertEqual(self.api.issue["labels"], [{"name": "performance"}])
+
+    def test_performance_label_on_fresh_read_prevents_ordinary_type_write(self):
+        initial = copy.deepcopy(self.api.issue)
+        self.api.issue["labels"] = [{"name": "performance"}]
+        triage.apply_metadata(self.api, "tapstate-web", 9, None, "enhancement", initial)
+        self.assertEqual(self.api.writes, [])
+
     @patch("triage.converse")
     def test_ask_then_answer_and_replay(self, ai):
         self.api.issue.update(title="Unexpected result", body="Something happened")

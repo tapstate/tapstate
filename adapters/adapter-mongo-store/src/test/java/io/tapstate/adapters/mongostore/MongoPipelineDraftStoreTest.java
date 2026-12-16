@@ -14,6 +14,7 @@ import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.spi.store.PipelineDraft;
 import io.tapstate.spi.store.PipelineDraftMutation;
 import org.bson.Document;
@@ -271,6 +272,28 @@ class MongoPipelineDraftStoreTest {
     }
 
     @Test
+    void preservesWizardSnapshotOnlyInPlainAndEncryptedDraftBodies() {
+        var wizard = new PipelineDraft.Wizard(null, List.of(), List.of(), null, Map.of(), ReadMode.SNAPSHOT_ONLY);
+        var draft = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.WIZARD,
+                "Orders", null, null, wizard, null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+        Document stored = MongoPipelineDraftStore.toDocument(draft);
+        var payload = stored.get("wizard", Document.class);
+        assertThat(payload).containsEntry("readMode", "snapshot_only");
+        assertThat(MongoPipelineDraftStore.fromDocument(stored)).isEqualTo(draft);
+
+        var codec = new EncryptedDraftCodec(SourceConfigCipherProvider.fixed(new SourceConfigCipher(new byte[32])));
+        var encrypted = codec.encode(draft, mock(ClientSession.class));
+        assertThat(encrypted.toJson()).doesNotContain("snapshot_only");
+        assertThat(codec.decode(encrypted)).isEqualTo(draft);
+
+        payload.remove("readMode");
+        var legacy = MongoPipelineDraftStore.fromDocument(stored);
+        assertThat(legacy.wizard().readMode()).isNull();
+        assertThat(MongoPipelineDraftStore.toDocument(legacy).get("wizard", Document.class))
+                .doesNotContainKey("readMode");
+    }
+
+    @Test
     void preservesWizardSoftDeleteColumnsInLegacyAndEncryptedDraftBodies() {
         var marker = new PipelineDraft.Transform("mark-deleted", "map", Map.of(), "is_deleted");
         var existing = new PipelineDraft.Transform("map-label", "map", Map.of("softDelete", "$flag"));
@@ -409,5 +432,92 @@ class MongoPipelineDraftStoreTest {
         assertThat(restored.mode()).isEqualTo(PipelineDraft.Mode.DAG);
         assertThat(restored.graph().nodes()).isEmpty();
         assertThat(restored.graph().viewport().zoom()).isEqualTo(1D);
+    }
+
+    @Test
+    void roundTripsTopLevelSettingsAndLiftsLegacyWizardReadModeInPlainAndEncryptedStores() {
+        var settings = new PipelineDraft.Settings(
+                ReadMode.CDC_ONLY,
+                "2026-12-14T08:00:00Z",
+                Map.of("src_a", "latest", "src_a_hist", "2026-12-14T10:00:00+08:00"));
+        var dagDraft = new PipelineDraft("dag-sync", PipelineDraft.CURRENT_SCHEMA_VERSION, 1, PipelineDraft.Mode.DAG,
+                "DAG Sync", "", new PipelineDraft.Graph(List.of(), List.of(), new PipelineDraft.Viewport(0, 0, 1)),
+                null, null, null, null, Instant.EPOCH, Instant.EPOCH, "author", settings);
+
+        Document plainDoc = MongoPipelineDraftStore.toDocument(dagDraft);
+        assertThat(plainDoc.get("settings", Document.class))
+                .containsEntry("readMode", "cdc_only")
+                .containsEntry("startFrom", "2026-12-14T08:00:00Z");
+        assertThat(MongoPipelineDraftStore.fromDocument(plainDoc)).isEqualTo(dagDraft);
+
+        var codec = new EncryptedDraftCodec(SourceConfigCipherProvider.fixed(new SourceConfigCipher(new byte[32])));
+        Document encrypted = codec.encode(dagDraft, mock(ClientSession.class));
+        assertThat(encrypted.toJson()).doesNotContain("cdc_only", "2026-12-14T10:00:00+08:00", "src_a_hist");
+        codec.verify(encrypted);
+        assertThat(codec.decode(encrypted)).isEqualTo(dagDraft);
+
+        var plainNoSettings = new PipelineDraft("dag-plain", PipelineDraft.CURRENT_SCHEMA_VERSION, 1,
+                PipelineDraft.Mode.DAG, "Plain", "",
+                new PipelineDraft.Graph(List.of(), List.of(), new PipelineDraft.Viewport(0, 0, 1)),
+                null, null, null, null, Instant.EPOCH, Instant.EPOCH, "author");
+        codec.verify(codec.encode(plainNoSettings, mock(ClientSession.class)));
+
+        // Legacy stored document containing only wizard.readMode (no top-level settings) lifts cleanly on read.
+        Document legacyWizard = new Document("_id", "legacy-snap")
+                .append("schemaVersion", 1)
+                .append("revision", 1L)
+                .append("mode", "wizard")
+                .append("name", "Legacy Snap")
+                .append("wizard", new Document("readMode", "snapshot_only"))
+                .append("updatedBy", "legacy");
+        PipelineDraft lifted = MongoPipelineDraftStore.fromDocument(legacyWizard);
+        assertThat(lifted.settings()).isEqualTo(new PipelineDraft.Settings(ReadMode.SNAPSHOT_ONLY, null, Map.of()));
+        assertThat(lifted.effectiveSettings().readMode()).isEqualTo(ReadMode.SNAPSHOT_ONLY);
+
+        // Stored settings validation rejects malformed shapes in plain and encrypted payloads.
+        for (Document badSettings : List.of(
+                new Document("readMode", "bogus"),
+                new Document("sourceStartFrom", "not-a-doc"),
+                new Document("sourceStartFrom", new Document("src_a", 42)))) {
+            Document badDoc = MongoPipelineDraftStore.toDocument(dagDraft).append("settings", badSettings);
+            assertThatThrownBy(() -> MongoPipelineDraftStore.fromDocument(badDoc))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+
+        var cipher = new SourceConfigCipher(new byte[32]);
+        var validatingCodec = new EncryptedDraftCodec(SourceConfigCipherProvider.fixed(cipher));
+        Document validBody = new Document("graph", new Document("nodes", List.of())
+                .append("edges", List.of())
+                .append("viewport", new Document("x", 0.0).append("y", 0.0).append("zoom", 1.0)));
+        for (Document badBody : List.of(
+                new Document("graph", validBody.get("graph")).append("settings", "not-a-doc"),
+                new Document("graph", validBody.get("graph")).append("settings", new Document("readMode", 99)),
+                new Document("graph", validBody.get("graph")).append("settings", new Document("readMode", "bogus")),
+                new Document("graph", validBody.get("graph")).append("settings", new Document("startFrom", 99)),
+                new Document("graph", validBody.get("graph")).append("settings", new Document("sourceStartFrom", "bad")),
+                new Document("graph", validBody.get("graph"))
+                        .append("settings", new Document("sourceStartFrom", new Document("src_a", 99))),
+                new Document("graph", validBody.get("graph")).append("unexpected", new Document()))) {
+            Document tampered = new Document(encrypted);
+            tampered.put("body", cipher.encryptBytes(
+                    "pipeline-draft:dag-sync:1:body", "pipeline-draft", encodeBson(badBody)));
+            assertThatThrownBy(() -> validatingCodec.decode(tampered))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+        }
+        Document nonDocSettingsBody = new Document(encrypted);
+        nonDocSettingsBody.put("body", cipher.encryptBytes(
+                "pipeline-draft:dag-sync:1:body", "pipeline-draft",
+                encodeBson(new Document("graph", validBody.get("graph")).append("settings", "not-a-doc"))));
+        assertThatThrownBy(() -> validatingCodec.verify(nonDocSettingsBody))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+    }
+
+    private static byte[] encodeBson(Document document) {
+        var buffer = new org.bson.io.BasicOutputBuffer();
+        new org.bson.codecs.DocumentCodec().encode(new org.bson.BsonBinaryWriter(buffer), document,
+                org.bson.codecs.EncoderContext.builder().build());
+        return buffer.toByteArray();
     }
 }

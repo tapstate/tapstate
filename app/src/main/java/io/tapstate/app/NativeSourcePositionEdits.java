@@ -61,7 +61,8 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
             if (privateChannel) {
                 var mode=pipeline.settings()==null || pipeline.settings().readMode()==null?ReadMode.SNAPSHOT_AND_CDC:pipeline.settings().readMode();
                 if (mode==ReadMode.SNAPSHOT_ONLY) throw fenced();
-                var preparation=DirectChannelPreparation.of(port.scope(pipelineId),source,reference,mode,pipeline.settings()==null?null:pipeline.settings().startFrom(),sourceReading.tables());
+                var preparation=DirectChannelPreparation.of(port.scope(pipelineId),source,reference,mode,
+                        io.tapstate.core.model.StartFromResolution.resolveExplicit(pipeline, reference),sourceReading.tables());
                 var before=cache.directChannels(business,active).load(preparation.context());
                 if (!before.context().channelId().equals(move.getKey()) || before.cursor().sinkAcked()==null) throw fenced();
                 direct.add(new Direct(before,move.getValue()));
@@ -203,9 +204,12 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
         }
     }
     private void requireRest(String pipeline) {
-        var actual=port.state().read(pipeline).map(value -> StateJson.parse(value.stateJson())).orElse(PipelineState.NEW);
-        var desired=port.desired().read(pipeline).map(DesiredState::targetState).orElse(PipelineState.NEW);
-        if (!LivePipelines.isAtRest(actual,desired)) throw new TapstateException(PositionError.WRITE_BACK_WHILE_LIVE,Map.of("chain",pipeline,"pipelines",List.of(pipeline)),null);
+        CheckpointDoc actual = port.state().read(pipeline).orElse(null);
+        DesiredState desired = port.desired().read(pipeline).orElse(null);
+        if (!LivePipelines.isAtRest(actual, desired)) {
+            throw new TapstateException(PositionError.WRITE_BACK_WHILE_LIVE,
+                    Map.of("chain", pipeline, "pipelines", List.of(pipeline)), null);
+        }
     }
     private static TapstateException fenced() { return ThreeLayerStorePort.refused(); }
 }

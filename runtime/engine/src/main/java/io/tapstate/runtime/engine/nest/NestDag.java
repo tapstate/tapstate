@@ -85,6 +85,7 @@ public final class NestDag {
                     : chainsByProducer(frontier, rootAlias, sources.size());
             Vertex passthrough = width.sized(dag.newVertex(nodeId,
                     width.metaSupplier(nodeId, PassthroughProcessor.processors(axes, chains), axes, chains)));
+            width.measured();
             int ordinal = 0;
             for (Vertex source : sources) {
                 draw(dag, source, passthrough, ordinal++, passthroughKey, nextOutbound, width);
@@ -104,8 +105,13 @@ public final class NestDag {
         for (NestVertex spec : topology.vertices()) {
             Map<Integer, List<String>> chains = chainsInto(spec, carried, frontier);
             Vertex vertex = width.sized(dag.newVertex(spec.name(), width.metaSupplier(spec.name(),
-                    processorsFor(spec, topology, binding, outputStream, frontier, chains),
+                    processorsFor(spec, topology, binding, nodeId, outputStream, frontier, chains),
                     frontier == null ? null : frontier.axes(), chains)));
+            if (spec.isAssembler()) {
+                width.measured();
+                binding.compiledPlan().map(plan -> plan.steps().get(outputStream))
+                        .ifPresent(plan -> plan.stages().forEach(stage -> width.measured(stage.node())));
+            }
             width.buffer(vertex, stagingBound(spec, topology, binding.settings()));
             built.put(spec.pathId(), vertex);
             for (NestInbound edge : spec.inbound()) {
@@ -509,7 +515,7 @@ public final class NestDag {
     }
 
     private static ProcessorSupplier processorsFor(NestVertex spec, NestTopology topology,
-            NestBinding binding, String outputStream, NestFrontier frontier,
+            NestBinding binding, String nodeId, String outputStream, NestFrontier frontier,
             Map<Integer, List<String>> chainsByOrdinal) {
         NestBinding.NestStores stores = binding.stores();
         NestDeadLetter deadLetter = binding.deadLetter();
@@ -522,7 +528,7 @@ public final class NestDag {
         NestSendPolicy sending = topology.foldingAllowed() && windowMillis > 0
                 ? NestSendPolicy.within(windowMillis)
                 : NestSendPolicy.everyChange();
-        return new NestVertexSupplier(spec, slots, stores, deadLetter, outputStream,
+        return new NestVertexSupplier(spec, slots, stores, deadLetter, nodeId, outputStream,
                 axes, chainsByOrdinal, binding.replayFloor(), binding.settings(), binding.clock(), sending,
                 topology.lookups(), binding.settleMissingReferencesOnComplete(),
                 lookupSnapshots(topology, binding, frontier), replicaLookups(topology, binding),
@@ -681,6 +687,7 @@ public final class NestDag {
         private final List<EmbedSlot> slots;
         private final NestBinding.NestStores stores;
         private final NestDeadLetter deadLetter;
+        private final String nodeId;
         private final String outputStream;
         private final ChainAxes axes;
         private final Map<Integer, List<String>> chainsByOrdinal;
@@ -701,7 +708,7 @@ public final class NestDag {
         private transient NestDeadLetter boundDeadLetter;
 
         private NestVertexSupplier(NestVertex spec, List<EmbedSlot> slots, NestBinding.NestStores stores,
-                NestDeadLetter deadLetter, String outputStream, ChainAxes axes,
+                NestDeadLetter deadLetter, String nodeId, String outputStream, ChainAxes axes,
                 Map<Integer, List<String>> chainsByOrdinal, ReplayFloorFactory replayFloor,
                 NestSettings settings, NestClock clock, NestSendPolicy sending, List<NestLookup> lookups,
                 boolean settleMissingReferencesOnComplete, Map<String, LookupSnapshot> lookupSnapshots,
@@ -718,6 +725,7 @@ public final class NestDag {
             this.slots = slots;
             this.stores = stores;
             this.deadLetter = deadLetter;
+            this.nodeId = nodeId;
             this.outputStream = outputStream;
             this.axes = axes;
             this.chainsByOrdinal = chainsByOrdinal;
@@ -756,7 +764,7 @@ public final class NestDag {
                                 bound.forParking(spec), boundDeadLetter, referenced(),
                                 settleMissingReferencesOnComplete, lookupSnapshots).withOutputTargets(outputs)
                                 .withOutputStages(stages).withReplicaLookups(readers)
-                                .withReplicaSnapshotRows(snapshotRows).withRootHandoverTransport(member)
+                                .withReplicaSnapshotRows(snapshotRows).withRootHandoverTransport(member).withLogicalNode(nodeId)
                         : new ResolverProcessor(spec, bound.forResolver(spec), boundDeadLetter, axes,
                                 chainsByOrdinal, floor, clock, settings, bound.forParking(spec)).withSnapshotTransport(member));
             }

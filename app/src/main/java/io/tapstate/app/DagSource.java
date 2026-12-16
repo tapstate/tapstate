@@ -111,7 +111,8 @@ interface DagSource {
      * vertices send their rows into each sink.
      */
     record PlannedDag(DAG dag, ExecutionShape shape, List<String> members, Map<String, BatchSpec> batches,
-            Map<String, List<String>> vertices, Map<String, List<String>> feeding) {
+            Map<String, List<String>> vertices, Map<String, List<String>> feeding,
+            io.tapstate.core.lifecycle.PipelineNodeMetrics.Definition metricsDefinition) {
 
         public PlannedDag {
             Objects.requireNonNull(dag, "dag");
@@ -120,6 +121,11 @@ interface DagSource {
             batches = Map.copyOf(Objects.requireNonNull(batches, "batches"));
             vertices = Map.copyOf(Objects.requireNonNull(vertices, "vertices"));
             feeding = Map.copyOf(Objects.requireNonNull(feeding, "feeding"));
+        }
+
+        PlannedDag(DAG dag, ExecutionShape shape, List<String> members, Map<String, BatchSpec> batches,
+                Map<String, List<String>> vertices, Map<String, List<String>> feeding) {
+            this(dag, shape, members, batches, vertices, feeding, null);
         }
 
         /** A plan that says nothing of what feeds its sinks. */

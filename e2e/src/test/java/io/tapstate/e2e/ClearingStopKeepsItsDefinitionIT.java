@@ -2,6 +2,10 @@ package io.tapstate.e2e;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxyUtil;
+import ch.qos.logback.core.AppenderBase;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
@@ -37,6 +41,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -576,6 +581,98 @@ class ClearingStopKeepsItsDefinitionIT {
             // A subsequent stop convergence tick must resume the interrupted REBUILDING operation to generation 4.
             var gen4 = awaitSuccessor(server, config, secondClear);
             assertThat(gen4.stateGeneration()).isEqualTo(secondClear.scope().stateGeneration() + 1);
+            awaitState(server, control, PipelineState.STOPPED);
+            control.deleteArtifact(PIPELINE, control.contentHash(PIPELINE));
+        }
+    }
+
+    @Test void aClearingStopIgnoresAnEarlierGenerationMarkerOnANeverDeletedPipeline(@TempDir Path directory) throws Exception {
+        var fixture = setup(directory);
+        try (var mongo = ClearStateCompletionInterleaving.startMongo();
+                var storage = PreparedNativeStore.createOn(mongo);
+                var server = InProcessServer.startPrepared(storage);
+                var config = inspection(storage);
+                var client = MongoClients.create(storage.cacheUri())) {
+            var control = startFixture(storage, server, fixture);
+            var claims = client.getDatabase(storage.cacheDatabase())
+                    .getCollection(SystemCollections.CACHE_WORKLOAD_CLAIMS.collectionName());
+            var claim = new Document("_id.resourceType", "PIPELINE_ACTUATION").append("_id.resourceId", PIPELINE);
+
+            // Generation 1 -> 2 leaves its completed marker on the pipeline claim.
+            var firstClear = requestClear(control, config);
+            awaitSuccessor(server, config, firstClear);
+            awaitState(server, control, PipelineState.STOPPED);
+            var earlier = claims.find(claim).first().get("pipelineRebuild", Document.class);
+            assertThat(earlier).isNotNull();
+
+            // Generation 2 -> 3 on the same, never deleted pipeline.
+            control.startAnswering(PIPELINE, "target-not-empty", "keep");
+            awaitState(server, control, PipelineState.RUNNING);
+            var secondClear = requestClear(control, config);
+            awaitSuccessor(server, config, secondClear);
+            awaitState(server, control, PipelineState.STOPPED);
+            assertThat(claims.find(claim).first()).doesNotContainKey("pipelineRetirement");
+
+            // The stopped generation 3 claim still carries the marker of the earlier replacement.
+            assertThat(claims.updateOne(claim, new Document("$set", new Document("pipelineRebuild", earlier)))
+                    .getMatchedCount()).isEqualTo(1);
+            control.startAnswering(PIPELINE, "target-not-empty", "keep");
+            awaitState(server, control, PipelineState.RUNNING);
+            var invalidId = "invalid-uuid-with-private-marker-value";
+            var damaged = new Document(earlier).append("preparationId", invalidId);
+            assertThat(claims.updateOne(claim, new Document("$set", new Document("pipelineRebuild", damaged)))
+                    .getMatchedCount()).isEqualTo(1);
+            var failures = new LinkedBlockingQueue<ILoggingEvent>();
+            var logger = (Logger) LoggerFactory.getLogger("io.tapstate.app.ConvergenceDriver");
+            AppenderBase<ILoggingEvent> observedFailures = new AppenderBase<>() {
+                @Override protected void append(ILoggingEvent event) {
+                    if (event.getFormattedMessage().startsWith("Reconcile pass for pipeline " + PIPELINE + " failed")
+                            && event.getThrowableProxy() != null
+                            && String.valueOf(event.getThrowableProxy().getMessage()).contains(IoError.DOCUMENT_UNREADABLE.code())) {
+                        event.prepareForDeferredProcessing();
+                        failures.offer(event);
+                    }
+                }
+            };
+            observedFailures.start();
+            logger.addAppender(observedFailures);
+            PipelineIntentSnapshot thirdClear;
+            try {
+                thirdClear = requestClear(control, config);
+                driveUntil(server, control, "the malformed rebuild marker to be diagnosed", () -> !failures.isEmpty());
+                var failure = failures.remove().getThrowableProxy();
+                assertThat(failure.getMessage()).contains(IoError.DOCUMENT_UNREADABLE.code(), "pipeline-rebuild");
+                assertThat(failure.getCause()).isNotNull();
+                assertThat(failure.getCause().getClassName()).isEqualTo(IllegalArgumentException.class.getName());
+                assertThat(failure.getCause().getMessage()).isEqualTo("Invalid UUID in rebuild marker field preparationId");
+                assertThat(ThrowableProxyUtil.asString(failure)).doesNotContain(invalidId);
+                assertThat(intent(config).scope().stateGeneration()).isEqualTo(thirdClear.scope().stateGeneration());
+                assertThat(mapping(config).stateGeneration()).isEqualTo(thirdClear.scope().stateGeneration());
+                Await.until("the safe refusal to reach pipeline logs", BOUND,
+                        () -> {
+                            var logs = control.logs(PIPELINE);
+                            return logs.contains(IoError.DOCUMENT_UNREADABLE.code())
+                                    && logs.contains("Invalid UUID in rebuild marker field preparationId");
+                        }, () -> control.logs(PIPELINE));
+                assertThat(control.logs(PIPELINE)).doesNotContain(invalidId);
+            } finally {
+                logger.detachAppender(observedFailures);
+                observedFailures.stop();
+            }
+            assertThat(claims.updateOne(claim, new Document("$set", new Document("pipelineRebuild", earlier)))
+                    .getMatchedCount()).isEqualTo(1);
+            var gen4 = awaitSuccessor(server, config, thirdClear);
+            assertThat(gen4.stateGeneration()).isEqualTo(4);
+            awaitState(server, control, PipelineState.STOPPED);
+            var replaced = claims.find(claim).first().get("pipelineRebuild", Document.class);
+            assertThat(replaced.getString("operationId")).isEqualTo(gen4.operationId());
+            assertThat(replaced.get("targetScope", Document.class).get("stateGeneration", Number.class).longValue()).isEqualTo(4L);
+
+            // An ordinary start and clearing stop continue from the replaced marker.
+            control.startAnswering(PIPELINE, "target-not-empty", "keep");
+            awaitState(server, control, PipelineState.RUNNING);
+            var fourthClear = requestClear(control, config);
+            assertThat(awaitSuccessor(server, config, fourthClear).stateGeneration()).isEqualTo(5);
             awaitState(server, control, PipelineState.STOPPED);
             control.deleteArtifact(PIPELINE, control.contentHash(PIPELINE));
         }

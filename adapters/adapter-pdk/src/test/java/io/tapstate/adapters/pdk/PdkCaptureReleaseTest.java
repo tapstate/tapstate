@@ -204,6 +204,28 @@ class PdkCaptureReleaseTest {
         assertThat(released).as("the connector was never asked").isEmpty();
     }
 
+    @Test
+    void releaseCapabilityCacheRecordsConnectorsWithAndWithoutReleaseFunction(@TempDir Path dir) {
+        assertThat(PdkCapturePort.knownWithoutExternalRelease(null, "hash")).isFalse();
+        assertThat(PdkCapturePort.knownWithoutExternalRelease("demo", " ")).isFalse();
+
+        String noReleaseHash = "no-release-" + System.nanoTime();
+        Path plainJar = Synthetic.emittingSource(dir);
+        ConnectorRef plainRef = new ConnectorRef(List.of(plainJar), "synthetic.EmittingSource", "2.0.8", null,
+                null, noReleaseHash, false);
+        assertThat(PdkCapturePort.knownWithoutExternalRelease("plain-demo", noReleaseHash)).isFalse();
+        PdkCapturePort plainPort = new PdkCapturePort(connectorId -> plainRef, store);
+        assertThat(plainPort.release(new CaptureConfig("plain-demo", Map.of(), List.of("t1")).at(P1))).isEmpty();
+        assertThat(PdkCapturePort.knownWithoutExternalRelease("plain-demo", noReleaseHash)).isTrue();
+
+        String withReleaseHash = "with-release-" + System.nanoTime();
+        ConnectorRef releaseRef = new ConnectorRef(ref.classpath(), ref.className(), ref.pdkApiVersion(), ref.requiredLevel(),
+                null, withReleaseHash, false);
+        PdkCapturePort releasePort = new PdkCapturePort(connectorId -> releaseRef, store);
+        assertThat(releasePort.release(new CaptureConfig("postgres", Map.of(), List.of("t1")).at(P1))).isEmpty();
+        assertThat(PdkCapturePort.knownWithoutExternalRelease("postgres", withReleaseHash)).isFalse();
+    }
+
     /** One snapshot drive over {@code config}, answering which slot it read through. */
     private String slotReadBy(CaptureConfig config) {
         List<Envelope> rows = new ArrayList<>();

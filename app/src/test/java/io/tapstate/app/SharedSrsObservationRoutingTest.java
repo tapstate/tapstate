@@ -133,6 +133,96 @@ class SharedSrsObservationRoutingTest {
         assertThat(topology.captureIds("flow")).containsExactly(preparation.captureId());
     }
 
+    @Test
+    void aRetainedCaptureGrantMustMatchTheReaderTheStartIsAboutToOpen() {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
+        var selected = SourceCaptureResolution.forPipeline(pipeline, source, model).orElseThrow();
+        var bindings = configuration.intents().connectorBindings();
+        var artifact = "a".repeat(64);
+        var note = new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(scope, selected.chainId().value()), 1);
+        var capture = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE, source.connector(),
+                "1.0", artifact, note, preparation.captureId(), selected.chainId().value());
+        when(bindings.load(scope)).thenReturn(Optional.of(new ConnectorRunBindings(scope, 1, List.of(capture), null)));
+        assertThat(port.startReadsSameCapture(scope, selected, selected, artifact)).isTrue();
+        assertThat(port.startReadsSameCapture(scope, selected, selected, "b".repeat(64))).isFalse();
+        assertThat(port.startPlanningDirectNotes(scope, selected, artifact)).isEmpty();
+        var replacement = new SourceCaptureResolution(selected.sourceId(), selected.config(), selected.tables(),
+                selected.srsKey(), new io.tapstate.runtime.srs.MiningChainId("replacement"));
+        assertThat(port.startReadsSameCapture(scope, replacement, selected, artifact)).isFalse();
+    }
+
+    @Test
+    void directReaderNotesAreScopedToTheRecordedArtifactAndPreparedGeneration() {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
+        var selected = SourceCaptureResolution.forPipeline(pipeline, source, model).orElseThrow();
+        var notes = mock(RequiredNoteStore.class);
+        when(configuration.requiredNotes()).thenReturn(notes);
+        when(notes.guardedBy(any())).thenReturn(notes);
+        var global = new RequiredNoteScope(ThreeLayerStorePort.startGlobalNotes(scope), 1);
+        when(notes.open(global.owner())).thenReturn(global);
+        var artifact = "a".repeat(64);
+        String namespace = io.tapstate.adapters.pdk.ConnectorStateNamespace.of(new PipelineNode("flow", "input"),
+                PipelineNode.Purpose.CAPTURE);
+        var primary = new RequiredNoteScope(new RequiredNoteOwner(1, namespace, RequiredNoteOwner.Kind.PIPELINE,
+                scope.pipelineId(), scope.stateGeneration()), 3);
+        var bindings = configuration.intents().connectorBindings();
+        assertThat(port.startPlanningDirectNotes(scope, selected, artifact)).isEmpty();
+        var capture = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE, source.connector(),
+                "1.0", artifact, primary, null, null);
+        when(bindings.load(scope)).thenReturn(Optional.of(new ConnectorRunBindings(scope, 1, List.of(capture), null)));
+        assertThat(port.startPlanningDirectNotes(scope, selected, "b".repeat(64))).isEmpty();
+        var scopes = port.startPlanningDirectNotes(scope, selected, artifact).orElseThrow();
+        assertThat(scopes.open(namespace)).isEqualTo(primary);
+        assertThat(scopes.open(global.owner().namespace())).isEqualTo(global);
+    }
+
+    @Test
+    void anUnassignedGenerationNeedsNoPrivateReaderAndAPreparedOneLoadsItsOwnCursor() {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
+        var selected = DirectChannelPreparation.of(scope, source, ReadMode.CDC_ONLY, null, List.of("orders"));
+        var preparations = mock(PipelineStatePreparations.class);
+        when(configuration.preparations()).thenReturn(preparations);
+        assertThatThrownBy(() -> port.startPlanningDirect(selected)).isInstanceOf(TapstateException.class);
+        when(preparations.read(pipeline.id())).thenReturn(Optional.of(new PipelinePreparation(pipeline.id(), 2,
+                PipelinePreparation.Phase.UNASSIGNED, null, null, null)));
+        assertThat(port.startPlanningDirect(selected)).isEmpty();
+        verify(cache, never()).directChannels(eq(BUSINESS), any());
+        var facts = mock(PipelinePreparation.class);
+        when(facts.scope()).thenReturn(scope);
+        when(preparations.read(pipeline.id())).thenReturn(Optional.of(facts));
+        var channels = mock(DirectChannelStore.class);
+        var progress = mock(DirectChannelProgress.class);
+        when(cache.directChannels(eq(BUSINESS), any())).thenReturn(channels);
+        when(channels.load(selected.context())).thenReturn(progress);
+        assertThat(port.startPlanningDirect(selected)).contains(progress);
+    }
+
+    @Test
+    void aCaptureWithoutRunBindingsCanUseOnlyItsOriginalPreparedChainAndSettings() {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", pipeline.id(), 2);
+        var resolved = SourceCaptureResolution.forPipeline(pipeline, source, model).orElseThrow();
+        var canonicalReader = new SourceCaptureResolution(resolved.sourceId(), resolved.config(), resolved.tables(),
+                resolved.srsKey(), new io.tapstate.runtime.srs.MiningChainId(canonical));
+        var selected = new SourceCaptureResolution(canonicalReader.sourceId(), canonicalReader.config(),
+                canonicalReader.tables(), canonicalReader.srsKey(), new io.tapstate.runtime.srs.MiningChainId(physical));
+        String hash = "a".repeat(64);
+        var owner = PipelineConnectorExecutions.chainOwner(scope, canonical);
+        var original = new RequiredNoteScope(owner, 1);
+        var notes = mock(RequiredNoteStore.class);
+        when(configuration.requiredNotes()).thenReturn(notes);
+        when(notes.guardedBy(any())).thenReturn(notes);
+        when(notes.open(owner)).thenReturn(original);
+        when(notes.originIfPresent(original)).thenReturn(Optional.empty());
+        assertThat(port.startReadsSameCapture(scope, canonicalReader, canonicalReader, hash)).isFalse();
+        assertThat(port.startReadsSameCapture(scope, selected, canonicalReader, hash)).isFalse();
+        var origin = io.tapstate.adapters.pdk.ConnectorNoteOrigin.capture(source.connector(), hash, source.config());
+        when(notes.originIfPresent(original)).thenReturn(Optional.of(origin));
+        assertThat(port.startReadsSameCapture(scope, selected, canonicalReader, hash)).isTrue();
+        assertThat(port.startReadsSameCapture(scope, selected, canonicalReader, "b".repeat(64))).isFalse();
+        when(configuration.startPlanningCapture(scope, BUSINESS, preparation.captureId())).thenReturn(Optional.empty());
+        assertThat(port.startReadsSameCapture(scope, selected, canonicalReader, hash)).isFalse();
+    }
+
     private CapturePreparation legacyPreparation(String chain) {
         String original = "mck-stable";
         String operation = UUID.randomUUID().toString();

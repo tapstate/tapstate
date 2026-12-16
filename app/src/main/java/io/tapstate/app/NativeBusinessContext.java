@@ -180,7 +180,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                                 budget -> cache.inspectStructure(auth, budget))),
                 observation -> alertRuntime.get().structureInspection(resource, this::requireAlertHost, observation.observedAt(),
                         observation.domain(), observation.differences(), observation.complete()));
-        storageInspection.start();
+        storageInspection.start(() -> cache.prepareSrsCapabilityStorage(original.preparation().businessScope(),
+                original::requireBusiness));
     }
 
     private boolean inspectionOwner(HazelcastInstance member, ClusterMembershipGate membership) {
@@ -1374,10 +1375,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 }
             };
         }
-        @Bean(destroyMethod = "close") ProcessObservationWriter processObservationWriter(NativeBusinessContext owner,
+        @Bean(destroyMethod = "close") ProcessObservationWriter processObservationWriter(NativeBusinessContext owner, Engine engine,
                 @org.springframework.beans.factory.annotation.Value("${tapstate.converge.interval-ms:1000}") String interval) {
             return new ProcessObservationWriter(owner.original.cache(),
-                    org.springframework.boot.convert.DurationStyle.detectAndParse(interval, java.time.temporal.ChronoUnit.MILLIS));
+                    org.springframework.boot.convert.DurationStyle.detectAndParse(interval, java.time.temporal.ChronoUnit.MILLIS), engine);
         }
         @Bean(destroyMethod = "close") PeriodicObservations periodicObservations() {
             return new PeriodicObservations();
@@ -1456,6 +1457,9 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                                         }
                                     }), observationSampling, observationWrites, stopped), periodicObservations, pipelineConvergences)
                     .withRunProgress(runProgress).withFailureRedactor(redactor)
+                    .withStartAdmissionCheck(intent -> owner.context
+                            .getBean(io.tapstate.control.core.PipelineStartService.class)
+                            .acceptedCdcRefusal(StoredArtifacts.requirePipeline(owner.port.artifacts(), intent.scope().pipelineId()), intent))
                     .withDurableStopCompletion(owner.configuration.durableStopCompletionEnabled());
         }
         @Bean(destroyMethod = "close") PipelineStatusDiagnostics nativePipelineStatusDiagnostics(NativeBusinessContext owner, Engine engine,

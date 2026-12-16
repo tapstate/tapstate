@@ -2338,6 +2338,318 @@ class StoreBackedDagSourceTargetModelTest {
         };
     }
 
+    @Test
+    void validateMatchFieldsFallbackIgnoresKeylessEmbeddedChildrenJoinDimensionsAndAggregateInputs() {
+        var store = new InMemoryStorePort();
+        store.artifacts().save(new SourceResource("hpi", null, "postgres", Map.of("host", "h"),
+                SourceMode.CDC, List.of(
+                        TableRef.literal("cpi_case"),
+                        TableRef.literal("discharge_information"),
+                        TableRef.literal("audit_log")), null, null));
+        store.artifacts().save(new SourceResource("atlas_dest", null, "mongodb", Map.of("uri", "u"),
+                null, null, null, null));
+
+        var caseTable = new SourceTable("cpi_case", List.of(
+                new SourceField("hospital_code", "varchar", TapstateType.STRING),
+                new SourceField("case_no", "varchar", TapstateType.STRING)),
+                List.of("hospital_code", "case_no"), List.of());
+        var dischargeTable = new SourceTable("discharge_information", List.of(
+                new SourceField("hospital_code", "varchar", TapstateType.STRING),
+                new SourceField("case_no", "varchar", TapstateType.STRING),
+                new SourceField("specialty", "varchar", TapstateType.STRING)),
+                List.of(), List.of());
+        var auditTable = new SourceTable("audit_log", List.of(
+                new SourceField("code", "varchar", TapstateType.STRING)),
+                List.of(), List.of());
+
+        var model = new DiscoveredSourceModel("hpi", "postgres", 0L,
+                new SourceModel(List.of(caseTable, dischargeTable, auditTable)));
+        store.schemas().save(model);
+        var definitions = new LinkedHashMap<String, io.tapstate.core.model.Resource>();
+        store.artifacts().list().forEach(r -> definitions.put(r.id(), r));
+        var capture = new io.tapstate.control.core.SchemaDerivation.PublishedInputs(
+                definitions, Map.of("hpi", java.util.Optional.of(model)), java.util.Optional.empty());
+        var dagSource = new StoreBackedDagSource(store);
+
+        // Filter precedes nest so startsWithNest is false; cpi_case falls back to implicit key
+        // while audit_log carries explicit match_fields_by_table.
+        var nestWithKeylessChild = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: filtered_nest
+                source: [{id: hpi, srs: true}]
+                transforms:
+                  - id: active_cases
+                    type: filter
+                    from: hpi.cpi_case
+                    expr: "after.hospital_code != ''"
+                  - id: case_nest
+                    type: nest
+                    from:
+                      root: active_cases
+                      child: hpi.discharge_information
+                    root:
+                      from: root
+                      embed:
+                        - from: child
+                          on: { hospital_code: hospital_code, case_no: case_no }
+                          as: object
+                          path: discharge_information
+                serve:
+                  from: [case_nest, hpi.audit_log]
+                  sync:
+                    - id: sync_atlas
+                      source: atlas_dest
+                      match_fields_by_table:
+                        audit_log: [code]
+                """);
+        assertThatCode(() -> dagSource.validateMatchFields(nestWithKeylessChild, capture))
+                .doesNotThrowAnyException();
+
+        var joinWithKeylessDimension = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: joined_cases
+                source: [{id: hpi, srs: true}]
+                transforms:
+                  - id: case_join
+                    type: join
+                    from:
+                      c: hpi.cpi_case
+                      d: hpi.discharge_information
+                    engine: builtin
+                    sql: |
+                      SELECT c.hospital_code, c.case_no, d.specialty
+                      FROM c LEFT JOIN d
+                        ON c.hospital_code = d.hospital_code AND c.case_no = d.case_no
+                serve:
+                  from: [case_join, hpi.audit_log]
+                  sync:
+                    - id: sync_atlas
+                      source: atlas_dest
+                      match_fields_by_table:
+                        audit_log: [code]
+                """);
+        assertThatCode(() -> dagSource.validateMatchFields(joinWithKeylessDimension, capture))
+                .doesNotThrowAnyException();
+
+        var aggregateOverKeylessInput = (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: aggregated_discharges
+                source: [{id: hpi, srs: true}]
+                transforms:
+                  - id: by_hospital
+                    type: aggregate
+                    from: hpi.discharge_information
+                    key: [hospital_code, case_no, specialty]
+                    groupBy:
+                      hospital_code: $hospital_code
+                    fields:
+                      total: { count: true }
+                serve:
+                  from: [by_hospital, hpi.audit_log]
+                  sync:
+                    - id: sync_atlas
+                      source: atlas_dest
+                      match_fields_by_table:
+                        audit_log: [code]
+                """);
+        assertThatCode(() -> dagSource.validateMatchFields(aggregateOverKeylessInput, capture))
+                .doesNotThrowAnyException();
+
+        // A keyless root without root.key is still refused with UPSERT_NEEDS_KEY.
+        var keylessRootModel = new DiscoveredSourceModel("hpi", "postgres", 0L, new SourceModel(List.of(
+                new SourceTable("cpi_case", caseTable.fields(), List.of(), List.of()),
+                new SourceTable("discharge_information", dischargeTable.fields(),
+                        List.of("hospital_code", "case_no"), List.of()),
+                auditTable)));
+        var keylessRootCapture = new io.tapstate.control.core.SchemaDerivation.PublishedInputs(
+                definitions, Map.of("hpi", java.util.Optional.of(keylessRootModel)), java.util.Optional.empty());
+        assertThatThrownBy(() -> dagSource.validateMatchFields(nestWithKeylessChild, keylessRootCapture))
+                .isInstanceOfSatisfying(DslException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(io.tapstate.core.dsl.DslError.UPSERT_NEEDS_KEY);
+                    assertThat(failure.args()).containsEntry("table", "cpi_case").containsEntry("source", "hpi");
+                });
+    }
+
+    @Test
+    void joinAliasHandlingAgreesAcrossWriteKeyValidationMatchFallbackAndCompileJoin() {
+        var store = new InMemoryStorePort();
+        var sourceResource = new SourceResource("hpi", null, "postgres", Map.of("host", "h"),
+                SourceMode.CDC, List.of(
+                        TableRef.literal("cpi_case"),
+                        TableRef.literal("discharge_information"),
+                        TableRef.literal("audit_log")), null, null);
+        var targetResource = new SourceResource("atlas_dest", null, "mongodb", Map.of("uri", "u"),
+                null, null, null, null);
+        store.artifacts().save(sourceResource);
+        store.artifacts().save(targetResource);
+
+        var caseTable = new SourceTable("cpi_case", List.of(
+                new SourceField("hospital_code", "varchar", TapstateType.STRING),
+                new SourceField("case_no", "varchar", TapstateType.STRING)),
+                List.of("hospital_code", "case_no"), List.of());
+        var dischargeTable = new SourceTable("discharge_information", List.of(
+                new SourceField("hospital_code", "varchar", TapstateType.STRING),
+                new SourceField("case_no", "varchar", TapstateType.STRING),
+                new SourceField("specialty", "varchar", TapstateType.STRING)),
+                List.of(), List.of());
+        var auditTable = new SourceTable("audit_log", List.of(
+                new SourceField("code", "varchar", TapstateType.STRING)),
+                List.of(), List.of());
+        var model = new DiscoveredSourceModel("hpi", "postgres", 0L,
+                new SourceModel(List.of(caseTable, dischargeTable, auditTable)));
+        store.schemas().save(model);
+        OpenRingGenerations.forSources(store, "hpi");
+
+        Map<String, List<io.tapstate.core.dsl.DiscoveredTable>> discoveredTables = Map.of("hpi", List.of(
+                new io.tapstate.core.dsl.DiscoveredTable("cpi_case",
+                        Map.of("hospital_code", TapstateType.STRING, "case_no", TapstateType.STRING),
+                        List.of("hospital_code", "case_no"), null),
+                new io.tapstate.core.dsl.DiscoveredTable("discharge_information",
+                        Map.of("hospital_code", TapstateType.STRING, "case_no", TapstateType.STRING,
+                                "specialty", TapstateType.STRING),
+                        List.of(), null),
+                new io.tapstate.core.dsl.DiscoveredTable("audit_log",
+                        Map.of("code", TapstateType.STRING), List.of(), null)));
+
+        var dagSource = new StoreBackedDagSource(store, capturingBinder(new ArrayList<>()));
+
+        // Valid SQL spellings naming the declared DSL aliases pass WriteKeyRules, validateMatchFields,
+        // compileJoin, and full DAG compilation.
+        Map<String, String> validJoins = new LinkedHashMap<>();
+        validJoins.put("join_bare_aliases", """
+                SELECT c.hospital_code, c.case_no, d.specialty
+                FROM c LEFT JOIN d
+                  ON c.hospital_code = d.hospital_code AND c.case_no = d.case_no
+                """);
+        validJoins.put("join_aliased_tables", """
+                SELECT c.hospital_code, c.case_no, d.specialty
+                FROM cpi_case AS c LEFT JOIN discharge_information AS d
+                  ON c.hospital_code = d.hospital_code AND c.case_no = d.case_no
+                """);
+        validJoins.put("join_right_swap", """
+                SELECT c.hospital_code, c.case_no, d.specialty
+                FROM d RIGHT JOIN c
+                  ON d.hospital_code = c.hospital_code AND d.case_no = c.case_no
+                """);
+        for (var entry : validJoins.entrySet()) {
+            PipelineResource pipeline = joinCasePipeline(entry.getKey(), entry.getValue(), false);
+            PipelineResource matchPipeline = joinCasePipeline(entry.getKey() + "_match", entry.getValue(), true);
+            store.artifacts().save(pipeline);
+            var definitions = new LinkedHashMap<String, io.tapstate.core.model.Resource>();
+            definitions.put(sourceResource.id(), sourceResource);
+            definitions.put(targetResource.id(), targetResource);
+            definitions.put(matchPipeline.id(), matchPipeline);
+            var capture = new io.tapstate.control.core.SchemaDerivation.PublishedInputs(
+                    definitions, Map.of("hpi", java.util.Optional.of(model)), java.util.Optional.empty());
+
+            assertThatCode(() -> io.tapstate.core.dsl.WriteKeyRules.validate(
+                    List.of(sourceResource, targetResource, pipeline), discoveredTables))
+                    .doesNotThrowAnyException();
+            assertThatCode(() -> dagSource.validateMatchFields(matchPipeline, capture))
+                    .doesNotThrowAnyException();
+            StoreBackedDagSource.CompiledJoin compiled = dagSource.compiledJoinsOf(pipeline.id()).get("case_join");
+            assertThat(compiled.factTable()).isEqualTo("cpi_case");
+            assertThat(compiled.factKeyColumns()).containsExactly("hospital_code", "case_no");
+            assertThat(compiled.dimensionRowKeyColumns()).isEmpty();
+            assertThatCode(() -> dagSource.dagFor(pipeline.id())).doesNotThrowAnyException();
+        }
+
+        // Undeclared SQL aliases are neither newly admitted by WriteKeyRules / validateMatchFields
+        // nor accepted by compileJoin / dagFor.
+        Map<String, List<String>> invalidJoins = new LinkedHashMap<>();
+        invalidJoins.put("join_realiased_both", List.of("cs", """
+                SELECT cs.hospital_code, cs.case_no, ds.specialty
+                FROM c AS cs LEFT JOIN d AS ds
+                  ON cs.hospital_code = ds.hospital_code AND cs.case_no = ds.case_no
+                """));
+        invalidJoins.put("join_realiased_dim", List.of("ds", """
+                SELECT c.hospital_code, c.case_no, ds.specialty
+                FROM c LEFT JOIN d AS ds
+                  ON c.hospital_code = ds.hospital_code AND c.case_no = ds.case_no
+                """));
+        invalidJoins.put("join_uppercase_aliases", List.of("C", """
+                SELECT C.hospital_code, C.case_no, D.specialty
+                FROM C LEFT JOIN D
+                  ON C.hospital_code = D.hospital_code AND C.case_no = D.case_no
+                """));
+        for (var entry : invalidJoins.entrySet()) {
+            String expectedUndeclared = entry.getValue().get(0);
+            String sql = entry.getValue().get(1);
+            PipelineResource pipeline = joinCasePipeline(entry.getKey(), sql, false);
+            PipelineResource matchPipeline = joinCasePipeline(entry.getKey() + "_match", sql, true);
+            store.artifacts().save(pipeline);
+            var definitions = new LinkedHashMap<String, io.tapstate.core.model.Resource>();
+            definitions.put(sourceResource.id(), sourceResource);
+            definitions.put(targetResource.id(), targetResource);
+            definitions.put(matchPipeline.id(), matchPipeline);
+            var capture = new io.tapstate.control.core.SchemaDerivation.PublishedInputs(
+                    definitions, Map.of("hpi", java.util.Optional.of(model)), java.util.Optional.empty());
+
+            assertThatThrownBy(() -> io.tapstate.core.dsl.WriteKeyRules.validate(
+                    List.of(sourceResource, targetResource, pipeline), discoveredTables))
+                    .isInstanceOfSatisfying(DslException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.core.dsl.DslError.UPSERT_NEEDS_KEY);
+                        assertThat(failure.args()).containsEntry("table", "discharge_information");
+                    });
+            assertThatThrownBy(() -> dagSource.validateMatchFields(matchPipeline, capture))
+                    .isInstanceOfSatisfying(DslException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(io.tapstate.core.dsl.DslError.ILLEGAL_VALUE);
+                        assertThat(failure.args()).containsEntry("value", ActuationError.JOIN_SOURCE_NOT_DECLARED.code());
+                    });
+            assertThatThrownBy(() -> dagSource.compiledJoinsOf(pipeline.id()))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ActuationError.JOIN_SOURCE_NOT_DECLARED);
+                        assertThat(failure.args()).containsEntry("step", "case_join")
+                                .containsEntry("name", expectedUndeclared);
+                    });
+            assertThatThrownBy(() -> dagSource.dagFor(pipeline.id()))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ActuationError.JOIN_SOURCE_NOT_DECLARED);
+                        assertThat(failure.args()).containsEntry("step", "case_join")
+                                .containsEntry("name", expectedUndeclared);
+                    });
+        }
+    }
+
+    private static PipelineResource joinCasePipeline(String id, String sql, boolean withAuditMatchFallback) {
+        String serveBlock = withAuditMatchFallback
+                ? """
+                  from: [case_join, hpi.audit_log]
+                  sync:
+                    - id: sync_atlas
+                      source: atlas_dest
+                      match_fields_by_table:
+                        audit_log: [code]
+                """
+                : """
+                  from: case_join
+                  sync:
+                    - id: sync_atlas
+                      source: atlas_dest
+                      write_mode: upsert
+                """;
+        return (PipelineResource) new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: %s
+                source: [{id: hpi, srs: true}]
+                transforms:
+                  - id: case_join
+                    type: join
+                    from:
+                      c: hpi.cpi_case
+                      d: hpi.discharge_information
+                    engine: builtin
+                    sql: |
+                %s
+                serve:
+                %s
+                """.formatted(id, sql.indent(6), serveBlock));
+    }
+
     private static DiscoveredSourceModel discovered(String connectionId, String connectorId, SourceTable table) {
         return new DiscoveredSourceModel(connectionId, connectorId, 0L, new SourceModel(List.of(table)));
     }

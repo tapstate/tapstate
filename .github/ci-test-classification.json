@@ -210,7 +210,7 @@
       "module": "adapters/adapter-mongo-store",
       "class": "io.tapstate.adapters.mongostore.MongoCacheSessionStoresIT",
       "nightly": "feature",
-      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aCredentialReadStalledAfterScopeValidationIsBoundedAndRollsBackItsFence, requestAdmissionUsesFourCacheCommandsAndRetainsCredentialsRevocationAndGeneration"
+      "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aCredentialReadStalledAfterScopeValidationIsBoundedAndRollsBackItsFence, requestAdmissionUsesThreeCacheCommandsWithoutWritingCacheIdentity"
     },
     {
       "module": "adapters/adapter-mongo-store",
@@ -1402,6 +1402,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.PerSourceStartFromIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Multi-source and aliased per-source start_from resolution over shared SRS and direct capture paths, including snapshot-seam anchoring and retained-checkpoint precedence. sharedMultiSourceAndAliasedPipelineResolvesDistinctCursorsAndRetainedOutranksStartFrom, directMultiSourceAndAliasedPipelineUsesPerSourceStartFromAndSnapshotAndCdcRemainsSnapshotAnchored"
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.PipelineDirectPreparationIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. retainedSharedStartsResolveTheirOwnCursorAndRestartKeepsIt, nativeSharedRecoveryFinalizesTheEndedOriginalAndResumesItsExactAppliedReceipt"
@@ -2446,6 +2452,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.CloudAnalyticsActorAndConfigIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Verifies Cloud cluster context analytics key propagation and consent-gated analytics_actor_id delivery across prod, dev, denied, and non-Cloud hosts. cloudContextReturnsAnalyticsKeyAndOnlyConsentedCloudHostRequestsCarryActorId"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.CloudAtlasObservabilityRecoveryIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aCloudCookieReadsAllObservationSurfacesDuringAtlasFailureAndRecovery"
@@ -2581,6 +2593,12 @@
       "class": "io.tapstate.e2e.DefaultKeyMoveRecoveryIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aCrashedMoveCannotReplayOverAnExternalReplacementAtItsOldKey, anUnacknowledgedBusinessKeyMoveCannotTargetTheReplacementRow"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.CdcStartAdmissionIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Native HTTP admission exercises published PDK capability selection, a backward-compatible CONFIG upgrade, and refusal before runtime side effects."
     },
     {
       "module": "e2e",
@@ -2731,6 +2749,12 @@
       "class": "io.tapstate.e2e.KeylessTableIsRefusedAtApplyIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Covers implicit upsert keys, explicit selections after real index removal, and the discovery-to-publication contract. droppingOnlyTheSelectedUniqueIndexWithdrawsTheSavedCandidateAndRefusesPublication, aKeylessTableIsRefusedForUpsertAndAcceptedForAppend, aTableKeyedOnlyByAUniqueIndexIsRefusedForNow"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.LastIncrementalEventWatermarkIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Multi-source target-confirmed lastIncrementalEvent watermark persistence across retained and cleared stops, pipeline delete reclamation, and zero-extra-command status HTTP budget. multiSourceLastIncrementalEventSurvivesRetainedAndClearedStopsWithZeroExtraStatusCommands"
     },
     {
       "module": "e2e",
@@ -3172,6 +3196,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.PipelineNodeHistoryLiveIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Product functional contract. A packaged OP serves authorized per-node minutes for two transforms, source output, sink acknowledgements and queue wait from real MongoDB change capture."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.PipelineObservabilityLiveIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. confirmedCdcWritesProduceDeliveryHistoryAfterSnapshot, cdcOnlyHistoryCountsTheFirstAcknowledgementInRestAndCli"
@@ -3187,6 +3217,12 @@
       "class": "io.tapstate.e2e.PipelineSourceNodeSettingsIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aNewConnectorVersionCanStartTwoSharedReadersWhileTheOriginalKeepsDelivering, onlyTheNodeWithAnExplicitValueFailsEvenWhenTheSourceHasTheSameValue"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.PostgresAddColumnClearingStopIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: An accepted clearing start must restore a Nest pipeline after PostgreSQL column discovery under ongoing writes from two real sources."
     },
     {
       "module": "e2e",

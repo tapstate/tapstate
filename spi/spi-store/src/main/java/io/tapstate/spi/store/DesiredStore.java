@@ -28,14 +28,31 @@ public interface DesiredStore {
         save(desired);
     }
 
+    default void saveExplicitStart(DesiredState desired, String analyticsActorId) {
+        saveExplicitStart(desired);
+    }
+
     /** Returns the current desired intent for a pipeline, or empty if none is set. */
     Optional<DesiredState> read(String pipelineId);
 
     record StartIntent(Optional<DesiredState> desired, Optional<PipelineIntentScope> scope, long revision) {}
     record ClearingStopIntent(StartIntent original, boolean prepared) {}
-    record StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs, PipelineRunAttempt.Dimensions dimensions) {
+    record StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs, PipelineRunAttempt.Dimensions dimensions,
+            String analyticsActorId) {
+        public StartPreparation {
+            analyticsActorId = PipelineRunAttempt.sanitizeActorId(analyticsActorId);
+        }
+
         public StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs) {
-            this(scope, inputs, PipelineRunAttempt.Dimensions.EMPTY);
+            this(scope, inputs, PipelineRunAttempt.Dimensions.EMPTY, null);
+        }
+
+        public StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs, PipelineRunAttempt.Dimensions dimensions) {
+            this(scope, inputs, dimensions, null);
+        }
+
+        public StartPreparation withAnalyticsActorId(String actorId) {
+            return new StartPreparation(scope, inputs, dimensions, actorId);
         }
     }
 
@@ -91,6 +108,11 @@ public interface DesiredStore {
 
     default void saveStart(DesiredState desired, StartIntent original, Optional<StartPreparation> preparation) {
         saveStart(desired, original);
+    }
+
+    default void saveStart(DesiredState desired, StartIntent original, Optional<StartPreparation> preparation,
+            String analyticsActorId) {
+        saveStart(desired, original, preparation);
     }
 
     /**

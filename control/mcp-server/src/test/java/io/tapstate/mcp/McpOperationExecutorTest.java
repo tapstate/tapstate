@@ -63,7 +63,7 @@ class McpOperationExecutorTest {
                 String ndjson = switch (mode.get()) {
                     case "failed" -> """
                             {"runId":"run-2","candidateHash":"hash-2","seq":0,"kind":"run.accepted","payload":{"pipelineId":"orders","rootLimit":5,"consistency":"best-effort"}}
-                            {"runId":"run-2","candidateHash":"hash-2","seq":1,"kind":"run.failed","payload":{"code":"TS0140099","reason":"Preview refused safely","params":{"pipeline":"orders"}}}
+                            {"runId":"run-2","candidateHash":"hash-2","seq":1,"kind":"run.failed","payload":{"code":"TS0140099","reason":"Preview refused safely","solution":"Join on the parent's key.","params":{"pipeline":"orders"}}}
                             """;
                     case "truncated" -> """
                             {"runId":"run-3","candidateHash":"hash-3","seq":0,"kind":"run.accepted","payload":{"pipelineId":"orders","rootLimit":5,"consistency":"best-effort"}}
@@ -143,6 +143,7 @@ class McpOperationExecutorTest {
             assertThat(failed.body())
                     .containsEntry("code", "TS0140099")
                     .containsEntry("message", "Preview refused safely")
+                    .containsEntry("solution", "Join on the parent's key.")
                     .containsEntry("runId", "run-2");
 
             // Missing terminal event fails closed with INVALID_SERVER_RESPONSE.
