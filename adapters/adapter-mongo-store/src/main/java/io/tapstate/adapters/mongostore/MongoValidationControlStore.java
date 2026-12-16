@@ -384,7 +384,7 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
             if (current != command.expected()) return Mutation.STALE;
             writeControl(session, control);
             var values = terminalValues(row, command.next());
-            if (command.manualStop()) values.put("stopReason", StopReason.MANUAL.name());
+            if (command.manualStop() && MongoValidationTaskCodec.canWrite(database)) values.put("stopReason", StopReason.MANUAL.name());
             updateRun(session, run, row, values);
             return Mutation.APPLIED;
         });
@@ -411,9 +411,11 @@ final class MongoValidationControlStore implements ValidationControlStore,Valida
                 var member = decodeRun(held); requireRow(held, member, false);
                 if (!current(control, member) || held.getBoolean("retired")) throw unreadable("slot-owner");
                 var state = state(held);
-                if (state == ValidationRunState.STARTING || state == ValidationRunState.RUNNING)
-                    updateRun(session, member, held, new Document("state", ValidationRunState.STOPPING.name())
-                            .append("stopReason", StopReason.PROBLEM_LIMIT.name()));
+                if (state == ValidationRunState.STARTING || state == ValidationRunState.RUNNING) {
+                    var values = new Document("state", ValidationRunState.STOPPING.name());
+                    if (MongoValidationTaskCodec.canWrite(database)) values.put("stopReason", StopReason.PROBLEM_LIMIT.name());
+                    updateRun(session, member, held, values);
+                }
             }
             control.put("problemLimit", true); control.put("closed", true); writeControl(session, control);
             return Mutation.APPLIED;

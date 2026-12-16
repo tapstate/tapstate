@@ -517,7 +517,9 @@ class NativeValidationFullJobIT {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
     void quotaOverflowAndManualStopKeepTheFirstCommittedCauseWhilePublicationIsBlocked(boolean manualFirst)throws Exception {
-        try(var f=new NativeValidationOwnerReservationsIT.Fixture();var runs=new NativeValidationRuns(f.owners,f.resources,f.process,f.timers);
+        try(var f=new NativeValidationOwnerReservationsIT.Fixture();
+            var permit=io.tapstate.adapters.mongostore.IsolatedValidationWrites.open(MONGO,f.suffix,f.configuration,f.cache);
+            var runs=new NativeValidationRuns(f.owners,f.resources,f.process,f.timers);
             var registry=new ValidationProcessorRegistry(f.member,()->{})) {
             var start=prepare(f);var reservation=f.owners.take(start);var access=reservation.access();
             var original=new ValidationControlStore.Run(start.run(),reservation.countingGeneration(),start,reservation.spec());

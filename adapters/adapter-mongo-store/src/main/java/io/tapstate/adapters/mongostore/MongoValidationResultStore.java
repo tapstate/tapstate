@@ -111,7 +111,6 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
         Objects.requireNonNull(command);var known=command.known();var expected=known.run().report();requireCluster(expected);
         var initial=new Document("formatVersion",1).append("state",known.state().name()).append("countingGeneration",known.run().countingGeneration())
                 .append("knownAt",command.knownAt().toString());
-        if(known.stopReason()!=null)initial.put("stopReason",known.stopReason().name());
         if(known.endedAt()!=null)initial.put("endedAt",new Document("seconds",known.endedAt().getEpochSecond()).append("nanos",known.endedAt().getNano()));
         if(command.window()!=null)initial.put("window",window(command.window()));
         if(command.failure()!=null)initial.put("failure",failure(command.failure()));
@@ -124,6 +123,12 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             if(!Boolean.TRUE.equals(report.getBoolean("closed")))throw invalid("report.mirrorBeforeClosure");
             if(!MongoValidationTaskCodec.run(known.run().snapshot()).equals(report.get("specSnapshot")))throw invalid("report.mirrorSnapshot");
             var previous=terminal(report);
+            // Legacy history writers replace direct terminal metadata without a cause. Never backfill it.
+            if (known.stopReason() != null) {
+                boolean includeReason = previous == null ? MongoValidationTaskCodec.canWrite(database)
+                        : previous.containsKey("stopReason") || known.run().snapshot().task().hasOperatorBindings();
+                if (includeReason) next.put("stopReason", known.stopReason().name());
+            }
             // Recovery may only have the terminal status. Never reconstruct the exemption from current models.
             if (previous != null && previous.containsKey(GENERATED_ROOT_IDS)) {
                 var retained = generatedRootIds(previous, known.run().snapshot());

@@ -18,8 +18,8 @@ class MongoValidationReportsIT {
     @Container static final MongoDBContainer CACHE=MongoValidationTaskStoreIT.CACHE;
     private record Run(MongoValidationTaskStoreIT.Reserved reservation,ValidationControlStore.Run run){}
 
-    @Test void limitSurvivesAReplacementGenerationBeforeTheOriginalReportIsMirrored(){
-        try(var f=new MongoValidationTaskStoreIT.Fixture()){
+    @Test void limitSurvivesAReplacementGenerationBeforeTheOriginalReportIsMirrored() throws Exception {
+        try(var f=new MongoValidationTaskStoreIT.Fixture(); var permit=f.configuration.permitOperatorValidation(f.cache)){
             var create=f.create("flow");f.tasks.create(create);var first=open(f,create.task(),"limited");
             var access=first.reservation().access();
             assertThat(access.control().latchProblemLimit(first.run())).isEqualTo(ValidationControlStore.Mutation.APPLIED);
@@ -35,6 +35,50 @@ class MongoValidationReportsIT {
             assertThat(stored.get("terminalMetadata",Document.class).get("stopReason")).isEqualTo("PROBLEM_LIMIT");
         }
     }
+    @Test void directStopsOnlyPublishAConfirmedLimitOnAnIsolatedFirstMirror() throws Exception {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            for (boolean isolated : List.of(false, true)) {
+                var original = open(f, create.task(), isolated ? "isolated" : "ordinary");
+                var access = original.reservation().access();
+                var ref = reference(original.reservation().start());
+                var check = rowCheck(original.run().identity(), 7, 1, Map.of("amount", 9L));
+                assertThat(access.results().publish(new ValidationResultStore.RootWrite(original.run().report(), check)))
+                        .isEqualTo(ValidationResultStore.Publication.APPLIED);
+                ValidationControlStore.Status known;
+                try (var permit = f.configuration.permitOperatorValidation(f.cache)) {
+                    assertThat(access.control().latchProblemLimit(original.run())).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+                    known = retire(original, ValidationRunState.STOPPED);
+                }
+                assertThat(known.stopReason()).isEqualTo(ValidationControlStore.StopReason.PROBLEM_LIMIT);
+                var mirror = new ValidationReports.TerminalMirror(known, Instant.EPOCH, null, null);
+                var reports = access.reports();
+                try (var permit = isolated ? f.configuration.permitOperatorValidation(f.cache) : null) {
+                    assertThat(reports.mirror(mirror)).isEqualTo(ValidationReports.Mirror.APPLIED);
+                }
+                assertThat(reports.mirror(mirror)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+                try (var permit = f.configuration.permitOperatorValidation(f.cache)) {
+                    assertThat(reports.mirror(mirror)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+                }
+                var snapshot = reports.find(ref).orElseThrow();
+                assertThat(snapshot.stopReason()).isEqualTo(isolated ? known.stopReason() : null);
+                assertThat(snapshot.rootCount()).isOne();
+                var root = reports.roots(ref, new ValidationReports.Paging(0, 1)).items().getFirst();
+                assertThat(reports.publishedRoot(ref, root.id()).isPresent()).isEqualTo(isolated);
+                if (isolated) {
+                    var wrong = new ValidationControlStore.Status(known.run(), known.state(), true, known.endedAt(),
+                            ValidationControlStore.StopReason.MANUAL);
+                    assertThatThrownBy(() -> reports.mirror(new ValidationReports.TerminalMirror(wrong, Instant.EPOCH, null, null)))
+                            .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                                    error -> assertThat(error.args()).containsEntry("field", "report.conflictingStopReason"));
+                }
+            }
+        }
+    }
+
     @Test void generatedRootIdEvidenceUsesTheOriginalMappingOrderAndNeverGuessesForOldReports() {
         try (var f = new MongoValidationTaskStoreIT.Fixture()) {
             var proposal = f.create(rowComparison(f));

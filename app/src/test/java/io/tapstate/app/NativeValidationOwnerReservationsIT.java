@@ -467,6 +467,67 @@ class NativeValidationOwnerReservationsIT {
         return f.owners.original(request, accepted.owner());
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "true,false", "false,true"})
+    void aLegacyHistoryMirrorCannotBlockTheNextDirectColumnStart(boolean manual, boolean previouslyWritten) throws Exception {
+        try (var f = new Fixture()) {
+            assertThat(f.configuration.operatorValidationWritesEnabled()).isFalse();
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 1, f.comparison,
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), UUID.randomUUID())))
+                    .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var start = reserveColumns(f, 1);
+            var ref = new ValidationReports.Reference("flow", "task", ValidationMode.FULL, start.run().runId(), f.task.generation(), 1);
+            var reports = f.configuration.validationReports(() -> {});
+            try (var held = f.owners.take(start);
+                 var permit = previouslyWritten ? IsolatedValidationWrites.open(MONGO, f.suffix, f.configuration, f.cache) : null) {
+                var access = held.access();
+                var run = new ValidationControlStore.Run(start.run(), held.countingGeneration(), start, held.spec());
+                var control = access.control();
+                assertThat(access.admissions().reserve(start)).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+                assertThat(control.join(run)).isEqualTo(ValidationControlStore.Join.JOINED);
+                assertThat(access.admissions().open(new ValidationReportAdmission.Open(start, held.spec())))
+                        .isEqualTo(ValidationReportAdmission.Birth.CREATED);
+                held.activate(() -> {});
+                var stopped = manual ? control.transition(new ValidationControlStore.Transition(run,
+                        ValidationRunState.STARTING, ValidationRunState.STOPPING, true)) : control.latchProblemLimit(run);
+                assertThat(stopped).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+                access.admissions().close(start);
+                assertThat(control.transition(new ValidationControlStore.Transition(run, ValidationRunState.STOPPING,
+                        ValidationRunState.STOPPED))).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+                assertThat(control.retire(new ValidationControlStore.Retirement(run, run.report(), ValidationRunState.STOPPED)))
+                        .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+                var known = control.read(start.run().owner(), run).orElseThrow();
+                assertThat(reports.mirror(new ValidationReports.TerminalMirror(known, java.time.Instant.EPOCH, null, null)))
+                        .isEqualTo(ValidationReports.Mirror.APPLIED);
+                held.resources().processorsExited();
+                held.releaseAfterKnownTerminal();
+            }
+            // A legacy history writer replaces the entire terminal document with its known fields.
+            var rows = f.raw.getDatabase(f.configName).getCollection("validation_reports");
+            var id = new Document("_id.runId", start.run().runId()).append("openVersion", start.sequence());
+            var terminal = rows.find(id).first().get("terminalMetadata", Document.class);
+            var legacy = new Document(terminal);
+            legacy.remove("stopReason");
+            assertThat(rows.updateOne(id, new Document("$set", new Document("terminalMetadata", legacy))).getMatchedCount()).isOne();
+            var before = reports.find(ref).orElseThrow();
+            assertThat(before.terminal()).isEqualTo(ValidationRunState.STOPPED);
+            assertThat(before.observationsVisible()).isFalse();
+            try (var next = f.owners.take(reserveColumns(f, 2))) {
+                assertThat(next.countingGeneration()).isGreaterThan(1L);
+                assertThat(reports.find(ref)).contains(before);
+            }
+            var runs = f.raw.getDatabase(f.cacheName).getCollection("validation_runs");
+            var retained = runs.find(new Document("_id.runId", start.run().runId())).first();
+            if (previouslyWritten) {
+                assertThat(terminal).containsEntry("stopReason", "PROBLEM_LIMIT");
+                assertThat(retained).containsEntry("stopReason", "PROBLEM_LIMIT");
+            } else {
+                assertThat(terminal).doesNotContainKey("stopReason");
+                assertThat(retained).doesNotContainKey("stopReason");
+            }
+        }
+    }
+
     @Test void consecutiveColumnRunsAdvanceOwnershipAndReleaseEachQuota() {
         try (var f = new Fixture(); var runs = new NativeValidationRuns(f.owners, f.resources, f.process, f.timers)) {
             assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 1, f.comparison,
