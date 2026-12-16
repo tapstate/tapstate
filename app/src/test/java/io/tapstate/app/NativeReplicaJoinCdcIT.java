@@ -2,6 +2,7 @@ package io.tapstate.app;
 
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
+import io.tapstate.control.core.StartCheckCode;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.spi.store.DiscoveredSourceModel;
@@ -113,7 +114,7 @@ class NativeReplicaJoinCdcIT {
                 database.createCollection("result_orders");
                 database.createCollection("peer_orders");
                 sign(http, base, token, keys, storage.masterDatabase());
-                request(http, base, token, "/api/pipelines/native_join:start", Map.of(), 200);
+                start(http, base, token);
                 var targets = List.of(database.getCollection("result_orders"), database.getCollection("peer_orders"));
                 expectRows(targets, List.of(row(45L, "Alice"), row(45L, "Alice")));
                 var progress = raw.getDatabase(storage.cacheDatabase()).getCollection("join_progress");
@@ -131,7 +132,7 @@ class NativeReplicaJoinCdcIT {
                 request(http, base, token, "/api/pipelines/native_join:stop", Map.of("purgeState", false), 200);
                 await().atMost(Duration.ofSeconds(30)).until(() -> status(http, base, token).equals("STOPPED"));
                 sign(http, base, token, keys, storage.masterDatabase());
-                request(http, base, token, "/api/pipelines/native_join:start", Map.of(), 200);
+                start(http, base, token);
                 dimensions.insertOne(new Document("_id", 9L).append("code", "C7").append("name", "Carol"));
                 expectRows(targets, List.of(row(46L, "Bob"), row(46L, "Carol")));
                 facts.deleteOne(new Document("_id", 101L));
@@ -158,6 +159,27 @@ class NativeReplicaJoinCdcIT {
                 assertThat(actual).containsExactlyInAnyOrderElementsOf(expected);
             }
         });
+    }
+
+    private static void start(HttpClient http, String base, String token) {
+        String path = "/api/pipelines/native_join:start";
+        var response = await("the signed Join start checks to finish").atMost(Duration.ofSeconds(30))
+                .until(() -> post(http, base, token, path, Map.of()), result -> !joinTargetCheckTimedOut(result));
+        assertThat(response.statusCode()).as("%s response %s", path, response.body()).isEqualTo(200);
+    }
+
+    private static boolean joinTargetCheckTimedOut(HttpResponse<String> response) {
+        if (response.statusCode() != 409) return false;
+        var refusal = (Map<?, ?>) JsonReader.parse(response.body());
+        if (!(refusal.get("startChecks") instanceof Map<?, ?> report)) return false;
+        var blocks = ((List<?>) report.get("findings")).stream().map(row -> (Map<?, ?>) row)
+                .filter(row -> "BLOCK".equals(row.get("behavior"))).toList();
+        if (blocks.size() != 1) return false;
+        var block = blocks.getFirst();
+        return "join-target-identity".equals(block.get("check"))
+                && StartCheckCode.UNAVAILABLE.code().equals(block.get("code"))
+                && ((Map<?, ?>) block.get("params")).get("reason") instanceof String reason
+                && reason.startsWith("it did not answer during the remaining ");
     }
 
     private static String status(HttpClient http, String base, String token) throws Exception {
@@ -194,12 +216,17 @@ class NativeReplicaJoinCdcIT {
     @SuppressWarnings("unchecked")
     private static Map<String, Object> request(HttpClient http, String base, String token, String path,
             Object body, int expected) throws Exception {
+        var response = post(http, base, token, path, body);
+        assertThat(response.statusCode()).as("%s response %s", path, response.body()).isEqualTo(expected);
+        return response.body().isBlank() ? Map.of() : (Map<String, Object>) JsonReader.parse(response.body());
+    }
+
+    private static HttpResponse<String> post(HttpClient http, String base, String token, String path, Object body)
+            throws Exception {
         var builder = HttpRequest.newBuilder(URI.create(base + path)).timeout(Duration.ofSeconds(60))
                 .header("Content-Type", "application/json");
         if (token != null) builder.header("Authorization", "Bearer " + token);
-        var response = http.send(builder.POST(HttpRequest.BodyPublishers.ofString(JsonWriter.write(body))).build(),
+        return http.send(builder.POST(HttpRequest.BodyPublishers.ofString(JsonWriter.write(body))).build(),
                 HttpResponse.BodyHandlers.ofString());
-        assertThat(response.statusCode()).as("%s response %s", path, response.body()).isEqualTo(expected);
-        return response.body().isBlank() ? Map.of() : (Map<String, Object>) JsonReader.parse(response.body());
     }
 }
