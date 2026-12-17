@@ -1,6 +1,7 @@
 package io.tapstate.e2e;
 
 import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoDatabase;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
@@ -154,7 +155,8 @@ class FirstClearingStopIT {
             var bytes = ByteBuffer.allocate(Math.multiplyExact(captureId.length(), 2));
             for (int i = 0; i < captureId.length(); i++) bytes.putChar(captureId.charAt(i));
             String encodedCapture = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes.array());
-            mongo.getDatabase(storage.configurationDatabase()).getCollection("capture_preparations").insertOne(
+            var config = mongo.getDatabase(storage.configurationDatabase());
+            config.getCollection("capture_preparations").insertOne(
                     new Document("_id", new Document("clusterId", storage.clusterId())
                             .append("bindingVersion", 1L)
                             .append("cacheIncarnation", "prior-incarnation")
@@ -165,6 +167,19 @@ class FirstClearingStopIT {
             Await.until("the shared pipeline startup to enter FAILED before consumer registration",
                     () -> "FAILED".equals(control.pipelineStatus(PIPELINE).get("state")),
                     () -> control.pipelineStatus(PIPELINE).toString());
+
+            var failedStatus = control.pipelineStatus(PIPELINE);
+            assertThat(failedStatus.get("failure")).isInstanceOfSatisfying(Map.class, failure -> {
+                assertThat(failure).containsEntry("code", IoError.DOCUMENT_UNREADABLE.code());
+                assertThat(failure.get("params")).isInstanceOfSatisfying(Map.class, params ->
+                        assertThat(params)
+                                .containsEntry("id", "capture-preparation")
+                                .containsEntry("field", "original-facts"));
+            });
+            assertThat(connectorBindings(config, PIPELINE))
+                    .isNotNull()
+                    .extracting(bindings -> bindings.get("handoff"))
+                    .isNull();
 
             var cache = mongo.getDatabase(storage.cacheDatabase());
             assertThat(SystemCollections.SRS_CHAINS.on(cache).countDocuments()).isZero();
@@ -181,6 +196,7 @@ class FirstClearingStopIT {
                     },
                     () -> control.pipelineStatus(PIPELINE).toString());
             assertCleared(control);
+            assertThat(connectorHandoff(config, PIPELINE)).isNull();
             control.deleteArtifact(PIPELINE, control.contentHash(PIPELINE));
             assertThat(control.artifact(PIPELINE)).isEmpty();
         }
@@ -236,6 +252,17 @@ class FirstClearingStopIT {
                 .findFirst().orElseThrow();
         assertThat(item.get("status")).isInstanceOfSatisfying(Map.class, status ->
                 assertThat(status).containsEntry("displayState", "STOPPED").containsEntry("stopState", "CLEARED"));
+    }
+
+    private static Document connectorBindings(MongoDatabase config, String pipelineId) {
+        var generation = config.getCollection("operator_generations").find(new Document("_id", pipelineId)).first();
+        assertThat(generation).isNotNull();
+        return generation.get("connectorBindings", Document.class);
+    }
+
+    private static Object connectorHandoff(MongoDatabase config, String pipelineId) {
+        var bindings = connectorBindings(config, pipelineId);
+        return bindings == null ? null : bindings.get("handoff");
     }
 
     private static ControlPlane login(PreparedNativeStore storage, ServerHandle server) {

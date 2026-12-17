@@ -227,7 +227,29 @@ class PipelineConnectorExecutionsTest {
     }
 
     @Test
-    void abandonAndStoppedSkipChainLookupWhenTheCandidateMembershipIsAlreadyDetached() {
+    void abandonAndStoppedValidateChainRelationsWhenTheCandidateMembershipIsAlreadyDetached() {
+        for (boolean stopPath : List.of(false, true)) {
+            var f = new Fixture();
+            var staged = List.of(shared(SOURCE, CHAIN, NEW_HASH));
+            var prepared = state(0, List.of(), new Handoff(2, Phase.PREPARED, staged, List.of()));
+            when(f.bindings.load(SCOPE)).thenReturn(Optional.of(prepared));
+            var detached = new SrsConsumerMembership(
+                    new SrsConsumerContext(key(CHAIN), SCOPE.stateGeneration()), 5, true, Set.of(), CLAIM);
+            when(f.consumers.findMembership(key(CHAIN))).thenReturn(Optional.of(detached));
+            when(f.consumers.find(key(CHAIN))).thenReturn(Optional.of(detached));
+
+            if (stopPath) f.executions.stopped(STOPPED, CLAIM, ACTIVE);
+            else f.executions.abandon(START, CLAIM, ACTIVE);
+
+            verify(f.consumers).findMembership(key(CHAIN));
+            verify(f.consumers).find(key(CHAIN));
+            verify(f.consumers, never()).detach(any(), anyLong(), any());
+            verify(f.bindings).abort(SCOPE, 2);
+        }
+    }
+
+    @Test
+    void abandonAndStoppedPropagateConsumerUnavailableWhenADetachedMembershipHasInconsistentChainRelations() {
         for (boolean stopPath : List.of(false, true)) {
             var f = new Fixture();
             var staged = List.of(shared(SOURCE, CHAIN, NEW_HASH));
@@ -239,13 +261,16 @@ class PipelineConnectorExecutionsTest {
             when(f.consumers.find(key(CHAIN))).thenThrow(
                     new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", CHAIN), null));
 
-            if (stopPath) f.executions.stopped(STOPPED, CLAIM, ACTIVE);
-            else f.executions.abandon(START, CLAIM, ACTIVE);
+            assertThatThrownBy(() -> {
+                if (stopPath) f.executions.stopped(STOPPED, CLAIM, ACTIVE);
+                else f.executions.abandon(START, CLAIM, ACTIVE);
+            }).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
 
             verify(f.consumers).findMembership(key(CHAIN));
-            verify(f.consumers, never()).find(key(CHAIN));
+            verify(f.consumers).find(key(CHAIN));
             verify(f.consumers, never()).detach(any(), anyLong(), any());
-            verify(f.bindings).abort(SCOPE, 2);
+            verify(f.bindings, never()).abort(any(), anyLong());
         }
     }
 

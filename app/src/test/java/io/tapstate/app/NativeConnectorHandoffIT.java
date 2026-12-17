@@ -17,6 +17,7 @@ import io.tapstate.spi.store.SourceModel;
 import io.tapstate.spi.store.SourceTable;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.spi.store.ConnectorArtifactMetadata.Origin;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.StorePort;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
@@ -190,25 +191,30 @@ class NativeConnectorHandoffIT {
                     .defaultHeader("Authorization", "Bearer " + token).build();
 
             command(http, failedPreConsumer.pipeline().id(), "start", Map.of());
-            awaitFailed(http, failedPreConsumer.pipeline().id());
+            awaitCapturePreparationFailure(http, failedPreConsumer.pipeline().id());
             assertThat(cache.getCollection("srs_chains").countDocuments()).isZero();
             assertThat(cache.getCollection("srs_consumers").countDocuments()).isZero();
-            Object handoffAfterAbandon = connectorHandoff(config, failedPreConsumer.pipeline().id());
+            assertThat(connectorBindings(config, failedPreConsumer.pipeline().id()))
+                    .isNotNull()
+                    .extracting(bindings -> bindings.get("handoff"))
+                    .isNull();
 
             command(http, failedPreConsumer.pipeline().id(), "stop", Map.of("purgeState", true));
             awaitClearedStop(http, failedPreConsumer.pipeline().id());
-            assertThat(handoffAfterAbandon).isNull();
+            assertThat(connectorHandoff(config, failedPreConsumer.pipeline().id())).isNull();
             deletePipeline(http, failedPreConsumer.pipeline());
 
             // Also verify recovery when a pre-existing stale PREPARED handoff survived a failed start.
             command(http, failedStaleHandoff.pipeline().id(), "start", Map.of());
-            awaitFailed(http, failedStaleHandoff.pipeline().id());
+            awaitCapturePreparationFailure(http, failedStaleHandoff.pipeline().id());
             assertThat(cache.getCollection("srs_chains").countDocuments()).isZero();
             assertThat(cache.getCollection("srs_consumers").countDocuments()).isZero();
             restoreStalePreparedHandoff(config, failedStaleHandoff, version, hash);
+            assertThat(connectorHandoff(config, failedStaleHandoff.pipeline().id())).isNotNull();
 
             command(http, failedStaleHandoff.pipeline().id(), "stop", Map.of("purgeState", true));
             awaitClearedStop(http, failedStaleHandoff.pipeline().id());
+            assertThat(connectorHandoff(config, failedStaleHandoff.pipeline().id())).isNull();
             deletePipeline(http, failedStaleHandoff.pipeline());
         }
     }
@@ -260,10 +266,18 @@ class NativeConnectorHandoffIT {
                 .append("formatVersion", 99));
     }
 
-    private static void awaitFailed(RestClient http, String pipelineId) {
-        await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
-                assertThat(http.get().uri("/api/pipelines/{id}/status", pipelineId).retrieve().body(Map.class))
-                        .containsEntry("state", "FAILED"));
+    private static void awaitCapturePreparationFailure(RestClient http, String pipelineId) {
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+            var status = http.get().uri("/api/pipelines/{id}/status", pipelineId).retrieve().body(Map.class);
+            assertThat(status).containsEntry("state", "FAILED");
+            assertThat(status.get("failure")).isInstanceOfSatisfying(Map.class, failure -> {
+                assertThat(failure).containsEntry("code", IoError.DOCUMENT_UNREADABLE.code());
+                assertThat(failure.get("params")).isInstanceOfSatisfying(Map.class, params ->
+                        assertThat(params)
+                                .containsEntry("id", "capture-preparation")
+                                .containsEntry("field", "original-facts"));
+            });
+        });
     }
 
     private static void awaitClearedStop(RestClient http, String pipelineId) {
@@ -290,12 +304,15 @@ class NativeConnectorHandoffIT {
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
     }
 
-    private static Object connectorHandoff(MongoDatabase config, String pipelineId) {
+    private static Document connectorBindings(MongoDatabase config, String pipelineId) {
         var generation = config.getCollection("operator_generations").find(new Document("_id", pipelineId)).first();
         assertThat(generation).isNotNull();
-        var bindings = generation.get("connectorBindings", Document.class);
-        assertThat(bindings).isNotNull();
-        return bindings.get("handoff");
+        return generation.get("connectorBindings", Document.class);
+    }
+
+    private static Object connectorHandoff(MongoDatabase config, String pipelineId) {
+        var bindings = connectorBindings(config, pipelineId);
+        return bindings == null ? null : bindings.get("handoff");
     }
 
     private static void restoreStalePreparedHandoff(MongoDatabase config, DefinedSharedPipeline defined,

@@ -379,8 +379,8 @@ final class PipelineConnectorExecutions {
             var context = new SrsConsumerContext(new SrsConsumerKey(old.chainId(), scope.pipelineId(), old.nodeId()),
                     scope.stateGeneration());
             // A prepared candidate may fail before its shared chain or consumer exists in CACHE.
+            // Any existing membership (active or detached) still goes through find() to validate chain relations.
             var member = consumers.findMembership(context.key())
-                    .filter(candidate -> !candidate.detached())
                     .flatMap(candidate -> consumers.find(context.key()))
                     .orElse(null);
             if (member != null && !member.detached()) {
