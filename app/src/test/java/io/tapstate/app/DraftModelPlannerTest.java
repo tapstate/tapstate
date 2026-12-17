@@ -282,6 +282,38 @@ class DraftModelPlannerTest {
                 .singleElement().satisfies(plan -> assertThat(plan.diagnostic()).isNull());
     }
 
+    @Test
+    void plannerReportsArtifactDriftInsteadOfInvalidDraftGraphWhenStoredArtifactChanged() {
+        var store = new InMemoryStorePort();
+        seed(store, "crm", "orders", "policies");
+        String storedAlias = "crm_orders_" + io.tapstate.core.model.canonical.CanonicalHash.ofText("n1").substring(0, 32)
+                + "_2";
+        var artifactA = new io.tapstate.core.model.PipelineResource("dag_drift", null, List.of(
+                io.tapstate.core.model.SourceRef.bare("crm")), List.of(), null, null, null, Map.of());
+        var artifactB = new io.tapstate.core.model.PipelineResource("dag_drift", null, List.of(
+                io.tapstate.core.model.SourceRef.of("crm", true, Map.of("preImage", true), storedAlias),
+                io.tapstate.core.model.SourceRef.bare("crm")), List.of(), null, null, null, Map.of());
+        String hashA = io.tapstate.core.model.canonical.CanonicalHash.of(artifactA);
+        store.artifacts().save(artifactB);
+
+        var driftedGraph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("n2", "source", "crm", "policies", Map.of(), Map.of()),
+                new PipelineDraft.Node("flt", "filter", null, null,
+                        Map.of("expr", "id > 0"), Map.of("stepId", storedAlias))),
+                List.of(new PipelineDraft.Edge("e1", "n1", "flt")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("n1", Map.of("preImage", true)));
+        var driftedDraft = new PipelineDraft("dag_drift", 1, 2, PipelineDraft.Mode.DAG, "dag_drift", null,
+                driftedGraph, null, hashA, 1L, hashA, Instant.EPOCH, Instant.EPOCH.plusSeconds(1), "author");
+
+        var planned = new DraftModelPlanner(store).plan(driftedDraft, Set.of("flt", "missing"));
+        assertThat(planned).extracting(plan -> plan.output().node(), plan -> plan.diagnostic())
+                .containsExactlyInAnyOrder(
+                        org.assertj.core.groups.Tuple.tuple("flt", "artifact-drift"),
+                        org.assertj.core.groups.Tuple.tuple("missing", "unknown-draft-node"));
+    }
+
     private static void seed(InMemoryStorePort store, String source, String... tables) {
         store.artifacts().save(new SourceResource(source, null, "mysql", Map.of("host", "test"), SourceMode.CDC,
                 java.util.Arrays.stream(tables).<TableRef>map(TableRef::literal).toList(), null, null));

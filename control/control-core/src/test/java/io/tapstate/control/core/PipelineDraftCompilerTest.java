@@ -2550,6 +2550,205 @@ class PipelineDraftCompilerTest {
         assertThat(compiler.compile(clearedConflictDraft, published).sourceBindings()).containsExactly("crm");
     }
 
+    @Test
+    void tableSelectionChangeRetainsStoredBindingAndStartFromInWizardAndDag() {
+        var template = wizardDraft();
+        var wizard = template.wizard();
+        String originalRootAlias = expectedAlias("crm_orders", "orders");
+        var wizardSettings = new PipelineDraft.Settings(ReadMode.CDC_ONLY, "earliest",
+                Map.of(originalRootAlias, "latest"));
+        var initialWizard = new PipelineDraft(template.pipelineId(), template.schemaVersion(), 1,
+                PipelineDraft.Mode.WIZARD, template.name(), template.description(), null,
+                new PipelineDraft.Wizard(wizard.root(), wizard.related(), wizard.transforms(), wizard.output(),
+                        Map.of("orders", Map.of("preImage", true))),
+                null, null, null, template.createdAt(), template.updatedAt(), template.updatedBy(), wizardSettings);
+        PipelineResource publishedWizard = compiler.compile(initialWizard);
+        assertThat(publishedWizard.sources()).extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple(originalRootAlias, "latest"),
+                        org.assertj.core.groups.Tuple.tuple("crm", null));
+
+        // Changing Wizard root table from crm.orders to crm.invoices preserves the stored binding and startFrom.
+        var renamedRoot = new PipelineDraft.Root("orders", "crm", "invoices", List.of("id"), List.of());
+        var updatedWizard = new PipelineDraft(template.pipelineId(), template.schemaVersion(), 2,
+                PipelineDraft.Mode.WIZARD, template.name(), template.description(), null,
+                new PipelineDraft.Wizard(renamedRoot, wizard.related(), wizard.transforms(), wizard.output(),
+                        Map.of("orders", Map.of("preImage", true))),
+                "h1", 1L, "h1", template.createdAt(), template.updatedAt(), template.updatedBy(), wizardSettings);
+        PipelineResource recompiledWizard = compiler.compile(updatedWizard, publishedWizard);
+        assertThat(recompiledWizard.sources()).extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple(originalRootAlias, "latest"),
+                        org.assertj.core.groups.Tuple.tuple("crm", null));
+        assertThat(compiler.compileWizardRelationModel(updatedWizard, "orders", publishedWizard).pipeline()
+                .sourceBindings()).containsExactly(originalRootAlias);
+
+        // Adding a second table to an isolated DAG source keeps its stored single-table binding and startFrom.
+        String dagAlias = expectedAlias("crm_orders", "n1");
+        var dagSettings = new PipelineDraft.Settings(ReadMode.CDC_ONLY, "earliest", Map.of(dagAlias, "latest"));
+        var singleTableNode = new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of());
+        var multiTableNode = new PipelineDraft.Node("n1", "source", "crm", null,
+                Map.of("tables", List.of("orders", "invoices")), Map.of());
+        var sibling = new PipelineDraft.Node("n2", "source", "crm", "items", Map.of(), Map.of());
+        var union = new PipelineDraft.Node("u1", "union", null, null, Map.of(), Map.of());
+        var edges = List.of(new PipelineDraft.Edge("e1", "n1", "u1"), new PipelineDraft.Edge("e2", "n2", "u1"));
+        var initialDag = new PipelineDraft("table-edit", 1, 1, PipelineDraft.Mode.DAG, "table-edit", "",
+                new PipelineDraft.Graph(List.of(singleTableNode, sibling, union), edges,
+                        new PipelineDraft.Viewport(0, 0, 1), Map.of("n1", Map.of("preImage", true))),
+                null, null, null, null, java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", dagSettings);
+        PipelineResource publishedDag = compiler.compile(initialDag);
+
+        var multiTableDag = new PipelineDraft("table-edit", 1, 2, PipelineDraft.Mode.DAG, "table-edit", "",
+                new PipelineDraft.Graph(List.of(multiTableNode, sibling, union), edges,
+                        new PipelineDraft.Viewport(0, 0, 1), Map.of("n1", Map.of("preImage", true))),
+                null, "h1", 1L, "h1", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", dagSettings);
+        assertThat(compiler.compile(multiTableDag, publishedDag).sources())
+                .extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple(dagAlias, "latest"),
+                        org.assertj.core.groups.Tuple.tuple("crm", null));
+    }
+
+    @Test
+    void recompilePreservesSuffixedAliasWhenAnotherNodeOwnsExplicitBaseAlias() {
+        String n2Base = expectedAlias("crm_orders", "n2");
+        var explicitOwner = new PipelineDraft.Node("n1", "source", "crm", "orders",
+                Map.of(), Map.of("sourceAlias", n2Base));
+        var autoNode = new PipelineDraft.Node("n2", "source", "crm", "orders", Map.of(), Map.of());
+        var union = new PipelineDraft.Node("u1", "union", null, null, Map.of(), Map.of());
+        var edges = List.of(new PipelineDraft.Edge("e1", "n1", "u1"), new PipelineDraft.Edge("e2", "n2", "u1"));
+        Map<String, Map<String, Object>> sameConfig = Map.of(
+                "n1", Map.of("preImage", true), "n2", Map.of("preImage", true));
+
+        var draft = dagDraft(new PipelineDraft.Graph(List.of(explicitOwner, autoNode, union), edges,
+                new PipelineDraft.Viewport(0, 0, 1), sameConfig));
+        PipelineResource first = compiler.compile(draft);
+        assertThat(first.sourceBindings()).containsExactly(n2Base, n2Base + "_2");
+
+        // Recompiling the unchanged draft must keep [X, X_2] instead of binding n2 to n1's explicit X.
+        assertThat(compiler.compile(draft, first).sourceBindings()).containsExactly(n2Base, n2Base + "_2");
+
+        // Editing n2's nodeConfig while n1 keeps explicit X also preserves n2's free X_2 binding.
+        var editedConfig = dagDraft(new PipelineDraft.Graph(List.of(explicitOwner, autoNode, union), edges,
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("n1", Map.of("preImage", true), "n2", Map.of("preImage", false))));
+        assertThat(compiler.compile(editedConfig, first).sourceBindings()).containsExactly(n2Base, n2Base + "_2");
+
+        // If a new step shadows n2's only free stored binding X_2, the edit is still rejected.
+        var shadowSecond = new PipelineDraft.Node("f1", "filter", null, null,
+                Map.of("expr", "id > 0"), Map.of("stepId", n2Base + "_2"));
+        var blocked = dagDraft(new PipelineDraft.Graph(List.of(explicitOwner, autoNode, shadowSecond, union),
+                List.of(new PipelineDraft.Edge("e1", "n1", "u1"),
+                        new PipelineDraft.Edge("e2", "n2", "f1"),
+                        new PipelineDraft.Edge("e3", "f1", "u1")),
+                new PipelineDraft.Viewport(0, 0, 1), sameConfig));
+        assertThatThrownBy(() -> compiler.compile(blocked, first))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("stored source binding conflicts with draft identifier:");
+    }
+
+    @Test
+    void firstPublicationPreservesLegacySourceStartFromBindingsWithoutDroppingOverrides() {
+        String legacyN1 = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText("n1");
+        String readableN2 = expectedAlias("crm_items", "n2");
+        var n1 = new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of());
+        var n2 = new PipelineDraft.Node("n2", "source", "crm", "items", Map.of(), Map.of());
+        var union = new PipelineDraft.Node("u1", "union", null, null, Map.of(), Map.of());
+        var settings = new PipelineDraft.Settings(ReadMode.CDC_ONLY, "earliest", Map.of(legacyN1, "latest"));
+        var unpublishedDag = new PipelineDraft("legacy-first-pub", 1, 1, PipelineDraft.Mode.DAG,
+                "legacy-first-pub", "",
+                new PipelineDraft.Graph(List.of(n1, n2, union),
+                        List.of(new PipelineDraft.Edge("e1", "n1", "u1"), new PipelineDraft.Edge("e2", "n2", "u1")),
+                        new PipelineDraft.Viewport(0, 0, 1),
+                        Map.of("n1", Map.of("preImage", true), "n2", Map.of("preImage", false))),
+                null, null, null, null, java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", settings);
+
+        PipelineResource compiled = compiler.compile(unpublishedDag);
+        assertThat(compiled.sources()).extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple(legacyN1, "latest"),
+                        org.assertj.core.groups.Tuple.tuple(readableN2, null));
+
+        // Conflicting step ID with a legacy sourceStartFrom binding is rejected instead of silently dropping it.
+        var conflictingStep = new PipelineDraft.Node("f1", "filter", null, null,
+                Map.of("expr", "id > 0"), Map.of("stepId", legacyN1));
+        var conflictingDraft = new PipelineDraft("legacy-first-pub", 1, 1, PipelineDraft.Mode.DAG,
+                "legacy-first-pub", "",
+                new PipelineDraft.Graph(List.of(n1, n2, conflictingStep, union),
+                        List.of(new PipelineDraft.Edge("e1", "n1", "f1"),
+                                new PipelineDraft.Edge("e2", "f1", "u1"),
+                                new PipelineDraft.Edge("e3", "n2", "u1")),
+                        new PipelineDraft.Viewport(0, 0, 1),
+                        Map.of("n1", Map.of("preImage", true), "n2", Map.of("preImage", false))),
+                null, null, null, null, java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", settings);
+        assertThatThrownBy(() -> compiler.compile(conflictingDraft))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("stored source binding conflicts with draft identifier: " + legacyN1);
+
+        // Wizard first publication and relation-model compilation agree on legacy sourceStartFrom bindings.
+        var template = wizardDraft();
+        var wizard = template.wizard();
+        String legacyOrders = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText("orders");
+        var wizardSettings = new PipelineDraft.Settings(ReadMode.CDC_ONLY, "earliest",
+                Map.of(legacyOrders, "2026-12-14T10:00:00Z"));
+        var unpublishedWizard = new PipelineDraft(template.pipelineId(), template.schemaVersion(), 1,
+                PipelineDraft.Mode.WIZARD, template.name(), template.description(), null,
+                new PipelineDraft.Wizard(wizard.root(), wizard.related(), wizard.transforms(), wizard.output(),
+                        Map.of("orders", Map.of("preImage", true), "policy", Map.of("preImage", false))),
+                null, null, null, template.createdAt(), template.updatedAt(), template.updatedBy(), wizardSettings);
+        assertThat(compiler.compile(unpublishedWizard).sources()).extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple(legacyOrders, "2026-12-14T10:00:00Z"),
+                        org.assertj.core.groups.Tuple.tuple(expectedAlias("crm_policies", "policy"), null),
+                        org.assertj.core.groups.Tuple.tuple("crm", null));
+        assertThat(compiler.compileWizardRelationModel(unpublishedWizard, "orders").pipeline().sourceBindings())
+                .containsExactly(legacyOrders);
+    }
+
+    @Test
+    void regexTableSelectionsDoNotReservePatternTextWhileLiteralSelectorsStillDo() {
+        String n1Alias = expectedAlias("crm_orders", "n1");
+        var n1 = new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of());
+        var sibling = new PipelineDraft.Node("n2", "source", "crm", "items", Map.of(), Map.of());
+        var union = new PipelineDraft.Node("u1", "union", null, null, Map.of(), Map.of());
+        PipelineResource published = compiler.compile(dagDraft(new PipelineDraft.Graph(
+                List.of(n1, sibling, union),
+                List.of(new PipelineDraft.Edge("e1", "n1", "u1"), new PipelineDraft.Edge("e2", "n2", "u1")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("n1", Map.of("preImage", true)))));
+
+        // Entry-level tableKind=regex (even with stale node.table) and node-level tableKind=regex do not reserve n1Alias.
+        var entryRegex = new PipelineDraft.Node("r1", "source", "crm", n1Alias + ".orders",
+                Map.of("tables", List.of(Map.of("table", n1Alias + ".orders", "tableKind", "regex"))), Map.of());
+        var nodeRegex = new PipelineDraft.Node("r2", "source", "crm", n1Alias + ".events",
+                Map.of("tableKind", "regex"), Map.of());
+        var slashRegex = new PipelineDraft.Node("r3", "source", "crm", null,
+                Map.of("tables", List.of("/" + n1Alias + ".audit/")), Map.of());
+        var regexDraft = dagDraft(new PipelineDraft.Graph(
+                List.of(n1, entryRegex, nodeRegex, slashRegex, union),
+                List.of(new PipelineDraft.Edge("e1", "n1", "u1"),
+                        new PipelineDraft.Edge("e2", "r1", "u1"),
+                        new PipelineDraft.Edge("e3", "r2", "u1"),
+                        new PipelineDraft.Edge("e4", "r3", "u1")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("n1", Map.of("preImage", true))));
+        assertThat(compiler.compile(regexDraft, published).sourceBindings()).containsExactly(n1Alias, "crm");
+
+        // Literal table object without tableKind=regex still reserves n1Alias and rejects against active stored binding.
+        var literalEntry = new PipelineDraft.Node("l1", "source", "crm", null,
+                Map.of("tables", List.of(Map.of("table", n1Alias + ".orders"))), Map.of());
+        var literalDraft = dagDraft(new PipelineDraft.Graph(
+                List.of(n1, literalEntry, union),
+                List.of(new PipelineDraft.Edge("e1", "n1", "u1"), new PipelineDraft.Edge("e2", "l1", "u1")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("n1", Map.of("preImage", true))));
+        assertThatThrownBy(() -> compiler.compile(literalDraft, published))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("stored source binding conflicts with draft identifier: " + n1Alias);
+        // Without an existing artifact, a brand-new allocation still suffixes around the literal selector.
+        assertThat(compiler.compile(literalDraft).sourceBindings()).containsExactly(n1Alias + "_2", "crm");
+    }
+
     private static String expectedAlias(String stem, String nodeId) {
         return stem + "_" + shortHashOf(nodeId);
     }

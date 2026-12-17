@@ -600,6 +600,70 @@ class PipelineDraftServiceTest {
         assertThat(artifactAware.preview("orders", 3).sourceBindings()).containsExactly(legacyRoot, "crm");
     }
 
+    @Test
+    void publishAndPreviewReportArtifactConflictWhenStoredArtifactDriftedFromDraftBase() {
+        String storedNodeAlias = "crm_orders_"
+                + io.tapstate.core.model.canonical.CanonicalHash.ofText("n1").substring(0, 32);
+        PipelineResource artifactA = new PipelineResource("drifted", null, List.of(
+                io.tapstate.core.model.SourceRef.bare("crm")), List.of(), null, null, null, Map.of());
+        // Independently applied artifact B binds n1 to storedNodeAlias, which collides with stepId in the draft.
+        PipelineResource artifactB = new PipelineResource("drifted", null, List.of(
+                io.tapstate.core.model.SourceRef.of("crm", true, Map.of("preImage", true), storedNodeAlias),
+                io.tapstate.core.model.SourceRef.bare("crm")), List.of(), null, null, null, Map.of());
+        String hashA = io.tapstate.core.model.canonical.CanonicalHash.of(artifactA);
+
+        Map<String, Resource> storedResources = new LinkedHashMap<>();
+        storedResources.put("drifted", artifactB);
+        var artifactStore = new io.tapstate.spi.store.ArtifactStore() {
+            @Override public void saveAll(List<Resource> items) {
+                items.forEach(item -> storedResources.put(item.id(), item));
+            }
+            @Override public Optional<Resource> get(String id) {
+                return Optional.ofNullable(storedResources.get(id));
+            }
+            @Override public List<Resource> list() {
+                return List.copyOf(storedResources.values());
+            }
+        };
+        PipelineDraftService artifactAware = new PipelineDraftService(
+                store, new ArtifactQueryService(artifactStore), null, null);
+
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("n2", "source", "crm", "items", Map.of(), Map.of()),
+                new PipelineDraft.Node("f1", "filter", null, null,
+                        Map.of("expr", "id > 0"), Map.of("stepId", storedNodeAlias)),
+                new PipelineDraft.Node("v1", "view", null, null, Map.of("primaryKey", "id"), Map.of())),
+                List.of(new PipelineDraft.Edge("e1", "n1", "f1"),
+                        new PipelineDraft.Edge("e2", "f1", "v1"),
+                        new PipelineDraft.Edge("e3", "n2", "f1")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("n1", Map.of("preImage", true)));
+        PipelineDraft staleDag = new PipelineDraft("drifted", 1, 2, PipelineDraft.Mode.DAG,
+                "Drifted", "", graph, null, hashA, 1L, hashA, NOW, NOW, "alice");
+        store.seed(staleDag);
+
+        assertThat(artifactAware.publish("drifted", 2, hashA, "alice").mutation())
+                .isEqualTo(PipelineDraftMutation.ARTIFACT_CONFLICT);
+        assertThat(store.lastPublication).isNull();
+        assertThatThrownBy(() -> artifactAware.preview("drifted", 2))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(PipelineDraftError.ARTIFACT_CONFLICT));
+        assertThatThrownBy(() -> artifactAware.previewCandidate("drifted", staleDag))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(PipelineDraftError.ARTIFACT_CONFLICT));
+
+        // Incomplete wizard candidate and deleted stored artifact also report ARTIFACT_CONFLICT before compiling.
+        var root = new PipelineDraft.Root("orders", "crm", "orders", List.of("id"), List.of());
+        PipelineDraft staleWizard = new PipelineDraft("drifted_wiz", 1, 2, PipelineDraft.Mode.WIZARD,
+                "Drifted wizard", "", null, new PipelineDraft.Wizard(root, List.of(), List.of(), null),
+                hashA, 1L, hashA, NOW, NOW, "alice");
+        store.seed(staleWizard);
+        assertThatThrownBy(() -> artifactAware.previewCandidate("drifted_wiz", staleWizard))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(PipelineDraftError.ARTIFACT_CONFLICT));
+    }
+
     private static PipelineDraft draft(long revision, String updatedBy, String baseHash,
             Long publishedRevision, String publishedHash, Instant createdAt, Instant updatedAt) {
         return new PipelineDraft("orders", 1, revision, PipelineDraft.Mode.WIZARD,

@@ -24,8 +24,13 @@ import java.util.function.Function;
 final class DraftModelPlanner {
     private static final String UNKNOWN_DRAFT_NODE = "unknown-draft-node";
     private static final String INCOMPLETE_DRAFT_NODE = "incomplete-draft-node";
+    private static final String ARTIFACT_DRIFT = "artifact-drift";
 
     private record BranchCompiler(Function<String, ModelBranch> compile, String duplicateOutput) {}
+    private record ExistingPipeline(PipelineResource resource, boolean drifted) {
+        private static final ExistingPipeline NONE = new ExistingPipeline(null, false);
+        private static final ExistingPipeline DRIFTED = new ExistingPipeline(null, true);
+    }
 
     private final StorePort store;
     private final StoreBackedDagSource dag;
@@ -49,7 +54,11 @@ final class DraftModelPlanner {
         var ids = PipelineDraftCompiler.modelNodeIds(draft);
         if (limit != null) return blocked(requested, ids, limit);
         var selected = requested == null ? ids : requested;
-        BranchCompiler branchCompiler = branchCompiler(draft, existingPipeline(draft));
+        ExistingPipeline existing = existingPipeline(draft);
+        if (existing.drifted()) {
+            return blocked(selected, ids, ARTIFACT_DRIFT);
+        }
+        BranchCompiler branchCompiler = branchCompiler(draft, existing.resource());
         if (branchCompiler == null) {
             return blocked(selected, ids, "invalid-draft-graph");
         }
@@ -129,20 +138,22 @@ final class DraftModelPlanner {
         }
     }
 
-    private PipelineResource existingPipeline(PipelineDraft draft) {
+    private ExistingPipeline existingPipeline(PipelineDraft draft) {
         if (draft.baseArtifactHash() == null) {
-            return null;
+            return ExistingPipeline.NONE;
         }
         try {
-            return store.artifacts().get(draft.pipelineId())
-                    .filter(PipelineResource.class::isInstance)
-                    .map(PipelineResource.class::cast)
-                    .orElse(null);
+            var stored = store.artifacts().get(draft.pipelineId()).orElse(null);
+            if (!(stored instanceof PipelineResource pipeline)
+                    || !draft.baseArtifactHash().equals(CanonicalHash.of(pipeline))) {
+                return ExistingPipeline.DRIFTED;
+            }
+            return new ExistingPipeline(pipeline, false);
         } catch (TapstateException failure) {
             if (isTransientStoreFailure(failure)) {
                 throw failure;
             }
-            return null;
+            return ExistingPipeline.NONE;
         }
     }
 

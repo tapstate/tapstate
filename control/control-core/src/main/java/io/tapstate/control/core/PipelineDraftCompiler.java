@@ -53,12 +53,15 @@ public final class PipelineDraftCompiler {
     private static final String OUTPUT_KIND_ATLAS = "atlas";
     private static final String FIELD_TABLE = "table";
     private static final String FIELD_TABLES = "tables";
+    private static final String FIELD_TABLE_KIND = "tableKind";
+    private static final String TABLE_KIND_REGEX = "regex";
     private static final String FIELD_DESTINATION_TABLE = "destinationTable";
     private static final String PATH_RELATIONS = "relations";
     private static final String PATH_TRANSFORMS = "transforms";
     private static final String PATH_ROOT_TRANSFORMS = "root.transforms";
     private static final String TRANSFORMS_SUFFIX = ".transforms";
     private static final String DUPLICATE_WIZARD_ID_PREFIX = "duplicate wizard id: ";
+    private static final String STORED_BINDING_CONFLICT_PREFIX = "stored source binding conflicts with draft identifier: ";
     private static final String GENERATED_ALIAS_FALLBACK = "input";
     private static final int MAX_GENERATED_ALIAS_LENGTH = 63;
     private static final int NODE_FINGERPRINT_LENGTH = 32;
@@ -163,7 +166,7 @@ public final class PipelineDraftCompiler {
         var configs = new LinkedHashMap<>(wizard.sourceNodeConfigs());
         configs.keySet().retainAll(sources.keySet());
         var binding = sourceBindings(new BindingRequest(sources, unionSources, configs, Map.of(),
-                wizardReservedBindings(draft, wizard), existing)).get(relationId);
+                wizardReservedBindings(draft, wizard), sourceStartFromBindings(draft), existing)).get(relationId);
         var steps = new ArrayList<Step>();
         var branchSourceIds = new LinkedHashSet<String>();
         checkModelDepth(selected.transforms().size());
@@ -266,7 +269,7 @@ public final class PipelineDraftCompiler {
         }
         addUnionSources(wizard.transforms(), unionSources, PATH_TRANSFORMS);
         var bindings = sourceBindings(new BindingRequest(inputSources, unionSources, wizard.sourceNodeConfigs(),
-                Map.of(), wizardReservedBindings(draft, wizard), existing));
+                Map.of(), wizardReservedBindings(draft, wizard), sourceStartFromBindings(draft), existing));
 
         WizardBranches branches = new WizardBranches(
                 new LinkedHashMap<>(), new ArrayList<>(), new LinkedHashMap<>(), new LinkedHashMap<>());
@@ -774,7 +777,13 @@ public final class PipelineDraftCompiler {
 
     private record BindingRequest(Map<String, InputBinding> nodes, Set<String> otherSources,
             Map<String, Map<String, Object>> configs, Map<String, String> existingAliases,
-            ReservedBindings reserved, PipelineResource existing) {}
+            ReservedBindings reserved, Set<String> startFromBindings, PipelineResource existing) {}
+
+    private static Set<String> sourceStartFromBindings(PipelineDraft draft) {
+        PipelineDraft.Settings authored = draft.effectiveSettings();
+        return authored == null || authored.sourceStartFrom().isEmpty()
+                ? Set.of() : authored.sourceStartFrom().keySet();
+    }
 
     private static ReservedBindings wizardReservedBindings(PipelineDraft draft, PipelineDraft.Wizard wizard) {
         Set<String> stepIds = new HashSet<>();
@@ -844,6 +853,7 @@ public final class PipelineDraftCompiler {
         occupied.addAll(request.reserved().stepIds());
         List<String> orderedNodeIds = nodes.keySet().stream().sorted().toList();
         Map<String, String> allocated = new HashMap<>(preserveStoredAliases(request, orderedNodeIds, uses, occupied));
+        preserveLegacyStartFromAliases(request, orderedNodeIds, uses, occupied, allocated);
         // Newly generated aliases also avoid source table names and dotted table prefixes so they never hijack from:.
         occupied.addAll(request.reserved().sourceSelectors());
         for (String node : orderedNodeIds) {
@@ -890,12 +900,13 @@ public final class PipelineDraftCompiler {
             return Map.of();
         }
         Map<String, String> preserved = new LinkedHashMap<>();
-        preserveMatchingStoredAliases(request, orderedNodeIds, uses, occupied, preserved, true);
-        preserveMatchingStoredAliases(request, orderedNodeIds, uses, occupied, preserved, false);
+        preserveAvailableStoredAliases(request, orderedNodeIds, uses, occupied, preserved, true);
+        preserveAvailableStoredAliases(request, orderedNodeIds, uses, occupied, preserved, false);
+        rejectConflictingStoredAliases(request, orderedNodeIds, uses, preserved);
         return preserved;
     }
 
-    private static void preserveMatchingStoredAliases(BindingRequest request, List<String> orderedNodeIds,
+    private static void preserveAvailableStoredAliases(BindingRequest request, List<String> orderedNodeIds,
             Map<String, Long> uses, Set<String> occupied, Map<String, String> preserved, boolean requireConfigMatch) {
         for (String node : orderedNodeIds) {
             if (preserved.containsKey(node) || request.existingAliases().containsKey(node)) {
@@ -904,9 +915,8 @@ public final class PipelineDraftCompiler {
             var input = request.nodes().get(node);
             var config = request.configs().getOrDefault(node, Map.of());
             if (requiresSourceAlias(input.source(), uses, request.otherSources(), config)) {
-                String stored = storedAliasFor(node, input, config, request, requireConfigMatch);
+                String stored = storedAliasFor(node, input, request, requireConfigMatch ? config : null, occupied);
                 if (stored != null) {
-                    ensureStoredAliasAvailable(stored, input, occupied, request.reserved());
                     occupied.add(stored);
                     preserved.put(node, stored);
                 }
@@ -914,52 +924,117 @@ public final class PipelineDraftCompiler {
         }
     }
 
-    private static String storedAliasFor(String node, InputBinding input, Map<String, Object> config,
-            BindingRequest request, boolean requireConfigMatch) {
-        String legacyPrefix = GENERATED_ALIAS_FALLBACK + "_"
-                + io.tapstate.core.model.canonical.CanonicalHash.ofText(node);
-        AliasParts parts = aliasParts(node, input);
+    private static void rejectConflictingStoredAliases(BindingRequest request, List<String> orderedNodeIds,
+            Map<String, Long> uses, Map<String, String> preserved) {
+        for (String node : orderedNodeIds) {
+            if (preserved.containsKey(node) || request.existingAliases().containsKey(node)) {
+                continue;
+            }
+            var input = request.nodes().get(node);
+            var config = request.configs().getOrDefault(node, Map.of());
+            if (requiresSourceAlias(input.source(), uses, request.otherSources(), config)) {
+                String conflicting = storedAliasFor(node, input, request, null, null);
+                if (conflicting != null) {
+                    throw new IllegalArgumentException(STORED_BINDING_CONFLICT_PREFIX + conflicting);
+                }
+            }
+        }
+    }
+
+    private static void preserveLegacyStartFromAliases(BindingRequest request, List<String> orderedNodeIds,
+            Map<String, Long> uses, Set<String> occupied, Map<String, String> allocated) {
+        if (request.startFromBindings().isEmpty()) {
+            return;
+        }
+        for (String node : orderedNodeIds) {
+            if (allocated.containsKey(node) || request.existingAliases().containsKey(node)) {
+                continue;
+            }
+            var input = request.nodes().get(node);
+            var config = request.configs().getOrDefault(node, Map.of());
+            if (requiresSourceAlias(input.source(), uses, request.otherSources(), config)) {
+                String legacy = legacyStartFromAliasFor(node, input, request, occupied);
+                if (legacy != null) {
+                    occupied.add(legacy);
+                    allocated.put(node, legacy);
+                }
+            }
+        }
+    }
+
+    private static String legacyStartFromAliasFor(String node, InputBinding input, BindingRequest request,
+            Set<String> occupied) {
+        String legacyPrefix = legacyAliasPrefix(node);
+        String conflicting = null;
+        for (String binding : request.startFromBindings()) {
+            if (!isLegacyGeneratedAlias(binding, legacyPrefix)) {
+                continue;
+            }
+            if (isStoredAliasAvailable(binding, input, occupied, request.reserved())) {
+                return binding;
+            }
+            if (conflicting == null) {
+                conflicting = binding;
+            }
+        }
+        if (conflicting != null) {
+            throw new IllegalArgumentException(STORED_BINDING_CONFLICT_PREFIX + conflicting);
+        }
+        return null;
+    }
+
+    private static String storedAliasFor(String node, InputBinding input, BindingRequest request,
+            Map<String, Object> requiredConfig, Set<String> occupied) {
+        String legacyPrefix = legacyAliasPrefix(node);
+        String fingerprint = nodeFingerprint(node);
         String storedReadable = null;
         for (SourceRef ref : request.existing().sources()) {
-            if (!matchesStoredSource(ref, input.source(), config, requireConfigMatch)) {
+            if (!matchesStoredSource(ref, input, requiredConfig, occupied, request.reserved())) {
                 continue;
             }
             if (isLegacyGeneratedAlias(ref.alias(), legacyPrefix)) {
                 return ref.alias();
             }
-            if (storedReadable == null && isStoredReadableAlias(ref.alias(), parts)) {
+            if (storedReadable == null && isStoredReadableAlias(ref.alias(), fingerprint)) {
                 storedReadable = ref.alias();
             }
         }
         return storedReadable;
     }
 
-    private static boolean matchesStoredSource(SourceRef ref, String sourceId, Map<String, Object> config,
-            boolean requireConfigMatch) {
-        return sourceId.equals(ref.id())
+    private static boolean matchesStoredSource(SourceRef ref, InputBinding input, Map<String, Object> requiredConfig,
+            Set<String> occupied, ReservedBindings reserved) {
+        return input.source().equals(ref.id())
                 && ref.alias() != null
-                && (!requireConfigMatch || ref.nodeConfig().equals(config));
+                && (requiredConfig == null || ref.nodeConfig().equals(requiredConfig))
+                && (occupied == null || isStoredAliasAvailable(ref.alias(), input, occupied, reserved));
     }
 
-    private static void ensureStoredAliasAvailable(String stored, InputBinding input, Set<String> occupied,
+    private static boolean isStoredAliasAvailable(String stored, InputBinding input, Set<String> occupied,
             ReservedBindings reserved) {
-        if (occupied.contains(stored)
-                || reserved.sourceSelectors().contains(stored)
-                || isBlockedByExplicitFrom(stored, input.literalTables(), reserved.explicitFromTokens())) {
-            throw new IllegalArgumentException("stored source binding conflicts with draft identifier: " + stored);
-        }
+        return !occupied.contains(stored)
+                && !reserved.sourceSelectors().contains(stored)
+                && !isBlockedByExplicitFrom(stored, input.literalTables(), reserved.explicitFromTokens());
     }
 
-    private static boolean isStoredReadableAlias(String alias, AliasParts parts) {
-        if (alias.equals(parts.base())) {
-            return true;
+    private static String legacyAliasPrefix(String nodeId) {
+        return GENERATED_ALIAS_FALLBACK + "_" + io.tapstate.core.model.canonical.CanonicalHash.ofText(nodeId);
+    }
+
+    private static boolean isStoredReadableAlias(String alias, String fingerprint) {
+        if (alias.isEmpty() || !isAsciiLetter(alias.charAt(0))) {
+            return false;
+        }
+        String marker = "_" + fingerprint;
+        if (alias.endsWith(marker)) {
+            return alias.length() > marker.length();
         }
         int underscore = alias.lastIndexOf('_');
-        if (underscore < 1 || underscore == alias.length() - 1) {
+        if (underscore <= marker.length() || underscore == alias.length() - 1) {
             return false;
         }
         int suffix = parseCollisionSuffix(alias.substring(underscore + 1));
-        return suffix >= 2 && alias.equals(parts.suffixed(suffix));
+        return suffix >= 2 && alias.regionMatches(underscore - marker.length(), marker, 0, marker.length());
     }
 
     private static int parseCollisionSuffix(String text) {
@@ -1261,26 +1336,41 @@ public final class PipelineDraftCompiler {
             }
         }
         var bindings = sourceBindings(new BindingRequest(inputSources, Set.of(), graph.sourceNodeConfigs(),
-                existingAliases, new ReservedBindings(stepIds, sourceSelectors, explicitFromTokens), existing));
+                existingAliases, new ReservedBindings(stepIds, sourceSelectors, explicitFromTokens),
+                sourceStartFromBindings(draft), existing));
         return indexGraphInputs(graph, requireCompleteEdges, nodes, bindings);
     }
 
     private static Set<String> graphSourceLiteralTables(PipelineDraft.Node node) {
         Set<String> literals = new LinkedHashSet<>();
-        Object configured = node.config().get(FIELD_TABLES);
-        if (configured instanceof List<?> values) {
+        boolean hasSelections = false;
+        if (node.config().get(FIELD_TABLES) instanceof List<?> values) {
             for (Object value : values) {
-                if (value instanceof String table) {
-                    addLiteralTable(table, literals);
-                } else if (value instanceof Map<?, ?> tableValue) {
-                    addLiteralTable(mapText(tableValue, FIELD_TABLE), literals);
-                }
+                hasSelections |= collectLiteralSelection(value, literals);
             }
         }
-        if (literals.isEmpty()) {
-            addLiteralTable(node.table(), literals);
+        if (!hasSelections && node.table() != null && !node.table().isBlank()
+                && !isRegexSelection(node.table(), node.config())) {
+            literals.add(node.table());
         }
         return Set.copyOf(literals);
+    }
+
+    private static boolean collectLiteralSelection(Object value, Set<String> literals) {
+        if (value instanceof String table && !table.isBlank()) {
+            addLiteralTable(table, literals);
+            return true;
+        }
+        if (value instanceof Map<?, ?> tableValue) {
+            String table = mapText(tableValue, FIELD_TABLE);
+            if (table != null) {
+                if (!isRegexSelection(table, tableValue)) {
+                    literals.add(table);
+                }
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void addLiteralTable(String token, Set<String> literals) {
@@ -1949,12 +2039,11 @@ public final class PipelineDraftCompiler {
                 if (value instanceof String table && !table.isBlank()) {
                     selections.add(new SourceTableSelection(table, isRegexReference(table)));
                 } else if (value instanceof Map<?, ?> tableValue) {
-                    String table = mapText(tableValue, "table");
+                    String table = mapText(tableValue, FIELD_TABLE);
                     if (table == null) {
                         throw new IllegalArgumentException("source tables require a non-blank table: " + node.id());
                     }
-                    selections.add(new SourceTableSelection(table,
-                            "regex".equals(tableValue.get("tableKind")) || isRegexReference(table)));
+                    selections.add(new SourceTableSelection(table, isRegexSelection(table, tableValue)));
                 } else {
                     throw new IllegalArgumentException("source tables must contain table names or objects: "
                             + node.id());
@@ -1965,10 +2054,13 @@ public final class PipelineDraftCompiler {
         }
         if (selections.isEmpty()) {
             String table = requiredNodeText(node.table(), "source table", node.id());
-            selections.add(new SourceTableSelection(table,
-                    "regex".equals(node.config().get("tableKind")) || isRegexReference(table)));
+            selections.add(new SourceTableSelection(table, isRegexSelection(table, node.config())));
         }
         return List.copyOf(selections);
+    }
+
+    private static boolean isRegexSelection(String table, Map<?, ?> config) {
+        return TABLE_KIND_REGEX.equals(config.get(FIELD_TABLE_KIND)) || isRegexReference(table);
     }
 
     private static boolean isRegexReference(String value) {
