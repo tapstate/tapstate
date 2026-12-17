@@ -300,6 +300,8 @@ final class ValidationNestPreflight {
             var child = children.get(i);
             var relation = relations.get(i);
             var path = relation.treePath();
+            if (method != ValidationMethod.FULL_COLUMN && needed.containsKey(path))
+                requireChildRollups(child, relation, needed);
             contributions(child.embed(), relation.children(), models, method, needed, result);
             var model = models.get(child.from());
             if (child.as() == EmbedAs.FLAT) {
@@ -333,6 +335,30 @@ final class ValidationNestPreflight {
                     }
                 }
                 result.put(path, new ValidationNestTree.Contribution(names, specs, inputs, scope.referenceObjects().keySet()));
+            }
+        }
+    }
+
+    /** Resolve dependencies top down before compiling the selected rollups bottom up. */
+    private static void requireChildRollups(Embed parent, ValidationNestRelations.Relation relation,
+            Map<List<String>, Set<String>> needed) {
+        if (relation.children().isEmpty()) return;
+        var fields = new LinkedHashSet<String>();
+        for (var name : needed.get(relation.treePath())) {
+            var rule = parent.rollupFields().get(name);
+            requireShortExpressions(rule);
+            if (rule.argument() instanceof String value) fields.addAll(RollupExpressions.fieldsRead(value));
+            if (rule.argument() instanceof RollupPick pick) {
+                fields.addAll(RollupExpressions.fieldsRead(pick.value()));
+                for (var order : pick.by()) fields.addAll(RollupExpressions.fieldsRead(order));
+            }
+            if (rule.filter() != null) fields.addAll(RollupExpressions.fieldsRead(rule.filter()));
+        }
+        for (int i = 0; i < relation.children().size(); i++) {
+            var child = parent.embed().get(i);
+            var path = relation.children().get(i).treePath();
+            for (var name : child.rollupFields().keySet()) {
+                if (fields.contains(name)) needed.computeIfAbsent(path, ignored -> new LinkedHashSet<>()).add(name);
             }
         }
     }

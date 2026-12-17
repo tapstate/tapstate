@@ -224,7 +224,8 @@ class NativeValidationPdkCountIT {
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({
             "flat,COUNT", "flat,UNIQUE_KEY", "flat,FULL_COLUMN",
-            "rollup,COUNT", "rollup,UNIQUE_KEY", "rollup,FULL_COLUMN"
+            "rollup,COUNT", "rollup,UNIQUE_KEY", "rollup,FULL_COLUMN",
+            "descendant,COUNT", "descendant,UNIQUE_KEY"
     })
     @Timeout(120)
     void liftedFilterUsesIndependentChildValues(String shape, ValidationMethod method) throws Exception {
@@ -236,8 +237,11 @@ class NativeValidationPdkCountIT {
              var permit = io.tapstate.adapters.mongostore.IsolatedValidationWrites.open(MONGO, f.suffix, f.configuration, f.cache)) {
             var source = "lifted_source_" + f.suffix;
             var target = "lifted_target_" + f.suffix;
+            boolean descendant = shape.equals("descendant");
+            var tables = new ArrayList<TableRef>(List.of(TableRef.literal("orders"), TableRef.literal("items")));
+            if (descendant) tables.add(TableRef.literal("parts"));
             var input = new SourceResource("input", null, "mongodb", Map.of("uri", MONGO.getReplicaSetUrl(source),
-                    "isUri", true), SourceMode.SNAPSHOT, List.of(TableRef.literal("orders"), TableRef.literal("items")), null, null);
+                    "isUri", true), SourceMode.SNAPSHOT, tables, null, null);
             var dest = new SourceResource("dest", null, "mongodb", Map.of("uri", MONGO.getReplicaSetUrl(target),
                     "isUri", true), null, null, null, null);
             var db = f.raw.getDatabase(source);
@@ -245,7 +249,19 @@ class NativeValidationPdkCountIT {
             db.getCollection("items").insertMany(List.of(
                     new Document("_id", 11L).append("owner", 1L).append("amount", 9L),
                     new Document("_id", 12L).append("owner", 2L).append("amount", 2L)));
+            if (descendant) db.getCollection("parts").insertMany(List.of(
+                    new Document("_id", 21L).append("item_id", 11L).append("amount", 3L),
+                    new Document("_id", 22L).append("item_id", 11L).append("amount", 4L),
+                    new Document("_id", 23L).append("item_id", 12L).append("amount", 1L)));
             boolean flat = shape.equals("flat");
+            var embed = switch (shape) {
+                case "flat" -> "flat";
+                case "rollup" -> "rollup, rollup: {total: {sum: $amount, type: int64}}";
+                case "descendant" -> "array, path: items, arrayKey: [_id], rollup: {total: {sum: $line_total, type: int64}}, "
+                        + "embed: [{from: p, key: [_id], on: {item_id: _id}, as: array, path: parts, arrayKey: [_id], "
+                        + "rollup: {line_total: {sum: $amount, type: int64, default: 0}}}]";
+                default -> throw new AssertionError(shape);
+            };
             var field = flat ? "amount" : "total";
             f.raw.getDatabase(target).getCollection("orders").insertMany(List.of(
                     new Document("_id", 1L).append(field, 3L), new Document("_id", 2L).append(field, 8L)));
@@ -257,14 +273,14 @@ class NativeValidationPdkCountIT {
                     transforms:
                       - id: assembled
                         type: nest
-                        from: {o: input.orders, i: input.items}
+                        from: {o: input.orders, i: input.items%s}
                         root:
                           from: o
                           key: [_id]
                           embed: [{from: i, key: [_id], on: {owner: _id}, as: %s}]
                       - {id: eligible, from: assembled, type: filter, expr: 'after.%s > 5'}
                     serve: {from: eligible, sync: [{id: out, source: dest}]}
-                    """.formatted(flat ? "flat" : "rollup, rollup: {total: {sum: $amount, type: int64}}", field));
+                    """.formatted(descendant ? ", p: input.parts" : "", embed, field));
             var service = NativeValidationOperatorIT.configuration(f, input, dest, pipeline, artifact, provisioner);
             var choice = new ValidationConfigurationService.Choice("orders", "out", "input", "orders");
             var confirmation = new ValidationConfigurationService.Confirmation(UUID.randomUUID().toString(),
