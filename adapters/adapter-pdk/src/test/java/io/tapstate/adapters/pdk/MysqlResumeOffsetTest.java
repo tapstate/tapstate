@@ -195,6 +195,97 @@ class MysqlResumeOffsetTest {
         assertThat(state.get("SERVER_NAME")).isNull();
     }
 
+    private static final String SOURCE = "01234567-0123-0123-0123-0123456789ab";
+    private static final String LOG = "binlog.000007";
+
+    @Test
+    void aSavedGtidThatIncludesTheTransactionReplaysFromItsGtidEvent() throws Exception {
+        Object saved = checkpoint(SOURCE + ":1-9", 100, 2);
+        String original = JSON.writeValueAsString(saved);
+        Object replay = MysqlTransactionResume.forReplay("mysql", saved, PARSER, verifiedHistory(19, 1));
+        assertThat(replay.getClass()).isSameAs(offsetType);
+        assertThat(coordinate(replay)).containsEntry("pos", 72).containsEntry("event", 2)
+                .containsEntry("row", 1).doesNotContainKey("gtids");
+        assertThat(JSON.writeValueAsString(saved)).isEqualTo(original);
+    }
+
+    @Test
+    void aCheckpointWithTheEntirePriorGtidPrefixKeepsAutoPositioning() throws Exception {
+        Object saved = checkpoint(SOURCE + ":1-8", 100, 2);
+        assertThat(MysqlTransactionResume.forReplay("mysql", saved, PARSER, verifiedHistory(19, 1)))
+                .isSameAs(saved);
+    }
+
+    @Test
+    void aCheckpointWithoutAnEntirePrefixCanStillReplayByFileOnItsOriginalServer() throws Exception {
+        Object saved = checkpoint(SOURCE + ":8", 100, 2);
+        assertThat(coordinate(MysqlTransactionResume.forReplay("mysql", saved, PARSER, verifiedHistory(19, 0))))
+                .containsEntry("pos", 72).doesNotContainKey("gtids");
+    }
+
+    @Test
+    void absentLogOrDifferentServerRefusesReplayAndPreservesTheCheckpoint() throws Exception {
+        Object saved = checkpoint(SOURCE + ":1-9", 100, 2);
+        String original = JSON.writeValueAsString(saved);
+        for (PdkMysqlRetention.Query evidence : List.<PdkMysqlRetention.Query>of(
+                sql -> List.of(), verifiedHistory(20, 1),
+                sql -> List.of(event(4, 101, "Format_desc", "")), verifiedHistory(19, 1, 0))) {
+            assertThatThrownBy(() -> MysqlTransactionResume.forReplay("mysql", saved, PARSER, evidence))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ConnectorError.POSITION_UNREADABLE));
+            assertThat(JSON.writeValueAsString(saved)).isEqualTo(original);
+        }
+    }
+
+    @Test
+    void fileOnlyAndTransactionBoundaryCheckpointsDoNotReadBinlogHistory() throws Exception {
+        Object boundary = offset("recorded", Map.of("{\"server\":\"recorded\"}",
+                JSON.writeValueAsString(Map.of("file", LOG, "pos", 100, "gtids", SOURCE + ":1-9"))));
+        for (Object saved : List.of(boundary, checkpoint("", 100, 2))) {
+            assertThat(MysqlTransactionResume.forReplay("mysql", saved, PARSER, sql -> {
+                throw new AssertionError("checkpoint does not require a history query");
+            })).isSameAs(saved);
+        }
+    }
+
+    @Test
+    void cancellationWhileReadingHistoryEscapesWithoutBecomingAPositionError() throws Exception {
+        Object saved = checkpoint(SOURCE + ":1-9", 100, 2);
+        var cancelled = new InterruptedException("cancelled");
+        assertThatThrownBy(() -> MysqlTransactionResume.forReplay("mysql", saved, PARSER, sql -> {
+            throw cancelled;
+        })).isSameAs(cancelled);
+    }
+
+    private static PdkMysqlRetention.Query verifiedHistory(int serverId, int ownsPurged) {
+        return verifiedHistory(serverId, ownsPurged, 1);
+    }
+
+    private static PdkMysqlRetention.Query verifiedHistory(int serverId, int ownsPurged, int ownsTransaction) {
+        return sql -> sql.startsWith("SELECT")
+                ? List.of(Map.of("source_uuid", SOURCE, "source_id", serverId, "gtid_mode", "ON",
+                        "owns_gtids", 1, "owns_transaction", ownsTransaction, "owns_purged", ownsPurged))
+                : List.of(event(4, 40, "Format_desc", ""), event(40, 72, "Previous_gtids", SOURCE + ":1-8"),
+                        event(72, 100, "Gtid", "SET @@SESSION.GTID_NEXT= '" + SOURCE + ":9'"),
+                        event(100, 124, "Query", "BEGIN"));
+    }
+
+    private static Map<Object, Object> event(int position, int end, String type, String info) {
+        return Map.of("Log_name", LOG, "Pos", position, "End_log_pos", end,
+                "Event_type", type, "Info", info, "Server_id", 19);
+    }
+
+    private static Object checkpoint(String gtids, int pos, int events) throws Exception {
+        return offset("recorded", Map.of("{\"server\":\"recorded\"}", JSON.writeValueAsString(
+                Map.of("file", LOG, "pos", pos, "server_id", 19, "gtids", gtids, "event", events, "row", 1))));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> coordinate(Object offset) throws Exception {
+        var positions = (Map<?, ?>) document(offset).get("offset");
+        return JSON.readValue((String) positions.values().iterator().next(), Map.class);
+    }
+
     private static Object adapt(Object offset, InMemoryStateMap state) {
         return MysqlResumeOffset.forReader("mysql", offset, state, () -> PARSER);
     }

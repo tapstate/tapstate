@@ -51,15 +51,8 @@ final class MysqlResumeOffset {
                 throw new IllegalArgumentException("the MySQL offset name disagrees with its partition");
             }
 
-            Object identity = state.get(SERVER_NAME);
-            if (identity == null) {
-                if (!allocateIdentity) return null;
-                // A new node must not borrow the other reader's state or logical identity. Publishing
-                // its own name before streamRead lets the connector and this offset agree on one name.
-                String proposed = UUID.randomUUID().toString();
-                Object incumbent = state.putIfAbsent(SERVER_NAME, proposed);
-                identity = incumbent == null ? proposed : incumbent;
-            }
+            Object identity = readerIdentity(state, allocateIdentity);
+            if (identity == null) return null;
             if (!(identity instanceof String reader) || reader.isBlank()) {
                 throw new TapstateException(ConnectorError.STATE_UNREADABLE,
                         Map.of("detail", "the MySQL reader identity is not a non-blank string"), null);
@@ -82,5 +75,13 @@ final class MysqlResumeOffset {
                     Map.of("connector", connectorId, "detail", "cannot bind MySQL offset to its reader: "
                             + String.valueOf(failure.getMessage())), failure);
         }
+    }
+    private static Object readerIdentity(KVMap<Object> state, boolean allocateIdentity) {
+        Object identity = state.get(SERVER_NAME);
+        if (identity != null || !allocateIdentity) return identity;
+        // A new node keeps its own logical identity and schema history.
+        String proposed = UUID.randomUUID().toString();
+        Object incumbent = state.putIfAbsent(SERVER_NAME, proposed);
+        return incumbent == null ? proposed : incumbent;
     }
 }

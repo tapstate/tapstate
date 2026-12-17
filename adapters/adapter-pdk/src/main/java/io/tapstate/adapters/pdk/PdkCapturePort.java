@@ -1556,9 +1556,7 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             Map<String, TapTable> tables = connector.underLoader(
                     () -> prepareStreamForRead(connector, config, delivery, interrupted, captured));
             if (!prepareStreamHost(config, tables, delivery, preflight) || delivery.closed) return;
-            Object replay = resumeAt != null && MysqlTransactionResume.TYPE.equals(resumeAt.getClass().getName())
-                    ? connector.underLoader(() -> MysqlTransactionResume.forReplay(connector.connectorId(), resumeAt,
-                            PdkJsonProvider.parser(), sql -> PdkMysqlRetention.read(connector, sql))) : resumeAt;
+            Object replay = verifiedReplay(connector, resumeAt);
             if (delivery.closed) return;
             if (preflight != null) preflight.complete(null);
             Throwable downstreamFailure = connector.underLoader(() -> {
@@ -1585,23 +1583,43 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                     observer.beforeRead(probe);
                 }
                 if (delivery.closed || !recovery.beginInvocation()) return null;
-                try { stream.streamRead(connector.context(), config.streams(), readerOffset, BATCH_SIZE, consumer); }
-                catch (Throwable failure) {
-                    // Stop the observation timer before operation reporting or PDK retry classification can block.
-                    recovery.finishInvocation();
-                    Throwable deliveryFailure = callbackFailure.get();
-                    if (deliveryFailure != null) return deliveryFailure;
+                return invokeStream(() -> {
+                    stream.streamRead(connector.context(), config.streams(), readerOffset, BATCH_SIZE, consumer);
+                    return null;
+                }, recovery, callbackFailure, failure -> {
                     recordStreamFailureFact(connector, delivery, captured, failure);
                     recordStreamReadFailure(connector, config, tables, delivery, interrupted, failure);
-                    throw failure;
-                } finally { recovery.finishInvocation(); }
-                // A connector can return normally after its delivery worker throws.
-                return callbackFailure.get();
+                });
             });
             if (downstreamFailure != null) throw downstreamFailure;
         } catch (Throwable failure) {
             reportStreamFailure(connector, listener, preflight, delivery, recovery, interrupted, captured.get(), failure);
         }
+    }
+
+    private static Object verifiedReplay(PdkConnector connector, Object resumeAt) throws Throwable {
+        if (resumeAt == null || !MysqlTransactionResume.TYPE.equals(resumeAt.getClass().getName())) return resumeAt;
+        return connector.underLoader(() -> MysqlTransactionResume.forReplay(connector.connectorId(), resumeAt,
+                PdkJsonProvider.parser(), sql -> PdkMysqlRetention.read(connector, sql)));
+    }
+
+    private static Throwable invokeStream(PdkConnector.Action<Void> read, StreamRecovery recovery,
+            AtomicReference<Throwable> callbackFailure, java.util.function.Consumer<Throwable> reportFailure)
+            throws Throwable {
+        try {
+            read.run();
+        } catch (Throwable failure) {
+            // Stop observation before reporting or PDK retry classification can block.
+            recovery.finishInvocation();
+            Throwable deliveryFailure = callbackFailure.get();
+            if (deliveryFailure != null) return deliveryFailure;
+            reportFailure.accept(failure);
+            throw failure;
+        } finally {
+            recovery.finishInvocation();
+        }
+        // A connector can return normally after its delivery worker throws.
+        return callbackFailure.get();
     }
 
     private record CdcProbeInput(String offset, String connection, String node,
