@@ -118,7 +118,11 @@ final class PreparedNativeStore implements AutoCloseable {
     }
 
     static PreparedNativeStore createOn(org.testcontainers.containers.MongoDBContainer mongo) {
-        return install("e2e-" + UUID.randomUUID(), "e2e", "e2e-password", null, mongo::getReplicaSetUrl);
+        return createOn(mongo::getReplicaSetUrl);
+    }
+
+    static PreparedNativeStore createOn(Function<String, String> replicaSetUri) {
+        return install("e2e-" + UUID.randomUUID(), "e2e", "e2e-password", null, replicaSetUri);
     }
 
     static PreparedNativeStore create(String username, String password) {
