@@ -135,3 +135,129 @@ if [ "${#missing[@]}" -gt 0 ]; then
     fail "Mongo startup diagnostics missing before cleanup: ${missing[*]}"
 fi
 printf 'PASS: Mongo startup failure retains bounded diagnostics before deleting the fixture\n'
+
+# Exercise transient Central transfer retry, non-transfer fail-fast, timeout fail-fast, and retry cap.
+run_maven_retry_case() {
+    local mode="$1"
+    local case_dir="$SCRATCH/maven-$mode"
+    local repo="$case_dir/m2"
+    local settings="$case_dir/settings.xml"
+    mkdir -p "$case_dir/bin" "$repo/org/example/keep/1.0" "$repo/org/graalvm/js/js-language/24.1.2"
+    printf '<settings/>\n' > "$settings"
+    printf 'keep-jar\n' > "$repo/org/example/keep/1.0/keep-1.0.jar"
+    cat > "$repo/org/graalvm/js/js-language/24.1.2/js-language-24.1.2.jar.lastUpdated" <<'MARKER'
+#NOTE: test fixture
+https\://nexus.tapdata.net/repository/maven-releases/.lastUpdated=1700000000000
+https\://nexus.tapdata.net/repository/maven-releases/.error=
+https\://nexus.tapdata.net/repository/maven-central/.error=Could not transfer artifact org.graalvm.js\:js-language\:jar\:24.1.2 from/to central (https\://nexus.tapdata.net/repository/maven-central/)\: Premature end of Content-Length delimited message body
+@default-central-https\://nexus.tapdata.net/repository/maven-central/.lastUpdated=1700000000001
+MARKER
+    cat > "$repo/org/graalvm/js/js-language/24.1.2/js-language-24.1.2.pom.lastUpdated" <<'MARKER'
+#NOTE: central-only fixture
+https\://nexus.tapdata.net/repository/maven-central/.error=Could not transfer artifact org.graalvm.js\:js-language\:pom\:24.1.2 from/to central (https\://nexus.tapdata.net/repository/maven-central/)\: Premature end of Content-Length delimited message body
+@default-central-https\://nexus.tapdata.net/repository/maven-central/.lastUpdated=1700000000001
+MARKER
+
+    cat > "$case_dir/bin/timeout" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = --verbose ] && [ "$2" = --kill-after=10s ] || { echo "unexpected timeout flags: $*" >&2; exit 98; }
+[[ "$3" =~ ^[0-9]+s$ ]] || { echo "unexpected timeout budget: $3" >&2; exit 98; }
+shift 3
+if [ "$IMAGE_SMOKE_MAVEN_MODE" = timeout-no-retry ]; then
+    printf 'timeout-124\n' >> "$IMAGE_SMOKE_MAVEN_DIR/events"
+    printf '[ERROR] Could not transfer artifact org.graalvm.js:js-language:jar:24.1.2 from/to central (https://nexus.tapdata.net/repository/maven-central/): Premature end of Content-Length delimited message body\n'
+    printf "timeout: sending signal TERM to command 'mvn'\n" >&2
+    exit 124
+fi
+exec "$@"
+STUB
+
+    cat > "$case_dir/bin/mvn" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+count=0
+if [ -f "$IMAGE_SMOKE_MAVEN_DIR/attempts" ]; then
+    count="$(cat "$IMAGE_SMOKE_MAVEN_DIR/attempts")"
+fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$IMAGE_SMOKE_MAVEN_DIR/attempts"
+printf 'mvn-attempt-%s\n' "$count" >> "$IMAGE_SMOKE_MAVEN_DIR/events"
+
+marker="$TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY/org/graalvm/js/js-language/24.1.2/js-language-24.1.2.jar.lastUpdated"
+central_only_marker="$TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY/org/graalvm/js/js-language/24.1.2/js-language-24.1.2.pom.lastUpdated"
+keep="$TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY/org/example/keep/1.0/keep-1.0.jar"
+
+if [ "$IMAGE_SMOKE_MAVEN_MODE" = transient-then-build-error ] && [ "$count" -eq 2 ]; then
+    test -f "$keep" || { echo "existing cached jar was deleted" >&2; exit 95; }
+    grep -Fq 'maven-releases' "$marker" || { echo "unrelated repository marker was lost" >&2; exit 96; }
+    if grep -Fq 'maven-central' "$marker"; then
+        echo "failed central marker was not cleared before retry" >&2
+        exit 97
+    fi
+    test ! -e "$central_only_marker" || { echo "central-only failed marker was not removed before retry" >&2; exit 98; }
+    printf '[ERROR] COMPILATION ERROR : cannot find symbol\n'
+    exit 42
+fi
+
+printf '[ERROR] Could not transfer artifact org.graalvm.js:js-language:jar:24.1.2 from/to central (https://nexus.tapdata.net/repository/maven-central/): Premature end of Content-Length delimited message body (expected: 26,174,568; received: 25,053,944)\n'
+exit 1
+STUB
+
+    cat > "$case_dir/bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'sleep-%s\n' "$1" >> "$IMAGE_SMOKE_MAVEN_DIR/events"
+STUB
+    chmod +x "$case_dir/bin/timeout" "$case_dir/bin/mvn" "$case_dir/bin/sleep"
+
+    local status=0
+    PATH="$case_dir/bin:$PATH" \
+        IMAGE_SMOKE_MAVEN_DIR="$case_dir" \
+        IMAGE_SMOKE_MAVEN_MODE="$mode" \
+        TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS="$settings" \
+        TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY="$repo" \
+        TAPSTATE_IMAGE_SMOKE_MAVEN_CACHE_HIT=false \
+        bash "$HERE/image-smoke.sh" --build tapstate:maven-retry-test > "$case_dir/output" 2>&1 || status=$?
+
+    local attempts=0
+    if [ -f "$case_dir/attempts" ]; then
+        attempts="$(cat "$case_dir/attempts")"
+    fi
+
+    case "$mode" in
+        transient-then-build-error)
+            if [ "$status" -ne 42 ] || [ "$attempts" -ne 2 ] || [ "$(grep -c '^sleep-5$' "$case_dir/events")" -ne 1 ]; then
+                cat "$case_dir/output" >&2
+                cat "$case_dir/events" >&2
+                printf 'FAIL: transient retry + non-transfer fail-fast failed (status=%s attempts=%s)\n' "$status" "$attempts" >&2
+                exit 1
+            fi
+            printf 'PASS: transient Central transfer error clears failed marker and retries once, then fails fast on build error\n'
+            ;;
+        timeout-no-retry)
+            if [ "$status" -ne 124 ] || [ "$(grep -c '^timeout-124$' "$case_dir/events")" -ne 1 ] || grep -q '^sleep-' "$case_dir/events"; then
+                cat "$case_dir/output" >&2
+                cat "$case_dir/events" >&2
+                printf 'FAIL: timeout exit 124 must not retry (status=%s)\n' "$status" >&2
+                exit 1
+            fi
+            printf 'PASS: Maven budget timeout (124) exits immediately without retry\n'
+            ;;
+        bounded-exhaustion)
+            if [ "$status" -ne 1 ] || [ "$attempts" -ne 3 ] \
+                || [ "$(grep -c '^sleep-5$' "$case_dir/events")" -ne 1 ] \
+                || [ "$(grep -c '^sleep-10$' "$case_dir/events")" -ne 1 ]; then
+                cat "$case_dir/output" >&2
+                cat "$case_dir/events" >&2
+                printf 'FAIL: persistent Central transfer errors must stop after 3 attempts (status=%s attempts=%s)\n' "$status" "$attempts" >&2
+                exit 1
+            fi
+            printf 'PASS: persistent Central transfer errors stop cleanly after 3 bounded attempts\n'
+            ;;
+    esac
+}
+
+run_maven_retry_case transient-then-build-error
+run_maven_retry_case timeout-no-retry
+run_maven_retry_case bounded-exhaustion

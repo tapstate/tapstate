@@ -105,29 +105,85 @@ trap 'cleanup' EXIT
 health_of() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null || echo gone; }
 is_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || echo false)" = "true" ]; }
 
+clear_failed_central_markers() {
+  local repository="$1" log_file="$2"
+  python3 - "$repository" "$log_file" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+repository, log_path = map(Path, sys.argv[1:])
+urls = {
+    url.replace(":", r"\:")
+    for url in re.findall(r"from/to central \(([^)]+)\)", log_path.read_text(errors="replace"))
+}
+if not urls or not repository.is_dir():
+    sys.exit(0)
+for marker in repository.rglob("*.lastUpdated"):
+    lines = marker.read_text(errors="replace").splitlines(keepends=True)
+    if any(
+        any(url in line for url in urls)
+        and ".error=" in line
+        and not line.rstrip().endswith(".error=")
+        for line in lines
+    ):
+        kept = [line for line in lines if not any(url in line for url in urls)]
+        if any(line.strip() and not line.lstrip().startswith("#") for line in kept):
+            marker.write_text("".join(kept))
+        else:
+            marker.unlink()
+PY
+}
+
 run_image_maven() {
-  local remaining
+  local remaining attempt=1 max_attempts=3 status=0 delay=0 log_file="$WORK/image-smoke-maven.log"
   if [[ -z ${TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS:-} ]]; then
     "$@" -q
     return
   fi
 
-  remaining=$(( maven_deadline - SECONDS ))
-  if (( remaining <= 0 )); then
-    red "Image smoke Maven build exceeded its ${maven_budget_minutes}-minute budget" >&2
-    return 124
-  fi
-  # Give active transfers time to finish while bounding stalled requests and server backoff.
-  local started=$SECONDS
-  bold "Running Maven ${!#} (${remaining}s left in the Maven budget)"
-  timeout --verbose --kill-after=10s "${remaining}s" "$@" -B -ntp \
-    --settings "$TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS" \
-    -Dmaven.repo.local="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:?Maven dependency cache path is required}" \
-    -Daether.transport.http.connectTimeout=10000 \
-    -Daether.transport.http.requestTimeout=60000 \
-    -Daether.transport.http.retryHandler.count.central=2 \
-    -Daether.transport.http.retryHandler.intervalMax.central=30000 || return
-  bold "Maven ${!#} completed in $(( SECONDS - started ))s"
+  while true; do
+    remaining=$(( maven_deadline - SECONDS ))
+    if (( remaining <= 0 )); then
+      red "Image smoke Maven build exceeded its ${maven_budget_minutes}-minute budget" >&2
+      return 124
+    fi
+    # Give active transfers time to finish while bounding stalled requests and server backoff.
+    local started=$SECONDS
+    bold "Running Maven ${!#} (attempt ${attempt}/${max_attempts}, ${remaining}s left in the Maven budget)"
+    set +e
+    timeout --verbose --kill-after=10s "${remaining}s" "$@" -B -ntp \
+      --settings "$TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS" \
+      -Dmaven.repo.local="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:?Maven dependency cache path is required}" \
+      -Daether.transport.http.connectTimeout=10000 \
+      -Daether.transport.http.requestTimeout=60000 \
+      -Daether.transport.http.retryHandler.count.central=2 \
+      -Daether.transport.http.retryHandler.intervalMax.central=30000 \
+      2>&1 | tee "$log_file"
+    status=${PIPESTATUS[0]}
+    set -e
+    if (( status == 0 )); then
+      bold "Maven ${!#} completed in $(( SECONDS - started ))s"
+      return 0
+    fi
+    if (( status == 124 || attempt >= max_attempts )) || {
+      (( status == 137 )) && grep -Eq '^g?timeout: sending signal KILL to command ' "$log_file"
+    }; then
+      return "$status"
+    fi
+    if ! grep -Eq 'from/to central \([^)]*\).*(Premature end of Content-Length|Connection reset|Read timed out|Connect timed out|Remote host terminated|Unexpected end of file|Connection closed|([Ss]tatus code|HTTP Status):[[:space:]]*(429|502|503|504)([^[:digit:]]|$))' "$log_file"; then
+      return "$status"
+    fi
+    delay=$(( attempt * 5 ))
+    remaining=$(( maven_deadline - SECONDS ))
+    if (( remaining <= delay )); then
+      return "$status"
+    fi
+    clear_failed_central_markers "$TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY" "$log_file"
+    bold "Transient Central transfer failure on Maven ${!#}; retrying in ${delay}s (attempt $((attempt + 1))/${max_attempts})"
+    sleep "$delay"
+    attempt=$(( attempt + 1 ))
+  done
 }
 
 if [[ $DO_BUILD -eq 1 ]]; then
