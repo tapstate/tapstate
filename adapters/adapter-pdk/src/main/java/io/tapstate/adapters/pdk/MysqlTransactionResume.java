@@ -75,13 +75,14 @@ final class MysqlTransactionResume {
         var server = rows.getFirst();
         if (PdkMysqlRetention.number(server.get("owns_gtids")) != 1
                 || PdkMysqlRetention.number(server.get("owns_transaction")) != 1) throw unproven();
+        // A replica can reuse a file coordinate while its events retain the original server ID.
+        // Verify the connected source before either replay path trusts that coordinate.
+        if (recordedServerId != PdkMysqlRetention.number(server.get("source_id"))
+                || !transaction.source().equalsIgnoreCase((String) server.get("source_uuid"))) throw unproven();
         if (transaction.sequence() > last && last != 0 && transaction.precedingCovered()
                 && "ON".equals(server.get("gtid_mode"))
                 && PdkMysqlRetention.number(server.get("owns_purged")) == 1) return true;
 
-        // Local file coordinates alone do not establish continuity across a server replacement.
-        if (recordedServerId != PdkMysqlRetention.number(server.get("source_id"))
-                || !transaction.source().equalsIgnoreCase((String) server.get("source_uuid"))) throw unproven();
         // Readers started by file may know the preceding GTID without its entire older prefix.
         if (transaction.sequence() != last
                 && (transaction.sequence() < last || last == 0 || transaction.precedingInSource() != last)) {

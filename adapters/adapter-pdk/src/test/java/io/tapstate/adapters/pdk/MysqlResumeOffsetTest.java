@@ -217,6 +217,16 @@ class MysqlResumeOffsetTest {
     }
 
     @Test
+    void aReplicaWithTheSameBinlogCoordinatesCannotAuthorizeAutoPositioning() throws Exception {
+        Object saved = checkpoint(SOURCE + ":1-8", 100, 2);
+        String original = JSON.writeValueAsString(saved);
+        assertThatThrownBy(() -> MysqlTransactionResume.forReplay("mysql", saved, PARSER, verifiedHistory(20, 1)))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ConnectorError.POSITION_UNREADABLE));
+        assertThat(JSON.writeValueAsString(saved)).isEqualTo(original);
+    }
+
+    @Test
     void aCheckpointWithoutAnEntirePrefixCanStillReplayByFileOnItsOriginalServer() throws Exception {
         Object saved = checkpoint(SOURCE + ":8", 100, 2);
         assertThat(coordinate(MysqlTransactionResume.forReplay("mysql", saved, PARSER, verifiedHistory(19, 0))))

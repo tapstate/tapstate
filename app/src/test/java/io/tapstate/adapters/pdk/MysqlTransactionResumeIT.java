@@ -44,7 +44,7 @@ class MysqlTransactionResumeIT {
     @Test
     @Timeout(150)
     void theFirstNewGtidIsDeliveredAfterReopeningFromARowCheckpoint() throws Exception {
-        withMysql(MysqlTransactionResumeIT::verifyReopening);
+        withMysql((port, config, loader, sql, ownedServer) -> verifyReopening(port, config, loader, sql));
     }
 
     @Test
@@ -55,7 +55,8 @@ class MysqlTransactionResumeIT {
 
     @FunctionalInterface
     private interface Scenario {
-        void run(PdkCapturePort port, CaptureConfig config, ClassLoader loader, Statement sql) throws Exception;
+        void run(PdkCapturePort port, CaptureConfig config, ClassLoader loader, Statement sql, boolean ownedServer)
+                throws Exception;
     }
 
     private static void withMysql(Scenario scenario) throws Exception {
@@ -63,7 +64,7 @@ class MysqlTransactionResumeIT {
         assumeTrue(jar != null && !jar.isBlank(), "requires a real MySQL connector");
         String mysqlPort = System.getProperty("tapstate.pdk.it.mysql-port");
         if (mysqlPort != null) {
-            verify(Path.of(jar), "127.0.0.1", Integer.parseInt(mysqlPort), "", scenario);
+            verify(Path.of(jar), "127.0.0.1", Integer.parseInt(mysqlPort), "", false, scenario);
             return;
         }
         DockerGate.require();
@@ -78,11 +79,12 @@ class MysqlTransactionResumeIT {
                 .withStartupTimeout(Duration.ofSeconds(75))) {
             ContainerLabels.configure(mysql);
             mysql.start();
-            verify(Path.of(jar), mysql.getHost(), mysql.getMappedPort(3306), password, scenario);
+            verify(Path.of(jar), mysql.getHost(), mysql.getMappedPort(3306), password, true, scenario);
         }
     }
 
-    private static void verify(Path jar, String host, int mysqlPort, String password, Scenario scenario) throws Exception {
+    private static void verify(Path jar, String host, int mysqlPort, String password,
+            boolean ownedServer, Scenario scenario) throws Exception {
         var classpath = List.of(jar);
         var artifact = new ConnectorIntrospector().introspect(classpath);
         var ref = new ConnectorRef(classpath, artifact.className(), artifact.pdkApiVersion(), null, artifact.spec());
@@ -107,7 +109,7 @@ class MysqlTransactionResumeIT {
                     sql.execute("USE " + database);
                     sql.execute("CREATE TABLE orders (id INT PRIMARY KEY, region VARCHAR(20))");
                     sql.execute("INSERT INTO orders VALUES (1, 'before'), (2, 'control')");
-                    scenario.run(port, config, loader.load(artifact.className()).getClassLoader(), sql);
+                    scenario.run(port, config, loader.load(artifact.className()).getClassLoader(), sql, ownedServer);
                 } finally {
                     sql.execute("DROP DATABASE " + database);
                 }
@@ -166,7 +168,7 @@ class MysqlTransactionResumeIT {
     }
 
     private static void verifyPartialTransaction(PdkCapturePort port, CaptureConfig config, ClassLoader loader,
-            Statement sql) throws Exception {
+            Statement sql, boolean ownedServer) throws Exception {
         String before = query(sql, "SELECT @@global.gtid_executed");
         var original = new Tail();
         Delivery prefix;
@@ -201,13 +203,19 @@ class MysqlTransactionResumeIT {
         foreign.coordinates().put("server_id", saved.coordinates().path("server_id").asLong() + 1);
         assertRefused(port, config, foreign.token());
 
+        if (ownedServer) {
+            purgeCheckpointLog(sql, saved);
+            assertRefused(port, config, prefix.position());
+        }
+        assertThat(offset(prefix.position(), loader).coordinates()).isEqualTo(saved.coordinates());
+    }
+
+    private static void purgeCheckpointLog(Statement sql, Offset saved) throws SQLException {
         sql.execute("FLUSH BINARY LOGS");
         var currentLog = query(sql, "SHOW MASTER STATUS");
         assertThat(currentLog).isNotEqualTo(saved.coordinates().path("file").asText());
         assertThat(currentLog).matches("[a-zA-Z0-9_.-]+[.][0-9]+");
         sql.execute("PURGE BINARY LOGS TO '" + currentLog + "'");
-        assertRefused(port, config, prefix.position());
-        assertThat(offset(prefix.position(), loader).coordinates()).isEqualTo(saved.coordinates());
     }
 
     private static void assertRefused(PdkCapturePort port, CaptureConfig config, SourcePosition position)
