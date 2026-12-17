@@ -1,9 +1,6 @@
 name: Shared delivery verification
 
 on:
-  pull_request:
-    branches: [main]
-    types: [opened, reopened, synchronize, edited, ready_for_review]
   workflow_dispatch:
     inputs:
       pr-number:
@@ -22,15 +19,12 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: shared-delivery-verification-${{ github.event.pull_request.number || inputs.pr-number }}
+  group: shared-delivery-verification-${{ inputs.pr-number }}
   cancel-in-progress: false
 
 jobs:
   plan:
-    if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.ref_name != 'main') ||
-      (github.event.pull_request.state == 'open' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.ref_type == 'branch' && github.ref_name != 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -51,9 +45,9 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr-number }}
-          EVENT_HEAD: ${{ github.event.pull_request.head.sha || inputs.head-sha }}
-          DISPATCH_BRANCH: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || '' }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+          EVENT_HEAD: ${{ inputs.head-sha }}
+          DISPATCH_BRANCH: ${{ github.ref_name }}
         run: python3 -B trusted-tools/.github/scripts/shared-delivery-verification.py plan "$RUNNER_TEMP/plan.json"
       - uses: actions/upload-artifact@v4
         if: steps.plan.outputs.enabled == 'true'
@@ -62,6 +56,14 @@ jobs:
           path: ${{ runner.temp }}/plan.json
           overwrite: true
           if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && !cancelled() }}
+        with:
+          name: shared-delivery-selection-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/selection.json
+          if-no-files-found: ignore
           retention-days: 7
 
   maven-inputs:
@@ -175,6 +177,11 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: .github/scripts
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.head }}
+          path: candidate-source
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: shared-delivery-plan
@@ -189,7 +196,7 @@ jobs:
         run: |
           status=0
           python3 -B .github/scripts/shared-delivery-verification.py report \
-            "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/shared-delivery-evidence" \
+            "$RUNNER_TEMP/plan.json" "$GITHUB_WORKSPACE/candidate-source" "$RUNNER_TEMP/shared-delivery-evidence" \
             "$RUNNER_TEMP/shared-delivery-report" || status=$?
           if [[ -f "$RUNNER_TEMP/shared-delivery-report/review.md" ]]; then
             cat "$RUNNER_TEMP/shared-delivery-report/review.md" >> "$GITHUB_STEP_SUMMARY"
