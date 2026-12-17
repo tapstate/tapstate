@@ -183,13 +183,21 @@ public final class PipelineCatalogService {
         else if (stoppedBeforeFirstRun) state = stateFacts.completedStopClear()
                 ? PipelineCatalogItem.DisplayState.STOPPED : PipelineCatalogItem.DisplayState.NEW;
 
+        var stop = stopState(intent.desired(), stateFacts, state, recoveryAtRest);
+        boolean clearing = stop == PipelineCatalogItem.StopState.CLEARING;
+        // The retained stop can still be observable before the clear reserves its replacement.
+        boolean retainedStopObservation = clearing && observed == PipelineState.STOPPED;
+        var display = clearing && state == PipelineCatalogItem.DisplayState.STOPPED
+                ? PipelineCatalogItem.DisplayState.STOPPING : state;
+
         return new PipelineCatalogItem.Status(
                 runtimeState(engineState, observation, stateFacts, checkpoint, effective, state),
                 recoveryAtRest ? PipelineCatalogItem.UiState.RECOVERY_REQUIRED
-                        : PipelineCatalogItem.UiState.of(state, hasArtifact),
-                target, observed, commandFailure != null ? commandFailure : observation == null ? null : observation.failure(),
-                observation == null ? null : observation.observedAt(),
-                intent.failure(), stopState(intent.desired(), stateFacts, state, recoveryAtRest), startRefusal,
+                        : PipelineCatalogItem.UiState.of(display, hasArtifact),
+                target, retainedStopObservation ? null : observed,
+                commandFailure != null ? commandFailure : observation == null ? null : observation.failure(),
+                observation == null || retainedStopObservation ? null : observation.observedAt(),
+                intent.failure(), stop, startRefusal,
                 observation == null ? null : observation.lastIncrementalEvent());
     }
 
