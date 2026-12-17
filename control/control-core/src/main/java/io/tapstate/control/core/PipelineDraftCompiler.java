@@ -162,10 +162,7 @@ public final class PipelineDraftCompiler {
                 if (selected != null) throw new IllegalArgumentException(DUPLICATE_WIZARD_ID_PREFIX + relationId);
                 selected = input;
             }
-            if (input.source() != null && !input.source().isBlank()) {
-                sources.put(input.id(), InputBinding.ofSingle(input.source(), input.table()));
-                if (input.table() != null && !input.table().isBlank()) tables.add(input.source() + "." + input.table());
-            }
+            recordWizardInputSource(input, sources, tables);
             collectUnionBindings(input.transforms(), unionSources);
         }
         if (selected == null) throw new IllegalArgumentException("unknown wizard relation: " + relationId);
@@ -173,13 +170,9 @@ public final class PipelineDraftCompiler {
         requiredText(selected.table(), "relation table");
         var configs = new LinkedHashMap<>(wizard.sourceNodeConfigs());
         configs.keySet().retainAll(sources.keySet());
-        var resolved = resolveSourceBindings(new BindingRequest(sources, unionSources, configs, Map.of(),
-                wizardReservedBindings(draft, wizard), sourceStartFromBindings(draft), existing), true);
-        StoredBindingFailure relationFailure = resolved.failures().get(relationId);
-        if (relationFailure != null) {
-            throw new StoredBindingConflictException(relationFailure.message());
-        }
-        var binding = resolved.bindings().get(relationId);
+        var binding = resolveSourceBindings(new BindingRequest(sources, unionSources, configs, Map.of(),
+                wizardReservedBindings(draft, wizard), sourceStartFromBindings(draft), existing), true)
+                .bindingFor(relationId);
         var steps = new ArrayList<Step>();
         var branchSourceIds = new LinkedHashSet<String>();
         checkModelDepth(selected.transforms().size());
@@ -190,6 +183,16 @@ public final class PipelineDraftCompiler {
         var pipeline = new PipelineResource(draft.pipelineId(), metadata(draft),
                 sourceRefs(Map.of(relationId, binding), branchSourceIds), steps, null, null, null, Map.of());
         return new ModelBranch(pipeline, List.of(FromRef.literal(terminal)), null, true);
+    }
+
+    private static void recordWizardInputSource(WizardInput input, Map<String, InputBinding> sources,
+            Set<String> tables) {
+        if (input.source() != null && !input.source().isBlank()) {
+            sources.put(input.id(), InputBinding.ofSingle(input.source(), input.table()));
+            if (input.table() != null && !input.table().isBlank()) {
+                tables.add(input.source() + "." + input.table());
+            }
+        }
     }
 
     /** Include union-only sources even while another Wizard input is incomplete. */
@@ -866,7 +869,15 @@ public final class PipelineDraftCompiler {
     private record StoredBindingFailure(String nodeId, String sourceId, Set<String> candidateBindings,
             String message) {}
 
-    private record ResolvedBindings(Map<String, SourceRef> bindings, Map<String, StoredBindingFailure> failures) {}
+    private record ResolvedBindings(Map<String, SourceRef> bindings, Map<String, StoredBindingFailure> failures) {
+        SourceRef bindingFor(String nodeId) {
+            StoredBindingFailure failure = failures.get(nodeId);
+            if (failure != null) {
+                throw new StoredBindingConflictException(failure.message());
+            }
+            return bindings.get(nodeId);
+        }
+    }
 
     private static final class StoredBindingIssues {
         private final boolean defer;
@@ -964,15 +975,12 @@ public final class PipelineDraftCompiler {
         }
         Map<String, String> preserved = new LinkedHashMap<>();
         for (String node : orderedNodeIds) {
-            if (request.existingAliases().containsKey(node)) {
-                continue;
-            }
             var input = request.nodes().get(node);
             var config = request.configs().getOrDefault(node, Map.of());
-            if (!requiresSourceAlias(input.source(), uses, request.otherSources(), config)) {
-                continue;
+            if (!request.existingAliases().containsKey(node)
+                    && requiresSourceAlias(input.source(), uses, request.otherSources(), config)) {
+                preserveOneStoredAlias(node, input, request, occupied, preserved, issues);
             }
-            preserveOneStoredAlias(node, input, request, occupied, preserved, issues);
         }
         return preserved;
     }
