@@ -4,6 +4,9 @@ import io.tapdata.entity.utils.JsonParser;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.TapstateException;
 import java.nio.charset.StandardCharsets;
+import java.sql.SQLException;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
@@ -21,27 +24,30 @@ final class MysqlTransactionResume {
     private static final Pattern GTID = Pattern.compile("SET @@SESSION.GTID_NEXT= '(" + UUID + "):([1-9]\\d*)'");
     private static final String GTIDS = "gtids";
     private static final int PAGE_SIZE = 256;
+    private static final int BINLOG_COMMAND_FAILED = 1220;
 
     private MysqlTransactionResume() {}
 
     static Object forReplay(String connectorId, Object offset, JsonParser json, PdkMysqlRetention.Query query)
             throws InterruptedException {
         if (offset == null || !TYPE.equals(offset.getClass().getName())) return offset;
+        Evidence verification = sql -> readEvidence(connectorId, query, sql);
         try {
             Map<String, Object> document = json.fromJsonObject(json.toJson(offset));
             if (!(document.get("offset") instanceof Map<?, ?> offsets) || offsets.size() != 1) throw unproven();
             var partition = offsets.entrySet().iterator().next();
-            var coordinate = (Map<?, ?>) JsonReader.parseUnique((String) partition.getValue());
+            if (!(partition.getValue() instanceof String payload)
+                    || !(JsonReader.parseUnique(payload) instanceof Map<?, ?> coordinate)) throw unproven();
             if (skip(coordinate, "event") == 0 && skip(coordinate, "row") == 0) return offset;
             // File-only checkpoints already address one event and do not request GTID auto-positioning.
             if (coordinate.get(GTIDS) == null || "".equals(coordinate.get(GTIDS))) return offset;
             String saved = (String) coordinate.get(GTIDS);
-            var point = new PdkMysqlRetention.Point((String) coordinate.get("file"),
-                    PdkMysqlRetention.number(coordinate.get("pos")), true);
+            if (!(coordinate.get("file") instanceof String file)) throw unproven();
+            var point = new PdkMysqlRetention.Point(file, PdkMysqlRetention.number(coordinate.get("pos")), true);
             long recordedServerId = PdkMysqlRetention.number(coordinate.get("server_id"));
             var recorded = intervals(saved);
-            var transaction = transactionAt(query, point, recordedServerId, recorded);
-            if (canUseGtid(query, saved, transaction, recorded, recordedServerId)) return offset;
+            var transaction = transactionAt(verification, point, recordedServerId, recorded);
+            if (canUseGtid(verification, saved, transaction, recorded, recordedServerId)) return offset;
 
             // Request the verified GTID event by file so the server sends it independently of the
             // saved set. BEGIN still resets the event count at the original transaction boundary.
@@ -51,19 +57,50 @@ final class MysqlTransactionResume {
             replay.put("pos", transaction.position());
             document.put("offset", Map.of(partition.getKey(), json.toJson(replay)));
             return json.fromJson(json.toJson(document), offset.getClass());
-        } catch (InterruptedException cancelled) {
-            throw cancelled;
-        } catch (Error fatal) {
-            throw fatal;
-        } catch (Throwable unavailable) {
-            throw new TapstateException(ConnectorError.POSITION_UNREADABLE,
-                    Map.of("connector", connectorId, "detail",
-                            "cannot verify the original MySQL binlog transaction for the saved row checkpoint"), null);
+        } catch (IllegalArgumentException | ClassCastException | ArithmeticException invalid) {
+            // Parser failures can include the serialized checkpoint or a binlog event.
+            throw unreadable(connectorId);
         }
     }
 
-    private static boolean canUseGtid(PdkMysqlRetention.Query query, String saved, Transaction transaction,
-            Map<String, List<Interval>> recorded, long recordedServerId) throws Throwable {
+    private static List<Map<Object, Object>> readEvidence(String connectorId, PdkMysqlRetention.Query query,
+            String sql) throws InterruptedException {
+        try {
+            return query.read(sql);
+        } catch (InterruptedException | java.util.concurrent.CancellationException cancelled) {
+            throw cancelled;
+        } catch (Error fatal) {
+            throw fatal;
+        } catch (Throwable failure) {
+            if (sql.startsWith("SHOW BINLOG EVENTS") && cannotReadBinlog(failure)) {
+                throw unreadable(connectorId);
+            }
+            throw new TapstateException(ConnectorError.CAPTURE_FAILED,
+                    Map.of("connector", connectorId, "detail", "the MySQL binlog verification query failed"), failure);
+        }
+    }
+
+    private static boolean cannotReadBinlog(Throwable failure) {
+        var seen = Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>());
+        for (Throwable cause = failure; cause != null && seen.add(cause); cause = cause.getCause()) {
+            if (cause instanceof SQLException sql && sql.getErrorCode() == BINLOG_COMMAND_FAILED) return true;
+        }
+        return false;
+    }
+
+    private static TapstateException unreadable(String connectorId) {
+        return new TapstateException(ConnectorError.POSITION_UNREADABLE,
+                Map.of("connector", connectorId, "detail",
+                        "cannot verify the original MySQL binlog transaction for the saved row checkpoint"), null);
+    }
+
+    @FunctionalInterface
+    private interface Evidence {
+        List<Map<Object, Object>> read(String sql) throws InterruptedException;
+    }
+
+    private static boolean canUseGtid(Evidence query, String saved, Transaction transaction,
+            Map<String, List<Interval>> recorded, long recordedServerId) throws InterruptedException {
         long last = lastGtid(recorded.getOrDefault(transaction.source(), List.of()));
         String transactionGtid = transaction.source() + ":" + transaction.sequence();
         var rows = query.read("SELECT @@GLOBAL.server_uuid AS source_uuid, @@GLOBAL.server_id AS source_id,"
@@ -83,23 +120,28 @@ final class MysqlTransactionResume {
                 && "ON".equals(server.get("gtid_mode"))
                 && PdkMysqlRetention.number(server.get("owns_purged")) == 1) return true;
 
-        // Readers started by file may know the preceding GTID without its entire older prefix.
-        if (transaction.sequence() != last
-                && (transaction.sequence() < last || last == 0 || transaction.precedingInSource() != last)) {
-            throw unproven();
-        }
+        // Extra GTIDs cannot authorize auto-positioning or invalidate a verified file start.
+        // A file-started reader may only know the immediate predecessor, or have no local predecessor.
+        if (!contains(recorded, transaction.source(), transaction.sequence(), transaction.sequence())
+                && !predecessorKnown(transaction, recorded)) throw unproven();
         return false;
+    }
+
+    private static boolean predecessorKnown(Transaction transaction, Map<String, List<Interval>> recorded) {
+        long preceding = transaction.precedingInSource();
+        return preceding == 0 ? transaction.precedingCovered()
+                : contains(recorded, transaction.source(), preceding, preceding);
     }
 
     private record Transaction(String source, long sequence, long position,
             long precedingInSource, boolean precedingCovered) {}
 
-    private static Transaction transactionAt(PdkMysqlRetention.Query query, PdkMysqlRetention.Point point,
-            long serverId, Map<String, List<Interval>> recorded) throws Throwable {
+    private static Transaction transactionAt(Evidence query, PdkMysqlRetention.Point point,
+            long serverId, Map<String, List<Interval>> recorded) throws InterruptedException {
         long from = 4;
         var history = new TransactionHistory(recorded, serverId);
         while (from <= point.position()) {
-            var page = point.events(query, from, PAGE_SIZE);
+            var page = query.read(point.eventsSql(from, PAGE_SIZE));
             if (page.isEmpty()) throw unproven();
             for (var event : page) {
                 long end = nextPosition(point, from, event);

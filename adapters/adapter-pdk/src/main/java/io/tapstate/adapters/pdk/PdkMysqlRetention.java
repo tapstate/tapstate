@@ -71,7 +71,11 @@ public final class PdkMysqlRetention {
         }
 
         List<Map<Object, Object>> events(Query query, long from, int limit) throws Throwable {
-            return query.read("SHOW BINLOG EVENTS IN '" + file + "' FROM " + from + " LIMIT " + limit);
+            return query.read(eventsSql(from, limit));
+        }
+
+        String eventsSql(long from, int limit) {
+            return "SHOW BINLOG EVENTS IN '" + file + "' FROM " + from + " LIMIT " + limit;
         }
     }
 

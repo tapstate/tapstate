@@ -7,12 +7,25 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.entity.utils.JsonParser;
 import io.tapdata.entity.utils.cache.KVMap;
+import io.tapstate.core.common.RetryPolicy;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.capture.CaptureConfig;
+import io.tapstate.spi.capture.CaptureStart;
+import io.tapstate.spi.capture.SourcePosition;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
+import java.sql.SQLException;
+import java.sql.SQLRecoverableException;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -24,6 +37,7 @@ class MysqlResumeOffsetTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static ConnectorClassLoader loader;
     private static Class<?> offsetType;
+    private static Path offsetJar;
     private static final JsonParser PARSER = (JsonParser) Proxy.newProxyInstance(
             JsonParser.class.getClassLoader(), new Class<?>[] {JsonParser.class}, (proxy, method, args) -> {
                 return switch (method.getName()) {
@@ -40,14 +54,14 @@ class MysqlResumeOffsetTest {
 
     @BeforeAll
     static void isolatedOffsetClass(@TempDir Path dir) throws Exception {
-        Path jar = SyntheticJar.compileToJar(dir, TYPE, """
+        offsetJar = SyntheticJar.compileToJar(dir, TYPE, """
                 package io.tapdata.connector.mysql.entity;
-                public class MysqlStreamOffset {
+                public class MysqlStreamOffset implements java.io.Serializable {
                     public String name;
                     public java.util.Map<String, String> offset;
                 }
                 """);
-        loader = ConnectorClassLoader.open(List.of(jar));
+        loader = ConnectorClassLoader.open(List.of(offsetJar));
         offsetType = loader.load(TYPE);
     }
 
@@ -234,6 +248,89 @@ class MysqlResumeOffsetTest {
     }
 
     @Test
+    void laterGtidsDoNotBlockFileReplayWhenTheTransactionOrItsPredecessorIsKnown() throws Exception {
+        for (String recorded : List.of(SOURCE + ":1-10", SOURCE + ":8:10")) {
+            Object saved = checkpoint(recorded, 100, 2);
+            assertThat(coordinate(MysqlTransactionResume.forReplay("mysql", saved, PARSER, verifiedHistory(19, 1))))
+                    .containsEntry("pos", 72).doesNotContainKey("gtids");
+        }
+    }
+
+    @Test
+    void aFirstLocalTransactionCanReplayWhenTheOtherSourcePrefixIsCovered() throws Exception {
+        String other = "abcdef01-0123-0123-0123-0123456789ab:1-42";
+        Object saved = checkpoint(other, 100, 2);
+        assertThat(coordinate(MysqlTransactionResume.forReplay("mysql", saved, PARSER,
+                verifiedHistory(19, 1, 1, other)))).containsEntry("pos", 72).doesNotContainKey("gtids");
+    }
+
+    @Test
+    void aLaterGtidAloneCannotProveTheSavedTransaction() throws Exception {
+        Object saved = checkpoint(SOURCE + ":10", 100, 2);
+        assertThatThrownBy(() -> MysqlTransactionResume.forReplay("mysql", saved, PARSER, verifiedHistory(19, 1)))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ConnectorError.POSITION_UNREADABLE));
+    }
+
+    @Test
+    void queryFailurePreservesItsOriginalCauseAndCanRetryFromTheSameCheckpoint() throws Exception {
+        Object saved = checkpoint(SOURCE + ":1-9", 100, 2);
+        String original = JSON.writeValueAsString(saved);
+        var disconnected = new SQLRecoverableException("network lost", "08006");
+        assertThatThrownBy(() -> MysqlTransactionResume.forReplay("mysql", saved, PARSER, sql -> {
+            throw disconnected;
+        })).isInstanceOfSatisfying(TapstateException.class, failure -> {
+            assertThat(failure.code()).isEqualTo(ConnectorError.CAPTURE_FAILED);
+            assertThat(failure.getCause()).isSameAs(disconnected);
+        });
+        assertThat(JSON.writeValueAsString(saved)).isEqualTo(original);
+        assertThat(coordinate(MysqlTransactionResume.forReplay("mysql", saved, PARSER, verifiedHistory(19, 1))))
+                .containsEntry("pos", 72).doesNotContainKey("gtids");
+    }
+
+    @Test
+    void firstResumeRetriesAQueryDisconnectBeforeStartingTheReader(@TempDir Path dir) throws Exception {
+        String channel = "resume-query-" + java.util.UUID.randomUUID();
+        AtomicInteger historyReads = new AtomicInteger();
+        PdkMysqlRetention.Query evidence = verifiedHistory(19, 1);
+        Function<String, List<Map<Object, Object>>> query = sql -> {
+            if (sql.startsWith("SHOW") && historyReads.incrementAndGet() == 1) {
+                throw new UncheckedIOException(new IOException("source disconnected during verification"));
+            }
+            try {
+                return evidence.read(sql);
+            } catch (Throwable unexpected) {
+                throw new AssertionError(unexpected);
+            }
+        };
+        var jar = Synthetic.resumeVerificationSource(dir, channel);
+        var ref = new ConnectorRef(List.of(jar, offsetJar), "synthetic.ResumeVerificationSource", "2.0.8", null);
+        Object saved = checkpoint(SOURCE + ":1-9", 100, 2);
+        var position = new SourcePosition(ConnectorOffsetCodec.toToken("mysql", saved));
+        var delivered = new CountDownLatch(1);
+        System.getProperties().put(channel, query);
+        try (var port = new PdkCapturePort(id -> ref, new HeapKeyedState(), Duration.ofMillis(500))
+                .withReadRetries(operation -> new RetryPolicy(true, Duration.ofMillis(750), Duration.ofSeconds(3)));
+             var prepared = port.withStreamPreparation(actual -> {});
+             var subscription = prepared.cdc(new CaptureConfig("mysql", Map.of(), List.of("t1")),
+                     CaptureStart.resume(position), (events, next) -> delivered.countDown())) {
+            assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(historyReads).hasValue(2);
+        } finally {
+            System.getProperties().remove(channel);
+        }
+    }
+
+    @Test
+    void aMysqlBinlogReadErrorStillRefusesThePosition() throws Exception {
+        Object saved = checkpoint(SOURCE + ":1-9", 100, 2);
+        assertThatThrownBy(() -> MysqlTransactionResume.forReplay("mysql", saved, PARSER, sql -> {
+            throw new SQLException("binlog is no longer retained", "HY000", 1220);
+        })).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(ConnectorError.POSITION_UNREADABLE));
+    }
+
+    @Test
     void absentLogOrDifferentServerRefusesReplayAndPreservesTheCheckpoint() throws Exception {
         Object saved = checkpoint(SOURCE + ":1-9", 100, 2);
         String original = JSON.writeValueAsString(saved);
@@ -272,10 +369,15 @@ class MysqlResumeOffsetTest {
     }
 
     private static PdkMysqlRetention.Query verifiedHistory(int serverId, int ownsPurged, int ownsTransaction) {
+        return verifiedHistory(serverId, ownsPurged, ownsTransaction, SOURCE + ":1-8");
+    }
+
+    private static PdkMysqlRetention.Query verifiedHistory(int serverId, int ownsPurged, int ownsTransaction,
+            String prefix) {
         return sql -> sql.startsWith("SELECT")
                 ? List.of(Map.of("source_uuid", SOURCE, "source_id", serverId, "gtid_mode", "ON",
                         "owns_gtids", 1, "owns_transaction", ownsTransaction, "owns_purged", ownsPurged))
-                : List.of(event(4, 40, "Format_desc", ""), event(40, 72, "Previous_gtids", SOURCE + ":1-8"),
+                : List.of(event(4, 40, "Format_desc", ""), event(40, 72, "Previous_gtids", prefix),
                         event(72, 100, "Gtid", "SET @@SESSION.GTID_NEXT= '" + SOURCE + ":9'"),
                         event(100, 124, "Query", "BEGIN"));
     }
