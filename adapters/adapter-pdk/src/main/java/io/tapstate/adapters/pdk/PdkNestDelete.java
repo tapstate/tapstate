@@ -40,7 +40,9 @@ final class PdkNestDelete {
         if (settings.get("readPreference") instanceof String preference && !preference.equalsIgnoreCase("primary")) {
             return false;
         }
-        if (settings.get("additionalString") instanceof String options && !primaryOptions(options.trim())) return false;
+        if (settings.get("additionalString") instanceof String options
+                && !primaryOptions(options.trim().replaceFirst("^\\?", ""))) return false;
+        if (Boolean.FALSE.equals(settings.get("isUri"))) return true;
         if (!(settings.get("uri") instanceof String uri) || uri.isBlank()) return true;
         String query = java.net.URI.create(uri).getRawQuery();
         return query == null || primaryOptions(query);
@@ -48,7 +50,7 @@ final class PdkNestDelete {
 
     private static boolean primaryOptions(String query) {
         for (String pair : query.split("[&;]")) {
-            var option = pair.split("=", 2);
+            var option = pair.trim().split("=", 2);
             if (java.net.URLDecoder.decode(option[0], StandardCharsets.UTF_8).equalsIgnoreCase("readPreference")
                     && (option.length != 2
                     || !java.net.URLDecoder.decode(option[1], StandardCharsets.UTF_8).equalsIgnoreCase("primary"))) {

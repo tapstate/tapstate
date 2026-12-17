@@ -1680,6 +1680,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             document.rootDeleted = true;
         } else if (!belowReplayFloor(positions)) {
             if (document.rootDeleted && positions.equals(document.deleteInput)) return;
+            // A newer root state has already superseded this stale deletion; rendering that state is enough.
+            if (document.assembly.rootHasPassed(order)) return;
             var deletion = document.assembly.rootDeletion();
             if (!document.assembly.rootDeletedAt(order) || deletion == null
                     || !deletion.input().equals(positions)
