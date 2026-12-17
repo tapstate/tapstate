@@ -32,7 +32,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     concurrency:
-      group: nightly-maven-${{ github.ref }}
+      group: nightly-maven-${{ inputs.artifact-lane == 'shared-delivery' && 'shared-delivery-' || '' }}${{ github.ref }}
       queue: max
     steps:
       - uses: actions/checkout@v4
