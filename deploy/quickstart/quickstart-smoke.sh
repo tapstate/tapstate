@@ -392,6 +392,16 @@ case "$*" in
     [ -z "${FAKE_GATEWAY:-}" ] || echo gateway-id
     exit 0 ;;
   'compose ps -q server') echo server-id; exit 0 ;;
+  'compose config --format json')
+    # Compose's own reading of the key, reduced to the forms these cases write.
+    key="$(sed -n 's/^[[:space:]]*TAPSTATE_QUICKSTART_JWT_SECRET[[:space:]]*=//p' .env 2>/dev/null | tail -n 1 \
+      | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/')"
+    if grep -q 'TAPSTATE_CONTROL_AUTH_JWTSECRET:' docker-compose.yml; then
+      jq -n --arg key "$key" '{services: {server: {environment: {TAPSTATE_CONTROL_AUTH_JWTSECRET: $key}}}}'
+    else
+      echo '{"services": {"server": {"environment": {}}}}'
+    fi
+    exit 0 ;;
   'inspect --format {{.HostConfig.NetworkMode}} gateway-id')
     if [ "${FAKE_GATEWAY:-}" = independent ]; then
       echo demo_default

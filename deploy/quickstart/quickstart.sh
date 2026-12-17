@@ -715,28 +715,33 @@ ensure_session_signing_key() {
     # Group and other lose access; the owner's own bits are left alone, so a .env the user made read-only
     # stays read-only, and a re-run that only reads it still works.
     chmod go-rwx .env || die "could not make .env readable by this user alone"
-    # The key counts as present when Compose would read a value from it: the last assignment, with spaces
-    # around it and one pair of quotes taken off, still holds something.
-    env_key="$(sed -n 's/^TAPSTATE_QUICKSTART_JWT_SECRET=//p' .env | tail -n 1 \
-        | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
-              -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/" \
-              -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')" \
-        || die "could not read .env"
-    [ -n "$env_key" ] && return 0
+    # Compose decides what the server receives -- its own .env syntax, quoting, comments, and a variable
+    # exported in this shell -- so ask Compose for the value rather than parse .env a second way here.
+    signing_key="$(session_signing_key)" || die "could not read the Compose configuration in this directory"
+    [ -z "$(printf '%s' "$signing_key" | tr -d '[:space:]')" ] || return 0
     secret="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
     [ "${#secret}" -eq 64 ] || die "could not generate the session signing key"
-    # Rewritten rather than appended: a blank assignment is dropped instead of left beside the new one,
-    # and grep ends an unterminated last line, so the line before the key keeps its value. The copy is a
-    # fresh file from mktemp, owner-only from the start, and replaces .env only once both writes landed;
-    # grep's 1 means no other lines, anything above it a read that failed.
+    # Rewritten rather than appended: every earlier assignment, however spaced, is dropped instead of left
+    # beside the new one, and grep ends an unterminated last line, so the line before the key keeps its
+    # value. The copy is a fresh file from mktemp, owner-only from the start, and replaces .env only once
+    # both writes landed; grep's 1 means no other lines, anything above it a read that failed.
     env_tmp="$(mktemp .env.XXXXXX)" || die "could not save the session signing key"
     env_rc=0
-    grep -v '^TAPSTATE_QUICKSTART_JWT_SECRET=' .env > "$env_tmp" || env_rc=$?
+    grep -v '^[[:space:]]*TAPSTATE_QUICKSTART_JWT_SECRET[[:space:]]*=' .env > "$env_tmp" || env_rc=$?
     if [ "$env_rc" -gt 1 ] || ! printf 'TAPSTATE_QUICKSTART_JWT_SECRET=%s\n' "$secret" >> "$env_tmp" \
         || ! mv -f "$env_tmp" .env; then
         rm -f "$env_tmp"
         die "could not save the session signing key"
     fi
+    # A blank TAPSTATE_QUICKSTART_JWT_SECRET exported in this shell outranks .env.
+    [ "$(session_signing_key)" = "$secret" ] \
+        || printf '%s\n' "quickstart: TAPSTATE_QUICKSTART_JWT_SECRET is set in this shell and overrides the key in .env;" \
+            "            unset it so browser sessions survive a restart." >&2
+}
+
+# The signing key the server would be started with, as Compose resolves it.
+session_signing_key() {
+    docker compose config --format json | jq -r '.services.server.environment.TAPSTATE_CONTROL_AUTH_JWTSECRET // empty'
 }
 
 initialize_installation() {
@@ -1210,10 +1215,12 @@ main() {
     grep -q 'TAPSTATE_INSTALLATION_DIRECTORY:' docker-compose.yml \
         || die "this directory has an older demo Compose file. Run the installer from a new directory."
 
-    ensure_session_signing_key
     # A Compose file is never rewritten, so one from before the key was passed to the server keeps working
-    # but signs every browser out at each restart. Say so rather than replace the user's file.
-    if ! grep -q 'TAPSTATE_CONTROL_AUTH_JWTSECRET:' docker-compose.yml; then
+    # but signs every browser out at each restart. Say so rather than replace the user's file, and write
+    # no key that it would not read.
+    if grep -q 'TAPSTATE_CONTROL_AUTH_JWTSECRET:' docker-compose.yml; then
+        ensure_session_signing_key
+    else
         printf '%s\n' "quickstart: this directory's Compose file does not pass the session signing key to the server," \
             "            so browser sessions end at each restart. For sessions that survive a restart, run the installer from a new directory." >&2
     fi
