@@ -24,6 +24,7 @@ pipeline. The history and explanation responses, including coded errors, carry
 |---|---|---|---|
 | What runtime state was last observed? | `GET /api/pipelines/{id}/status` | `status <id>` | `pipeline_status` |
 | What lifecycle target was requested? | `desiredState` in `GET /api/pipelines/{id}/status` | — | `desiredState` in `pipeline_status` |
+| What is the current or latest run doing, and what milestones has it reached? | `GET /api/pipelines/{id}/run-progress` (`pipeline.run-progress`, read scope) | — | — |
 | How can I follow runtime state changes? | WebSocket `/api/pipelines/{id}/status/watch` | `status <id> --watch` | — |
 | What are the current counters and positions? | `GET /api/pipelines/{id}/metrics` | `metrics <id>` | `pipeline_metrics` |
 | How far has the initial snapshot loaded? | `GET /api/pipelines/{id}/snapshot` | `snapshot <id>` | `pipeline_snapshot` |
@@ -50,12 +51,12 @@ of claiming that the job is running.
 When runtime state is available but desired intent cannot be read, the response preserves the runtime
 state and includes an `intentReadFailure` object with `code`, `params`, and `message`. If an applied
 Pipeline has no usable runtime state or known transition, the endpoint returns HTTP 500 with
-`io.document-unreadable` and `params.field: "checkpoint"`. A status read for a leftover runtime
+`TS0480004` and `params.field: "checkpoint"`. A status read for a leftover runtime
 observation without a current draft or artifact reports `hasArtifact: false` and omits `displayState`.
 
 The status watch sends observed state changes only. It stays open without frames while a known pipeline or
-saved draft has no observation, and closes an id that is not known with `lifecycle.unknown-pipeline`. Reads
-that need runtime data, such as metrics, snapshot, and explain, continue to return `monitor.no-observation`
+saved draft has no observation, and closes an id that is not known with `TS0280005`. Reads
+that need runtime data, such as metrics, snapshot, and explain, continue to return `TS0400001`
 until the first observation is published.
 
 The snapshot read shows progress for the pipeline's initial load. A replacement run keeps a table's
@@ -72,7 +73,7 @@ changes wait for it until then; each table crosses on its own, so one table can 
 still landing.
 
 `pipeline.explain` requires a current observation. A newly started pipeline may return
-`monitor.no-observation` until its first observation is published. History is independent of the
+`TS0400001` until its first observation is published. History is independent of the
 latest observation and can still return retained samples for a stopped pipeline.
 
 The current read faces are separate requests, not one transactional snapshot. If you need a diagnostic
@@ -109,6 +110,10 @@ join a measurement to `tapstate.pipeline.nest.namespace.info`, which gives its s
 | `tapstate.pipeline.state.commit.round_trips` | Histogram | Synchronous backend commands per successful write call |
 | `tapstate.pipeline.state.commit.duration` | Histogram | Seconds from store call to acknowledgement |
 | `tapstate.pipeline.state.evictions` | Counter | Local state-map evictions |
+| `tapstate.pipeline.state.document.bytes` | Histogram | Bytes per written key; at a root namespace, the weight of each document as stored |
+| `tapstate.pipeline.state.document.bytes.max` | Gauge | The most bytes one key's state has taken |
+| `tapstate.pipeline.state.commit.bytes` | Histogram | Bytes per successful write call |
+| `tapstate.pipeline.nest.rollup.fold.duration` | Histogram | Seconds to fold one document's rollup fields at a level that declares them |
 
 The root counter measures output from the operator. Target acknowledgement and table loading are
 shown by the existing pipeline metrics and snapshot interfaces. Compare cumulative samples only
@@ -116,11 +121,24 @@ within the same execution and counting lifetime. An acknowledged store call may 
 database transactions. Command counts cover the synchronous Mongo adapter; commands on other
 threads are outside the measurement.
 
+Every change to a document rewrites its whole stored state, so `state.document.bytes` at a root namespace is
+what one change costs. A document holding about a megabyte or more is past what rollup fields keep up with
+(see [rollup fields](../nest/rollup-fields.md)); `state.document.bytes.max` shows how close the heaviest has
+come to the 16 MB a stored document may hold. `nest.rollup.fold.duration` separates the time spent folding
+rollup fields from the time spent writing state.
+
 ## Current-run initial-load display
 
 The snapshot response can additionally carry `initialLoad`. Its `runKey` binds the reading to the
 execution that produced it, and `observedAt` records when those progress facts were observed.
-The existing `snapshot` map and its `rowsDone`, `rowsTotal`, `donePct`, and `landed` meanings stay unchanged.
+By default, `GET /api/pipelines/{id}/snapshot` returns the latest published `snapshot` map. The CLI
+requests `GET /api/pipelines/{id}/snapshot?view=current`. A supporting server confirms the selection
+with `"snapshotView": "current"`. In the window after a clearing Start has been accepted and the
+previous observation is still stored, this view returns an empty map and the CLI prints `no snapshot`.
+When the replacement has no published observation, the server returns `TS0400001` as usual.
+The guarantee requires support on both the client and server. A CLI receiving a response without
+`snapshotView` displays the server's latest published map. The optional `initialLoad` is omitted
+from either view when it belongs to the run being cleared.
 
 `initialLoad.tables` names the complete resolved set of tables requiring initial loading for that run.
 Each table reports `PENDING`, `READING`, `LANDING`, or `LANDED`, optional `rowsRead`, and optional
@@ -136,6 +154,14 @@ are target-confirmed tables out of that run's complete initial-load table set, n
 
 The optional projection is unavailable for old observations, unverified execution bindings, or stale
 observations. A mismatched replacement execution never inherits the preceding run's partial counts.
+The Pipeline catalog (`GET /api/pipelines`) exposes `syncLag` for running pipelines.
+`BEHIND` carries `lowerBoundMillis` and `observedAt`. The duration measures the oldest
+timestamped CDC row observed waiting for its target write at that sample. A pipeline can
+have additional, older work upstream. `UNKNOWN` means that a current pending-write
+sample is unavailable. An empty sink queue alone cannot establish that capture has
+reached the source. The sample expires after 60 seconds and the duration stays fixed
+at its recorded observation time.
+
 Normal cleanup of a completed bounded execution can retain its target-confirmed final facts without an
 active plan; those facts describe the completed run. The projection is for display, not pipeline recovery,
 and it does not make separate status, metrics, and snapshot requests a transactional snapshot.
@@ -149,15 +175,18 @@ target-acknowledged event proves that the source is caught up.
 
 ## What history measures
 
-History contains samples, not stored rates. By default the server samples no more often than once per
-minute, when convergence publishes an observation, and keeps samples for 15 days. Both intervals are
-configurable. A stopped pipeline does not produce an artificial grid of zero-valued samples, so a time
-range may contain gaps.
+History stores samples and calculates rates at query time. By default convergence takes regular samples
+at most once per minute and keeps samples for 15 days. Both intervals are configurable. A verified
+initial load can add its counting baseline and target-confirmed output to history before the next regular
+sample. These samples belong to the same cumulative output series as regular samples, including CDC
+output in mixed runs. A stopped pipeline does not produce an artificial grid of zero-valued samples,
+so a time range may contain gaps.
 
 The history projection deliberately exposes only:
 
 - pipeline-level `records.out`, the number of records acknowledged by the target;
 - pipeline-level `bytes.out`, the payload bytes acknowledged by the target;
+- pipeline-level `cdcDelivery`, with `sampleCount` and `averageMillis` for confirmed CDC output records;
 - target-acknowledged lag for explicitly selected tables, in seconds.
 
 Rates are calculated at query time from adjacent samples and their real `observedAt` values. Each
@@ -175,6 +204,20 @@ remain preview surface and may change.
 
 Lag is the age of the last event that the target acknowledged for that table. It is not source backlog,
 and it cannot say whether the source has more changes waiting.
+
+CDC delivery time measures the time from the source event timestamp to target acknowledgement.
+It counts only writes with one incremental source position and uses the time the writer confirms
+the batch. Full loads, outputs with multiple or unknown source positions, and missing or future
+timestamps are excluded. Confirmed no-op writes count as
+deliveries. A batch contributes latency samples only when the writer confirms every row event.
+Schema changes do not count as row events. If a change produces multiple confirmed outputs, each
+output is one delivery. History differences the cumulative count and elapsed-time total for each
+usable observation pair. The right observation determines the bucket, and the mean is weighted by
+delivered records. An explicit zero reported within the window supplies a baseline for an
+adjacent sample. Unavailable counters do not establish a baseline. Deltas do not span gaps or restarts. If retention removes the
+cursor sample, CDC calculations resume once the continuation has its own observation pair.
+Points without confirmed CDC samples omit `cdcDelivery`. Old retained samples remain readable.
+A measured average of zero is present with a positive `sampleCount`.
 
 ## Window and resolution
 
@@ -256,15 +299,15 @@ The server enforces independent bounds:
 - up to 25,000 scanned raw documents in one request;
 - two output-rate series plus at most 20 selected lag series.
 
-Crossing a runtime bound returns `monitor.query-budget-exceeded`; narrow the time range or select fewer
+Crossing a runtime bound returns `TS0400004`; narrow the time range or select fewer
 tables. Lowering the output limit creates more response pages but does not raise the raw scan budget.
 
 `nextCursor` is always present and is `null` on the last page. When it is non-null, repeat the pipeline
 id, `from`, `to`, `resolution`, `limit`, and every table selector unchanged, and add that cursor. A
 token is opaque, query-bound, and valid for 10 minutes. It
 does not hold a Mongo cursor, transaction, or other server-side session. Changing the query, modifying the
-token, or using a token from another pipeline returns `monitor.invalid-cursor`; an expired token returns
-`monitor.cursor-expired` with HTTP 410. Start a new first-page query in either case.
+token, or using a token from another pipeline returns `TS0400002`; an expired token returns
+`TS0400003` with HTTP 410. Start a new first-page query in either case.
 
 History declares `consistency: "EVENTUAL"`. Keyset pagination does not repeat or skip records visible in
 the ordered walk at each page boundary, but the complete walk is not a database snapshot. A late sample
@@ -317,7 +360,8 @@ tapstate(admin@127.0.0.1:8080)> explain order_pipeline
 
 `metrics <id>` without `--from` and `--to` keeps its current-snapshot behavior. A history query requires
 both range options. The CLI prints the effective range, segments, rates, lag, gaps, unavailable series,
-retention cutoff, consistency, and continuation cursor.
+retention cutoff, consistency, and continuation cursor. When a point has CDC delivery samples,
+the CLI prints `cdc.delivery.avg` in milliseconds and `samples` as the number of confirmed deliveries.
 
 In a connected session, or when `-c` selects a server explicitly, `explain <id>` is the runtime
 explanation. Without a server target, the existing offline `explain` command remains the DSL field
@@ -391,7 +435,7 @@ No explanation rule reads it; it answers beside the diagnosis.
 | `nodes[].requested`, `nodes[].requestedOrigin` | The target total the node was given, and whether its author wrote it (`explicit`) or it is the default for the node's kind (`node-default`) |
 | `nodes[].scope` | `total-one`: one processor for the whole cluster. `native`: the same number of processors on every member |
 | `nodes[].memberCount`, `nodes[].computedLocal`, `nodes[].effective` | The member count and per-member count the width was worked out for, and the processors that makes in total. `computedLocal` is absent for `total-one` |
-| `nodes[].reasons` | Stable ids for why the width is what it is: `requested-one`, `source-reads-not-split`, `single-target-keyless`, `key-not-derivable`, `rounded-up`, `rounded-down`, or `budget:<name>` |
+| `nodes[].reasons` | Stable ids for why the width is what it is: `requested-one`, `source-reads-not-split`, `single-target-keyless`, `key-not-derivable`, `match-key-order` (preserve input order until the sink coordinates output keys), `state-has-one-writer`, `rounded-up`, `rounded-down`, or `budget:<name>` |
 | `nodes[].batch` | `maxRecords` and `maxWaitMillis`: the batch the node takes its input in |
 | `nodes[].change` | How the node's width moved from the run before: `previousEffective`, and `causes` naming each input that moved it apart - `members-changed`, `target-changed`, `capability-changed`. Absent where the width did not move |
 | `nodes[].resources` | Sinks only: `writers`; `connectorMode` (`isolated`: a connector per writer, `shared`: one per member, used only for an artifact certified to be shared) and `connectorInstances`; `bufferedRecords`, two batches per writer; and `edgeQueueRecords`, a full queue from every processor sending into the sink to every processor it takes its input on. These are upper bounds worked out before anything opens. A connector's own connection pool is sized inside the connector and is not counted; see [Connections behind a connector instance](#connections-behind-a-connector-instance) |
@@ -425,17 +469,19 @@ given as the most any run saw: how many an instance holds at a given moment vari
 
 ## Coded errors and operator response
 
-Every coded REST error is `{code, params, message}` and carries `Cache-Control: no-store`.
+Every coded REST error contains `{code, params, message}` and carries `Cache-Control: no-store`.
+A localized `solution` is included when available; optional `diagnostic` can include technical
+details, nested causes, and a separately retained original message.
 
 | HTTP | Code | Response |
 |---|---|---|
-| 400 | `control.malformed-request` | Correct timestamps, range, resolution, limit, or selectors. |
-| 400 | `monitor.invalid-cursor` | Repeat the exact query or start a new first page. |
-| 400 | `monitor.query-budget-exceeded` | Narrow the range or select fewer table series. |
-| 401/403 | `control.unauthenticated` / `control.forbidden` | Supply a valid read-scoped credential. |
-| 404 | `lifecycle.unknown-pipeline` | Check the id and apply the pipeline first. |
-| 404 | `monitor.no-observation` | The pipeline exists; wait for its first observation before retrying reads that require runtime data. |
-| 410 | `monitor.cursor-expired` | Start a new history query; do not resume the old walk. |
+| 400 | `TS0210001` (legacy releases use `TS0210001`) | Correct timestamps, range, resolution, limit, or selectors. |
+| 400 | `TS0400002` | Repeat the exact query or start a new first page. |
+| 400 | `TS0400004` | Narrow the range or select fewer table series. |
+| 401/403 | `TS0210003` / `TS0210004` | Supply a valid read-scoped credential. |
+| 404 | `TS0280005` | Check the id and apply the pipeline first. |
+| 404 | `TS0400001` | The pipeline exists; wait for its first observation before retrying reads that require runtime data. |
+| 410 | `TS0400003` | Start a new history query; do not resume the old walk. |
 
 A 200 `NO_RETAINED_SAMPLES` history response is different from every error above. So is an absent
 metric in an otherwise valid page. Keep those states distinct in dashboards and automation.
@@ -444,3 +490,183 @@ For live displays, poll current reads and `pipeline.explain` as independent obse
 history by fetching a new first page instead of caching or extending a completed cursor walk. Respect
 `no-store`, keep gaps as gaps, and leave an absent value unknown. These rules prevent a stopped
 publisher, reset counter, expired sample, and measured zero from collapsing into the same graph.
+
+### Resume after editing the match fields
+
+If validation reports `target-namespace-not-proven-distinct`, check the final
+collection names after applying each sync node's rename rules. Two MongoDB
+connection strings can reach the same replica set through different hosts.
+Use distinct collection names or specify distinct databases for collections
+with the same name. This check also covers a peer using its inferred key.
+
+`TS0480050` identifies the sync node and final table whose match fields could
+not be verified. Adding, removing or reordering fields can change which
+document an update will find. On restart, Tapstate checks each retained
+table's effective selection before opening source capture. It also checks
+which physical tables use the selection. Renaming a table can trigger this
+check even when the node's default fields stay the same. If any table fails,
+the pipeline keeps its previous capture position and writer progress for all
+tables.
+
+When you change match fields and keep the saved position, each private reader
+must report a positioned heartbeat or change before the switch. A quiet source
+can reach the wait limit even while its log is intact. `TS0350014` names the
+source that timed out. All targets keep their previous match fields and capture
+positions, including those using shared capture in the same pipeline. Preserve
+the state, check connectivity and log coverage, and retry when the source is
+active. To resume under the old fields, restore the previous configuration.
+
+If startup rejected the edit before capture and you still have the original
+state, stop with `--keep-state`. Restore the previous selection, upstream
+field mappings and destination names. Check both `match_fields` and the
+override in `match_fields_by_table` for the final table. If the table used
+its inferred key, restore that default.
+
+For example, one Nest output can feed a collection matched on
+`[TENANT, NUMBER]` and another that infers `[ID]`. Adding an explicit
+`match_fields: [ID]` to the second destination changes its saved selection
+even when the columns happen to agree today. Removing that explicit setting
+also requires verification. Restore the original choice on that destination
+before resuming both writers.
+
+Before resuming, verify that the retained change log covers every source
+from its saved position, including any backlog in shared capture. A pipeline
+can report `RUNNING` before the reader discovers that a required log has
+expired. If coverage is uncertain, use the independent rebuild below.
+Otherwise, publish and start the pipeline. Check that each target applied
+the updates and deletes that occurred while it was stopped.
+
+An upstream edit can change the meaning of a key while keeping its name.
+For example, a Map can start copying `ALT_NO` into `NUMBER` where it used
+to copy `ORDER_NO`. A delete can then miss the old document, even if another
+target matching on `ID` deletes its copy. If the changed mapping ran and
+the saved position advanced past that delete, restoring the mapping alone
+will not replay it. Stop with `--keep-state`, preserve all targets and
+reconcile each one against the source at a common position. If you cannot
+verify that position, use the independent rebuild below.
+
+For a direct table copy, you can check which record owns each proposed key
+using a full **Unique key** validation run. First establish that both tables
+represent the same source position and keep them stable throughout the scan.
+Confirm that each key is independently unique and non-null. Select the stable
+identity followed by the proposed match fields, listing shared columns once.
+For example, with identity `(tenant, id)` and proposed key `(tenant, order_no)`,
+compare `(tenant, id, order_no)` on both sides. If two orders traded numbers,
+each key set alone still matches. The combined check reports two missing pairs
+and two unexpected pairs. Target-only fields stay outside the comparison.
+
+Check the report for table failures and incomplete scans before interpreting
+the differences. A clean result verifies the observed pairs only. You still
+need to verify the rest of the output, settled writes and source log coverage.
+For Map, Filter and Nest, compare the output at the saved position with the
+target, including which rows were visible. A direct source comparison cannot
+establish that correspondence. Validation leaves the retained selection in
+place and does not clear `TS0480050`.
+
+After resetting a pipeline that used explicit match fields, removing the fields
+and choosing **keep** could leave rows matched only by the old key. Tapstate
+reports `TS0360037` before starting capture if any sync target still needs a
+clearing snapshot. This requirement survives another reset during preparation.
+Restoring the old DSL alone cannot recover a discarded CDC position.
+
+If you need to preserve the original data and cannot reconcile source and
+target positions, use the independent rebuild below. Appending a snapshot to
+the original target can leave rows that only matched the previous key.
+
+If all earlier writes are settled and you intend to replace **every** sync
+target from a fresh snapshot, first confirm the source still contains all
+the data you need. This operation removes target-only rows and may assign
+new MongoDB `_id` values. Publish the new fields, run `stop <pipeline-id>`
+and confirm the state reset. Wait for the reset to finish. Start with a
+snapshot and select **clear** for every sync target (`on_full_load: clear`).
+CDC-only mode and mixed clear/append policies cannot establish a fresh copy.
+After the rebuild, use `stop <pipeline-id> --keep-state` for a normal restart.
+
+### Recover after a target key change loses its acknowledgement
+
+`TS0480043` means a target row may already have moved to its new key. A later
+row can reuse the old key. Replaying the update against that key could then
+change the later row. Keep the pipeline's state and target available for
+inspection. To stop it explicitly in the CLI, use `stop <pipeline-id> --keep-state`.
+If a reset of that stopped pipeline returns HTTP 409 with `TS0480043`, the
+original stop remains in effect. Tapstate retains the source cursor and pending
+batches so it can check the original write on restart.
+
+A planned stop can also leave this interval open. The new document may be
+visible in every target while the source position or a writer confirmation
+is still pending. On restart, Tapstate checks that interval before checking
+an edited match configuration. Resolve `TS0480043` first. If the next start
+reports `TS0480050`, restore the previous match settings as described above.
+
+Manual position changes also return HTTP 409 with `TS0480043` when a pending
+key move needs the selected capture's progress. For a shared capture, this
+includes pending moves in other pipelines that read it. You can still change
+positions on independent captures by submitting them separately.
+
+On restart, Tapstate checks the original execution's records. For every affected
+source stream, the saved resume position and the durable progress of every
+participating writer must cover the end of the recorded change interval in the
+same capture epoch. The successor also needs execution ownership. Checking
+which rows currently have the old and new keys cannot establish those facts.
+
+If the original evidence is incomplete, use a new pipeline ID and a separate,
+empty target table, collection, or database. The source must support a fresh
+snapshot and retain its change log through catch-up. Start the new pipeline with
+`read_mode: snapshot_and_cdc`. Wait for its initial load to land, then verify
+that it has applied changes through a known source position. Reconcile row
+counts, business keys and values at that position before moving downstream
+reads to the new target. Check consumers that store MongoDB document IDs
+because rebuilt documents can receive new IDs. Keep the original target and
+pipeline state until reconciliation and cutover are complete.
+
+## Periodic observation pressure
+
+Regular observations of running Pipelines collect and write in bounded background
+workers. There are four workers, up to 64 queued Pipeline jobs, and at most one
+running request plus one latest pending request per Pipeline. Repeated pending
+requests coalesce; capacity exhaustion rejects work instead of running it on the
+convergence caller. These are observation requests, not data records.
+
+At normal log levels, `Periodic observation backpressure` reports entry into
+coalescing or rejection, and `Periodic observation backpressure cleared` reports
+that the backlog drained. A publication failure is logged once while it remains
+unavailable; the next successful publication logs recovery. The last stored
+`observedAt` continues to age while no new observation can be published. A successful
+HTTP read does not make those old facts fresh.
+
+Lifecycle convergence uses a separate bounded queue with four workers and 64
+queued Pipeline jobs. Each Pipeline keeps at most one running pass and one latest
+pending pass. A slow start or stop therefore leaves other workers able to converge
+and schedule observations for other Pipelines. Saturated admission rotates across
+Pipelines on later ticks; rejected work is retried rather than executed by the
+scheduler. Normal logs report `Lifecycle convergence backpressure` and its recovery.
+
+Each pass still uses the original execution identity and fences. The final
+observation, completion transition and cleanup retain their order within the same
+Pipeline. Inspect actual state, desired intent and monitoring freshness separately;
+queuing a lifecycle pass does not establish that its requested state was reached.
+
+## Stored facts and wide Pipelines
+
+Stored observation facts use the same per-instrument cardinality rules as metric
+export. For table-scoped movement instruments the budget retains 1,000 named tables
+per Pipeline; excess detail is combined into points marked
+`otel.metric.overflow=true`. Counters and histogram counts, sums, and buckets add;
+lag retains its worst value. Overflow is reduced detail, not missing work.
+
+Only the stored `facts` projection is folded. The flat `metrics`, snapshot,
+positions, initial-load information, state, failure and observation time keep
+their original values. Those other fields can still grow, so the facts budget is
+not a fixed upper bound on the complete BSON document. Fresh consumers continue
+to use the same original measured frame; retained terminal facts read back from
+storage already contain its folded projection.
+
+## Pipeline log lifetimes
+
+Pipeline log tails remain bounded, node-local, and in memory. Deleting and
+recreating a Pipeline with the same ID starts a different lifetime: logs captured
+by its predecessor, including delayed connector callbacks, are excluded from the
+successor's tail. Pause and resume retain the current lifetime, and rebuilding
+its physical state does not by itself discard its earlier valid log lines.
+Older generations cannot crowd newer log lines out of the retained buffer.
+A process restart still loses that node's in-memory log tail.

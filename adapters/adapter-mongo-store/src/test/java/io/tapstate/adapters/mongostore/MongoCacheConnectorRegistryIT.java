@@ -11,7 +11,13 @@ import com.mongodb.client.MongoDatabase;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import com.mongodb.event.CommandSucceededEvent;
+import io.tapstate.core.catalog.ConnectorCatalogEntry;
+import io.tapstate.core.catalog.Provenance;
+import io.tapstate.core.catalog.TapstateCatalog;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.store.BundledConnectorIcon;
+import io.tapstate.spi.store.ConnectorArtifactHoldings;
+import io.tapstate.spi.store.ConnectorArtifactMetadata;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.ConnectorRegistry;
@@ -40,6 +46,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -122,6 +129,60 @@ class MongoCacheConnectorRegistryIT {
                     assertThat(f.database.listCollectionNames().into(new ArrayList<>())).containsExactlyInAnyOrderElementsOf(names);
                 }
             }
+        });
+    }
+
+    @Test void exactCatalogRowsKeepDistinctHashesWithTheSameVersionAndSpec() {
+        withFixture(f -> {
+            var catalog = f.domain.connectorCatalog(SCOPE, ACTIVE);
+            var specs = f.domain.connectorSpecs(SCOPE, ACTIVE);
+            byte[] spec = "{\"properties\":{\"id\":\"mongodb\"}}".getBytes(StandardCharsets.UTF_8);
+            String specHash = ContentHash.of(spec);
+            var bundled = TapstateCatalog.load().byId("mongodb");
+            var provenance = new Provenance(null, null, "spec.json", specHash, "2.0.11", null,
+                    bundled.provenance().modeSource());
+            var row = new ConnectorCatalogEntry(bundled.id(), bundled.name(), bundled.displayName(), bundled.icon(),
+                    bundled.group(), bundled.modes(), bundled.discovery(), bundled.sink(), bundled.pushOut(),
+                    bundled.config(), provenance);
+            specs.put(specHash, spec);
+            catalog.upsert(row);
+            var first = new ConnectorArtifactMetadata(row, HASH, "2.11.0", "2.0.11",
+                    ConnectorArtifactMetadata.Origin.BUNDLE, JAR.length,
+                    Optional.of(new BundledConnectorIcon("image/png", new byte[]{1})));
+            var second = new ConnectorArtifactMetadata(row, "b".repeat(64), "2.11.0", "2.0.11",
+                    ConnectorArtifactMetadata.Origin.UPLOAD, JAR.length,
+                    Optional.of(new BundledConnectorIcon("image/png", new byte[]{2})));
+            catalog.upsertArtifact(first);
+            specs.put(specHash, spec);
+            catalog.upsertArtifact(second);
+
+            assertThat(catalog.artifact(row.id(), first.sha256())).contains(first);
+            assertThat(catalog.artifact(row.id(), second.sha256())).contains(second);
+            assertThat(catalog.artifact(row.id(), "c".repeat(64))).isEmpty();
+            assertThat(catalog.list()).containsExactly(row);
+            assertThat(SystemCollections.CACHE_CONNECTOR_CATALOG.on(f.database).countDocuments()).isEqualTo(3);
+            assertThat(SystemCollections.CACHE_CONNECTOR_SPECS.on(f.database).countDocuments()).isEqualTo(1);
+        });
+    }
+
+    @Test void preparesAndRecordsOnePossessionPerNodeAndHash() {
+        withFixture(f -> {
+            var holdings = f.domain.connectorArtifactHoldings(SCOPE, ACTIVE);
+            var artifact = new ConnectorArtifactHoldings.Held(HASH, "mongodb", "2.11.0");
+            holdings.publish("one", artifact);
+            holdings.publish("one", artifact);
+            holdings.publish("two", artifact);
+
+            assertThat(holdings.forNode("one")).containsExactly(artifact);
+            assertThat(holdings.forNode("two")).containsExactly(artifact);
+            assertThat(SystemCollections.CACHE_CONNECTOR_ARTIFACT_HOLDINGS.on(f.database).countDocuments()).isEqualTo(2);
+            long beforeReadmission = f.admissions();
+            var afterRestart = f.domain.connectorArtifactHoldings(SCOPE, ACTIVE);
+            assertThat(f.admissions()).isEqualTo(beforeReadmission);
+
+            afterRestart.withdraw("one", HASH);
+            assertThat(afterRestart.forNode("one")).isEmpty();
+            assertThat(afterRestart.forNode("two")).containsExactly(artifact);
         });
     }
 
@@ -486,7 +547,7 @@ class MongoCacheConnectorRegistryIT {
             var registry = f.registry(); registry.register("example", "1", RegistrationSource.SEED, JAR);
             f.domain.advanceAuthGeneration(AUTH, 2, "auth-reset", ACTIVE); assertThat(registry.artifact(HASH)).contains(JAR);
             SystemCollections.CACHE_CONNECTOR_ARTIFACTS.chunksOn(f.database).drop();
-            assertCode(() -> f.domain.connectors(SCOPE, ACTIVE), IoError.DOCUMENT_UNREADABLE);
+            assertCode(() -> f.domain.connectors(SCOPE, ACTIVE).artifact(HASH), IoError.DOCUMENT_UNREADABLE);
             assertThat(f.database.listCollectionNames().into(new ArrayList<>())).doesNotContain("connector_artifacts.chunks");
             f.domain.retireBusiness(SCOPE, "retired", ACTIVE); assertCode(registry::list, IoError.CACHE_BUSINESS_FENCED);
             assertCode(() -> registry.register("example", "1", RegistrationSource.SEED, JAR), IoError.CACHE_BUSINESS_FENCED);
@@ -494,6 +555,64 @@ class MongoCacheConnectorRegistryIT {
     }
 
     private static Runnable guard(AtomicBoolean live) { return () -> { if (!live.get()) throw MongoCacheBusinessIdentity.businessFenced(); }; }
+    @Test void oneExactReadinessLookupUsesOneThreeCommandTransaction() {
+        withFixture(f -> {
+            var registered = f.registry().register("example", "1", RegistrationSource.SEED, JAR).registration();
+            var commands = new java.util.ArrayList<String>();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) { commands.add(event.getCommandName()); }
+            };
+            try (var observed = client(listener)) {
+                var registry = f.registry(observed, ACTIVE);
+                assertThat(registry.list()).containsExactly(registered);
+                assertThat(registry.findAll("example")).containsExactly(registered);
+                assertThat(commands).hasSize(6);
+                commands.clear();
+                assertThat(registry.findAll("example")).containsExactly(registered);
+                assertThat(commands).containsExactly("aggregate", "find", "commitTransaction");
+            }
+        });
+    }
+
+    @Test void captureAdmissionHonorsTheRegistrationCollectionsOwnComparison() {
+        withFixture(f -> {
+            var registry = f.registry();
+            var expected = registry.register("EXAMPLE", "1", RegistrationSource.SEED, JAR).registration();
+            var files = f.files();
+            var registrations = files.find().into(new ArrayList<>());
+            String name = files.getNamespace().getCollectionName();
+            files.drop();
+            f.database.createCollection(name, new com.mongodb.client.model.CreateCollectionOptions()
+                    .collation(com.mongodb.client.model.Collation.builder().locale("en")
+                            .collationStrength(com.mongodb.client.model.CollationStrength.SECONDARY).build()));
+            files.insertMany(registrations);
+            assertThat(registry.findAll("example")).containsExactly(expected);
+            assertThat(registry.findAllForCaptureStartup("example")).containsExactly(expected);
+        });
+    }
+
+    @Test void captureStartupRegistrationUsesOneSnapshotAndRejectsRetiredCache() {
+        withFixture(f -> {
+            var registered = f.registry().register("example", "1", RegistrationSource.SEED, JAR).registration();
+            var commands = new ArrayList<String>();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) { commands.add(event.getCommandName()); }
+            };
+            try (var observed = client(listener)) {
+                observed.getDatabase("admin").runCommand(new Document("ping", 1));
+                var registry = f.registry(observed, ACTIVE);
+                commands.clear();
+                assertThat(registry.findAllForCaptureStartup("example")).containsExactly(registered);
+                assertThat(commands).containsExactly("aggregate");
+                assertThat(registry.findAllForCaptureStartup("missing")).isEmpty();
+                SystemCollections.CACHE_IDENTITY.on(f.database).updateOne(new Document("_id", "cluster"),
+                        new Document("$set", new Document("businessPhase", "RETIRED")));
+                assertCode(() -> registry.findAllForCaptureStartup("example"), IoError.CACHE_BUSINESS_FENCED);
+                System.out.println("CAPTURE_STARTUP_REGISTRATION commands=1");
+            }
+        });
+    }
+
     private static CommandListener publicationBarrier(CountDownLatch staged, CountDownLatch proceed) {
         var once = new AtomicBoolean(); return new CommandListener() { @Override public void commandStarted(CommandStartedEvent e) {
             if (updates(e, "cache_identity") && once.compareAndSet(false, true)) { staged.countDown(); await(proceed); }

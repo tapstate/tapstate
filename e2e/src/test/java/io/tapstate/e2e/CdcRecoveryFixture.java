@@ -2,6 +2,7 @@ package io.tapstate.e2e;
 
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapEvent;
+import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.pdk.apis.annotations.TapConnectorClass;
@@ -18,6 +19,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -30,6 +32,10 @@ import java.util.jar.Manifest;
 
 /** An offset-aware source journal, packaged as a normal PDK connector for recovery witnesses. */
 public final class CdcRecoveryFixture {
+    static final String REJECT_SOURCE_INIT = "reject-source-init";
+    static final String SOURCE_INIT_FAILURE = "Fixture source initialization was refused";
+    static final String REJECT_SOURCE_OFFSET = "reject-source-offset";
+    static final String SOURCE_OFFSET_FAILURE = "Fixture source position was unavailable";
 
     private static final String JOURNAL = "changes.log";
     private static final String SPEC = "cdc-recovery-spec.json";
@@ -39,6 +45,7 @@ public final class CdcRecoveryFixture {
     static byte[] connectorJar(Path delegate) throws IOException, URISyntaxException {
         Manifest manifest = new Manifest();
         manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+        manifest.getMainAttributes().put(Attributes.Name.IMPLEMENTATION_VERSION, "1.0");
         manifest.getMainAttributes().put(new Attributes.Name("PDK-API-Version"), "2.0.8");
         manifest.getMainAttributes().put(Attributes.Name.CLASS_PATH, delegate.toAbsolutePath().toUri().toString());
         var resource = CdcRecoveryFixture.class.getClassLoader().getResource("io/tapstate/e2e/");
@@ -60,8 +67,21 @@ public final class CdcRecoveryFixture {
 
     static void change(Path source, long sequence, String table, String id, String before, String after)
             throws IOException {
-        append(source, sequence + "," + System.currentTimeMillis() + ","
+        changeAt(source, sequence, Instant.now(), table, id, before, after);
+    }
+
+    static void changeAt(Path source, long sequence, Instant time, String table, String id, String before, String after)
+            throws IOException {
+        append(source, sequence + "," + time.toEpochMilli() + ","
                 + table + "," + id + "," + before + "," + after + "\n");
+    }
+
+    static void heartbeat(Path source, long sequence) throws IOException {
+        changeAt(source, sequence, Instant.now(), "", "", "", "");
+    }
+
+    static void deliverUntimedChangeOnWorker(Path source) throws IOException {
+        Files.createFile(source.resolve("untimed-worker-delivery"));
     }
 
     static void updates(Path source, long firstSequence, int count, String table, String id) throws IOException {
@@ -137,6 +157,8 @@ public final class CdcRecoveryFixture {
                     }
                 }
                 write.writeRecord(context, events, table, value -> {
+                    // Simulate a connector that applies the write and returns without a result callback.
+                    if (configured != null && Files.exists(Path.of(String.valueOf(configured)).resolve("omit-result"))) return;
                     Object replyHold=context.getConnectionConfig().getObject("hold_result");
                     Object replyId=context.getConnectionConfig().getObject("hold_result_id");
                     Path signals=replyHold == null ? null : Path.of(String.valueOf(replyHold));
@@ -171,6 +193,9 @@ public final class CdcRecoveryFixture {
 
         @Override
         public void init(TapConnectionContext context) {
+            if (Files.exists(directory(context).resolve(REJECT_SOURCE_INIT))) {
+                throw new IllegalStateException(SOURCE_INIT_FAILURE);
+            }
             super.init(context);
             stopped = false;
         }
@@ -182,6 +207,9 @@ public final class CdcRecoveryFixture {
         }
 
         private static Map<String, Long> positionAt(TapConnectionContext context, Long startTime) {
+            if (Files.exists(directory(context).resolve(REJECT_SOURCE_OFFSET))) {
+                throw new IllegalStateException(SOURCE_OFFSET_FAILURE);
+            }
             long sequence = 0;
             for (Change change : changes(directory(context))) {
                 if (startTime == null || change.timestamp() <= startTime) sequence = change.sequence();
@@ -190,7 +218,7 @@ public final class CdcRecoveryFixture {
         }
 
         private void tail(TapConnectionContext context, List<String> tables, Object offset, int size,
-                StreamReadConsumer consumer) {
+                StreamReadConsumer consumer) throws InterruptedException {
             if (!(offset instanceof Map<?, ?> position) || !(position.get("sequence") instanceof Number number)) {
                 throw new IllegalArgumentException("the recovery fixture requires its recorded source position");
             }
@@ -202,10 +230,38 @@ public final class CdcRecoveryFixture {
             try {
                 while (!stopped && !Thread.currentThread().isInterrupted()
                         && !Files.exists(source.resolve("end-stream"))) {
+                    if (Files.exists(source.resolve("untimed-worker-delivery"))) {
+                        var event = TapInsertRecordEvent.create().table(tables.getFirst())
+                                .after(Map.of("id", "untimed", "priority", "invalid"));
+                        event.setReferenceTime(null);
+                        event.setTime(null);
+                        long next = delivered + 1;
+                        Thread worker = Thread.ofVirtual().uncaughtExceptionHandler(
+                                (thread, failure) -> note(witness, "CALLBACK_FAILED"))
+                                .start(() -> consumer.accept(List.of(event), position(next)));
+                        worker.join();
+                        var later = new Change(next + 1, System.currentTimeMillis(), tables.getFirst(),
+                                "later", "", "valid");
+                        note(witness, "CALLBACK_RETRIED");
+                        try {
+                            consumer.accept(List.of(later.event()), position(later.sequence()));
+                        } catch (RuntimeException failure) {
+                            note(witness, "CALLBACK_REJECTED");
+                            throw failure;
+                        }
+                        return;
+                    }
                     List<TapEvent> batch = new ArrayList<>();
                     long through = delivered;
                     for (Change change : changes(source)) {
                         if (change.sequence() <= delivered) continue;
+                        if (change.table().isEmpty()) {
+                            if (through == delivered) {
+                                through = change.sequence();
+                                batch.add(new HeartbeatEvent().init());
+                            }
+                            break;
+                        }
                         through = change.sequence();
                         if (tables.contains(change.table())) batch.add(change.event());
                         if (batch.size() >= size) break;

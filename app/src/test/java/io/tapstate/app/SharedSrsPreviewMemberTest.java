@@ -7,6 +7,7 @@ import java.util.*;
 import java.util.concurrent.atomic.*;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -92,6 +93,30 @@ class SharedSrsPreviewMemberTest {
             f.member.maintain();assertThatThrownBy(() -> f.member.requireHeld(original)).isInstanceOf(TapstateException.class);
             assertThat(f.ownership.permit(SCOPE).granted()).isTrue();
             assertThatThrownBy(() -> f.member.freeze(original)).isInstanceOf(TapstateException.class);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value=StorageRecoveryCommands.Phase.class,names={"PLANNED","CONFIRMED"})
+    void recoveryPhaseAdvancingDuringMaintenanceKeepsTheOriginalControls(StorageRecoveryCommands.Phase phase) {
+        try(var f=new Fixture(OWNER)) {
+            var previous=f.phase(f.current.get(),phase);
+            f.current.set(previous);f.version.set(previous.controlRevision()+phase.ordinal());
+            f.member.freeze(previous);
+
+            var nextPhase=phase==StorageRecoveryCommands.Phase.PLANNED
+                    ?StorageRecoveryCommands.Phase.CONFIRMED:StorageRecoveryCommands.Phase.RUNNING;
+            var next=f.phase(previous,nextPhase);
+            when(f.commands.current(AUTH)).thenAnswer(call -> {
+                var observed=f.current.getAndSet(next);
+                f.version.set(next.controlRevision()+nextPhase.ordinal());
+                return Optional.of(observed);
+            });
+
+            f.member.maintain();
+
+            f.member.requireHeld(next);
+            assertThat(f.ownership.permit(SCOPE).granted()).isFalse();
         }
     }
 

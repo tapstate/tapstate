@@ -1,7 +1,7 @@
 #!/bin/sh
 #
 # tapstate quickstart — brings up the local demo from an empty directory: it downloads the compose stack,
-# the platform's CLI, and the demo connector jars. It initializes storage, creates an administrator,
+# and the platform's CLI. The server image supplies the connectors. The script initializes storage,
 # and runs the demo pipeline.
 #
 # Usage, either form:
@@ -25,7 +25,6 @@
 #   TAPSTATE_QUICKSTART_BASE_URL  where install.sh, the compose file, and the seed SQL are fetched from.
 #   TAPSTATE_BASE_URL             CLI release base, passed through to install.sh.
 #   TAPSTATE_VERSION              pin the CLI version (default: the pinned CLI_VERSION below).
-#   TAPSTATE_CONNECTORS_URL       base URL for the demo connector jars.
 #   TAPSTATE_ADMIN_USER / TAPSTATE_ADMIN_PASSWORD  credentials for non-interactive runs.
 #   TAPSTATE_QUICKSTART_PREPARE_ONLY  stop after preparing the directory, before Docker (used by tests).
 #
@@ -35,9 +34,11 @@ set -eu
 # The CLI release this quickstart installs. install.sh's own default resolves /releases/latest, and
 # GitHub fills that only from full releases -- the CLI ships as a prerelease, so that lookup finds
 # nothing and install.sh refuses, which would strand the quickstart at the CLI step on a clean machine.
-# Pin it here instead, the same way the demo connector jars are pinned to a published tag. This must
+# Pin it here to match the image version. This must
 # match the version in pom.xml; quickstart-smoke.sh fails the build when the two drift apart.
-CLI_VERSION="0.8.0"
+CLI_VERSION="0.10.1"
+local_op_context=
+local_op_deadline=
 
 die() {
     printf 'quickstart: %s\n' "$1" >&2
@@ -317,11 +318,7 @@ write_agent_config() {
         agent_args="\"mcp\", \"--server\", \"$server_url\", \"--allow-write\""
     else
         docker_bin="$(command -v docker)"
-        # The container that owns the server's network namespace: the loopback relay where the compose
-        # file has one (the server runs inside its namespace), the server itself in an older one.
-        server_container="$(docker compose ps --format '{{.Name}}' loopback 2>/dev/null | head -n 1)"
-        [ -n "$server_container" ] \
-            || server_container="$(docker compose ps --format '{{.Name}}' server 2>/dev/null | head -n 1)"
+        server_container="$(docker compose ps --format '{{.Name}}' server 2>/dev/null | head -n 1)"
         case "$server_container" in
             ""|*[!A-Za-z0-9_.-]*)
                 agent_note="the server container could not be named, so no agent configuration was written"
@@ -370,7 +367,7 @@ print_next_steps() {
         removal_line="  cd .. && rm -rf $demo_dir  remove this directory (CLI, jars, workspace, agent configuration)"
     else
         removal_line="  this directory is yours, so nothing here removes it. What the quickstart added:
-    tapstate tap versions/ connectors/ *-connector.jar mysql-init/ postgres-init/ work/ docker-compose.yml tapstate-mcp.json"
+    tapstate tap versions/ mysql-init/ postgres-init/ work/ docker-compose.yml tapstate-mcp.json"
     fi
     # The agent block names the file only when there is one; otherwise it says why there is not, so the
     # option is never advertised over a configuration that was never written.
@@ -507,13 +504,15 @@ read_admin_terminal() {
         printf 'Create the administrator for this demo. Nothing is preset: you choose the credentials,\n' >&3
         printf 'and you sign in to the web UI with them. A re-run in this directory asks for them again.\n' >&3
         printf 'Choose a username for the new administrator [admin]: ' >&3
+    elif [ "$1" = local ]; then
+        printf 'Choose a username for the local administrator [admin]: ' >&3
     else
         printf 'This demo already has an administrator, created by an earlier run in this directory.\n' >&3
         printf "Enter the existing administrator's username [admin]: " >&3
     fi
     IFS= read -r admin_user <&3 || return 1
     admin_user="${admin_user:-admin}"
-    if [ "$1" != new ]; then
+    if [ "$1" = existing ]; then
         read_hidden "Password: " || return 1
         admin_pw="$hidden"
         return 0
@@ -554,23 +553,65 @@ read_hidden() {
 # several minutes on a small VM, and a wait shorter than that fails a stack that is merely slow.
 await_entry() {
     i=0
+    waiting_for_business=no
     while [ "$i" -lt "${TAPSTATE_QUICKSTART_WAIT_POLLS:-300}" ]; do
-        entry="$(docker compose exec -T server curl -fsS --max-time 5 http://127.0.0.1:8080/auth/storage-entry 2>/dev/null \
-            | jq -r '.entry // empty')"
+        if [ -n "$local_op_deadline" ] && [ "$(date +%s)" -ge "$local_op_deadline" ]; then
+            die "The installation did not reach $* before the startup deadline."
+        fi
+        startup="$(quickstart_compose exec -T server curl -fsS --max-time 5 http://127.0.0.1:8080/auth/storage-entry 2>/dev/null \
+            | jq -r '[.entry // "UNAVAILABLE", (.businessReady == true)] | join(":")')"
+        entry="${startup%%:*}"
         for expected in "$@"; do
-            [ "$entry" != "$expected" ] || return 0
+            if [ "$entry" = "$expected" ] && { [ "$expected" != LOGIN ] || [ "$startup" = LOGIN:true ]; }; then
+                return 0
+            fi
         done
+        if [ -n "$local_op_context" ] && [ "$entry" = SETUP_REQUIRED ] && [ -n "${management_url:-}" ]; then
+            if local_op_status=$(printf '{}' | setup_post /api/storage/status); then
+                local_op_storage_status "$local_op_status"
+            fi
+        fi
+        if [ "$startup" = LOGIN:false ] && [ "$waiting_for_business" = no ]; then
+            printf 'quickstart: login is available; waiting for the business services to start\n'
+            waiting_for_business=yes
+        fi
         i=$((i + 1))
         sleep "$poll"
     done
-    die "the installation did not reach $* (last state: ${entry:-unavailable}); inspect it with: docker compose logs server"
+    recovery="Inspect the startup logs with: docker compose logs --tail=80 server. After resolving the startup issue, rerun Quickstart from this directory to reuse your setup and data."
+    if [ "$startup" = LOGIN:false ]; then
+        die "login is available, but the business services did not finish starting. $recovery"
+    fi
+    die "the installation did not reach $* (last state: ${entry:-unavailable}). $recovery"
+}
+
+recover_browser_gateway() {
+    gateway_id="$(quickstart_compose ps -q browser-gateway 2>/dev/null)" || return 0
+    [ -n "$gateway_id" ] || return 0
+    server_id="$(quickstart_compose ps -q server 2>/dev/null)" || return 0
+    [ -n "$server_id" ] || return 0
+    gateway_mode="$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$gateway_id" 2>/dev/null)" || return 0
+    [ "$gateway_mode" = "container:$server_id" ] || return 0
+
+    # Starting a killed server can leave its running gateway in the old network namespace.
+    server_net="$(quickstart_docker exec "$server_id" readlink /proc/1/ns/net 2>/dev/null)" || return 0
+    gateway_net="$(quickstart_docker exec "$gateway_id" readlink /proc/1/ns/net 2>/dev/null)" || return 0
+    [ "$server_net" != "$gateway_net" ] || return 0
+    quickstart_compose restart --no-deps browser-gateway || return 0
+
+    # Wait for nginx to proxy requests in the new namespace. The CLI still checks the host endpoint.
+    gateway_attempt=1
+    until quickstart_docker exec "$server_id" curl --noproxy 127.0.0.1 -fsS --max-time 2 \
+        http://127.0.0.1:18080/healthz >/dev/null 2>&1; do
+        [ "$gateway_attempt" -lt 5 ] || break
+        gateway_attempt=$((gateway_attempt + 1))
+        sleep "$poll"
+    done
 }
 
 setup_post() {
     # The product's installation listener is reachable only inside the server container.
-    # Ten minutes, not ninety seconds: the storage commit waits on the store, and on a first start the
-    # store is the database initialising its files beside two others doing the same.
-    response="$(docker compose exec -T server curl -sS --max-time 600 -w '\n%{http_code}' \
+    response="$(quickstart_compose exec -T server curl -sS --max-time "${setup_max_time:-90}" -w '\n%{http_code}' \
         -H 'Content-Type: application/json' --data-binary @- "$management_url$1")" || return 1
     status="${response##*
 }"
@@ -578,29 +619,447 @@ setup_post() {
 *}"
     if [ "$status" != 200 ]; then
         code="$(printf '%s' "$body" | jq -r '.code // empty' 2>/dev/null || true)"
+        if [ "${2:-}" = profile ] && [ "$status" = 400 ]; then
+            case "$code" in TS0210001|control.malformed-request) return 2 ;; esac
+        fi
         printf 'quickstart: %s failed (HTTP %s%s)\n' "$1" "$status" "${code:+, $code}" >&2
         return 1
     fi
     printf '%s\n' "$body"
 }
 
+confirm_slow_cache() {
+    printf '%s' "$1" | jq -r '
+        .cacheProfile |
+        "quickstart: CACHE ping median: \(.ping.p50Ms // "unavailable") ms (\(.ping.samples // 0)/\(.ping.target // 0) responses)",
+        "quickstart: CACHE test write: \(.write.elapsedMs // "unavailable") ms"
+    ' >&2
+    ( : 3<>/dev/tty ) 2>/dev/null ||
+        die "CACHE is slow. Rerun Quickstart in a terminal to review and confirm storage setup."
+    { printf 'Continue with this CACHE? [y/N] ' >&3
+      read -r answer <&3 || return 1; } 3<>/dev/tty
+    case "$answer" in
+        [yY]|[yY][eE][sS]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 configure_storage() {
     printf 'quickstart: configuring the bundled MongoDB\n'
     status_json="$(printf '{}' | setup_post /api/storage/status)" || die "could not read installation status"
-    case "$(printf '%s' "$status_json" | jq -r .setupPhase)" in
-        STORAGE_BOUND|COMPLETE) return 0 ;;
+    setup_phase=$(printf '%s' "$status_json" | jq -r .setupPhase)
+    case "$setup_phase" in
+        STORAGE_BOUND|COMPLETE)
+            if [ -n "$local_op_context" ]; then
+                local_op_storage_status "$status_json"
+            fi
+            return 0 ;;
     esac
+    if [ -n "$local_op_context" ]; then
+        printf '%s' "$status_json" | jq -e '
+            (.setupPhase == "LOCAL_SETUP" or .setupPhase == "CONFIG_PREPARED")
+            and ((.allowedActions // []) | index("storage.test") != null and index("storage.setup.commit") != null)
+        ' >/dev/null || die "The original installation does not allow storage setup. Inspect it before retrying."
+    fi
     setup="$(printf '%s' "$status_json" | jq -ce '
         def mongo($db): {kind: "MONGODB", database: $db, uri: ("mongodb://mongo:27017/" + $db + "?directConnection=true")};
         {operationId, generation: .setupGeneration, candidate: {
             configuration: mongo("tapstate_config"), cache: mongo("tapstate_cache"), master: mongo("views")
         }}')" || die "could not read the storage setup scope"
-    test_result="$(printf '%s' "$setup" | jq -c '. + {layer: "CACHE"}' | setup_post /api/storage/test)" \
-        || die "could not test CACHE storage"
+    test_request="$(printf '%s' "$setup" | jq -c '. + {layer: "CACHE"}')"
+    test_result="$(printf '%s' "$test_request" | jq -c '. + {acceptCacheProfile: true}' \
+        | setup_post /api/storage/test profile)" || {
+        [ "$?" -eq 2 ] || die "could not test CACHE storage"
+        test_result="$(printf '%s' "$test_request" | setup_post /api/storage/test)" \
+            || die "could not test CACHE storage"
+    }
+    confirmed=false
+    case "$(printf '%s' "$test_result" | jq -r '.cacheProfile.status // empty')" in
+        PASSED|'') ;;
+        SLOW)
+            quickstart_prompt confirm_slow_cache "$test_result" || die "CACHE setup was declined. Rerun Quickstart to test again."
+            confirmed=true ;;
+        INSUFFICIENT_PING) die "CACHE returned too few ping responses. Check connectivity and rerun Quickstart." ;;
+        ROLLBACK_UNCONFIRMED) die "CACHE test rollback was not confirmed. Verify that the test transaction ended before rerunning Quickstart." ;;
+        *) die "CACHE storage test returned an unknown result" ;;
+    esac
     stamp="$(printf '%s' "$test_result" | jq -er .testStamp)" || die "CACHE storage test returned no proof"
-    printf '%s' "$setup" | jq -c --arg stamp "$stamp" '. + {testStamps: {CACHE: $stamp}}' \
-        | setup_post /api/storage/setup/commit >/dev/null \
+    # The commit waits on the store, and on a first start the store is the database initialising its files
+    # beside two others doing the same: ten minutes, not ninety seconds. Local-op keeps its own deadline.
+    commit_max_time=600
+    [ -z "$local_op_context" ] || commit_max_time=90
+    printf '%s' "$setup" | jq -c --arg stamp "$stamp" --argjson confirmed "$confirmed" \
+        '. + {testStamps: {CACHE: $stamp}} | if $confirmed then . + {confirmSlowCache: true} else . end' \
+        | setup_max_time="$commit_max_time" setup_post /api/storage/setup/commit >/dev/null \
         || die "could not save the storage configuration"
+}
+
+# The key the server signs session tokens with. Without one it makes up a new key at every start, and
+# every browser session ends with each restart. Generated once into .env beside the stack, where Compose
+# reads it; a re-run keeps a key that is there. The file is held owner-only whether it is new or not,
+# since a mode set at creation does not tighten a file that already existed.
+ensure_session_signing_key() {
+    (umask 077 && : >> .env) || die "could not create .env"
+    chmod 600 .env || die "could not make .env readable by this user alone"
+    grep -Eq '^TAPSTATE_JWT_SECRET=[^[:space:]]' .env && return 0
+    secret="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+    [ "${#secret}" -eq 64 ] || die "could not generate the session signing key"
+    # Rewritten rather than appended: a blank assignment is dropped instead of left beside the new one,
+    # and grep ends an unterminated last line, so the line before the key keeps its value.
+    (
+        umask 077
+        { grep -v '^TAPSTATE_JWT_SECRET=' .env || true; } > .env.tmp
+        printf 'TAPSTATE_JWT_SECRET=%s\n' "$secret" >> .env.tmp
+        mv .env.tmp .env
+    ) || die "could not save the session signing key"
+}
+
+initialize_installation() {
+    # The volume path is read from the container environment.
+    # shellcheck disable=SC2016
+    quickstart_compose run --rm --no-deps -T --entrypoint sh server -ec '
+        dir=$TAPSTATE_INSTALLATION_DIRECTORY
+        if [ ! -d "$dir" ]; then
+            java -jar /opt/tapstate/tapstate.jar installation --initialize "--tapstate.installation.directory=$dir"
+        elif [ "$1" = strict ]; then
+            test -s "$dir/stage.json"
+        fi
+    ' initialization "${1:-demo}" || die "could not initialize the local installation directory"
+}
+
+read_management_url() {
+    # Read stage.json through the container-only installation channel.
+    # shellcheck disable=SC2016
+    management_url="$(quickstart_compose exec -T server sh -ec 'cat "$TAPSTATE_INSTALLATION_DIRECTORY/stage.json"' \
+        | jq -er '.managementUrl | select(test("^http://127[.]0[.]0[.]1:[0-9]+$"))')" \
+        || die "could not read the local installation address"
+}
+
+create_first_admin() {
+    # Send the password over stdin and let jq quote both fields.
+    printf '%s' "$admin_pw" | jq -Rs --arg username "$admin_user" '{username: $username, password: .}' \
+        | setup_post /installation/first-admin >/dev/null \
+        || die "could not create the first administrator"
+}
+
+local_op_usage() {
+    cat <<'USAGE'
+Usage: sh deploy/quickstart/quickstart.sh local-op --context NAME start
+       sh deploy/quickstart/quickstart.sh local-op --context NAME start --published
+       sh deploy/quickstart/quickstart.sh local-op --context NAME start --source-image sha256:ID --source-version VERSION
+       sh deploy/quickstart/quickstart.sh local-op --context NAME stop|logs
+USAGE
+}
+
+quickstart_docker() {
+    if [ -z "$local_op_context" ]; then
+        docker "$@"
+    else
+        local_op_run docker --context "$local_op_context" "$@"
+    fi
+}
+
+quickstart_compose() {
+    if [ -z "$local_op_context" ]; then
+        docker compose "$@"
+    else
+        quickstart_docker compose --env-file /dev/null --project-directory "$TAPSTATE_LOCAL_OP_CHECKOUT" \
+            -p tapstate-local-op -f "$local_op_base" -f "$local_op_overlay" "$@"
+    fi
+}
+
+local_op_run() {
+    local_op_remaining=15
+    if [ -n "${local_op_deadline:-}" ]; then
+        local_op_remaining=$((local_op_deadline - $(date +%s)))
+        [ "$local_op_remaining" -gt 0 ] || return 124
+    fi
+    "$local_op_timeout" -k 1s "${local_op_remaining}s" "$@"
+}
+
+quickstart_prompt() {
+    if [ -z "${local_op_deadline:-}" ]; then
+        "$@"
+    else
+        local_op_prompt_started=$(date +%s)
+        "$@" || return
+        local_op_deadline=$((local_op_deadline + $(date +%s) - local_op_prompt_started))
+    fi
+}
+
+local_op_version_gate() {
+    if ! jq -en --arg v "$1" '
+        $v | capture("^(?<major>0|[1-9][0-9]*)\\.(?<minor>0|[1-9][0-9]*)\\.(?<patch>0|[1-9][0-9]*)(?:-(?<pre>[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$")
+        | select((.pre // "" | split(".") | any(test("^0[0-9]+$"))) | not)
+        | .major != "0" or (.minor | length) > 1 or .minor == "9" and (.patch != "0" or .pre == null)
+    ' >/dev/null; then
+        die "Tapstate version ${1:-unknown} for $2 is unsupported. The minimum is 0.9.0."
+    fi
+}
+
+local_op_diagnostic() {
+    [ "$1" -eq 0 ] && return
+    printf 'local-op: %s failed for tapstate-local-op (last entry: %s). Inspect the project:\n' \
+        "$local_op_stage" "${entry:-unavailable}" >&2
+    printf '  TAPSTATE_LOCAL_OP_CHECKOUT="%s" TAPSTATE_LOCAL_OP_IMAGE=%s docker --context "%s" compose --env-file /dev/null --project-directory "%s" -p tapstate-local-op -f "%s" -f "%s" ps -a\n' \
+        "$TAPSTATE_LOCAL_OP_CHECKOUT" "$TAPSTATE_LOCAL_OP_IMAGE" "$local_op_context" "$TAPSTATE_LOCAL_OP_CHECKOUT" "$local_op_base" "$local_op_overlay" >&2
+    printf 'Use the same command with logs --tail 80 instead of ps -a for service logs.\n' >&2
+    return 0
+}
+
+local_op_resources() {
+    local_op_containers='[]'
+    local_op_ids=$(quickstart_docker ps -aq --filter 'label=com.docker.compose.project=tapstate-local-op')
+    if [ -n "$local_op_ids" ]; then
+        # Docker emits one hex ID per line.
+        # shellcheck disable=SC2086
+        local_op_containers=$(quickstart_docker inspect $local_op_ids)
+    fi
+    printf '%s' "$local_op_containers" | jq -e --arg base "$local_op_base,$local_op_overlay" '
+        all(.[]; . as $container | .Config.Labels as $labels
+            | $labels["com.docker.compose.project.config_files"] == $base
+            and (if $labels["com.docker.compose.service"] == "server" then
+                 any($container.Mounts[]; .Type == "volume" and .Name == "tapstate-local-op_tapstate-quickstart-installation" and .Destination == "/var/lib/tapstate")
+             elif $labels["com.docker.compose.service"] == "mongo" then
+                 any($container.Mounts[]; .Type == "volume" and .Name == "tapstate-local-op_tapstate-quickstart-mongo" and .Destination == "/data/db")
+             else $labels["com.docker.compose.service"] == "browser-gateway" end))
+        and ([.[] | select(.Config.Labels["com.docker.compose.oneoff"] == "False") |
+              .Config.Labels["com.docker.compose.service"]] | group_by(.) | all(length == 1))
+    ' >/dev/null || die "tapstate-local-op contains services from a different configuration."
+    for local_op_resource in tapstate-quickstart-installation tapstate-quickstart-mongo; do
+        local_op_name=tapstate-local-op_$local_op_resource
+        local_op_found=$(quickstart_docker volume ls -q --filter "name=^$local_op_name$")
+        [ -n "$local_op_found" ] || continue
+        quickstart_docker volume inspect "$local_op_name" | jq -e --arg dir "$TAPSTATE_LOCAL_OP_CHECKOUT" --arg name "$local_op_resource" '
+            .[0].Labels | .["com.docker.compose.project"] == "tapstate-local-op"
+            and .["com.docker.compose.volume"] == $name
+            and .["io.tapstate.local-op.checkout"] == $dir
+        ' >/dev/null || die "Cannot verify ownership of $local_op_name."
+    done
+    local_op_found=$(quickstart_docker network ls -q --filter 'name=^tapstate-local-op_default$')
+    if [ -n "$local_op_found" ]; then
+        quickstart_docker network inspect tapstate-local-op_default | jq -e --arg dir "$TAPSTATE_LOCAL_OP_CHECKOUT" '
+            .[0].Labels | .["com.docker.compose.project"] == "tapstate-local-op"
+            and .["com.docker.compose.network"] == "default"
+            and .["io.tapstate.local-op.checkout"] == $dir
+        ' >/dev/null || die "Cannot verify ownership of tapstate-local-op_default."
+    fi
+    local_op_server=$(printf '%s' "$local_op_containers" | jq -c '[.[] |
+        select(.Config.Labels["com.docker.compose.service"] == "server" and .Config.Labels["com.docker.compose.oneoff"] == "False")][0]')
+}
+
+local_op_image() {
+    quickstart_docker image inspect "$1" --format '{{json .}}' |
+        jq -ce '{id:.Id, version:.Config.Labels["org.opencontainers.image.version"], os:.Os, arch:.Architecture}'
+}
+
+local_op_read_entry() {
+    local_op_run curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:8080/auth/storage-entry
+}
+
+local_op_storage_status() {
+    case "$(printf '%s' "$1" | jq -r '.businessPhase // empty' 2>/dev/null)" in
+        CLEANUP_REQUIRED)
+            die "Storage cleanup is unconfirmed. Inspect the original installation before retrying." ;;
+        UNAVAILABLE|FAILED)
+            if printf '%s' "$1" | jq -e '(.allowedActions // []) | index("storage.setup.activate")' >/dev/null; then
+                die "The original storage activation needs attention. Follow docs/storage/README.md to review and explicitly resume the original installation."
+            fi
+            die "The original storage setup is unavailable. Inspect it before retrying." ;;
+    esac
+}
+
+local_op_gateway_ready() {
+    local_op_gateway_id=$(quickstart_compose ps -q browser-gateway)
+    local_op_binding=$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$local_op_gateway_id")
+    if [ "$local_op_binding" != "container:$local_op_server_id" ]; then
+        quickstart_compose up -d --wait --no-deps --no-build --pull never --force-recreate browser-gateway
+        local_op_gateway_id=$(quickstart_compose ps -q browser-gateway)
+        [ "$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$local_op_gateway_id")" = "container:$local_op_server_id" ] ||
+            die "Browser gateway is attached to a different server."
+    fi
+    recover_browser_gateway
+    local_op_server_net=$(quickstart_docker exec "$local_op_server_id" readlink /proc/1/ns/net)
+    local_op_gateway_net=$(quickstart_docker exec "$local_op_gateway_id" readlink /proc/1/ns/net)
+    [ "$local_op_server_net" = "$local_op_gateway_net" ] || die "Browser gateway network namespace does not match the server."
+    while :; do
+        local_op_state=$(local_op_read_entry 2>/dev/null) || local_op_state=
+        if printf '%s' "$local_op_state" | jq -e '.mode == "OP" and .entry == "LOGIN" and .businessReady == true' >/dev/null 2>&1; then
+            break
+        fi
+        [ "$(date +%s)" -lt "$local_op_deadline" ] || die "The ordinary loopback endpoint did not become ready."
+        sleep 1
+    done
+    local_op_runtime=$(local_op_run curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:8080/version | jq -r '.version // empty')
+    [ "$local_op_runtime" = "$local_op_wanted_version" ] ||
+        die "Loopback runtime reports ${local_op_runtime:-unknown}, expected $local_op_wanted_version."
+}
+
+local_op_main() {
+    if [ "${1:-help}" = help ] && [ "$#" -le 1 ]; then
+        local_op_usage
+        return
+    fi
+    [ "$#" -ge 3 ] && [ "$1" = --context ] && [ -n "$2" ] || { local_op_usage >&2; return 2; }
+    local_op_context=$2
+    local_op_verb=$3
+    shift 3
+    local_op_published=ghcr.io/tapstate/tapstate@sha256:23f1c269dfce5a4d4606b9f6088dba0f037c5032135b1998bcae1b64c2729784
+    local_op_selection=default
+    local_op_selected=$local_op_published
+    local_op_wanted_version=0.9.0
+    case "$local_op_verb:$#" in
+        start:0|stop:0|logs:0) ;;
+        start:1)
+            [ "$1" = --published ] || { local_op_usage >&2; return 2; }
+            local_op_selection=published ;;
+        start:4)
+            [ "$1" = --source-image ] && [ "$3" = --source-version ] || { local_op_usage >&2; return 2; }
+            printf '%s\n' "$2" | grep -Eq '^sha256:[0-9a-f]{64}$' || die "Supply the immutable local image ID."
+            local_op_selection=source
+            local_op_selected=$2
+            local_op_wanted_version=$4 ;;
+        *) local_op_usage >&2; return 2 ;;
+    esac
+    local_op_timeout=$(command -v timeout || command -v gtimeout) ||
+        die "GNU timeout is required (coreutils on macOS)."
+    command -v jq >/dev/null || die "jq is required."
+    if [ "$local_op_selection" = source ]; then
+        local_op_version_gate "$local_op_wanted_version" "$local_op_selected"
+    fi
+    local_op_endpoint=$(local_op_run docker context inspect "$local_op_context" --format '{{.Endpoints.docker.Host}}') ||
+        die "Cannot inspect Docker context $local_op_context."
+    case "$local_op_endpoint" in
+        unix:///*) ;;
+        *) die "Select a local Unix Docker context." ;;
+    esac
+    quickstart_docker info --format '{{.ServerVersion}}' >/dev/null ||
+        die "Docker must already be running in $local_op_context."
+
+    TAPSTATE_LOCAL_OP_CHECKOUT=$(CDPATH='' cd -- "$(dirname "$0")" && pwd -P)
+    TAPSTATE_LOCAL_OP_IMAGE=$local_op_selected
+    COMPOSE_REMOVE_ORPHANS=false
+    export TAPSTATE_LOCAL_OP_CHECKOUT TAPSTATE_LOCAL_OP_IMAGE COMPOSE_REMOVE_ORPHANS
+    local_op_base=$TAPSTATE_LOCAL_OP_CHECKOUT/docker-compose.yml
+    local_op_overlay=$TAPSTATE_LOCAL_OP_CHECKOUT/docker-compose.local-op.yml
+    [ -f "$local_op_base" ] && [ -f "$local_op_overlay" ] || die "Run local-op from a Tapstate checkout."
+    local_op_stage='project preflight'
+    trap 'local_op_diagnostic "$?"' EXIT
+    local_op_resources
+    local_op_previous_id=$(printf '%s' "$local_op_server" | jq -r '.Image // empty')
+    if [ -n "$local_op_previous_id" ]; then
+        local_op_previous=$(local_op_image "$local_op_previous_id") ||
+            die "Cannot identify the existing server image $local_op_previous_id."
+        local_op_version_gate "$(printf '%s' "$local_op_previous" | jq -r '.version // empty')" "$local_op_previous_id"
+    fi
+    case "$local_op_verb" in
+        stop|logs)
+            [ -n "$local_op_previous_id" ] || die "No identifiable server in tapstate-local-op."
+            local_op_stage=$local_op_verb
+            # Allow the server's 30s grace period and the two dependent stops.
+            if [ "$local_op_verb" = stop ]; then
+                local_op_deadline=$(( $(date +%s) + 60 ))
+            fi
+            quickstart_compose "$local_op_verb" browser-gateway server mongo
+            return ;;
+    esac
+
+    if [ "$local_op_selection" = default ] && [ -n "$local_op_previous_id" ]; then
+        local_op_default_id=$(local_op_image "$local_op_published" | jq -r .id)
+        [ "$local_op_default_id" = "$local_op_previous_id" ] ||
+            die "Select the existing source image explicitly or use start --published."
+    fi
+    command -v nc >/dev/null || die "nc is required to check the loopback port."
+    if ! printf '%s' "$local_op_server" | jq -e '.State.Running and
+        any(.NetworkSettings.Ports["18080/tcp"][]?; .HostIp == "127.0.0.1" and .HostPort == "8080")' >/dev/null &&
+        local_op_run nc -z -w 1 127.0.0.1 8080 >/dev/null 2>&1; then
+        die "127.0.0.1:8080 is occupied by another listener."
+    fi
+    if [ "$local_op_selection" = source ]; then
+        [ -n "$local_op_previous_id" ] || die "Start and initialize the published environment before selecting a source image."
+        if [ "$local_op_previous_id" != "$local_op_selected" ]; then
+            local_op_read_entry | jq -e '.mode == "OP" and .entry == "LOGIN" and .businessReady == true' >/dev/null ||
+                die "Start the existing image and complete installation before switching to a different source image."
+        fi
+    elif ! local_op_image "$local_op_selected" >/dev/null 2>&1; then
+        local_op_stage='pulling the pinned published server image'
+        docker --context "$local_op_context" pull --platform linux/arm64 "$local_op_selected"
+    fi
+    local_op_meta=$(local_op_image "$local_op_selected") || die "Cannot inspect selected image $local_op_selected."
+    local_op_actual_version=$(printf '%s' "$local_op_meta" | jq -r '.version // empty')
+    local_op_version_gate "$local_op_actual_version" "$local_op_selected"
+    [ "$local_op_actual_version" = "$local_op_wanted_version" ] ||
+        die "Image $local_op_selected reports $local_op_actual_version, expected $local_op_wanted_version."
+    printf '%s' "$local_op_meta" | jq -e '.os == "linux" and .arch == "arm64"' >/dev/null ||
+        die "The verified recipe requires linux/arm64 images."
+    local_op_selected_id=$(printf '%s' "$local_op_meta" | jq -r .id)
+    [ "$local_op_selection" != source ] || [ "$local_op_selected_id" = "$local_op_selected" ] ||
+        die "Docker selected a different local image ID."
+
+    local_op_stage='resolving pinned dependencies'
+    local_op_dependencies=$(quickstart_compose config --format json | jq -er '.services.mongo.image, .services["browser-gateway"].image')
+    for local_op_dependency in $local_op_dependencies; do
+        if ! quickstart_docker image inspect "$local_op_dependency" >/dev/null 2>&1; then
+            docker --context "$local_op_context" pull --platform linux/arm64 "$local_op_dependency"
+        fi
+    done
+
+    local_op_deadline=$(( $(date +%s) + 180 ))
+    poll=1
+    switching=no
+    if [ -z "$local_op_previous_id" ]; then
+        local_op_stage='initializing the installation directory'
+        initialize_installation strict
+    else
+        local_op_stage='checking the original installation directory'
+        quickstart_docker cp "$(printf '%s' "$local_op_server" | jq -r .Id):/var/lib/tapstate/installation/stage.json" - |
+            tar -xOf - | jq -e '.installationId != null and .operationId != null' >/dev/null ||
+            die "The original installation stage is unavailable. Preserve its volume."
+        if [ "$local_op_previous_id" != "$local_op_selected_id" ]; then
+            switching=yes
+            local_op_stage='stopping the gateway for server image replacement'
+            quickstart_compose stop browser-gateway
+        fi
+    fi
+    local_op_stage='starting MongoDB and server'
+    quickstart_compose up -d --wait --no-build --pull never mongo server
+    local_op_server_id=$(quickstart_compose ps -q server)
+    [ -n "$local_op_server_id" ] && [ "$(quickstart_docker inspect --format '{{.Image}}' "$local_op_server_id")" = "$local_op_selected_id" ] ||
+        die "The running server image does not match $local_op_selected_id."
+    local_op_stage='starting the browser gateway'
+    if [ "$switching" = yes ]; then
+        quickstart_compose up -d --wait --no-deps --no-build --pull never --force-recreate browser-gateway
+    else
+        quickstart_compose up -d --wait --no-deps --no-build --pull never browser-gateway
+    fi
+
+    local_op_stage='checking the original installation state'
+    if [ "$local_op_selection" = source ] || [ "$switching" = yes ]; then
+        await_entry LOGIN
+    else
+        await_entry SETUP_REQUIRED FIRST_ADMIN_REQUIRED LOGIN
+        if [ "$entry" != LOGIN ]; then
+            read_management_url
+        fi
+        if [ "$entry" = SETUP_REQUIRED ]; then
+            configure_storage
+            await_entry FIRST_ADMIN_REQUIRED LOGIN
+        fi
+        if [ "$entry" = FIRST_ADMIN_REQUIRED ]; then
+            local_op_stage='creating the first administrator'
+            quickstart_prompt read_admin_credentials local
+            create_first_admin
+            await_entry LOGIN
+        fi
+    fi
+    local_op_stage='verifying the ordinary loopback endpoint'
+    local_op_gateway_ready
+    printf 'tapstate-local-op is ready (Tapstate %s, image %s).\n' "$local_op_runtime" "$local_op_selected_id"
+    if [ "$local_op_selection" = source ]; then
+        printf 'Backend HTTP: http://127.0.0.1:8080\n'
+    else
+        printf 'Open http://127.0.0.1:8080/login in your browser.\n'
+    fi
 }
 
 main() {
@@ -629,6 +1088,10 @@ main() {
             || die "Docker is required to run the stack. Install Docker with the Compose v2 plugin, or install only the offline CLI:  curl -sSL https://install.tapstate.dev/cli | sh"
         docker compose version >/dev/null 2>&1 \
             || die "Docker is present but the Compose v2 plugin is not ('docker compose version' failed). Update Docker, or install only the offline CLI:  curl -sSL https://install.tapstate.dev/cli | sh"
+        # Before the downloads, not after them: a run with no terminal and no credentials in the
+        # environment cannot finish, and saying so now costs nothing, where saying so after the CLI and
+        # the images has cost the user minutes.
+        require_admin_credentials_source
     fi
 
     # Where the stack's assets come from: the same release the CLI is pinned to, derived from that pin
@@ -648,23 +1111,14 @@ main() {
         exit 1   # install.sh already said why (musl / Windows / unknown), pointing to WSL or source
     fi
 
-    # Before the downloads, not after them: a run with no terminal and no credentials in the environment
-    # cannot finish, and saying so now costs nothing, where saying so after the CLI, the jars and the
-    # images has cost the user minutes. A prepare-only run stops before anything needs credentials.
-    if [ -z "${TAPSTATE_QUICKSTART_PREPARE_ONLY:-}" ]; then
-        require_admin_credentials_source
-    fi
-
     # Fetch the stack into this directory, each asset only if absent, so a re-run neither re-downloads a
-    # verified asset nor overwrites an edit the user made to it. The seed dir is created empty on purpose:
-    # a registered jar's bytes live in the store, and the demo registers over the CLI upload path, so the
-    # seed stays the documented empty convenience rather than the route registration depends on.
+    # verified asset nor overwrites an edit the user made to it.
     #
     # Both seed directories are fetched, not just the one the demo pipeline reads. The compose file
     # mounts each of them, and a missing mount source is not an error Docker reports - it creates an
     # empty directory and starts a database with no demo data in it, which then fails much later as a
     # pipeline that reads nothing.
-    mkdir -p mysql-init postgres-init connectors
+    mkdir -p mysql-init postgres-init
     # Fetched from the tag, then pinned to this script's own version. A release tag's tree carries the
     # previous release's pins by construction: the number is written into the tree inside the release
     # runner, which never commits, so the tag lands on the commit CI validated and that tree still says
@@ -714,21 +1168,6 @@ main() {
         esac
     fi
 
-    # The demo connector jars. These three are what this release registers, and they are fetched so the
-    # demo runs without the user choosing. MongoDB is staged before storage setup.
-    #
-    # The postgres one is fetched for the same reason its seed is: the compose file has run a postgres
-    # service with a seeded shipments table since the second engine was added, and a demo that fetches
-    # only two jars can never read it. The half that is missing then is precisely the interesting one -
-    # a row a user types into the second engine after the stack is up.
-    cbase="${TAPSTATE_CONNECTORS_URL:-${TAPSTATE_BASE_URL:-https://github.com/tapstate/tapstate/releases}/download/connectors-preview}"
-    [ -f ./mysql-connector.jar ]    || fetch "${cbase}/mysql-connector.jar" ./mysql-connector.jar
-    [ -f ./mongodb-connector.jar ]  || fetch "${cbase}/mongodb-connector.jar" ./mongodb-connector.jar
-    [ -f ./postgres-connector.jar ] || fetch "${cbase}/postgres-connector.jar" ./postgres-connector.jar
-
-    # Storage setup needs the default views connector before a user can log in.
-    [ -f ./connectors/mongodb-connector.jar ] || cp ./mongodb-connector.jar ./connectors/mongodb-connector.jar
-
     # Generate the demo workspace, unless one is already here: a re-run must not clobber edits the user
     # made to their resources.
     if [ ! -d work ]; then
@@ -741,32 +1180,9 @@ main() {
 
     grep -q 'TAPSTATE_INSTALLATION_DIRECTORY:' docker-compose.yml \
         || die "this directory has an older demo Compose file. Run the installer from a new directory."
-    # A compose file is never rewritten, so a directory set up before the loopback relay existed keeps a
-    # stack whose web UI refuses every sign-in. The CLI still works there; say what the browser needs.
-    if ! grep -q 'TAPSTATE_BROWSER_AUTH_ALLOW_INSECURE_LOOPBACK' docker-compose.yml; then
-        printf '%s\n' "quickstart: this directory's Compose file predates browser sign-in for the demo; the CLI works," \
-            "            but the web UI will refuse to sign in. For the web UI, run the installer from a new directory." >&2
-    fi
 
-    # The key the server signs session tokens with. Without one it makes up a new key at every start,
-    # and every browser session ends with each restart. Generated once and kept beside the stack, owner-only
-    # like the agent token; a re-run keeps it.
-    if ! grep -q '^TAPSTATE_JWT_SECRET=' .env 2>/dev/null; then
-        secret="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
-        [ "${#secret}" -eq 64 ] || die "could not generate the session signing key"
-        (umask 077 && printf 'TAPSTATE_JWT_SECRET=%s\n' "$secret" >> .env)
-    fi
-
-    # The server runs inside the relay's network namespace, so even this one-off needs the relay up.
-    if grep -q '^  loopback:' docker-compose.yml; then
-        docker compose up -d loopback
-    fi
-    docker compose run --rm --no-deps -T --entrypoint sh server -ec '
-        dir=$TAPSTATE_INSTALLATION_DIRECTORY
-        if [ ! -d "$dir" ]; then
-            java -jar /opt/tapstate/tapstate.jar installation --initialize "--tapstate.installation.directory=$dir"
-        fi
-    ' || die "could not initialize the local installation directory"
+    ensure_session_signing_key
+    initialize_installation
     docker compose up -d
 
     poll="${TAPSTATE_QUICKSTART_POLL_SECONDS:-2}"
@@ -780,25 +1196,32 @@ main() {
         read_admin_credentials new
     fi
     if [ "$entry" != LOGIN ]; then
-        management_url="$(docker compose exec -T server sh -ec 'cat "$TAPSTATE_INSTALLATION_DIRECTORY/stage.json"' \
-            | jq -er '.managementUrl | select(test("^http://127[.]0[.]0[.]1:[0-9]+$"))')" \
-            || die "could not read the local installation address"
+        read_management_url
     fi
     if [ "$entry" = SETUP_REQUIRED ]; then
         configure_storage
         await_entry FIRST_ADMIN_REQUIRED LOGIN
     fi
     if [ "$entry" = FIRST_ADMIN_REQUIRED ]; then
-        # Send the password over stdin and let jq quote both fields.
-        printf '%s' "$admin_pw" | jq -Rs --arg username "$admin_user" '{username: $username, password: .}' \
-            | setup_post /installation/first-admin >/dev/null \
-            || die "could not create the first administrator"
+        create_first_admin
         await_entry LOGIN
     fi
 
+    recover_browser_gateway
+
+    # Verify the image's registrations before applying the sources. A support-list entry alone
+    # doesn't provide an installed connector.
+    connectors="$(TAPSTATE_PASSWORD="$admin_pw" ./tapstate \
+        -c http://127.0.0.1:8080 -u "$admin_user" connectors -o json)" \
+        || die "could not read the connector registrations from the OP image"
+    printf '%s\n' "$connectors" | jq -e \
+        '[.connectors[] | select(.origin == "registered") | .id] |
+         contains(["mongodb", "mysql", "postgres"])' >/dev/null \
+        || die "the OP image must have MongoDB, MySQL, and PostgreSQL registered. Check the image version and server logs."
+
     # Apply and discover each source before applying the pipeline that reads its schema.
     repl_status=0
-    repl_out="$(printf 'register ../mysql-connector.jar\nregister ../postgres-connector.jar\napply source/orders_db.tap.yml\napply source/fulfillment_db.tap.yml\ndiscover-schema orders_db\ndiscover-schema fulfillment_db\napply\nstart order_pipeline\nexit\n' \
+    repl_out="$(printf 'apply source/orders_db.tap.yml\napply source/fulfillment_db.tap.yml\ndiscover-schema orders_db\ndiscover-schema fulfillment_db\napply\nstart order_pipeline\nexit\n' \
         | TAPSTATE_PASSWORD="$admin_pw" ./tapstate -w work -c http://127.0.0.1:8080 -u "$admin_user" 2>&1)" || repl_status=$?
     # The status is taken beside the output rather than being left to `set -e`. As the bare assignment
     # it was, a CLI that exits non-zero ends the script AT this line: the print below never runs, the
@@ -807,7 +1230,7 @@ main() {
     # same silence was reproduced later on hardware where that could not be the cause.
     printf '%s\n' "$repl_out"
     case "$repl_out" in
-        *control.auth-failed*|*cli.not-authenticated*)
+        *TS0210002*|*control.auth-failed*|*cli.not-authenticated*|*TS0330021*)
             die "the CLI could not log in with those administrator credentials. Re-run with the ones you chose on the first run; if you no longer have them, start over with: docker compose down -v (in this directory; it deletes the demo's data), then run the installer again." ;;
     esac
     # Check both the session status and its diagnostics: a refusal now leaves the
@@ -825,8 +1248,15 @@ main() {
     # every other diagnostic (including another illegal transition). Keep the full
     # original output above so the exception never hides what the CLI actually said.
     # These are text renderings, not a machine-readable CLI status contract.
+    #
+    # The code is matched in both of its renderings. The CLI printed the legacy identity,
+    # `lifecycle.illegal-transition`, until the product codes were migrated; it now prints the stable
+    # one, TS0280001 (arch-tests' product-code-migrations.tsv maps the one to the other). Matching only
+    # the legacy text let the migration turn every re-run of a running demo into "the CLI exited 1",
+    # and the smoke stayed green because its fake CLI still spoke the old rendering. That is why the
+    # live lane now re-runs the installer against the real CLI.
     verb_failures="$(printf '%s\n' "$repl_out" | awk '
-        /error: lifecycle[.]illegal-transition$/ {
+        /error: (TS0280001|lifecycle[.]illegal-transition)$/ {
             if (pending != "") print pending
             pending = $0
             next
@@ -885,4 +1315,9 @@ main() {
     print_next_steps
 }
 
-main "$@"
+if [ "${1:-}" = local-op ]; then
+    shift
+    local_op_main "$@"
+else
+    main "$@"
+fi

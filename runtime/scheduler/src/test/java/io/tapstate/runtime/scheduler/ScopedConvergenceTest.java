@@ -71,6 +71,24 @@ class ScopedConvergenceTest {
         assertThat(actuator.calls().stream().filter("start:orders"::equals).count()).isEqualTo(3);
     }
 
+    @Test void aCompletedStopCannotRebaseItsTeardownOntoALaterCheckpoint() {
+        prepare(PipelineState.RUNNING);
+        var runtime = new ForwardingActuator(actuator) {
+            @Override public void stop(String id, boolean purge) {
+                super.stop(id, purge);
+                state.applySwap(id, 0, StateJson.of(PipelineState.RUNNING), T0.plusSeconds(1));
+            }
+        };
+
+        var result = converger.convergeScoped(intent(PipelineState.STOPPED), state, runtime,
+                RebuildAdmission.never(), ignored -> {}, () -> true, true);
+
+        assertThat(state.read("orders").orElseThrow().stateJson()).isEqualTo(StateJson.of(PipelineState.RUNNING));
+        assertThat(result.status()).isEqualTo(ConvergeStatus.SUPERSEDED);
+        assertThat(state.swapAttempts()).isOne();
+        assertThat(actuator.calls()).containsExactly("stop:orders:keep");
+    }
+
     @Test void aCapturedIntentAndItsBoundPortsSurviveAnEpochRetry() {
         prepare(PipelineState.NEW);
         AtomicBoolean raced = new AtomicBoolean();
@@ -138,6 +156,28 @@ class ScopedConvergenceTest {
                 new DesiredState("orders", PipelineState.STOPPED, "original", false));
         converger.convergeScoped(consumed, state, actuator, RebuildAdmission.never());
         assertThat(actuator.calls()).containsExactly("stop:orders:purge");
+    }
+
+    @Test void trackedPurgeWaitsForTheOriginalLiveJobDespiteAnAlreadyStoppedRecord() {
+        prepare(PipelineState.STOPPED);
+        var clearing = new PipelineIntentSnapshot(SCOPE, 3,
+                new DesiredState("orders", PipelineState.STOPPED, "original", true));
+        var running = new AtomicBoolean(true);
+        var stoppedBeforeClearing = new AtomicBoolean();
+        var enteredClear = new AtomicBoolean();
+        var runtime = new ForwardingActuator(actuator) {
+            @Override public void stop(String id, boolean purge) { running.set(false); }
+            @Override public void clearStopped(String id) {
+                enteredClear.set(true);
+                stoppedBeforeClearing.set(!running.get());
+            }
+            @Override public boolean isCarryingAJob(String id) { return running.get(); }
+        };
+
+        converger.convergeScoped(clearing, state, runtime, RebuildAdmission.never(), ignored -> {}, () -> true, true);
+
+        assertThat(enteredClear).isTrue();
+        assertThat(stoppedBeforeClearing).as("the original job exited before clearing retained state").isTrue();
     }
 
     @ParameterizedTest

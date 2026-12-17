@@ -2,10 +2,16 @@ package io.tapstate.app;
 
 import io.tapstate.control.core.*;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.common.TapstateException;
+import io.tapstate.spi.store.ArtifactStore;
+import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.SchemaStore;
+import io.tapstate.spi.store.StorePort;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.spi.store.DataBrowserTableInfo;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.time.Clock;
 import java.time.Instant;
@@ -13,10 +19,514 @@ import java.time.ZoneOffset;
 import io.tapstate.core.lifecycle.*;
 import io.tapstate.core.dsl.PipelineInputs;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 class PipelineOutputNamesTest {
+    @Test
+    void artifactDetailSharesDiscoveredModelsAndRefreshesThemOnTheNextRequest() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: src
+                connector: mongodb
+                config: {uri: "mongodb://localhost/input"}
+                tables: ["/(orders|customers|addresses)/"]
+                """));
+        var orders = new io.tapstate.spi.store.SourceTable("orders",
+                List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of());
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(orders,
+                        new io.tapstate.spi.store.SourceTable("customers", orders.fields(), orders.primaryKey(), List.of()),
+                        new io.tapstate.spi.store.SourceTable("addresses", orders.fields(), orders.primaryKey(), List.of())))));
+        var pipeline = pipeline(store, """
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from: {o: orders, c: customers, a: addresses}
+                    root:
+                      from: o
+                      key: [id]
+                      embed:
+                        - {from: c, on: {id: id}, as: object, path: customer}
+                        - {from: a, on: {id: id}, as: object, path: address}
+                serve:
+                  from: assembled
+                  sync: [{id: sink, source: target, rename: {prefix: out_}}]
+                """);
+        var resolver = new StoreBackedPipelineOutputNames(store, false);
+        var expected = resolver.resolve(pipeline);
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()),
+                new PipelineRepresentation(), null, resolver);
+        int artifactReads = ((InMemoryArtifactStore) store.artifacts()).reads().getOrDefault("src", 0);
+        int before = store.schemaStore().reads();
+        var first = service.get("p");
+        assertThat(first.outputTargets()).isEqualTo(expected);
+        assertThat(first.outputTargets().unresolved()).isEmpty();
+        assertThat(first.outputTargets().outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("out_orders");
+        assertThat(store.schemaStore().reads() - before).as("one discovery snapshot per detail projection").isEqualTo(1);
+        assertThat(((InMemoryArtifactStore) store.artifacts()).reads().getOrDefault("src", 0) - artifactReads)
+                .as("one typed summary and one generic lookup preserve their distinct identity semantics").isEqualTo(2);
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 1L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("order_items",
+                        orders.fields(), orders.primaryKey(), List.of())))));
+        before = store.schemaStore().reads();
+        var refreshed = service.get("p");
+        assertThat(refreshed.outputTargets().outputs()).isEmpty();
+        assertThat(refreshed.outputTargets().unresolved()).isNotEmpty();
+        assertThat(store.schemaStore().reads() - before).as("the next detail request refreshes discovery").isEqualTo(1);
+    }
+
+
+    @Test
+    void artifactListSharesSourceModelsWithinItsPageAndRefreshesThemOnTheNextRequest() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: shared
+                connector: mongodb
+                config: {uri: "mongodb://localhost/shared"}
+                tables: ["/order.*/"]
+                """));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("shared", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("orders",
+                        List.of(new io.tapstate.spi.store.SourceField("id", "integer")), List.of("id"), List.of())))));
+        for (String id : List.of("a", "b", "c")) store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: %s
+                source: shared
+                serve:
+                  from: shared
+                  sync: [{id: sink, source: target}]
+                """.formatted(id)));
+        var query = new ArtifactQueryService(store.artifacts());
+        var resolver = new StoreBackedPipelineOutputNames(store, false);
+        var service = new PipelineViewService(query, new PipelineRepresentation(), null, resolver);
+        int before = store.schemaStore().reads();
+        var first = service.list(0, 3);
+        assertThat(first).extracting(PipelineView::id).containsExactly("a", "b", "c");
+        assertThat(store.schemaStore().reads() - before).as("one shared discovery per artifact page").isEqualTo(1);
+        for (var view : first) {
+            var pipeline = (PipelineResource) store.artifacts().get(view.id()).orElseThrow();
+            assertThat(view.outputTargets()).isEqualTo(resolver.resolve(pipeline));
+        }
+        before = store.schemaStore().reads();
+        assertThat(service.list(1, 1)).extracting(PipelineView::id).containsExactly("b");
+        assertThat(store.schemaStore().reads() - before).as("a later request rereads the shared discovery").isEqualTo(1);
+        before = store.schemaStore().reads();
+        assertThat(service.list(10, 2)).isEmpty();
+        assertThat(store.schemaStore().reads()).isEqualTo(before);
+    }
+
+    @Test
+    void artifactPagesKeepPartialOutputsAndReferencedArtifactDiagnostics() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: unknown
+                connector: mongodb
+                tables: ["/missing.*/"]
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: partial
+                source: [src, unknown]
+                serve:
+                  from: [src.orders, unknown]
+                  sync: [{id: sink, source: target}]
+                """));
+        var resolver = new StoreBackedPipelineOutputNames(store, false);
+        var expected = new java.util.LinkedHashMap<String, PipelineOutputNames.Result>();
+        for (var resource : store.artifacts().list()) if (resource instanceof PipelineResource pipeline)
+            expected.put(pipeline.id(), resolver.resolve(pipeline));
+        var query = new ArtifactQueryService(store.artifacts());
+        var listed = new PipelineViewService(query, new PipelineRepresentation(), null, resolver).list(0, 10);
+        assertThat(listed).hasSize(1);
+        for (var view : listed) assertThat(view.outputTargets()).isEqualTo(expected.get(view.id()));
+        assertThat(expected.get("partial").outputs()).hasSize(1);
+        assertThat(expected.get("partial").unresolved()).isNotEmpty();
+        for (String reference : List.of("missing", "src")) {
+            var damaged = sources();
+            var pipeline = (PipelineResource) parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: use-%s
+                    source: src
+                    serve: {use: %s, from: orders}
+                    """.formatted(reference, reference));
+            damaged.artifacts().save(pipeline);
+            var original = new StoreBackedPipelineOutputNames(damaged, false);
+            var failure = org.assertj.core.api.Assertions.catchThrowable(() -> original.resolve(pipeline));
+            assertThat(failure).isNotNull();
+            var service = new PipelineViewService(new ArtifactQueryService(damaged.artifacts()), new PipelineRepresentation(), null, original);
+            assertThatThrownBy(() -> service.list(0, 10)).isExactlyInstanceOf(failure.getClass()).hasMessage(failure.getMessage());
+        }
+    }
+
+    @Test
+    void artifactPageKeepsHealthyOutputsWhenAnotherDiscoveryIsUnreadable() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: broken
+                connector: mongodb
+                tables: [orders]
+                """));
+        for (String source : List.of("src", "broken")) {
+            store.artifacts().save(parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p-%s
+                    source: %s
+                    serve:
+                      from: %s
+                      sync: [{id: sink, source: target}]
+                    """.formatted(source, source, source)));
+        }
+        var schemas = mock(SchemaStore.class, delegatesTo(store.schemas()));
+        var ids = Set.of("src", "broken");
+        var failure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "broken"), null);
+        doThrow(failure).when(schemas).getAll(ids);
+        doThrow(failure).when(schemas).get("broken");
+        var withBrokenSchema = mock(StorePort.class, delegatesTo(store));
+        doReturn(schemas).when(withBrokenSchema).schemas();
+        var resolver = new StoreBackedPipelineOutputNames(withBrokenSchema, false);
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()), new PipelineRepresentation(),
+                null, resolver);
+
+        var rows = service.list(0, 2);
+        assertThat(rows).extracting(PipelineView::id).containsExactly("p-broken", "p-src");
+        assertThat(rows.getFirst().outputTargets().outputs()).isEmpty();
+        assertThat(rows.getFirst().outputTargets().unresolved()).singleElement()
+                .satisfies(diagnostic -> assertThat(diagnostic.params()).containsEntry("id", "broken"));
+        assertThat(rows.getLast().outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                .containsExactlyInAnyOrder("orders", "customers");
+        assertThat(rows.getLast().outputTargets().unresolved()).isEmpty();
+        verify(schemas).getAll(ids);
+    }
+
+    @Test
+    void artifactPageKeepsHealthyRowsWhenAReusableViewIsUnreadable() {
+        var store = sources();
+        pipeline(store, """
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target}]
+                """);
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: uses-broken
+                source: src
+                view: {id: view, use: broken-view, from: src}
+                """));
+        var artifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var failure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "broken-view"), null);
+        doThrow(failure).when(artifacts).readableInventory("view", Set.of("broken-view"));
+        doThrow(failure).when(artifacts).get("broken-view");
+        var service = new PipelineViewService(new ArtifactQueryService(artifacts), new PipelineRepresentation(),
+                null, new StoreBackedPipelineOutputNames(store, false));
+        var expected = service.get("uses-broken").outputTargets();
+        assertThat(expected.unresolved()).singleElement()
+                .satisfies(diagnostic -> assertThat(diagnostic.params()).containsEntry("id", "broken-view"));
+
+        var rows = service.list(0, 2);
+        assertThat(rows).extracting(PipelineView::id).containsExactly("p", "uses-broken");
+        assertThat(rows.getFirst().outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                .containsExactlyInAnyOrder("orders", "customers");
+        assertThat(rows.getLast().outputTargets()).isEqualTo(expected);
+    }
+
+    @Test
+    void artifactPageKeepsHealthyRowsWhenAReusableServeStoreIsUnavailableWhileSourceUnavailableStillFails() {
+        var store = sources();
+        pipeline(store, """
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target}]
+                """);
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: uses-unavailable-serve
+                source: src
+                serve: {use: unavailable-serve, from: src}
+                """));
+        var serveArtifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var serveFailure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "serve timeout"), null);
+        doThrow(serveFailure).when(serveArtifacts).readableInventory("serve", Set.of("unavailable-serve"));
+        doThrow(serveFailure).when(serveArtifacts).get("unavailable-serve");
+        var serveService = new PipelineViewService(new ArtifactQueryService(serveArtifacts),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false));
+        var expected = serveService.get("uses-unavailable-serve").outputTargets();
+        assertThat(expected.unresolved()).singleElement()
+                .satisfies(diagnostic -> assertThat(diagnostic.code()).isEqualTo(IoError.STORE_UNAVAILABLE.code()));
+
+        var rows = serveService.list(0, 2);
+        assertThat(rows).extracting(PipelineView::id).containsExactly("p", "uses-unavailable-serve");
+        assertThat(rows.getFirst().outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                .containsExactlyInAnyOrder("orders", "customers");
+        assertThat(rows.getLast().outputTargets()).isEqualTo(expected);
+
+        var sourceArtifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var sourceFailure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "source timeout"), null);
+        doThrow(sourceFailure).when(sourceArtifacts).readableInventory("source", Set.of("src"));
+        doThrow(sourceFailure).when(sourceArtifacts).readableInventory("source", "src");
+        var sourceService = new PipelineViewService(new ArtifactQueryService(sourceArtifacts),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false));
+        assertThatThrownBy(() -> sourceService.list(0, 2))
+                .isInstanceOf(TapstateException.class)
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.STORE_UNAVAILABLE));
+    }
+
+    @Test
+    void artifactPageVerifiesManagedDefaultSourceThroughBindingInsteadOfRowMarker() {
+        var store = sources();
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: source
+                id: views
+                connector: mongodb
+                """));
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-sync
+                source: src
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target}]
+                """));
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-view
+                source: src
+                view: {id: orders_view, from: src.orders, primary_key: id}
+                """));
+        var artifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        // Simulate a stale systemRole marker on input source `src` while the verified binding points to `views`.
+        doReturn(new ArtifactStore.ReadableInventory(
+                List.of(store.artifacts().get("src").orElseThrow()),
+                Optional.empty(),
+                Optional.of("src"),
+                Set.of("src")))
+                .when(artifacts).readableInventory("source", Set.of("src"));
+        doReturn(Optional.of("views")).when(artifacts).managedDefaultSourceId();
+        var boundStore = mock(StorePort.class, delegatesTo(store));
+        doReturn(artifacts).when(boundStore).artifacts();
+        var service = new PipelineViewService(new ArtifactQueryService(artifacts),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(boundStore, false));
+
+        var rows = service.list(0, 2);
+        assertThat(rows).extracting(PipelineView::id).containsExactly("p-sync", "p-view");
+        assertThat(rows.getFirst().outputTargets().unresolved()).isEmpty();
+        assertThat(rows.getFirst().outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                .containsExactlyInAnyOrder("orders", "customers");
+        assertThat(rows.getLast().outputTargets().unresolved()).isEmpty();
+        assertThat(rows.getLast().outputTargets().outputs()).singleElement().satisfies(output -> {
+            assertThat(output.connection()).isEqualTo("views");
+            assertThat(output.table()).isEqualTo("orders_view");
+        });
+        verify(artifacts, times(1)).managedDefaultSourceId();
+    }
+
+    @Test
+    void artifactPageKeepsHealthyOutputsWhenBatchSchemaReadIsUnavailable() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: flaky
+                connector: mongodb
+                tables: [orders]
+                """));
+        for (String source : List.of("src", "flaky")) {
+            store.artifacts().save(parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: p-%s
+                    source: %s
+                    serve:
+                      from: %s
+                      sync: [{id: sink, source: target}]
+                    """.formatted(source, source, source)));
+        }
+        var schemas = mock(SchemaStore.class, delegatesTo(store.schemas()));
+        var ids = Set.of("src", "flaky");
+        var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "schema timeout"), null);
+        doThrow(failure).when(schemas).getAll(ids);
+        doThrow(failure).when(schemas).get("flaky");
+        var withUnavailableSchema = mock(StorePort.class, delegatesTo(store));
+        doReturn(schemas).when(withUnavailableSchema).schemas();
+        var service = new PipelineViewService(new ArtifactQueryService(store.artifacts()),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(withUnavailableSchema, false));
+
+        var rows = service.list(0, 2);
+        assertThat(rows).extracting(PipelineView::id).containsExactly("p-flaky", "p-src");
+        assertThat(rows.getFirst().outputTargets().outputs()).isEmpty();
+        assertThat(rows.getLast().outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                .containsExactlyInAnyOrder("orders", "customers");
+        assertThat(rows.getLast().outputTargets().unresolved()).isEmpty();
+        verify(schemas).getAll(ids);
+    }
+
+    @Test
+    void artifactPageSkipsUnreadableSinkOnlySourceReferencedByReusableServe() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: serve
+                id: shared-serve
+                sync: [{id: sink, source: broken-sink}]
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-reusable
+                source: src
+                serve: {use: shared-serve, from: src}
+                """));
+        var artifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var unreadableSink = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "broken-sink"), null);
+        doThrow(unreadableSink).when(artifacts).readableInventory("source", Set.of("broken-sink"));
+        doThrow(unreadableSink).when(artifacts).get("broken-sink");
+        var service = new PipelineViewService(new ArtifactQueryService(artifacts),
+                new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false));
+
+        var rows = service.list(0, 2);
+        assertThat(rows).singleElement().satisfies(row -> {
+            assertThat(row.id()).isEqualTo("p-reusable");
+            assertThat(row.outputTargets().unresolved()).isEmpty();
+            assertThat(row.outputTargets().outputs()).extracting(PipelineOutputNames.Output::connection)
+                    .containsOnly("broken-sink");
+            assertThat(row.outputTargets().outputs()).extracting(PipelineOutputNames.Output::table)
+                    .containsExactlyInAnyOrder("orders", "customers");
+        });
+        verify(artifacts).readableInventory("source", Set.of("src"));
+        verify(artifacts).readableInventory("serve", Set.of("shared-serve"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void hostedMcpPipelineListPreservesProjectionAndReadFailureSemanticsOverBatchedPage() {
+        var store = sources();
+        var parser = new DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: broken-schema-src
+                connector: mongodb
+                tables: [orders]
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-healthy
+                source: src
+                serve:
+                  from: src
+                  sync: [{id: sink, source: target}]
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-broken-schema
+                source: broken-schema-src
+                serve:
+                  from: broken-schema-src
+                  sync: [{id: sink, source: target}]
+                """));
+        var req = new io.tapstate.hostedmcp.HostedMcpCredentialVerifier.VerifiedRequest(
+                "user", "org", "cluster", "call-1", Set.of("workload:read"),
+                java.time.Instant.now().plusSeconds(60));
+
+        // 1. Successful artifact prefetch with batched SchemaStore.getAll failure isolates the schema error.
+        var schemas = mock(SchemaStore.class, delegatesTo(store.schemas()));
+        var schemaIds = Set.of("src", "broken-schema-src");
+        var schemaFailure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "broken-schema-src"), null);
+        doThrow(schemaFailure).when(schemas).getAll(schemaIds);
+        doThrow(schemaFailure).when(schemas).get("broken-schema-src");
+        var schemaWrappedStore = mock(StorePort.class, delegatesTo(store));
+        doReturn(schemas).when(schemaWrappedStore).schemas();
+        var schemaHosted = new io.tapstate.hostedmcp.HostedMcpOperations(
+                null,
+                new PipelineViewService(new ArtifactQueryService(store.artifacts()),
+                        new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(schemaWrappedStore, false)),
+                null,
+                new AuditGate(record -> { }, java.time.Clock.systemUTC()),
+                java.time.Clock.systemUTC());
+        var schemaResponse = (Map<String, Object>) schemaHosted.execute(
+                req, ControlOperations.PIPELINE_LIST, Map.of("offset", 0, "limit", 10));
+        var schemaItems = (List<Map<String, Object>>) schemaResponse.get("items");
+        assertThat(schemaItems).extracting(item -> item.get("id")).containsExactly("p-broken-schema", "p-healthy");
+        assertThat(schemaItems).allSatisfy(item -> assertThat((String) item.get("contentHash")).isNotBlank());
+        verify(schemas).getAll(schemaIds);
+
+        // 2. Reusable-view preload failure stays isolated on its row and keeps pipeline_list healthy.
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: p-broken-view
+                source: src
+                view: {id: view, use: broken-view, from: src}
+                """));
+        var viewArtifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var viewFailure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "broken-view"), null);
+        doThrow(viewFailure).when(viewArtifacts).readableInventory("view", Set.of("broken-view"));
+        doThrow(viewFailure).when(viewArtifacts).get("broken-view");
+        var viewHosted = new io.tapstate.hostedmcp.HostedMcpOperations(
+                null,
+                new PipelineViewService(new ArtifactQueryService(viewArtifacts),
+                        new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false)),
+                null,
+                new AuditGate(record -> { }, java.time.Clock.systemUTC()),
+                java.time.Clock.systemUTC());
+        var viewResponse = (Map<String, Object>) viewHosted.execute(
+                req, ControlOperations.PIPELINE_LIST, Map.of("offset", 0, "limit", 10));
+        var viewItems = (List<Map<String, Object>>) viewResponse.get("items");
+        assertThat(viewItems).extracting(item -> item.get("id"))
+                .containsExactly("p-broken-schema", "p-broken-view", "p-healthy");
+        assertThat(viewItems).allSatisfy(item -> assertThat((String) item.get("contentHash")).isNotBlank());
+
+        // 3. Unreadable declared input source still propagates DOCUMENT_UNREADABLE.
+        var unreadableSourceArtifacts = mock(ArtifactStore.class, delegatesTo(store.artifacts()));
+        var sourceFailure = new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "src"), null);
+        doThrow(sourceFailure).when(unreadableSourceArtifacts).readableInventory("source", Set.of("src", "broken-schema-src"));
+        doThrow(sourceFailure).when(unreadableSourceArtifacts).readableInventory("source", "src");
+        var failingHosted = new io.tapstate.hostedmcp.HostedMcpOperations(
+                null,
+                new PipelineViewService(new ArtifactQueryService(unreadableSourceArtifacts),
+                        new PipelineRepresentation(), null, new StoreBackedPipelineOutputNames(store, false)),
+                null,
+                new AuditGate(record -> { }, java.time.Clock.systemUTC()),
+                java.time.Clock.systemUTC());
+        assertThatThrownBy(() -> failingHosted.execute(req, ControlOperations.PIPELINE_LIST, Map.of("offset", 0, "limit", 10)))
+                .isInstanceOf(TapstateException.class)
+                .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+    }
+
     @Test
     void undiscoveredUnwindListsOnlyItsDeclaredOutputWhileStartStillRequiresDiscovery() {
         var store = sources();
@@ -43,7 +553,7 @@ class PipelineOutputNamesTest {
             assertThat(row.status().state()).isEqualTo("not-loaded");
         });
         assertThatThrownBy(() -> new StoreBackedPipelineWriteTargets(store).of(pipeline))
-                .hasMessageContaining("actuation.source-schema-not-discovered");
+                .hasMessageContaining("TS0360004");
     }
 
     @Test
@@ -120,7 +630,7 @@ class PipelineOutputNamesTest {
         assertThat(result.items()).singleElement().satisfies(row -> assertThat(row.pipelineId()).isEqualTo("p"));
         assertThat(result.unresolved()).singleElement().satisfies(problem -> {
             assertThat(problem.pipelineId()).isEqualTo("unresolved");
-            assertThat(problem.code()).isEqualTo("actuation.source-schema-not-discovered");
+            assertThat(problem.code()).isEqualTo("TS0360004");
             assertThat(problem.params()).containsEntry("source", "unknown");
         });
     }
@@ -150,11 +660,11 @@ class PipelineOutputNamesTest {
         assertThat(report.items()).singleElement().satisfies(row ->
                 assertThat(row.location().collection()).isEqualTo("out_orders"));
         assertThat(report.unresolved()).singleElement().satisfies(problem -> {
-            assertThat(problem.code()).isEqualTo("actuation.source-schema-not-discovered");
+            assertThat(problem.code()).isEqualTo("TS0360004");
             assertThat(problem.params()).containsEntry("source", "unknown");
         });
         assertThatThrownBy(() -> new StoreBackedPipelineWriteTargets(store).of(pipeline))
-                .hasMessageContaining("actuation.source-schema-not-discovered");
+                .hasMessageContaining("TS0360004");
         store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("unknown", "mongodb", 0L,
                 new io.tapstate.spi.store.SourceModel(List.of(new io.tapstate.spi.store.SourceTable("customers",
                         List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of())))));
@@ -181,13 +691,13 @@ class PipelineOutputNamesTest {
             var before = resolver.outputNameResult(pipeline);
             assertThat(before.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("out_orders");
             assertThat(before.unresolved()).singleElement().satisfies(problem -> {
-                assertThat(problem.code()).isEqualTo("actuation.source-schema-not-discovered");
+                assertThat(problem.code()).isEqualTo("TS0360004");
                 assertThat(problem.params()).containsEntry("source", "src");
             });
             assertThatThrownBy(() -> new StoreBackedPipelineWriteTargets(store).of(pipeline))
-                    .hasMessageContaining("actuation.source-schema-not-discovered");
+                    .hasMessageContaining("TS0360004");
             assertThatThrownBy(() -> resolver.validateStart(pipeline.id()))
-                    .hasMessageContaining("actuation.source-schema-not-discovered");
+                    .hasMessageContaining("TS0360004");
             store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
                     new io.tapstate.spi.store.SourceModel(List.of(
                             new io.tapstate.spi.store.SourceTable("orders", List.of(new io.tapstate.spi.store.SourceField("id", "INT")), List.of("id"), List.of()),
@@ -209,7 +719,7 @@ class PipelineOutputNamesTest {
             assertThat(report.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("out_orders");
             assertThat(report.unresolved()).isEmpty();
             assertThatThrownBy(() -> new StoreBackedPipelineWriteTargets(store).of(pipeline))
-                    .hasMessageContaining("actuation.source-schema-not-discovered");
+                    .hasMessageContaining("TS0360004");
         }
     }
 
@@ -222,7 +732,7 @@ class PipelineOutputNamesTest {
             var report = new StoreBackedDagSource(store).outputNameResult(pipeline);
             assertThat(report.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("out_orders");
             assertThat(report.unresolved()).singleElement().satisfies(problem ->
-                    assertThat(problem.code()).isEqualTo("actuation.source-schema-not-discovered"));
+                    assertThat(problem.code()).isEqualTo("TS0360004"));
         }
     }
 
@@ -233,7 +743,7 @@ class PipelineOutputNamesTest {
         var report = new StoreBackedDagSource(store).outputNameResult(pipeline);
         assertThat(report.outputs()).isEmpty();
         assertThat(report.unresolved()).singleElement().satisfies(problem -> {
-            assertThat(problem.code()).isEqualTo("actuation.source-table-not-discovered");
+            assertThat(problem.code()).isEqualTo("TS0360005");
             assertThat(problem.params()).containsEntry("source", "src").containsEntry("table", "absent");
         });
     }
@@ -260,7 +770,7 @@ class PipelineOutputNamesTest {
         assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("out_orders");
         assertThat(result.unresolved()).hasSize(1);
         assertThatThrownBy(() -> new StoreBackedPipelineWriteTargets(store).of(pipeline))
-                .hasMessageContaining("actuation.source-schema-not-discovered");
+                .hasMessageContaining("TS0360004");
     }
 
     @Test
@@ -297,7 +807,7 @@ class PipelineOutputNamesTest {
         assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table)
                 .containsExactly("out_orders", "out_customers");
         assertThat(result.unresolved()).singleElement().satisfies(problem ->
-                assertThat(problem.code()).isEqualTo("actuation.source-schema-not-discovered"));
+                assertThat(problem.code()).isEqualTo("TS0360004"));
     }
 
     @Test
@@ -339,7 +849,7 @@ class PipelineOutputNamesTest {
         assertThat(result.outputs()).extracting(PipelineOutputNames.Output::table).containsExactly("out_orders");
         assertThat(result.unresolved()).isEmpty();
         assertThatThrownBy(() -> new StoreBackedPipelineWriteTargets(store).of(pipeline))
-                .hasMessageContaining("actuation.source-schema-not-discovered");
+                .hasMessageContaining("TS0360004");
     }
 
     @Test
@@ -523,9 +1033,11 @@ class PipelineOutputNamesTest {
         assertThat(rows.stream().filter(row -> row.location().collection().equals("out_customers")).findFirst().orElseThrow().status().eventAgeSeconds()).isEqualTo(901);
     }
 
-    @Test
-    void aMaterializedAssemblyKeepsRootAndLookupInputMeasurements() {
-        for (String transform : List.of("""
+    @ParameterizedTest
+    @ValueSource(strings = {"nest", "join"})
+    void aMaterializedAssemblyKeepsRootAndLookupInputLineage(String assembly) {
+        boolean nest = assembly.equals("nest");
+        String transform = nest ? """
                 transforms:
                   - id: assembled
                     type: nest
@@ -534,31 +1046,273 @@ class PipelineOutputNamesTest {
                       from: o
                       key: [id]
                       embed: [{from: c, on: {id: customer_id}, as: object, path: customer}]
-                """, """
+                """ : """
                 transforms:
                   - id: assembled
                     type: join
                     from: {o: orders, c: customers}
                     engine: builtin
                     sql: SELECT o.id FROM o LEFT JOIN c ON o.customer_id = c.id
-                """)) {
-            var store = sources();
-            var pipeline = pipeline(store, transform + """
-                    serve:
-                      from: assembled
-                      sync: [{id: sink, source: target, rename: {prefix: shaped_}}]
-                    """);
-            var resources = store.artifacts().list().stream().collect(java.util.stream.Collectors.toMap(io.tapstate.core.model.Resource::id, value -> value));
-            var description = new StoreBackedPipelineOutputNames(store, false).describe(pipeline, resources);
-            var output = description.names().outputs().getFirst();
-            assertThat(description.inputs().get(output.identity())).containsExactlyInAnyOrder(
-                    new PipelineInputs.Input("src", "orders"), new PipelineInputs.Input("src", "customers"));
-            lag(store, Map.of("orders", 1L, "customers", 900L, "unrelated", 9999L));
-            var status = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).list().getFirst().status();
-            assertThat(status.state()).isEqualTo("fresh");assertThat(status.eventAgeSeconds()).isEqualTo(901);
-            lag(store, Map.of("orders", 1L));
-            assertThat(catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).list().getFirst().status().reason()).isEqualTo("measurement-unavailable");
-        }
+                """;
+        var store = sources();
+        var pipeline = pipeline(store, transform + """
+                serve:
+                  from: assembled
+                  sync: [{id: sink, source: target, rename: {prefix: shaped_}}]
+                """);
+        var resources = store.artifacts().list().stream().collect(java.util.stream.Collectors.toMap(io.tapstate.core.model.Resource::id, value -> value));
+        var description = new StoreBackedPipelineOutputNames(store, false).describe(pipeline, resources);
+        var output = description.names().outputs().getFirst();
+        assertThat(description.inputs().get(output.identity())).containsExactlyInAnyOrder(
+                new PipelineInputs.Input("src", "orders"), new PipelineInputs.Input("src", "customers"));
+        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
+
+        lag(store, Map.of("assembled", 5L, "orders", 1L, "customers", 900L, "unrelated", 9999L));
+        var status = query.list().getFirst().status();
+        assertThat(status.state()).isEqualTo("fresh");
+        assertThat(status.eventAgeSeconds()).isEqualTo(nest ? 6L : 901L);
+        assertThat(status.aggregation()).isEqualTo(nest ? null : "max-input-table-event-age");
+
+        lag(store, nest ? Map.of("orders", 1L, "customers", 900L) : Map.of("assembled", 5L, "orders", 1L));
+        assertThat(query.list().getFirst().status().reason()).isEqualTo("measurement-unavailable");
+    }
+
+    @Test
+    void aNestViewUsesItsConfirmedOutputEventInsteadOfSiblingTableMetrics() {
+        var store = sources();
+        pipeline(store, """
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from: {o: orders, c: customers}
+                    root:
+                      from: o
+                      key: [id]
+                      embed: [{from: c, on: {id: customer_id}, as: object, path: customer}]
+                serve:
+                  from: [assembled, customers]
+                  sync: [{id: sink, source: target, rename: {prefix: out_}}]
+                """);
+        var clock = Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC);
+        var query = catalog(store, clock);
+
+        lag(store, Map.of("assembled", 5L, "customers", 900L));
+        assertThat(query.list()).anySatisfy(row -> {
+            assertThat(row.location().collection()).isEqualTo("out_orders");
+            assertThat(row.status().state()).isEqualTo("fresh");
+            assertThat(row.status().eventAgeSeconds()).isEqualTo(6);
+            assertThat(row.status().aggregation()).isNull();
+        }).anySatisfy(row -> {
+            assertThat(row.location().collection()).isEqualTo("out_customers");
+            assertThat(row.status().eventAgeSeconds()).isEqualTo(901);
+            assertThat(row.status().aggregation()).isEqualTo("max-input-table-event-age");
+        });
+
+        lag(store, Map.of("customers", 900L, "orders", 1L));
+        assertThat(query.list()).anySatisfy(row -> {
+            assertThat(row.location().collection()).isEqualTo("out_orders");
+            assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+            assertThat(row.status().eventAgeSeconds()).isNull();
+        });
+    }
+
+    @Test
+    void viewsSharingANestStreamRequireEvidenceForTheirOwnTarget() {
+        var store = sources();
+        pipeline(store, """
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from: {o: orders, c: customers}
+                    root:
+                      from: o
+                      key: [id]
+                      embed: [{from: c, on: {id: customer_id}, as: object, path: customer}]
+                serve:
+                  from: [assembled, customers]
+                  sync:
+                    - {id: first, source: target, rename: {prefix: first_}}
+                    - {id: second, source: target, rename: {prefix: second_}}
+                """);
+        lag(store, Map.of("assembled", 5L, "orders", 10L, "customers", 900L));
+        var rows = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).list();
+        assertThat(rows.stream().filter(row -> row.location().collection().endsWith("_orders")).toList())
+                .hasSize(2).allSatisfy(row -> {
+                    assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+                    assertThat(row.status().eventAgeSeconds()).isNull();
+                });
+    }
+
+    @ParameterizedTest
+    @CsvSource({"managed, mongodb://localhost/views, 'uri: mongodb://localhost/views', combined, true",
+            "target, mongodb://localhost/views, 'uri: \"mongodb://sink:secret@LOCALHOST:27017/views?authSource=admin\"', combined, true",
+            "target, mongodb://localhost/views, 'isUri: false, host: LOCALHOST:27017, database: views', combined, true",
+            "target, mongodb://localhost/views, 'uri: \"mongodb://otherhost,localhost/views\"', combined, true",
+            "target, mongodb://localhost/views, 'uri: mongodb://localhost/dest', combined, false",
+            "target, mongodb://localhost/views, 'uri: mongodb://otherhost/views', combined, false",
+            "managed, mongodb://localhost/views, 'uri: mongodb://localhost/views', copied, false",
+            "target, mongodb+srv://views.example.invalid/views, 'uri: mongodb+srv://VIEWS.EXAMPLE.INVALID/views', combined, true",
+            "target, mongodb+srv://views.example.invalid/views, 'uri: \"mongodb+srv://views.example.invalid/views?srvServiceName=other\"', combined, false"})
+    void aNestViewRequiresExclusiveWritesToItsStoreAndCollection(
+            String syncStore, String viewUri, String syncConfig, String syncCollection, boolean shared) {
+        var store = sources();
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: source
+                id: target
+                connector: mongodb
+                config: {%s}
+                """.formatted(syncConfig)));
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: source
+                id: managed
+                metadata: {labels: {store: "true"}}
+                connector: mongodb
+                config: {uri: "%s"}
+                """.formatted(viewUri)));
+        var pipeline = pipeline(store, """
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from: {o: orders, c: customers}
+                    root:
+                      from: o
+                      key: [id]
+                      embed: [{from: c, on: {id: customer_id}, as: object, path: customer}]
+                view: {id: combined, from: assembled, primary_key: id}
+                serve:
+                  from: customers
+                  sync: [{id: sink, source: %s, rename: {map: {customers: %s}}}]
+                """.formatted(syncStore, syncCollection));
+        var bindings = buildViewFixture(store, pipeline);
+        assertThat(bindings.get("combined")).containsEntry("assembled", "combined");
+        assertThat(bindings.get("sink")).containsEntry("customers", syncCollection);
+        lag(store, Map.of("assembled", 5L, "orders", 1L, "customers", 900L));
+        var rows = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).list();
+
+        assertThat(rows).hasSize(2).anySatisfy(row -> {
+            assertThat(row.id()).isEqualTo("p:combined");
+            assertThat(row.location().collection()).isEqualTo("combined");
+            assertThat(row.location().storeId()).isEqualTo("managed");
+            if (shared) {
+                assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+                assertThat(row.status().eventAgeSeconds()).isNull();
+            } else {
+                assertThat(row.status().reason()).isEqualTo("observed");
+                assertThat(row.status().eventAgeSeconds()).isEqualTo(6);
+            }
+        }).anySatisfy(row -> {
+            assertThat(row.id()).isEqualTo("p:sink:customers");
+            assertThat(row.location().collection()).isEqualTo(syncCollection);
+            assertThat(row.location().storeId()).isEqualTo(syncStore);
+            assertThat(row.status().eventAgeSeconds()).isEqualTo(901);
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"orders", "forwarded"})
+    void aPassthroughNestUsesTheStreamItsSinkConfirms(String root) {
+        var store = sources();
+        var pipeline = pipeline(store, """
+                transforms:
+                  - {id: forwarded, type: nest, from: {o: orders}, root: {from: o, key: [id]}}
+                  - {id: materialized, type: nest, from: {input: %s}, root: {from: input, key: [id]}}
+                view: {id: combined, from: materialized, primary_key: id}
+                """.formatted(root));
+        assertThat(buildViewFixture(store, pipeline).get("combined")).containsEntry("orders", "combined");
+        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
+
+        lag(store, Map.of("orders", 5L, "materialized", 900L));
+        assertThat(query.list()).singleElement().satisfies(row -> {
+            assertThat(row.status().reason()).isEqualTo("observed");
+            assertThat(row.status().eventAgeSeconds()).isEqualTo(6);
+        });
+
+        lag(store, Map.of("materialized", 900L));
+        assertThat(query.list()).singleElement().satisfies(row -> {
+            assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+            assertThat(row.status().eventAgeSeconds()).isNull();
+        });
+    }
+
+    @Test
+    void aPassthroughNestRequiresAnExclusiveSinkForItsRootStream() {
+        var store = sources();
+        pipeline(store, """
+                transforms:
+                  - {id: forwarded, type: nest, from: {o: orders}, root: {from: o, key: [id]}}
+                view: {id: combined, from: forwarded, primary_key: id}
+                serve:
+                  from: orders
+                  sync: [{id: sink, source: target}]
+                """);
+        lag(store, Map.of("orders", 5L, "forwarded", 900L));
+        var rows = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).list();
+
+        assertThat(rows).anySatisfy(row -> {
+            assertThat(row.id()).isEqualTo("p:combined");
+            assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+            assertThat(row.status().eventAgeSeconds()).isNull();
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"orders", "customers"})
+    void aPassthroughNestCountsEveryStreamForwardedByAnotherSink(String root) {
+        var store = sources();
+        var pipeline = pipeline(store, """
+                transforms:
+                  - {id: selected, type: nest, from: {one: %s}, root: {from: one, key: [id]}}
+                  - {id: merged, type: union, from: [orders, customers]}
+                  - {id: forwarded, type: nest, from: {both: merged}, root: {from: both, key: [id]}}
+                view: {id: combined, from: selected, primary_key: id}
+                serve:
+                  from: forwarded
+                  sync: [{id: sink, source: target}]
+                """.formatted(root));
+        var bindings = buildViewFixture(store, pipeline);
+        assertThat(bindings.get("combined")).containsEntry(root, "combined");
+        assertThat(bindings.get("sink")).containsKeys("orders", "customers");
+        lag(store, Map.of("orders", 5L, "customers", 20L));
+        assertThat(catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC)).list())
+                .filteredOn(row -> row.id().equals("p:combined")).singleElement().satisfies(row -> {
+                    assertThat(row.status().reason()).isEqualTo("measurement-unavailable");
+                    assertThat(row.status().eventAgeSeconds()).isNull();
+                });
+    }
+
+    @Test
+    void aNestViewWaitsForLookupSnapshotDeliveryEvenWithoutAnEstimate() {
+        var store = sources();
+        var pipeline = pipeline(store, """
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from: {o: orders, c: customers}
+                    root:
+                      from: o
+                      key: [id]
+                      embed: [{from: c, on: {id: customer_id}, as: object, path: customer}]
+                view: {id: combined, from: assembled, primary_key: id}
+                """);
+        buildViewFixture(store, pipeline);
+        var query = catalog(store, Clock.fixed(LAG_AT.plusSeconds(1), ZoneOffset.UTC));
+        var landed = new TableSnapshot(5, 5L, 100, true);
+
+        lag(store, Map.of("assembled", 5L), Map.of("orders", landed,
+                "customers", new TableSnapshot(2, null, null, false)));
+        var loading = query.list().getFirst().status();
+        assertThat(loading.state()).isEqualTo("loading");
+        assertThat(loading.reason()).isEqualTo("snapshot-loading");
+        assertThat(loading.percent()).isNull();
+        assertThat(loading.eventAgeSeconds()).isNull();
+
+        lag(store, Map.of("assembled", 5L), Map.of("orders", landed, "customers", landed,
+                "unrelated", new TableSnapshot(2, null, null, false)));
+        var fresh = query.list().getFirst().status();
+        assertThat(fresh.state()).isEqualTo("fresh");
+        assertThat(fresh.eventAgeSeconds()).isEqualTo(6);
     }
 
     @Test
@@ -742,10 +1496,55 @@ class PipelineOutputNamesTest {
 
     private static final Instant LAG_AT = Instant.parse("2026-10-29T00:00:00Z");
     private static void lag(InMemoryStorePort store, Map<String, Long> tables) {
+        lag(store, tables, Map.of());
+    }
+
+    private static void lag(InMemoryStorePort store, Map<String, Long> tables, Map<String, TableSnapshot> snapshot) {
         var points = tables.entrySet().stream().map(entry -> MetricPoint.reading(
                 Map.of(MetricAttributes.PIPELINE_ID, "p", MetricAttributes.TABLE_ID, entry.getKey()), LAG_AT, entry.getValue())).toList();
-        store.observations().save(new Observation("p", PipelineState.RUNNING, Map.of(), Map.of(), Map.of(), null, LAG_AT,
+        store.observations().save(new Observation("p", PipelineState.RUNNING, Map.of(), snapshot, Map.of(), null, LAG_AT,
                 List.of(new MetricFact("tapstate.pipeline.lag", MetricType.GAUGE, "s", points))));
+    }
+
+    private static Map<String, Map<String, String>> buildViewFixture(InMemoryStorePort store, PipelineResource pipeline) {
+        store.artifacts().save(new DslParser().parse("""
+                version: tapstate/v1
+                kind: source
+                id: views
+                connector: mongodb
+                config: {uri: "mongodb://localhost/default_views"}
+                """));
+        io.tapstate.core.dsl.Workspace.of(store.artifacts().list());
+        var fields = List.of(new io.tapstate.spi.store.SourceField("id", "long"),
+                new io.tapstate.spi.store.SourceField("customer_id", "long"));
+        var tables = List.of("orders", "customers").stream()
+                .map(table -> new io.tapstate.spi.store.SourceTable(table, fields, List.of("id"), List.of())).toList();
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("src", "mongodb", 0L,
+                new io.tapstate.spi.store.SourceModel(tables)));
+        OpenRingGenerations.forSources(store, "src");
+        Map<String, Map<String, String>> bindings = new java.util.HashMap<>();
+        var binder = new StoreBackedDagSource.SinkWriterBinder() {
+            @Override
+            public com.hazelcast.function.SupplierEx<io.tapstate.spi.sink.SinkWriter> bind(
+                    String connector, Map<String, Object> config, io.tapstate.spi.sink.WriteMode mode,
+                    io.tapstate.spi.sink.DdlPolicy ddl, io.tapstate.spi.sink.TargetTable target,
+                    io.tapstate.core.model.PipelineNode node) {
+                throw new AssertionError("Expected a stream-keyed binding");
+            }
+
+            @Override
+            public com.hazelcast.function.SupplierEx<io.tapstate.spi.sink.SinkWriter> bind(
+                    String connector, Map<String, Object> config, io.tapstate.spi.sink.WriteMode mode,
+                    io.tapstate.spi.sink.DdlPolicy ddl, Map<String, io.tapstate.spi.sink.TargetTable> targets,
+                    io.tapstate.core.model.PipelineNode node) {
+                var collections = new java.util.HashMap<String, String>();
+                targets.forEach((stream, target) -> collections.put(stream, target.name()));
+                bindings.put(node.nodeId(), collections);
+                return () -> null;
+            }
+        };
+        new StoreBackedDagSource(store, binder).dagFor(pipeline.id());
+        return bindings;
     }
 
     private static InMemoryStorePort sources() {
@@ -756,6 +1555,7 @@ class PipelineOutputNamesTest {
                 kind: source
                 id: src
                 connector: mongodb
+                mode: cdc
                 config: {uri: "mongodb://localhost/input"}
                 tables: [orders, customers]
                 """));

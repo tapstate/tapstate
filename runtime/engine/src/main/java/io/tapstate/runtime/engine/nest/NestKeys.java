@@ -1,17 +1,20 @@
 package io.tapstate.runtime.engine.nest;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.NestJoinSplit;
 import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import io.tapstate.core.event.ConvertedValue;
 import java.util.Objects;
 
 /** Reading the few things a nest vertex needs off an event, the same way at every vertex. */
@@ -30,9 +33,30 @@ final class NestKeys {
         return valuesOf(row, fields, null);
     }
 
-    /** Only request-private preview maps may equate integral decimals with INT64 keys. */
+    /** Normalize a tuple used for matching or stored inside a state value. */
     static List<Object> valuesOf(Map<String, Object> row, List<String> fields, String namespace) {
-        boolean preview = namespace != null && namespace.startsWith(NestMaps.NAMESPACE_PREFIX + ".preview_");
+        return valuesOf(row, fields, namespace, null, null);
+    }
+
+    /** Build a map or routing key that must have a durable name outside request-private preview maps. */
+    static List<Object> stateKeyOf(Map<String, Object> row, List<String> fields, String namespace,
+            String source, String purpose) {
+        return valuesOf(row, fields, namespace, source, purpose);
+    }
+
+    /** An incomplete alternative still has a routing tuple, but will not address durable state. */
+    static List<Object> stateKeyOf(Map<String, Object> row, List<String> fields, String namespace,
+            String source, String purpose, boolean skipIncomplete) {
+        if (!skipIncomplete) return stateKeyOf(row, fields, namespace, source, purpose);
+        List<Object> key = valuesOf(row, fields, namespace);
+        if (!key.contains(null)) requireStateKey(key, fields, namespace, source, purpose);
+        return key;
+    }
+
+    private static List<Object> valuesOf(Map<String, Object> row, List<String> fields, String namespace,
+            String source, String purpose) {
+        boolean preview = isPreview(namespace);
+        boolean durable = purpose != null && namespace != null && !preview;
         List<Object> values = new ArrayList<>(fields.size());
         for (String field : fields) {
             // Unwrapped: a value a connector converted travels in a carrier, and the other side of the
@@ -40,9 +64,32 @@ final class NestKeys {
             // it, so a key built from one matches nothing and nothing reports it: the join runs, the rows
             // arrive, and the document simply never fills in. Two carriers do compare by their parts, so
             // it is the mixed pairing this is here for, not the matched one.
-            values.add(normalized(ConvertedValue.unwrap(row.get(field)), preview));
+            Object value = normalized(ConvertedValue.unwrap(row.get(field)), preview);
+            if (durable) requireStateKeyValue(value, source, field, purpose);
+            values.add(value);
         }
         return Collections.unmodifiableList(values);
+    }
+
+    /** Validate an already matched tuple just before it is used to address state. */
+    static void requireStateKey(List<Object> key, List<String> fields, String namespace,
+            String source, String purpose) {
+        if (namespace == null || isPreview(namespace)) return;
+        for (int i = 0; i < key.size(); i++) requireStateKeyValue(key.get(i), source, fields.get(i), purpose);
+    }
+
+    private static boolean isPreview(String namespace) {
+        return namespace != null && namespace.startsWith(NestMaps.NAMESPACE_PREFIX + ".preview_");
+    }
+
+    private static void requireStateKeyValue(Object value, String source, String field, String purpose) {
+        if (!NestStateKeys.supportsValue(value)) {
+            throw new TapstateException(NestError.UNSUPPORTED_KEY_TYPE,
+                    Map.of("source", source, "field", field, "purpose", purpose,
+                            "actual", value.getClass().getName(),
+                            "supported", "string, boolean, byte, short, int, long, float, double, BigInteger, BigDecimal, "
+                                    + "LocalDate, LocalTime, LocalDateTime, Instant, null"), null);
+        }
     }
 
     /**
@@ -77,6 +124,90 @@ final class NestKeys {
             }
         }
         return stripped.scale() < 0 ? stripped.setScale(0) : stripped;
+    }
+
+    /**
+     * Evaluates render-time extra equality predicates between a child row and its parent row under
+     * strict SQL null semantics ({@code null != null}) with {@link ConvertedValue} unwrapping and
+     * canonical decimal equality across numeric types (converting finite {@code double}/{@code float}
+     * via {@link BigDecimal#valueOf(double)} and {@link Float#toString(float)} rather than raw binary
+     * expansion so cross-database {@code 0.1d == NUMERIC 0.1} matches, while never coercing strings
+     * to numbers or equating {@code NaN}).
+     */
+    static boolean matchesPredicates(
+            Map<String, Object> childRow,
+            Map<String, Object> parentRow,
+            List<NestJoinSplit.MatchPredicate> predicates) {
+        if (predicates == null || predicates.isEmpty()) {
+            return true;
+        }
+        if (childRow == null || parentRow == null) {
+            return false;
+        }
+        for (NestJoinSplit.MatchPredicate predicate : predicates) {
+            Object childVal = ConvertedValue.unwrap(childRow.get(predicate.childField()));
+            Object parentVal = ConvertedValue.unwrap(parentRow.get(predicate.parentField()));
+            if (childVal == null || parentVal == null || !predicateValuesEqual(childVal, parentVal)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean predicateValuesEqual(Object left, Object right) {
+        if (isNaN(left) || isNaN(right)) {
+            return false;
+        }
+        if (left instanceof Number && right instanceof Number) {
+            return numbersEqual(left, right);
+        }
+        if (left instanceof byte[] leftBytes && right instanceof byte[] rightBytes) {
+            return Arrays.equals(leftBytes, rightBytes);
+        }
+        return left.equals(right);
+    }
+
+    private static boolean numbersEqual(Object left, Object right) {
+        if (isInfinite(left) || isInfinite(right)) {
+            return isInfinite(left) && isInfinite(right)
+                    && Double.compare(((Number) left).doubleValue(), ((Number) right).doubleValue()) == 0;
+        }
+        BigDecimal leftDec = toFiniteDecimal(left);
+        BigDecimal rightDec = toFiniteDecimal(right);
+        if (leftDec != null && rightDec != null) {
+            return leftDec.compareTo(rightDec) == 0;
+        }
+        return left.equals(right);
+    }
+
+    private static boolean isNaN(Object value) {
+        return (value instanceof Double d && Double.isNaN(d))
+                || (value instanceof Float f && Float.isNaN(f));
+    }
+
+    private static boolean isInfinite(Object value) {
+        return (value instanceof Double d && Double.isInfinite(d))
+                || (value instanceof Float f && Float.isInfinite(f));
+    }
+
+    private static BigDecimal toFiniteDecimal(Object value) {
+        if (value instanceof BigDecimal decimal) {
+            return decimal;
+        }
+        if (value instanceof BigInteger integer) {
+            return new BigDecimal(integer);
+        }
+        if (value instanceof Byte || value instanceof Short
+                || value instanceof Integer || value instanceof Long) {
+            return BigDecimal.valueOf(((Number) value).longValue());
+        }
+        if (value instanceof Double d) {
+            return BigDecimal.valueOf(d);
+        }
+        if (value instanceof Float f) {
+            return new BigDecimal(Float.toString(f));
+        }
+        return null;
     }
 
     /** The row an event carries: what it became, or what it was when that is all a deletion leaves. */
@@ -139,6 +270,10 @@ final class NestKeys {
         if (!edge.tracksKeyChanges() || event.op() != Op.UPDATE) {
             return;
         }
+        requireEarlierColumns(edge, event, compared);
+    }
+
+    static void requireEarlierColumns(NestInbound edge, Envelope event, List<String> compared) {
         List<String> missing = absentFrom(event.before(), compared);
         if (missing.isEmpty()) {
             return;
@@ -201,10 +336,21 @@ final class NestKeys {
      *
      * <p>A column that is genuinely null is left alone, which is why this asks for the key and never for
      * the value: the column is present, so the key built from it is the key the entry was written under.
+     *
+     * <p><b>A whole earlier row may leave a column out.</b> A document store keeps no field for a value it
+     * never had, so its earlier row of a document that never named anything there has no such field at all,
+     * and the entry written for that document was written under the null the absent field reads as. What
+     * tells that row from one sent with no pre-image is the rest of it: a change stream with none sends
+     * nothing, or the identity of the row and nothing else, while a whole row carries its other columns too.
+     * So an earlier row holding the identity and at least one column beyond it answers for the reference
+     * columns it leaves out, as null.
      */
     private static boolean saysWhereItPointed(Map<String, Object> was, NestLookup lookup) {
-        return was != null && was.keySet().containsAll(lookup.referenceFields())
-                && was.keySet().containsAll(lookup.referrerIdentity());
+        if (was == null || !was.keySet().containsAll(lookup.referrerIdentity())) {
+            return false;
+        }
+        return was.keySet().containsAll(lookup.referenceFields())
+                || !lookup.referrerIdentity().containsAll(was.keySet());
     }
 
     /**

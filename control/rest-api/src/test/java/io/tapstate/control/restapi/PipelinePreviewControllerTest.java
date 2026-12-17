@@ -1,5 +1,6 @@
 package io.tapstate.control.restapi;
 
+import io.tapstate.core.common.ActuationErrorDefinitions;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.control.core.PipelinePreviewCommand;
 import io.tapstate.control.core.ArtifactDraft;
@@ -15,6 +16,7 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.time.Instant;
+import java.util.Locale;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
@@ -24,6 +26,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PipelinePreviewControllerTest {
+
+    private static PipelinePreviewCommand parse(Map<?, ?> body) {
+        return PipelinePreviewController.parse(body, new ObjectMapper());
+    }
 
     @Test
     void readsARequestWithinTheByteLimit() throws IOException {
@@ -40,7 +46,7 @@ class PipelinePreviewControllerTest {
         assertThatThrownBy(() -> PipelinePreviewController.readBounded(new ByteArrayInputStream(body), 4))
                 .isInstanceOf(TapstateException.class)
                 .extracting(failure -> ((TapstateException) failure).code().code())
-                .isEqualTo("control.malformed-request");
+                .isEqualTo("TS0210001");
     }
 
     @Test
@@ -60,8 +66,25 @@ class PipelinePreviewControllerTest {
     }
 
     @Test
+    void previewAcceptsAnUnsavedViewRenameAndChecksTheSelectedNode() {
+        var view = Map.of("type", "view", "id", "newNode", "metadata", Map.of("viewId", "newView"));
+        var graph = Map.of("nodes", List.of(view), "edges", List.of(), "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
+        var candidate = Map.of("pipelineId", "orders", "mode", "dag", "name", "orders", "graph", graph);
+        var selection = Map.of("nodeId", "newNode", "revision", 3, "candidate", candidate);
+        var request = Map.of("pipelineId", "orders", "outputId", "newView", "drafts", List.of(), "draftModel", selection);
+        var command = parse(request);
+        assertThat(command.draftModel().nodeId()).isEqualTo("newNode");
+        assertThat(command.draftModel().revision()).isEqualTo(3);
+        assertThat(command.draftModel().candidateViewId()).isEqualTo("newView");
+        var wrong = Map.of("nodeId", "oldNode", "revision", 3, "candidate", candidate);
+        assertThatThrownBy(() -> parse(
+                Map.of("pipelineId", "orders", "outputId", "newView", "drafts", List.of(), "draftModel", wrong)))
+                .isInstanceOf(TapstateException.class);
+    }
+
+    @Test
     void parsesOptionalPreviewFieldsAndDraftPreconditions() {
-        PipelinePreviewCommand command = PipelinePreviewController.parse(Map.of(
+        PipelinePreviewCommand command = parse(Map.of(
                 "pipelineId", "orders", "outputId", "mongo", "rootLimit", 20, "sampleId", "sample-a",
                 "drafts", List.of(Map.of("source", "editor", "content", "candidate",
                         "expectedContentHash", "abc123"))));
@@ -71,28 +94,28 @@ class PipelinePreviewControllerTest {
         assertThat(command.rootLimit()).isEqualTo(20);
         assertThat(command.sampleId()).isEqualTo("sample-a");
         assertThat(command.drafts()).containsExactly(new ArtifactDraft("editor", "candidate", "abc123"));
-        assertThat(PipelinePreviewController.parse(Map.of("pipelineId", "orders", "drafts", List.of()))
+        assertThat(parse(Map.of("pipelineId", "orders", "drafts", List.of()))
                 .outputId()).isNull();
     }
 
     @Test
     void refusesMalformedPreviewShapesUnknownFieldsAndInvalidIntegerValues() {
-        assertThatThrownBy(() -> PipelinePreviewController.parse(null)).isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", "orders", "extra", true)))
+        assertThatThrownBy(() -> parse(null)).isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", "orders", "extra", true)))
                 .isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", " ")))
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", " ")))
                 .isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", "orders", "rootLimit", 1.5)))
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", "orders", "rootLimit", 1.5)))
                 .isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", "orders", "rootLimit", "2")))
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", "orders", "rootLimit", "2")))
                 .isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", "orders", "outputId", 3)))
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", "orders", "outputId", 3)))
                 .isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", "orders", "drafts", "bad")))
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", "orders", "drafts", "bad")))
                 .isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", "orders", "drafts",
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", "orders", "drafts",
                 List.of("bad")))).isInstanceOf(TapstateException.class);
-        assertThatThrownBy(() -> PipelinePreviewController.parse(Map.of("pipelineId", "orders", "drafts",
+        assertThatThrownBy(() -> parse(Map.of("pipelineId", "orders", "drafts",
                 List.of(Map.of("content", "ok", "unexpected", true))))).isInstanceOf(TapstateException.class);
     }
 
@@ -129,6 +152,102 @@ class PipelinePreviewControllerTest {
                 .isInstanceOf(IOException.class).hasMessageContaining("interrupted");
         assertThat(interrupted.cancelled.get()).isTrue();
         Thread.interrupted();
+    }
+
+    @Test
+    void localizesTheStreamRefusalWithoutChangingItsIdentityOrParameters() throws IOException {
+        var definition = ActuationErrorDefinitions.PREVIEW_ASSOCIATION_KEY_DROPPED;
+        var parameters = Map.<String, Object>of("relation", "orders", "field", "customer_id",
+                "transform", "orders_pre", "droppedField", "customer_id");
+        var failure = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", definition.code(), "reason", "Original reason", "params", parameters));
+        var json = new ObjectMapper();
+        for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
+            var output = new ByteArrayOutputStream();
+            PipelinePreviewController.writeEvents(json, output, new TestSession(failure), locale);
+            var payload = json.readTree(output.toByteArray()).get("payload");
+            assertThat(payload.get("code").asText()).isEqualTo(definition.code());
+            assertThat(payload.get("params")).isEqualTo(json.valueToTree(parameters));
+            assertThat(payload.get("reason").asText()).isEqualTo(
+                    io.tapstate.messages.MessageCatalog.bundled().render(definition.code(), parameters, locale).message());
+        }
+        var conflictDef = io.tapstate.core.common.PipelineDraftErrorDefinitions.REVISION_CONFLICT;
+        var conflictParams = Map.<String, Object>of("id", "orders");
+        var conflictFailure = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", conflictDef.code(), "reason", "Original conflict", "params", conflictParams));
+        for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
+            var output = new ByteArrayOutputStream();
+            PipelinePreviewController.writeEvents(json, output, new TestSession(conflictFailure), locale);
+            var payload = json.readTree(output.toByteArray()).get("payload");
+            assertThat(payload.get("code").asText()).isEqualTo(conflictDef.code());
+            assertThat(payload.get("params")).isEqualTo(json.valueToTree(conflictParams));
+            assertThat(payload.get("reason").asText()).isEqualTo(
+                    io.tapstate.messages.MessageCatalog.bundled().render(conflictDef.code(), conflictParams, locale).message());
+        }
+    }
+
+    @Test
+    void localizesAnyRegisteredCatalogFailureIncludingReasonAndSolution() throws IOException {
+        var nestDef = io.tapstate.core.common.NestErrorDefinitions.EMBED_TARGET_NOT_PARENT_KEY;
+        var nestParams = Map.<String, Object>of("embedPath", "items", "fields", "case_no",
+                "parentKey", "hospital_code, case_no");
+        var nestFailure = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", nestDef.code(), "reason", "Original reason", "params", nestParams));
+        var json = new ObjectMapper();
+        for (var locale : List.of(Locale.ENGLISH, Locale.SIMPLIFIED_CHINESE, Locale.TRADITIONAL_CHINESE)) {
+            var output = new ByteArrayOutputStream();
+            PipelinePreviewController.writeEvents(json, output, new TestSession(nestFailure), locale);
+            var payload = json.readTree(output.toByteArray()).get("payload");
+            var expected = io.tapstate.messages.MessageCatalog.bundled().render(nestDef.code(), nestParams, locale);
+            assertThat(payload.get("code").asText()).isEqualTo(nestDef.code());
+            assertThat(payload.get("params")).isEqualTo(json.valueToTree(nestParams));
+            assertThat(payload.get("reason").asText()).isEqualTo(expected.message());
+            assertThat(payload.get("solution").asText()).isEqualTo(expected.solution());
+        }
+
+        var numericDef = io.tapstate.core.common.NestErrorDefinitions.RESOLVER_VERTEX_LIMIT_EXCEEDED;
+        var numericParams = Map.<String, Object>of("vertices", 33, "limit", 32);
+        var numericFailure = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", numericDef.code(), "reason", "Original limit", "params", numericParams));
+        var numericOutput = new ByteArrayOutputStream();
+        PipelinePreviewController.writeEvents(json, numericOutput, new TestSession(numericFailure), Locale.SIMPLIFIED_CHINESE);
+        var numericPayload = json.readTree(numericOutput.toByteArray()).get("payload");
+        var expectedNumeric = io.tapstate.messages.MessageCatalog.bundled()
+                .render(numericDef.code(), numericParams, Locale.SIMPLIFIED_CHINESE);
+        assertThat(numericPayload.get("reason").asText()).isEqualTo(expectedNumeric.message());
+        assertThat(numericPayload.get("solution").asText()).isEqualTo(expectedNumeric.solution());
+
+        var unknownFailure = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", "TS9999999", "reason", "Unregistered reason", "params", Map.of("k", "v")));
+        var unknownOutput = new ByteArrayOutputStream();
+        PipelinePreviewController.writeEvents(json, unknownOutput, new TestSession(unknownFailure), Locale.SIMPLIFIED_CHINESE);
+        var unknownPayload = json.readTree(unknownOutput.toByteArray()).get("payload");
+        assertThat(unknownPayload.get("reason").asText()).isEqualTo("Unregistered reason");
+        assertThat(unknownPayload.has("solution")).isFalse();
+
+        var nonScalarParams = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", nestDef.code(), "reason", "Original non-scalar",
+                        "params", Map.of("embedPath", List.of("items"), "fields", "case_no", "parentKey", "k")));
+        var nonScalarOutput = new ByteArrayOutputStream();
+        PipelinePreviewController.writeEvents(json, nonScalarOutput, new TestSession(nonScalarParams), Locale.SIMPLIFIED_CHINESE);
+        assertThat(json.readTree(nonScalarOutput.toByteArray()).get("payload").get("reason").asText())
+                .isEqualTo("Original non-scalar");
+
+        var noParams = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", ActuationErrorDefinitions.PREVIEW_REFUSED.code(), "reason", "Explicit refusal"));
+        var noParamsOutput = new ByteArrayOutputStream();
+        PipelinePreviewController.writeEvents(json, noParamsOutput, new TestSession(noParams), Locale.SIMPLIFIED_CHINESE);
+        var noParamsPayload = json.readTree(noParamsOutput.toByteArray()).get("payload");
+        assertThat(noParamsPayload.get("reason").asText()).isEqualTo("Explicit refusal");
+        assertThat(noParamsPayload.has("solution")).isFalse();
+
+        var booleanParam = new PipelinePreviewEvent("run", "candidate", 1, "run.failed", Instant.EPOCH,
+                Map.of("code", io.tapstate.core.common.PipelineDraftErrorDefinitions.NOT_FOUND.code(),
+                        "reason", "Original", "params", Map.of("id", true)));
+        var booleanOutput = new ByteArrayOutputStream();
+        PipelinePreviewController.writeEvents(json, booleanOutput, new TestSession(booleanParam), Locale.ENGLISH);
+        assertThat(json.readTree(booleanOutput.toByteArray()).get("payload").get("reason").asText())
+                .contains("true");
     }
 
     @Test

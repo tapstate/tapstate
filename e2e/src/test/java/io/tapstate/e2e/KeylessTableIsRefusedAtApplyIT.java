@@ -7,7 +7,13 @@ import io.tapstate.testsupport.DockerGate;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
+import com.mongodb.client.MongoClients;
+import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.common.JsonReader;
+import java.time.Duration;
+import java.util.List;
 import java.util.LinkedHashMap;
+import org.bson.Document;
 import java.util.Map;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -37,7 +43,7 @@ class KeylessTableIsRefusedAtApplyIT {
 
     private static final String SOURCE_ID = "src_keyless";
     private static final String TARGET_ID = "tgt_keyless";
-    private static final String UPSERT_NEEDS_KEY = "dsl.upsert-needs-key";
+    private static final String UPSERT_NEEDS_KEY = "TS0010023";
 
     /** No primary key, no unique index: nothing a write could be matched to a row by. */
     private static final String KEYLESS = "events";
@@ -101,6 +107,99 @@ class KeylessTableIsRefusedAtApplyIT {
         }
     }
 
+    @Test
+    @DisplayName("a nest with a keyed root and a keyless embedded child is accepted on upsert")
+    void aNestWithAKeyedRootAndKeylessEmbeddedChildIsAcceptedOnUpsert() throws Exception {
+        try (var sql = DriverManager.getConnection(mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
+                var ddl = sql.createStatement();
+                var storage = PreparedNativeStore.create();
+                var server = Tiers.IN_PROCESS.launch(storage)) {
+            ddl.execute("CREATE TABLE IF NOT EXISTS nest_cases (seq BIGINT PRIMARY KEY, label VARCHAR(64))");
+            ControlPlane control = NumericSource.connected(server, storage);
+            Map<String, Object> config = NumericSource.config(mysql);
+            String target = SharedMongo.replicaSetUrl("keyless_child_nest_target");
+
+            control.discoverSchema(SOURCE_ID, "mysql", config);
+
+            Map<String, String> validNest = new LinkedHashMap<>();
+            validNest.put("src_keyless.tap.yml", """
+                    version: tapstate/v1
+                    kind: source
+                    id: %s
+                    connector: mysql
+                    config: { host: %s, port: %s, database: %s, username: %s, password: %s }
+                    mode: cdc
+                    tables: [ nest_cases, %s ]
+                    """.formatted(SOURCE_ID, config.get("host"), config.get("port"), config.get("database"),
+                    config.get("username"), config.get("password"), KEYLESS));
+            validNest.put("tgt_keyless.tap.yml", """
+                    version: tapstate/v1
+                    kind: source
+                    id: %s
+                    connector: mongodb
+                    config: { uri: "%s" }
+                    """.formatted(TARGET_ID, target));
+            validNest.put("pipeline.tap.yml", """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: nested_upsert_pipeline
+                    source: %s
+                    transforms:
+                      - id: case_nest
+                        type: nest
+                        from:
+                          root: %s.nest_cases
+                          child: %s.%s
+                        root:
+                          from: root
+                          embed:
+                            - from: child
+                              on: { seq: seq }
+                              as: object
+                              path: event_detail
+                    serve:
+                      from: case_nest
+                      sync:
+                        - id: out
+                          source: %s
+                          write_mode: upsert
+                    """.formatted(SOURCE_ID, SOURCE_ID, SOURCE_ID, KEYLESS, TARGET_ID));
+
+            assertThatCode(() -> control.apply(validNest)).doesNotThrowAnyException();
+
+            Map<String, String> keylessRootNest = new LinkedHashMap<>(validNest);
+            keylessRootNest.put("pipeline.tap.yml", """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: keyless_root_nest_pipeline
+                    source: %s
+                    transforms:
+                      - id: broken_nest
+                        type: nest
+                        from:
+                          root: %s.%s
+                          child: %s.nest_cases
+                        root:
+                          from: root
+                          embed:
+                            - from: child
+                              on: { seq: seq }
+                              as: object
+                              path: case_detail
+                    serve:
+                      from: broken_nest
+                      sync:
+                        - id: out
+                          source: %s
+                          write_mode: upsert
+                    """.formatted(SOURCE_ID, SOURCE_ID, KEYLESS, SOURCE_ID, TARGET_ID));
+
+            ControlPlane.Refusal refusal = control.applyExpectingRefusal(keylessRootNest);
+            assertThat(refusal.code()).isEqualTo(UPSERT_NEEDS_KEY);
+            assertThat(refusal.params()).containsEntry("table", KEYLESS);
+        }
+    }
+
     /**
      * Pinned as it behaves, not as it ought to: a unique index over a non-null column could carry an
      * upsert, and is refused anyway, because the connector counts only a primary-key constraint as a
@@ -154,6 +253,101 @@ class KeylessTableIsRefusedAtApplyIT {
                     .as("a report is what comes back - not a stack trace laundered into a message")
                     .doesNotContain("NullPointerException");
         }
+    }
+
+    @Test
+    void droppingOnlyTheSelectedUniqueIndexWithdrawsTheSavedCandidateAndRefusesPublication() throws Exception {
+        String table = "orders_by_number";
+        String pipeline = "key_selection";
+        String endpoint = "/api/pipelines/" + pipeline + "/draft";
+        try (var sql = DriverManager.getConnection(mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
+                var ddl = sql.createStatement();
+                var storage = PreparedNativeStore.create();
+                var server = Tiers.IN_PROCESS.launch(storage);
+                var mongo = MongoClients.create(storage.cacheUri())) {
+            ddl.execute("CREATE TABLE orders_by_number (id BIGINT PRIMARY KEY, order_no BIGINT NOT NULL,"
+                    + " optional_ref BIGINT NULL, UNIQUE KEY uq_order (order_no), UNIQUE KEY uq_optional (optional_ref))");
+            var control = NumericSource.connected(server, storage);
+            var config = NumericSource.config(mysql);
+            var definitions = workspace(config, SharedMongo.replicaSetUrl("index_removal_target"), table, "");
+            definitions.remove("pipeline.tap.yml");
+            control.apply(definitions);
+            control.discoverSchema(SOURCE_ID, "mysql", config);
+            var graph = Map.of("nodes", List.of(
+                    Map.of("id", "input", "type", "source", "sourceId", SOURCE_ID, "table", table),
+                    Map.of("id", "retained", "type", "filter", "config", Map.of("expr", "true")),
+                    Map.of("id", "sink", "type", "target", "sourceId", TARGET_ID, "table", "archive_orders",
+                            "config", Map.of("matchFields", List.of("order_no")))),
+                    "edges", List.of(Map.of("id", "in", "source", "input", "target", "retained"),
+                            Map.of("id", "out", "source", "retained", "target", "sink")),
+                    "viewport", Map.of("x", 0, "y", 0, "zoom", 1));
+            control.createPipelineDraft(pipeline, Map.of("pipelineId", pipeline, "mode", "dag", "graph", graph));
+
+            var initial = savedTableModel(control, endpoint, null);
+            var before = (Map<?, ?>) initial.get("model");
+            assertThat(keyNames(before)).contains(List.of("id"), List.of("order_no")).doesNotContain(List.of("optional_ref"));
+            var published = control.sourceRequest("POST", endpoint + ":publish", Map.of("revision", 1), null, 200);
+            assertThat(((Map<?, ?>) JsonReader.parse(published.body())).get("warnings")).isEqualTo(List.of());
+            var artifact = control.artifact(pipeline).orElseThrow();
+            var history = SystemCollections.CACHE_DERIVED_SCHEMAS.on(mongo.getDatabase(storage.cacheDatabase()));
+            var historyId = new Document("_id", pipeline + ".retained");
+            var recorded = history.find(historyId).first();
+            assertThat(recorded).isNotNull();
+            assertThat(recorded.getList("versions", Document.class)).hasSize(1);
+            var physicalHistory = history.find(com.mongodb.client.model.Filters.regex("_id",
+                    "^key_selection\\.[^.]+\\.orders_by_number$")).first();
+            assertThat(physicalHistory).isNotNull();
+            assertThat(physicalHistory.getList("versions", Document.class)).hasSize(1);
+
+            ddl.execute("ALTER TABLE orders_by_number DROP INDEX uq_order");
+            control.discoverSchema(SOURCE_ID, "mysql", config);
+            var refreshed = savedTableModel(control, endpoint, (String) initial.get("modelId"));
+            var after = (Map<?, ?>) refreshed.get("model");
+            assertThat(after.get("fields")).isEqualTo(before.get("fields"));
+            assertThat(after.get("physicalModelFingerprint")).isNotEqualTo(before.get("physicalModelFingerprint"));
+            assertThat(keyNames(after)).containsExactly(List.of("id"));
+            var allowed = control.sourceRequest("POST", endpoint + ":publish", Map.of("revision", 1), null, 200);
+            assertThat(((Map<?, ?>) JsonReader.parse(allowed.body())).get("published")).isEqualTo(Boolean.TRUE);
+            assertThat(control.artifact(pipeline).orElseThrow().canonicalForm()).isEqualTo(artifact.canonicalForm());
+            var lastPublished = control.artifact(pipeline).orElseThrow();
+            var lastLogicalHistory = history.find(historyId).first();
+            var physicalId = new Document("_id", physicalHistory.get("_id"));
+            var lastPhysicalHistory = history.find(physicalId).first();
+
+            ddl.execute("ALTER TABLE orders_by_number DROP COLUMN order_no");
+            control.discoverSchema(SOURCE_ID, "mysql", config);
+            var refused = control.sourceResponse("POST", endpoint + ":publish", Map.of("revision", 1), null);
+            assertThat(refused.statusCode()).as(refused.body()).isBetween(400, 499);
+            assertThat(refused.body()).contains("archive_orders.match_fields", "order_no");
+            assertThat(control.artifact(pipeline).orElseThrow()).isEqualTo(lastPublished);
+            assertThat(history.find(historyId).first()).isEqualTo(lastLogicalHistory);
+            assertThat(history.find(physicalId).first()).isEqualTo(lastPhysicalHistory);
+        }
+    }
+
+    private static Map<?, ?> savedTableModel(ControlPlane control, String endpoint, String previousId) throws Exception {
+        long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        Map<?, ?> latest = Map.of();
+        while (System.nanoTime() < deadline) {
+            var response = control.sourceRequest("POST", endpoint + ":node-models",
+                    Map.of("revision", 1, "nodeIds", List.of("sink")), null, 200);
+            var outputs = (List<?>) ((Map<?, ?>) JsonReader.parse(response.body())).get("outputs");
+            if (!outputs.isEmpty()) {
+                latest = (Map<?, ?>) outputs.getFirst();
+                if (latest.get("model") instanceof Map<?, ?> && latest.get("modelId") instanceof String id
+                        && !id.equals(previousId)) return latest;
+            }
+            Await.pauseBeforeNextPoll(Duration.ofMillis(100));
+        }
+        throw new AssertionError("saved target model did not refresh: " + latest);
+    }
+
+    private static List<List<?>> keyNames(Map<?, ?> model) {
+        var result = new java.util.ArrayList<List<?>>();
+        for (var key : (List<?>) model.get("candidateKeys")) {
+            result.add((List<?>) ((Map<?, ?>) ((Map<?, ?>) key).get("sourceIdentity")).get("fields"));
+        }
+        return result;
     }
 
     /** Both shapes in one database, so a single discovery reports them together. */

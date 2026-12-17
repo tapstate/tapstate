@@ -1,9 +1,15 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain.StorageStatusRead;
 import io.tapstate.control.core.ControlError;
+import io.tapstate.control.core.DefaultSourceVerification;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.spi.store.StorageBinding;
+import io.tapstate.spi.store.StorageSetupStateStore;
 import io.tapstate.core.common.TapstateException;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.servlet.HandlerExecutionChain;
@@ -28,6 +34,35 @@ class StorageRootConfigurationTest {
         verify(root, never()).snapshotProjection(any());
     }
 
+    @Test void statusPublishesTheAuditedSourceVerificationOnlyForItsLiveBusinessOwner() {
+        var original = mock(StorageRuntime.Bound.class);
+        var binding = mock(StorageBinding.class);
+        when(original.binding()).thenReturn(binding);
+        var owner = spy(new NativeBusinessContext(mock(StorageRoot.class, RETURNS_DEEP_STUBS), original, null));
+        var application = mock(GenericApplicationContext.class);
+        ReflectionTestUtils.setField(owner, "context", application);
+        var verifier = mock(DefaultSourceVerification.class);
+        when(application.getBean(DefaultSourceVerification.class)).thenReturn(verifier);
+        var source = Optional.of(mock(SourceResource.class));
+        var report = mock(DefaultSourceVerification.Verification.class);
+        when(verifier.snapshot(source)).thenReturn(report);
+        var setup = mock(StorageSetupStateStore.View.class);
+        var snapshot = new StorageStatusRead(setup, Optional.empty(), 1, source);
+
+        assertThat(owner.applicationDataVerification(snapshot).status()).isEqualTo(DefaultSourceVerification.Status.UNKNOWN);
+        doReturn(true).when(owner).available();
+        when(setup.binding()).thenReturn(Optional.of(mock(StorageBinding.class)));
+        assertThat(owner.applicationDataVerification(snapshot).status()).isEqualTo(DefaultSourceVerification.Status.UNKNOWN);
+        verifyNoInteractions(verifier);
+
+        when(setup.binding()).thenReturn(Optional.of(binding));
+        assertThat(owner.applicationDataVerification(snapshot)).isSameAs(report);
+        doThrow(StorageRuntime.unavailable()).when(original).requireBusiness();
+        assertThat(owner.applicationDataVerification(snapshot).status()).isEqualTo(DefaultSourceVerification.Status.UNKNOWN);
+        verify(verifier).snapshot(source);
+        verifyNoMoreInteractions(verifier);
+    }
+
     @Test void theRootSnapshotIncludesTheCurrentBusinessVerification() {
         var root = root();
         var cloud = mock(CloudRuntimeSettings.class);
@@ -48,12 +83,16 @@ class StorageRootConfigurationTest {
         when(bindings.cachePreparation()).thenReturn(Optional.of(new io.tapstate.spi.store.CachePreparation("setup", scope)));
         when(configuration.recoveryCommands()).thenReturn(recovery);
         when(recovery.current(scope)).thenReturn(Optional.empty());
+        when(configuration.storageStatusRead(anyBoolean())).thenAnswer(ignored ->
+                new io.tapstate.adapters.mongostore.MongoConfigurationDomain.StorageStatusRead(
+                        new io.tapstate.spi.store.StorageSetupStateStore.View(states.load(), Optional.empty(), bindings.cachePreparation()),
+                        Optional.empty(), 0, Optional.empty()));
         var business = mock(NativeBusinessContext.class);
         when(root.runtime().business()).thenReturn(Optional.of(business));
         var verified = new io.tapstate.control.core.DefaultSourceVerification.Verification(
                 io.tapstate.control.core.DefaultSourceVerification.Status.PASSED,
                 java.time.Instant.parse("2026-10-26T01:00:00Z"), java.time.Instant.parse("2026-10-26T01:10:00Z"));
-        when(business.applicationDataVerification()).thenReturn(verified);
+        when(business.applicationDataVerification(any())).thenReturn(verified);
         var caller = io.tapstate.control.core.StorageControlAccess.ordinary(io.tapstate.spi.store.StorageBinding.Mode.OP,
                 setup, scope, io.tapstate.control.core.TapstatePrincipal.humanJwt(new io.tapstate.control.core.VerifiedToken(
                         "admin", io.tapstate.control.core.Scope.ADMIN)), null, () -> {});

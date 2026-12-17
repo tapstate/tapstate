@@ -51,9 +51,9 @@ def push_overlaps_pr(events, body):
     else:
         remaining = re.split(r'^    \S', push[branches.end():], maxsplit=1, flags=re.M)[0]
         names = [scalar(item) for item in re.findall(r'^      - (.*)', remaining, re.M)]
-    # Automatic full tests belong to PRs; the integration branch is tested on merge.
-    # Reject wildcard/feature push subscriptions even when they look path-disjoint.
-    return names != ['main']
+    # PRs exercise feature heads. Protected main and maintenance targets also verify
+    # the resulting commit after merge. All other branch push patterns duplicate PR work.
+    return names not in (['main'], ['main', 'maintenance/*'])
 
 
 def runs(text):

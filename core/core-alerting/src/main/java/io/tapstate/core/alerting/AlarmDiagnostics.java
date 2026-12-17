@@ -55,13 +55,18 @@ public final class AlarmDiagnostics {
                 Long.toString(rule.revision()), Long.toString(rule.generation()), rule.producerIncarnation()));
     }
 
-    /** Only the just-accepted BAD observation may supply occurrence evidence. Computing a history is not durable acceptance. */
+    /** Captures the accepted observation for an episode. CACHE RTT also retains good and recovery readings. */
     public static Optional<History> attach(AlertSnapshot accepted, AlertSignal signal, SafeTrace trace, History previous) {
         Objects.requireNonNull(accepted, "accepted"); Objects.requireNonNull(signal, "signal"); Objects.requireNonNull(trace, "trace");
+        boolean cacheLatency = CacheRtt.TYPE.equals(accepted.rule().key().typeId());
+        boolean duringEpisode = accepted.status() == AlertSnapshot.Status.FIRING
+                && (cacheLatency || signal.condition() == AlertSignal.Condition.BAD);
+        boolean atRecovery = cacheLatency && accepted.status() == AlertSnapshot.Status.RESOLVED
+                && accepted.episode() != null && signal.observedAt().equals(accepted.episode().recoveredAt());
         AlertRule rule = accepted.rule();
         var episode = accepted.episode();
-        if (!accepted.enabled() || accepted.status() != AlertSnapshot.Status.FIRING || accepted.quality() != AlertSnapshot.Quality.VALID
-                || episode == null || episode.endedAt() != null || signal.condition() != AlertSignal.Condition.BAD
+        if (!accepted.enabled() || !(duringEpisode || atRecovery) || accepted.quality() != AlertSnapshot.Quality.VALID
+                || episode == null || signal.condition() == AlertSignal.Condition.UNKNOWN
                 || !rule.key().equals(signal.key()) || rule.revision() != signal.revision() || rule.generation() != signal.generation()
                 || !rule.producerIncarnation().equals(signal.producerIncarnation()) || accepted.lastSequence() != signal.sequence()
                 || !signal.observedAt().equals(accepted.lastObservedAt()) || signal.observedAt().isBefore(episode.firedAt())) {

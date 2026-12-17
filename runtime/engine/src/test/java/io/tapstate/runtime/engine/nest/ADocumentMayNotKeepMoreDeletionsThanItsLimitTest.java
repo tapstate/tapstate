@@ -23,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -76,7 +77,7 @@ class ADocumentMayNotKeepMoreDeletionsThanItsLimitTest {
         assertThatThrownBy(() -> feed(processor, FROM_POLICIES,
                 policyGone(5, "c1", "p1"), policyGone(6, "c1", "p2"), policyGone(7, "c1", "p3")))
                 .isInstanceOf(TapstateException.class)
-                .hasMessageContaining("nest.tombstone-limit-exceeded")
+                .hasMessageContaining("TS0490022")
                 .hasMessageContaining("tombstones=3")
                 .hasMessageContaining("limit=2");
     }
@@ -124,6 +125,34 @@ class ADocumentMayNotKeepMoreDeletionsThanItsLimitTest {
         processor.tryProcess();
 
         assertThat(store.load(CUSTOMER_1).tombstones()).isZero();
+    }
+
+    @Test
+    void aSweepReusesTheFloorAndGivesLaterCandidatesATurn() throws Exception {
+        AtomicLong now = new AtomicLong(1_000L);
+        AssemblerProcessor processor = new AssemblerProcessor(TOPOLOGY.assembler(), TOPOLOGY.slots(), store,
+                "doc", null, null, floor, NestSettings.defaults(), now::get);
+        processor.init(outbox, new TestProcessorContext());
+
+        for (int i = 0; i <= 128; i++) {
+            String id = "c" + i;
+            feed(processor, ROOT_ROWS, customer(1, id));
+            feed(processor, FROM_POLICIES, policy(2, id, "p" + i),
+                    policyGone(i == 128 ? 3 : 5, id, "p" + i));
+        }
+        floor.at("policy", at(4));
+
+        processor.tryProcess();
+
+        assertThat(floor.reads).isOne();
+        assertThat(store.load(List.of("c128")).tombstones()).isEqualTo(1);
+
+        now.addAndGet(1_000L);
+        processor.tryProcess();
+
+        assertThat(floor.reads).isEqualTo(2);
+        assertThat(store.load(List.of("c128")).tombstones()).isZero();
+        assertThat(store.load(List.of("c0")).tombstones()).isEqualTo(1);
     }
 
     @Test

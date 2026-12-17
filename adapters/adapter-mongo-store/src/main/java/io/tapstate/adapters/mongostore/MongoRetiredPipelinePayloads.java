@@ -4,6 +4,7 @@ import com.mongodb.ReadConcern;
 import com.mongodb.TransactionOptions;
 import com.mongodb.WriteConcern;
 import com.mongodb.client.*;
+import com.mongodb.client.model.DeleteOptions;
 import io.tapstate.spi.store.*;
 import org.bson.Document;
 import java.util.*;
@@ -55,7 +56,9 @@ final class MongoRetiredPipelinePayloads implements RetiredPipelinePayloads {
                         var table=MongoCacheOperatorStateStore.table(OperatorPlacement.Resource.valueOf(location.getString("resource")));
                         var address=new Document("scope",scope).append("database",target.getName()).append("resource",location.getString("resource"))
                                 .append("stepId",location.getString("stepId")).append("pathId",location.getString("pathId")).append("namespace",location.getString("namespace"));
-                        deleted+=reclaimRows(session,table.on(target),new Document("_id.placement",address),256-(int)deleted);
+                        // Seek the selected IDs without scanning the rest of the retired placement.
+                        deleted+=reclaimRows(session,table.on(target),new Document("_id.placement",address),256-(int)deleted,
+                                new DeleteOptions().hintString("_id_"));
                         if(deleted>=256)break;
                     }
                     if(deleted<256)for(var shape:inventory.getList("shapes",Document.class)) {
@@ -70,14 +73,27 @@ final class MongoRetiredPipelinePayloads implements RetiredPipelinePayloads {
                     }
                     // A clear preserves samples under their existing TTL. Logical deletion authorizes
                     // history cleanup only for each separately verified, frozen original scope.
-                    if (deleted < 256 && historyRetired(session, old, inventory))
+                    if (deleted < 256 && historyRetired(session, old, inventory)) {
                         deleted += reclaimRows(session, SystemCollections.CACHE_PIPELINE_RATE_HISTORY.on(database),
                                 new Document("scope", scope), 256 - (int) deleted);
+                        for (var history : List.of(SystemCollections.CACHE_PIPELINE_NODE_MINUTES,
+                                SystemCollections.CACHE_PIPELINE_EXECUTION_GRAPHS)) {
+                            if (deleted >= 256) break;
+                            deleted += reclaimRows(session, history.on(database), new Document("_id.scope", scope),
+                                    256 - (int) deleted);
+                        }
+                    }
+                    if (deleted < 256)
+                        deleted += MongoCachePipelineRunProgressStore.deleteOriginal(database, session, old);
                     var payloads=List.of(
                             java.util.Map.entry(SystemCollections.DIRECT_BATCHES,new Document("_id.channel.scope",scope)),
                             java.util.Map.entry(SystemCollections.DIRECT_CHANNEL_OFFSETS,new Document("_id.scope",scope)),
                             java.util.Map.entry(SystemCollections.CACHE_SINK_PREPARATIONS,MongoSinkPreparationStore.scopeFilter(old)),
                             java.util.Map.entry(SystemCollections.CACHE_DERIVED_SCHEMAS,new Document("scope",scope)),
+                            java.util.Map.entry(SystemCollections.CACHE_CLUSTER_CAPACITY_OCCUPANCY,
+                                    new Document("scope",scope).append("preparationId",original.preparationId()).append("receiptCount",0L)),
+                            java.util.Map.entry(SystemCollections.CACHE_CLUSTER_RECOVERY_QUEUE,
+                                    new Document("scope",scope).append("preparationId",original.preparationId())),
                             java.util.Map.entry(SystemCollections.CACHE_SNAPSHOT_COUNTS,new Document("_id.scope",scope)),
                             java.util.Map.entry(SystemCollections.CACHE_SNAPSHOT_ORDERS,new Document("_id",scope)));
                     if(deleted<256)for(var payload:payloads) {
@@ -119,10 +135,13 @@ final class MongoRetiredPipelinePayloads implements RetiredPipelinePayloads {
         });
     }
     private static long reclaimRows(ClientSession session,MongoCollection<Document> table,Document filter,int remaining) {
+        return reclaimRows(session,table,filter,remaining,new DeleteOptions());
+    }
+    private static long reclaimRows(ClientSession session,MongoCollection<Document> table,Document filter,int remaining,DeleteOptions options) {
         if(remaining<=0)return 0;var ids=new ArrayList<Object>();
         for(var row:table.find(session,filter).projection(new Document("_id",1)).limit(remaining))ids.add(row.get("_id"));
         if(ids.isEmpty())return 0;
-        return table.deleteMany(session,new Document("$and",List.of(filter,new Document("_id",new Document("$in",ids))))).getDeletedCount();
+        return table.deleteMany(session,new Document("$and",List.of(filter,new Document("_id",new Document("$in",ids)))),options).getDeletedCount();
     }
     private void requireScope(PipelineIntentScope scope) {
         if(!business.clusterId().equals(scope.clusterId()) || business.bindingVersion()!=scope.bindingVersion() || !business.cacheIncarnation().equals(scope.cacheIncarnation()))throw MongoPipelineRetirementFacts.fenced();

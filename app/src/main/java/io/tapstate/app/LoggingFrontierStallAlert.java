@@ -21,10 +21,8 @@ import org.slf4j.LoggerFactory;
  * rotates past it either: the pipeline simply cannot resume any more, and neither can anything else
  * mining the same chain. Nobody is going to notice this by watching, so it is said.
  *
- * <p>The line names which of the two pins it is, because the two are worked on from opposite ends and the
- * duration alone would send someone looking without saying where. Where the distance is not reported at
- * all the line says so rather than showing a zero: no distance means the chain never advanced, and zero
- * means a frontier sitting on its bound, which is a chain that has been advancing.
+ * <p>A measured distance identifies which end of the pipeline needs attention. Zero means the frontier
+ * reached its bound. When the distance is unmeasured, both the gap and the cause are reported as unknown.
  *
  * <p>The crossing is coded and the recovery is not, because there is no severity that means "this is
  * fine" and dressing an all-clear as a warning would be worse than not coding it. The recovery names the
@@ -38,7 +36,7 @@ final class LoggingFrontierStallAlert implements FrontierStallAlert {
 
     private static final Logger LOG = LoggerFactory.getLogger(LoggingFrontierStallAlert.class);
 
-    /** What a number that is not there is called, so a missing one does not read as a truncated line. */
+    /** The marker for an unmeasured gap or an undetermined cause. */
     private static final String UNKNOWN = "unknown";
 
     @Override
@@ -66,11 +64,12 @@ final class LoggingFrontierStallAlert implements FrontierStallAlert {
     }
 
     /**
-     * Which of the two pins this is, in the words an operator acts on. Not a code of its own: it is one
-     * finding with two shapes, and splitting it into two codes would have whoever greps for one of them
-     * miss the other half of the same condition.
+     * The cause indicated by a measured gap, in the words an operator acts on.
      */
     private static String cause(FrontierStall stall) {
+        if (stall.gap().isEmpty()) {
+            return UNKNOWN;
+        }
         return stall.starvedOfPositions()
                 ? "starved of positions to advance to"
                 : "held back by changes still pending upstream";

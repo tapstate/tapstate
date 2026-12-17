@@ -1,6 +1,7 @@
 package io.tapstate.control.core;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.aggregate.AggregateStepSpec;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.PipelineResource;
@@ -38,8 +39,16 @@ import java.util.concurrent.Semaphore;
 
 /** Compiles unsaved candidates before opening a bounded, read-only Pipeline preview session. */
 public final class PipelinePreviewService {
+    private static final String KIND_KEY = "kind";
+    private static final String ORIGIN_KEY = "origin";
+    private static final String ANNOTATION_KEY = "annotation";
+    private static final String COUNT_EFFECT_KEY = "countEffect";
+    private static final String COMPUTED = "computed";
+    private static final String UNKNOWN = "unknown";
 
     public static final int DEFAULT_ROOT_LIMIT = 100;
+    public static final int MAX_ROOT_LIMIT = PipelinePreviewRequest.MAX_ROOT_LIMIT;
+    public static final int MAX_SAMPLE_ID_LENGTH = PipelinePreviewRequest.MAX_SAMPLE_ID_LENGTH;
     public static final Duration DEADLINE = Duration.ofSeconds(45);
     public static final int MAX_DRAFTS = 256;
     public static final long MAX_DRAFT_BYTES = 4L * 1024L * 1024L;
@@ -105,7 +114,7 @@ public final class PipelinePreviewService {
                     .toList();
             request = new PipelinePreviewRequest(
                     runId, principal, pipelineId, output.id(), rootLimit, sampleId, candidateHash,
-                    canonical, deadline);
+                    canonical, deadline, command.draftModel());
             spec = new PipelinePreviewExecutionSpec(
                     pipelineId, candidateHash, publicPipeline(pipeline, output), output.id(), output.kind(),
                     rootLimit, "best-effort", contexts(pipeline, resources));
@@ -235,7 +244,7 @@ public final class PipelinePreviewService {
         List<Map<String, Object>> contexts = new ArrayList<>();
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("id", "root");
-        root.put("kind", "root");
+        root.put(KIND_KEY, "root");
         root.put("sourceIds", pipeline.sourceIds());
         root.put("pointerPatterns", List.of());
         contexts.add(Map.copyOf(root));
@@ -258,7 +267,7 @@ public final class PipelinePreviewService {
         String path = parent.isEmpty() ? segment : parent + "/" + segment;
         Map<String, Object> relation = new LinkedHashMap<>();
         relation.put("id", "relation:" + stepId + ":" + path);
-        relation.put("kind", "relation");
+        relation.put(KIND_KEY, "relation");
         relation.put("stepId", stepId);
         relation.put("path", path);
         relation.put("parentPath", parent);
@@ -276,65 +285,125 @@ public final class PipelinePreviewService {
         }
     }
 
+    private static void addMapEffects(TransformBody.MapProjection map, List<Map<String, Object>> effects,
+            List<String> pointers) {
+        map.fields().forEach((output, rule) -> {
+            String pointer = pointerField(output);
+            effects.add(mapEffect(pointer, output, rule));
+            pointers.add(pointer);
+        });
+        if (map.softDelete() != null) {
+            // Not a constant: the step writes false on live rows and true on the update a delete
+            // becomes, so it reads as a value the step works out per row.
+            String pointer = pointerField(map.softDelete());
+            effects.add(Map.of("pointer", pointer, KIND_KEY, COMPUTED, ORIGIN_KEY, COMPUTED,
+                    ANNOTATION_KEY, "map: soft_delete (true where the source row was deleted)"));
+            pointers.add(pointer);
+        }
+    }
+
+    private static Map<String, Object> mapEffect(String pointer, String output, FieldRule rule) {
+        Map<String, Object> effect = new LinkedHashMap<>();
+        effect.put("pointer", pointer);
+        if (rule instanceof FieldRule.Drop) {
+            effect.put(KIND_KEY, "removed");
+            effect.put(ANNOTATION_KEY, "map: drop " + output);
+        } else if (rule instanceof FieldRule.Rename rename) {
+            effect.put(KIND_KEY, "renamed");
+            effect.put(ORIGIN_KEY, rename.sourceField());
+            effect.put(ANNOTATION_KEY, "map: rename " + rename.sourceField() + " -> " + output);
+        } else if (rule instanceof FieldRule.Computed computed) {
+            effect.put(KIND_KEY, COMPUTED);
+            effect.put(ORIGIN_KEY, COMPUTED);
+            effect.put(ANNOTATION_KEY, "map: " + abbreviate(computed.celExpr()));
+        } else if (rule instanceof FieldRule.Literal) {
+            effect.put(KIND_KEY, "literal");
+            effect.put(ORIGIN_KEY, "literal");
+            effect.put(ANNOTATION_KEY, "map: literal");
+        }
+        return Map.copyOf(effect);
+    }
+
     private static Map<String, Object> transformContext(Step step, TransformBody body) {
-        String type = body == null ? "unknown" : body.type();
+        String type = body == null ? UNKNOWN : body.type();
         Map<String, Object> context = new LinkedHashMap<>();
         context.put("id", "transform:" + step.id());
-        context.put("kind", "transform");
+        context.put(KIND_KEY, "transform");
         context.put("stepId", step.id());
         context.put("type", type);
         List<Map<String, Object>> effects = new ArrayList<>();
         List<String> pointers = new ArrayList<>();
-        boolean pointerPatternsComplete = true;
-        if (body instanceof TransformBody.MapProjection map) {
-            map.fields().forEach((output, rule) -> {
-                String pointer = pointerField(output);
-                Map<String, Object> effect = new LinkedHashMap<>();
-                effect.put("pointer", pointer);
-                if (rule instanceof FieldRule.Drop) {
-                    effect.put("kind", "removed");
-                    effect.put("annotation", "map: drop " + output);
-                } else if (rule instanceof FieldRule.Rename rename) {
-                    effect.put("kind", "renamed");
-                    effect.put("origin", rename.sourceField());
-                    effect.put("annotation", "map: rename " + rename.sourceField() + " -> " + output);
-                } else if (rule instanceof FieldRule.Computed computed) {
-                    effect.put("kind", "computed");
-                    effect.put("origin", "computed");
-                    effect.put("annotation", "map: " + abbreviate(computed.celExpr()));
-                } else if (rule instanceof FieldRule.Literal) {
-                    effect.put("kind", "literal");
-                    effect.put("origin", "literal");
-                    effect.put("annotation", "map: literal");
-                }
-                effects.add(Map.copyOf(effect));
-                pointers.add(pointer);
-            });
-        } else if (body instanceof TransformBody.Unwind unwind) {
-            pointers.add(pointerPath(unwind.path()));
-            if (unwind.includeArrayIndex() != null && !unwind.includeArrayIndex().isBlank()) {
-                pointers.add(pointerField(unwind.includeArrayIndex()));
-            }
-            context.put("countEffect", "fan-out");
-        } else if (body instanceof TransformBody.Filter) {
-            context.put("countEffect", "drop");
-        } else if (body instanceof TransformBody.Js) {
-            context.put("origin", "unknown");
-            context.put("lastChangedBy", step.id());
-            context.put("determinism", "unknown");
-            pointerPatternsComplete = false;
-        } else if (body instanceof TransformBody.Union) {
-            context.put("countEffect", "merge");
-        } else if (body instanceof TransformBody.Nest) {
-            context.put("countEffect", "assemble");
-        } else if (body instanceof TransformBody.Join) {
-            context.put("countEffect", "join");
-            pointerPatternsComplete = false;
-        }
+        boolean pointerPatternsComplete = applyTransformDetails(step, body, context, effects, pointers);
         context.put("pointerPatterns", List.copyOf(pointers));
         context.put("pointerPatternsComplete", pointerPatternsComplete);
         context.put("effects", List.copyOf(effects));
         return Map.copyOf(context);
+    }
+
+    private static boolean applyTransformDetails(
+            Step step,
+            TransformBody body,
+            Map<String, Object> context,
+            List<Map<String, Object>> effects,
+            List<String> pointers) {
+        if (body instanceof TransformBody.MapProjection map) {
+            addMapEffects(map, effects, pointers);
+            return true;
+        }
+        if (body instanceof TransformBody.Unwind unwind) {
+            addUnwindPointers(unwind, pointers);
+            context.put(COUNT_EFFECT_KEY, "fan-out");
+            return true;
+        }
+        if (body instanceof TransformBody.Js) {
+            context.put(ORIGIN_KEY, UNKNOWN);
+            context.put("lastChangedBy", step.id());
+            context.put("determinism", UNKNOWN);
+            return false;
+        }
+        if (body instanceof TransformBody.Aggregate aggregate) {
+            addAggregatePointers(aggregate, pointers);
+            context.put(COUNT_EFFECT_KEY, "aggregate");
+            return true;
+        }
+        if (body instanceof TransformBody.Join) {
+            context.put(COUNT_EFFECT_KEY, "join");
+            return false;
+        }
+        String countEffect = simpleCountEffect(body);
+        if (countEffect != null) {
+            context.put(COUNT_EFFECT_KEY, countEffect);
+        }
+        return true;
+    }
+
+    private static String simpleCountEffect(TransformBody body) {
+        if (body instanceof TransformBody.Filter) {
+            return "drop";
+        }
+        if (body instanceof TransformBody.Union) {
+            return "merge";
+        }
+        if (body instanceof TransformBody.Nest) {
+            return "assemble";
+        }
+        return null;
+    }
+
+    private static void addUnwindPointers(TransformBody.Unwind unwind, List<String> pointers) {
+        pointers.add(pointerPath(unwind.path()));
+        if (unwind.includeArrayIndex() != null && !unwind.includeArrayIndex().isBlank()) {
+            pointers.add(pointerField(unwind.includeArrayIndex()));
+        }
+    }
+
+    private static void addAggregatePointers(TransformBody.Aggregate aggregate, List<String> pointers) {
+        if (aggregate.groupBy().isEmpty()) {
+            pointers.add(pointerField(AggregateStepSpec.GLOBAL_KEY));
+        } else {
+            aggregate.groupBy().keySet().forEach(groupName -> pointers.add(pointerField(groupName)));
+        }
+        aggregate.fields().keySet().forEach(fieldName -> pointers.add(pointerField(fieldName)));
     }
 
     private static TransformBody body(Step step, Map<String, Resource> resources) {

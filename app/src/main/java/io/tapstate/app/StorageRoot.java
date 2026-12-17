@@ -9,6 +9,9 @@ import io.tapstate.core.model.SourceResource;
 import io.tapstate.spi.store.*;
 import java.time.Clock;
 import java.util.*;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -16,6 +19,10 @@ import org.slf4j.LoggerFactory;
 /** CONFIG-first production ownership. Reads cannot turn an unavailable existing installation into a new one. */
 final class StorageRoot implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(StorageRoot.class);
+    private static final long RETAINED_CONFIGURATION_CHECK_NANOS = TimeUnit.SECONDS.toNanos(5);
+    private static final long RETAINED_ADMISSION_POLL_MILLIS = 250;
+    private static final long RETAINED_COMPLETION_RETRY_MILLIS = 1500;
+    private static final long RETAINED_COMPLETION_RETRY_MAX_MILLIS = 6000;
     enum Phase { CONFIGURATION_REQUIRED, CONFIGURATION_UNAVAILABLE, SETUP_REQUIRED, CACHE_UNAVAILABLE, AUTH_READY, BUSINESS_READY }
     private final CloudRuntimeSettings cloud;
     // Publishes an owner identity; the runtime synchronizes its own mutable lifecycle.
@@ -47,9 +54,12 @@ final class StorageRoot implements AutoCloseable {
     // Publishes the immutable operation identity for read-only activation projections.
     @SuppressWarnings("java:S3077")
     private volatile StorageBindingCommit setupInvocation;
+    private final Object recoveryWorkerLock = new Object();
     private java.util.concurrent.ExecutorService recoveryWorker;
     private final Object activationLock = new Object();
-    private java.util.concurrent.ExecutorService activationWorker;
+    private ScheduledExecutorService activationWorker;
+    private record RetainedInstallationOwner(StorageRuntime runtime, StorageRuntime.Bound bound, StorageRuntime.Business business) {}
+    private RetainedInstallationOwner retainedInstallationOwner;
     private final java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CompletableFuture<Void>> pendingActivation = new java.util.concurrent.atomic.AtomicReference<>();
     private record InstallationCompletion(java.util.function.BooleanSupplier pending, Runnable complete,
             java.util.function.BooleanSupplier deliveryPending, Runnable deliver) {}
@@ -71,10 +81,34 @@ final class StorageRoot implements AutoCloseable {
 
     StorageRoot(MongoProperties mongo, CloudRuntimeSettings cloud, CloudSdkBridge bridge, BootId boot,
             MetricsHistoryProperties history, TokenSecrets secrets, Clock clock, byte[] signingKey) {
-        this(mongo, cloud, bridge, boot, history, secrets, clock, signingKey, () -> {});
+        this(mongo, cloud, bridge, boot, history, secrets, clock, signingKey, () -> {},
+                cloud.cloud() ? new CachedCloudAnalyticsConfigProvider(cloud, clock) : CloudAnalyticsConfigProvider.NONE,
+                ControlAuthProperties.CloudSessionLifetimes.DEFAULT);
     }
     StorageRoot(MongoProperties mongo, CloudRuntimeSettings cloud, CloudSdkBridge bridge, BootId boot,
             MetricsHistoryProperties history, TokenSecrets secrets, Clock clock, byte[] signingKey, Runnable installationActive) {
+        this(mongo, cloud, bridge, boot, history, secrets, clock, signingKey, installationActive,
+                cloud.cloud() ? new CachedCloudAnalyticsConfigProvider(cloud, clock) : CloudAnalyticsConfigProvider.NONE,
+                ControlAuthProperties.CloudSessionLifetimes.DEFAULT);
+    }
+    StorageRoot(MongoProperties mongo, CloudRuntimeSettings cloud, CloudSdkBridge bridge, BootId boot,
+            MetricsHistoryProperties history, TokenSecrets secrets, Clock clock, byte[] signingKey, Runnable installationActive,
+            ControlAuthProperties.CloudSessionLifetimes cloudSessionLifetimes) {
+        this(mongo, cloud, bridge, boot, history, secrets, clock, signingKey, installationActive,
+                cloud.cloud() ? new CachedCloudAnalyticsConfigProvider(cloud, clock) : CloudAnalyticsConfigProvider.NONE,
+                cloudSessionLifetimes);
+    }
+    StorageRoot(MongoProperties mongo, CloudRuntimeSettings cloud, CloudSdkBridge bridge, BootId boot,
+            MetricsHistoryProperties history, TokenSecrets secrets, Clock clock, byte[] signingKey,
+            Runnable installationActive, CloudAnalyticsConfigProvider analyticsConfig) {
+        this(mongo, cloud, bridge, boot, history, secrets, clock, signingKey, installationActive,
+                analyticsConfig, ControlAuthProperties.CloudSessionLifetimes.DEFAULT);
+    }
+    StorageRoot(MongoProperties mongo, CloudRuntimeSettings cloud, CloudSdkBridge bridge, BootId boot,
+            MetricsHistoryProperties history, TokenSecrets secrets, Clock clock, byte[] signingKey,
+            Runnable installationActive, CloudAnalyticsConfigProvider analyticsConfig,
+            ControlAuthProperties.CloudSessionLifetimes cloudSessionLifetimes) {
+        var resolvedCloudLifetimes = Objects.requireNonNull(cloudSessionLifetimes);
         this.installationActive = Objects.requireNonNull(installationActive);
         initializationProgress = new StorageInitializationProgress(clock);
         this.cloud = Objects.requireNonNull(cloud);
@@ -97,9 +131,11 @@ final class StorageRoot implements AutoCloseable {
         endpoint = Optional.ofNullable(selectedEndpoint);
         var settings = selectedSettings;
         initialization = settings != null && cloud.cloud() ? new CloudConfigurationInitialization(settings, cloud, bridge, boot) : null;
-        configurationLoader = settings == null ? null : initialization != null ? initialization::open : () -> MongoConfigurationDomain.openExisting(settings);
+        configurationLoader = settings == null ? null : initialization != null ? initialization::open
+                : () -> MongoConfigurationDomain.openForBusinessStartup(settings, null);
         authenticationKey = signingKey.clone();
-        authentications = configuration -> new StorageAuthentication(configuration, cloud, bridge, secrets, clock, authenticationKey);
+        authentications = configuration -> new StorageAuthentication(
+                configuration, cloud, bridge, secrets, clock, authenticationKey, analyticsConfig, resolvedCloudLifetimes);
         runtimes = original -> new StorageRuntime(original, binding -> {
             if (original == null) throw StorageRuntime.unavailable();
             var preparation = original.bindings().cachePreparation().orElseThrow(StorageRuntime::unavailable);
@@ -169,15 +205,21 @@ final class StorageRoot implements AutoCloseable {
     }
 
     Optional<CredentialAuthentication> authenticateCredentials(String presented) {
-        try (var diagnosticStage = MongoHttpDiagnosticsScope.phase(MongoHttpDiagnosticsScope.Phase.AUTH_ENTRY)) {
-            if(!replacements.enter())throw StorageRuntime.unavailable();
-            try{return authenticateCredentialsOwned(presented);}finally{replacements.leave();}
-        }
+        return authenticateCredentials(presented, io.tapstate.control.core.CredentialAuthenticator.Request.ORDINARY);
     }
-    private Optional<CredentialAuthentication> authenticateCredentialsOwned(String presented) {
-        requireOpen();
-        try { return authentication.credentials().authenticateContext(presented); }
-        catch (TapstateException failure) { throw initializationDiagnostic(failure); }
+
+    Optional<CredentialAuthentication> authenticateCredentials(String presented, io.tapstate.control.core.CredentialAuthenticator.Request request) {
+        try (var diagnosticStage = MongoHttpDiagnosticsScope.phase(MongoHttpDiagnosticsScope.Phase.AUTH_ENTRY)) {
+            if (!replacements.enter()) throw StorageRuntime.unavailable();
+            try {
+                requireOpen();
+                return authentication.credentials().authenticateContext(presented, request);
+            } catch (TapstateException failure) {
+                throw initializationDiagnostic(failure);
+            } finally {
+                replacements.leave();
+            }
+        }
     }
 
     Phase phase() { requireOpen(); return phase; }
@@ -266,7 +308,7 @@ final class StorageRoot implements AutoCloseable {
         if (!configuration.bindings().load().filter(binding::equals).isPresent()
                 || !configuration.bindings().cachePreparation().filter(preparation::equals).isPresent())
             throw StorageRuntime.unavailable();
-        original.verifyAuthentication(); original.verifyBusiness();
+        original.verifyAuthentication(); original.verifyRetainedBusiness();
         if (cloud.cloud()) authentication.managed(); else authentication.local();
         if (runtime != selected || selected.boundForObservation().orElseThrow(StorageRuntime::unavailable) != original)
             throw StorageRuntime.unavailable();
@@ -278,7 +320,11 @@ final class StorageRoot implements AutoCloseable {
     }
     private void completeInstallationOwned(StorageBindingCommit expected) {
         if (!installationCompletionPending() || !runtime.businessStarted()) return;
-        var original = requirePublishedBusinessOwner(expected); var scope = original.binding().setup();
+        publishInstallationReadiness(requirePublishedBusinessOwner(expected));
+    }
+
+    private void publishInstallationReadiness(StorageRuntime.Bound original) {
+        var scope = original.binding().setup();
         phase = Phase.BUSINESS_READY;
         var completion = installationCompletion.get();
         if (!installationReadinessPublished) {
@@ -298,10 +344,111 @@ final class StorageRoot implements AutoCloseable {
     }
 
     private void completeRetainedInstallation() {
-        try { completeInstallationIfReady(null); }
-        catch (TapstateException unavailable) {
+        try {
+            lifecycle(() -> { completeRetainedInstallationOwned(); return null; });
+        } catch (TapstateException unavailable) {
             LOG.warn("Retained installation completion failed [{}]", unavailable.code().code());
         }
+    }
+
+    private void completeRetainedInstallationOwned() {
+        if (!installationCompletionPending()) return;
+        var original = runtime;
+        if (original.cleanupRequired()) return;
+        var business = original.businessForLiveness();
+        if (business.isEmpty()) return;
+        var bound = original.boundForObservation().orElseThrow(StorageRuntime::unavailable);
+        var owner = new RetainedInstallationOwner(original, bound, business.orElseThrow());
+        synchronized (activationLock) {
+            if (owner.equals(retainedInstallationOwner)) return;
+        }
+        boolean admitted = original.businessStarted();
+        if (admitted && tryCompleteRetainedInstallation()) return;
+        observeRetainedInstallation(owner, System.nanoTime() + RETAINED_CONFIGURATION_CHECK_NANOS,
+                admitted ? RETAINED_COMPLETION_RETRY_MILLIS : RETAINED_ADMISSION_POLL_MILLIS);
+    }
+
+    private boolean tryCompleteRetainedInstallation() {
+        try {
+            publishInstallationReadiness(requirePublishedBusinessOwner(null));
+            return true;
+        } catch (TapstateException unavailable) {
+            // Retry only the original owner's temporary admission, store or mutation-lock failures.
+            if (unavailable.code() != IoError.STORE_UNAVAILABLE
+                    && !(unavailable instanceof StorageAuthentication.AuthenticationStoreUnavailable)
+                    && !(unavailable instanceof OnPremInstallation.BusinessAdmissionUnavailable)
+                    && !(unavailable instanceof InstallationFiles.MutationLockTimeout)) throw unavailable;
+            return false;
+        }
+    }
+
+    // Keep the published member alive while it waits for admission. Only the same owner may resume the handoff.
+    private void observeRetainedInstallation(RetainedInstallationOwner original, long nextConfigurationCheck, long delayMillis) {
+        synchronized (activationLock) {
+            requireOpen();
+            if (original.equals(retainedInstallationOwner)) return;
+            retainedInstallationOwner = original;
+            activationWorker().schedule(() -> continueRetainedInstallation(original, nextConfigurationCheck, delayMillis),
+                    delayMillis, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void continueRetainedInstallation(RetainedInstallationOwner original, long nextConfigurationCheck, long delayMillis) {
+        try {
+            lifecycle(() -> {
+                synchronized (activationLock) {
+                    if (retainedInstallationOwner != original) return null;
+                    retainedInstallationOwner = null;
+                }
+                if (runtime == original.runtime() && !runtime.cleanupRequired()
+                        && runtime.boundForObservation().orElse(null) == original.bound()
+                        && runtime.businessForLiveness().orElse(null) == original.business()
+                        && installationCompletionPending()) {
+                    long configurationCheck = nextConfigurationCheck;
+                    long nextDelay = RETAINED_ADMISSION_POLL_MILLIS;
+                    if (runtime.businessStarted()) {
+                        if (tryCompleteRetainedInstallation()) return null;
+                        // Leave the lifecycle monitor free between failed attempts that may wait on the file lock.
+                        nextDelay = Math.clamp(delayMillis * 2, RETAINED_COMPLETION_RETRY_MILLIS,
+                                RETAINED_COMPLETION_RETRY_MAX_MILLIS);
+                    } else if (System.nanoTime() - configurationCheck >= 0) {
+                        checkRetainedInstallationConfiguration(original);
+                        configurationCheck = System.nanoTime() + RETAINED_CONFIGURATION_CHECK_NANOS;
+                    }
+                    observeRetainedInstallation(original, configurationCheck, nextDelay);
+                }
+                return null;
+            });
+        } catch (TapstateException unavailable) {
+            if (!closeRequested) LOG.warn("Retained installation continuation failed [{}]", unavailable.code().code());
+        } catch (RuntimeException | Error failure) {
+            LOG.error("Retained installation continuation failed [{}]", failure.getClass().getName());
+            throw failure;
+        }
+    }
+
+    private void checkRetainedInstallationConfiguration(RetainedInstallationOwner original) {
+        // Read the binding, CACHE preparation and setup phase from the same CONFIG snapshot.
+        try {
+            var view = original.runtime().requireConfiguration().storageSetupView(
+                    new MongoReadBudget(java.time.Duration.ofSeconds(1)));
+            if (view.status().phase() != StorageSetupStateStore.Phase.COMPLETE
+                    || view.binding().filter(original.bound().binding()::equals).isEmpty()
+                    || view.cachePreparation().filter(original.bound().preparation()::equals).isEmpty())
+                throw StorageRuntime.unavailable();
+        } catch (TapstateException unavailable) {
+            if (unavailable.code() != IoError.STORE_UNAVAILABLE) throw unavailable;
+        }
+    }
+
+    private ScheduledExecutorService activationWorker() {
+        if (activationWorker == null) {
+            var worker = new ScheduledThreadPoolExecutor(1,
+                    Thread.ofPlatform().daemon(true).name("tapstate-initial-cache-activation").factory());
+            worker.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+            activationWorker = worker;
+        }
+        return activationWorker;
     }
 
     /** One original setup handoff; HTTP callers and their capabilities do not own its lifetime. */
@@ -334,13 +481,11 @@ final class StorageRoot implements AutoCloseable {
             Runnable continuation;
             try { continuation = preparation.get(); }
             catch (RuntimeException | Error failure) { activationFailed = true; throw failure; }
-            if (activationWorker == null) activationWorker = java.util.concurrent.Executors.newSingleThreadExecutor(task -> {
-                var thread = new Thread(task, "tapstate-initial-cache-activation"); thread.setDaemon(true); return thread;
-            });
+            var worker = activationWorker();
             var completion = new java.util.concurrent.CompletableFuture<Void>();
             pendingActivation.set(completion);
             try {
-                activationWorker.execute(() -> {
+                worker.execute(() -> {
                     try {
                         if (installationCompletionPending() && runtime.business().isPresent()) {
                             if (!runtime.businessStarted()) throw StorageRuntime.unavailable();
@@ -424,6 +569,7 @@ final class StorageRoot implements AutoCloseable {
             initializationProgress.started(scope, StorageInitializationProgress.Stage.START_RUNTIME);
         }
         try {
+            runtime.requireConfiguration().requireValidationHandoffOnAdmission();
             if (awaitInitialReadiness || initialSourceTestPending) runtime.startInitialBusiness(original, assembly);
             else runtime.startBusiness(original, assembly);
             if (tracked) {
@@ -466,7 +612,9 @@ final class StorageRoot implements AutoCloseable {
         }
     }
 
-    private StorageRuntime.Bound prepareInitialSetup(StorageBindingCommit committed, StorageSetupService.DefaultTarget target) {
+    private StorageRuntime.Bound prepareInitialSetup( // NOSONAR java:S3776 — method predates this PR; one-line condition edit did not change its structure.
+            StorageBindingCommit committed, StorageSetupService.DefaultTarget target // NOSONAR java:S1172 — unused parameter is intentional method signature.
+            ) {
         setupInvocation = committed;
         var original = runtime.loadBound().orElseThrow(StorageRuntime::unavailable);
         Runnable active = () -> {
@@ -489,13 +637,9 @@ final class StorageRoot implements AutoCloseable {
             // Reload the saved encrypted definition and its trust material; a probe's live client is never adopted.
             var source = configuration.artifacts().get(committed.binding().defaultSourceId())
                     .filter(SourceResource.class::isInstance).map(SourceResource.class::cast).orElseThrow(StorageRuntime::unavailable);
-            if (!(source.config().get("uri") instanceof String uri)
-                    || !Set.of("mongodb", "mongodb-atlas").contains(source.connector())
-                    || cloud.cloud() && !source.connector().equals("mongodb-atlas"))
+            if (!(source.config().get("uri") instanceof String)
+                    || !Set.of("mongodb", "mongodb-atlas").contains(source.connector()))
                 throw StorageRuntime.unavailable();
-            var master = new StorageBinding.Connection(source.connector().equals("mongodb-atlas")
-                    ? StorageBinding.Connection.Kind.ATLAS : StorageBinding.Connection.Kind.MONGODB, uri, MongoDatabaseNames.fromUri(uri),
-                    source.config().get(StorageSetupService.CA_BUNDLE_FIELD) instanceof String ca ? ca : null);
             active.run();
             if (committed.firstCreation().isPresent() && attemptedCreation != committed.firstCreation().orElseThrow()) {
                 attemptedCreation = committed.firstCreation().orElseThrow();
@@ -506,6 +650,10 @@ final class StorageRoot implements AutoCloseable {
             });
             original.verifyAuthentication();
             configuration.prepareInitialValidationSchema(committed.preparation(), original.cache(), () -> {
+                requireOpen(); original.requireActive();
+                if (runtime.current().orElseThrow(StorageRuntime::unavailable) != original) throw StorageRuntime.unavailable();
+            });
+            configuration.prepareInitialValidationAlertHandoff(committed.preparation(), () -> {
                 requireOpen(); original.requireActive();
                 if (runtime.current().orElseThrow(StorageRuntime::unavailable) != original) throw StorageRuntime.unavailable();
             });
@@ -549,13 +697,20 @@ final class StorageRoot implements AutoCloseable {
             if (cloud.cloud() && runtime.requireConfiguration().setupStates().load().phase() != StorageSetupStateStore.Phase.COMPLETE) {
                 continueIncompleteCloud(); return;
             }
+            var historyReset = runtime.requireConfiguration().pendingClusterHistoryReset();
+            if (historyReset.isPresent()) {
+                phase = Phase.CACHE_UNAVAILABLE;
+                scheduleRecovery(historyReset.orElseThrow(), false);
+                return;
+            }
             phase = Phase.CACHE_UNAVAILABLE;
             try { authentication.install(original.orElseThrow()); }
             catch (TapstateException unavailable) { restoreAuthentication(); }
             original = runtime.current(); phase = Phase.AUTH_READY;
             wakeRecovery();
             if (runtime.requireConfiguration().setupStates().load().phase() == StorageSetupStateStore.Phase.COMPLETE) {
-                startInitialBusiness(original.orElseThrow(), assembly);
+                var retained = original.orElseThrow();
+                startInitialBusiness(retained, assembly);
                 wakeRecovery();
             }
         } catch (TapstateException unavailable) {
@@ -695,6 +850,7 @@ final class StorageRoot implements AutoCloseable {
             }
             @Override public void requirePlanningCurrent(CacheAuthScope scope,StorageRecoveryCommands.Manifest manifest) {
                 if(manifest.selection().extent()==StorageRecoveryCommands.Extent.SHARED_SRS)sharedRecovery(scope).requirePlanningCurrent(manifest);
+                else if (manifest.historyReset() != null) requireLocalHistoryReset(scope);
                 else requireCurrent(scope,manifest);
             }
             @Override public StorageRecoveryCommands.Plan prepared(StorageRecoveryCommands.Plan original,Runnable active) {
@@ -707,6 +863,7 @@ final class StorageRoot implements AutoCloseable {
             }
             @Override public void requireCurrent(CacheAuthScope scope, StorageRecoveryCommands.Manifest manifest) {
                 if(manifest.selection().extent()==StorageRecoveryCommands.Extent.SHARED_SRS){sharedRecovery(scope).requireFinalized(manifest);return;}
+                if (manifest.historyReset() != null) { requireLocalHistoryReset(scope); return; }
                 synchronized (StorageRoot.this) {
                     var actual = manifest.selection().extent()==StorageRecoveryCommands.Extent.PIPELINE
                             ? pipelineRecovery(scope).inspectCurrent(manifest.selection()).manifest():recoveryManifest(scope, manifest.selection(), true);
@@ -716,6 +873,13 @@ final class StorageRoot implements AutoCloseable {
             }
             @Override public StorageRecoveryService.Presentation present(StorageRecoveryCommands.Plan original) {
                 requireOpen();
+                if (original.manifest().historyReset() != null) {
+                    boolean current = original.phase() == StorageRecoveryCommands.Phase.PLANNED
+                            && runtime.boundForObservation().map(bound -> bound.preparation().authScope().equals(original.originalScope())).orElse(false)
+                            && configuration.configurationRevision() == original.controlRevision();
+                    requireOpen();
+                    return new StorageRecoveryService.Presentation(current, List.of(), recoveryFailureCode(original));
+                }
                 if (original.manifest().selection().extent() == StorageRecoveryCommands.Extent.CLUSTER)
                     return new StorageRecoveryService.Presentation(runtime.boundForObservation()
                             .map(bound -> bound.preparation().authScope().equals(original.originalScope())).orElse(false), List.of(), recoveryFailureCode(original));
@@ -744,6 +908,13 @@ final class StorageRoot implements AutoCloseable {
             }
             @Override public void verifyExternal(CacheAuthScope scope,StorageRecoveryCommands.Manifest manifest) {
                 if(manifest.selection().extent()==StorageRecoveryCommands.Extent.SHARED_SRS){sharedRecovery(scope).verifyExternal(manifest,() -> {});return;}
+                if (manifest.historyReset() != null) {
+                    var current = recoveryManifest(scope, manifest.selection(), true);
+                    if (!current.definitionHashes().equals(manifest.definitionHashes())
+                            || !current.affectedPipelineIds().equals(manifest.affectedPipelineIds())
+                            || !current.historyReset().equals(manifest.historyReset())) throw StorageRuntime.unavailable();
+                    return;
+                }
                 synchronized(StorageRoot.this) {
                     if(manifest.selection().extent()!=StorageRecoveryCommands.Extent.PIPELINE)return;
                     var actual=pipelineRecovery(scope).verifyExternal(manifest.selection()).manifest();
@@ -789,17 +960,30 @@ final class StorageRoot implements AutoCloseable {
 
     private StorageRecoveryCommands.Manifest recoveryManifest(CacheAuthScope scope, StorageRecoveryCommands.Selection selection, boolean authOnly) {
         if(selection.extent()==StorageRecoveryCommands.Extent.PIPELINE)return pipelineRecovery(scope).inspect(selection).manifest();
+        if (selection.extent() == StorageRecoveryCommands.Extent.CLUSTER_HISTORY_RESET) {
+            requireLocalHistoryReset(scope);
+            var owner = requireRecoveryOwner(scope);
+            return runtime.requireConfiguration().inspectClusterHistoryReset(owner.preparation(), owner.cache(), selection,
+                    () -> requireLocalHistoryReset(scope));
+        }
         if (runtime.requireConfiguration().setupStates().load().phase()!=StorageSetupStateStore.Phase.COMPLETE)
             return initialManifest(scope,selection,authOnly);
         var original=requireRecoveryOwner(scope);
         if (selection.extent()!=StorageRecoveryCommands.Extent.CLUSTER || runtime.business().isPresent()) throw StorageRuntime.unavailable();
-        if (authOnly) original.cache().verifyAuthenticationOnly(scope);
         var configuration=runtime.requireConfiguration();
+        if (authOnly) configuration.verifyStoppedRecoveryPreflight(original.preparation(), original.cache(), original::requireActive);
         var changes=configuration.cacheRecoveries().inspectCluster(scope);
         var hashes=new TreeMap<String,String>();
         for(var resource:configuration.artifacts().list()) hashes.put(resource.id(),io.tapstate.core.model.canonical.CanonicalHash.of(resource));
         var affected=changes.stream().map(change -> change.targetScope().pipelineId()).collect(java.util.stream.Collectors.toSet());
         return new StorageRecoveryCommands.Manifest(selection,affected,hashes,CacheRecoveryStore.clusterDependencyHash(scope,changes),configuration.configurationRevision());
+    }
+
+    private void requireLocalHistoryReset(CacheAuthScope scope) {
+        requireOpen();
+        var bound = runtime.current().orElseThrow(StorageRuntime::unavailable);
+        if (!bound.preparation().authScope().equals(scope) || runtime.cleanupRequired() || runtime.business().isPresent())
+            throw StorageRuntime.unavailable();
     }
 
     private StorageRecoveryCommands.Manifest initialManifest(CacheAuthScope scope, StorageRecoveryCommands.Selection selection, boolean authOnly) {
@@ -831,6 +1015,11 @@ final class StorageRoot implements AutoCloseable {
     }
     private void scheduleRecoveryOwned(StorageRecoveryCommands.Plan original,boolean explicitContinuation) {
         requireOpen();
+        if (original.manifest().historyReset() != null) {
+            if (!recoveryQueued && (original.phase() == StorageRecoveryCommands.Phase.CONFIRMED
+                    || original.phase() == StorageRecoveryCommands.Phase.RUNNING)) enqueueRecovery(() -> runClusterHistoryReset(original));
+            return;
+        }
         boolean pipeline=original.manifest().selection().extent()==StorageRecoveryCommands.Extent.PIPELINE;
         boolean shared=original.manifest().selection().extent()==StorageRecoveryCommands.Extent.SHARED_SRS;
         if(shared && runtime.business().isEmpty())return;
@@ -846,10 +1035,7 @@ final class StorageRoot implements AutoCloseable {
         if (recoveryQueued) return;
         long acceptedRevision=pipeline?pipelineRecovery(original.originalScope()).acceptedIntentRevision(original):-1;
         NativeBusinessContext sharedRuntime=shared?sharedBusiness(original.originalScope()):null;
-        if (recoveryWorker == null) recoveryWorker = java.util.concurrent.Executors.newSingleThreadExecutor(
-                Thread.ofPlatform().daemon(true).name("cache-recovery").factory());
-        recoveryQueued = true; recoveryFailed = false; recoveryFailure = null;
-        recoveryWorker.execute(() -> {
+        enqueueRecovery(() -> {
             if(shared) {
                 try {
                     sharedRuntime.awaitAvailability();
@@ -874,6 +1060,33 @@ final class StorageRoot implements AutoCloseable {
                 finally { recoveryQueued = false; }
             }
         });
+    }
+
+    private synchronized void runClusterHistoryReset(StorageRecoveryCommands.Plan original) {
+        try {
+            phase = Phase.CACHE_UNAVAILABLE;
+            var replacement = runtime.continueClusterHistoryReset(original);
+            authentication.invalidateFormal();
+            authentication.install(replacement);
+            phase = Phase.AUTH_READY;
+        } catch (TapstateException unavailable) {
+            recoveryFailure = new RecoveryFailure(original, unavailable);
+            recoveryFailed = true;
+        } finally {
+            recoveryQueued = false;
+        }
+    }
+
+    private void enqueueRecovery(Runnable work) {
+        synchronized (recoveryWorkerLock) {
+            if (closeRequested) throw StorageRuntime.unavailable();
+            if (recoveryWorker == null) recoveryWorker = java.util.concurrent.Executors.newSingleThreadExecutor(
+                    Thread.ofPlatform().daemon(true).name("cache-recovery").factory());
+            recoveryQueued = true;
+            recoveryFailed = false;
+            recoveryFailure = null;
+            recoveryWorker.execute(work);
+        }
     }
 
     private boolean isInitialRecovery(StorageRecoveryCommands.Plan original) {
@@ -937,9 +1150,10 @@ final class StorageRoot implements AutoCloseable {
         completeRetainedInstallation();
     }
 
-    private static StorageBinding.Connection master(SourceResource source) {
+    static StorageBinding.Connection master(SourceResource source) {
         if (!(source.config().get("uri") instanceof String uri)) throw StorageRuntime.unavailable();
-        return new StorageBinding.Connection(StorageBinding.Connection.Kind.ATLAS, uri, MongoDatabaseNames.fromUri(uri),
+        return new StorageBinding.Connection(source.connector().equals("mongodb-atlas")
+                ? StorageBinding.Connection.Kind.ATLAS : StorageBinding.Connection.Kind.MONGODB, uri, MongoDatabaseNames.fromUri(uri),
                 source.config().get(StorageSetupService.CA_BUNDLE_FIELD) instanceof String ca ? ca : null);
     }
 
@@ -955,6 +1169,8 @@ final class StorageRoot implements AutoCloseable {
         if (runtime.requireConfiguration().setupStates().load().phase() != StorageSetupStateStore.Phase.COMPLETE) return;
         try {
             var original = runtime.current().orElseThrow(StorageRuntime::unavailable);
+            var reset = runtime.requireConfiguration().pendingClusterHistoryReset();
+            if (reset.isPresent()) { scheduleRecovery(reset.orElseThrow(), false); return; }
             startInitialBusiness(original, retainedAssembly);
             recoveryFailed=false;recoveryFailure=null;
         } catch (TapstateException unavailable) {
@@ -969,6 +1185,11 @@ final class StorageRoot implements AutoCloseable {
         phase = Phase.CACHE_UNAVAILABLE;
         authentication.invalidateFormal();
         try {
+            var reset = runtime.requireConfiguration().pendingClusterHistoryReset();
+            if (reset.isPresent()) {
+                scheduleRecovery(reset.orElseThrow(), false);
+                throw StorageRuntime.unavailable();
+            }
             var restored = runtime.restoreAuthentication();
             authentication.install(restored); phase = runtime.businessStarted() ? Phase.BUSINESS_READY : Phase.AUTH_READY;
         } catch (TapstateException unavailable) {
@@ -986,24 +1207,73 @@ final class StorageRoot implements AutoCloseable {
     StorageControlDispatcher.Snapshot snapshotProjection(StorageControlAccess caller) {
         requireOpen();
         // No intermediate value leaves the enclosing credential boundary.
-        var configuration = runtime.requireConfiguration(); var status = configuration.setupStates().load();
-        var preparation = configuration.bindings().cachePreparation();
+        var configuration = runtime.requireConfiguration();
         boolean admitted = phase == Phase.BUSINESS_READY && runtime.businessStarted();
-        var health = new EnumMap<StorageSetupService.Layer,StorageControlDispatcher.Health>(StorageSetupService.Layer.class);
+        var storage = configuration.storageStatusRead(admitted);
+        var status = storage.setup().status();
+        var preparation = storage.setup().cachePreparation();
+        var health = new EnumMap<StorageSetupService.Layer, StorageControlDispatcher.Health>(StorageSetupService.Layer.class);
         health.put(StorageSetupService.Layer.CONFIG, StorageControlDispatcher.Health.AVAILABLE);
-        health.put(StorageSetupService.Layer.CACHE, switch (phase) {
+        health.put(StorageSetupService.Layer.CACHE, cacheHealth(admitted));
+        var masterVerification = admitted && runtime.business().orElse(null) instanceof NativeBusinessContext businessOwner
+                ? businessOwner.applicationDataVerification(storage) : DefaultSourceVerification.Verification.unknown();
+        health.put(StorageSetupService.Layer.MASTER, masterHealth(masterVerification));
+        boolean formalRecovery = preparation.map(value -> value.authScope().authGeneration() > 1).orElse(false);
+        boolean awaitingRebuild = !admitted && formalRecovery && phase == Phase.AUTH_READY;
+        var business = statusBusinessPhase(storage.setup(), admitted, awaitingRebuild);
+        var pending = storage.recovery();
+        var actions = statusActions(caller, admitted, masterVerification);
+        boolean recoveryAvailable = formalRecovery || admitted || caller.cacheScope().isPresent()
+                && phase == Phase.AUTH_READY && status.phase() == StorageSetupStateStore.Phase.COMPLETE;
+        boolean retryActivation = addStorageActions(actions, storage, admitted, formalRecovery, recoveryAvailable);
+        // The activation request takes the original setup operation. Recovery takes its plan receipt.
+        String setupId = status.scope().operationId();
+        String fallbackId = awaitingRebuild ? preparation.orElseThrow().operationId() : setupId;
+        String operationId = retryActivation ? setupId : pending.map(StorageRecoveryCommands.Plan::operationId).orElse(fallbackId);
+        long revision = storage.configurationRevision();
+        requireOpen();
+        return new StorageControlDispatcher.Snapshot(mode(), status.scope().clusterId(), operationId,
+                status.scope().generation(), status.bindingVersion(), preparation.map(value -> value.authScope().authGeneration()).orElse(0L),
+                revision, status.phase().name(), business, health,
+                actions, false, masterVerification,
+                cloud.cloud() && !formalRecovery && pending.isEmpty()
+                        ? initializationProgress.snapshot(status.scope()).orElse(null) : null);
+    }
+
+    private StorageControlDispatcher.Health cacheHealth(boolean admitted) {
+        return switch (phase) {
             case BUSINESS_READY -> admitted ? StorageControlDispatcher.Health.AVAILABLE : StorageControlDispatcher.Health.AUTH_READY;
             case AUTH_READY -> StorageControlDispatcher.Health.AUTH_READY;
             case CACHE_UNAVAILABLE -> StorageControlDispatcher.Health.UNAVAILABLE;
             default -> StorageControlDispatcher.Health.UNKNOWN;
-        });
-        var masterVerification = admitted && runtime.business().orElse(null) instanceof NativeBusinessContext businessOwner
-                ? businessOwner.applicationDataVerification() : DefaultSourceVerification.Verification.unknown();
-        health.put(StorageSetupService.Layer.MASTER, switch (masterVerification.status()) {
+        };
+    }
+
+    private static StorageControlDispatcher.Health masterHealth(DefaultSourceVerification.Verification masterVerification) {
+        return switch (masterVerification.status()) {
             case PASSED -> StorageControlDispatcher.Health.AVAILABLE;
             case FAILED -> StorageControlDispatcher.Health.UNAVAILABLE;
             default -> StorageControlDispatcher.Health.UNKNOWN;
-        });
+        };
+    }
+
+    private StorageControlDispatcher.BusinessPhase statusBusinessPhase(StorageSetupStateStore.View setup,
+            boolean admitted, boolean awaitingRebuild) {
+        var preparation = setup.cachePreparation();
+        var business = activationPhase(setup, admitted);
+        if (runtime.cleanupRequired()) business = StorageControlDispatcher.BusinessPhase.CLEANUP_REQUIRED;
+        if (awaitingRebuild) business = recoveryQueued ? StorageControlDispatcher.BusinessPhase.RECOVERING
+                : StorageControlDispatcher.BusinessPhase.AWAITING_REBUILD_CONFIRMATION;
+        var failure = recoveryFailure;
+        if (recoveryFailed && failure != null && preparation.filter(value -> value.authScope().equals(failure.operation().originalScope())).isPresent())
+            business = StorageControlDispatcher.BusinessPhase.UNAVAILABLE;
+        if (runtime.cleanupRequired()) business = StorageControlDispatcher.BusinessPhase.CLEANUP_REQUIRED;
+        return business;
+    }
+
+    private StorageControlDispatcher.BusinessPhase activationPhase(StorageSetupStateStore.View setup, boolean admitted) {
+        var status = setup.status();
+        var preparation = setup.cachePreparation();
         var business = switch (phase) {
             case BUSINESS_READY -> admitted ? StorageControlDispatcher.BusinessPhase.READY : StorageControlDispatcher.BusinessPhase.AUTH_READY;
             case AUTH_READY -> StorageControlDispatcher.BusinessPhase.AUTH_READY;
@@ -1017,50 +1287,47 @@ final class StorageRoot implements AutoCloseable {
                 && activation.binding().setup().operationId().equals(status.scope().operationId())
                 && preparation.filter(activation.preparation()::equals).isPresent())
             business = StorageControlDispatcher.BusinessPhase.UNAVAILABLE;
-        if (runtime.cleanupRequired()) business = StorageControlDispatcher.BusinessPhase.CLEANUP_REQUIRED;
-        boolean awaitingRebuild = !admitted && preparation.map(value -> value.authScope().authGeneration() > 1).orElse(false)
-                && phase == Phase.AUTH_READY;
-        if (awaitingRebuild) business = recoveryQueued ? StorageControlDispatcher.BusinessPhase.RECOVERING
-                : StorageControlDispatcher.BusinessPhase.AWAITING_REBUILD_CONFIRMATION;
-        var failure = recoveryFailure;
-        if (recoveryFailed && failure!=null && preparation.filter(value -> value.authScope().equals(failure.operation().originalScope())).isPresent())
-            business = StorageControlDispatcher.BusinessPhase.UNAVAILABLE;
-        if (runtime.cleanupRequired()) business = StorageControlDispatcher.BusinessPhase.CLEANUP_REQUIRED;
-        boolean formalRecovery = preparation.map(value -> value.authScope().authGeneration() > 1).orElse(false);
-        boolean recoveryAvailable=formalRecovery || admitted;
-        var pending = recoveryAvailable ? configuration.recoveryCommands().current(preparation.orElseThrow().authScope())
-                : Optional.<StorageRecoveryCommands.Plan>empty();
+        return business;
+    }
+
+    private List<String> statusActions(StorageControlAccess caller, boolean admitted,
+            DefaultSourceVerification.Verification masterVerification) {
         var actions = new ArrayList<>(List.of("storage.status", "storage.setup.status"));
         if (admitted && caller.canTestConnections() && masterVerification.status() != DefaultSourceVerification.Status.CHECKING
-                && (!(runtime.businessForLiveness().orElse(null) instanceof NativeBusinessContext nativeOwner) || nativeOwner.canTestDefaultSource()))
+                && (!(runtime.businessForLiveness().orElse(null) instanceof NativeBusinessContext nativeOwner) || nativeOwner.canTestDefaultSource(masterVerification)))
             actions.add("connection.test");
         if (caller.cacheScope().isPresent()) {
             actions.addAll(List.of("configuration.export", "configuration.import.status"));
             if (admitted) actions.addAll(List.of("configuration.import.preflight", "configuration.import.commit"));
         }
-        if (!runtime.cleanupRequired()) {
-            if (recoveryAvailable) {
-                actions.add("storage.recovery.status");
-                if (status.phase() == StorageSetupStateStore.Phase.COMPLETE || mode() == StorageBinding.Mode.CLOUD) {
-                    actions.add("storage.recovery.plan");
-                    if (pending.filter(plan -> plan.originalScope().equals(preparation.orElseThrow().authScope())).isPresent())
-                        actions.add("storage.recovery.confirm");
-                }
-            } else if (!admitted && status.bindingVersion() > 0 && !initialActivationPending()) {
-                actions.add("storage.setup.activate");
-            } else if (mode() == StorageBinding.Mode.CLOUD && status.bindingVersion() == 0) {
-                actions.add("storage.test"); actions.add("storage.setup.commit");
+        return actions;
+    }
+
+    private boolean addStorageActions(List<String> actions, MongoConfigurationDomain.StorageStatusRead storage,
+            boolean admitted, boolean formalRecovery, boolean recoveryAvailable) {
+        if (runtime.cleanupRequired()) return false;
+        var status = storage.setup().status();
+        var preparation = storage.setup().cachePreparation();
+        var pending = storage.recovery();
+        boolean recoveryBlocksActivation = pending.filter(plan -> plan.manifest().historyReset() == null
+                || plan.phase() != StorageRecoveryCommands.Phase.PLANNED).isPresent();
+        boolean retryActivation = !admitted && !formalRecovery && status.bindingVersion() > 0
+                && !initialActivationPending() && !recoveryBlocksActivation
+                && (!recoveryAvailable || mode() == StorageBinding.Mode.CLOUD);
+        if (recoveryAvailable) {
+            actions.add("storage.recovery.status");
+            if (status.phase() == StorageSetupStateStore.Phase.COMPLETE || mode() == StorageBinding.Mode.CLOUD) {
+                actions.add("storage.recovery.plan");
+                if (pending.filter(plan -> plan.originalScope().equals(preparation.orElseThrow().authScope())).isPresent())
+                    actions.add("storage.recovery.confirm");
             }
         }
-        long revision = configuration.configurationRevision();
-        requireOpen();
-        return new StorageControlDispatcher.Snapshot(mode(), status.scope().clusterId(), pending.map(StorageRecoveryCommands.Plan::operationId)
-                .orElseGet(() -> awaitingRebuild ? preparation.orElseThrow().operationId() : status.scope().operationId()),
-                status.scope().generation(), status.bindingVersion(), preparation.map(value -> value.authScope().authGeneration()).orElse(0L),
-                revision, status.phase().name(), business, health,
-                actions, false, masterVerification,
-                cloud.cloud() && !formalRecovery && pending.isEmpty()
-                        ? initializationProgress.snapshot(status.scope()).orElse(null) : null);
+        if (retryActivation) {
+            actions.add("storage.setup.activate");
+        } else if (!recoveryAvailable && mode() == StorageBinding.Mode.CLOUD && status.bindingVersion() == 0) {
+            actions.add("storage.test"); actions.add("storage.setup.commit");
+        }
+        return retryActivation;
     }
 
     private void requireOpen() { if (closeRequested || closed) throw StorageRuntime.unavailable(); installationActive.run(); }
@@ -1078,21 +1345,51 @@ final class StorageRoot implements AutoCloseable {
             if (authenticationWorker != null) authenticationWorker.shutdown();
         }
         synchronized (activationLock) {
+            retainedInstallationOwner = null;
             var activation = pendingActivation.get();
             if (activation != null) activation.completeExceptionally(StorageRuntime.unavailable());
             if (activationWorker != null) activationWorker.shutdown();
         }
-        shutdown.complete(deadline, () -> {
-            replacements.await(deadline);
-            if (recoveryWorker != null) recoveryWorker.shutdown();
-            if (authenticationWorker != null) ShutdownAwait.executor(authenticationWorker, deadline);
-            if (activationWorker != null) ShutdownAwait.executor(activationWorker, deadline);
-            if (recoveryWorker != null) ShutdownAwait.executor(recoveryWorker, deadline);
-            if (initialization != null) initialization.close();
-            var cleanup=StorageRuntime.unavailable();closeUnpublished(cleanup);
-            if(!unpublished.isEmpty())throw cleanup;
-            authentication.close();runtime.close(deadline);
-            closed = true;java.util.Arrays.fill(authenticationKey, (byte)0);
-        });
+        boolean completed = false;
+        try {
+            ShutdownAwait.stage("storage root close", () -> shutdown.complete(deadline, () -> finishClose(deadline)));
+            completed = true;
+        } finally {
+            if (!completed) runtime.stopPublishedMemberAfterFailedClose();
+        }
+    }
+
+    private void finishClose(long deadline) {
+        ShutdownAwait.stage("storage coordinator drain", () -> drainCoordinators(deadline));
+        ShutdownAwait.all(List.of(
+                () -> ShutdownAwait.stage("unpublished owner close", this::closeUnpublishedOwners),
+                () -> ShutdownAwait.stage("authentication close", authentication::close),
+                () -> ShutdownAwait.stage("storage runtime close", () -> runtime.close(deadline))));
+        closed = true;
+        java.util.Arrays.fill(authenticationKey, (byte) 0);
+    }
+
+    private void drainCoordinators(long deadline) {
+        ShutdownAwait.all(List.of(
+                () -> replacements.await(deadline),
+                () -> drainRecoveryWorker(deadline),
+                () -> { if (authenticationWorker != null) ShutdownAwait.executor(authenticationWorker, deadline); },
+                () -> { if (activationWorker != null) ShutdownAwait.executor(activationWorker, deadline); }));
+        if (initialization != null) initialization.close();
+    }
+
+    private void drainRecoveryWorker(long deadline) {
+        java.util.concurrent.ExecutorService worker;
+        synchronized (recoveryWorkerLock) {
+            worker = recoveryWorker;
+            if (worker != null) worker.shutdown();
+        }
+        if (worker != null) ShutdownAwait.executor(worker, deadline);
+    }
+
+    private void closeUnpublishedOwners() {
+        var cleanup = StorageRuntime.unavailable();
+        closeUnpublished(cleanup);
+        if (!unpublished.isEmpty()) throw cleanup;
     }
 }

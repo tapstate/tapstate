@@ -17,12 +17,28 @@ public interface WorkloadClaimStore {
     WorkloadClaimAttempt acquire(
             WorkloadClaimKey key, WorkloadOwner owner, long topologyRevision, Duration ttl);
 
+    /** Returns empty when a retained profile forbids this candidate before native member creation. */
+    default Optional<ClusterExecutionProfile.Admission> acquireClusterNode(WorkloadClaimKey key,
+            WorkloadOwner owner, ClusterExecutionProfile profile, Duration ttl) {
+        throw new io.tapstate.core.common.TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+    }
+
     /**
      * Admits a Pipeline claim only under the captured current physical state identity. Implementations
      * without this check refuse; falling back to a bare Pipeline id could revive a retired generation.
      */
     default WorkloadClaimAttempt acquirePipeline(PipelineIntentScope scope, WorkloadOwner owner,
             long topologyRevision, Duration ttl) {
+        throw new io.tapstate.core.common.TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+    }
+
+    /** Records a new boot generation for an exclusively owned local OP installation. */
+    default WorkloadClaimAttempt acquireProcessNode(WorkloadClaimKey key, WorkloadOwner owner, Duration proofWindow) {
+        throw new io.tapstate.core.common.TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
+    }
+
+    /** Admits a prepared Capture under the exact single-member Node Session. */
+    default WorkloadClaimAttempt acquireNodeBackedCapture(WorkloadClaimKey key, WorkloadClaimFence node, long topologyRevision) {
         throw new io.tapstate.core.common.TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
     }
 
@@ -55,6 +71,12 @@ public interface WorkloadClaimStore {
     /** Allocates the next execution generation and records the members it was planned over atomically. */
     Optional<WorkloadClaim> advanceExecution(
             WorkloadClaim expected, long topologyRevision, Set<String> executionNodeIds);
+
+    /** Includes the original resume revision in the existing execution allocation. */
+    default Optional<WorkloadClaim> advanceResumeExecution(WorkloadClaim expected, long topologyRevision,
+            Set<String> executionNodeIds, long intentRevision) {
+        throw new UnsupportedOperationException("resume allocation requires a checkpoint binding");
+    }
 
     /** Records the first observed failure of this execution under the exact live claim. Later observations leave it intact. */
     Optional<WorkloadClaim> recordExecutionFailure(WorkloadClaim expected, boolean afterMemberLoss);

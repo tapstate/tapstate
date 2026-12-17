@@ -91,11 +91,12 @@ final class ValidationMemberResources implements AutoCloseable {
         Probe admitProbe(){return admitProbe(false);}
         /** A blocking metadata consumer is a third paid worker; native query and decode retain their own slots. */
         Probe admitProbeWithConsumer(){return admitProbe(true);}
-        private Probe admitProbe(boolean consumer){
+        private Probe admitProbe(boolean consumer){return admitRead(consumer,16L*1024*1024);}
+        Probe admitRead(boolean consumer, long bytes){
             var frame=admitWorkMetadata();Unbound allocation=null;
             try{
                 int workers=consumer?3:2;
-                allocation=reserve(new ValidationLocalBudget.Amount(16L*1024*1024,workers,1,1),0);var probe=new Probe(this,frame,allocation,workers);
+                allocation=reserve(new ValidationLocalBudget.Amount(bytes,workers,1,1),0);var probe=new Probe(this,frame,allocation,workers);
                 synchronized(ValidationMemberResources.this){if(closed||retired)throw invalid("resources.contextClosed");probes.add(probe);}
                 return probe;
             }
@@ -227,7 +228,10 @@ final class ValidationMemberResources implements AutoCloseable {
             synchronized(this){require();if(submitted)throw invalid("resources.controlSubmitted");submitted=true;}
             Runnable original=()->{
                 Throwable failure=null;
-                try{require();command.run();}catch(RuntimeException|Error failed){failure=failed;throw failed;}
+                try{
+                    try{require();}catch(TapstateException refused){failure=refused;return;}
+                    command.run();
+                }catch(RuntimeException|Error failed){failure=failed;throw failed;}
                 finally{finish(failure);}
             };
             try{controls.execute(original);}
@@ -494,6 +498,11 @@ final class ValidationMemberResources implements AutoCloseable {
         queries.shutdown(); decoders.shutdown(); checks.shutdown(); controls.shutdown();
         boolean stopCleanup;synchronized(this){stopCleanup=probes.isEmpty();}
         if(stopCleanup){controlTicks.shutdown();cleanup.shutdown();}
+    }
+    void awaitStopped(long deadline) {
+        for (var worker : List.of(queries, decoders, checks, controls, controlTicks, cleanup)) {
+            ShutdownAwait.executor(worker, deadline);
+        }
     }
     private static ExecutorService pool(String name, int workers, int queue) {
         return new ThreadPoolExecutor(workers, workers, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(queue), task -> {

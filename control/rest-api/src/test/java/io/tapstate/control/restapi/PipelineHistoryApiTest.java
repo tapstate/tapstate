@@ -4,6 +4,7 @@ import io.tapstate.control.core.HistoryCursorCodec;
 import io.tapstate.control.core.HistoryResolution;
 import io.tapstate.control.core.Scope;
 import io.tapstate.control.core.TokenService;
+import io.tapstate.core.lifecycle.CdcDeliveryTotals;
 import io.tapstate.core.lifecycle.RateSample;
 import io.tapstate.spi.store.RateHistoryStore.Key;
 import org.junit.jupiter.api.AfterAll;
@@ -84,7 +85,7 @@ class PipelineHistoryApiTest {
 
         ApiError changed = historyError((String) first.get("nextCursor"), List.of("orders"),
                 HttpStatus.BAD_REQUEST);
-        assertThat(changed.code()).isEqualTo("monitor.invalid-cursor");
+        assertThat(changed.code()).isEqualTo("TS0400002");
         assertThat(changed.params()).containsEntry("reason", "QUERY_MISMATCH");
 
         ApiError anotherPipeline = client().get().uri(uri -> uri
@@ -101,14 +102,14 @@ class PipelineHistoryApiTest {
                     assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
                     return response.bodyTo(ApiError.class);
                 });
-        assertThat(anotherPipeline.code()).isEqualTo("monitor.invalid-cursor");
+        assertThat(anotherPipeline.code()).isEqualTo("TS0400002");
         assertThat(anotherPipeline.params()).containsEntry("reason", "QUERY_MISMATCH");
 
         String cursor = (String) first.get("nextCursor");
         char replacement = cursor.endsWith("A") ? 'B' : 'A';
         ApiError tampered = historyError(cursor.substring(0, cursor.length() - 1) + replacement,
                 List.of(), HttpStatus.BAD_REQUEST);
-        assertThat(tampered.code()).isEqualTo("monitor.invalid-cursor");
+        assertThat(tampered.code()).isEqualTo("TS0400002");
         assertThat(tampered.params()).containsEntry("reason", "TAMPERED");
     }
 
@@ -124,7 +125,7 @@ class PipelineHistoryApiTest {
                 new Key(from.plusSeconds(30), "00000001"), from.plusSeconds(30));
 
         ApiError gone = historyError(expired, List.of(), HttpStatus.GONE);
-        assertThat(gone.code()).isEqualTo("monitor.cursor-expired");
+        assertThat(gone.code()).isEqualTo("TS0400003");
 
         ApiError largePage = client().get().uri(uri -> uri
                         .path("/api/pipelines/pl1/metrics/history")
@@ -138,7 +139,7 @@ class PipelineHistoryApiTest {
                     assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
                     return response.bodyTo(ApiError.class);
                 });
-        assertThat(largePage.code()).isEqualTo("control.malformed-request");
+        assertThat(largePage.code()).isEqualTo("TS0210001");
 
         ApiError selectors = client().get().uri(uri -> {
                     uri.path("/api/pipelines/pl1/metrics/history")
@@ -155,7 +156,7 @@ class PipelineHistoryApiTest {
                     assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
                     return response.bodyTo(ApiError.class);
                 });
-        assertThat(selectors.code()).isEqualTo("monitor.query-budget-exceeded");
+        assertThat(selectors.code()).isEqualTo("TS0400004");
         assertThat(selectors.params()).containsEntry("budget", "SERIES").containsEntry("limit", 22);
 
         ApiError unbounded = client().get().uri(uri -> uri
@@ -169,7 +170,7 @@ class PipelineHistoryApiTest {
                     assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
                     return response.bodyTo(ApiError.class);
                 });
-        assertThat(unbounded.code()).isEqualTo("control.malformed-request");
+        assertThat(unbounded.code()).isEqualTo("TS0210001");
 
         ApiError unauthenticated = client().get().uri(uri -> uri
                         .path("/api/pipelines/pl1/metrics/history")
@@ -181,7 +182,7 @@ class PipelineHistoryApiTest {
                     assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
                     return response.bodyTo(ApiError.class);
                 });
-        assertThat(unauthenticated.code()).isEqualTo("control.unauthenticated");
+        assertThat(unauthenticated.code()).isEqualTo("TS0210003");
     }
 
     @Test
@@ -217,6 +218,27 @@ class PipelineHistoryApiTest {
                 .containsEntry("retentionCutoff", cutoff.toString())
                 .containsEntry("nextCursor", null);
         assertThat(empty.get("segments")).isEqualTo(List.of());
+    }
+
+    @Test
+    void returnsCdcDeliveryForConfirmedChangesAndOmitsTheReadingWhenIdle() {
+        history().append(new RateSample("pl1", Instant.parse("2026-07-12T11:58:00Z"),
+                Map.of("records.out", 100L, CdcDeliveryTotals.COUNT_METRIC, 0L, CdcDeliveryTotals.TOTAL_MILLIS_METRIC, 0L),
+                Map.of(), COUNTING_SINCE));
+        for (String at : List.of("2026-07-12T11:59:00Z", "2026-07-12T11:59:30Z")) {
+            history().append(new RateSample("pl1", Instant.parse(at),
+                    Map.of("records.out", 102L, CdcDeliveryTotals.COUNT_METRIC, 2L, CdcDeliveryTotals.TOTAL_MILLIS_METRIC, 900L),
+                    Map.of(), COUNTING_SINCE));
+        }
+
+        var idleAtStart = page(null, List.of());
+        var delivered = page((String) idleAtStart.get("nextCursor"), List.of());
+        var idleAtEnd = page((String) delivered.get("nextCursor"), List.of());
+
+        assertThat(points(idleAtStart).getFirst()).doesNotContainKey("cdcDelivery");
+        assertThat(points(delivered).getFirst()).containsEntry("cdcDelivery",
+                Map.of("sampleCount", 2, "averageMillis", 450));
+        assertThat(points(idleAtEnd).getFirst()).doesNotContainKey("cdcDelivery");
     }
 
     private Map<String, Object> page(String cursor, List<String> tables) {

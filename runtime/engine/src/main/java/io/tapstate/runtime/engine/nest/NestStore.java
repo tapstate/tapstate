@@ -72,6 +72,13 @@ public interface NestStore<S> extends Serializable {
         states.forEach((key, state) -> save(key, state, firstFilings.contains(key)));
     }
 
+    /** Uses encodings of the exact, finalized states where the backend accepts them. */
+    default void saveAllEncoded(Map<Object, S> states, Set<Object> firstFilings, Map<Object, byte[]> encoded) {
+        saveAll(states, firstFilings);
+    }
+
+    default boolean batchesResolverState() { return false; }
+
     /**
      * Adds {@code element} to the set held under {@code key}, creating the entry if there is none. Only a
      * namespace whose entries are sets is ever asked this, which is why it is expressed over {@code S}
@@ -145,6 +152,10 @@ public interface NestStore<S> extends Serializable {
      * not judged. Doing nothing with it is the ordinary case, which is why it does nothing by default.
      */
     default void holding(long pending) {
+    }
+
+    /** Counts one fold of a document's rollup fields at this level, taking {@code nanos}. */
+    default void folded(long nanos) {
     }
 
     /**

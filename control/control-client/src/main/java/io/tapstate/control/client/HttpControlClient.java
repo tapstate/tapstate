@@ -11,7 +11,9 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -52,7 +54,8 @@ public final class HttpControlClient implements AutoCloseable {
     }
 
     public ControlResponse get(URI baseUrl, String token, String path) {
-        return exchange(baseUrl, token, path, "GET", null, null, RequestBudget.LIGHT);
+        return exchange(baseUrl, token, path,
+                new ExchangeSpec("GET", null, null, Map.of(), "application/json", RequestBudget.LIGHT, false));
     }
 
     public ControlResponse post(
@@ -70,7 +73,35 @@ public final class HttpControlClient implements AutoCloseable {
                 ? HttpRequest.BodyPublishers.noBody()
                 : HttpRequest.BodyPublishers.ofString(JsonWriter.write(body), StandardCharsets.UTF_8);
         String ifMatch = expectedContentHash == null ? null : "\"" + expectedContentHash + "\"";
-        return exchange(baseUrl, token, path, "POST", publisher, ifMatch, budget);
+        return exchange(baseUrl, token, path,
+                new ExchangeSpec("POST", publisher, ifMatch, Map.of(), "application/json", budget, false));
+    }
+
+    /**
+     * Posts a JSON payload to an NDJSON-streaming control endpoint ({@code application/x-ndjson}) and
+     * decodes each non-blank JSON line into an ordered list of objects on 2xx responses.
+     */
+    public ControlResponse postNdjson(
+            URI baseUrl, String token, String path, Object body, RequestBudget budget) {
+        HttpRequest.BodyPublisher publisher = body == null
+                ? HttpRequest.BodyPublishers.noBody()
+                : HttpRequest.BodyPublishers.ofString(JsonWriter.write(body), StandardCharsets.UTF_8);
+        return exchange(baseUrl, token, path, new ExchangeSpec(
+                "POST", publisher, null, Map.of(), "application/x-ndjson, application/json", budget, true));
+    }
+
+    /**
+     * Replaces the resource at {@code path} with JSON {@code body}, carrying {@code expectedContentHash}
+     * as a quoted entity tag when present.
+     */
+    public ControlResponse put(
+            URI baseUrl, String token, String path, Object body, RequestBudget budget, String expectedContentHash) {
+        HttpRequest.BodyPublisher publisher = body == null
+                ? HttpRequest.BodyPublishers.noBody()
+                : HttpRequest.BodyPublishers.ofString(JsonWriter.write(body), StandardCharsets.UTF_8);
+        String ifMatch = expectedContentHash == null ? null : "\"" + expectedContentHash + "\"";
+        return exchange(baseUrl, token, path,
+                new ExchangeSpec("PUT", publisher, ifMatch, Map.of(), "application/json", budget, false));
     }
 
     /**
@@ -80,45 +111,70 @@ public final class HttpControlClient implements AutoCloseable {
      * different refusals, and the second would misreport the first.
      */
     public ControlResponse delete(URI baseUrl, String token, String path, String expectedContentHash) {
-        String ifMatch = expectedContentHash == null ? null : "\"" + expectedContentHash + "\"";
-        return exchange(baseUrl, token, path, "DELETE", null, ifMatch, RequestBudget.HEAVY);
+        return delete(baseUrl, token, path, expectedContentHash, Map.of());
     }
 
-    private ControlResponse exchange(
+    /**
+     * Removes the resource at {@code path}, carrying {@code expectedContentHash} as a quoted {@code If-Match}
+     * entity tag when present and any caller-supplied conditional headers such as {@code If-Draft-Match}.
+     */
+    public ControlResponse delete(
             URI baseUrl,
             String token,
             String path,
-            String method,
-            HttpRequest.BodyPublisher body,
-            String ifMatch,
-            RequestBudget budget) {
+            String expectedContentHash,
+            Map<String, String> extraHeaders) {
+        String ifMatch = expectedContentHash == null ? null : "\"" + expectedContentHash + "\"";
+        return exchange(baseUrl, token, path, new ExchangeSpec(
+                "DELETE", null, ifMatch, extraHeaders, "application/json", RequestBudget.HEAVY, false));
+    }
+
+    private ControlResponse exchange(URI baseUrl, String token, String path, ExchangeSpec spec) {
         Objects.requireNonNull(baseUrl, "baseUrl");
         Objects.requireNonNull(token, "token");
         Objects.requireNonNull(path, "path");
-        Objects.requireNonNull(budget, "budget");
+        Objects.requireNonNull(spec.budget(), "budget");
         if (closed.get()) {
             return new ControlResponse.Unreachable();
         }
         try {
             HttpRequest.Builder request = HttpRequest.newBuilder(endpoint(baseUrl, path))
                     .header("Authorization", "Bearer " + token)
-                    .header("Accept", "application/json");
-            budget.timeout(lightTimeout, heavyTimeout).ifPresent(request::timeout);
-            if (ifMatch != null) {
-                request.header("If-Match", ifMatch);
+                    .header("Accept", spec.accept());
+            spec.budget().timeout(lightTimeout, heavyTimeout).ifPresent(request::timeout);
+            if (spec.ifMatch() != null) {
+                request.header("If-Match", spec.ifMatch());
             }
-            if (body == null) {
-                request.method(method, HttpRequest.BodyPublishers.noBody());
+            if (spec.extraHeaders() != null) {
+                for (Map.Entry<String, String> header : spec.extraHeaders().entrySet()) {
+                    if (header.getKey() != null && header.getValue() != null) {
+                        request.header(header.getKey(), header.getValue());
+                    }
+                }
+            }
+            if (spec.body() == null) {
+                request.method(spec.method(), HttpRequest.BodyPublishers.noBody());
             } else {
-                request.header("Content-Type", "application/json").method(method, body);
+                request.header("Content-Type", "application/json").method(spec.method(), spec.body());
             }
-            return decode(send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)));
+            return decode(send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)),
+                    spec.ndjson());
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
             return new ControlResponse.Unreachable();
         } catch (IOException | RuntimeException error) {
             return new ControlResponse.Unreachable();
         }
+    }
+
+    private record ExchangeSpec(
+            String method,
+            HttpRequest.BodyPublisher body,
+            String ifMatch,
+            Map<String, String> extraHeaders,
+            String accept,
+            RequestBudget budget,
+            boolean ndjson) {
     }
 
     /**
@@ -160,8 +216,11 @@ public final class HttpControlClient implements AutoCloseable {
         }
     }
 
-    private ControlResponse decode(HttpResponse<String> response) {
+    private ControlResponse decode(HttpResponse<String> response, boolean ndjson) {
         int status = response.statusCode();
+        if (ndjson && status >= 200 && status < 300) {
+            return decodeNdjsonSuccess(status, response.body());
+        }
         Object body;
         try {
             body = response.body() == null || response.body().isBlank()
@@ -189,6 +248,23 @@ public final class HttpControlClient implements AutoCloseable {
             }
         });
         return new ControlResponse.Rejected(status, code, message, params(object.get("params")), detail);
+    }
+
+    private static ControlResponse decodeNdjsonSuccess(int status, String rawBody) {
+        if (rawBody == null || rawBody.isBlank()) {
+            return new ControlResponse.Success(status, List.of());
+        }
+        List<Object> lines = new ArrayList<>();
+        try {
+            for (String line : rawBody.split("\\R")) {
+                if (!line.isBlank()) {
+                    lines.add(JsonReader.parse(line));
+                }
+            }
+        } catch (RuntimeException malformed) {
+            return new ControlResponse.Unreachable();
+        }
+        return new ControlResponse.Success(status, List.copyOf(lines));
     }
 
     private static URI endpoint(URI baseUrl, String path) {

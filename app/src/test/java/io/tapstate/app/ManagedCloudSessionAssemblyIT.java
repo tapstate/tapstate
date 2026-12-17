@@ -93,13 +93,17 @@ class ManagedCloudSessionAssemblyIT {
             RestClient client = RestClient.builder().baseUrl("http://127.0.0.1:" + port)
                     .requestFactory(new JdkClientHttpRequestFactory(HttpClient.newBuilder()
                             .followRedirects(HttpClient.Redirect.NEVER).build())).build();
-            String header = client.get().uri("/auth/exchange?code=controlled-code")
+            String header = client.get().uri(builder -> builder.path("/auth/exchange")
+                            .queryParam("code", "controlled-code")
+                            .queryParam("next", "/pipelines?status=running").build())
                     .exchange((request, response) -> {
                         assertThat(response.getStatusCode().value()).isEqualTo(302);
-                        assertThat(response.getHeaders().getFirst(HttpHeaders.LOCATION)).isEqualTo("/");
+                        assertThat(response.getHeaders().getFirst(HttpHeaders.LOCATION))
+                                .isEqualTo("/pipelines?status=running");
                         return response.getHeaders().getFirst(HttpHeaders.SET_COOKIE);
                     });
-            assertThat(header).contains("Secure", "HttpOnly", "SameSite=Lax").doesNotContain("controlled-raw-jwt");
+            assertThat(header).contains("Max-Age=604800", "Secure", "HttpOnly", "SameSite=Lax")
+                    .doesNotContain("controlled-raw-jwt");
             String cookie = header.substring(0, header.indexOf(';'));
             assertThat(cookie).startsWith(COOKIE + "=tcs_");
             String source = """
@@ -425,7 +429,7 @@ class ManagedCloudSessionAssemblyIT {
                     assertThat(response.getStatusCode().value()).isEqualTo(401);
                     return response.bodyTo(String.class);
                 });
-        assertThat(body).contains("control.unauthenticated").doesNotContain(cookie);
+        assertThat(body).contains("TS0210003").doesNotContain(cookie);
     }
 
     private static void assertPipelineCatalog(RestClient client, String cookie, TwoUserPorts ports) {
@@ -467,10 +471,13 @@ class ManagedCloudSessionAssemblyIT {
                     assertThat(response.bodyTo(String.class)).isNullOrEmpty();
                     return response.getHeaders().getFirst(HttpHeaders.SET_COOKIE);
                 });
-        assertThat(header).isNotNull().doesNotContain(login.jwt(), login.code());
+        assertThat(header).isNotNull().doesNotContain(login.jwt(), login.code(), "Domain=");
         String[] parts = header.split(";\\s*");
-        assertThat(Arrays.copyOfRange(parts, 1, parts.length))
-                .containsExactlyInAnyOrder("Path=/", "Secure", "HttpOnly", "SameSite=Lax");
+        List<String> attributes = Arrays.asList(Arrays.copyOfRange(parts, 1, parts.length));
+        assertThat(attributes.stream().filter(attr -> !attr.startsWith("Expires=")).toList())
+                .containsExactlyInAnyOrder("Path=/", "Max-Age=604800", "Secure", "HttpOnly", "SameSite=Lax");
+        assertThat(attributes.stream().filter(attr -> attr.startsWith("Expires=")).toList())
+                .singleElement().asString().endsWith(" GMT");
         assertThat(parts[0]).startsWith(COOKIE + "=tcs_");
         return parts[0];
     }

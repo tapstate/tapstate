@@ -421,6 +421,28 @@ class SourceRepresentationTest {
     }
 
     @Test
+    void preservesRedactedUriForSupportedMongoConnectorAliases() {
+        for (String connector : List.of("aliyun-db-mongodb", "mongodb3", "tencent-db-mongodb")) {
+            String original = "mongodb://state:pa%40ss@db.example/metadata?replicaSet=rs0";
+            SourceResource existing = source(connector, Map.of("isUri", true, "uri", original));
+            String display = "mongodb://<redacted>@db.example/metadata?replicaSet=rs0";
+
+            SourceView view = representation.toView(existing, hash(existing));
+            assertThat(view.config()).containsEntry("uri", display);
+
+            SourceResource kept = representation.toModel(
+                    draft(connector, Map.of("isUri", true, "uri", display), List.of()), existing);
+            assertThat(kept.config()).containsEntry("uri", original);
+
+            assertThatThrownBy(() -> representation.toModel(
+                    draft(connector, Map.of("isUri", true,
+                            "uri", "mongodb://<redacted>@other.example/metadata"), List.of()), existing))
+                    .isInstanceOfSatisfying(TapstateException.class, error ->
+                            assertThat(error.code()).isEqualTo(ControlError.MALFORMED_REQUEST));
+        }
+    }
+
+    @Test
     void preservesAnOmittedConfiguredSecretOnReplace() {
         SourceResource existing = source(
                 "mysql",

@@ -70,8 +70,9 @@ class HazelcastLivePipelineRunsTest {
                         processorReading(SinkWaitingMetricNames.queuedNameOf("shop.customers"), 0, "serve.s", "1",
                                 "member-b")),
                 SinkWaitingMetricNames.inFlightNameOf("orders"), List.of(
-                        processorReading(SinkWaitingMetricNames.inFlightNameOf("orders"), 512, "serve.s", "1",
-                                "member-b")),
+                        Measurement.of(SinkWaitingMetricNames.inFlightNameOf("orders"), 512, 2_000L,
+                                Map.of(MetricTags.VERTEX, "serve.s", MetricTags.PROCESSOR, "1", MetricTags.MEMBER, "member-b",
+                                        MetricTags.PROCESSOR_TYPE, "SinkProcessor", MetricTags.EXECUTION, "exec-1"))),
                 MetricNames.EMITTED_COUNT, List.of(Measurement.of(MetricNames.EMITTED_COUNT, 77, 1_000L,
                         Map.of(MetricTags.VERTEX, "serve.s", MetricTags.MEMBER, "member-a")))));
 
@@ -79,11 +80,12 @@ class HazelcastLivePipelineRunsTest {
 
         assertThat(run.vertices()).singleElement().satisfies(vertex -> assertThat(vertex.processors())
                 .containsExactlyInAnyOrder(
-                        new LivePipelineProcessor(0, "member-a", true, 5L, Map.of(), Map.of()),
+                        new LivePipelineProcessor(0, "member-a", true, 5L, Map.of(), Map.of(), Map.of(), Map.of(),
+                                Instant.ofEpochMilli(1_000)),
                         new LivePipelineProcessor(1, "member-b", true, 9L, Map.of("shop", 40L),
                                 Map.of("shop", 1200L),
                                 // A stream that had rows waiting and has none now reads zero, and is left out.
-                                Map.of("shop.orders", 30L), Map.of("orders", 512L))));
+                                Map.of("shop.orders", 30L), Map.of("orders", 512L), Instant.ofEpochMilli(2_000))));
     }
 
     @Test

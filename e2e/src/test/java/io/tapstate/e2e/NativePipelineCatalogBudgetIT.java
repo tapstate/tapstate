@@ -1,0 +1,266 @@
+package io.tapstate.e2e;
+
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.mongostore.MongoConnectionSettings;
+import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope;
+import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.common.JsonReader;
+import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.TableRef;
+import io.tapstate.spi.store.DiscoveredSourceModel;
+import io.tapstate.spi.store.SourceField;
+import io.tapstate.spi.store.SourceModel;
+import io.tapstate.spi.store.SourceTable;
+import io.tapstate.testsupport.RequiresDocker;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.stream.IntStream;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.web.filter.OncePerRequestFilter;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+@RequiresDocker
+class NativePipelineCatalogBudgetIT {
+    private static final ConcurrentLinkedQueue<Map<String, Object>> READINGS = new ConcurrentLinkedQueue<>();
+    @TempDir Path directory;
+
+    @Test void aMixedCatalogPageDoesNotAddConfigurationCursorCommands(@TempDir Path directory) throws Exception {
+        READINGS.clear();
+        try (var storage = PreparedNativeStore.create();
+             var server = InProcessServer.startPrepared(storage,
+                     List.of("--spring.main.sources=" + ProbeConfiguration.class.getName()))) {
+            var running = RunningPipeline.started(server, directory, storage);
+            running.stopAndSettle(false);
+            var control = running.control();
+            assertThat(control.pipelineStatus(running.pipelineId())).containsEntry("stopState", "RETAINED");
+
+            long started = System.nanoTime();
+            var detail = control.sourceResponse("GET", "/api/pipelines/" + running.pipelineId(), null, null);
+            double detailMillis = (System.nanoTime() - started) / 1_000_000.0;
+            assertThat(detail.statusCode()).isEqualTo(200);
+            assertThat(((Map<?, ?>) JsonReader.parse(detail.body())).get("outputTargets")).isNotNull();
+            var detailReading = requestReading();
+            printReading(storage, "detail", detailMillis, detailReading);
+            var emptyKinds = List.of(SystemCollections.TRANSFORM_DEFINITIONS.collectionName(),
+                    SystemCollections.VIEW_DEFINITIONS.collectionName(), SystemCollections.SERVE_DEFINITIONS.collectionName());
+            assertThat(((List<?>) detailReading.get("mongo_groups")).stream().map(group -> (Map<?, ?>) group)
+                    .filter(group -> storage.configurationDatabase().equals(group.get("database")))
+                    .filter(group -> emptyKinds.contains(group.get("collection")))
+                    .mapToLong(group -> ((Number) group.get("started")).longValue()).sum())
+                    .as("detail output resolution must not issue separate commands to empty authoring kinds").isZero();
+
+            seedUnpreparedPipelines(storage, running);
+
+            started = System.nanoTime();
+            var unpreparedIds = control.pipelineCatalogIds(1);
+            double unpreparedMillis = (System.nanoTime() - started) / 1_000_000.0;
+            assertThat(unpreparedIds).hasSize(200).startsWith("unprepared_000").endsWith("unprepared_199");
+            long unpreparedGetMores = configurationGetMores(storage, "unprepared-page", unpreparedMillis);
+            started = System.nanoTime();
+            var mixedIds = control.pipelineCatalogIds();
+            double mixedMillis = (System.nanoTime() - started) / 1_000_000.0;
+            assertThat(mixedIds).hasSize(200).startsWith(running.pipelineId()).endsWith("unprepared_198");
+            long mixedGetMores = configurationGetMores(storage, "mixed-page", mixedMillis);
+            System.out.printf("CATALOG_CONFIG_GET_MORE unprepared=%d mixed=%d%n", unpreparedGetMores, mixedGetMores);
+            assertThat(unpreparedGetMores).isPositive();
+            assertThat(mixedGetMores).as("CONFIG getMore commands for one prepared and 199 unprepared pipelines")
+                    .isEqualTo(unpreparedGetMores);
+        } finally {
+            READINGS.clear();
+        }
+    }
+
+    @Test void artifactListStaysConstantCommandsAcrossDistinctSources() throws Exception {
+        READINGS.clear();
+        try (var storage = PreparedNativeStore.create();
+             var server = InProcessServer.startPrepared(storage,
+                     List.of("--spring.main.sources=" + ProbeConfiguration.class.getName()))) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            seedDistinctSourcePipelines(storage, directory, 10);
+
+            var singleResponse = control.sourceResponse("GET", "/api/pipelines:artifacts?limit=1&offset=0", null, null);
+            assertThat(singleResponse.statusCode()).isEqualTo(200);
+            var singleReading = requestReading();
+            printReading(storage, "artifacts-limit-1", 0.0, singleReading);
+
+            long started = System.nanoTime();
+            var pageResponse = control.sourceResponse("GET", "/api/pipelines:artifacts?limit=10&offset=0", null, null);
+            double pageMillis = (System.nanoTime() - started) / 1_000_000.0;
+            assertThat(pageResponse.statusCode()).isEqualTo(200);
+            var pageReading = requestReading();
+            printReading(storage, "artifacts-limit-10", pageMillis, pageReading);
+
+            @SuppressWarnings("unchecked")
+            var body = (Map<String, Object>) JsonReader.parse(pageResponse.body());
+            @SuppressWarnings("unchecked")
+            var items = (List<Map<String, Object>>) body.get("items");
+            assertThat(items).hasSize(10);
+            for (int index = 0; index < 10; index++) {
+                String expectedTable = String.format(Locale.ROOT, "orders_%02d", index);
+                @SuppressWarnings("unchecked")
+                var outputTargets = (Map<String, Object>) items.get(index).get("outputTargets");
+                @SuppressWarnings("unchecked")
+                var outputs = (List<Map<String, Object>>) outputTargets.get("outputs");
+                assertThat(outputs).extracting(target -> target.get("table")).containsExactly(expectedTable);
+            }
+
+            long singleCommands = ((Number) ((Map<?, ?>) singleReading.get("mongo")).get("started")).longValue();
+            long pageCommands = ((Number) ((Map<?, ?>) pageReading.get("mongo")).get("started")).longValue();
+            long singleSourceCommands = collectionCommands(singleReading, storage.configurationDatabase(),
+                    SystemCollections.SOURCES.collectionName());
+            long sourceCommands = collectionCommands(pageReading, storage.configurationDatabase(),
+                    SystemCollections.SOURCES.collectionName());
+            long schemaCommands = collectionCommands(pageReading, storage.cacheDatabase(),
+                    SystemCollections.SOURCE_SCHEMAS.collectionName());
+            assertThat(sourceCommands).as("CONFIG sources commands must stay constant across 10 distinct sources")
+                    .isLessThanOrEqualTo(singleSourceCommands).isLessThanOrEqualTo(4L);
+            for (var emptyCollection : List.of(SystemCollections.TRANSFORM_DEFINITIONS,
+                    SystemCollections.VIEW_DEFINITIONS, SystemCollections.SERVE_DEFINITIONS)) {
+                assertThat(collectionCommands(singleReading, storage.configurationDatabase(),
+                        emptyCollection.collectionName())).isZero();
+                assertThat(collectionCommands(pageReading, storage.configurationDatabase(),
+                        emptyCollection.collectionName())).isZero();
+            }
+            assertThat(schemaCommands).as("CACHE source_schemas commands across 10 distinct sources").isLessThanOrEqualTo(2L);
+            assertThat(pageCommands - singleCommands)
+                    .as("total MongoDB commands must stay O(1) across 10 distinct sources (limit=1:%d, limit=10:%d)",
+                            singleCommands, pageCommands)
+                    .isLessThanOrEqualTo(2L);
+        } finally {
+            READINGS.clear();
+        }
+    }
+
+    private static void seedDistinctSourcePipelines(PreparedNativeStore storage, Path directory, int count) {
+        var parser = new DslParser();
+        var resources = new ArrayList<io.tapstate.core.model.Resource>();
+        resources.add(parser.parse(Workspaces.targetYaml("distinct_dst", directory.resolve("dst"))));
+        for (int index = 0; index < count; index++) {
+            String srcId = String.format(Locale.ROOT, "distinct_src_%02d", index);
+            String pipeId = String.format(Locale.ROOT, "distinct_pipe_%02d", index);
+            resources.add(new SourceResource(srcId, null, E2eConnectorJar.CONNECTOR_ID,
+                    Map.of("uri", directory.resolve(srcId).toString()), null,
+                    List.of(TableRef.regex("orders_.*")), null, null));
+            resources.add(parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: %s
+                    source: %s
+                    settings: { read_mode: snapshot_only }
+                    serve:
+                      from: %s
+                      sync:
+                        - { id: sink, source: distinct_dst }
+                    """.formatted(pipeId, srcId, srcId)));
+        }
+        try (var configuration = MongoConfigurationDomain.openExisting(
+                new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)));
+             var cache = MongoCacheDomain.connect(configuration.bindings().load().orElseThrow().cache(),
+                     Duration.ofSeconds(5), "catalog-budget-distinct-sources")) {
+            configuration.artifacts().saveAll(resources);
+            var schemas = cache.schemas(configuration.bindings().cachePreparation().orElseThrow().businessScope(), () -> {});
+            for (int index = 0; index < count; index++) {
+                String srcId = String.format(Locale.ROOT, "distinct_src_%02d", index);
+                String tableName = String.format(Locale.ROOT, "orders_%02d", index);
+                var table = new SourceTable(tableName,
+                        List.of(new SourceField("id", "int", TapstateType.INT64)), List.of("id"), List.of());
+                schemas.save(new DiscoveredSourceModel(srcId, E2eConnectorJar.CONNECTOR_ID, 0L,
+                        new SourceModel(List.of(table))));
+            }
+        }
+    }
+
+    private static long collectionCommands(Map<String, Object> reading, String database, String collection) {
+        return ((List<?>) reading.get("mongo_groups")).stream().map(group -> (Map<?, ?>) group)
+                .filter(group -> database.equals(group.get("database")))
+                .filter(group -> collection.equals(group.get("collection")))
+                .mapToLong(group -> ((Number) group.get("started")).longValue()).sum();
+    }
+
+    private static void seedUnpreparedPipelines(PreparedNativeStore storage, RunningPipeline running) {
+        var parser = new DslParser();
+        var definitions = IntStream.range(0, 200)
+                .mapToObj(index -> String.format(Locale.ROOT, "unprepared_%03d", index))
+                .map(id -> parser.parse(Workspaces.pipelineYaml(id, running.sourceId(), running.targetId(), "orders")))
+                .toList();
+        try (var configuration = MongoConfigurationDomain.openExisting(
+                new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)))) {
+            configuration.artifacts().saveAll(definitions);
+        }
+    }
+
+    private static long configurationGetMores(PreparedNativeStore storage, String label, double elapsedMillis) {
+        var reading = requestReading();
+        printReading(storage, label, elapsedMillis, reading);
+        return ((List<?>) reading.get("mongo_groups")).stream().map(group -> (Map<?, ?>) group)
+                .filter(group -> storage.configurationDatabase().equals(group.get("database")))
+                .filter(group -> "getMore".equalsIgnoreCase((String) group.get("command")))
+                .mapToLong(group -> ((Number) group.get("started")).longValue()).sum();
+    }
+
+    private static void printReading(PreparedNativeStore storage, String label, double elapsedMillis,
+            Map<String, Object> reading) {
+        var groups = ((List<?>) reading.get("mongo_groups")).stream().map(group -> (Map<?, ?>) group)
+                .map(group -> {
+                    String database = "other";
+                    if (storage.configurationDatabase().equals(group.get("database"))) database = "config";
+                    else if (storage.cacheDatabase().equals(group.get("database"))) database = "cache";
+                    else if ("admin".equals(group.get("database"))) database = "admin";
+                    return database + "/" + group.get("collection") + "/" + group.get("command") + "=" + group.get("started");
+                }).sorted().toList();
+        System.out.printf(Locale.ROOT, "PIPELINE_HTTP_BUDGET endpoint=%s elapsed_ms=%.1f mongo_commands=%s groups=%s%n",
+                label, elapsedMillis, ((Map<?, ?>) reading.get("mongo")).get("started"), groups);
+    }
+
+    private static Map<String, Object> requestReading() {
+        var reading = Await.answered("the Pipeline HTTP request's Mongo receipt",
+                Duration.ofSeconds(5), () -> Optional.ofNullable(READINGS.poll()));
+        assertThat(reading).containsEntry("complete", true);
+        return reading;
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    public static class ProbeConfiguration {
+        @Bean FilterRegistrationBean<OncePerRequestFilter> nativeCatalogCommandProbe() {
+            var registration = new FilterRegistrationBean<OncePerRequestFilter>();
+            registration.setOrder(Integer.MIN_VALUE);
+            registration.setFilter(new OncePerRequestFilter() {
+                @Override protected boolean shouldNotFilter(HttpServletRequest request) {
+                    String path = request.getRequestURI();
+                    return !"GET".equals(request.getMethod())
+                            || !("/api/pipelines".equals(path) || "/api/pipelines:artifacts".equals(path)
+                                    || path.matches("/api/pipelines/[^/]+"));
+                }
+
+                @Override protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
+                        FilterChain chain) throws ServletException, IOException {
+                    try (var scope = MongoHttpDiagnosticsScope.open()) {
+                        try { chain.doFilter(request, response); }
+                        finally { READINGS.add(scope.snapshot()); }
+                    }
+                }
+            });
+            return registration;
+        }
+    }
+}

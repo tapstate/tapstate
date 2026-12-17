@@ -5,12 +5,15 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.capture.*;
 import io.tapstate.spi.store.*;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /** Native physical tails and private snapshot attachments have independent lifetimes and authority. */
 public final class NativeSrsCaptureRunUnit implements AutoCloseable {
@@ -25,6 +28,8 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
     private final CaptureObservation.Factory observations;
     private final Set<Tail> tails = ConcurrentHashMap.newKeySet();
     private final Set<CaptureRun> snapshots = ConcurrentHashMap.newKeySet();
+    private final Set<CaptureRun> closingSnapshots = ConcurrentHashMap.newKeySet();
+    private final Map<Runnable,CompletableFuture<Void>> closingOpenings = new ConcurrentHashMap<>();
     private final Map<Runnable,Runnable> pendingCloses = new ConcurrentHashMap<>();
     private final Map<CaptureRun,Runnable> runOwners = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -49,38 +54,85 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         checkpoints.setRemoveOnCancelPolicy(true);
     }
 
+    /** A caller can retain the original failed tail until it leaves its own admission lock. */
+    public interface RetainedTailOpening extends Runnable {
+        boolean retainFailedTail(Throwable failure);
+    }
+
     /** Only a physical CAPTURE owner opens this handle; no Pipeline consumer owns or closes it. */
-    public synchronized Tail startTail(CacheBusinessScope scope,SrsChainState opened,WorkloadClaimFence originalCapture,
+    public Tail startTail(CacheBusinessScope scope,SrsChainState opened,WorkloadClaimFence originalCapture,
             CaptureConfig config,CaptureStart start,Function<SrsCaptureWriter,CapturePort> ports,Runnable requireActive) {
         return startTail(scope, opened, originalCapture, config, start, ports, requireActive, false);
     }
-    public synchronized Tail startTail(CacheBusinessScope scope,SrsChainState opened,WorkloadClaimFence originalCapture,
+    public Tail startTail(CacheBusinessScope scope,SrsChainState opened,WorkloadClaimFence originalCapture,
             CaptureConfig config,CaptureStart start,Function<SrsCaptureWriter,CapturePort> ports,Runnable requireActive, boolean priorCacheHistory) {
         return startTail(scope, opened, originalCapture, config, start, ports, requireActive, priorCacheHistory, false);
     }
 
-    public synchronized Tail startTail(CacheBusinessScope scope, SrsChainState opened, WorkloadClaimFence originalCapture,
+    public Tail startTail(CacheBusinessScope scope, SrsChainState opened, WorkloadClaimFence originalCapture,
             CaptureConfig config, CaptureStart start, Function<SrsCaptureWriter, CapturePort> ports,
             Runnable requireActive, boolean priorCacheHistory, boolean skipEmptyStartupAck) {
-        Runnable fixed = guard(requireActive); fixed.run();
-        var stores = views.srs(scope,fixed);
-        var writer = new SrsCaptureWriter(scope,opened,originalCapture,stores,member,fixed,priorCacheHistory,true);
-        var health = new CaptureHealth(); var owned = new Tail(writer,null,health,requireActive); tails.add(owned);
+        return startTail(scope, new TailEpoch(opened, start, null), originalCapture, config, ports, requireActive,
+                priorCacheHistory, skipEmptyStartupAck);
+    }
+
+    /** Publishes an original chain's serving epoch from its stream metadata callback. */
+    public Tail startFirstTail(CacheBusinessScope scope, FirstEpoch first, WorkloadClaimFence originalCapture,
+            CaptureConfig config, Function<SrsCaptureWriter, CapturePort> ports, Runnable requireActive,
+            boolean skipEmptyStartupAck) {
+        return startTail(scope, new TailEpoch(first.unopened(), CaptureStart.present(), first.publish()), originalCapture,
+                config, ports, requireActive, false, skipEmptyStartupAck);
+    }
+
+    public record FirstEpoch(SrsChainState unopened, Supplier<SrsChainState> publish) { }
+
+    private record TailEpoch(SrsChainState state, CaptureStart start, Supplier<SrsChainState> publish) { }
+
+    @SuppressWarnings("java:S2095") // The original owner keeps the registered tail through any pending close.
+    private Tail startTail(CacheBusinessScope scope, TailEpoch epoch, WorkloadClaimFence originalCapture,
+            CaptureConfig config, Function<SrsCaptureWriter, CapturePort> ports, Runnable requireActive,
+            boolean priorCacheHistory, boolean skipEmptyStartupAck) {
+        Tail provisional = null;
         try {
-            var port = Objects.requireNonNull(ports.apply(writer),"prepared capture port");
-            if (port instanceof AutoCloseable opening) owned.opening = () -> closeOpening(opening, opened.captureId());
-            var source = observe(config, opened.captureId(), opened.miningChainId(), opened.epoch(), originalCapture,
-                    observation -> writer.start(port,config,start,health,observation));
-            owned.subscription = source; fixed.run();
-            owned.opening = null;
-            boolean awaitingCheckpoint = opened.checkpoint() == null || opened.checkpoint().position().order().epoch() != opened.epoch();
-            owned.subscription = acknowledgements.follow(stores.chains().guardedBy(fixed), opened.miningChainId(),
-                    opened.epoch(), source, health, fixed, skipEmptyStartupAck && awaitingCheckpoint);
-            fixed.run();
-            owned.checkpointTask = checkpoints.scheduleWithFixedDelay(owned::flushScheduled, 10, 10, TimeUnit.SECONDS);
-            return owned;
+            synchronized (this) {
+                Runnable fixed = guard(requireActive); fixed.run();
+                var stores = views.srs(scope, fixed);
+                var state = epoch.state();
+                var writer = epoch.publish() == null
+                        ? new SrsCaptureWriter(scope, state, originalCapture, stores, member, fixed, priorCacheHistory, true)
+                        : new SrsCaptureWriter(scope, state, originalCapture, stores, member, fixed, false, true,
+                                Set.copyOf(config.streams()), epoch.publish());
+                var health = new CaptureHealth();
+                var owned = new Tail(writer, null, health, requireActive);
+                provisional = owned;
+                // A stop can find the provisional tail before its source and task are installed.
+                owned.operations.lock();
+                try {
+                    tails.add(owned);
+                    var port = Objects.requireNonNull(ports.apply(writer), "prepared capture port");
+                    if (port instanceof AutoCloseable opening) owned.opening = () -> closeOpening(opening, state.captureId());
+                    long servingEpoch = epoch.publish() == null ? state.epoch() : 1;
+                    var source = observe(config, state.captureId(), state.miningChainId(), servingEpoch, originalCapture,
+                            observation -> writer.start(port, config, epoch.start(), health, observation));
+                    owned.subscription = source;
+                    fixed.run();
+                    owned.opening = null;
+                    var opened = epoch.publish() == null ? state : writer.opened();
+                    boolean awaitingCheckpoint = opened.checkpoint() == null || opened.checkpoint().position().order().epoch() != opened.epoch();
+                    owned.subscription = acknowledgements.follow(stores.chains().guardedBy(fixed), opened.miningChainId(),
+                            opened.epoch(), source, health, fixed, skipEmptyStartupAck && awaitingCheckpoint ? opened : null);
+                    fixed.run();
+                    owned.checkpointTask = checkpoints.scheduleWithFixedDelay(owned::flushScheduled, 10, 10, TimeUnit.SECONDS);
+                    return owned;
+                } finally { owned.operations.unlock(); }
+            }
         } catch (RuntimeException | Error failure) {
-            writer.close(); closeAfter(failure,owned::close); throw failure;
+            if (provisional != null) {
+                provisional.writer.close();
+                if (!(requireActive instanceof RetainedTailOpening retained) || !retained.retainFailedTail(failure))
+                    closeAfter(failure, provisional::close);
+            }
+            throw failure;
         }
     }
 
@@ -102,19 +154,24 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
 
     /** A tail proposes only its subscribers' confirmed prefix; CACHE rechecks all references atomically. */
     public void retain(CacheBusinessScope scope,String chainId,WorkloadClaimFence originalCapture,Runnable requireActive) {
+        retain(scope, chainId, originalCapture, requireActive, null);
+    }
+
+    /** Uses a planning snapshot from the same maintenance pass. Trim still checks current progress. */
+    public void retain(CacheBusinessScope scope, String chainId, WorkloadClaimFence originalCapture, Runnable requireActive,
+            SrsConsumerStore.RetentionSnapshot planned) {
         Runnable fixed=guard(requireActive);fixed.run();var stores=views.srs(scope,fixed);
-        var chain=stores.chains().load(chainId).orElseThrow(() -> new TapstateException(IoError.SRS_CHECKPOINT_UNPROVEN,Map.of("chain",chainId),null));
-        var members=stores.consumers().attached(chainId);
-        var floors=new TreeMap<String,Long>();
-        for(var member:members.consumers()) {
-            if(Collections.disjoint(member.tables(),chain.servingTables()))continue;
-            var held=stores.consumers().progress(member.context());
-            // Read each original consumer once. A coherent detach or replacement abandons this pass;
-            // CACHE still rechecks current subscribers in each actual trim transaction.
-            if(held.isEmpty())return;
-            var progress=held.orElseThrow();if(progress.membershipRevision()!=member.revision())return;
-            for(String table:member.tables())if(chain.servingTables().contains(table))
-                floors.merge(table,progress.ringDoneThrough().getOrDefault(table,-1L),Math::min);
+        var floors = new TreeMap<String, Long>();
+        var snapshot = planned == null ? stores.consumers().retentionSnapshot(chainId) : Optional.of(planned);
+        if (snapshot.isPresent()) {
+            var retained = snapshot.orElseThrow();
+            for (var consumer : retained.consumers()) {
+                recordRetentionFloors(floors, retained.chain(), consumer.membership(), consumer.ringDoneThrough());
+            }
+        } else {
+            var confirmed = stores.consumers().retentionFloors(chainId, stores.chains());
+            if (confirmed.isEmpty()) return;
+            floors.putAll(confirmed.orElseThrow());
         }
         for(var entry:floors.entrySet())if(entry.getValue()>=0) {
             fixed.run();String ring=SrsRingbuffer.ringName(chainId,entry.getKey());
@@ -122,6 +179,15 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
             if(entry.getValue()>trimmed) {stores.log().trim(ring,entry.getValue(),originalCapture);fixed.run();}
         }
         stores.models().reclaim(chainId,originalCapture);fixed.run();
+    }
+
+    private static void recordRetentionFloors(Map<String, Long> floors, SrsChainState chain,
+            SrsConsumerMembership member, Map<String, Long> confirmed) {
+        for (String table : member.tables()) {
+            if (chain.servingTables().contains(table)) {
+                floors.merge(table, confirmed.getOrDefault(table, -1L), Math::min);
+            }
+        }
     }
 
     /** Resolves the existing durable read rule without publishing a cursor or treating read-ahead as confirmation. */
@@ -136,15 +202,30 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
             Function<SrsSnapshotPreparation,CapturePort> ports,CaptureHandoff handoff,Runnable requireActive) {
         return beginSnapshot(run, config, firstSnapshotEpoch, ports, handoff, requireActive, null, java.time.Instant.EPOCH, ignored -> {});
     }
-    // The returned run/background owns the load; failed startup closes it or retains the original cleanup owner.
-    @SuppressWarnings("java:S2095")
+    /** Continues the exact post-tail consumer receipt; the original revision still governs pin publication. */
+    public synchronized CaptureRun resumeSnapshot(SrsConsumerRun run,CaptureConfig config,long firstSnapshotEpoch,
+            Function<SrsSnapshotPreparation,CapturePort> ports,CaptureHandoff handoff,Runnable requireActive,
+            SrsConsumerProgress retained) {
+        return beginSnapshot(run, config, firstSnapshotEpoch, ports, handoff, requireActive,
+                null, java.time.Instant.EPOCH, ignored -> {}, Objects.requireNonNull(retained, "retained"));
+    }
+
     public synchronized CaptureRun beginSnapshot(SrsConsumerRun run,CaptureConfig config,long firstSnapshotEpoch,
             Function<SrsSnapshotPreparation,CapturePort> ports,CaptureHandoff handoff,Runnable requireActive,
             SrsFreshFullPreparation freshFull, java.time.Instant preparedAt, java.util.function.Consumer<SrsFreshFullReceipt> beforeRows) {
+        return beginSnapshot(run, config, firstSnapshotEpoch, ports, handoff, requireActive, freshFull, preparedAt, beforeRows, null);
+    }
+
+    // The returned run/background owns the load; failed startup closes it or retains the original cleanup owner.
+    @SuppressWarnings("java:S2095")
+    private CaptureRun beginSnapshot(SrsConsumerRun run,CaptureConfig config,long firstSnapshotEpoch,
+            Function<SrsSnapshotPreparation,CapturePort> ports,CaptureHandoff handoff,Runnable requireActive,
+            SrsFreshFullPreparation freshFull, java.time.Instant preparedAt, java.util.function.Consumer<SrsFreshFullReceipt> beforeRows,
+            SrsConsumerProgress retained) {
         Runnable fixed = guard(requireActive); fixed.run();
         var rings = new TreeMap<String,String>();
         for (String table : config.streams()) rings.put(table,SrsRingbuffer.ringName(run.miningChainId(),table));
-        var preparation = new SrsSnapshotPreparation(views,run,rings,firstSnapshotEpoch,fixed,freshFull,preparedAt);
+        var preparation = new SrsSnapshotPreparation(views,run,rings,firstSnapshotEpoch,fixed,freshFull,preparedAt,retained);
         SnapshotPhase.Load load = null; CaptureRun provisional = null;
         try {
             load = SnapshotPhase.openPrepared(Objects.requireNonNull(ports.apply(preparation),"prepared snapshot port"),config,preparation,session -> retainSession(session,requireActive));
@@ -167,21 +248,27 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
     }
 
     /** A private change stream records batches before handoff and acknowledges only its original settled prefix. */
+    public CaptureRun startDirect(CaptureConfig config,DirectChannelProgress opened,DirectChannelStore channels,
+            CaptureStart start,CapturePort port,CaptureHandoff handoff,int capacity,Runnable requireActive) {
+        return startDirect(config, opened, channels, start, port, handoff, capacity, requireActive, null);
+    }
+
     // The returned subscription owns the writer; pendingCloses retains failed or incomplete cleanup.
     @SuppressWarnings("java:S2095")
     public synchronized CaptureRun startDirect(CaptureConfig config,DirectChannelProgress opened,DirectChannelStore channels,
-            CaptureStart start,CapturePort port,CaptureHandoff handoff,int capacity,Runnable requireActive) {
+            CaptureStart start,CapturePort port,CaptureHandoff handoff,int capacity,Runnable requireActive,
+            RetainedDirectCaptures retained) {
         Objects.requireNonNull(opened,"opened");Objects.requireNonNull(channels,"channels");Objects.requireNonNull(handoff,"handoff");
         Runnable fixed=guard(requireActive);fixed.run();var window=Objects.requireNonNull(opened.current(),"opened capture");
         var writer=new DirectCaptureWriter(opened,window.captureFence(),window.pipelineFence(),channels,row -> {
             fixed.run();handoff.accept(row);fixed.run();
-        },capacity,fixed);
+        },capacity,fixed,handoff::changesReady);
         Runnable ending=() -> {writer.close();writer.stopSources();closePortOpening(port,opened.context().captureId());};pendingCloses.put(ending,requireActive);
         var health=new CaptureHealth();Subscription source=null;CaptureRun provisional=null;
         try {
             source=observe(config, opened.context().captureId(), opened.context().channelId(), opened.epoch(), window.captureFence(),
-                    observation -> writer.start(port,config,start,health,observation));fixed.run();
-            source=acknowledgements.follow(channels,opened,source,health,fixed);
+                    observation -> writer.start(port,config,start,health,observation,retained));fixed.run();
+            source=acknowledgements.follow(channels,opened,source,health,fixed,retained);
             provisional=new CaptureRun(Optional.empty(),false,0L,Optional.empty(),Optional.of(source),health);
             register(provisional,requireActive);fixed.run();pendingCloses.remove(ending);return provisional;
         } catch(RuntimeException|Error failure) {
@@ -212,14 +299,17 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
                 if(window==null || window.epoch()!=opened.epoch() || !window.captureFence().equals(original.captureFence())
                         || !window.pipelineFence().equals(original.pipelineFence()))throw new TapstateException(IoError.DIRECT_CHANNEL_UNAVAILABLE,Map.of("channel",opened.context().channelId()),null);
                 var saved=current.resumeToken();if(saved==null || current.cursor().sinkAcked()==null)throw new TapstateException(IoError.DIRECT_CHANNEL_UNAVAILABLE,Map.of("channel",opened.context().channelId()),null);
+                boolean snapshotBoundary = current.resumeOverride() == null && saved.equals(current.cursor().cdcStartPosition())
+                        && current.cursor().sinkAcked().order().seq() == io.tapstate.core.event.SourceOrder.SNAPSHOT_SEQ;
+                var sourceStart = new CaptureStart.Resume(new io.tapstate.spi.capture.SourcePosition(saved), null, snapshotBoundary);
                 var writer=new DirectCaptureWriter(current,window.captureFence(),window.pipelineFence(),channels,row -> {
                     fixed.run();handoff.accept(row);fixed.run();
-                },capacity,fixed);
+                },capacity,fixed,handoff::changesReady);
                 Runnable ending=() -> {writer.close();writer.stopSources();closePortOpening(port,current.context().captureId());};pendingCloses.put(ending,requireActive);
                 Subscription source=null;
                 try {
                     source=observe(config, current.context().captureId(), current.context().channelId(), current.epoch(), window.captureFence(),
-                            observation -> writer.start(port,config,CaptureStart.resume(new io.tapstate.spi.capture.SourcePosition(saved)),health,observation));fixed.run();
+                            observation -> writer.start(port,config,sourceStart,health,observation));fixed.run();
                     var followed=acknowledgements.follow(channels,current,source,health,fixed);pendingCloses.remove(ending);return Optional.of(followed);
                 } catch(RuntimeException|Error failure) {
                     writer.close();if(source!=null)closeAfter(failure,source::close);closeAfter(failure,() -> closePending(ending));throw failure;
@@ -270,28 +360,36 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
         private ScheduledFuture<?> checkpointTask;
         private final Runnable owner;
         private final AtomicBoolean ended = new AtomicBoolean();
+        private final ReentrantLock operations = new ReentrantLock();
         private Tail(SrsCaptureWriter writer,Subscription subscription,CaptureHealth health,Runnable owner) {
             this.writer = writer; this.subscription = subscription; this.health = health; this.owner = owner;
         }
         public CaptureHealth health() { return health; }
-        public synchronized void finishCheckpointing() {
-            if (!ended.get() && health.failure().isEmpty()) writer.finishCheckpointing();
-            if (checkpointTask != null) checkpointTask.cancel(false);
+        public void finishCheckpointing() {
+            operations.lock();
+            try {
+                if (!ended.get() && health.failure().isEmpty()) writer.finishCheckpointing();
+                if (checkpointTask != null) checkpointTask.cancel(false);
+            } finally { operations.unlock(); }
         }
-        private synchronized void flushScheduled() {
+        private void flushScheduled() {
+            operations.lock();
             try {
                 if (!ended.get() && health.failure().isEmpty()) writer.flushCheckpoint();
             } catch (RuntimeException | Error failure) {
                 writer.close();
                 health.fail(failure);
-            }
+            } finally { operations.unlock(); }
         }
-        @Override public synchronized void close() {
-            if (ended.get()) return;
-            if (checkpointTask != null) checkpointTask.cancel(false);
-            writer.close(); if(subscription!=null)subscription.close(); writer.stopSources();
-            if(opening!=null)opening.run();
-            ended.set(true); tails.remove(this);
+        @Override public void close() {
+            operations.lock();
+            try {
+                if (ended.get()) return;
+                if (checkpointTask != null) checkpointTask.cancel(false);
+                writer.close(); if(subscription!=null)subscription.close(); writer.stopSources();
+                if(opening!=null)opening.run();
+                ended.set(true); tails.remove(this);
+            } finally { operations.unlock(); }
         }
     }
     private static void closeOpening(AutoCloseable opening,String captureId) {
@@ -302,12 +400,20 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
     private static void closePortOpening(CapturePort port,String captureId) {
         if(port instanceof AutoCloseable opening)closeOpening(opening,captureId);
     }
-    public synchronized void stopSnapshot(CaptureRun original) {
-        if (snapshots.contains(Objects.requireNonNull(original,"original"))) { original.close(); snapshots.remove(original); runOwners.remove(original); }
+    public void stopSnapshot(CaptureRun original) {
+        if (!snapshots.contains(Objects.requireNonNull(original, "original"))) return;
+        if (!closingSnapshots.add(original)) throw stillEnding(original.chainId().map(MiningChainId::value).orElse("snapshot"));
+        try {
+            if (snapshots.contains(original)) {
+                original.close();
+                snapshots.remove(original);
+                runOwners.remove(original);
+            }
+        } finally { closingSnapshots.remove(original); }
     }
     private void register(CaptureRun original,Runnable owner) {runOwners.put(original,owner);snapshots.add(original);}
     /** Retries only this opening's retained handles, even when business authorization has ended. */
-    public synchronized void stopOpenings(Runnable originalOwner) {
+    public void stopOpenings(Runnable originalOwner) {
         Objects.requireNonNull(originalOwner);Throwable first=null;
         for(var run:List.copyOf(snapshots))if(runOwners.get(run)==originalOwner)first=closeAfter(first,() -> stopSnapshot(run));
         for(var tail:List.copyOf(tails))if(tail.owner==originalOwner)first=closeAfter(first,tail::close);
@@ -317,6 +423,7 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
     private SnapshotSession retainSession(SnapshotSession original,Runnable owner) {
         Runnable close=original::close;pendingCloses.put(close,owner);
         return new SnapshotSession() {
+            @Override public io.tapstate.core.common.FailureFact failureFact(Throwable failure){return original.failureFact(failure);}
             @Override public CaptureBatch read(String table){return original.read(table);}
             @Override public void close(){closePending(close);}
         };
@@ -324,13 +431,41 @@ public final class NativeSrsCaptureRunUnit implements AutoCloseable {
     private CaptureBatch retainBatch(CaptureBatch original,Runnable owner) {
         Runnable close=original::close;pendingCloses.put(close,owner);
         return new CaptureBatch() {
+            @Override public io.tapstate.core.common.FailureFact failureFact(Throwable failure){return original.failureFact(failure);}
             @Override public boolean hasNext(){return original.hasNext();}
             @Override public io.tapstate.core.event.Envelope next(){return original.next();}
             @Override public Optional<SourcePosition> seam(){return original.seam();}
             @Override public void close(){closePending(close);}
         };
     }
-    private void closePending(Runnable original){original.run();pendingCloses.remove(original);}
+    private void closePending(Runnable original) {
+        if (!pendingCloses.containsKey(original)) return;
+        var attempt = new CompletableFuture<Void>();
+        var inFlight = closingOpenings.putIfAbsent(original, attempt);
+        if (inFlight != null) throw new SnapshotSession.PendingClose(CaptureError.STILL_ENDING,
+                Map.of("captureId", "source opening"), null, inFlight);
+        try {
+            if (pendingCloses.containsKey(original)) {
+                original.run();
+                pendingCloses.remove(original);
+            }
+        } catch (SnapshotSession.PendingClose pending) {
+            pending.completion().whenComplete((ignored, failure) -> completeClose(original, attempt, failure));
+            throw pending;
+        } catch (RuntimeException | Error failure) {
+            completeClose(original, attempt, failure);
+            throw failure;
+        }
+        completeClose(original, attempt, null);
+    }
+    private void completeClose(Runnable original, CompletableFuture<Void> attempt, Throwable failure) {
+        closingOpenings.remove(original, attempt);
+        if (failure == null) attempt.complete(null);
+        else attempt.completeExceptionally(failure);
+    }
+    private static TapstateException stillEnding(String captureId) {
+        return new TapstateException(CaptureError.STILL_ENDING, Map.of("captureId", captureId), null);
+    }
     private Runnable guard(Runnable original) {
         Objects.requireNonNull(original,"requireActive");
         return () -> {

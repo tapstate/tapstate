@@ -2,7 +2,10 @@ package io.tapstate.control.core;
 
 import io.tapstate.core.lifecycle.ExecutionPlans;
 import io.tapstate.core.lifecycle.ExecutionPlan;
+import io.tapstate.spi.store.ClusterRecoveryStore;
 import io.tapstate.spi.store.DesiredStore;
+import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineIntentStore.ScanCandidate;
 import io.tapstate.spi.store.WorkloadClaim;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimReading;
@@ -40,6 +43,7 @@ public final class ClusterPipelineTopologyService {
     private final DesiredStore desired;
     private final String clusterId;
     private final ExecutionPlans plans;
+    private final ClusterRecoveryStore recovery;
 
     /**
      * @param claims    the workload-claim store, or null on a build that fences nothing -- a single node
@@ -67,12 +71,18 @@ public final class ClusterPipelineTopologyService {
             DesiredStore desired,
             String clusterId,
             ExecutionPlans plans) {
+        this(runs, captures, claims, desired, clusterId, plans, null);
+    }
+
+    public ClusterPipelineTopologyService(LivePipelineRuns runs, PipelineCaptures captures, WorkloadClaimStore claims,
+            DesiredStore desired, String clusterId, ExecutionPlans plans, ClusterRecoveryStore recovery) {
         this.runs = Objects.requireNonNull(runs, "runs");
         this.captures = Objects.requireNonNull(captures, "captures");
         this.claims = claims;
         this.desired = desired;
         this.clusterId = clusterId;
         this.plans = Objects.requireNonNull(plans, "plans");
+        this.recovery = recovery;
     }
 
     /**
@@ -84,6 +94,10 @@ public final class ClusterPipelineTopologyService {
      *                members a run is carrying no part of
      */
     public List<ClusterPipelineView> pipelines(List<ClusterMemberView> members) {
+        return pipelines(members, false);
+    }
+
+    public List<ClusterPipelineView> pipelines(List<ClusterMemberView> members, boolean waitingForQuorum) {
         if (desired == null) {
             return List.of();
         }
@@ -99,27 +113,59 @@ public final class ClusterPipelineTopologyService {
         }
         // Sorted, for the same reason the members are: a list that reshuffles between reads cannot be
         // diffed by anybody.
-        Set<String> pipelineIds = new TreeSet<>(desired.pipelineIds());
+        Map<String, ScanCandidate> intents = new java.util.TreeMap<>();
+        for (var intent : desired.topologyIntents()) intents.put(intent.pipelineId(), intent);
+        Set<String> pipelineIds = intents.keySet();
         Map<String, Set<String>> captureIds = captureIds(pipelineIds);
         Map<WorkloadClaimKey, WorkloadClaimReading> readings = readings(pipelineIds, captureIds);
         // Every pipeline's plan in one read, for the reason the claims are: a face listing every pipeline must
         // not ask the cluster once per pipeline.
         Map<String, ExecutionPlan> planById = runById.isEmpty() ? Map.of() : plans.current(runById.keySet());
+        var recovered = recoveryReadings(intents, waitingForQuorum);
         List<ClusterPipelineView> views = new ArrayList<>();
         for (String pipelineId : pipelineIds) {
             LivePipelineRun run = runById.get(pipelineId);
+            if (run != null && run.scope() != null && !run.scope().equals(intents.get(pipelineId).scope())) run = null;
             ClusterClaimView controller = claimOver(readings, WorkloadClaimType.PIPELINE_ACTUATION, pipelineId);
+            var plan = run == null ? null : sameExecutionPlan(planById.get(pipelineId), controller, run);
+            List<String> participants = participation(run, plan, nodeIdByMemberUuid);
             views.add(new ClusterPipelineView(
                     pipelineId,
                     controller,
                     captureClaims(readings, captureIds.getOrDefault(pipelineId, Set.of())),
                     run == null ? null : run.measuredAt(),
                     run == null ? List.of() : List.copyOf(new TreeSet<>(run.measuredFrom())),
-                    run == null ? List.of() : awaitingRebalance(run, members),
+                    run == null ? List.of() : awaitingRebalance(run, plan, members),
                     run == null ? List.of()
-                            : vertices(run, nodeIdByMemberUuid, plannedNodes(planById.get(pipelineId), controller))));
+                            : vertices(run, nodeIdByMemberUuid, plannedNodes(plan)),
+                    participants,
+                    plan != null ? ClusterPipelineView.ParticipationSource.COMPILED_PLAN
+                            : run != null && run.measuredAt() != null ? ClusterPipelineView.ParticipationSource.HAZELCAST_JOB_METRICS : null,
+                    run == null ? null : run.executionGeneration(), recovered.get(pipelineId)));
         }
         return views;
+    }
+
+    private Map<String, ClusterRecoveryView> recoveryReadings(Map<String, ScanCandidate> intents, boolean waitingForQuorum) {
+        if (recovery == null) return Map.of();
+        Set<PipelineIntentScope> scopes = new LinkedHashSet<>();
+        for (var intent : intents.values()) if (intent.scope() != null) scopes.add(intent.scope());
+        var items = recovery.readAll(scopes).entrySet().stream()
+                .filter(entry -> {
+                    var item = entry.getValue().item();
+                    long revision = intents.get(entry.getKey().pipelineId()).intentRevision();
+                    return item.intentRevision() == revision
+                            || item.state() == ClusterRecoveryStore.State.CANCELLED && item.intentRevision() < revision;
+                })
+                .sorted(Comparator.comparingLong(entry -> entry.getValue().item().sequence())).toList();
+        Map<String, ClusterRecoveryView> result = new HashMap<>();
+        int position = 0;
+        for (var entry : items) {
+            var reading = entry.getValue();
+            result.put(entry.getKey().pipelineId(), ClusterRecoveryView.of(reading,
+                    reading.item().state().terminal() ? null : ++position, waitingForQuorum));
+        }
+        return result;
     }
 
     /**
@@ -127,13 +173,18 @@ public final class ClusterPipelineTopologyService {
      * plan. One written for an earlier execution than the claim now names says nothing about the run executing:
      * its widths were worked out for another run, and reporting them would put an old answer beside a new run.
      */
-    private static Map<String, ExecutionPlan.Node> plannedNodes(ExecutionPlan plan, ClusterClaimView controller) {
-        if (plan == null) {
-            return Map.of();
-        }
+    private static ExecutionPlan sameExecutionPlan(ExecutionPlan plan, ClusterClaimView controller, LivePipelineRun run) {
+        if (plan == null) return null;
         if (controller != null && !Objects.equals(plan.executionGeneration(), controller.executionGeneration())) {
-            return Map.of();
+            return null;
         }
+        if (run.executionGeneration() != null && (!run.executionGeneration().equals(plan.executionGeneration())
+                || !run.claimGeneration().equals(plan.claimGeneration()))) return null;
+        return plan;
+    }
+
+    private static Map<String, ExecutionPlan.Node> plannedNodes(ExecutionPlan plan) {
+        if (plan == null) return Map.of();
         Map<String, ExecutionPlan.Node> byVertex = new HashMap<>();
         for (ExecutionPlan.Node node : plan.nodes()) {
             for (String vertex : node.vertices()) {
@@ -155,8 +206,12 @@ public final class ClusterPipelineTopologyService {
      * <p>Only members the cluster has committed are judged: one that is still joining has not been given
      * work because it is not yet entitled to any, which is a different thing and the member half says it.
      */
-    private static List<String> awaitingRebalance(
-            LivePipelineRun run, List<ClusterMemberView> members) {
+    private static List<String> awaitingRebalance(LivePipelineRun run, ExecutionPlan plan, List<ClusterMemberView> members) {
+        if (plan != null) {
+            return members.stream().filter(member -> member.state() == ClusterMemberState.ACTIVE && member.nodeId() != null
+                    && !plan.members().contains(member.nodeId())).map(ClusterMemberView::nodeId).distinct().sorted().toList();
+        }
+        if (run.scope() != null) return List.of();
         if (run.measuredAt() == null) {
             return List.of();
         }
@@ -176,6 +231,13 @@ public final class ClusterPipelineTopologyService {
         }
         awaiting.sort(Comparator.naturalOrder());
         return List.copyOf(awaiting);
+    }
+
+    private static List<String> participation(LivePipelineRun run, ExecutionPlan plan, Map<String, String> nodeIds) {
+        if (plan != null) return plan.members().stream().distinct().sorted().toList();
+        if (run == null) return List.of();
+        return run.vertices().stream().flatMap(vertex -> vertex.processors().stream())
+                .map(processor -> nodeIds.get(processor.memberUuid())).filter(Objects::nonNull).distinct().sorted().toList();
     }
 
     /** Whether there is anything to look a claim up in: a claim store, and a cluster to name claims in. */
@@ -253,7 +315,8 @@ public final class ClusterPipelineTopologyService {
                 claim.claimGeneration(),
                 claim.executionGeneration(),
                 claim.topologyRevision(),
-                reading.leased());
+                reading.leased(),
+                claim.leaseUntil().isBefore(java.time.Instant.EPOCH) ? null : claim.leaseUntil());
     }
 
     private static List<ClusterVertexView> vertices(
@@ -278,7 +341,10 @@ public final class ClusterPipelineTopologyService {
                         processor.frontierGaps(),
                         processor.frontierStalledMillis(),
                         processor.queuedByStream(),
-                        processor.inFlightByTable()));
+                        processor.inFlightByTable(),
+                        new ClusterProcessorView.Context(ClusterProcessorView.Context.Source.HAZELCAST_JOB_METRICS,
+                                processor.measuredAt(), processor.memberUuid() == null ? List.of() : List.of(processor.memberUuid()),
+                                ClusterProcessorView.Context.LocalIndexSource.OBSERVED_WORKING_ORDER)));
             }
             // What the plan says of the vertex's node, where the vertex runs at its node's width: a vertex the plan
             // does not name - one gathering several producers into one, or any vertex of a run with no plan

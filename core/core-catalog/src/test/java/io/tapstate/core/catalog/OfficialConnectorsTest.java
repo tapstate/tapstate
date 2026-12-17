@@ -19,11 +19,9 @@ class OfficialConnectorsTest {
         // Written out in full rather than counted or matched by prefix. The release verifies the
         // database kinds themselves; each managed variant is accepted by an explicit support decision.
         assertThat(OfficialConnectors.IDS).containsExactly(
-                "mysql", "aliyun-rds-mysql", "aws-rds-mysql", "polar-db-mysql", "mysql-pxc",
-                "postgres", "aliyun-rds-postgres", "aliyun-adb-postgres", "polar-db-postgres",
-                "tencent-db-postgres",
-                "mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb", "oracle", "sqlserver",
-                "db2", "db2i");
+                "mysql", "aws-rds-mysql", "mysql-pxc",
+                "postgres", "mongodb", "mongodb-atlas", "oracle", "sqlserver",
+                "db2", "db2i", "dummy");
     }
 
     @Test
@@ -65,7 +63,7 @@ class OfficialConnectorsTest {
     void pinsThePreviewIdsAndKeepsThemOutOfEveryVerifiedKind() {
         // A preview is accepted without a verified database behind it. Listed under a kind as well, it
         // would quietly pick up that kind's verification promise, which no release lane keeps for it.
-        assertThat(OfficialConnectors.PREVIEW_IDS).containsExactly("db2", "db2i");
+        assertThat(OfficialConnectors.PREVIEW_IDS).containsExactly("db2", "db2i", "dummy");
         // Flattened and pinned first: over an empty set of kinds, "contains no preview" holds trivially.
         List<String> idsUnderAKind = OfficialConnectors.IDS_BY_DATABASE_KIND.values().stream()
                 .flatMap(List::stream)

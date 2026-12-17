@@ -1,3 +1,9 @@
+---
+status: engineering-draft
+publication: handoff
+target: https://tapstate.dev/docs/nest/structural-key-changes
+---
+
 # Nest structural key changes
 
 A nest files every row by a key it reads off that row. When one of those keys is *edited*,
@@ -5,8 +11,11 @@ the row has not merely changed - it has changed **where it belongs**. This page 
 that costs, what you have to switch on for it to work at all, and what happens when you
 leave it off.
 
-Everything here is off by default. A tree that never edits its keys pays nothing for any
-of it and needs nothing from its sources.
+Publishing an upsert Nest sets `trackKeyChanges: true` on array and rollup embeds that omit the switch.
+Set `trackKeyChanges: false` to opt out for an individual embed. Restarting an already published
+pipeline uses the setting in its stored definition. Republish to apply the new default to omitted
+settings. Root, object, and flat tracking still require an explicit opt-in. Append-mode Nests keep
+tracking off and reject explicit tracking.
 
 ## The switch
 
@@ -52,8 +61,8 @@ Which end refuses depends on the source, and the two read differently:
 
 | what happens | when | what you see |
 |---|---|---|
-| the connector refuses to start | the server itself is configured without before images - `binlog_row_image=MINIMAL` on MySQL, for one | `connector.capture-failed`, carrying the connector's own sentence naming the setting to change |
-| the tree refuses the update | the source starts and streams, but an individual update arrives carrying no earlier row | `nest.key-change-tracking-requires-before-image`, naming the stream and the table |
+| the connector refuses to start | the server itself is configured without before images - `binlog_row_image=MINIMAL` on MySQL, for one | `TS0060024`, carrying the connector's own sentence naming the setting to change |
+| the tree refuses the update | the source starts and streams, but an individual update arrives carrying no earlier row | `TS0490026`, naming the stream and the table |
 
 On MySQL it is the first: the connector checks `binlog_row_image` as it starts and stops
 there, so no update is produced for the tree to check. Set it to `FULL` (the default) and
@@ -84,9 +93,9 @@ considers the rest untouched, so nothing will ever send them again.
 
 Nothing is detected, and the two edits differ in how they show:
 
-- **Join key edited** - the element stays in the document it was in. The document and the
-  source disagree about who the row belongs to, and the disagreement is visible: the row is
-  there, under the wrong parent.
+- **Join key edited** - the old parent retains the element. An array can show the row under both
+  parents. With `as: rollup`, the old parent's [rollup fields](rollup-fields.md) still include that row,
+  even though the document displays no child array.
 - **Array key edited** - the element may appear **twice**: once under the value it used to
   show and once under the new one. Nothing removes the first.
 
@@ -105,7 +114,7 @@ that the source's own rows are now orphaned. Nothing guesses that they meant to 
 ## Append-only roots cannot track key changes
 
 `root.mode: append` and `trackKeyChanges` are refused together, when the pipeline is
-checked, with `nest.append-mode-conflicts-with-key-tracking`.
+checked, with `TS0490012`.
 
 A move has to hold a document back until the rows land, and holding changes back is the one
 thing an append-only root forbids: under append every change is a record of its own, so
@@ -129,7 +138,7 @@ Two bounds apply, both per namespace and both settable:
 
 | bound | default | what happens at it |
 |---|---|---|
-| how many changes one move may park | 50 000 | the pipeline stops with `nest.migration-parking-limit-exceeded` |
+| how many changes one move may park | 50 000 | the pipeline stops with `TS0490023` |
 | how long a move may sit uncollected | 10 minutes | the rows go to the dead-letter channel and the durable position is let go of |
 
 Reaching the second one usually means the half of the move that collects the rows is not

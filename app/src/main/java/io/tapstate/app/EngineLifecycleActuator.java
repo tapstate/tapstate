@@ -126,9 +126,16 @@ final class EngineLifecycleActuator implements LifecycleActuator {
 
     /** Reuses this assembly without registering a second global capture ownership predicate. */
     LifecycleActuator forPass(PipelineConvergencePass pass, ScopedEngineLifecycleActuator.Ports ports) {
-        return new ScopedEngineLifecycleActuator(pass, engine, dagSource, captureCoordinator, actuation,
-                defaultDatabase, connectors, clock, ports, scopedSubmissions);
+        return forPass(pass, ports, PipelineRunProgressEvents.NONE);
     }
+
+    LifecycleActuator forPass(PipelineConvergencePass pass, ScopedEngineLifecycleActuator.Ports ports,
+            PipelineRunProgressEvents progress) {
+        return new ScopedEngineLifecycleActuator(pass, engine, dagSource, captureCoordinator, actuation,
+                defaultDatabase, connectors, clock, ports, scopedSubmissions, progress);
+    }
+    boolean hasPendingSubmission(String pipeline) { return scopedSubmissions.hasPending(pipeline); }
+
     void requireResolvedSubmission(String pipeline, Optional<OperatorRunManifest> captured) {
         scopedSubmissions.observed(pipeline, captured.orElse(null));
     }
@@ -297,6 +304,15 @@ final class EngineLifecycleActuator implements LifecycleActuator {
 
     @Override
     public synchronized void stop(String pipelineId, boolean purgeState) {
+        stopInternal(pipelineId, purgeState, false);
+    }
+
+    @Override
+    public synchronized boolean closeForStop(String pipelineId, boolean purgeState) {
+        return stopInternal(pipelineId, purgeState, true);
+    }
+
+    private boolean stopInternal(String pipelineId, boolean purgeState, boolean requireTerminal) {
         requireLegacy();
         submittedRuns.remove(pipelineId);
         waitingForCapture.remove(pipelineId);
@@ -317,6 +333,7 @@ final class EngineLifecycleActuator implements LifecycleActuator {
                     pipelineId, dagSource.stateLocations(pipelineId, stateTeardown.defaultDatabase()));
         }
         boolean jobOver = engine.awaitTerminal(pipelineId, JOB_TEARDOWN_BUDGET);
+        if (requireTerminal && !jobOver) return false;
         captureCoordinator.stopCapture(pipelineId, purgeState);
         if (purgeState && jobOver && !engine.isLost()) {
             // Only once nothing is left to write into it. A processor still winding down writes state as it
@@ -329,10 +346,14 @@ final class EngineLifecycleActuator implements LifecycleActuator {
             // way back.
             stateTeardown.finishPending(pipelineId);
         }
+        return jobOver;
     }
 
     @Override
-    public Optional<Throwable> failure(String pipelineId) {
+    public Optional<Throwable> failure(String pipelineId) { return failureFact(pipelineId).map(io.tapstate.core.common.FailureFact::cause); }
+
+    @Override
+    public Optional<io.tapstate.core.common.FailureFact> failureFact(String pipelineId) {
         requireLegacy();
         // A deferred start submitted no job of its own. Ignore the previous terminal job only while the
         // claim still carries that start's execution: another holder's replacement run can fail normally.
@@ -340,7 +361,7 @@ final class EngineLifecycleActuator implements LifecycleActuator {
         Long waitingGeneration = waitingForCapture.get(pipelineId);
         if (waitingGeneration != null && waitingGeneration == actuation.heldExecutionGeneration(pipelineId)
                 && !engine.isLost()) {
-            return captureCoordinator.captureFailure(pipelineId);
+            return captureCoordinator.captureFailureFact(pipelineId);
         }
         if (waitingGeneration != null) {
             waitingForCapture.remove(pipelineId, waitingGeneration);
@@ -348,7 +369,7 @@ final class EngineLifecycleActuator implements LifecycleActuator {
         // A pipeline fails two ways the converge loop must see as one: the Jet job itself dies (engine), or the
         // cdc capture feeding its ring dies while the job keeps running over a ring gone quiet (coordinator).
         // Either surfaces here so the converge side drives the pipeline into the observable FAILED state.
-        return engine.failureOf(pipelineId).or(() -> captureCoordinator.captureFailure(pipelineId));
+        return engine.failureFactOf(pipelineId).or(() -> captureCoordinator.captureFailureFact(pipelineId));
     }
 
     @Override

@@ -9,6 +9,10 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
+import java.util.stream.Stream;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -34,11 +38,26 @@ final class SourceTableSelection {
         return selected.contains(table);
     }
 
+    private record Catalog(Supplier<Stream<String>> orderedNames, Predicate<String> matchesName) {
+        Stream<String> names() { return orderedNames.get(); }
+        boolean contains(String name) { return matchesName.test(name); }
+
+        static Catalog discovered(SourceModel model) {
+            if (model == null) return null;
+            Supplier<Stream<String>> names = () -> model.tables().stream().map(SourceTable::name);
+            return new Catalog(names, name -> names.get().anyMatch(name::equals));
+        }
+    }
+
     static List<String> resolve(SourceResource source, SourceModel discovered) {
+        return resolveCatalog(source, Catalog.discovered(discovered));
+    }
+
+    private static List<String> resolveCatalog(SourceResource source, Catalog discovered) {
         List<TableRef> selectors = source.tables();
         if (selectors == null) {
             requireDiscovery(source, discovered);
-            List<String> allTables = discovered.tables().stream().map(SourceTable::name).toList();
+            List<String> allTables = discovered.names().toList();
             if (allTables.isEmpty()) {
                 throw emptySelection(source);
             }
@@ -67,9 +86,17 @@ final class SourceTableSelection {
     }
 
     static Names forOutputNames(SourceResource source, SourceModel discovered) {
+        return forCatalog(source, Catalog.discovered(discovered));
+    }
+
+    static Names forIndexedOutputNames(SourceResource source, Set<String> names) {
+        return forCatalog(source, names == null ? null : new Catalog(names::stream, names::contains));
+    }
+
+    private static Names forCatalog(SourceResource source, Catalog discovered) {
         if (source.tables() == null || source.tables().isEmpty()) {
             try {
-                return new Names(resolve(source, discovered), List.of());
+                return new Names(resolveCatalog(source, discovered), List.of());
             } catch (TapstateException unavailable) {
                 return new Names(List.of(), List.of(unavailable));
             }
@@ -87,7 +114,7 @@ final class SourceTableSelection {
         return new Names(List.copyOf(selected), unresolved);
     }
 
-    private static void select(SourceResource source, SourceModel discovered,
+    private static void select(SourceResource source, Catalog discovered,
             LinkedHashSet<String> selected, TableRef selector) {
         switch (selector) {
             case TableRef.Literal literal -> addLiteral(source, discovered, selected, literal.name());
@@ -97,9 +124,9 @@ final class SourceTableSelection {
     }
 
     private static void addLiteral(
-            SourceResource source, SourceModel discovered, LinkedHashSet<String> selected, String table) {
+            SourceResource source, Catalog discovered, LinkedHashSet<String> selected, String table) {
         // Literal names are allowed before discovery so the legacy pre-discovery resolution path can start.
-        if (discovered != null && discovered.tables().stream().noneMatch(candidate -> candidate.name().equals(table))) {
+        if (discovered != null && !discovered.contains(table)) {
             throw new TapstateException(
                     ActuationError.SOURCE_TABLE_NOT_DISCOVERED,
                     Map.of("source", source.id(), "table", table),
@@ -109,7 +136,7 @@ final class SourceTableSelection {
     }
 
     private static void addSpec(
-            SourceResource source, SourceModel discovered, LinkedHashSet<String> selected, TableRef.Spec spec) {
+            SourceResource source, Catalog discovered, LinkedHashSet<String> selected, TableRef.Spec spec) {
         List<String> unsupported = new ArrayList<>(2);
         if (spec.filter() != null) {
             unsupported.add("filter");
@@ -132,11 +159,10 @@ final class SourceTableSelection {
     }
 
     private static void addRegex(
-            SourceResource source, SourceModel discovered, LinkedHashSet<String> selected, String expression) {
+            SourceResource source, Catalog discovered, LinkedHashSet<String> selected, String expression) {
         requireDiscovery(source, discovered);
         final Pattern pattern=tablePattern(source,expression);
-        discovered.tables().stream()
-                .map(SourceTable::name)
+        discovered.names()
                 .filter(name -> pattern.matcher(name).matches())
                 .forEach(selected::add);
     }
@@ -147,7 +173,7 @@ final class SourceTableSelection {
                 Map.of("source",source.id(),"regex",expression),failed);}
     }
 
-    private static void requireDiscovery(SourceResource source, SourceModel discovered) {
+    private static void requireDiscovery(SourceResource source, Catalog discovered) {
         if (discovered == null) {
             throw new TapstateException(
                     ActuationError.SOURCE_SCHEMA_NOT_DISCOVERED, Map.of("source", source.id()), null);

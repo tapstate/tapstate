@@ -19,7 +19,7 @@ def script(body):
     return '\n'.join(line[10:] for line in command.splitlines())
 build=job('build'); reporter=job('sonarqube')
 assert not (root/'sonarqube.yml').exists(), 'duplicate Sonar workflow still exists'
-assert re.search(r'^    tags:\n      - [\'"]v\*[\'"]',text,re.M)
+assert not re.search(r'^    tags:', text, re.M)
 assert re.search(r'^  workflow_dispatch:',text,re.M)
 assert 'pull_request:' in text and '- main' in text
 assert 'matrix:' not in build and 'matrix:' not in reporter
@@ -29,7 +29,7 @@ def analysis_locks(ci_text, manual):
     assert not re.search(r'^concurrency:', ci_text, re.M), 'Sonar lock must not serialize the entire CI workflow'
     ci_build=block(ci_text,r'^  build:\n',r'^  [\w-]+:')
     lock=block(ci_build,r'^    concurrency:\n',r'^    \S')
-    assert "      group: ${{ format('sonarqube-{0}', github.event.pull_request.number || github.ref) }}" in lock
+    assert "      group: ${{ format('sonarqube-{0}', inputs.release-sonar && 'refs/heads/main' || github.event.pull_request.number || github.ref) }}" in lock
     assert re.search(r'^      cancel-in-progress: false$', lock, re.M), 'in-flight server analysis must finish'
     assert re.search(r'^      queue: max$', lock, re.M), 'multiple pending analyses must not replace each other'
     assert not re.search(r'^concurrency:', manual, re.M), 'manual analysis must lock its analysis job'
@@ -38,6 +38,11 @@ def analysis_locks(ci_text, manual):
     assert re.search(r'^      group: sonarqube-\$\{\{ inputs.pr \}\}$', manual_lock, re.M)
     assert re.search(r'^      cancel-in-progress: false$', manual_lock, re.M)
     assert re.search(r'^      queue: max$', manual_lock, re.M), 'manual analysis must retain the same queue policy'
+    fork_scanner = block(manual, r'^  analyze-fork:\n', r'^  [\w-]+:')
+    fork_lock = block(fork_scanner, r'^    concurrency:\n', r'^    \S')
+    assert fork_lock == manual_lock, 'fork and same-repository analysis must share the same queue'
+    fork_build = block(manual, r'^  build-fork:\n', r'^  [\w-]+:')
+    assert 'concurrency:' not in fork_build, 'fork builds must not lock the server analysis queue'
     for name in ('shard-plan', 'test-shards', 'sonarqube'):
         body=block(ci_text,r'^  '+name+r':\n',r'^  [\w-]+:')
         assert 'sonarqube-' not in body, 'tests and outcome reporting must not acquire the analysis lock'
@@ -45,7 +50,7 @@ manual=(root/'sonar-pr.yml').read_text()
 analysis_locks(text,manual)
 lock_mutations=0
 for target, original, replacement in [
-    ('ci', "      group: ${{ format('sonarqube-{0}', github.event.pull_request.number || github.ref) }}", '      group: unrelated-analysis'),
+    ('ci', "      group: ${{ format('sonarqube-{0}', inputs.release-sonar && 'refs/heads/main' || github.event.pull_request.number || github.ref) }}", '      group: unrelated-analysis'),
     ('ci', '      cancel-in-progress: false', '      cancel-in-progress: true'),
     ('ci', '      queue: max', '      queue: single'),
     ('ci', 'permissions:', 'concurrency: sonarqube-global\npermissions:'),
@@ -77,15 +82,18 @@ def subscribed(event, ref):
     if event=='workflow_dispatch':
         return True
     kind='tags' if ref.startswith('refs/tags/') else 'branches'
+    if not re.search(r'^    '+kind+r':', event_body, re.M):
+        return False
     patterns=block(event_body,r'^    '+kind+r':\n',r'^    \S')
     names=re.findall(r'^      - [\'"]?([^\'"\n]+?)[\'"]?$',patterns,re.M)
     return any(fnmatch.fnmatchcase(ref.split('/',2)[2], name) for name in names)
 for event,ref,expected in [('push','refs/heads/main',True),('pull_request','refs/heads/main',True),
-                           ('push','refs/tags/v1.2.3',True),('workflow_dispatch','refs/heads/main',True),
+                           ('push','refs/tags/v1.2.3',False),('workflow_dispatch','refs/heads/main',True),
                            ('workflow_dispatch','refs/heads/ws/example',True),
                            ('push','refs/heads/ws/example',False),('push','refs/tags/other',False)]:
     assert subscribed(event,ref)==expected, (event,ref,'workflow trigger changed')
-assert '        if:' not in step(build,'Check secret availability'), 'every subscribed event evaluates secret availability'
+docs_guard = "        if: needs.shard-plan.outputs.docs-only != 'true'"
+assert docs_guard in step(build,'Check secret availability').splitlines(), 'every full-CI event evaluates secret availability'
 for output, source in [('sonar-enabled','steps.guard.outputs.run'),('sonar-outcome','steps.analyze.outcome')]:
     assert '      '+output+': ${{ '+source+' }}' in build.splitlines(), 'analysis output binding changed: '+output
 for variable, output in [('SONAR_ENABLED','sonar-enabled'),('SONAR_OUTCOME','sonar-outcome')]:
@@ -94,19 +102,26 @@ assert 'needs: build' in reporter and 'always()' in reporter
 assert 'sonarqube-' in text and 'cancel-in-progress: true' not in text
 admit=step(build,'Admit the complete report and coverage set'); analyze=step(build,'Analyze admitted coverage')
 assert 'ci-aggregate.sh verify' in admit and '--artifacts' in admit and '--restore .' in admit
-assert '        if:' not in admit and 'continue-on-error:' not in admit, 'admission must always gate coverage and analysis'
+assert docs_guard in admit.splitlines() and 'continue-on-error:' not in admit, 'admission must gate every full-CI analysis'
 assert len(re.findall(r'ci-aggregate\.sh verify|sonar-inputs\.sh', build))==1, 'artifact admission must execute exactly once'
 assert build.index('Admit the complete report and coverage set') < build.index('Merge coverage from every declared shard') < build.index('Analyze admitted coverage')
 assert 'mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" sonar:sonar' in analyze
 assert not re.search(r'\bmvn\b[^\n]*\bverify\b',analyze)
-assert 'continue-on-error: true' in analyze
+assert 'continue-on-error: ${{ !inputs.release-sonar }}' in analyze
 assert "steps.guard.outputs.run == 'true'" in analyze
-assert '-Dsonar.projectVersion=${GITHUB_REF_NAME#v}' in analyze
+assert 'sonar-version.sh release "${GITHUB_REF_NAME#v}" "$GITHUB_SHA"' in analyze
 assert 'steps.analyze.outcome' in build and 'steps.guard.outputs.run' in build
 comment=step(build,'Comment quality gate on PR')
 assert "steps.analyze.outcome != 'skipped'" in comment and 'always()' in comment
+assert '          SONAR_OUTCOME: ${{ steps.analyze.outcome }}' in comment.splitlines()
 assert 'types=BUG' not in comment, 'PR comment must not hide non-BUG findings'
 assert 'resolved=false&ps=100' in comment
+upload=step(build,'Upload SonarQube PR findings report')
+assert "if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (always() && steps.sonar-comment.outputs.findings_path != '') }}" in upload
+assert 'continue-on-error: true' in upload and 'uses: actions/upload-artifact@v4' in upload
+assert 'name: ${{ steps.sonar-comment.outputs.findings_name }}' in upload
+assert 'path: ${{ steps.sonar-comment.outputs.findings_path }}' in upload
+assert 'retention-days: 7' in upload
 with tempfile.TemporaryDirectory() as tmp:
     tmp=Path(tmp)
     first_page={
@@ -129,48 +144,89 @@ with tempfile.TemporaryDirectory() as tmp:
              'message': 'Validate this query.'},
         ],
     }
+    page_one=tmp/'page-1.json'
+    page_two=tmp/'page-2.json'
+    page_one.write_text(json.dumps(first_page))
+    page_two.write_text(json.dumps(second_page))
     curl=tmp/'curl'
-    curl.write_text("""#!/usr/bin/env bash
+    curl.write_text(r"""#!/usr/bin/env bash
 url="${*: -1}"
 printf '%s\n' "$url" >> "$CAPTURED_CURL_URLS"
 case "$url" in
-  *project_status*)
-    printf '%s' '{"projectStatus":{"status":"ERROR","conditions":[{"status":"ERROR","metricKey":"new_maintainability_rating","actualValue":"3","comparator":"GT","errorThreshold":"1"}]}}'
+  */api/ce/task\?id=current-task)
+    case "${CE_STATUS:-FAILED}" in
+      TIMEOUT) exit 28 ;;
+      SUCCESS) printf '%s' '{"task":{"status":"SUCCESS","analysisId":"current-analysis"}}' ;;
+      *)       printf '%s' '{"task":{"status":"FAILED"}}' ;;
+    esac
+    exit
     ;;
-  *issues/search*p=1)
-    printf '%s' '"""+json.dumps(first_page,separators=(',',':'))+"""'
-    ;;
-  *issues/search*p=2)
-    printf '%s' '"""+json.dumps(second_page,separators=(',',':'))+"""'
+  *project_status\?analysisId=current-analysis) status="${ANALYSIS_GATE_STATUS:-ERROR}" ;;
+  *project_status\?projectKey=tapstate\&pullRequest=540) status="${PR_GATE_STATUS:-ERROR}" ;;
+  *issues/search*p=*)
+    cat "page-${url##*&p=}.json"
+    exit
     ;;
   *) exit 2 ;;
 esac
+if [ "$status" = ERROR ]; then
+  printf '%s' '{"projectStatus":{"status":"ERROR","conditions":[{"status":"ERROR","metricKey":"new_maintainability_rating","actualValue":"3","comparator":"GT","errorThreshold":"1"}]}}'
+else
+  printf '{"projectStatus":{"status":"%s"}}' "$status"
+fi
 """)
     curl.chmod(0o755)
     gh=tmp/'gh'
-    gh.write_text('''#!/usr/bin/env bash
-if [[ "$*" == *"/pulls/"* ]]; then
-  [[ "${LIVE_HEAD_FAIL:-false}" != true ]] || exit 1
-  printf '%s\n' "${LIVE_HEAD_SHA:-$EXPECTED_HEAD_SHA}"
-  exit 0
-fi
-for arg in "$@"; do
-  case "$arg" in
-    body=*) printf '%s' "${arg#body=}" > "$CAPTURED_COMMENT" ;;
-  esac
-done
+    gh.write_text(r'''#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  "api --method GET repos/tapstate/tapstate/pulls/540 --jq .head.sha")
+    [[ "${LIVE_HEAD_FAIL:-false}" != true ]] || exit 1
+    if [ -f comments-listed ]; then
+      printf '%s\n' "${CHANGED_HEAD_SHA:-$EXPECTED_HEAD_SHA}"
+    else
+      printf '%s\n' "${LIVE_HEAD_SHA:-$EXPECTED_HEAD_SHA}"
+    fi
+    ;;
+  "api --paginate repos/tapstate/tapstate/issues/540/comments --jq "*)
+    touch comments-listed
+    printf '%s\n' "${EXISTING_COMMENT_ID:-}"
+    ;;
+  "api -X POST repos/tapstate/tapstate/issues/540/comments "* | \
+  "api -X PATCH repos/tapstate/tapstate/issues/comments/42 "*)
+    [[ "$#" -eq 6 && "$5" == --input && -f "$6" ]]
+    [[ "${REJECT_COMMENT:-false}" != true ]] || exit 1
+    jq -je '.body | strings' "$6" > "$CAPTURED_COMMENT"
+    (( $(wc -c < "$CAPTURED_COMMENT") <= 61440 ))
+    printf '%s\n' "$3" >> comment-method
+    ;;
+  *) exit 2 ;;
+esac
 ''')
     gh.chmod(0o755)
     captured=tmp/'captured-comment'
     curl_urls=tmp/'curl-urls'
-    env=dict(os.environ,PATH=str(tmp)+os.pathsep+os.environ['PATH'],SONAR_TOKEN='token',
+    outputs=tmp/'outputs'
+    report=tmp/'sonar-pr-findings.md'
+    env=dict(os.environ,PATH=str(tmp)+os.pathsep+os.environ['PATH'],SONAR_TOKEN='token', SONAR_OUTCOME='success',
              SONAR_HOST_URL='https://sonar.example.invalid',GH_TOKEN='token',PR_NUMBER='540',
              GITHUB_REPOSITORY='tapstate/tapstate',EXPECTED_HEAD_SHA='a'*40,GITHUB_RUN_ID='123',GITHUB_RUN_ATTEMPT='1',CAPTURED_COMMENT=str(captured),
-             CAPTURED_CURL_URLS=str(curl_urls))
-    run=subprocess.run(['bash','-e','-c',script(comment)],env=env,cwd=tmp,capture_output=True,text=True)
+             CAPTURED_CURL_URLS=str(curl_urls),GITHUB_OUTPUT=str(outputs),RUNNER_TEMP=str(tmp))
+
+    def run_comment(**extra):
+        for path in (captured, curl_urls, report, tmp/'comments-listed', tmp/'comment-method'):
+            path.unlink(missing_ok=True)
+        outputs.write_text('')
+        return subprocess.run(['bash','-e','-c',script(comment)],env={**env,**extra},
+                              cwd=tmp,capture_output=True,text=True,timeout=15)
+
+    run=run_comment(PR_GATE_STATUS='OK')
     assert run.returncode==0,run.stdout+run.stderr
     body=captured.read_text()
+    assert (tmp/'comment-method').read_text().strip()=='POST'
+    assert not outputs.read_text() and not report.exists()
     assert 'Analyzed PR head `'+('a'*40)+'`' in body and '/actions/runs/123/attempts/1' in body
+    assert 'SonarQube quality gate: **passed**' in body
     assert 'Open unresolved issues:' in body
     for finding in ['java:S1000','java:S1099','java:S2095','java:S3649']:
         assert finding in body, 'PR comment omitted '+finding
@@ -179,9 +235,115 @@ done
     assert issue_requests[0].endswith('&p=1'), issue_requests
     assert issue_requests[1].endswith('&p=2'), issue_requests
     for extra in ({'LIVE_HEAD_SHA': 'b'*40}, {'LIVE_HEAD_FAIL': 'true'}):
-        captured.unlink(missing_ok=True)
-        run=subprocess.run(['bash','-e','-c',script(comment)],env={**env,**extra},cwd=tmp,capture_output=True,text=True)
+        run=run_comment(**extra)
         assert run.returncode==0 and not captured.exists(), 'old or unknown head must not replace the current PR decoration'
+
+    ce_url='https://sonar.example.invalid/api/ce/task?id=current-task'
+    gate_url='https://sonar.example.invalid/api/qualitygates/project_status?analysisId=current-analysis'
+    unverified='The quality gate for this run could not be verified.'
+    def check_diagnostic(message, method, urls, **extra):
+        run=run_comment(SONAR_OUTCOME='failure', PR_GATE_STATUS='OK', **extra)
+        assert run.returncode==0, run.stdout+run.stderr
+        assert captured.exists(), 'a failed scan must publish a diagnostic for the current head'
+        assert (tmp/'comment-method').read_text().splitlines()==[method]
+        body=captured.read_text()
+        assert '<!-- sonarqube-gate -->' in body and message in body, body
+        assert 'PR head `'+('a'*40)+'`' in body and '/actions/runs/123/attempts/1' in body
+        for stale in ('Analyzed PR head', 'SonarQube quality gate:', 'Failing conditions:', 'Open unresolved issues:'):
+            assert stale not in body, body
+        assert not outputs.read_text() and not report.exists()
+        assert (curl_urls.read_text().splitlines() if curl_urls.exists() else [])==urls
+
+    check_diagnostic(unverified, 'POST', [])
+    task_file=tmp/'target/sonar/report-task.txt'
+    task_file.parent.mkdir(parents=True)
+    task_file.write_text('ceTaskId=current-task\n')
+    check_diagnostic('SonarQube analysis processing failed.', 'PATCH', [ce_url], EXISTING_COMMENT_ID='42')
+    check_diagnostic(unverified, 'PATCH', [ce_url], EXISTING_COMMENT_ID='42', CE_STATUS='TIMEOUT')
+    check_diagnostic('The SonarQube scanner step failed.', 'PATCH', [ce_url, gate_url],
+                     EXISTING_COMMENT_ID='42', CE_STATUS='SUCCESS', ANALYSIS_GATE_STATUS='OK')
+    run=run_comment(SONAR_OUTCOME='failure', EXISTING_COMMENT_ID='42', CHANGED_HEAD_SHA='b'*40)
+    assert run.returncode==0 and not captured.exists() and not outputs.read_text() and not report.exists()
+
+    # The UTF-8 report exceeds the budget even though its character count fits.
+    message='\U0001F642'*180
+    for finding in first_page['issues']:
+        finding['message']=message
+    page_one.write_text(json.dumps(first_page))
+    run=run_comment(EXISTING_COMMENT_ID='42')
+    assert run.returncode==0,run.stdout+run.stderr
+    assert (tmp/'comment-method').read_text().strip()=='PATCH'
+    body=captured.read_text(encoding='utf-8')
+    full=report.read_text(encoding='utf-8')
+    assert len(full) < 61440 < len(full.encode('utf-8'))
+    preview_findings=[line for line in body.splitlines() if line.startswith('- `java:')]
+    assert 0 < len(preview_findings) < 100
+    assert all(line.endswith(message) for line in preview_findings)
+    assert f'Showing {len(preview_findings)} of 102 retrieved unresolved issues ({102-len(preview_findings)} omitted' in body
+    assert 'new_maintainability_rating' in body
+    assert 'sonar-pr-findings-attempt-1' in body and 'https://github.com/tapstate/tapstate/actions/runs/123' in body
+    assert outputs.read_text().splitlines()==[f'findings_path={report}', 'findings_name=sonar-pr-findings-attempt-1']
+    assert 'Analyzed PR head `'+('a'*40)+'`' in full
+    assert len(re.findall(r'^- `java:', full, re.M))==102
+    for finding in ['java:S1000','java:S1099','java:S2095','java:S3649']:
+        assert finding in full
+    assert 'java:S3649' not in body
+
+    # A nonzero scanner outcome also covers a completed analysis with a genuine red gate.
+    run=run_comment(SONAR_OUTCOME='failure', CE_STATUS='SUCCESS', PR_GATE_STATUS='OK', EXISTING_COMMENT_ID='42')
+    assert run.returncode==0, run.stdout+run.stderr
+    assert (tmp/'comment-method').read_text().splitlines()==['PATCH']
+    requests=curl_urls.read_text().splitlines()
+    assert requests[:2]==[ce_url, gate_url] and requests[2:]==issue_requests, requests
+    assert captured.read_text()==body and report.read_text()==full
+    assert 'SonarQube quality gate: **failed**' in body and 'new_maintainability_rating' in body
+    assert outputs.read_text().splitlines()==[f'findings_path={report}', 'findings_name=sonar-pr-findings-attempt-1']
+
+    run=run_comment(CHANGED_HEAD_SHA='b'*40)
+    assert run.returncode==0 and not captured.exists() and not outputs.read_text()
+    run=run_comment(REJECT_COMMENT='true')
+    assert run.returncode!=0 and 'Posted quality gate comment' not in run.stdout
+    assert report.exists() and 'findings_path=' in outputs.read_text()
+
+    first_page['issues'][0]['message']='Review the related findings.\n'+'\U0001F642'*16000
+    page_one.write_text(json.dumps(first_page))
+    run=run_comment()
+    assert run.returncode==0,run.stdout+run.stderr
+    body=captured.read_text()
+    assert 'Showing 0 of 102 retrieved unresolved issues (102 omitted' in body
+    assert 'java:S1000' not in body
+    assert first_page['issues'][0]['message'] in report.read_text(encoding='utf-8')
+
+    page_two.unlink()
+    for finding in first_page['issues']:
+        finding['message']='Page-one maintainability finding.'
+    page_one.write_text(json.dumps(first_page))
+    run=run_comment()
+    assert run.returncode==0,run.stdout+run.stderr
+    body=captured.read_text()
+    incomplete='SonarQube results are incomplete. Retrieved 100 unresolved issues before pagination stopped.'
+    assert incomplete in body
+    assert len(re.findall(r'^- `java:', body, re.M))==100
+    assert 'Open the pull-request dashboard' in body and 'workflow run artifacts' not in body
+    assert not outputs.read_text() and not report.exists()
+
+    for finding in first_page['issues']:
+        finding['message']='Check the related validation. '*18+'Review the issue.'
+    page_one.write_text(json.dumps(first_page))
+    run=run_comment()
+    assert run.returncode==0,run.stdout+run.stderr
+    body=captured.read_text()
+    shown=len(re.findall(r'^- `java:', body, re.M))
+    assert 0 < shown < 100, shown
+    assert incomplete in body and 'Open the pull-request dashboard' in body
+    assert f'Showing {shown} of 100 retrieved unresolved issues ({100-shown} omitted' in body
+    assert report.exists(), f'Comment showed {shown} of 100 retrieved findings without a report'
+    assert '[workflow run artifacts](https://github.com/tapstate/tapstate/actions/runs/123)' in body
+    assert 'sonar-pr-findings-attempt-1' in body
+    assert outputs.read_text().splitlines()==[f'findings_path={report}', 'findings_name=sonar-pr-findings-attempt-1']
+    full=report.read_text(encoding='utf-8')
+    assert incomplete in full
+    assert re.findall(r'^- `(java:\w+)`', full, re.M)==[finding['rule'] for finding in first_page['issues']]
 command=script(step(reporter,'Report analysis outcome'))
 with tempfile.TemporaryDirectory() as tmp:
     for build_result, enabled, outcome, expect in [
@@ -197,11 +359,18 @@ with tempfile.TemporaryDirectory() as tmp:
         ('success','false','skipped',0),
     ]:
         summary=Path(tmp)/'summary'; summary.write_text('')
-        env=dict(os.environ,BUILD_RESULT=build_result,SONAR_ENABLED=enabled,SONAR_OUTCOME=outcome,GITHUB_STEP_SUMMARY=str(summary))
+        env=dict(os.environ,DOCS_ONLY='false',BUILD_RESULT=build_result,SONAR_ENABLED=enabled,SONAR_OUTCOME=outcome,GITHUB_STEP_SUMMARY=str(summary))
         run=subprocess.run(['bash','-e','-c',command],env=env,capture_output=True,text=True)
         assert (run.returncode==0)==(expect==0),run.stdout+run.stderr
         if enabled=='false' and build_result=='success':
             assert 'not evaluated' in summary.read_text(), 'missing-secret success must remain explicit'
+    for build_result in ('success', 'failure', 'cancelled', 'skipped'):
+        summary=Path(tmp)/'summary'; summary.write_text('')
+        env=dict(os.environ,DOCS_ONLY='true',BUILD_RESULT=build_result,SONAR_ENABLED='',SONAR_OUTCOME='',GITHUB_STEP_SUMMARY=str(summary))
+        run=subprocess.run(['bash','-e','-c',command],env=env,capture_output=True,text=True)
+        assert (run.returncode==0)==(build_result=='success'), 'docs route must not mask a failed build gate'
+        if build_result=='success':
+            assert 'not evaluated for documentation-only changes' in summary.read_text()
 guard=script(step(build,'Check secret availability'))
 with tempfile.TemporaryDirectory() as tmp:
     for token, host, fork, expected in [('', '', 'true', 'false'), ('', '', 'false', 'false'), ('token', '', 'false', 'false'), ('token', 'https://example.invalid', 'false', 'true')]:
@@ -217,25 +386,43 @@ with tempfile.TemporaryDirectory() as tmp:
             assert ('comes from a fork' if fork=='true' else 'not configured') in summary.read_text()
         else:
             assert not summary.read_text()
+    output=Path(tmp)/'output'; output.write_text('')
+    env=dict(os.environ,SONAR_TOKEN='token',SONAR_HOST_URL='https://example.invalid',
+             GITHUB_REF='refs/heads/maintenance/0.9',GITHUB_OUTPUT=str(output))
+    run=subprocess.run(['bash','-e','-c',guard],env=env,capture_output=True,text=True)
+    assert run.returncode==0 and output.read_text().strip()=='run=false', run.stdout+run.stderr
+    for build_result in ('success', 'failure'):
+        summary=Path(tmp)/'summary'; summary.write_text('')
+        env=dict(os.environ,GITHUB_REF='refs/heads/maintenance/0.9',DOCS_ONLY='false',
+                 BUILD_RESULT=build_result,SONAR_ENABLED='false',SONAR_OUTCOME='skipped',
+                 GITHUB_STEP_SUMMARY=str(summary))
+        run=subprocess.run(['bash','-e','-c',command],env=env,capture_output=True,text=True)
+        assert (run.returncode==0)==(build_result=='success'), run.stdout+run.stderr
+        if build_result=='success':
+            assert 'not evaluated for maintenance branch pushes' in summary.read_text()
     # Run the real scanner command against a Maven recorder: no test lifecycle is
-    # hidden in the command and the release version still reaches the server.
+    # hidden in the command. The release profile is covered by the release fixture.
     recorder=Path(tmp)/'mvn'
     recorder.write_text('#!/usr/bin/env bash\nprintf \"%s\\n\" \"$@\" > \"$RECORDED_ARGS\"\n')
     recorder.chmod(0o755)
-    for ref_type, ref_name in [('tag','v1.2.3'),('branch','main')]:
+    for ref_type, ref_name in [('branch','main')]:
         args=Path(tmp)/'args'
         env=dict(os.environ,PATH=tmp+os.pathsep+os.environ['PATH'],SONAR_TOKEN='token',SONAR_HOST_URL='https://example.invalid',RUNNER_TEMP=tmp,GITHUB_REF_TYPE=ref_type,GITHUB_REF_NAME=ref_name,GITHUB_EVENT_NAME='pull_request' if ref_type=='branch' else 'push',GITHUB_REF='refs/pull/1/merge' if ref_type=='branch' else 'refs/tags/'+ref_name,RECORDED_ARGS=str(args))
-        run=subprocess.run(['bash','-e','-c',script(analyze)],env=env,capture_output=True,text=True)
+        run=subprocess.run(['bash','-e','-c',script(analyze)],cwd=tmp,env=env,capture_output=True,text=True)
         assert run.returncode==0,run.stderr
         values=args.read_text().splitlines()
         assert 'sonar:sonar' in values and 'verify' not in values
         assert '-Dmaven.repo.local='+tmp+'/m2' in values
         assert '-Dsonar.projectKey=tapstate' in values
         assert '-Dsonar.qualitygate.wait=true' in values, 'scanner must wait for the measured quality gate'
-        assert ('-Dsonar.projectVersion=1.2.3' in values)==(ref_type=='tag')
+        assert not any(arg.startswith('-Dsonar.projectVersion=') for arg in values)
     recorder.write_text('#!/usr/bin/env bash\nexit 23\n')
-    run=subprocess.run(['bash','-e','-c',script(analyze)],env=env,capture_output=True,text=True)
-    assert run.returncode!=0, 'scanner failure was suppressed before the required check could see it'
+    stale_task=Path(tmp)/'target/sonar/report-task.txt'
+    stale_task.parent.mkdir(parents=True)
+    stale_task.write_text('ceTaskId=earlier-task\n')
+    run=subprocess.run(['bash','-e','-c',script(analyze)],cwd=tmp,env=env,capture_output=True,text=True)
+    assert run.returncode==23, 'scanner failure was suppressed before the required check could see it'
+    assert not stale_task.exists(), 'a failure before upload must not reuse an earlier PR task'
 revision_controls=0
 with tempfile.TemporaryDirectory(prefix='sonar-revision-') as temporary:
     directory=Path(temporary); repo=directory/'repo'; repo.mkdir(); commands=directory/'bin'; commands.mkdir()
@@ -249,6 +436,8 @@ with tempfile.TemporaryDirectory(prefix='sonar-revision-') as temporary:
     git('config','user.email','fixture@example.invalid');git('config','user.name','Fixture')
     (repo/'source').write_text('old');git('add','source');git('commit','-m','Old revision');old=git('rev-parse','HEAD')
     (repo/'source').write_text('new');git('commit','-am','New revision');new=git('rev-parse','HEAD')
+    scripts = repo / '.github/scripts'; scripts.mkdir(parents=True)
+    (scripts / 'sonar-version.sh').write_text('printf "%s\\n" 1.2.3')
     gh=commands/'gh'
     gh.write_text('''#!/usr/bin/env python3
 import json,os,sys
@@ -295,5 +484,5 @@ printf '%s' "${GH_TOKEN+present}${GITHUB_TOKEN+present}" > "$SCANNER_AUTH"
     revision_controls+=1
     calls=[json.loads(line) for line in api_log.read_text().splitlines()]
     assert calls and all(row==['api','--method','GET','repos/tapstate/tapstate/git/ref/heads/main','--jq','.object.sha'] for row in calls)
-print(f'sonar-workflow smoke: 7 event/ref cases, 20 runtime cases, {revision_controls} revision-order controls and {lock_mutations} lock mutations passed, including 102 paginated issues')
+print(f'sonar-workflow smoke: 7 event/ref cases, 35 runtime cases, {revision_controls} revision-order controls and {lock_mutations} lock mutations passed, including failed scans, completed red gates, and bounded findings reports')
 PY

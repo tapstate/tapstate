@@ -2,6 +2,9 @@ package io.tapstate.spi.store;
 
 import io.tapstate.core.lifecycle.CasOutcome;
 import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.core.lifecycle.ObservationFailure;
+import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.StateJson;
 import java.time.Instant;
 import java.util.Optional;
 
@@ -31,6 +34,11 @@ public interface StateStore {
     /** Returns the current checkpoint for a pipeline, or empty if none exists. */
     Optional<CheckpointDoc> read(String pipelineId);
 
+    /** Checks the current checkpoint for an authored artifact change affecting this pipeline. */
+    default Optional<CheckpointDoc> readForArtifactChange(String pipelineId, String artifactId) {
+        return read(pipelineId);
+    }
+
     /**
      * Seeds a pipeline's first checkpoint, at epoch 0, before any compare-and-swap has run.
      * Insert-only: it must not overwrite an existing checkpoint (which would reset the fencing
@@ -53,6 +61,67 @@ public interface StateStore {
     default CasOutcome compareAndSwap(String pipelineId, long expectedEpoch, String nextStateJson,
             Instant touchTime, WorkloadClaimFence fence) {
         throw new UnsupportedOperationException("atomic workload-fenced checkpoint transitions are not implemented");
+    }
+
+    /** The legacy checkpoint store can distinguish Stop admission from a completed transition. */
+    interface UnscopedStopAdmissions {
+        record Reading(CheckpointDoc checkpoint, Long firstAdmissionEpoch) {
+            public boolean covers(long stampedEpoch) {
+                return firstAdmissionEpoch != null && stampedEpoch >= firstAdmissionEpoch
+                        && stampedEpoch < checkpoint.epoch();
+            }
+        }
+
+        Optional<Reading> readForStopAdmission(String pipelineId);
+
+        /** Reserves one Stop attempt under the current epoch while preserving the preceding actual state. */
+        CasOutcome admitStop(Reading original, Instant at);
+    }
+
+    /** Scoped CACHE readers can carry the private field in the same physical read. */
+    interface MetricReader {
+        Optional<ResumeMetrics.Checkpoint> readForMetrics(String pipelineId);
+    }
+
+    /** CACHE Stop admission and completion under the original physical scope and current claim. */
+    interface StopReservations {
+        record Reading(CheckpointDoc checkpoint, StopReservation reservation) { }
+
+        Reading readStop(String pipelineId);
+
+        default CasOutcome reserveStop(String pipelineId, Reading expected, StopReservation reservation) {
+            return reserveStop(pipelineId, expected, reservation, null);
+        }
+
+        CasOutcome reserveStop(String pipelineId, Reading expected, StopReservation reservation,
+                ResumeMetrics.Transition continuation);
+
+        CasOutcome completeStop(String pipelineId, StopReservation.StopPermit permit, Instant at);
+
+        boolean retireStop(String pipelineId, StopReservation expected);
+
+        CasOutcome startAfterStop(String pipelineId, StopReservation expected, Instant at);
+    }
+
+    default CasOutcome transitionMetrics(String id, long epoch, String next, Instant at,
+            ResumeMetrics.Transition transition) {
+        throw new UnsupportedOperationException("metric transitions require a scoped checkpoint");
+    }
+
+    /** Accepts a resume and its exact origin in the same scoped epoch CAS. */
+    default CasOutcome acceptResume(String id, long epoch, Instant at, ResumeMetrics.Transition metrics,
+            PendingPipelineResume resume) {
+        throw new io.tapstate.core.common.TapstateException(IoError.PIPELINE_INTENT_FENCED, java.util.Map.of(), null);
+    }
+
+    default Optional<PendingPipelineResume> pendingResume(CheckpointDoc expected) { return Optional.empty(); }
+
+    /** Acknowledges only the still-current accepted resume, without consuming another public epoch. */
+    default boolean acknowledgeResume(String id, PendingPipelineResume resume) { return false; }
+
+    /** Atomically records a terminal failure where the scoped checkpoint supports a cause. */
+    default CasOutcome fail(String pipelineId, long expectedEpoch, Instant at, ObservationFailure failure) {
+        return compareAndSwap(pipelineId, expectedEpoch, StateJson.of(PipelineState.FAILED), at);
     }
 
     /** Records one bounded recovery attempt under the original live checkpoint fence. */

@@ -53,6 +53,12 @@ final class StoreBackedPipelineChains implements PipelineChains {
         return progressChainsOf(pipelineId, storePort.artifacts(), source -> SourceDiscovery.model(storePort, source), null);
     }
 
+    NativeStartProgress startProgress(PipelineResource pipeline, io.tapstate.spi.store.PipelineIntentScope scope,
+            ArtifactStore artifacts, Function<SourceResource,SourceModel> models, Supplier<SrsStores> stores) {
+        if (!(storePort instanceof ThreeLayerStorePort nativeStore)) throw new IllegalStateException("native start progress requires native stores");
+        return new NativeStartProgress(nativeStore,pipeline,scope,artifacts,models,stores);
+    }
+
     List<String> progressChainsOf(String pipelineId, ArtifactStore artifacts, Function<SourceResource, SourceModel> models,
             Supplier<SrsStores> stores) {
         return resolutions(pipelineId, true, artifacts, models, stores).stream()
@@ -73,15 +79,16 @@ final class StoreBackedPipelineChains implements PipelineChains {
         Objects.requireNonNull(pipelineId, "pipelineId");
         PipelineResource pipeline = StoredArtifacts.requirePipeline(artifacts, pipelineId);
         List<SourceCaptureResolution> resolutions = new ArrayList<>();
-        for (String sourceId : pipeline.sourceIds()) {
-            SourceResource source = StoredArtifacts.requireSource(artifacts, sourceId);
+        for (String binding : pipeline.sourceBindings()) {
+            var ref = pipeline.sourceReference(binding);
+            SourceResource source = StoredArtifacts.requireSource(artifacts, ref.id());
             var model = models.apply(source);
             if (stores != null && storePort instanceof ThreeLayerStorePort nativeStore) {
-                SourceCaptureResolution.forPipeline(pipeline, source, model)
+                SourceCaptureResolution.forPipeline(pipeline, ref, source, model)
                         .flatMap(resolution -> nativeStore.sharedReadingForStart(pipeline, source, resolution, stores))
                         .ifPresent(resolutions::add);
             } else {
-                SourceCaptureResolution.forStoredPipeline(storePort,pipeline, source, model,requireAttachment)
+                SourceCaptureResolution.forStoredPipeline(storePort,pipeline,ref,source,model,requireAttachment)
                         .ifPresent(resolutions::add);
             }
         }

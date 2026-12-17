@@ -96,6 +96,33 @@ class RateSamplerTest {
         return new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "orders", generation);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void anEnqueuedOrDiscardedPreparedSampleDoesNotPretendTheActiveAppendFinished(boolean forget) throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);var release = new java.util.concurrent.CountDownLatch(1);
+        var writes = new java.util.concurrent.atomic.AtomicInteger();
+        var history = new RecordingHistory() {
+            @Override public void append(RateSample sample) {
+                entered.countDown();
+                try { assertThat(release.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue(); }
+                catch (InterruptedException interrupted) { throw new AssertionError(interrupted); }
+                writes.incrementAndGet();
+            }
+        };
+        var sampler = new RateSampler(history, Duration.ofSeconds(1));
+        try (var caller = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            var first = caller.submit(() -> sampler.offerPrepared(RateSampler.sampleOf(moving(T0, 1)), scope(1), history));
+            assertThat(entered.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            sampler.offerPrepared(RateSampler.sampleOf(moving(T0.plusSeconds(2), 2)), scope(1), history);
+            assertThat(writes).hasValue(0);
+            if (forget) sampler.forgetPipelinesOutside(List.of());
+            assertThat(sampler.idle(scope(1))).isFalse();assertThat(sampler.idle(scope(2))).isFalse();
+            release.countDown();first.get(2, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(sampler.idle(scope(1))).isTrue();
+            assertThat(writes).hasValue(forget ? 1 : 2);
+        } finally { release.countDown(); }
+    }
+
     @Test void currentScopeCadenceDoesNotRetainEveryPastGenerationOfAStillLivePipeline() throws Exception {
         var history = new RecordingHistory(); var sampler = new RateSampler(history, Duration.ofSeconds(60));
         for (int i = 1; i <= 100; i++) sampler.offer(moving(T0.plusSeconds(i), i), scope(i), history);
@@ -123,6 +150,100 @@ class RateSamplerTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> sampler.offer(moving(T0.plusSeconds(1), 2), scope(1), refused))
                 .isInstanceOf(io.tapstate.core.common.TapstateException.class);
         sampler.offer(moving(T0.plusSeconds(2), 3), scope(2), current); assertThat(current.appended).hasSize(1);
+    }
+
+    @Test
+    void anEligiblePendingSampleKeepsItsOriginalDestinationAfterAnAppendFails() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var failed = new RecordingHistory() {
+            @Override public void append(RateSample sample) {
+                entered.countDown();
+                try { assertThat(release.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue(); }
+                catch (InterruptedException stopped) { throw new AssertionError(stopped); }
+                throw new IllegalStateException("fixture append failure");
+            }
+        };
+        var current = new RecordingHistory();
+        var sampler = new RateSampler(new RecordingHistory(), Duration.ofSeconds(1));
+        try (var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            try {
+                var first = executor.submit(() -> sampler.offer(moving(T0, 1), scope(1), failed));
+                assertThat(entered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                sampler.offer(moving(T0.plusSeconds(2), 2), scope(2), current);
+                release.countDown();
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> first.get(2, java.util.concurrent.TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(IllegalStateException.class);
+                assertThat(current.appended).extracting(RateSample::observedAt).containsExactly(T0.plusSeconds(2));
+            } finally { release.countDown(); }
+        }
+    }
+
+    @Test
+    void retirementDropsPendingWorkAndDoesNotLetTheActiveAppendRestoreOldCadence() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var unit = java.util.concurrent.TimeUnit.SECONDS;
+        var active = new RecordingHistory() {
+            @Override public void append(RateSample sample) {
+                entered.countDown();
+                try { assertThat(release.await(5, unit)).isTrue(); }
+                catch (InterruptedException stopped) { Thread.currentThread().interrupt(); throw new AssertionError(stopped); }
+                super.append(sample);
+            }
+        };
+        var retired = new RecordingHistory();
+        var sampler = new RateSampler(new RecordingHistory(), Duration.ofSeconds(60));
+        try (var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            try {
+                var first = executor.submit(() -> sampler.offer(moving(T0, 1), scope(1), active));
+                assertThat(entered.await(5, unit)).isTrue();
+                sampler.offer(moving(T0.plusSeconds(3), 2), scope(1), retired);
+                sampler.forgetPipelinesOutside(List.of("orders"));
+                sampler.forgetPipelinesOutside(List.of());
+                release.countDown();
+                first.get(5, unit);
+                assertThat(retired.appended).isEmpty();
+                sampler.offer(moving(T0.plusSeconds(1), 3), scope(1), retired);
+                assertThat(retired.appended).extracting(RateSample::observedAt).containsExactly(T0.plusSeconds(1));
+            } finally { release.countDown(); }
+        }
+    }
+
+    @Test
+    void aNewerPendingSampleTakesPriorityAndItsFatalErrorRemainsVisible() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var unit = java.util.concurrent.TimeUnit.SECONDS;
+        var refused = new IllegalStateException("old append");
+        var fatal = new AssertionError("pending append invariant");
+        var active = new RecordingHistory() {
+            @Override public void append(RateSample sample) {
+                entered.countDown();
+                try { assertThat(release.await(5, unit)).isTrue(); }
+                catch (InterruptedException stopped) { Thread.currentThread().interrupt(); throw new AssertionError(stopped); }
+                throw refused;
+            }
+        };
+        var superseded = new RecordingHistory();
+        RecordingHistory latest = new RecordingHistory() {
+            @Override public void append(RateSample sample) { super.append(sample); throw fatal; }
+        };
+        var sampler = new RateSampler(new RecordingHistory(), Duration.ofSeconds(1));
+        try (var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            try {
+                var first = executor.submit(() -> sampler.offer(moving(T0, 1), scope(1), active));
+                assertThat(entered.await(5, unit)).isTrue();
+                sampler.offer(moving(T0.plusSeconds(2), 2), scope(2), superseded);
+                sampler.offer(moving(T0.plusSeconds(4), 3), scope(2), latest);
+                sampler.offer(moving(T0.plusSeconds(3), 4), scope(2), superseded);
+                release.countDown();
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> first.get(5, unit)).hasCause(fatal);
+                assertThat(fatal.getSuppressed()).containsExactly(refused);
+                assertThat(latest.appended).extracting(RateSample::observedAt).containsExactly(T0.plusSeconds(4));
+                assertThat(superseded.appended).isEmpty();
+            } finally { release.countDown(); }
+        }
     }
 
     @Test

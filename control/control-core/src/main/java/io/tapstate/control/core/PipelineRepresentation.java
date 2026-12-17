@@ -6,6 +6,10 @@ import io.tapstate.core.model.BatchSpec;
 import io.tapstate.core.model.DdlPolicy;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
+import io.tapstate.core.model.RollupField;
+import io.tapstate.core.model.RollupFunction;
+import io.tapstate.core.model.RollupPick;
+import io.tapstate.core.model.RollupResultType;
 import io.tapstate.core.model.ExecutionSpec;
 import io.tapstate.core.model.ErrorPolicy;
 import io.tapstate.core.model.FieldRule;
@@ -46,6 +50,9 @@ import java.util.function.Function;
 /** Projects a canonical Pipeline artifact and its resolved Sources into a structured view. */
 public final class PipelineRepresentation {
 
+    private static final String FIELDS_KEY = "fields";
+    private static final String SOFT_DELETE_KEY = "soft_delete";
+
     private final PipelineDagProjection dagProjection = new PipelineDagProjection();
 
     /** Builds a Pipeline view while preserving the declared Source reference order. */
@@ -67,16 +74,23 @@ public final class PipelineRepresentation {
                 .equals(sourceSummaries.stream().map(PipelineSourceSummary::id).toList())) {
             throw new IllegalArgumentException("source summaries must match declared pipeline source references");
         }
+        List<PipelineSourceSummary> summaries = new ArrayList<>(sourceSummaries.size());
+        for (int index = 0; index < sourceSummaries.size(); index++) {
+            var source = sourceSummaries.get(index);
+            var ref = pipeline.sources().get(index);
+            summaries.add(new PipelineSourceSummary(source.id(), source.metadata(), source.connector(),
+                    source.resolved(), ref.nodeConfig(), ref.alias(), ref.startFrom()));
+        }
         return new PipelineView(
                 pipeline.id(),
                 pipeline.metadata(),
-                sourceSummaries,
+                summaries,
                 transformViews(pipeline.transforms()),
                 viewValue(pipeline.view()),
                 serveValue(pipeline.serve()),
                 settingsValue(pipeline.settings()),
                 pipeline.experimental(),
-                dagProjection.project(pipeline, sourceSummaries),
+                dagProjection.project(pipeline, summaries),
                 contentHash,
                 status);
     }
@@ -92,9 +106,7 @@ public final class PipelineRepresentation {
             return new PipelineResource(
                     input.id(),
                     input.metadata(),
-                    sourceIds(input.sources()).stream()
-                            .map(id -> (SourceRef) SourceRef.bare(id))
-                            .toList(),
+                    sourceRefs(input.sources(), existing),
                     transforms(input.transforms()),
                     view(input.view()),
                     serve(input.serve()),
@@ -108,19 +120,45 @@ public final class PipelineRepresentation {
         }
     }
 
-    private static List<String> sourceIds(List<Object> values) {
-        List<String> ids = new ArrayList<>(values.size());
+    private static List<SourceRef> sourceRefs(List<Object> values, PipelineResource existing) {
+        Map<String, SourceRef> previous = new LinkedHashMap<>();
+        if (existing != null) {
+            existing.sources().forEach(ref -> previous.putIfAbsent(ref.binding(), ref));
+        }
+        List<SourceRef> sources = new ArrayList<>(values.size());
         for (int index = 0; index < values.size(); index++) {
             Object value = values.get(index);
+            String path = "sources[" + index + "]";
             if (value instanceof PipelineSourceSummary summary) {
-                ids.add(summary.id());
+                sources.add(SourceRef.of(summary.id(), null, summary.nodeConfig(), summary.alias(), summary.startFrom()));
             } else if (value instanceof Map<?, ?>) {
-                ids.add(requiredText(object(value, "sources[" + index + "]"), "id", "sources[" + index + "]"));
+                Map<String, Object> fields = object(value, path);
+                String id = requiredText(fields, "id", path);
+                String alias = fields.get("alias") == null ? null : requiredText(fields, "alias", path);
+                Map<String, Object> nodeConfig = fields.containsKey("nodeConfig")
+                        ? copyJson(object(fields.get("nodeConfig"), path + ".nodeConfig"))
+                        : previousNodeConfig(previous, id, alias);
+                String startFrom = fields.containsKey("startFrom") || fields.containsKey("start_from")
+                        ? textOrNull(value(fields, "start_from", "startFrom"), path + ".startFrom")
+                        : previousStartFrom(previous, id, alias);
+                sources.add(SourceRef.of(id, null, nodeConfig, alias, startFrom));
             } else {
-                ids.add(requiredString(value, "sources[" + index + "]"));
+                String id = requiredString(value, path);
+                sources.add(SourceRef.of(id, null, previousNodeConfig(previous, id, null), null,
+                        previousStartFrom(previous, id, null)));
             }
         }
-        return List.copyOf(ids);
+        return List.copyOf(sources);
+    }
+
+    private static Map<String, Object> previousNodeConfig(Map<String, SourceRef> previous, String id, String alias) {
+        SourceRef held = previous.get(alias == null ? id : alias);
+        return held != null && held.id().equals(id) ? held.nodeConfig() : Map.of();
+    }
+
+    private static String previousStartFrom(Map<String, SourceRef> previous, String id, String alias) {
+        SourceRef held = previous.get(alias == null ? id : alias);
+        return held != null && held.id().equals(id) ? held.startFrom() : null;
     }
 
     private static List<Step> transforms(List<Map<String, Object>> values) {
@@ -170,7 +208,12 @@ public final class PipelineRepresentation {
         if (body.containsKey("script")) {
             return "js";
         }
-        if (body.containsKey("fields")) {
+        // Read before map: both carry fields, and only an aggregate says how rows are grouped. One
+        // with neither key has to name its type, as an unqualified fields map is a projection.
+        if (body.containsKey("groupBy") || body.containsKey("where")) {
+            return "aggregate";
+        }
+        if (body.containsKey(FIELDS_KEY) || body.containsKey(SOFT_DELETE_KEY) || body.containsKey("softDelete")) {
             return "map";
         }
         if (body.containsKey("expr")) {
@@ -194,10 +237,14 @@ public final class PipelineRepresentation {
     static TransformBody body(String type, Map<String, Object> payload, String path) {
         return switch (type) {
             case "js" -> new TransformBody.Js(requiredText(payload, "script", path));
-            case "map" -> new TransformBody.MapProjection(
-                    fieldRules(requiredObject(payload, "fields", path), path + ".fields"));
+            case "map" -> mapBody(payload, path);
             case "filter" -> new TransformBody.Filter(requiredText(payload, "expr", path));
             case "union" -> new TransformBody.Union();
+            case "aggregate" -> new TransformBody.Aggregate(
+                    stringsOrNull(payload.get("key"), path + ".key"),
+                    textOrNull(payload.get("where"), path + ".where"),
+                    groupBy(payload.get("groupBy"), path + ".groupBy"),
+                    rollupFields(requiredObject(payload, "fields", path), path + ".fields"));
             // An expansion's four optional keys are read as absent when absent, never defaulted:
             // this face round-trips what it wrote, and answering with a spelled-out false for a
             // key nobody wrote turns reading a pipeline into editing it.
@@ -362,11 +409,31 @@ public final class PipelineRepresentation {
         return number.intValue();
     }
 
+    /** A map's fields may be absent only where soft_delete stands in for them, as in the document form. */
+    private static TransformBody.MapProjection mapBody(Map<String, Object> payload, String path) {
+        String softDelete = textOrNull(value(payload, SOFT_DELETE_KEY, "softDelete"), path + "." + SOFT_DELETE_KEY);
+        if (softDelete != null && softDelete.isBlank()) {
+            throw malformed(path + ".soft_delete must name a column");
+        }
+        Map<String, FieldRule> fields = softDelete != null && payload.get(FIELDS_KEY) == null
+                ? Map.of()
+                : fieldRules(requiredObject(payload, FIELDS_KEY, path), path + "." + FIELDS_KEY);
+        if (softDelete != null && fields.containsKey(softDelete)) {
+            throw malformed(path + ".soft_delete names a column also declared under fields");
+        }
+        return new TransformBody.MapProjection(fields, softDelete);
+    }
+
     private static Map<String, Object> bodyValue(TransformBody body) {
         Map<String, Object> value = new LinkedHashMap<>();
         switch (body) {
             case TransformBody.Js js -> value.put("script", js.script());
-            case TransformBody.MapProjection map -> value.put("fields", fieldRuleValues(map.fields()));
+            case TransformBody.MapProjection map -> {
+                value.put(FIELDS_KEY, fieldRuleValues(map.fields()));
+                if (map.softDelete() != null) {
+                    value.put(SOFT_DELETE_KEY, map.softDelete());
+                }
+            }
             case TransformBody.Filter filter -> value.put("expr", filter.expr());
             // Every key, including the ones the author omitted: this face reports what a pipeline
             // is, and a key left out of the answer is indistinguishable from a key this face does
@@ -380,6 +447,12 @@ public final class PipelineRepresentation {
                 value.put("sourceIdField", unwind.sourceIdField());
             }
             case TransformBody.Union ignored -> {
+            }
+            case TransformBody.Aggregate aggregate -> {
+                value.put("key", aggregate.key());
+                value.put("where", aggregate.where());
+                value.put("groupBy", aggregate.groupBy());
+                value.put("fields", rollupValues(aggregate.fields()));
             }
             case TransformBody.Nest nest -> {
                 value.put("primaryKey", nest.primaryKey());
@@ -414,8 +487,11 @@ public final class PipelineRepresentation {
             Map<String, Object> value = new LinkedHashMap<>();
             value.put("from", embed.from());
             value.put("on", embed.on());
+            if (embed.orOn() != null) {
+                value.put("orOn", embed.orOn());
+            }
             value.put("as", embed.as() == null ? null : embed.as().name());
-            if (embed.as() != EmbedAs.FLAT) {
+            if (embed.as() != EmbedAs.FLAT && embed.as() != EmbedAs.ROLLUP) {
                 value.put("path", embed.path());
             }
             value.put("key", embed.key());
@@ -423,8 +499,39 @@ public final class PipelineRepresentation {
             value.put("ignoreUpdates", embed.ignoreUpdates());
             value.put("trackKeyChanges", embed.trackKeyChanges());
             value.put("embed", embedValues(embed.embed()));
+            value.put("rollup", rollupValues(embed.rollup()));
             return Collections.unmodifiableMap(value);
         }).toList();
+    }
+
+    /** Rollup fields in the shape they are written in: one function key carrying its argument, then options. */
+    private static Map<String, Object> rollupValues(Map<String, RollupField> fields) {
+        if (fields == null) {
+            return null;
+        }
+        Map<String, Object> values = new LinkedHashMap<>();
+        fields.forEach((name, field) -> {
+            Map<String, Object> value = new LinkedHashMap<>();
+            Object argument = field.argument();
+            if (argument instanceof RollupPick pick) {
+                Map<String, Object> picked = new LinkedHashMap<>();
+                picked.put("value", pick.value());
+                picked.put("by", pick.by());
+                argument = Collections.unmodifiableMap(picked);
+            }
+            value.put(field.function().yaml(), argument);
+            if (field.filter() != null) {
+                value.put("filter", field.filter());
+            }
+            if (field.type() != null) {
+                value.put("type", field.type().yaml());
+            }
+            if (field.defaultValue() != null) {
+                value.put("default", field.defaultValue());
+            }
+            values.put(name, Collections.unmodifiableMap(value));
+        });
+        return Collections.unmodifiableMap(values);
     }
 
     private static Map<String, Object> fieldRuleValues(Map<String, FieldRule> rules) {
@@ -533,6 +640,15 @@ public final class PipelineRepresentation {
             value.put("ddl", element.ddl() == null ? null : element.ddl().name());
             value.put("onFullLoad", element.onFullLoad() == null ? null : element.onFullLoad().name());
             value.put("execution", executionValue(element.execution()));
+            if (element.matchFields() != null) {
+                value.put("matchFields", element.matchFields());
+            }
+            if (element.matchFieldsByTable() != null) {
+                value.put("matchFieldsByTable", element.matchFieldsByTable());
+            }
+            if (element.createsMatchIndex()) {
+                value.put("createMatchIndex", true);
+            }
             return Collections.unmodifiableMap(value);
         }).toList();
     }
@@ -625,18 +741,106 @@ public final class PipelineRepresentation {
             if (as == EmbedAs.FLAT && arrayKey != null) {
                 throw malformed(entryPath + ".arrayKey is forbidden when as is flat");
             }
+            if (as == EmbedAs.ROLLUP && embedPath != null) {
+                throw malformed(entryPath + ".path is forbidden when as is rollup");
+            }
+            Map<String, RollupField> rollup = rollupFields(value.get("rollup"), entryPath + ".rollup");
+            if ((as == EmbedAs.OBJECT || as == EmbedAs.FLAT) && rollup != null) {
+                throw malformed(entryPath + ".rollup is forbidden when as is " + as.yaml());
+            }
+            if (as == EmbedAs.ROLLUP && (rollup == null || rollup.isEmpty())) {
+                throw malformed(entryPath + ".rollup is required when as is rollup");
+            }
             result.add(new Embed(
                     requiredText(value, "from", entryPath),
                     stringMap(requiredObject(value, "on", entryPath), entryPath + ".on"),
                     as,
-                    as == EmbedAs.FLAT ? null : requiredText(value, "path", entryPath),
+                    as == EmbedAs.FLAT || as == EmbedAs.ROLLUP ? null : requiredText(value, "path", entryPath),
                     key,
                     arrayKey,
                     booleanOrNull(value(value, "ignoreUpdates", "ignore_updates"), entryPath + ".ignoreUpdates"),
                     booleanOrNull(value(value, "trackKeyChanges", "track_key_changes"), entryPath + ".trackKeyChanges"),
-                    embeds(listOrNull(value(value, "embed"), entryPath + ".embed"), entryPath + ".embed")));
+                    embeds(listOrNull(value(value, "embed"), entryPath + ".embed"), entryPath + ".embed"),
+                    rollup,
+                    alternatives(listOrNull(value(value, "orOn", "or_on"), entryPath + ".orOn"), entryPath + ".orOn")));
         }
         return List.copyOf(result);
+    }
+
+    /** An embed's orOn alternatives, each an object of child field to parent field; null when absent. */
+    private static List<Map<String, String>> alternatives(List<?> values, String path) {
+        if (values == null) {
+            return null;
+        }
+        if (values.isEmpty()) {
+            throw malformed(path + " must list at least one alternative");
+        }
+        List<Map<String, String>> result = new ArrayList<>(values.size());
+        for (int index = 0; index < values.size(); index++) {
+            String entryPath = path + "[" + index + "]";
+            Map<String, String> alternative = stringMap(object(values.get(index), entryPath), entryPath);
+            if (alternative.isEmpty()) {
+                throw malformed(entryPath + " must map at least one field");
+            }
+            result.add(alternative);
+        }
+        return List.copyOf(result);
+    }
+
+    /** Group names to the expression each is computed from, in the order written. */
+    private static Map<String, String> groupBy(Object raw, String path) {
+        if (raw == null) {
+            return Map.of();
+        }
+        Map<String, String> result = new LinkedHashMap<>();
+        object(raw, path).forEach((name, expression) -> result.put(name, text(expression, path + "." + name)));
+        return result;
+    }
+
+    /** Rollup fields read back from their written shape; exactly one function key per field. */
+    private static Map<String, RollupField> rollupFields(Object raw, String path) {
+        if (raw == null) {
+            return null;
+        }
+        Map<String, Object> fields = object(raw, path);
+        Map<String, RollupField> result = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> entry : fields.entrySet()) {
+            String fieldPath = path + "." + entry.getKey();
+            Map<String, Object> value = object(entry.getValue(), fieldPath);
+            List<RollupFunction> functions = new ArrayList<>();
+            for (String key : value.keySet()) {
+                if (!List.of("filter", "type", "default").contains(key)) {
+                    functions.add(RollupFunction.byYaml(key).orElseThrow(
+                            () -> malformed(fieldPath + "." + key + " is not a rollup function; one of "
+                                    + RollupFunction.spellings())));
+                }
+            }
+            if (functions.size() != 1) {
+                throw malformed(fieldPath + " must name exactly one rollup function");
+            }
+            RollupFunction function = functions.getFirst();
+            Object argument = value.get(function.yaml());
+            if (function == RollupFunction.FIRST || function == RollupFunction.LAST) {
+                Map<String, Object> pick = object(argument, fieldPath + "." + function.yaml());
+                Object by = pick.get("by");
+                List<String> order = by instanceof String single ? List.of(single)
+                        : stringsOrNull(by, fieldPath + "." + function.yaml() + ".by");
+                if (order == null || order.isEmpty()) {
+                    throw malformed(fieldPath + "." + function.yaml() + ".by is required");
+                }
+                argument = new RollupPick(requiredText(pick, "value", fieldPath + "." + function.yaml()), order);
+            } else if (!(argument instanceof String) && !(function == RollupFunction.COUNT
+                    && Boolean.TRUE.equals(argument))) {
+                throw malformed(fieldPath + "." + function.yaml() + " must be an expression"
+                        + (function == RollupFunction.COUNT ? " or true" : ""));
+            }
+            RollupResultType type = value.get("type") == null ? null
+                    : enumValue(value.get("type"), RollupResultType.values(), RollupResultType::yaml,
+                            fieldPath + ".type");
+            result.put(entry.getKey(), RollupField.of(function, argument,
+                    textOrNull(value.get("filter"), fieldPath + ".filter"), type, value.get("default")));
+        }
+        return result;
     }
 
     private static ViewBlock view(Map<String, Object> value) {
@@ -707,7 +911,12 @@ public final class PipelineRepresentation {
                     enumValue(value.get("ddl"), DdlPolicy.values(), DdlPolicy::yaml, path + ".ddl"),
                     enumValue(value(value, "on_full_load", "onFullLoad"), OnFullLoad.values(), OnFullLoad::yaml,
                             path + ".onFullLoad"),
-                    execution(value.get("execution"), path + "[" + index + "].execution")));
+                    execution(value.get("execution"), path + "[" + index + "].execution"),
+                    stringsOrNull(targetOption(value, "matchFields", "match_fields"), path + ".matchFields"),
+                    stringListsOrNull(targetOption(value, "matchFieldsByTable", "match_fields_by_table"),
+                            path + ".matchFieldsByTable"),
+                    booleanTargetOption(value, "createMatchIndex", "create_match_index",
+                            path + ".createMatchIndex") ? Boolean.TRUE : null));
         }
         return List.copyOf(result);
     }
@@ -856,6 +1065,46 @@ public final class PipelineRepresentation {
         Map<String, String> result = new LinkedHashMap<>();
         for (Map.Entry<String, Object> entry : value.entrySet()) {
             result.put(entry.getKey(), requiredString(entry.getValue(), path + "." + entry.getKey()));
+        }
+        return result;
+    }
+
+    static Object targetOption(Map<String, Object> config, String name, String alias) {
+        if (config.containsKey(name) && config.containsKey(alias)
+                && !Objects.equals(config.get(name), config.get(alias))) {
+            throw new IllegalArgumentException("conflicting target options: " + name + " and " + alias);
+        }
+        Object value = config.getOrDefault(name, config.get(alias));
+        if (value == null && (config.containsKey(name) || config.containsKey(alias))) {
+            throw new IllegalArgumentException("target " + name + " cannot be null");
+        }
+        return value;
+    }
+
+    /** Reads an optional boolean target option, preferring camelCase over snake_case when both appear. */
+    static boolean booleanTargetOption(Map<String, Object> config, String name, String alias, String path) {
+        Object value = config.containsKey(name) ? config.get(name) : config.get(alias);
+        if (value == null) {
+            return false;
+        }
+        if (!(value instanceof Boolean flag)) {
+            throw new IllegalArgumentException(path + " must be a boolean");
+        }
+        return flag;
+    }
+
+    private static Map<String, List<String>> stringListsOrNull(Object raw, String path) {
+        if (raw == null) {
+            return null;
+        }
+        Map<String, Object> value = object(raw, path);
+        Map<String, List<String>> result = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> entry : value.entrySet()) {
+            String tablePath = path + "." + entry.getKey();
+            if (entry.getValue() == null) {
+                throw malformed(tablePath + " cannot be null");
+            }
+            result.put(entry.getKey(), stringsOrNull(entry.getValue(), tablePath));
         }
         return result;
     }

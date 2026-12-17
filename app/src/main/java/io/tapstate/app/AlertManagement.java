@@ -11,23 +11,39 @@ import static io.tapstate.app.AlertHttpModel.*;
 
 /** Scoped management over the admitted store. It never starts an adapter or changes an alarm on a read. */
 final class AlertManagement implements AlertControlDispatcher {
+    private static final String CHANNEL = "channel";
+    private static final String CURSOR = "cursor";
+    private static final String LIMIT = "limit";
+    private static final String NEXT_CURSOR = "nextCursor";
+
     private final java.util.function.Supplier<PipelineAlertRuntime.Services> services;
     private final java.util.function.Function<CredentialAuthentication,AlertStore.Access> access;
     private final java.util.function.Supplier<PipelineAlertRuntime.Health> health;
+    private final java.util.function.Supplier<Map<String, Object>> cacheRtt;
     private final AlarmKey.Scope scope;private final AlertChannelPolicy.Deployment deployment;private final Clock clock;private final AuditGate audit;
     AlertManagement(java.util.function.Supplier<PipelineAlertRuntime.Services> services,java.util.function.Function<CredentialAuthentication,AlertStore.Access> access,
             java.util.function.Supplier<PipelineAlertRuntime.Health> health,AlarmKey.Scope scope,AlertChannelPolicy.Deployment deployment,Clock clock,AuditGate audit){
+        this(services, access, health, scope, deployment, clock, audit, Map::of);
+    }
+
+    AlertManagement(java.util.function.Supplier<PipelineAlertRuntime.Services> services,java.util.function.Function<CredentialAuthentication,AlertStore.Access> access,
+            java.util.function.Supplier<PipelineAlertRuntime.Health> health,AlarmKey.Scope scope,AlertChannelPolicy.Deployment deployment,Clock clock,AuditGate audit,
+            java.util.function.Supplier<Map<String, Object>> cacheRtt){
         this.services=services;this.access=access;this.health=health;this.scope=scope;this.deployment=deployment;this.clock=clock;this.audit=audit;
+        this.cacheRtt=cacheRtt;
     }
     @Override public Map<String,Object> dispatch(String operation,CredentialAuthentication caller,Map<String,Object> input){
+        return dispatch(operation,caller,input,Locale.ENGLISH);
+    }
+    @Override public Map<String,Object> dispatch(String operation,CredentialAuthentication caller,Map<String,Object> input,Locale locale){
         var op=ControlOperations.registry().resolve(operation);
         if(!operation.startsWith("alert.")||!caller.token().scope().permits(op.scope())
                 ||deployment==AlertChannelPolicy.Deployment.ON_PREM&&op.scope()==Scope.WRITE&&!caller.token().scope().permits(Scope.ADMIN))throw stale("permission");
         caller.requireActive().run();var resolved=services.get();var a=access.apply(caller);
-        var result=audit.dispatch(op,new AuditContext(caller.token().subject(),"alerts",optional(input,"etag")),()->invoke(operation,input,resolved,a,caller));
+        var result=audit.dispatch(op,new AuditContext(caller.token().subject(),"alerts",optional(input,"etag")),()->invoke(operation,input,resolved,a,caller,locale));
         caller.requireActive().run();a.locallyActive().run();return result;
     }
-    private Map<String,Object> invoke(String op,Map<String,Object> input,PipelineAlertRuntime.Services resolved,AlertStore.Access access,CredentialAuthentication caller){
+    private Map<String,Object> invoke(String op,Map<String,Object> input,PipelineAlertRuntime.Services resolved,AlertStore.Access access,CredentialAuthentication caller,Locale locale){
         var store=resolved.store();var reads=new AlertStore.ReadAccess(true,Set.of(),access.locallyActive());
         var capabilityTypes=new DeliveryTypes(store,reads);
         var author=new AlertAuthoring(store,scope,deployment,resolved.catalog(),clock,resolved.channels());var commands=new AlertDeliveryCommands(store,scope,deployment,clock,resolved.evaluator().retentionPolicy());
@@ -37,7 +53,7 @@ final class AlertManagement implements AlertControlDispatcher {
                 fields(input);return map("deployment",deployment.name(),"clusterId",scope.clusterId(),"refreshedAt",instant(clock.instant()),
                         "channelPolicies",deployment==AlertChannelPolicy.Deployment.ON_PREM?channelPolicies(resolved.channels()):Map.of(),
                         "channels",deployment==AlertChannelPolicy.Deployment.ON_PREM?resolved.channels().descriptors().stream().map(AlertManagement::channelDescriptor).toList():List.of(),
-                        "types",resolved.catalog().types().stream().map(t->type(t,resolved.providers(),resolved.descriptions())).toList());
+                        "types",resolved.catalog().types().stream().map(t->type(t,resolved.providers(),resolved.descriptions(),locale)).toList());
             }
             case "alert.resources": {
                 fields(input,"kind","cursor","limit");var p=store.resources(text(input,"kind"),optional(input,"cursor"),limit,access);return map("rows",p.rows().stream().map(AlertHttpModel::resource).toList(),"nextCursor",p.nextId());
@@ -62,25 +78,26 @@ final class AlertManagement implements AlertControlDispatcher {
                 var rule=current?h.value().snapshot().rule():e.originalBinding();
                 var observed=current?h.value().snapshot().lastObservedAt():e.diagnostics().latest()==null?null:e.diagnostics().latest().observedAt();
                 var descriptor=resolved.catalog().types().stream().filter(t->t.id().equals(key.typeId())).findFirst();
-                descriptor.ifPresent(t->{var description=resolved.descriptions().describe(t);m.put("condition",description.condition());m.put("recovery",description.recovery());m.put("guidance",description.guidance());});
+                descriptor.ifPresent(t->{var description=resolved.descriptions().describe(t,locale);m.put("condition",description.condition());m.put("recovery",description.recovery());m.put("guidance",description.guidance());});
                 m.put("thresholds",store.originalRule(rule,reads).map(AlertConfiguration.Rule::parameters).orElse(null));
+                if (CacheRtt.TYPE.equals(key.typeId())) m.put("cacheRtt", CacheRttEvidence.read(e));
                 m.put("durationSeconds",Duration.between(e.value().firedAt(),e.value().endedAt()==null?clock.instant():e.value().endedAt()).toSeconds());
                 m.put("basis",map("typeId",key.typeId(),"quality",current?h.value().snapshot().quality().name():"HISTORICAL", "observedAt",instant(observed),"triggerForSeconds",rule.triggerFor().toSeconds(),"recoverForSeconds",rule.resolveFor().toSeconds()));return m;
             }
             case "alert.deliveries": {
                 fields(input,"cursor","limit","channel","result","id","key","episode");var id=optional(input,"id");if(id!=null)return projectDelivery(store.delivery(id,reads).orElseThrow(()->stale("delivery-not-found")),true,resolved,capabilityTypes);
-                var channel=optional(input,"channel");if(channel!=null&&!"cloud-sdk".equals(channel))resolved.channels().require(channel);
-                if(deployment==AlertChannelPolicy.Deployment.CLOUD_MANAGED&&channel!=null&&!channel.equals("cloud-sdk"))throw stale("managed-channel");
+                var channel = deliveryChannel(input, resolved.channels());
                 var outcome=optional(input,"result");if(outcome!=null&&!Set.of("NOT_ATTEMPTED","NOT_ACCEPTED","UNKNOWN","ACCEPTED","WAITING_RETRY","QUEUED","IN_FLIGHT","PAUSED","CANCELLED","EXHAUSTED","EXPIRED").contains(outcome))throw invalid("result");var alarm=input.get("key")==null?null:key(text(input,"key"),scope);long episode=number(input,"episode",0);String filter=JsonWriter.write(java.util.Arrays.asList(channel,outcome,input.get("key"),episode));String token=optional(input,"cursor");String after=token==null?null:text(cursor(token,"deliveries:"+filter),"after");
                 var p=store.deliveries(after,limit,channel,null,reads);var rows=p.rows().stream().filter(r->alarm==null||r.value().frozen().members().stream().anyMatch(m->m.evaluation().key().equals(alarm)&&(episode==0||m.episode()==episode))).map(r->projectDelivery(r,false,resolved,capabilityTypes)).filter(r->outcome==null||outcome.equals(r.get("outcome"))||outcome.equals(r.get("displayState"))).toList();
                 return map("rows",rows,"isolated",p.isolatedRecords(),"nextCursor",p.nextId()==null?null:cursorToken("deliveries:"+filter,map("after",p.nextId())));
             }
             case "alert.health": {
-                fields(input);var h=health.get();return map("deployment",deployment.name(),"degraded",h.degraded(),"closed",h.closed(),"rejected",h.rejected(),"code",h.code(),"parameters",h.parameters(),"queuedInputs",h.queuedInputs(),"coverage",resolved.catalog().types().stream().filter(t->resolved.providers().contains(t.providerId())).map(AlarmTypeCatalog.Type::id).toList(),"queuedBytes",h.queuedBytes(),"evaluationLagMillis",h.evaluationLagMillis(),"lastEvaluatedAt",instant(h.lastEvaluatedAt()),"maintenance",h.maintenance(),"cleanupAvailable",Boolean.TRUE.equals(h.maintenance().get("available")),"refreshedAt",instant(clock.instant()));
+                fields(input);var h=health.get();var result=map("deployment",deployment.name(),"degraded",h.degraded(),"closed",h.closed(),"rejected",h.rejected(),"code",h.code(),"parameters",h.parameters(),"queuedInputs",h.queuedInputs(),"coverage",resolved.catalog().types().stream().filter(t->resolved.providers().contains(t.providerId())).map(AlarmTypeCatalog.Type::id).toList(),"queuedBytes",h.queuedBytes(),"evaluationLagMillis",h.evaluationLagMillis(),"lastEvaluatedAt",instant(h.lastEvaluatedAt()),"maintenance",h.maintenance(),"cleanupAvailable",Boolean.TRUE.equals(h.maintenance().get("available")),"refreshedAt",instant(clock.instant()));
+                var latest = cacheRtt.get();
+                if (!latest.isEmpty()) result.put("cacheRtt", latest);
+                return result;
             }
-            case "alert.configuration.list": {
-                fields(input,"kind","cursor","limit");var kind=value(AlertConfiguration.Kind.class,text(input,"kind"));author.external(kind);var p=store.definitions(kind,optional(input,"cursor"),limit,access);return map("rows",p.rows().stream().filter(d->d.header().active()).map(AlertAuthoring::project).toList(),"nextCursor",p.nextId());
-            }
+            case "alert.configuration.list":return listConfiguration(input, limit, store, access, author);
             case "alert.configuration.save", "alert.configuration.retire":return AlertAuthoring.project(author.save(input,access,op.endsWith("retire")));
             case "alert.rule-preview":return AlertRulePreview.evaluate(input,scope,resolved.catalog(),deployment,caller.token().subject(),clock.instant());
             case "alert.route-preview": {
@@ -102,6 +119,25 @@ final class AlertManagement implements AlertControlDispatcher {
             case "alert.retry": {fields(input,"id","etag");requireOp();var current=store.delivery(text(input,"id"),reads).orElseThrow(()->stale("delivery-not-found"));AlertAuthoring.check(commands.retry(current.value().frozen().identity(),number(input,"etag",0),access));return map("queued",true);}
             default:throw new IllegalStateException("unregistered alert operation");
         }
+    }
+    private String deliveryChannel(Map<String,Object> input, AlertChannelCatalog channels) {
+        var channel = optional(input, CHANNEL);
+        if (channel == null || AlertChannelPolicy.CLOUD_EVENTS.typeId().equals(channel)
+                || AlertChannelPolicy.CLOUD_EMAIL.typeId().equals(channel)) return channel;
+        channels.require(channel);
+        if (deployment == AlertChannelPolicy.Deployment.CLOUD_MANAGED) throw stale("managed-channel");
+        return channel;
+    }
+    private static Map<String,Object> listConfiguration(Map<String,Object> input, int limit, AlertStore store,
+            AlertStore.Access access, AlertAuthoring author) {
+        fields(input, "kind", CURSOR, LIMIT);
+        var kind = value(AlertConfiguration.Kind.class, text(input, "kind"));
+        author.external(kind);
+        var page = store.definitions(kind, optional(input, CURSOR), limit, access);
+        var rows = page.rows().stream().filter(value -> value.header().active())
+                .filter(value -> !(value instanceof AlertConfiguration.Rule rule) || !BuiltinAlarmTypes.retired(rule.typeId()))
+                .map(AlertAuthoring::project).toList();
+        return map("rows", rows, NEXT_CURSOR, page.nextId());
     }
     private static String emailTarget(String value){int at=value.lastIndexOf('@');return at<0?value:value.substring(0,at+1)+value.substring(at+1).toLowerCase(Locale.ROOT);}
     private Map<String,Object> preview(Map<String,Object> input){
@@ -133,7 +169,7 @@ final class AlertManagement implements AlertControlDispatcher {
     private static Map<String,Object> channelPolicies(AlertChannelCatalog catalog){var policies=new LinkedHashMap<String,Object>();for(var descriptor:catalog.descriptors())policies.put(descriptor.capability().typeId(),policy(descriptor.transportFamily()==AlertChannelCatalog.TransportFamily.EMAIL?ChannelRetryPolicy.emailDefaults():ChannelRetryPolicy.webhookDefaults()));return policies;}
     private static Map<String,Object> channelDescriptor(AlertChannelCatalog.Descriptor d){return map("id",d.capability().typeId(),"version",d.capability().version(),"label",d.label(),"transportFamily",d.transportFamily().name(),"transportVersion",d.transportVersion(),"fields",d.fields().stream().map(f->map("key",f.key(),"label",f.label(),"maximumBytes",f.maximumBytes(),"required",f.required(),"defaultValue",f.defaultValue())).toList());}
     private static Map<String,Object> policy(ChannelRetryPolicy p){return map("timeoutSeconds",p.attemptTimeout().toSeconds(),"attempts",p.attemptsPerCycle(),"maximumAgeSeconds",p.maximumAge().toSeconds(),"retryDelaysSeconds",p.retryDelays().stream().map(Duration::toSeconds).toList());}
-    private static Map<String,Object> type(AlarmTypeCatalog.Type t,Set<String> providers,io.tapstate.adapters.alerting.AlarmTypeText descriptions){var d=descriptions.describe(t);
+    private static Map<String,Object> type(AlarmTypeCatalog.Type t,Set<String> providers,io.tapstate.adapters.alerting.AlarmTypeText descriptions,Locale locale){var d=descriptions.describe(t,locale);
         return map("id",t.id(),"version",t.version(),"kind",t.kind().name(),"resourceKinds",t.resourceKinds().stream().sorted().toList(),"severity",t.defaultSeverity().name(),"enabledByDefault",t.enabledByDefault(),"condition",d.condition(),"recovery",d.recovery(),"guidance",d.guidance(),"inputAvailable",providers.contains(t.providerId()),"parameters",t.parameters().stream().map(p->map("name",p.name(),"kind",p.kind().name(),"unit",p.unit(),"minimum",p.minimum(),"maximum",p.maximum(),"defaultValue",p.defaultValue())).toList());
     }
     private String cursorToken(String view,Map<String,Object> payload){payload.put("view",view);payload.put("authorityId",scope.authorityId());payload.put("clusterId",scope.clusterId());return encode(payload);}

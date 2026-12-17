@@ -1,10 +1,14 @@
 package io.tapstate.adapters.mongostore;
 
+import com.mongodb.ConnectionString;
+import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoWriteException;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.IndexOptions;
+import com.mongodb.event.CommandListener;
+import com.mongodb.event.CommandStartedEvent;
 import io.tapstate.core.alerting.AlarmKey;
 import io.tapstate.core.alerting.AlertRule;
 import io.tapstate.core.alerting.AlertConfiguration;
@@ -18,6 +22,7 @@ import java.util.ArrayList;
 import java.util.UUID;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.TimeUnit;
@@ -33,6 +38,173 @@ import static org.assertj.core.api.Assertions.*;
 class MongoAlertStorageSchemaIT {
     @Container static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
             .withCommand("--replSet", "docker-rs", "--setParameter", "enableTestCommands=1");
+
+    @Test void boundedAuthorityReadPreservesFullValidationAndOversizedMarkerFallback() {
+        withConfiguration(false, f -> {
+            var commands = new ArrayList<String>();
+            MongoCommandObservation.COLLECTIONS.set((name, collection) -> commands.add(name + ":" + collection));
+            try {
+                assertThat(f.domain().alertAuthorityVersion(new MongoReadBudget(Duration.ofSeconds(5))))
+                        .isEqualTo(MongoAlertStorageSchema.VERSION);
+                assertThat(commands).containsExactly("find:cluster_keys", "aggregate:cluster_identity", "commitTransaction:");
+                var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(f.database());
+                var config = new Document("_id", "config");
+                schemas.updateOne(config, new Document("$set", new Document("padding", "x".repeat(70_000))));
+                commands.clear();
+                assertThat(f.domain().alertAuthorityVersion(new MongoReadBudget(Duration.ofSeconds(5))))
+                        .isEqualTo(MongoAlertStorageSchema.VERSION);
+                assertThat(commands).contains("find:schema_migrations", "find:configuration_version");
+                schemas.updateOne(config, new Document("$unset", new Document("padding", ""))
+                        .append("$set", new Document("alerting.clusterId", "other")));
+                assertUnreadable(() -> f.domain().alertAuthorityVersion(new MongoReadBudget(Duration.ofSeconds(5))));
+            } finally {
+                MongoCommandObservation.COLLECTIONS.remove();
+            }
+        });
+    }
+
+    @Test void structureListingUsesNoFilterAndConsumesEveryBatchWithinItsBudget() {
+        withConfiguration(false, f -> {
+            var commands = new java.util.concurrent.CopyOnWriteArrayList<org.bson.BsonDocument>();
+            var returnedMetadata = new java.util.concurrent.atomic.AtomicInteger();
+            var failedGetMore = new java.util.concurrent.atomic.AtomicInteger();
+            var listener = new com.mongodb.event.CommandListener() {
+                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                    commands.add(event.getCommand().clone());
+                }
+                @Override public void commandSucceeded(com.mongodb.event.CommandSucceededEvent event) {
+                    var cursor = event.getResponse().getDocument("cursor", null);
+                    if (cursor == null || !cursor.getString("ns").getValue().endsWith(".$cmd.listCollections")) return;
+                    returnedMetadata.addAndGet(cursor.containsKey("firstBatch") ? cursor.getArray("firstBatch").size()
+                            : cursor.getArray("nextBatch").size());
+                }
+                @Override public void commandFailed(com.mongodb.event.CommandFailedEvent event) {
+                    if (event.getCommandName().equals("getMore")) failedGetMore.incrementAndGet();
+                }
+            };
+            String appName = "alert-metadata-" + UUID.randomUUID();
+            try (var client = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(MONGO.getReplicaSetUrl()))
+                    .applicationName(appName).addCommandListener(listener).build())) {
+                client.getDatabase("admin").runCommand(new Document("ping", 1));
+                String keyId = schema(f).get("alerting", Document.class).getString("keyId");
+                var reader = new MongoAlertStorageSchema(client, smallMetadataBatches(client.getDatabase(f.database().getName())),
+                        "cluster-a", keyId, () -> {});
+                var originalSchema = schema(f);var originalCounter = versions(f).find().first();
+                int created = 0;
+                for (int unrelated : List.of(0, 1, 125)) {
+                    while (created < unrelated) f.database().createCollection("unrelated_" + created++);
+                    commands.clear();returnedMetadata.set(0);
+                    assertThat(reader.load(new MongoReadBudget(Duration.ofSeconds(5)))).isEqualTo(MongoAlertStorageSchema.VERSION);
+                    var listings = commands.stream().filter(c -> c.containsKey("listCollections")).toList();
+                    assertThat(listings).hasSize(1).allSatisfy(c -> {
+                        assertThat(c).doesNotContainKey("filter");
+                        assertThat(c.getBoolean("nameOnly", org.bson.BsonBoolean.FALSE).getValue()).isFalse();
+                    });
+                    assertThat(commands.stream().filter(c -> c.containsKey("listIndexes"))).hasSize(MongoAlertStorageSchema.COLLECTIONS.size());
+                    long pages = commands.stream().filter(c -> c.containsKey("getMore")).count();
+                    assertThat(commands).hasSize(6 + MongoAlertStorageSchema.COLLECTIONS.size() + (int) pages);
+                    assertThat(returnedMetadata).hasValue(names(f).size());
+                    if (unrelated == 125) assertThat(pages).isPositive();
+                }
+                f.client().getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand")
+                        .append("mode", "alwaysOn").append("data", new Document("failCommands", List.of("getMore"))
+                                .append("appName", appName).append("blockConnection", true).append("blockTimeMS", 1500)));
+                long began = System.nanoTime();
+                try {
+                    assertThatThrownBy(() -> reader.load(new MongoReadBudget(Duration.ofMillis(700))))
+                            .isInstanceOfSatisfying(TapstateException.class, e -> assertThat(e.code()).isEqualTo(IoError.STORE_UNAVAILABLE));
+                    assertThat(failedGetMore).hasValue(1);
+                    assertThat(Duration.ofNanos(System.nanoTime() - began)).isLessThan(Duration.ofSeconds(3));
+                } finally { clearFailPoint(f); }
+                assertThat(reader.load(new MongoReadBudget(Duration.ofSeconds(5)))).isEqualTo(MongoAlertStorageSchema.VERSION);
+                assertThat(schema(f)).isEqualTo(originalSchema);assertThat(versions(f).find().first()).isEqualTo(originalCounter);
+            }
+        });
+    }
+
+    @Test void aViewCannotReplaceARequiredAlertCollection() {
+        withConfiguration(false, f -> {
+            var marker = schema(f);var counter = versions(f).find().first();
+            String name = SystemCollections.ALERT_EPISODES.collectionName();
+            SystemCollections.ALERT_EPISODES.on(f.database()).drop();
+            f.database().createView(name, SystemCollections.ALERT_RULES.collectionName(), List.of());
+            assertUnreadable(f.domain()::alertSchemaVersion);
+            assertUnreadable(() -> f.domain().prepareAlertStorage("cannot-repair-view"));
+            try (var reopened = MongoConfigurationDomain.open(f.settings(), "cluster-a")) {
+                assertUnreadable(reopened::alertSchemaVersion);
+            }
+            assertThat(f.database().listCollections().filter(new Document("name", name)).first().getString("type")).isEqualTo("view");
+            assertThat(schema(f)).isEqualTo(marker);assertThat(versions(f).find().first()).isEqualTo(counter);
+        });
+    }
+
+    @Test void componentPreparationReusesOnlyTheCurrentInvocationsVerifiedStructures() {
+        withConfiguration(false, f -> {
+            SystemCollections.ALERT_NODE_LIFECYCLES.on(f.database()).drop();
+            var original = schema(f).get("alerting", Document.class);
+            original.put("installedVersion", 4);
+            var query = original.get("queryPreparation", Document.class);
+            query.put("indexContractVersion", 1);
+            query.put("nextIndex", 5);
+            SystemCollections.SCHEMA_MIGRATIONS.on(f.database()).updateOne(new Document("_id", "config"),
+                    new Document("$set", new Document("alerting", original)));
+            var commands = new java.util.ArrayList<String>();
+            var listener = new com.mongodb.event.CommandListener() {
+                @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                    commands.add(event.getCommandName());
+                }
+            };
+            try (var observed = MongoClients.create(com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(MONGO.getReplicaSetUrl()))
+                    .addCommandListener(listener).build())) {
+                observed.getDatabase("admin").runCommand(new Document("ping", 1));
+                var preparation = new MongoAlertStorageSchema(observed, observed.getDatabase(f.database().getName()),
+                        "cluster-a", original.getString("keyId"), () -> {});
+                commands.clear();
+                assertThat(preparation.prepare("same-controlled-preparation", new MongoReadBudget(Duration.ofSeconds(30))))
+                        .isEqualTo(MongoAlertStorageSchema.VERSION);
+                assertThat(commands).hasSize(73);
+                assertThat(commands.stream().filter("listCollections"::equals)).hasSize(3);
+                assertThat(commands.stream().filter("listIndexes"::equals)).hasSize(2 * MongoAlertStorageSchema.COLLECTIONS.size() - 1);
+                var completed = schema(f).get("alerting", Document.class);
+                assertThat(completed.getString("operationId")).isEqualTo(original.getString("operationId"));
+                commands.clear();
+                assertThat(preparation.prepare("completed-operation-remains-original", new MongoReadBudget(Duration.ofSeconds(30))))
+                        .isEqualTo(MongoAlertStorageSchema.VERSION);
+                assertThat(commands).hasSize(6 + MongoAlertStorageSchema.COLLECTIONS.size());
+                assertThat(commands.stream().filter("listCollections"::equals)).hasSize(1);
+                assertThat(commands.stream().filter("listIndexes"::equals)).hasSize(MongoAlertStorageSchema.COLLECTIONS.size());
+                assertThat(schema(f).get("alerting", Document.class)).isEqualTo(completed);
+                SystemCollections.ALERT_NODE_LIFECYCLES.on(f.database()).drop();
+                assertUnreadable(() -> preparation.prepare("cannot-reuse-across-invocations", new MongoReadBudget(Duration.ofSeconds(30))));
+            }
+        });
+    }
+
+    @Test void alertInventoryUsesTheAtlasSupportedNameFilter() {
+        withConfiguration(false, f -> {
+            f.database().createCollection("alert_rules_unrelated");
+            var filters = new CopyOnWriteArrayList<String>();
+            var settings = MongoClientSettings.builder()
+                    .applyConnectionString(new ConnectionString(f.settings().uri()))
+                    .addCommandListener(new CommandListener() {
+                        @Override public void commandStarted(CommandStartedEvent event) {
+                            if ("listCollections".equals(event.getCommandName()))
+                                filters.add(event.getCommand().getDocument("filter", new org.bson.BsonDocument()).toJson());
+                        }
+                    }).build();
+            var key = SystemCollections.CLUSTER_KEYS.on(f.database()).find().first();
+            try (var observer = MongoClients.create(settings)) {
+                var schema = new MongoAlertStorageSchema(observer, observer.getDatabase(f.database().getName()),
+                        "cluster-a", key.getString("keyId"), () -> {});
+                assertThat(schema.load(new MongoReadBudget(Duration.ofSeconds(5))))
+                        .isEqualTo(MongoAlertStorageSchema.VERSION);
+            }
+            // Atlas Free rejects listCollections with a document-valued $in name filter.
+            assertThat(filters).singleElement().satisfies(filter -> assertThat(filter).doesNotContain("$in"));
+        });
+    }
 
     @Test void operationalVersionFourNeedsExplicitNodeAndDomainPreparationWithOriginalFactsPreserved() {
         withConfiguration(false,f->{
@@ -50,6 +222,56 @@ class MongoAlertStorageSchemaIT {
             assertThat(after.get("queryPreparation",Document.class)).isEqualTo(new Document(query).append("indexContractVersion",2).append("nextIndex",6));
             assertThat(versions(f).find().first()).isEqualTo(counter);assertThat(schema(f).get(MongoSourceIdentitySchema.FIELD)).isEqualTo(source);
             assertThat(SystemCollections.ALERT_NODE_LIFECYCLES.on(f.database()).countDocuments()).isZero();assertAllTables(f);
+        });
+    }
+
+    @Test void cloudBootstrapResumesOnlyTheOriginalIncompleteAlertPreparation() {
+        withConfiguration(false, f -> {
+            SystemCollections.ALERT_NODE_LIFECYCLES.on(f.database()).drop();
+            var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(f.database());
+            schemas.updateOne(new Document("_id", "config"), new Document("$set",
+                    new Document("alerting.installedVersion", 4)
+                            .append("alerting.queryPreparation.indexContractVersion", 1)
+                            .append("alerting.queryPreparation.nextIndex", 5)));
+            var retained = schema(f);
+            var key = SystemCollections.CLUSTER_KEYS.on(f.database()).find().first();
+            var setup = SystemCollections.STORAGE_SETUP.on(f.database()).find().first();
+
+            f.domain().resumeInitialAlertStorage("unrelated-setup");
+            assertThat(schema(f)).isEqualTo(retained);
+            assertThat(names(f)).doesNotContain("alert_node_lifecycles");
+
+            for (String field : List.of("alerting.authorityPreparationOperationId", "alerting.queryPreparation.operationId")) {
+                var config = new Document("_id", "config");
+                schemas.updateOne(config, new Document("$set", new Document(field, "separate-maintenance")));
+                var beforeResume = schema(f);
+                f.domain().resumeInitialAlertStorage("setup-a");
+                assertThat(schema(f)).isEqualTo(beforeResume);
+                assertThat(names(f)).doesNotContain("alert_node_lifecycles");
+                schemas.updateOne(config, new Document("$set", new Document(field, "setup-a")));
+            }
+
+            f.client().getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand")
+                    .append("mode", new Document("times", 1))
+                    .append("data", new Document("failCommands", List.of("createIndexes")).append("errorCode", 8)));
+            try {
+                assertThatThrownBy(() -> f.domain().resumeInitialAlertStorage("setup-a"))
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(IoError.STORE_UNAVAILABLE));
+            } finally {
+                clearFailPoint(f);
+            }
+            assertThat(f.domain().alertQueryPreparation().orElseThrow().phase())
+                    .isEqualTo(io.tapstate.spi.store.AlertQueryPreparation.Phase.PREPARING);
+
+            f.domain().resumeInitialAlertStorage("setup-a");
+            assertThat(f.domain().alertSchemaVersion()).isEqualTo(MongoAlertStorageSchema.VERSION);
+            var completed = schema(f);
+            assertThat(completed.get("alerting", Document.class).getString("operationId")).isEqualTo("setup-a");
+            f.domain().resumeInitialAlertStorage("setup-a");
+            assertThat(schema(f)).isEqualTo(completed);
+            assertThat(SystemCollections.CLUSTER_KEYS.on(f.database()).find().first()).isEqualTo(key);
+            assertThat(SystemCollections.STORAGE_SETUP.on(f.database()).find().first()).isEqualTo(setup);
         });
     }
 
@@ -74,12 +296,30 @@ class MongoAlertStorageSchemaIT {
         });
     }
 
+    @Test void schemaVerificationChecksKeyMaterialAndBindingFromOneRead() {
+        withConfiguration(false, fixture -> {
+            var calls = new ArrayList<String>();
+            MongoCommandObservation.COLLECTIONS.set((command, collection) -> calls.add(command + ":" + collection));
+            try { assertThat(fixture.domain().alertSchemaVersion()).isEqualTo(MongoAlertStorageSchema.VERSION); }
+            finally { MongoCommandObservation.COLLECTIONS.remove(); }
+            assertThat(calls).containsOnlyOnce("find:cluster_keys");
+
+            var keys = SystemCollections.CLUSTER_KEYS.on(fixture.database());
+            keys.updateOne(new Document("_id", "cluster"), new Document("$set", new Document("material", "bad-token")));
+            assertThatThrownBy(() -> fixture.domain().alertSchemaVersion())
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            invalid -> assertThat(invalid.code()).isEqualTo(StoreError.SOURCE_CONFIG_KEYRING_INVALID));
+        });
+    }
+
     @Test void firstInstallationPublishesTheWholeFeatureWithoutChangingTheGlobalConfigVersion() {
         withConfiguration(false, fixture -> {
-            assertThat(fixture.domain().schemaVersion()).isEqualTo(2);
+            assertThat(fixture.domain().schemaVersion()).isEqualTo(5);
             assertThat(fixture.domain().alertSchemaVersion()).isEqualTo(MongoAlertStorageSchema.VERSION);
-            assertThat(schema(fixture).getInteger("installedVersion")).isEqualTo(2);
-            assertThat(schema(fixture).get(MongoAlertStorageSchema.FIELD, Document.class).getString("operationId"))
+            var configSchema = schema(fixture);
+            assertThat(configSchema.getInteger("installedVersion")).isEqualTo(5);
+            assertThat(configSchema.getInteger("componentVersion")).isEqualTo(2);
+            assertThat(configSchema.get(MongoAlertStorageSchema.FIELD, Document.class).getString("operationId"))
                     .isEqualTo("setup-a");
             assertAllTables(fixture);
         });
@@ -93,6 +333,8 @@ class MongoAlertStorageSchemaIT {
             Document before = schema(fixture);
             String keyId = SystemCollections.CLUSTER_KEYS.on(fixture.database()).find().first().getString("keyId");
             assertThat(fixture.domain().alertSchemaVersion()).isZero();
+            fixture.domain().resumeInitialAlertStorage("setup-a");
+            assertThat(schema(fixture)).isEqualTo(before);
             assertNoAlertTables(fixture);
             assertThat(fixture.domain().prepareAlertStorage("alert-upgrade-a")).isEqualTo(MongoAlertStorageSchema.VERSION);
             assertThat(schema(fixture).get("installedVersion")).isEqualTo(before.get("installedVersion"));
@@ -106,6 +348,26 @@ class MongoAlertStorageSchemaIT {
                 assertThat(reopened.alertSchemaVersion()).isEqualTo(MongoAlertStorageSchema.VERSION);
             }
             assertAllTables(fixture);
+        });
+    }
+
+    @Test void ordinaryAlertAuthorityRefreshDefersCatalogDriftToInspection() {
+        withConfiguration(false, fixture -> {
+            SystemCollections.ALERT_EPISODES.on(fixture.database()).dropIndex("alert_cleanup");
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThat(fixture.domain().alertAuthorityVersion(new MongoReadBudget(Duration.ofSeconds(5))))
+                        .isEqualTo(MongoAlertStorageSchema.VERSION);
+                var snapshot = diagnostics.snapshot();
+                assertThat(snapshot).containsEntry("complete", true);
+                assertThat((List<?>) snapshot.get("mongo_groups")).noneSatisfy(group ->
+                        assertThat(((java.util.Map<?, ?>) group).get("command")).isIn("listCollections", "listIndexes"));
+            }
+            assertThat(fixture.domain().inspectStructure(new MongoReadBudget(Duration.ofSeconds(5))))
+                    .anySatisfy(issue -> {
+                        assertThat(issue.collection()).isEqualTo(SystemCollections.ALERT_EPISODES.collectionName());
+                        assertThat(issue.index()).isEqualTo("alert_cleanup");
+                        assertThat(issue.problem()).isEqualTo(MongoStructureInspection.Problem.INDEX_MISSING);
+                    });
         });
     }
 
@@ -230,6 +492,7 @@ class MongoAlertStorageSchemaIT {
             try (var reopened = MongoConfigurationDomain.open(f.settings(), "cluster-a")) {
                 assertThat(reopened.alertSchemaVersion()).isEqualTo(1);
             }
+            f.domain().resumeInitialAlertStorage("setup-a");
             assertThat(schema(f)).isEqualTo(before);
             assertThat(versions(f).find().first()).doesNotContainKey(ConfigurationVersion.ALERT_FENCE);
             assertThat(f.domain().prepareAlertStorage("authority-upgrade-a")).isEqualTo(MongoAlertStorageSchema.VERSION);
@@ -594,6 +857,19 @@ class MongoAlertStorageSchemaIT {
         catch (InterruptedException failure) { Thread.currentThread().interrupt(); throw new AssertionError(failure); }
     }
     private static final class AbortProbe extends RuntimeException { }
+
+    private static MongoDatabase smallMetadataBatches(MongoDatabase original) {
+        return (MongoDatabase) java.lang.reflect.Proxy.newProxyInstance(MongoDatabase.class.getClassLoader(),
+                new Class<?>[]{MongoDatabase.class}, (proxy, method, args) -> {
+                    try {
+                        Object value = method.invoke(original, args);
+                        if (value instanceof MongoDatabase database) return smallMetadataBatches(database);
+                        if (method.getName().equals("listCollections")
+                                && value instanceof com.mongodb.client.ListCollectionsIterable<?> listing) return listing.batchSize(4);
+                        return value;
+                    } catch (java.lang.reflect.InvocationTargetException failure) { throw failure.getCause(); }
+                });
+    }
 
     private record Fixture(MongoClient client, MongoDatabase database, MongoConfigurationDomain domain,
             MongoConnectionSettings settings) { }

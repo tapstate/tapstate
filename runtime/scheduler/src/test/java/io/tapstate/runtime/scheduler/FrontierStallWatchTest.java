@@ -24,6 +24,39 @@ class FrontierStallWatchTest {
             new FrontierStallPressure(Duration.ofMinutes(1));
 
     @Test
+    void attemptsEveryNoticeBeforeReportingACallbackFailure() {
+        var attempted = new java.util.ArrayList<String>();
+        var failure = new IllegalStateException("fixture callback failure");
+        var watch = new FrontierStallWatch(ONE_MINUTE, new FrontierStallAlert() {
+            @Override public void crossed(String pipeline, io.tapstate.core.lifecycle.FrontierStall value) {
+                attempted.add(value.chain());
+                throw failure;
+            }
+            @Override public void cleared(String pipeline, io.tapstate.core.lifecycle.FrontierStall value) {}
+        });
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> watch.saw("orders", Map.of("first", 90_000L, "second", 90_000L), Map.of()))
+                .isSameAs(failure);
+        assertThat(attempted).containsExactlyInAnyOrder("first", "second");
+    }
+
+    @Test
+    void aLaterInvariantFailureIsNotHiddenByAnEarlierCallbackException() {
+        var refused = new IllegalStateException("refused");
+        var fatal = new AssertionError("invariant failure");
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var watch = new FrontierStallWatch(ONE_MINUTE, new FrontierStallAlert() {
+            @Override public void crossed(String pipeline, io.tapstate.core.lifecycle.FrontierStall value) {
+                if (calls.incrementAndGet() == 1) throw refused;
+                throw fatal;
+            }
+            @Override public void cleared(String pipeline, io.tapstate.core.lifecycle.FrontierStall value) {}
+        });
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> watch.saw("orders",
+                Map.of("first", 90_000L, "second", 90_000L), Map.of())).isSameAs(fatal);
+        assertThat(fatal.getSuppressed()).containsExactly(refused);
+    }
+
+    @Test
     void reports_a_chain_pinned_past_the_threshold() {
         RecordingAlert alert = new RecordingAlert();
         FrontierStallWatch watch = new FrontierStallWatch(ONE_MINUTE, alert);
@@ -126,9 +159,8 @@ class FrontierStallWatchTest {
 
         watch.saw("orders", Map.of("order_items", 90_000L), Map.of());
 
-        // No distance is reported for a chain that never advanced at all, and that absence is not a zero:
-        // zero means a frontier sitting exactly on its bound, which is a chain that has been advancing.
-        // Defaulting the absence to zero would file the worst case under the milder one.
+        // An absent distance is unmeasured. The alert needs to distinguish it from a measured zero,
+        // which means the frontier has reached its bound.
         assertThat(alert.gaps).containsExactly("order_items=absent");
     }
 

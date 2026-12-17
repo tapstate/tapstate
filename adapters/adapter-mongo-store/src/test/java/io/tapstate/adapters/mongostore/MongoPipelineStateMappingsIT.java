@@ -43,13 +43,28 @@ class MongoPipelineStateMappingsIT {
             assertThat(original).isEqualTo(new PipelineStateMapping("flow", 1, PipelineStateMapping.Phase.ACTIVE, null));
             assertThat(f.domain.artifacts().replace("flow", CanonicalHash.of(pipeline), pipeline)).isEqualTo(ArtifactMutation.REPLACED);
             assertThat(f.domain.pipelineStates().read("flow")).contains(original);
+            assertThat(f.domain.pipelineState("flow", Duration.ofSeconds(5))).contains(original);
             assertThat(f.mapping().countDocuments()).isEqualTo(1);
             assertThat(f.revision()).isEqualTo(2);
             try (var reopened = MongoConfigurationDomain.open(f.settings, "cluster-a")) {
                 assertThat(reopened.pipelineStates().read("flow")).contains(original);
             }
             assertThat(f.domain.pipelineStates().read("unknown")).isEmpty();
+            assertThat(f.domain.pipelineState("unknown", Duration.ofSeconds(5))).isEmpty();
             assertThat(f.mapping().countDocuments()).isEqualTo(1);
+        });
+    }
+
+    @Test
+    void anUnreadableRetirementReceiptCannotWidenTheLogWindow() {
+        withConfiguration(f -> {
+            f.domain.artifacts().create(pipeline("flow"));
+            assertThat(f.domain.pipelineStates().logWindow("unknown")).isEmpty();
+            f.mapping().updateOne(new Document("_id", "flow"),
+                    new Document("$set", new Document("retirement", new Document())));
+            assertThatThrownBy(() -> f.domain.pipelineStates().logWindow("flow"))
+                    .satisfies(MongoPipelineStateMappingsIT::unreadable);
+            assertThat(f.mapping().find().first()).containsEntry("retirement", new Document());
         });
     }
 

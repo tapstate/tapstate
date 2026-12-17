@@ -31,11 +31,13 @@ set -uo pipefail
 sha=""
 required=""
 branch=""
+exact=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --sha) sha="${2:-}"; shift 2 ;;
     --required) required="${2:-}"; shift 2 ;;
+    --exact-sha) exact=1; shift ;;
     --from-ruleset) branch="${2:-}"; shift 2 ;;
     *) echo "unknown argument '$1'" >&2; exit 2 ;;
   esac
@@ -54,7 +56,8 @@ if [ -n "$branch" ]; then
   # Every rule that applies to the branch, of which the interesting one carries the contexts. Read
   # through the rules endpoint rather than the classic protection one: protection here is a ruleset,
   # and the classic endpoint answers 404 for a branch that is in fact protected.
-  if ! ruleset="$(gh api "repos/${repo}/rules/branches/${branch}" \
+  rules_branch="${branch//\//%2F}"
+  if ! ruleset="$(gh api "repos/${repo}/rules/branches/${rules_branch}" \
       --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context] | .[]' 2>&1)"; then
     echo "::error::could not read the branch rules for ${branch}: ${ruleset}" >&2
     exit 1
@@ -189,7 +192,7 @@ while IFS= read -r name; do
   line="$(pick "$observed" "$name")"
   answered_on="$sha"
   answered_runs="$observed"
-  if [ -z "$line" ] && pull_request_only "$name"; then
+  if [ "$exact" = 0 ] && [ -z "$line" ] && pull_request_only "$name"; then
     resolve_fallback
     if [ -n "$fallback_head" ]; then
       line="$(pick "$fallback_runs" "$name")"

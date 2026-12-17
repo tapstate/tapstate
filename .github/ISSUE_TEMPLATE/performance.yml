@@ -1,0 +1,40 @@
+name: Performance optimization
+description: Propose a measurable HTTP API or Pipeline performance improvement.
+labels: [performance]
+body:
+  - type: markdown
+    attributes:
+      value: Use this form for one optimization target. Track separate features and fixes in their own issues. Link public evidence only.
+  - type: dropdown
+    id: optimization-target
+    attributes:
+      label: Optimization target
+      options:
+        - HTTP API
+        - Pipeline
+    validations:
+      required: true
+  - type: textarea
+    id: scenarios
+    attributes:
+      label: Investigation scenarios
+      description: Describe the exact endpoint or pipeline, data and workload, current behavior, and conditions needed to reproduce it.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance-cases
+    attributes:
+      label: Acceptance cases
+      description: List existing case IDs. For a new case, specify the scenario, input, run procedure, correctness checks, expected metrics, and limits.
+    validations:
+      required: true
+  - type: textarea
+    id: delivery
+    attributes:
+      label: Investigation and delivery
+      value: |
+        <!-- tapstate-performance -->
+        - Investigation and original measurement:
+        - Confirmed scope and performance criteria:
+        - Code rounds and accepted evidence:
+        - Final main measurement and baseline publication:

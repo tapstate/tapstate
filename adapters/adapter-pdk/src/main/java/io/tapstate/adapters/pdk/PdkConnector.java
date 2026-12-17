@@ -1,5 +1,6 @@
 package io.tapstate.adapters.pdk;
 
+import io.tapstate.core.catalog.ConnectorForm;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.JsonReader;
 import io.tapdata.entity.codec.TapCodecsRegistry;
@@ -24,6 +25,7 @@ import io.tapdata.pdk.apis.spec.TapNodeSpecification;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * An opened, constructed connector plus its registered functions and a driving context — the shared
@@ -33,12 +35,9 @@ import java.util.Map;
  * per-operation drive (init / read / write / stop) and its own coded failures belong to the ports.
  *
  * <p>The connector is driven with its own class loader installed as the thread context loader, the way
- * a real connector reaches its isolated runtime. That loader is the one every open of the same artifact
- * shares for the life of the process ({@link ConnectorClassLoader#shared}), so {@link #close()} releases
- * this handle and leaves the loader to the others: a connector that loads a JNI library can load it only
- * through the first loader that does, and each test, discovery and pipeline open of it must find that
- * loader again. Constructing a
- * real connector bootstraps the PDK runtime through the host loader, so the host must carry it: the
+ * a real connector reaches its isolated runtime. This handle leases the shared loader while in use.
+ * For connectors with process-wide native state, the loader can stay open after its last handle closes.
+ * Constructing a real connector bootstraps the PDK runtime through the host loader, so the host must carry it: the
  * assembly root does, so a real connector constructs here. A build whose host omits the runtime drives
  * only synthetic connectors that bind to the frozen contract alone.
  */
@@ -56,13 +55,14 @@ final class PdkConnector implements AutoCloseable {
     }
 
     private final String connectorId;
-    private final ConnectorClassLoader loader;
+    private final ConnectorClassLoader.SharedUse loaderUse;
     private final TapConnector connector;
     private final ConnectorFunctions functions;
     private final TapConnectorContext context;
     private final String stateNamespace;
     /** The pipeline this handle was opened for, or null for a drive that names none. */
     private final String pipelineId;
+    private final long logStateGeneration;
     private final TapCodecsRegistry codecs;
     private final PdkValueConversions conversions;
     /** Volatile because the thread that stops an instance is rarely the thread that drove it. */
@@ -71,20 +71,23 @@ final class PdkConnector implements AutoCloseable {
     private final ConnectorTrustMaterial trust;
     private final Runnable driveGuard;
     private final String specification;
+    private PdkRuntimeDiagnostic runtimeDiagnostic;
 
-    private PdkConnector(String connectorId, ConnectorClassLoader loader, TapConnector connector,
+    private PdkConnector(String connectorId, ConnectorClassLoader.SharedUse loaderUse, TapConnector connector,
                          ConnectorFunctions functions, TapConnectorContext context,
-                         TapCodecsRegistry codecs, String stateNamespace, String pipelineId, Runnable closeNotes, Runnable driveGuard, ConnectorTrustMaterial trust,
+                         TapCodecsRegistry codecs, String stateNamespace, String pipelineId, long logStateGeneration,
+                         Runnable closeNotes, Runnable driveGuard, ConnectorTrustMaterial trust,
                          String specification) {
         this.specification=specification;
         this.trust = trust;
         this.connectorId = connectorId;
-        this.loader = loader;
+        this.loaderUse = loaderUse;
         this.connector = connector;
         this.functions = functions;
         this.context = context;
         this.stateNamespace = stateNamespace;
         this.pipelineId = pipelineId;
+        this.logStateGeneration = logStateGeneration;
         this.codecs = codecs;
         this.closeNotes = closeNotes;
         this.driveGuard = driveGuard;
@@ -146,16 +149,24 @@ final class PdkConnector implements AutoCloseable {
     static PdkConnector open(String connectorId, ConnectorRef ref, Map<String, Object> settings,
                              PipelineNode node, KeyedStateStore stateStore, SharedNotes notes,
                              ConnectorNoteScopes noteScopes, PipelineNode.Purpose purpose) {
-        return open(connectorId, ref, settings, node, stateStore, notes, noteScopes, purpose, false);
+        return open(connectorId, ref, settings, node, stateStore, notes, noteScopes, purpose, false, null);
+    }
+
+    /** Opens a Pipeline read with an independent set of node values, even when that set is empty. */
+    static PdkConnector openPipelineSource(String connectorId, ConnectorRef ref, Map<String, Object> settings,
+            Map<String, Object> nodeSettings, PipelineNode node, KeyedStateStore stateStore, SharedNotes notes,
+            ConnectorNoteScopes noteScopes) {
+        return open(connectorId, ref, settings, node, stateStore, notes, noteScopes, PipelineNode.Purpose.CAPTURE,
+                false, java.util.Objects.requireNonNull(nodeSettings, "nodeSettings"));
     }
 
     static PdkConnector openDefaultTest(String connectorId, ConnectorRef ref, Map<String,Object> settings) {
-        return open(connectorId, ref, settings, null, null, null, null, PipelineNode.Purpose.CAPTURE, true);
+        return open(connectorId, ref, settings, null, null, null, null, PipelineNode.Purpose.CAPTURE, true, null);
     }
 
     private static PdkConnector open(String connectorId, ConnectorRef ref, Map<String,Object> settings,
             PipelineNode node, KeyedStateStore stateStore, SharedNotes notes, ConnectorNoteScopes noteScopes,
-            PipelineNode.Purpose purpose, boolean strictDefaultTest) {
+            PipelineNode.Purpose purpose, boolean strictDefaultTest, Map<String, Object> nodeSettings) {
         java.util.Objects.requireNonNull(purpose, "purpose");
         if (notes != null && purpose != PipelineNode.Purpose.CAPTURE) {
             throw new IllegalArgumentException("shared notes require capture purpose");
@@ -178,8 +189,10 @@ final class PdkConnector implements AutoCloseable {
             noteScopes.requireActive();
         };
         Map<String, Object> effectiveSettings = settings;
+        Map<String, Object> pipelineNodeValues = null;
         io.tapdata.entity.utils.cache.KVMap<Object> configuredState = null;
         io.tapdata.entity.utils.cache.KVMap<Object> configuredGlobal = null;
+        long logGeneration = noteScopes == null ? 0 : noteScopes.logStateGeneration();
         if (noteScopes != null) {
             if (stateNamespace == null) {
                 throw new TapstateException(io.tapstate.spi.store.IoError.NOTE_SCOPE_UNAVAILABLE, Map.of(), null);
@@ -190,6 +203,11 @@ final class PdkConnector implements AutoCloseable {
                 }
             });
             var primary = captured.open(stateNamespace);
+            var owner = primary.owner();
+            if (owner.kind() == io.tapstate.spi.store.RequiredNoteOwner.Kind.PIPELINE
+                    && owner.ownerId().equals(pipelineId)) {
+                logGeneration = owner.stateGeneration();
+            }
             var startup = notes != null && captured.batchSharedStartup() ? captured.store().sharedStartup(primary) : null;
             List<RequiredNoteCarry> prepared = startup != null ? startup.carries()
                     : notes == null ? List.of() : captured.store().carries(primary);
@@ -204,20 +222,21 @@ final class PdkConnector implements AutoCloseable {
                     : prepared.stream().map(RequiredNoteCarry::source).toList();
             // Opening a connector must revalidate the fixed scope even after sink preflight.
             var origin = startup != null ? startup.origin() : captured.store().origin(primary);
-            var requestedOrigin = ConnectorNoteOrigin.capture(connectorId, ref.contentHash(), settings);
-            if (!origin.equals(requestedOrigin)) {
+            if (!ConnectorNoteOrigin.matches(origin, connectorId, ref.contentHash(), settings, nodeSettings)) {
                 throw new TapstateException(io.tapstate.spi.store.IoError.NOTE_ORIGIN_MISMATCH, Map.of(), null);
             }
-            effectiveSettings = ConnectorNoteOrigin.settings(requestedOrigin);
+            var retained = ConnectorNoteOrigin.pipelineSettings(origin);
+            effectiveSettings = retained == null ? ConnectorNoteOrigin.settings(origin) : retained.connection();
+            pipelineNodeValues = retained == null ? null : retained.node();
             var global = captured.open(ConnectorStateNamespace.GLOBAL);
             configuredState = new ScopedDurableStateMap(captured.store(), primary, earlier, notes != null, captured::requireActive);
             configuredGlobal = new ScopedDurableStateMap(captured.store(), global, List.of(), false, captured::requireActive);
         }
 
-        ConnectorClassLoader loader;
+        ConnectorClassLoader.SharedUse loaderUse;
         try {
             PdkJsonProvider.prepareRuntime();
-            loader = ConnectorClassLoader.shared(ref.classpath());
+            loaderUse = ref.acquireLoader();
         } catch (RuntimeException | LinkageError e) {
             if (strictDefaultTest) {
                 if (e instanceof RuntimeException runtime) throw runtime;
@@ -228,10 +247,15 @@ final class PdkConnector implements AutoCloseable {
         boolean opened = false;
         ConnectorTrustMaterial material = null;
         try {
+            if (noteScopes == null && nodeSettings != null) {
+                var resolved = pipelineSettings(connectorId, ref.spec(), effectiveSettings, nodeSettings);
+                pipelineNodeValues = resolved.node();
+                effectiveSettings = resolved.connection();
+            }
             material = ConnectorTrustMaterial.open(connectorId, effectiveSettings);
             effectiveSettings = material.settings();
             driveGuard.run();
-            Class<? extends TapConnector> connectorClass = loadConnectorClass(connectorId, loader, ref.className(), strictDefaultTest);
+            Class<? extends TapConnector> connectorClass = loadConnectorClass(connectorId, loaderUse.loader(), ref.className(), strictDefaultTest);
             ClassLoader restore = Thread.currentThread().getContextClassLoader();
             TapConnector connector;
             ConnectorFunctions functions = new ConnectorFunctions();
@@ -269,8 +293,9 @@ final class PdkConnector implements AutoCloseable {
             specification.setDataTypesMap(dataTypesFrom(ref.spec()));
             Map<String, Object> config = ConfigTypeCoercion.coerce(connectorId, ref.spec(), effectiveSettings);
             TapConnectorContext context = new TapConnectorContext(
-                    specification, DataMap.create(config), nodeConfigFrom(ref.spec(), config),
-                    new ConnectorLog(connectorId, pipelineId));
+                    specification, DataMap.create(config), pipelineNodeValues == null
+                            ? nodeConfigFrom(ref.spec(), config) : DataMap.create(pipelineNodeValues),
+                    new ConnectorLog(connectorId, pipelineId, logGeneration));
             // A connector reaches what it keeps for itself through the context's state maps during init,
             // discovery and the drive; the context leaves them null, so give it live ones or the first
             // touch NPEs. The map handed over here is the same reference for as long as this handle
@@ -294,8 +319,9 @@ final class PdkConnector implements AutoCloseable {
             // on the actual drive thread; other operations retain the connector's defaults.
             context.setConnectorCapabilities(ConnectorCapabilities.create());
             PdkConnector result = new PdkConnector(
-                    connectorId, loader, connector, functions, context, codecs, stateNamespace, pipelineId,
+                    connectorId, loaderUse, connector, functions, context, codecs, stateNamespace, pipelineId, logGeneration,
                     () -> notesActive.set(false), driveGuard, material, ref.spec());
+            result.runtimeDiagnostic = PdkRuntimeDiagnostic.bind(connectorId, ref, settings, node, purpose, connector.getClass().getClassLoader());
             try {
                 result.requireActive();
             } catch (RuntimeException | Error failure) {
@@ -307,10 +333,10 @@ final class PdkConnector implements AutoCloseable {
             return result;
         } finally {
             // Release the loader on every failure path — a coded load/class error, an escaping VM error,
-            // anything. A shared loader stays open for the artifact's other opens; this is a no-op on it.
+            // anything. Other handles keep their own leases.
             if (!opened) {
                 notesActive.set(false);
-                closeQuietly(loader);
+                loaderUse.close();
                 if (material != null) material.close();
             }
         }
@@ -467,13 +493,67 @@ final class PdkConnector implements AutoCloseable {
         if (settings == null || settings.isEmpty()) {
             return nodeConfig;
         }
-        Map<String, Map<?, ?>> declared = ConnectorForm.NODE.items(spec);
+        Map<String, Map<?, ?>> declared = spec != null && JsonReader.parse(spec) instanceof Map<?, ?> root
+                ? ConnectorForm.NODE.itemsIn(root) : Map.of();
         settings.forEach((name, value) -> {
             if (declared.containsKey(name)) {
                 nodeConfig.put(name, value);
             }
         });
         return nodeConfig;
+    }
+
+    // These connector beans require Integer for explicit node values stored as JSON numbers.
+    private static final Map<String, Set<String>> INTEGER_PIPELINE_SETTINGS = Map.of(
+            "postgres", Set.of("maxSplit", "batchReadThreadSize", "maximumQueueSize", "keepWalHours",
+                    "walPageCacheCapacity", "walSpillThreshold", "walLookbackSegments"),
+            "oracle", Set.of("maxSplit", "batchReadThreadSize", "fetchSize", "pollingInterval",
+                    "transactionAliveMinutes", "fzsSocketTimeout", "fzsFileAliveMinutes"),
+            "mysql", Set.of("maxSplit", "batchReadThreadSize", "maximumQueueSize"));
+
+    record PipelineSettings(Map<String, Object> connection, Map<String, Object> node) {}
+
+    private static final String SOURCE_PRE_IMAGE = "preImage";
+
+    static PipelineSettings pipelineSettings(String connectorId, String spec, Map<String, Object> settings,
+            Map<String, Object> nodeSettings) {
+        var forms = spec != null && JsonReader.parse(spec) instanceof Map<?, ?> root ? root : Map.of();
+        var declaredNodes = ConnectorForm.NODE.itemsIn(forms);
+        var declaredConnection = ConnectorForm.CONNECTION.itemsIn(forms);
+        var connection = new LinkedHashMap<>(settings);
+        var selected = new LinkedHashMap<String, Object>();
+        for (var entry : declaredNodes.entrySet()) {
+            String name = entry.getKey();
+            if (!declaredConnection.containsKey(name)) connection.remove(name);
+            if (nodeSettings.containsKey(name)) {
+                selected.put(name, nodeSettings.get(name));
+            } else if (SOURCE_PRE_IMAGE.equals(name) && "boolean".equals(entry.getValue().get("type"))
+                    && settings.get(name) instanceof Boolean savedPreImage) {
+                selected.put(name, savedPreImage);
+            }
+        }
+        var effectiveNode = pipelineValueTypes(connectorId, spec, selected);
+        // Some PDK connectors load their node parameters from the connection bean as well.
+        connection.putAll(effectiveNode);
+        return new PipelineSettings(ConfigTypeCoercion.coerce(connectorId, spec, connection), effectiveNode);
+    }
+
+    private static Map<String, Object> pipelineValueTypes(String connectorId, String spec, Map<String, Object> settings) {
+        var coerced = ConfigTypeCoercion.coerce(connectorId, spec, settings);
+        var integerFields = INTEGER_PIPELINE_SETTINGS.get(connectorId);
+        if (integerFields == null) return coerced;
+        var typed = new LinkedHashMap<>(coerced);
+        for (String field : integerFields) {
+            if (typed.get(field) instanceof Number number && !(number instanceof Integer)) {
+                try {
+                    typed.put(field, new java.math.BigDecimal(number.toString()).intValueExact());
+                } catch (NumberFormatException | ArithmeticException invalid) {
+                    throw new TapstateException(ConnectorError.CONFIG_TYPE_MISMATCH,
+                            Map.of("connector", connectorId, "field", field, "expected", "integer", "value", number), null);
+                }
+            }
+        }
+        return typed;
     }
 
     /**
@@ -520,6 +600,47 @@ final class PdkConnector implements AutoCloseable {
         driveGuard.run();
     }
 
+    boolean permanentReadDenial(io.tapdata.pdk.apis.functions.PDKMethod method, Throwable failure) {
+        return runtimeDiagnostic != null && runtimeDiagnostic.permanentReadDenial(method, failure);
+    }
+
+    record CapturedReadFailure(Throwable original, io.tapstate.core.common.FailureFact fact, int suppressedCount) {}
+
+    CapturedReadFailure captureReadFailure(Throwable original, Throwable reported) {
+        int suppressed = original.getSuppressed().length;
+        return new CapturedReadFailure(original, failureFact(reported), suppressed);
+    }
+
+    io.tapstate.core.common.FailureFact finishReadFailure(CapturedReadFailure captured) {
+        var fact = captured.fact();
+        if (captured.original().getSuppressed().length <= captured.suppressedCount()) return fact;
+        var latest = failureFact(fact.cause()).diagnostic();
+        var diagnostic = new java.util.LinkedHashMap<>(fact.diagnostic());
+        if (captured.original() == fact.cause()) {
+            copyRetryStack(diagnostic, latest);
+        } else if (diagnostic.get("cause") instanceof Map<?, ?> first && latest.get("cause") instanceof Map<?, ?> last) {
+            var original = new java.util.LinkedHashMap<>(io.tapstate.core.common.DiagnosticProjection.read(first));
+            copyRetryStack(original, last);
+            diagnostic.put("cause", original);
+        }
+        return new io.tapstate.core.common.FailureFact(fact.cause(), diagnostic, fact.publicFailure());
+    }
+
+    private static void copyRetryStack(Map<String, Object> diagnostic, Map<?, ?> latest) {
+        // A retry hook can add suppressed details after the source facts have been captured.
+        if (latest.get("stackTrace") instanceof String stack) diagnostic.put("stackTrace", stack);
+        if (Boolean.TRUE.equals(latest.get("truncated"))) diagnostic.put("truncated", true);
+    }
+
+    io.tapstate.core.common.FailureFact failureFact(Throwable failure) {
+        return runtimeDiagnostic == null ? io.tapstate.core.common.FailureFact.unavailable(failure)
+                : runtimeDiagnostic.failureFact(failure);
+    }
+
+    Map<String, Object> diagnostic(Throwable failure) {
+        return runtimeDiagnostic == null ? Map.of() : runtimeDiagnostic.capture(failure);
+    }
+
     <T> T underLoader(Action<T> action) throws Throwable {
         requireActive();
         return underLoaderForCleanup(action);
@@ -527,14 +648,14 @@ final class PdkConnector implements AutoCloseable {
 
     private <T> T underLoaderForCleanup(Action<T> action) throws Throwable {
         ClassLoader restore = Thread.currentThread().getContextClassLoader();
-        String previousPipeline = pipelineId == null ? null : ConnectorAttribution.claim(pipelineId);
+        var previous = pipelineId == null ? null : ConnectorAttribution.claim(pipelineId, logStateGeneration);
         try {
             Thread.currentThread().setContextClassLoader(connector.getClass().getClassLoader());
             return action.run();
         } finally {
             Thread.currentThread().setContextClassLoader(restore);
-            if (pipelineId != null) {
-                ConnectorAttribution.restore(previousPipeline);
+            if (previous != null) {
+                previous.close();
             }
         }
     }
@@ -557,7 +678,12 @@ final class PdkConnector implements AutoCloseable {
     /** Recovery cannot treat a plugin stop failure as proof that its original source resources ended. */
     void stopForCleanup() throws Throwable {
         stopped = true;
-        underLoaderForCleanup(() -> { connector.stop(context); return null; });
+        try {
+            underLoaderForCleanup(() -> { connector.stop(context); return null; });
+        } catch (Throwable failure) {
+            loaderUse.keep();
+            throw failure;
+        }
     }
 
     /**
@@ -578,22 +704,15 @@ final class PdkConnector implements AutoCloseable {
 
     @Override
     public void close() {
-        closeNotes.run();
-        closeQuietly(loader);
-        trust.close();
+        try {
+            closeNotes.run();
+            trust.close();
+        } finally {
+            loaderUse.close();
+        }
     }
 
     void closeDefaultTest() {
-        closeNotes.run();
-        try { loader.close(); }
-        finally { trust.close(); }
-    }
-
-    private static void closeQuietly(ConnectorClassLoader loader) {
-        try {
-            loader.close();
-        } catch (RuntimeException ignore) {
-            // best-effort: the loader is being discarded; a close failure must not mask the real error
-        }
+        close();
     }
 }

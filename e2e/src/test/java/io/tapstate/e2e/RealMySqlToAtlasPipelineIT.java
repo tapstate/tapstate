@@ -8,6 +8,7 @@ import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -39,6 +40,44 @@ class RealMySqlToAtlasPipelineIT {
         RealConnectorGate.require("mysql", "mongodb-atlas");
     }
 
+    @Test
+    void atlasRefusesMissingRowsAndConflictsOnEachUniqueIndex() throws Exception {
+        String database = shortDatabaseName("ts_move_");
+        ExplicitTargetKeyIT.verifyConditionalMoves(database, inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database));
+    }
+
+    @Test
+    void orderedMatchFieldsKeepAtlasDocumentIdentityThroughFilterAndKeyChanges() throws Exception {
+        String database = shortDatabaseName("ts_match_");
+        String targetUri = inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database);
+        ExplicitTargetKeyIT.verifyOrders(database, targetUri, true, false);
+    }
+
+    @Test
+    void nestedOrdersRetainAtlasIdentityAcrossBusinessAndRootKeyChanges() throws Exception {
+        String database = shortDatabaseName("ts_nest_");
+        ExplicitTargetKeyIT.verifyNestedOrders(database, inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database));
+    }
+
+    @Test
+    void stoppedNestSwitchesOneAtlasTargetToTheCompoundKeyAfterRepair() throws Exception {
+        String database = shortDatabaseName("ts_switch_");
+        String targetUri = inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database);
+        ExplicitTargetKeyIT.verifySharedNestMatchChange(database, targetUri);
+    }
+
+    @Test
+    void confirmedAtlasNestMoveSurvivesACrashBeforeIntervalRetirement() throws Exception {
+        String database = shortDatabaseName("ts_retire_");
+        String targetUri = inDatabase(System.getenv("TAPSTATE_ATLAS_TEST_URI"), database);
+        DefaultKeyMoveRecoveryIT.verifySharedNestRetirement(database, targetUri);
+    }
+
+    private static String shortDatabaseName(String prefix) {
+        // Managed Atlas tiers cap database names at 38 bytes.
+        return prefix + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+    }
+
     @ParameterizedTest(name = "{0}/REAL_PROCESS")
     @EnumSource(AtlasRuntime.Mode.class)
     void mysqlSnapshotAndChangesReachAtlasAcrossAWholeJvmRestart(AtlasRuntime.Mode mode) throws Exception {
@@ -66,7 +105,7 @@ class RealMySqlToAtlasPipelineIT {
         String storeUri = SharedMongo.replicaSetUrl("ts_plan_mm_" + suffix);
         try (MongoClient atlas = MongoClients.create(targetUri);
              AtlasRuntime runtime = new AtlasRuntime(mode, storeUri)) {
-            try (AutoCloseable targetCleanup = () -> atlas.getDatabase(targetDatabase).drop()) {
+            try (AutoCloseable targetCleanup = () -> ExplicitTargetKeyIT.dropDatabaseOrCollections(atlas, targetDatabase)) {
                 MongoCollection<Document> targetRows = atlas.getDatabase(targetDatabase).getCollection(COLLECTION);
                 String acknowledged;
                 Map<Long, String> beforeShutdown;

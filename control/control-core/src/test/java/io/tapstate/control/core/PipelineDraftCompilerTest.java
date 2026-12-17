@@ -7,8 +7,10 @@ import io.tapstate.core.model.FieldRule;
 import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.FromRef;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.core.model.RenameSpec;
 import io.tapstate.core.model.ServeBlock;
+import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TableRename;
 import io.tapstate.core.model.TransformBody;
@@ -18,6 +20,7 @@ import io.tapstate.core.model.canonical.CanonicalWriter;
 import io.tapstate.spi.store.PipelineDraft;
 import org.junit.jupiter.api.Test;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -27,6 +30,159 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PipelineDraftCompilerTest {
 
     private final PipelineDraftCompiler compiler = new PipelineDraftCompiler();
+
+    @Test
+    void twoRelationsCanReadTheSameTableWithDifferentPreprocessingAndAnUnfinishedDestination() {
+        var template = wizardDraft();
+        var first = template.wizard().related().getFirst();
+        var second = new PipelineDraft.Related("other", first.parentId(), first.sourceId(), first.table(),
+                first.relation(), List.of(new PipelineDraft.Transform("otherMap", "map", Map.of("external_id", "$id"))));
+        var unfinished = new PipelineDraft.Related("unfinished", first.parentId(), null, null,
+                first.relation(), List.of());
+        var draft = withWizard(template, template.wizard().root(), List.of(first, second, unfinished), List.of(), null);
+        var left = compiler.compileWizardRelationModel(draft, first.id());
+        var right = compiler.compileWizardRelationModel(draft, second.id());
+        assertThat(left.outputs()).containsExactly(FromRef.literal(first.id() + "__pre"));
+        assertThat(right.outputs()).containsExactly(FromRef.literal(second.id() + "__pre"));
+        assertThat(left.pipeline().transforms()).hasSize(1);
+        assertThat(right.pipeline().transforms()).hasSize(1);
+        var leftMap = (Step.Inline) left.pipeline().transforms().getFirst();
+        var rightMap = (Step.Inline) right.pipeline().transforms().getFirst();
+        assertThat(leftMap.from()).isEqualTo(rightMap.from());
+        assertThat(leftMap.body()).isNotEqualTo(rightMap.body());
+        assertThat(right.pipeline().serve()).isNull();
+    }
+
+    @Test
+    void wizardTargetUsesThePublishedNestAndGlobalTransformsEvenBeforeChoosingADestinationConnection() {
+        var draft = wizardDraft();
+        var wizard = draft.wizard();
+        var published = compiler.compile(draft);
+        var output = new PipelineDraft.Output("atlas", Map.of("table", "customer_archive"));
+        var edit = withWizard(draft, wizard.root(), wizard.related(), wizard.transforms(), output);
+        var branch = compiler.compileWizardTargetModel(edit);
+        assertThat(branch.pipeline().transforms()).isEqualTo(published.transforms());
+        assertThat(branch.pipeline().sources()).isEqualTo(published.sources());
+        assertThat(branch.outputs()).containsExactly(FromRef.literal(published.transforms().getLast().id()));
+        assertThat(TableRename.apply(wizard.root().table(), branch.rename())).isEqualTo("customer_archive");
+        assertThat(branch.pipeline().serve()).isNull();
+    }
+
+    @Test
+    void selectedBranchesEnforceTerminalCardinalityBeforeExpandingRepeatedEdges() {
+        var source = new PipelineDraft.Node("s", "source", "mysql", "orders", Map.of(), Map.of());
+        var view = new PipelineDraft.Node("v", "view", null, null, Map.of(), Map.of("viewId", "published"));
+        var target = new PipelineDraft.Node("t", "target", "mongo", "archive", Map.of(), Map.of());
+        var edges = List.of(new PipelineDraft.Edge("read", "s", "v"), new PipelineDraft.Edge("write", "v", "t"));
+        var viewport = new PipelineDraft.Viewport(0, 0, 1);
+        var valid = dagDraft(new PipelineDraft.Graph(List.of(source, view, target), edges, viewport));
+        assertThat(compiler.compileGraphModelBranch(valid, "t").outputs()).containsExactly(FromRef.literal("mysql.orders"));
+        assertThat(PipelineDraftCompiler.matchesViewNode(valid, "v", "published")).isTrue();
+        assertThat(PipelineDraftCompiler.matchesViewNode(valid, "s", "published")).isFalse();
+        assertThat(PipelineDraftCompiler.matchesViewNode(valid, "unknown", "published")).isFalse();
+        assertThat(PipelineDraftCompiler.matchesViewNode(valid, "v", "v")).isFalse();
+        for (String type : List.of("view", "target")) {
+            var repeated = new PipelineDraft.Node("v", type, null, null, Map.of(), Map.of());
+            var doubled = new java.util.ArrayList<>(edges);
+            doubled.add(new PipelineDraft.Edge("duplicate", "s", "v"));
+            var invalid = dagDraft(new PipelineDraft.Graph(List.of(source, repeated, target), doubled, viewport));
+            assertThatThrownBy(() -> compiler.compileGraphModelBranch(invalid, "t"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining(type);
+            assertThat(compiler.compileGraphModelBranch(invalid, "s").outputs()).containsExactly(FromRef.literal("mysql.orders"));
+        }
+    }
+
+    @Test
+    void cachedTargetsCannotBeExpandedAgainThroughASiblingInput() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "mysql", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("first", "target", null, null, Map.of(), Map.of()),
+                new PipelineDraft.Node("second", "target", null, null, Map.of(), Map.of()),
+                new PipelineDraft.Node("end", "union", null, null, Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("1", "s", "first"), new PipelineDraft.Edge("2", "first", "end"),
+                        new PipelineDraft.Edge("3", "first", "second"), new PipelineDraft.Edge("4", "first", "second"),
+                        new PipelineDraft.Edge("5", "second", "end")), new PipelineDraft.Viewport(0, 0, 1));
+        assertThatThrownBy(() -> compiler.compileGraphModelBranch(dagDraft(graph), "end"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("more than one target");
+    }
+
+    @Test
+    void wizardModelLimitsApplyToTheChosenPathOnly() {
+        var template = wizardDraft();
+        var wizard = template.wizard();
+        var longChain = java.util.stream.IntStream.range(0, 129).mapToObj(i ->
+                new PipelineDraft.Transform("step" + i, "filter", Map.of("expr", "true"))).toList();
+        var root = new PipelineDraft.Root("orders", "crm", "orders", List.of("id"), longChain);
+        var draft = withWizard(template, root, wizard.related(), List.of(), wizard.output());
+        assertThatThrownBy(() -> compiler.compileWizardRelationModel(draft, "orders")).hasMessageContaining("depth");
+        assertThatThrownBy(() -> compiler.compileWizardTargetModel(draft)).hasMessageContaining("depth");
+        assertThat(compiler.compileWizardRelationModel(draft, "claim").outputs()).isNotEmpty();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"db.orders", "hist.orders"})
+    void rejectsDottedStepsThatCanResolveToRawSourceTables(String stepId) {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "db", "orders", Map.of(), Map.of("sourceAlias", "hist")),
+                new PipelineDraft.Node("filtered", "filter", null, null,
+                        Map.of("expr", "id > 0"), Map.of("stepId", stepId)),
+                new PipelineDraft.Node("combined", "union", null, null,
+                        Map.of("from", List.of(stepId)), Map.of())),
+                List.of(new PipelineDraft.Edge("link", "s", "filtered")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = dagDraft(graph);
+        assertThatThrownBy(() -> compiler.compile(draft)).hasMessageContaining("conflicts").hasMessageContaining(stepId);
+        assertThatThrownBy(() -> compiler.compileGraphModelBranch(draft, "combined"))
+                .hasMessageContaining("conflicts").hasMessageContaining(stepId);
+        assertThat(compiler.compileGraphModelBranch(draft, "s").outputs()).containsExactly(FromRef.literal("hist.orders"));
+    }
+
+    @Test
+    void connectedTableWinsOverUnrelatedPhysicalSourceAlias() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("a", "source", "db", "orders", Map.of(), Map.of("sourceAlias", "hist")),
+                new PipelineDraft.Node("b", "source", "crm", "db", Map.of(), Map.of()),
+                new PipelineDraft.Node("combined", "union", null, null,
+                        Map.of("from", List.of("db")), Map.of())),
+                List.of(new PipelineDraft.Edge("link", "b", "combined")), new PipelineDraft.Viewport(0, 0, 1));
+        var draft = dagDraft(graph);
+        var selected = compiler.compileGraphModelBranch(draft, "combined").pipeline();
+        for (var pipeline : List.of(compiler.compile(draft), selected)) {
+            assertThat(pipeline.transforms().getFirst().from()).isEqualTo(FromClause.list(FromRef.literal("crm.db")));
+        }
+        assertThat(selected.sourceBindings()).containsExactly("crm");
+    }
+
+    @Test
+    void modelBranchKeepsExplicitSourcesOutsideTheCanvasWalk() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("s", "source", "crm", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("h", "source", "archive_db", "archive", Map.of(), Map.of("sourceAlias", "history")),
+                new PipelineDraft.Node("unused", "source", "other", "people", Map.of(), Map.of()),
+                new PipelineDraft.Node("combined", "union", null, null,
+                        Map.of("from", List.of("crm.orders", "history.archive")), Map.of())),
+                List.of(new PipelineDraft.Edge("link", "s", "combined")), new PipelineDraft.Viewport(0, 0, 1));
+        var branch = compiler.compileGraphModelBranch(dagDraft(graph), "combined");
+        assertThat(branch.pipeline().sourceBindings()).containsExactly("crm", "history");
+        assertThat(branch.pipeline().sourceIds()).containsExactly("crm", "archive_db");
+    }
+
+    @Test
+    void modelBranchKeepsTheTargetTableMappingWithoutCompilingAnUnfinishedSibling() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("orders", "source", "mysql", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("archive", "target", null, "orders_archive", Map.of(), Map.of()),
+                new PipelineDraft.Node("unready", "source", "other", null, Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("copy", "orders", "archive"),
+                        new PipelineDraft.Edge("unfinished", "gone", "unready")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        var draft = dagDraft(graph);
+        var selected = compiler.compileGraphModelBranch(draft, "archive");
+        assertThat(selected.outputs()).containsExactly(FromRef.literal("mysql.orders"));
+        assertThat(selected.pipeline().sourceBindings()).containsExactly("mysql");
+        assertThat(TableRename.apply("orders", selected.rename())).isEqualTo("orders_archive");
+        assertThat(selected.pipeline().serve()).isNull();
+        assertThatThrownBy(() -> compiler.compile(draft)).isInstanceOf(IllegalArgumentException.class);
+    }
 
     @Test
     void compilesWizardTreeWithStableAliasesAndRecursiveShapes() {
@@ -58,6 +214,130 @@ class PipelineDraftCompilerTest {
                 List.of(new io.tapstate.core.model.SyncElement(
                         "atlas_customer_orders", "atlas", io.tapstate.core.model.WriteMode.UPSERT,
                         new RenameSpec(Map.of("orders", "customer_orders"), null, null, null), null)), null, null));
+    }
+
+    @Test
+    void compilesAnExplicitWizardSnapshotOnlySelectionWithoutChangingTheDefault() {
+        var template = wizardDraft();
+        assertThat(compiler.compile(template).settings()).isNull();
+
+        var wizard = template.wizard();
+        var snapshot = new PipelineDraft(template.pipelineId(), template.schemaVersion(),
+                template.revision(), template.mode(), template.name(), template.description(), null,
+                new PipelineDraft.Wizard(wizard.root(), wizard.related(), wizard.transforms(), wizard.output(),
+                        wizard.sourceNodeConfigs(), ReadMode.SNAPSHOT_ONLY),
+                template.baseArtifactHash(), template.publishedDraftRevision(), template.publishedArtifactHash(),
+                template.createdAt(), template.updatedAt(), template.updatedBy());
+
+        assertThat(compiler.compile(snapshot).settings().readMode()).isEqualTo(ReadMode.SNAPSHOT_ONLY);
+    }
+
+    @Test
+    void compilesTopLevelSettingsAndPerSourceStartFromAcrossDagAndWizardDrafts() {
+        var template = wizardDraft();
+        var wizard = template.wizard();
+        var erpPolicy = new PipelineDraft.Related(
+                "policy", "orders", "erp", "policies",
+                wizard.related().getFirst().relation(), wizard.related().getFirst().preTransforms());
+        var wizardSettings = new PipelineDraft.Settings(
+                ReadMode.CDC_ONLY,
+                "2026-12-14T08:00:00Z",
+                Map.of("crm", "latest", "erp", "2026-12-14T10:00:00+08:00"));
+        var wizardConfigured = new PipelineDraft(template.pipelineId(), template.schemaVersion(),
+                template.revision(), template.mode(), template.name(), template.description(), null,
+                new PipelineDraft.Wizard(wizard.root(), List.of(erpPolicy), wizard.transforms(), wizard.output()),
+                template.baseArtifactHash(), template.publishedDraftRevision(), template.publishedArtifactHash(),
+                template.createdAt(), template.updatedAt(), template.updatedBy(), wizardSettings);
+
+        PipelineResource compiledWizard = compiler.compile(wizardConfigured);
+        assertThat(compiledWizard.settings().readMode()).isEqualTo(ReadMode.CDC_ONLY);
+        assertThat(compiledWizard.settings().startFrom()).isEqualTo("2026-12-14T08:00:00Z");
+        assertThat(compiledWizard.sources()).extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple("crm", "latest"),
+                        org.assertj.core.groups.Tuple.tuple("erp", "2026-12-14T10:00:00+08:00"));
+
+        var dagGraph = new PipelineDraft.Graph(
+                List.of(
+                        new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of("sourceAlias", "crm_live")),
+                        new PipelineDraft.Node("n2", "source", "crm", "policies", Map.of(), Map.of("sourceAlias", "crm_hist")),
+                        new PipelineDraft.Node("t1", "target", "atlas", null, Map.of(), Map.of())),
+                List.of(
+                        new PipelineDraft.Edge("e1", "n1", "t1"),
+                        new PipelineDraft.Edge("e2", "n2", "t1")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        var dagSettings = new PipelineDraft.Settings(
+                ReadMode.CDC_ONLY,
+                "2026-12-14T08:00:00Z",
+                Map.of("crm_live", "latest", "crm_hist", "2026-12-14T10:00:00+08:00"));
+        var dagDraft = new PipelineDraft("dag-sync", 1, 1, PipelineDraft.Mode.DAG, "dag-sync", "", dagGraph, null,
+                null, null, null,
+                java.time.Instant.parse("2026-09-21T00:00:00Z"),
+                java.time.Instant.parse("2026-09-21T00:00:00Z"), "test", dagSettings);
+
+        PipelineResource compiledDag = compiler.compile(dagDraft);
+        assertThat(compiledDag.settings().readMode()).isEqualTo(ReadMode.CDC_ONLY);
+        assertThat(compiledDag.settings().startFrom()).isEqualTo("2026-12-14T08:00:00Z");
+        assertThat(compiledDag.sources()).extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple("crm_live", "latest"),
+                        org.assertj.core.groups.Tuple.tuple("crm_hist", "2026-12-14T10:00:00+08:00"));
+
+        var snapshotDag = new PipelineDraft("dag-snap", 1, 1, PipelineDraft.Mode.DAG, "dag-snap", "", dagGraph, null,
+                null, null, null,
+                java.time.Instant.parse("2026-09-21T00:00:00Z"),
+                java.time.Instant.parse("2026-09-21T00:00:00Z"), "test",
+                new PipelineDraft.Settings(ReadMode.SNAPSHOT_ONLY, "earliest", Map.of("crm_live", "latest")));
+        PipelineResource compiledSnapshot = compiler.compile(snapshotDag);
+        assertThat(compiledSnapshot.settings().readMode()).isEqualTo(ReadMode.SNAPSHOT_ONLY);
+        assertThat(compiledSnapshot.settings().startFrom()).isNull();
+        assertThat(compiledSnapshot.sources()).allSatisfy(ref -> assertThat(ref.startFrom()).isNull());
+    }
+
+    @Test
+    void compilesIndependentOverridesForWizardTablesOfTheSameSource() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Wizard wizard = template.wizard();
+        PipelineDraft configured = new PipelineDraft(template.pipelineId(), template.schemaVersion(),
+                template.revision(), template.mode(), template.name(), template.description(), null,
+                new PipelineDraft.Wizard(wizard.root(), wizard.related(), wizard.transforms(), wizard.output(),
+                        Map.of("orders", Map.of("preImage", true), "policy", Map.of("preImage", false))),
+                template.baseArtifactHash(), template.publishedDraftRevision(), template.publishedArtifactHash(),
+                template.createdAt(), template.updatedAt(), template.updatedBy());
+
+        PipelineResource compiled = compiler.compile(configured);
+
+        assertThat(compiled.sourceIds()).containsExactly("crm", "crm", "crm");
+        assertThat(compiled.sourceBindings()).doesNotHaveDuplicates();
+        var root = compiled.sources().get(0);
+        var policy = compiled.sources().get(1);
+        assertThat(root.nodeConfig()).containsExactlyEntriesOf(Map.of("preImage", true));
+        assertThat(policy.nodeConfig()).containsExactlyEntriesOf(Map.of("preImage", false));
+        assertThat(compiled.sources().get(2).nodeConfig()).isEmpty();
+        var nest = compiled.transforms().stream().filter(step -> step.id().endsWith("__nest")).findFirst().orElseThrow();
+        assertThat(((FromClause.Aliases) nest.from()).aliases())
+                .containsEntry("orders", FromRef.literal(root.binding() + ".orders"));
+        var policyStep = compiled.transforms().stream().filter(step -> step.id().equals("policy__pre")).findFirst().orElseThrow();
+        assertThat(policyStep.from()).isEqualTo(FromClause.list(FromRef.literal(policy.binding() + ".policies")));
+    }
+
+    @Test
+    void reportsAnUnselectedRelatedSourceAtValidationAndPublication() {
+        var template = wizardDraft();
+        var wizard = template.wizard();
+        var relation = wizard.related().getFirst();
+        var missingSource = new PipelineDraft.Related(relation.id(), relation.parentId(), null,
+                relation.table(), relation.relation(), relation.preTransforms());
+        var incomplete = new PipelineDraft(template.pipelineId(), template.schemaVersion(),
+                template.revision(), template.mode(), template.name(), template.description(), null,
+                new PipelineDraft.Wizard(wizard.root(), List.of(missingSource), wizard.transforms(), wizard.output()),
+                template.baseArtifactHash(), template.publishedDraftRevision(), template.publishedArtifactHash(),
+                template.createdAt(), template.updatedAt(), template.updatedBy());
+
+        assertThatThrownBy(() -> compiler.compileCandidate(incomplete))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("wizard field must be non-blank: related source");
+        assertThatThrownBy(() -> compiler.compile(incomplete))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage("wizard field must be non-blank: related source");
     }
 
     @Test
@@ -105,6 +385,111 @@ class PipelineDraftCompilerTest {
         assertThat(((FromClause.Aliases) nest.from()).aliases())
                 .containsEntry("profile", FromRef.literal("profile__pre"));
         assertThat(new CanonicalWriter().write(new DslParser().parse(canonical))).isEqualTo(canonical);
+    }
+
+    @Test
+    void compilesARollupOnlyRelationIntoAPathlessRollupEmbed() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Wizard wizard = template.wizard();
+        Map<String, Object> rollup = new java.util.LinkedHashMap<>();
+        rollup.put("item_count", Map.of("count", true));
+        rollup.put("total", Map.of("sum", "$amount", "default", 0));
+        PipelineDraft.Related items = new PipelineDraft.Related("items", "orders", "crm", "items",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                        PipelineDraft.Shape.ROLLUP, null, List.of(), List.of("id"), rollup), List.of());
+        PipelineDraft draft = withWizard(template, wizard.root(), List.of(items), List.of(), wizard.output());
+
+        PipelineResource compiled = compiler.compile(draft);
+        Embed embed = nestRoot(compiled).embed().getFirst();
+        String canonical = new CanonicalWriter().write(compiled);
+
+        assertThat(embed.as()).isEqualTo(EmbedAs.ROLLUP);
+        assertThat(embed.path()).isNull();
+        assertThat(embed.arrayKey()).containsExactly("id");
+        assertThat(embed.rollup()).containsOnlyKeys("item_count", "total");
+        assertThat(embed.rollup().get("item_count").count()).isEqualTo(true);
+        assertThat(embed.rollup().get("total").sum()).isEqualTo("$amount");
+        assertThat(new CanonicalWriter().write(new DslParser().parse(canonical))).isEqualTo(canonical);
+    }
+
+    @Test
+    void compilesRollupFieldsBesideAnArrayRelation() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Wizard wizard = template.wizard();
+        PipelineDraft.Related items = new PipelineDraft.Related("items", "orders", "crm", "items",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                        PipelineDraft.Shape.ARRAY, "items", List.of(), List.of("id"),
+                        Map.of("latest", Map.of("last", Map.of("value", "$sku", "by", "$created_at")))),
+                List.of());
+        PipelineDraft draft = withWizard(template, wizard.root(), List.of(items), List.of(), wizard.output());
+
+        Embed embed = nestRoot(compiler.compile(draft)).embed().getFirst();
+
+        assertThat(embed.as()).isEqualTo(EmbedAs.ARRAY);
+        assertThat(embed.path()).isEqualTo("items");
+        assertThat(embed.rollup()).containsOnlyKeys("latest");
+        assertThat(embed.rollup().get("latest").last().value()).isEqualTo("$sku");
+    }
+
+    @Test
+    void tracksKeyChangesOnRelationsThatKeepRowsUnlessTurnedOff() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Wizard wizard = template.wizard();
+        List<PipelineDraft.FieldPair> on = List.of(new PipelineDraft.FieldPair("order_id", "id"));
+        Map<String, Object> rollup = Map.of("n", Map.of("count", true));
+        List<PipelineDraft.Related> related = List.of(
+                new PipelineDraft.Related("rolled", "orders", "crm", "items",
+                        new PipelineDraft.Relation(on, PipelineDraft.Shape.ROLLUP, null, List.of(), List.of("id"),
+                                rollup), List.of()),
+                new PipelineDraft.Related("listed", "orders", "crm", "lines",
+                        new PipelineDraft.Relation(on, PipelineDraft.Shape.ARRAY, "lines", List.of(), List.of("id"),
+                                null, false), List.of()),
+                new PipelineDraft.Related("profile", "orders", "crm", "profiles",
+                        new PipelineDraft.Relation(on, PipelineDraft.Shape.OBJECT, "profile", List.of(), List.of()),
+                        List.of()));
+        PipelineDraft draft = withWizard(template, wizard.root(), related, List.of(), wizard.output());
+
+        List<Embed> embeds = nestRoot(compiler.compile(draft)).embed();
+
+        assertThat(embeds).extracting(Embed::from).containsExactly("rolled", "listed", "profile");
+        assertThat(embeds.get(0).trackKeyChanges()).isTrue();
+        assertThat(embeds.get(1).trackKeyChanges()).isFalse();
+        assertThat(embeds.get(2).trackKeyChanges()).isNull();
+    }
+
+    @Test
+    void rejectsARollupOnlyRelationWithoutFields() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Wizard wizard = template.wizard();
+        PipelineDraft.Related items = new PipelineDraft.Related("items", "orders", "crm", "items",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                        PipelineDraft.Shape.ROLLUP, null, List.of(), List.of("id"), null), List.of());
+        PipelineDraft draft = withWizard(template, wizard.root(), List.of(items), List.of(), wizard.output());
+
+        assertThatThrownBy(() -> compiler.compile(draft)).hasMessageContaining("rollup");
+    }
+
+    @Test
+    void rejectsAMalformedRollupFieldWhenCompiling() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Wizard wizard = template.wizard();
+        PipelineDraft.Related items = new PipelineDraft.Related("items", "orders", "crm", "items",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                        PipelineDraft.Shape.ROLLUP, null, List.of(), List.of("id"),
+                        Map.of("bad", Map.of("median", "amount"))), List.of());
+        PipelineDraft draft = withWizard(template, wizard.root(), List.of(items), List.of(), wizard.output());
+
+        assertThatThrownBy(() -> compiler.compile(draft)).isInstanceOf(RuntimeException.class);
+    }
+
+    private static io.tapstate.core.model.NestRoot nestRoot(PipelineResource compiled) {
+        Step.Inline nest = compiled.transforms().stream()
+                .filter(Step.Inline.class::isInstance)
+                .map(Step.Inline.class::cast)
+                .filter(step -> step.body() instanceof TransformBody.Nest)
+                .findFirst()
+                .orElseThrow();
+        return ((TransformBody.Nest) nest.body()).root();
     }
 
     @Test
@@ -214,6 +599,121 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void compilesWizardSoftDeleteWithAndWithoutFieldRules() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Root input = template.wizard().root();
+        var root = new PipelineDraft.Root(input.id(), input.sourceId(), input.table(), input.key(), List.of(
+                new PipelineDraft.Transform("normalise", "map", Map.of("name", "$customer_name"), "root_deleted")));
+        PipelineDraft draft = withWizard(template, root, List.of(), List.of(
+                new PipelineDraft.Transform("empty-map", "map", Map.of()),
+                new PipelineDraft.Transform("mark-deleted", "map", Map.of(), "is_deleted")),
+                template.wizard().output());
+
+        PipelineResource compiled = compiler.compile(draft);
+        assertThat(compiled.transforms()).extracting(Step::id).containsExactly("orders__pre", "mark-deleted");
+        assertThat(((Step.Inline) compiled.transforms().getFirst()).body())
+                .isEqualTo(new TransformBody.MapProjection(Map.of("name", FieldRule.rename("customer_name")),
+                        "root_deleted"));
+        assertThat(((Step.Inline) compiled.transforms().getLast()).body())
+                .isEqualTo(new TransformBody.MapProjection(Map.of(), "is_deleted"));
+        String canonical = new CanonicalWriter().write(compiled);
+        assertThat(canonical).contains("soft_delete: is_deleted", "soft_delete: root_deleted");
+        assertThat(new CanonicalWriter().write(compiler.compileCandidate(draft))).isEqualTo(canonical);
+    }
+
+    @Test
+    void compilesWizardAggregateAndUsesTheAggregateStepOutputNameForTargetRename() {
+        PipelineDraft template = wizardDraft();
+        Map<String, Object> aggregateFields = new LinkedHashMap<>();
+        aggregateFields.put("key", List.of("id"));
+        aggregateFields.put("where", "=after.status != 'cancelled'");
+        aggregateFields.put("groupBy", Map.of("region", "$region"));
+        aggregateFields.put("fields", Map.of(
+                "order_count", Map.of("count", true),
+                "revenue", Map.of("sum", "$amount", "default", 0)));
+        PipelineDraft.Output output = new PipelineDraft.Output("source", Map.of(
+                "sourceId", "warehouse",
+                "table", "sales_by_region",
+                "writeMode", "upsert",
+                "onFullLoad", "clear"));
+        PipelineDraft draft = withWizard(template, template.wizard().root(), List.of(),
+                List.of(new PipelineDraft.Transform("sales_by_region_agg", "aggregate", aggregateFields)),
+                output);
+
+        PipelineResource compiled = compiler.compile(draft);
+        Step.Inline step = (Step.Inline) compiled.transforms().getFirst();
+        ServeBlock.Inline serve = (ServeBlock.Inline) compiled.serve();
+
+        assertThat(step.id()).isEqualTo("sales_by_region_agg");
+        assertThat(step.body()).isInstanceOf(TransformBody.Aggregate.class);
+        TransformBody.Aggregate body = (TransformBody.Aggregate) step.body();
+        assertThat(body.key()).containsExactly("id");
+        assertThat(body.where()).isEqualTo("=after.status != 'cancelled'");
+        assertThat(body.groupBy()).containsEntry("region", "$region");
+        assertThat(body.fields()).containsKeys("order_count", "revenue");
+        assertThat(serve.from()).isEqualTo(FromClause.list(FromRef.literal("sales_by_region_agg")));
+        assertThat(serve.sync().getFirst().onFullLoad()).isEqualTo(io.tapstate.core.model.OnFullLoad.CLEAR);
+        assertThat(TableRename.apply("sales_by_region_agg", serve.sync().getFirst().rename()))
+                .isEqualTo("sales_by_region");
+        io.tapstate.core.dsl.AggregateStepRules.validate(List.of(compiled));
+        String canonical = new CanonicalWriter().write(compiled);
+        assertThat(new CanonicalWriter().write(new DslParser().parse(canonical))).isEqualTo(canonical);
+    }
+
+    @Test
+    void wizardAggregateWithoutClearFullLoadIsRefusedByAggregateRules() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft draft = withWizard(template, template.wizard().root(), List.of(),
+                List.of(new PipelineDraft.Transform("totals", "aggregate", Map.of(
+                        "fields", Map.of("order_count", Map.of("count", true))))),
+                template.wizard().output());
+
+        PipelineResource compiled = compiler.compile(draft);
+
+        assertThatThrownBy(() -> io.tapstate.core.dsl.AggregateStepRules.validate(List.of(compiled)))
+                .isInstanceOf(io.tapstate.core.common.TapstateException.class)
+                .hasMessageContaining("TS0500012");
+    }
+
+    @Test
+    void wizardRootAggregatePreTransformWithRelationsRenamesTheAssembledRootPreStepName() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Root originalRoot = template.wizard().root();
+        PipelineDraft.Transform rootAggregate = new PipelineDraft.Transform("agg_root", "aggregate", Map.of(
+                "key", List.of("id"),
+                "groupBy", Map.of("region", "$region"),
+                "fields", Map.of("order_count", Map.of("count", true))));
+        PipelineDraft.Root aggregatedRoot = new PipelineDraft.Root(
+                originalRoot.id(), originalRoot.sourceId(), originalRoot.table(),
+                List.of("region"), List.of(rootAggregate));
+        PipelineDraft.Related regionLookup = related(
+                "regions", originalRoot.id(), PipelineDraft.Shape.OBJECT, "region_info",
+                List.of("code"), List.of(new PipelineDraft.FieldPair("code", "region")));
+        PipelineDraft.Output output = new PipelineDraft.Output("source", Map.of(
+                "sourceId", "warehouse",
+                "table", "regional_sales_enriched",
+                "writeMode", "upsert",
+                "onFullLoad", "clear"));
+
+        PipelineResource compiled = compiler.compile(withWizard(
+                template, aggregatedRoot, List.of(regionLookup), List.of(), output));
+        ServeBlock.Inline serve = (ServeBlock.Inline) compiled.serve();
+        String rootPreStepId = originalRoot.id() + "__pre";
+
+        assertThat(TableRename.apply(rootPreStepId, serve.sync().getFirst().rename()))
+                .isEqualTo("regional_sales_enriched");
+        io.tapstate.core.dsl.AggregateStepRules.validate(List.of(compiled));
+    }
+
+    @Test
+    void rejectsWizardSoftDeleteWhenTheMarkerIsAlsoDeclaredUnderFields() {
+        PipelineDraft template = wizardDraft();
+        assertCompileFails(withWizard(template, template.wizard().root(), List.of(),
+                List.of(new PipelineDraft.Transform("map", "map", Map.of("is_deleted", "$status"), "is_deleted")),
+                template.wizard().output()), "soft_delete names a column also declared under fields");
+    }
+
+    @Test
     void compilesOnPremWizardOutputToTheExistingGenericServeSyncShape() {
         PipelineDraft template = wizardDraft();
         PipelineDraft.Wizard wizard = template.wizard();
@@ -298,6 +798,29 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void scopesGraphSelectorsToSeparatelyConfiguredSameSourceNodes() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("input-orders", "source", "crm", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("input-items", "source", "crm", "/items_.*/", Map.of(), Map.of()),
+                new PipelineDraft.Node("combined", "union", null, null,
+                        Map.of("from", List.of("orders", "/items_.*/")), Map.of())),
+                List.of(new PipelineDraft.Edge("root-edge", "input-orders", "combined"),
+                        new PipelineDraft.Edge("items-edge", "input-items", "combined")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("input-orders", Map.of("preImage", true), "input-items", Map.of("preImage", false)));
+
+        var pipeline = compiler.compile(dagDraft(graph));
+        var orders = pipeline.sources().get(0);
+        var items = pipeline.sources().get(1);
+        assertThat(orders.binding()).isNotEqualTo(items.binding());
+        assertThat(orders.nodeConfig()).containsEntry("preImage", true);
+        assertThat(items.nodeConfig()).containsEntry("preImage", false);
+        assertThat(((FromClause.Flow) pipeline.transforms().getFirst().from()).refs())
+                .containsExactly(FromRef.literal(orders.binding() + ".orders"),
+                        FromRef.regex(java.util.regex.Pattern.quote(items.binding()) + "\\.items_.*"));
+    }
+
+    @Test
     void compilesCanvasGraphIntoViewAndTargetPublication() {
         PipelineDraft.Graph graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("source-orders", "source", "crm", "orders", Map.of(), Map.of()),
@@ -310,7 +833,7 @@ class PipelineDraftCompilerTest {
                         new PipelineDraft.Edge("source-to-filter", "source-orders", "active-orders"),
                         new PipelineDraft.Edge("filter-to-view", "active-orders", "orders-view"),
                         new PipelineDraft.Edge("filter-to-target", "active-orders", "warehouse-orders")),
-                new PipelineDraft.Viewport(0, 0, 1));
+                new PipelineDraft.Viewport(0, 0, 1), Map.of("source-orders", Map.of("preImage", false)));
         PipelineDraft draft = new PipelineDraft("orders", 1, 1, PipelineDraft.Mode.DAG,
                 "Orders", "", graph, null, null, null, null,
                 java.time.Instant.parse("2026-09-21T00:00:00Z"),
@@ -319,6 +842,7 @@ class PipelineDraftCompilerTest {
         PipelineResource compiled = compiler.compile(draft);
 
         assertThat(compiled.sources()).extracting(source -> source.id()).containsExactly("crm");
+        assertThat(compiled.sources().getFirst().nodeConfig()).containsExactlyEntriesOf(Map.of("preImage", false));
         assertThat(compiled.transforms()).extracting(Step::id).containsExactly("active-orders");
         assertThat(compiled.view()).isEqualTo(new ViewBlock.Inline(
                 "orders_view", io.tapstate.core.model.FromRef.literal("active-orders"), null, null));
@@ -607,12 +1131,33 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
-    void targetRenameAfterANestUsesTheConfiguredRootTable() {
+    void targetRenameAfterAnAggregateUsesTheStepOutputName() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "mysql", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("aggregate-node", "aggregate", null, null,
+                        Map.of("key", List.of("id"), "groupBy", Map.of("region", "$region"),
+                                "fields", Map.of("order_count", Map.of("count", true))),
+                        Map.of("editorKind", "transform", "stepId", "orders_by_region")),
+                new PipelineDraft.Node("target", "target", "mongo", "orders_summary", Map.of(), Map.of())),
+                List.of(new PipelineDraft.Edge("source-aggregate", "source", "aggregate-node"),
+                        new PipelineDraft.Edge("aggregate-target", "aggregate-node", "target")),
+                new PipelineDraft.Viewport(0, 0, 1));
+
+        var serve = (ServeBlock.Inline) compiler.compile(dagDraft(graph)).serve();
+
+        assertThat(serve.from()).isEqualTo(FromClause.list(FromRef.literal("orders_by_region")));
+        assertThat(TableRename.apply("orders_by_region", serve.sync().getFirst().rename()))
+                .isEqualTo("orders_summary");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void targetRenameAfterANestUsesTheConfiguredRootTable(boolean reopened) {
         PipelineDraft.Graph graph = new PipelineDraft.Graph(List.of(
-                new PipelineDraft.Node("orders", "source", "mysql", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("orders", "source", "mysql", "orders", Map.of(), Map.of("sourceAlias", "input_orders")),
                 new PipelineDraft.Node("items", "source", "mysql", "order_items", Map.of(), Map.of()),
                 new PipelineDraft.Node("nest", "nest", null, null, Map.of(
-                        "from", Map.of("orders", "mysql.orders", "items", "mysql.order_items"),
+                        "from", Map.of("orders", reopened ? "input_orders.orders" : "mysql.orders", "items", "mysql.order_items"),
                         "root", Map.of("from", "orders", "key", List.of("id"), "embed", List.of())),
                         Map.of("stepId", "assembled")),
                 new PipelineDraft.Node("target", "target", "mongo", "orders_archive", Map.of(), Map.of())),
@@ -627,13 +1172,14 @@ class PipelineDraftCompilerTest {
                 .isEqualTo(new RenameSpec(Map.of("orders", "orders_archive"), null, null, null));
     }
 
-    @Test
-    void targetRenameAfterAJoinUsesTheSqlFactTable() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void targetRenameAfterAJoinUsesTheSqlFactTable(boolean reopened) {
         PipelineDraft.Graph graph = new PipelineDraft.Graph(List.of(
-                new PipelineDraft.Node("orders", "source", "mysql", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("orders", "source", "mysql", "orders", Map.of(), Map.of("sourceAlias", "input_orders")),
                 new PipelineDraft.Node("customers", "source", "mysql", "customers", Map.of(), Map.of()),
                 new PipelineDraft.Node("join", "join", null, null, Map.of(
-                        "from", Map.of("o", "mysql.orders", "c", "mysql.customers"),
+                        "from", Map.of("o", reopened ? "input_orders.orders" : "mysql.orders", "c", "mysql.customers"),
                         "engine", "builtin",
                         "sql", "SELECT o.id FROM o LEFT JOIN c ON o.customer_id = c.id"),
                         Map.of("stepId", "joined-orders")),
@@ -650,6 +1196,22 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void acceptsAnExplicitBindingEqualToThePhysicalSourceIdAfterAReplacement() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("source", "source", "input_orders", "orders", Map.of(),
+                        Map.of("sourceAlias", "input_orders")),
+                new PipelineDraft.Node("view", "view", null, null, Map.of("primaryKey", "id"), Map.of())),
+                List.of(new PipelineDraft.Edge("input-view", "source", "view")),
+                new PipelineDraft.Viewport(0, 0, 1));
+
+        var compiled = compiler.compile(dagDraft(graph));
+
+        assertThat(compiled.sources())
+                .containsExactly(SourceRef.of("input_orders", null, Map.of(), "input_orders"));
+        assertThat(((ViewBlock.Inline) compiled.view()).from()).isEqualTo(FromRef.literal("input_orders.orders"));
+    }
+
+    @Test
     void compilesMultipleDagSourceTablesAndExplicitTargetMappings() {
         PipelineDraft.Graph graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("source", "source", "mysql", "orders",
@@ -658,7 +1220,9 @@ class PipelineDraftCompilerTest {
                 new PipelineDraft.Node("target", "target", "mongo", "orders_out",
                         Map.of("tableMappings", List.of(
                                 Map.of("sourceTable", "orders", "targetTable", "orders_out"),
-                                Map.of("sourceTable", "archive_orders", "targetTable", "archive_out"))), Map.of())),
+                                Map.of("sourceTable", "archive_orders", "targetTable", "archive_out")),
+                                "matchFields", List.of("tenant", "order_no"),
+                                "matchFieldsByTable", Map.of("archive_out", List.of("ref", "tenant"))), Map.of())),
                 List.of(new PipelineDraft.Edge("source-to-target", "source", "target")),
                 new PipelineDraft.Viewport(0, 0, 1));
 
@@ -668,6 +1232,60 @@ class PipelineDraftCompilerTest {
                 FromRef.literal("mysql.orders"), FromRef.literal("mysql.archive_orders"));
         assertThat(serve.sync().getFirst().rename().map())
                 .containsExactlyInAnyOrderEntriesOf(Map.of("orders", "orders_out", "archive_orders", "archive_out"));
+        var canonical = new CanonicalWriter().write(compiler.compile(dagDraft(graph)));
+        var stored = (PipelineResource) new DslParser().parse(canonical);
+        var sync = ((ServeBlock.Inline) stored.serve()).sync().getFirst();
+        assertThat(sync.matchFieldsForTable("orders_out")).contains(List.of("tenant", "order_no"));
+        assertThat(sync.matchFieldsForTable("archive_out")).contains(List.of("ref", "tenant"));
+        assertThat(sync.createsMatchIndex()).isFalse();
+    }
+
+    @Test
+    void wizardCandidateAndPublicationKeepTheSameOrderedTargetFieldsAndCreateMatchIndex() {
+        var template = wizardDraft();
+        var output = new PipelineDraft.Output("atlas", Map.of("sourceId", "atlas", "table", "archive",
+                "match_fields", List.of("tenant", "ref"), "create_match_index", true));
+        var wizard = withWizard(template, template.wizard().root(), List.of(), List.of(), output);
+        var candidate = compiler.compileCandidate(wizard);
+        var published = compiler.compile(wizard);
+        assertThat(((ServeBlock.Inline) candidate.serve()).sync()).isEqualTo(((ServeBlock.Inline) published.serve()).sync());
+        var sync = ((ServeBlock.Inline) published.serve()).sync().getFirst();
+        assertThat(sync.matchFields()).containsExactly("tenant", "ref");
+        assertThat(sync.createsMatchIndex()).isTrue();
+
+        // CamelCase createMatchIndex takes precedence over stale snake_case alias and omits when false.
+        var camelOverrides = withWizard(template, template.wizard().root(), List.of(), List.of(),
+                new PipelineDraft.Output("atlas", Map.of("sourceId", "atlas", "table", "archive",
+                        "createMatchIndex", false, "create_match_index", true)));
+        assertThat(((ServeBlock.Inline) compiler.compile(camelOverrides).serve()).sync().getFirst().createsMatchIndex())
+                .isFalse();
+
+        // createMatchIndex: true is rejected in append mode.
+        var appendWithIndex = withWizard(template, template.wizard().root(), List.of(), List.of(),
+                new PipelineDraft.Output("atlas", Map.of("sourceId", "atlas", "table", "archive",
+                        "writeMode", "append", "createMatchIndex", true)));
+        assertThatThrownBy(() -> compiler.compile(appendWithIndex))
+                .isInstanceOf(io.tapstate.core.dsl.DslException.class);
+    }
+
+    @Test
+    void malformedTargetSelectionsCannotDisappearDuringCompilation() {
+        var template = wizardDraft();
+        for (var invalid : List.<Map<String, Object>>of(
+                Map.of("matchFields", "ref"),
+                Map.of("matchFields", List.of(7)),
+                Map.of("matchFieldsByTable", List.of("ref")),
+                Map.of("matchFieldsByTable", Map.of("archive", 7)),
+                Map.of("matchFields", List.of("ref"), "match_fields", List.of("tenant")),
+                java.util.Collections.singletonMap("matchFields", null))) {
+            var config = new java.util.LinkedHashMap<>(invalid);
+            config.put("sourceId", "atlas");
+            config.put("table", "archive");
+            var draft = withWizard(template, template.wizard().root(), List.of(), List.of(),
+                    new PipelineDraft.Output("atlas", config));
+            assertThatThrownBy(() -> compiler.compile(draft)).isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("matchFields");
+        }
     }
 
     @Test
@@ -799,6 +1417,21 @@ class PipelineDraftCompilerTest {
         assertCompileFails(withWizard(template, template.wizard().root(), List.of(), List.of(),
                 new PipelineDraft.Output("source", Map.of("sourceId", "warehouse"))),
                 "wizard output requires sourceId and table");
+    }
+
+    @Test
+    void emptyOrDuplicateMatchFieldsCannotBecomeInferredKeys() {
+        var template = wizardDraft();
+        for (var selection : List.<Map<String, Object>>of(Map.of("matchFields", List.of()),
+                Map.of("matchFieldsByTable", Map.of()), Map.of("matchFields", List.of("ref", "ref")),
+                Map.of("matchFieldsByTable", Map.of("archive", List.of())))) {
+            var config = new java.util.LinkedHashMap<>(selection);
+            config.put("sourceId", "atlas");
+            config.put("table", "archive");
+            var draft = withWizard(template, template.wizard().root(), List.of(), List.of(),
+                    new PipelineDraft.Output("atlas", config));
+            assertThatThrownBy(() -> compiler.compile(draft)).isInstanceOf(io.tapstate.core.dsl.DslException.class);
+        }
     }
 
     @Test
@@ -1045,6 +1678,231 @@ class PipelineDraftCompilerTest {
                         new PipelineDraft.Edge("source-b", "source", "target-b")),
                 new PipelineDraft.Viewport(0, 0, 1));
         assertCompileFails(dagDraft(duplicateTargets), "graph has more than one target node");
+    }
+
+    @Test
+    void wizardKeepsArrayKeyAbsentOnObjectFlatAndKeyedArrayWhilePreservingExplicitArrayKey() {
+        assertThatThrownBy(() -> new PipelineDraft.Relation(
+                List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                PipelineDraft.Shape.FLAT, "", List.of("id"), List.of("stale_key")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("arrayKey");
+
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Root root = template.wizard().root();
+        PipelineDraft.Related objectRel = new PipelineDraft.Related("obj", "orders", "crm", "profiles",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                        PipelineDraft.Shape.OBJECT, "profile", List.of("id"), List.of()), List.of());
+        PipelineDraft.Related flatRel = new PipelineDraft.Related("flat", "orders", "crm", "flags",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                        PipelineDraft.Shape.FLAT, "", List.of("id"), List.of()), List.of());
+        PipelineDraft.Related keyedArray = new PipelineDraft.Related("arr-key", "orders", "crm", "lines",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                        PipelineDraft.Shape.ARRAY, "lines", List.of("line_no"), List.of()), List.of());
+        PipelineDraft.Related legacyArray = new PipelineDraft.Related("arr-legacy", "orders", "crm", "items",
+                new PipelineDraft.Relation(List.of(new PipelineDraft.FieldPair("order_id", "id")),
+                        PipelineDraft.Shape.ARRAY, "items", List.of("item_no"), List.of("item_no")), List.of());
+
+        PipelineResource compiled = compiler.compile(withWizard(template, root,
+                List.of(objectRel, flatRel, keyedArray, legacyArray), List.of(), template.wizard().output()));
+        TransformBody.Nest nest = (TransformBody.Nest) ((Step.Inline) compiled.transforms().getFirst()).body();
+        assertThat(nest.root().embed()).hasSize(4);
+        assertThat(nest.root().embed().get(0).arrayKey()).isNull();
+        assertThat(nest.root().embed().get(1).arrayKey()).isNull();
+        assertThat(nest.root().embed().get(2).arrayKey()).isNull();
+        assertThat(nest.root().embed().get(2).key()).containsExactly("line_no");
+        assertThat(nest.root().embed().get(3).arrayKey()).containsExactly("item_no");
+
+        String yaml = new io.tapstate.core.model.canonical.CanonicalWriter().write(compiled);
+        PipelineResource reparsed = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse(yaml);
+        TransformBody.Nest reparsedNest = (TransformBody.Nest) ((Step.Inline) reparsed.transforms().getFirst()).body();
+        assertThat(reparsedNest.root().embed().get(0).arrayKey()).isNull();
+        assertThat(reparsedNest.root().embed().get(1).arrayKey()).isNull();
+        assertThat(reparsedNest.root().embed().get(2).arrayKey()).isNull();
+        assertThat(reparsedNest.root().embed().get(3).arrayKey()).containsExactly("item_no");
+        assertThat(new io.tapstate.core.model.canonical.CanonicalWriter().write(reparsed)).isEqualTo(yaml);
+    }
+
+    @Test
+    void connectedAliasedSourceReferenceTakesPrecedenceOverUnrelatedSameNamedStep() {
+        PipelineDraft.Graph graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("src_orders", "source", "crm", "orders", Map.of(), Map.of("sourceAlias", "input_orders")),
+                new PipelineDraft.Node("src_other", "source", "crm", "customers", Map.of(), Map.of("sourceAlias", "input_customers")),
+                new PipelineDraft.Node("other_transform", "filter", null, null,
+                        Map.of("expr", "true"), Map.of("stepId", "orders")),
+                new PipelineDraft.Node("order_filter", "filter", null, null,
+                        Map.of("from", "orders", "expr", "id > 0"), Map.of()),
+                new PipelineDraft.Node("target", "target", "mongo", null, Map.of(), Map.of())),
+                List.of(
+                        new PipelineDraft.Edge("e1", "src_other", "other_transform"),
+                        new PipelineDraft.Edge("e2", "src_orders", "order_filter"),
+                        new PipelineDraft.Edge("e3", "order_filter", "target")),
+                new PipelineDraft.Viewport(0, 0, 1));
+
+        PipelineResource compiled = compiler.compile(dagDraft(graph));
+        Step.Inline filterStep = compiled.transforms().stream()
+                .filter(Step.Inline.class::isInstance)
+                .map(Step.Inline.class::cast)
+                .filter(step -> "order_filter".equals(step.id()))
+                .findFirst()
+                .orElseThrow();
+        assertThat(filterStep.from()).isEqualTo(FromClause.list(FromRef.literal("input_orders.orders")));
+    }
+
+    @Test
+    void multiRelationNestedAndSiblingWizardsCompileAndFailuresCarrySafeDiagnostics() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Root userRoot = new PipelineDraft.Root("root", "mysql", "user",
+                List.of("Host", "User"),
+                List.of(new PipelineDraft.Transform("f1", "filter", Map.of("expr", "after.Host != ''"))));
+        PipelineDraft.Related dbRel = new PipelineDraft.Related("rel-db", "root", "mysql", "db",
+                new PipelineDraft.Relation(
+                        List.of(new PipelineDraft.FieldPair("Host", "Host"), new PipelineDraft.FieldPair("User", "User")),
+                        PipelineDraft.Shape.ARRAY, "databases", List.of("Host", "Db", "User"), List.of()),
+                List.of());
+        PipelineDraft.Related nestedTablesPriv = new PipelineDraft.Related("rel-tp", "rel-db", "mysql", "tables_priv",
+                new PipelineDraft.Relation(
+                        List.of(new PipelineDraft.FieldPair("Host", "Host"),
+                                new PipelineDraft.FieldPair("User", "User"),
+                                new PipelineDraft.FieldPair("Db", "Db")),
+                        PipelineDraft.Shape.ARRAY, "tables_priv",
+                        List.of("Host", "User", "Db", "Table_name"), List.of()),
+                List.of());
+        PipelineDraft.Related siblingPasswordHistory = new PipelineDraft.Related("rel-ph", "root", "mysql", "password_history",
+                new PipelineDraft.Relation(
+                        List.of(new PipelineDraft.FieldPair("Host", "Host"), new PipelineDraft.FieldPair("User", "User")),
+                        PipelineDraft.Shape.ARRAY, "password_history",
+                        List.of("Host", "User", "Password_timestamp"), List.of()),
+                List.of());
+        PipelineDraft.Transform syncTimeJs = new PipelineDraft.Transform("js1", "js", Map.of("script",
+                "function process(record, ctx) { if (record.op !== 'd' && record.op !== 'ddl' && record.after) { record.after.sync_time = new Date().toISOString(); } return record; }"));
+        PipelineDraft.Output output = new PipelineDraft.Output("atlas",
+                Map.of("sourceId", "atlas-store", "table", "user_permissions", "writeMode", "upsert"));
+
+        PipelineResource nestedCompiled = compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, nestedTablesPriv), List.of(syncTimeJs), output));
+        assertThat(nestedCompiled.transforms()).hasSize(3);
+
+        PipelineResource siblingCompiled = compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, siblingPasswordHistory), List.of(syncTimeJs), output));
+        assertThat(siblingCompiled.transforms()).hasSize(3);
+
+        PipelineDraft.Related missingTargetPath = new PipelineDraft.Related("rel-tp", "rel-db", "mysql", "tables_priv",
+                new PipelineDraft.Relation(
+                        List.of(new PipelineDraft.FieldPair("Host", "Host")),
+                        PipelineDraft.Shape.ARRAY, "", List.of("Host", "User", "Db", "Table_name"), List.of()),
+                List.of());
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, missingTargetPath), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("relations[0].children[0].targetField");
+                    assertThat(failure.reasonId()).isEqualTo("missing-target-field");
+                    assertThat(failure.safeReason()).contains("targetField");
+                });
+
+        PipelineDraft.Related emptyPrimaryKey = new PipelineDraft.Related("rel-ph", "root", "mysql", "password_history",
+                new PipelineDraft.Relation(
+                        List.of(new PipelineDraft.FieldPair("Host", "Host")),
+                        PipelineDraft.Shape.ARRAY, "password_history", List.of(), List.of()),
+                List.of());
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, emptyPrimaryKey), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("relations[1].primaryKey");
+                    assertThat(failure.reasonId()).isEqualTo("missing-array-key");
+                    assertThat(failure.safeReason()).contains("primaryKey");
+                });
+
+        PipelineDraft.Related duplicateId = new PipelineDraft.Related("rel-db", "root", "mysql", "password_history",
+                siblingPasswordHistory.relation(), List.of());
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, duplicateId), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.reasonId()).isEqualTo("duplicate-relation-id");
+                    assertThat(failure.safeReason()).doesNotContain("rel-db");
+                });
+
+        PipelineDraft.Output badMode = new PipelineDraft.Output("atlas",
+                Map.of("sourceId", "atlas-store", "table", "user_permissions", "writeMode", "secret-mode"));
+        assertThatThrownBy(() -> compiler.compile(withWizard(template, userRoot, List.of(), List.of(), badMode)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("destinationWriteMode");
+                    assertThat(failure.reasonId()).isEqualTo("unsupported-write-mode");
+                    assertThat(failure.safeReason()).doesNotContain("secret-mode");
+                });
+    }
+
+    @Test
+    void nestedRelationAndUnionDiagnosticsPreserveExactIndexedBuilderPaths() {
+        PipelineDraft template = wizardDraft();
+        PipelineDraft.Root userRoot = new PipelineDraft.Root("root", "mysql", "user",
+                List.of("Host", "User"), List.of());
+        PipelineDraft.Related dbRel = new PipelineDraft.Related("rel-db", "root", "mysql", "db",
+                new PipelineDraft.Relation(
+                        List.of(new PipelineDraft.FieldPair("Host", "Host")),
+                        PipelineDraft.Shape.ARRAY, "databases", List.of("Host", "Db"), List.of()),
+                List.of());
+        PipelineDraft.Relation childRelation = new PipelineDraft.Relation(
+                List.of(new PipelineDraft.FieldPair("Host", "Host")),
+                PipelineDraft.Shape.ARRAY, "tables_priv", List.of("Host", "Table_name"), List.of());
+        PipelineDraft.Output output = new PipelineDraft.Output("atlas",
+                Map.of("sourceId", "atlas-store", "table", "user_permissions", "writeMode", "upsert"));
+
+        PipelineDraft.Transform validFilter = new PipelineDraft.Transform("f0", "filter", Map.of("expr", "after.Host != ''"));
+        PipelineDraft.Transform blankFilter = new PipelineDraft.Transform("f1", "filter", Map.of("expr", "   "));
+        PipelineDraft.Related childWithBlankFilter = new PipelineDraft.Related(
+                "rel-tp", "rel-db", "mysql", "tables_priv", childRelation, List.of(validFilter, blankFilter));
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, childWithBlankFilter), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("relations[0].children[0].transforms[1].config.filter.expr");
+                    assertThat(failure.reasonId()).isEqualTo("missing-filter-expr");
+                });
+
+        PipelineDraft.Related childMissingSource = new PipelineDraft.Related(
+                "rel-tp", "rel-db", "", "tables_priv", childRelation, List.of());
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, childMissingSource), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("relations[0].children[0].source");
+                    assertThat(failure.reasonId()).isEqualTo("missing-relation-source");
+                });
+
+        PipelineDraft.Related childMissingTable = new PipelineDraft.Related(
+                "rel-tp", "rel-db", "mysql", "", childRelation, List.of());
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, childMissingTable), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("relations[0].children[0].table");
+                    assertThat(failure.reasonId()).isEqualTo("missing-relation-table");
+                });
+
+        PipelineDraft.Transform duplicateUnion = new PipelineDraft.Transform(
+                "u1", "union", Map.of("from", List.of("mysql.extra", "mysql.extra")));
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(), List.of(validFilter, duplicateUnion), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("transforms[1].config.union.from");
+                    assertThat(failure.reasonId()).isEqualTo("union-duplicate-input");
+                });
+
+        PipelineDraft.Root rootWithUnion = new PipelineDraft.Root(
+                "root", "mysql", "user", List.of("Host", "User"), List.of(validFilter, duplicateUnion));
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, rootWithUnion, List.of(), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("root.transforms[1].config.union.from");
+                    assertThat(failure.reasonId()).isEqualTo("union-duplicate-input");
+                });
+
+        PipelineDraft.Related childWithUnion = new PipelineDraft.Related(
+                "rel-tp", "rel-db", "mysql", "tables_priv", childRelation, List.of(validFilter, duplicateUnion));
+        assertThatThrownBy(() -> compiler.compile(withWizard(
+                template, userRoot, List.of(dbRel, childWithUnion), List.of(), output)))
+                .isInstanceOfSatisfying(PipelineDraftCompiler.WizardFailure.class, failure -> {
+                    assertThat(failure.path()).isEqualTo("relations[0].children[0].transforms[1].config.union.from");
+                    assertThat(failure.reasonId()).isEqualTo("union-duplicate-input");
+                });
     }
 
     private static PipelineDraft.Related withPreTransforms(PipelineDraft.Related related,

@@ -2,6 +2,8 @@ package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.dsl.DeclaredColumnType;
+import io.tapstate.core.dsl.NodeColumns;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.sql.JoinPlan;
 import io.tapstate.core.sql.OutputField;
@@ -120,7 +122,7 @@ final class JoinSchemaDrift {
 
     /** How one derived column's type is written down, on every side that writes one down. */
     static String declaredType(OutputField field) {
-        return declaredType(field.type(), field.nullable());
+        return DeclaredColumnType.declaredType(field);
     }
 
     /**
@@ -130,7 +132,7 @@ final class JoinSchemaDrift {
      * equals the one the next start computes, which reads as a difference nobody made.
      */
     static String declaredType(TapstateType type, boolean nullable) {
-        return type + (nullable ? " NULL" : " NOT NULL");
+        return DeclaredColumnType.declaredType(type, nullable);
     }
 
     /**
@@ -145,8 +147,7 @@ final class JoinSchemaDrift {
      * whose type merely failed to resolve, which is an ordinary state nobody investigates.
      */
     static TapstateType typeOf(String declaredType) {
-        int space = declaredType.indexOf(' ');
-        return TapstateType.valueOf(space < 0 ? declaredType : declaredType.substring(0, space));
+        return DeclaredColumnType.typeOf(declaredType);
     }
 
     /**
@@ -159,14 +160,7 @@ final class JoinSchemaDrift {
      * be - and a merge built on that answer widens every column it touches while looking correct.
      */
     static boolean nullableOf(String declaredType) {
-        int space = declaredType.indexOf(' ');
-        String rest = space < 0 ? "" : declaredType.substring(space + 1);
-        return switch (rest) {
-            case "NULL" -> true;
-            case "NOT NULL" -> false;
-            default -> throw new IllegalArgumentException(
-                    "not a declared type this renders: '" + declaredType + "'");
-        };
+        return DeclaredColumnType.nullableOf(declaredType);
     }
 
     /**

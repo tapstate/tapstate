@@ -127,7 +127,7 @@ class ConnectorArtifactRegistrarTest {
         assertThatThrownBy(() -> registrar.register(artifact, RegistrationSource.REGISTER))
                 .as("an unreadable upload must reach the connector-domain HTTP 400 mapping")
                 .isInstanceOfSatisfying(TapstateException.class, error -> {
-                    assertThat(error.code().code()).startsWith("connector.");
+                    assertThat(error.code()).isInstanceOf(ConnectorError.class);
                     assertThat(error.args()).containsKey("artifact");
                     assertThat(error.args().get("artifact")).asString()
                             .contains("tapstate-connector-").endsWith(".jar");
@@ -202,11 +202,9 @@ class ConnectorArtifactRegistrarTest {
         // database kinds themselves; each managed variant is accepted by an explicit support decision.
         // Order is the order a refusal message names them in.
         assertThat(OfficialConnectors.IDS).containsExactly(
-                "mysql", "aliyun-rds-mysql", "aws-rds-mysql", "polar-db-mysql", "mysql-pxc",
-                "postgres", "aliyun-rds-postgres", "aliyun-adb-postgres", "polar-db-postgres",
-                "tencent-db-postgres",
-                "mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb", "oracle", "sqlserver",
-                "db2", "db2i");
+                "mysql", "aws-rds-mysql", "mysql-pxc",
+                "postgres", "mongodb", "mongodb-atlas", "oracle", "sqlserver",
+                "db2", "db2i", "dummy");
     }
 
     @Test

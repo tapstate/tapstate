@@ -178,6 +178,36 @@ class SourceConnectionResolverTest {
                         assertThat(error.code()).isEqualTo(ControlError.MALFORMED_REQUEST));
     }
 
+    @Test
+    void secretValuesForUsesInjectedCatalogSupplierForRegisteredSecretFields() {
+        var bundled = io.tapstate.core.catalog.TapstateCatalog.load();
+        var customEntry = io.tapstate.core.catalog.CatalogEntryReader.read("""
+                {
+                  "id": "mongodb", "name": "MongoDB", "displayName": "MongoDB", "icon": "icons/mongodb.png",
+                  "group": "database", "modes": ["snapshot"], "discovery": "catalog",
+                  "sink": {"capable": true, "writeSemantics": ["upsert"]}, "pushOut": false,
+                  "config": [
+                    {"name": "authToken", "type": "string", "label": {"en": "Auth Token"},
+                     "required": false, "default": null, "secret": true, "options": [], "visibleWhen": null}
+                  ],
+                  "provenance": {"specPath": "spec.json", "specContentHash": "h",
+                    "pdkApiVersion": "1.0.0", "requiredLevel": null, "modeSource": {"snapshot": "derived"}}
+                }
+                """);
+        var merged = io.tapstate.core.catalog.TapstateCatalog.merged(bundled, List.of(customEntry));
+        java.util.concurrent.atomic.AtomicInteger reads = new java.util.concurrent.atomic.AtomicInteger();
+        SourceConnectionResolver resolver = new SourceConnectionResolver(new InMemoryArtifactStore(), () -> {
+            reads.incrementAndGet();
+            return merged;
+        });
+
+        List<String> secrets = resolver.secretValuesFor(new ConnectionConfig(
+                "secured-mongo", "mongodb", Map.of("authToken", "registered-secret-token")));
+
+        assertThat(reads).hasValue(1);
+        assertThat(secrets).contains("registered-secret-token");
+    }
+
     private static final class InMemoryArtifactStore implements ArtifactStore {
         private final List<Resource> resources = new ArrayList<>();
 

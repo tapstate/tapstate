@@ -67,10 +67,15 @@ here="$(cd "$(dirname "$0")" && pwd)"
 numbers="$(git log --format='%s' "${base}..${sha}" 2>/dev/null \
   | grep -oE '#[0-9]+' | tr -d '#' | sort -un || true)"
 
-news=""; fixes=""; other=""
+news=""; fixes=""; other=""; performance_inputs=""
+trap '[ -z "$performance_inputs" ] || rm -f "$performance_inputs"' EXIT
 for n in $numbers; do
   body="$(read_pr "$n" --json body --jq '.body')" || exit 1
   [ -n "$body" ] || continue
+  if [[ "$body" == *"Performance issue:"* ]]; then
+    [ -n "$performance_inputs" ] || performance_inputs="$(mktemp)" || exit 1
+    printf '%s\0' "$body" >> "$performance_inputs" || exit 1
+  fi
   note="$(section_body "Release note" "###")"
   [ -n "$note" ] || continue
   # The classification comes off first. It is a field inside the section, and the section is carried
@@ -105,6 +110,13 @@ group() {   # <heading> <entries>
 # Somebody opening a release wants "what changed for me" first; the limits and the known defects are
 # what they check before upgrading, and the download prose is reference they come back to, not news.
 grouped="$(group "What's new" "$news"; group "Fixes" "$fixes"; group "Other changes" "$other")"
+performance=""
+if [ -n "$performance_inputs" ]; then
+  performance="$(python3 -B "$here/../../benchmarks/release_performance.py" "$base" "$sha" "$performance_inputs")" || exit 1
+  [ -z "$performance" ] || grouped="$grouped
+
+$performance"
+fi
 
 cat <<EOF
 Preview build — not for production. Runs as a single member by default; cluster mode is an opt-in preview.

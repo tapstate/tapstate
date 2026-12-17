@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 
 /**
@@ -26,6 +27,9 @@ import java.util.function.Function;
  * state behind under names nothing would ever name again.
  */
 interface DagSource {
+
+    /** Inspect the original durable progress before capture shutdown can rotate its source epoch. */
+    default void retireCoveredKeyMoves(PipelineConvergencePass pass) {}
 
     /**
      * Captures and validates the pipeline revision this start will use, then returns a deferred builder.
@@ -44,6 +48,15 @@ interface DagSource {
     /** Scope-aware assembly must be explicitly implemented; it never falls back to a bare Pipeline id. */
     default StartPreparation prepareStart(PipelineConvergencePass pass, String defaultDatabase) {
         throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+    }
+
+    /** Starts connector readiness once this attempt has fixed its sink connector identities. */
+    default StartPreparation prepareStart(PipelineConvergencePass pass, String defaultDatabase,
+            BiConsumer<Set<String>, Map<String, String>> connectorInputs) {
+        Objects.requireNonNull(connectorInputs, "connectorInputs");
+        var prepared = prepareStart(pass, defaultDatabase);
+        connectorInputs.accept(Set.copyOf(prepared.sinkConnectors().values()), prepared.connectorHashes());
+        return prepared;
     }
 
     /**
@@ -98,7 +111,8 @@ interface DagSource {
      * vertices send their rows into each sink.
      */
     record PlannedDag(DAG dag, ExecutionShape shape, List<String> members, Map<String, BatchSpec> batches,
-            Map<String, List<String>> vertices, Map<String, List<String>> feeding) {
+            Map<String, List<String>> vertices, Map<String, List<String>> feeding,
+            io.tapstate.core.lifecycle.PipelineNodeMetrics.Definition metricsDefinition) {
 
         public PlannedDag {
             Objects.requireNonNull(dag, "dag");
@@ -107,6 +121,11 @@ interface DagSource {
             batches = Map.copyOf(Objects.requireNonNull(batches, "batches"));
             vertices = Map.copyOf(Objects.requireNonNull(vertices, "vertices"));
             feeding = Map.copyOf(Objects.requireNonNull(feeding, "feeding"));
+        }
+
+        PlannedDag(DAG dag, ExecutionShape shape, List<String> members, Map<String, BatchSpec> batches,
+                Map<String, List<String>> vertices, Map<String, List<String>> feeding) {
+            this(dag, shape, members, batches, vertices, feeding, null);
         }
 
         /** A plan that says nothing of what feeds its sinks. */
@@ -188,7 +207,8 @@ interface DagSource {
             Planner planner,
             Map<String, String> sinkConnectors,
             Optional<SourceModelSnapshot> sourceModels,
-            Optional<OperatorCoordinatePlan> operatorPlan,Map<String,String> connectorHashes) {
+            Optional<OperatorCoordinatePlan> operatorPlan,Map<String,String> connectorHashes,
+            List<PipelineConnectorExecutions.Node> connectorNodes) {
 
         public StartPreparation {
             Objects.requireNonNull(capacity, "capacity");
@@ -199,7 +219,13 @@ interface DagSource {
             Objects.requireNonNull(sourceModels,"sourceModels");
             Objects.requireNonNull(operatorPlan,"operatorPlan");
             connectorHashes=Map.copyOf(connectorHashes);
+            connectorNodes=List.copyOf(connectorNodes);
             if (sourceModels.isPresent() && artifactSnapshot.isEmpty()) throw new IllegalArgumentException("captured source models require their original artifacts");
+        }
+        StartPreparation(NestCapacity capacity,Set<OperatorStateLocation> stateLocations,Optional<ArtifactStore> artifactSnapshot,
+                Planner planner,Map<String,String> sinkConnectors,Optional<SourceModelSnapshot> sourceModels,
+                Optional<OperatorCoordinatePlan> operatorPlan,Map<String,String> connectorHashes) {
+            this(capacity,stateLocations,artifactSnapshot,planner,sinkConnectors,sourceModels,operatorPlan,connectorHashes,List.of());
         }
         StartPreparation(NestCapacity capacity,Set<OperatorStateLocation> stateLocations,Optional<ArtifactStore> artifactSnapshot,
                 Planner planner,Map<String,String> sinkConnectors,Optional<SourceModelSnapshot> sourceModels,Optional<OperatorCoordinatePlan> operatorPlan) {
@@ -249,10 +275,15 @@ interface DagSource {
     }
 
     /** The exact member snapshot used by a deferred topology, available before its capture opens. */
-    record PlannedTopology(List<String> members, Function<ExecutionFence, PlannedDag> builder)
+    record PlannedTopology(List<String> members, Function<ExecutionFence, PlannedDag> builder,
+            Optional<io.tapstate.spi.store.ClusterCapacity> demand, Runnable publishModels)
             implements Function<ExecutionFence, PlannedDag> {
+        PlannedTopology(List<String> members, Function<ExecutionFence, PlannedDag> builder) {
+            this(members, builder, Optional.empty(), () -> {});
+        }
         public PlannedTopology {
             members = List.copyOf(members); Objects.requireNonNull(builder, "builder");
+            Objects.requireNonNull(demand, "demand"); Objects.requireNonNull(publishModels, "publishModels");
             if (members.isEmpty() || members.stream().anyMatch(String::isBlank)
                     || Set.copyOf(members).size() != members.size()) throw new IllegalArgumentException("invalid planned member set");
         }
@@ -276,6 +307,14 @@ interface DagSource {
             if (!(dagBuilder instanceof PlannedTopology topology))
                 throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
             return topology.members();
+        }
+
+        Optional<io.tapstate.spi.store.ClusterCapacity> capacityDemand() {
+            return dagBuilder instanceof PlannedTopology topology ? topology.demand() : Optional.empty();
+        }
+
+        void publishModels() {
+            if (dagBuilder instanceof PlannedTopology topology) topology.publishModels().run();
         }
 
         /**

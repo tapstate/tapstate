@@ -2,6 +2,7 @@ package io.tapstate.adapters.mongostore;
 
 import io.tapstate.spi.store.CacheBusinessScope;
 
+import com.mongodb.MongoCommandException;
 import com.mongodb.ReadConcern;
 import com.mongodb.TransactionOptions;
 import com.mongodb.WriteConcern;
@@ -38,6 +39,28 @@ import java.util.function.Function;
 public final class MongoStorageBindingStore implements StorageBindingStore {
     private static final String SINGLETON_ID = "cluster";
     private static final String BINDING_VERSION = "bindingVersion";
+    private static final String SYSTEM_ROLE_FIELD = "systemRole";
+    private static final String PROJECT_STAGE = "$project";
+    private static final String SETUP_SLOT = "setup";
+    private static final String BINDING_SLOT = "binding";
+    private static final String RECOVERY_SLOT = "recovery";
+    private static final String GLOBAL_NOTE_NAMESPACE = "pdk.global-state";
+    private static final String NAMESPACE_FIELD = "namespace";
+    private static final String DEFAULT_SOURCE_ID_FIELD = "defaultSourceId";
+    private static final String LOOKUP_STAGE = "$lookup";
+    private static final String MATCH_STAGE = "$match";
+    private static final String PIPELINE_SLOT = "pipeline";
+    private static final String LIMIT_STAGE = "$limit";
+    private static final String OPERATION_ID_FIELD = "operationId";
+    private static final String INSTALLATION_ID_FIELD = "installationId";
+    private static final String SOURCE_HASH_FIELD = "sourceHash";
+    private static final String CLUSTER_ID_FIELD = "clusterId";
+    private static final String LAYOUT_ID_FIELD = "layoutId";
+    private static final String GENERATION_FIELD = "generation";
+    private static final String IDENTITY_SLOT = "identity";
+    private static final String CONNECTOR_IDENTITY_SLOT = "connectorIdentity";
+    private static final String INTENT_SLOT = "intent";
+    private static final String MAPPING_SLOT = "mapping";
 
     static final String BOUND = "STORAGE_BOUND";
     static final String DEFAULT_ROLE = "DEFAULT_TARGET";
@@ -103,6 +126,10 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
     }
 
     private void verifyIndex() {
+        verifyIndex(sources);
+    }
+
+    private static void verifyIndex(MongoCollection<Document> sources) {
         var declared = SystemCollections.SOURCES.indexes().getFirst();
         Document index = IndexEnsure.existing(sources, declared);
         if (index == null || !Boolean.TRUE.equals(index.get("unique"))
@@ -113,19 +140,17 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
     }
 
     @Override public Optional<StorageBinding> load() {
-        return StoreIo.call(() -> {
+        return MongoStructureFailureScope.call(client, null, () -> StoreIo.call(() -> {
             requireActive.run();
-            verifyIndex();
             return transaction(session -> load(session).map(Loaded::binding));
-        });
+        }));
     }
 
     @Override public Optional<CachePreparation> cachePreparation() {
-        return StoreIo.call(() -> {
+        return MongoStructureFailureScope.call(client, null, () -> StoreIo.call(() -> {
             requireActive.run();
-            verifyIndex();
             return transaction(session -> load(session).map(Loaded::cachePreparation));
-        });
+        }));
     }
     MongoStorageRecoveryStore.Authentication authenticationRecovery() {
         return StoreIo.call(() -> transaction(session -> {
@@ -161,6 +186,11 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         requireAuthenticationPublished(original, new MongoReadBudget(budget));
     }
     void requireAuthenticationPublished(CachePreparation original, MongoReadBudget budget) {
+        if (original.authScope().mode() == StorageBinding.Mode.CLOUD && MongoReadBudget.supportsSnapshotReads(client)
+                && MongoStructureFailureScope.call(client, budget,
+                        () -> StoreIo.call(() -> auditPublishedSnapshot(original, budget))).booleanValue()) {
+            return;
+        }
         budget.transaction(client, session -> {
             requireActive.run();
             requireAuthenticationPublished(session, original);
@@ -168,6 +198,138 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
             return null;
         });
     }
+    /** Each check takes a fresh snapshot, including the original full binding and default-source audit. */
+    private boolean auditPublishedSnapshot(CachePreparation original, MongoReadBudget budget) {
+        requireActive.run();
+        try (var session = client.startSession(com.mongodb.ClientSessionOptions.builder().snapshot(true).build())) {
+            var audited = auditedSnapshot(session, budget);
+            if (audited.isEmpty()) return false;
+            var authentication = audited.orElseThrow().recovery().authentication();
+            if (authentication.pending() || !original.equals(authentication.preparation())) throw refused();
+            budget.requireRemaining();
+            requireActive.run();
+            return true;
+        }
+    }
+
+    Optional<String> managedDefaultSourceId() {
+        if (!MongoReadBudget.supportsSnapshotReads(client)) return load().map(StorageBinding::defaultSourceId);
+        return MongoStructureFailureScope.call(client, null, () -> StoreIo.call(() -> {
+            requireActive.run();
+            try (var session = client.startSession(com.mongodb.ClientSessionOptions.builder().snapshot(true).build())) {
+                var audited = auditedSnapshot(session, null);
+                var binding = audited.map(AuditedBinding::binding).or(() -> load(session).map(Loaded::binding));
+                return binding.map(StorageBinding::defaultSourceId);
+            }
+        }));
+    }
+
+    /** Display intent validation retains the complete binding audit in the caller's CONFIG snapshot. */
+    Optional<CachePreparation> cachePreparationForDisplay(ClientSession session) {
+        if (MongoReadBudget.supportsSnapshotReads(client)) {
+            var audited = auditedSnapshot(session, null);
+            if (audited.isPresent()) return Optional.of(audited.orElseThrow().preparation());
+        }
+        return cachePreparationForTransaction(session);
+    }
+
+    private Optional<AuditedBinding> auditedSnapshot(ClientSession session, MongoReadBudget budget) {
+        return auditedSnapshot(session, budget, false).map(AuditedSnapshot::audited);
+    }
+
+    private record AuditedSnapshot(AuditedBinding audited, Document setup, Document stored, Document version) {
+        @Override public String toString() { return "AuditedSnapshot[redacted]"; }
+    }
+
+    private Optional<AuditedSnapshot> auditedSnapshot(ClientSession session, MongoReadBudget budget, boolean status) {
+        var stages = MongoStartConfigRead.root();
+        stages.add(new Document(PROJECT_STAGE, new Document(IDENTITY_SLOT, MongoStartConfigRead.boundedValue())));
+        appendAuditedStages(stages, status);
+        var row = MongoStartConfigRead.snapshot(budget == null ? database : budget.database(database), session, stages);
+        return decodeAuditedSnapshot(session, budget, row, status);
+    }
+
+    private void appendAuditedStages(List<Document> stages, boolean status) {
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.STORAGE_SETUP, SETUP_SLOT, SINGLETON_ID));
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.STORAGE_BINDING, BINDING_SLOT, SINGLETON_ID));
+        stages.add(MongoStartConfigRead.boundedSingleton(SystemCollections.STORAGE_RECOVERY, RECOVERY_SLOT));
+        stages.add(auditedLookup(SystemCollections.SOURCES, "source",
+                new Document("$arrayElemAt", List.of("$binding.value.defaultSourceId", 0))));
+        stages.add(auditedLookup(SystemCollections.PDK_NOTE_SCOPES, "global",
+                new Document(BINDING_VERSION, "$identity.bindingVersion").append(NAMESPACE_FIELD, GLOBAL_NOTE_NAMESPACE)));
+        for (var table : otherResources) stages.add(MongoBindingReadFacts.occupancy(table));
+        if (status) stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.CONFIGURATION_VERSION,
+                "version", ConfigurationVersion.ID));
+    }
+
+    private Optional<AuditedSnapshot> decodeAuditedSnapshot(
+            ClientSession session, MongoReadBudget budget, Document row, boolean status) {
+        if (row == null || !(row.get(IDENTITY_SLOT) instanceof Document cluster)) return Optional.empty();
+        var stage = MongoStartConfigRead.boundedRow(row, SETUP_SLOT, SINGLETON_ID);
+        var stored = MongoStartConfigRead.boundedRow(row, BINDING_SLOT, SINGLETON_ID);
+        var recovery = MongoStartConfigRead.boundedRow(row, RECOVERY_SLOT, SINGLETON_ID);
+        if (stage == null || stored == null || recovery == null
+                || !(stored.get(DEFAULT_SOURCE_ID_FIELD) instanceof String sourceId)
+                || !(cluster.get(BINDING_VERSION) instanceof Long version)) return Optional.empty();
+        var noteId = new Document(BINDING_VERSION, version).append(NAMESPACE_FIELD, GLOBAL_NOTE_NAMESPACE);
+        var source = MongoStartConfigRead.boundedRow(row, "source", sourceId);
+        var global = MongoStartConfigRead.boundedRow(row, "global", noteId);
+        if (source == null || global == null) return Optional.empty();
+        var versionRow = status ? MongoStartConfigRead.boundedRow(row, "version", ConfigurationVersion.ID) : null;
+        if (status && versionRow == null) return Optional.empty();
+        boolean collision = auditedCollision(session, budget, row, sourceId);
+        var audited = auditedObservationFacts(cluster, stage, stored, recovery, source, global, collision);
+        return Optional.of(new AuditedSnapshot(audited, stage, stored, versionRow));
+    }
+
+    record ConnectorRows(Document intent, Document mapping, Document authority) {
+        @Override public String toString() { return "ConnectorRows[redacted]"; }
+    }
+
+    Optional<ConnectorRows> currentConnectorRows(ClientSession session, String pipelineId) {
+        if (!MongoReadBudget.supportsSnapshotReads(client) || pipelineId.length() > 4096) return Optional.empty();
+        var stages = new java.util.ArrayList<Document>();
+        stages.add(new Document(MATCH_STAGE, new Document("_id", pipelineId)));
+        stages.add(new Document(PROJECT_STAGE, new Document(INTENT_SLOT, MongoStartConfigRead.boundedValue())));
+        stages.add(MongoStartConfigRead.boundedSingleton(SystemCollections.CONFIG_CLUSTER_IDENTITY, CONNECTOR_IDENTITY_SLOT));
+        stages.add(new Document("$set", new Document(IDENTITY_SLOT,
+                new Document("$arrayElemAt", List.of("$connectorIdentity.value", 0)))));
+        appendAuditedStages(stages, false);
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.OPERATOR_GENERATIONS, MAPPING_SLOT, pipelineId));
+        var row = SystemCollections.PIPELINE_INTENTS.on(database).aggregate(session, stages).first();
+        if (row == null) return Optional.of(new ConnectorRows(null, null, null));
+        if (!(row.get(INTENT_SLOT) instanceof Document intent) || !pipelineId.equals(intent.get("_id"))
+                || MongoStartConfigRead.boundedRow(row, CONNECTOR_IDENTITY_SLOT, SINGLETON_ID) == null) return Optional.empty();
+        return Optional.of(new ConnectorRows(intent, MongoStartConfigRead.boundedRow(row, MAPPING_SLOT, pipelineId), row));
+    }
+
+    Optional<CachePreparation> preparationForConnectorRows(ClientSession session, ConnectorRows rows) {
+        return decodeAuditedSnapshot(session, null, rows.authority(), false).map(value -> value.audited().preparation());
+    }
+
+    private boolean auditedCollision(ClientSession session, MongoReadBudget budget, Document row, String sourceId) {
+        // Populated collections evaluate the original predicate under their own historical collation.
+        boolean collision = false;
+        for (var table : otherResources) {
+            var probe = budget == null ? table
+                    : table.withTimeout(budget.operationMillis(), java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!row.getList(table.getNamespace().getCollectionName(), Document.class).isEmpty()
+                    && probe.find(session, new Document("_id", sourceId)).projection(new Document("_id", 1)).first() != null) {
+                collision = true;
+                break;
+            }
+        }
+        return collision;
+    }
+
+    private static Document auditedLookup(SystemCollections collection, String field, Object idExpression) {
+        return new Document(LOOKUP_STAGE, new Document("from", collection.collectionName()).append("as", field)
+                .append("let", new Document("id", idExpression))
+                .append(PIPELINE_SLOT, List.of(new Document(MATCH_STAGE, new Document("$expr",
+                        new Document("$eq", List.of("$_id", "$$id")))), new Document(LIMIT_STAGE, 2),
+                        new Document(PROJECT_STAGE, new Document("value", MongoStartConfigRead.boundedValue())))));
+    }
+
     private void requireAuthenticationPublished(ClientSession session, CachePreparation original) {
         var loaded = load(session).orElseThrow(MongoStorageBindingStore::refused);
         var current = loaded.recovery().authentication();
@@ -176,11 +338,15 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
 
     /** One snapshot command for request authority; business resources are validated by their own operations. */
     void requireRequestAuthenticationPublished(CachePreparation original, MongoReadBudget budget) {
+        requestAuthenticationSetup(original, budget);
+    }
+
+    Optional<StorageSetupScope> requestAuthenticationSetup(CachePreparation original, MongoReadBudget budget) {
         if (client.getClusterDescription().getServerDescriptions().stream().anyMatch(server -> server.getMaxWireVersion() < 13)) {
             requireAuthenticationPublished(original, budget);
-            return;
+            return Optional.empty();
         }
-        StoreIo.run(() -> {
+        return StoreIo.call(() -> {
             requireActive.run(); budget.requireRemaining();
             var selected = budget.database(database).withReadConcern(ReadConcern.SNAPSHOT);
             var pipeline = List.of(new Document("$match", new Document("_id", SINGLETON_ID)),
@@ -192,28 +358,38 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
                     authorityLookup(SystemCollections.STORAGE_SETUP, "setup", null),
                     authorityLookup(SystemCollections.STORAGE_RECOVERY, "recovery", null));
             Document row = SystemCollections.CONFIG_CLUSTER_IDENTITY.on(selected).aggregate(pipeline).first();
-            if (row == null || !SINGLETON_ID.equals(row.get("_id"))) throw refused();
-            requireClusterIdentity(row);
-            var expected = original.authScope();
-            if (!expected.clusterId().equals(row.get("clusterId"))
-                    || !Long.valueOf(expected.bindingVersion()).equals(row.get(BINDING_VERSION))) throw refused();
-            Document bound = authorityDocument(row, "binding"), stage = authorityDocument(row, "setup");
-            try {
-                if (!expected.clusterId().equals(bound.get("clusterId"))
-                        || !MongoConfigurationDomain.LAYOUT.equals(bound.get("layoutId"))
-                        || !Long.valueOf(expected.bindingVersion()).equals(bound.get(BINDING_VERSION))
-                        || !expected.mode().name().equals(bound.get("mode"))) throw refused();
-                var owner = new StorageSetupScope(expected.clusterId(), bound.getString("installationId"),
-                        bound.getString("operationId"), bound.getLong("generation"));
-                requireBoundSetup(stage, owner, expected.bindingVersion(), StorageBinding.defaultSourceId(expected.mode()),
-                        requireSetupIdentity(stage, expected.clusterId()));
-                if (!StorageBinding.defaultSourceId(expected.mode()).equals(bound.get("defaultSourceId"))) throw refused();
-                var current = MongoStorageRecoveryStore.read(authorityDocument(row, "recovery"), owner,
-                        expected.mode(), expected.bindingVersion(), () -> stage).authentication();
-                if (current.pending() || !current.preparation().equals(original)) throw refused();
-            } catch (NullPointerException | IllegalArgumentException | ClassCastException malformed) { throw unreadable(); }
+            var currentSetup = decodeRequestAuthenticationSetup(row, original);
             budget.requireRemaining(); requireActive.run();
+            return Optional.of(currentSetup);
         });
+    }
+
+    private static StorageSetupScope decodeRequestAuthenticationSetup(Document row, CachePreparation original) {
+        if (row == null || !SINGLETON_ID.equals(row.get("_id"))) throw refused();
+        requireClusterIdentity(row);
+        var expected = original.authScope();
+        if (!expected.clusterId().equals(row.get(CLUSTER_ID_FIELD))
+                || !Long.valueOf(expected.bindingVersion()).equals(row.get(BINDING_VERSION))) throw refused();
+        Document bound = authorityDocument(row, BINDING_SLOT);
+        Document stage = authorityDocument(row, SETUP_SLOT);
+        StorageSetupScope currentSetup;
+        try {
+            if (!expected.clusterId().equals(bound.get(CLUSTER_ID_FIELD))
+                    || !MongoConfigurationDomain.LAYOUT.equals(bound.get(LAYOUT_ID_FIELD))
+                    || !Long.valueOf(expected.bindingVersion()).equals(bound.get(BINDING_VERSION))
+                    || !expected.mode().name().equals(bound.get("mode"))) throw refused();
+            var owner = new StorageSetupScope(expected.clusterId(), bound.getString(INSTALLATION_ID_FIELD),
+                    bound.getString(OPERATION_ID_FIELD), bound.getLong(GENERATION_FIELD));
+            long generation = requireSetupIdentity(stage, expected.clusterId());
+            requireBoundSetup(stage, owner, expected.bindingVersion(), StorageBinding.defaultSourceId(expected.mode()), generation);
+            currentSetup = new StorageSetupScope(expected.clusterId(), stage.getString(INSTALLATION_ID_FIELD),
+                    stage.getString(OPERATION_ID_FIELD), generation);
+            if (!StorageBinding.defaultSourceId(expected.mode()).equals(bound.get(DEFAULT_SOURCE_ID_FIELD))) throw refused();
+            var current = MongoStorageRecoveryStore.read(authorityDocument(row, RECOVERY_SLOT), owner,
+                    expected.mode(), expected.bindingVersion(), () -> stage).authentication();
+            if (current.pending() || !current.preparation().equals(original)) throw refused();
+        } catch (NullPointerException | IllegalArgumentException | ClassCastException malformed) { throw unreadable(); }
+        return currentSetup;
     }
 
     StorageBinding observationBinding(CacheBusinessScope expected, Document bound, Document stage, Document recovery) {
@@ -358,7 +534,8 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         var current = load(session).orElseThrow(MongoStorageBindingStore::refused);
         if (!current.cachePreparation().equals(expected)) throw refused();
         var row = SystemCollections.STORAGE_RECOVERY.on(database).find(session, new Document("_id", SINGLETON_ID)).first();
-        if (row == null || MongoStorageRecoveryCommands.pending(row).isPresent()) throw refused();
+        if (row == null || MongoStorageRecoveryCommands.pending(row).isPresent()
+                || MongoClusterHistoryResetControl.activePlan(row).isPresent()) throw refused();
     }
 
     @Override public StorageBinding complete(StorageSetupScope expected) {
@@ -385,22 +562,100 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
 
     /** Same-client configuration consumers reuse the original transaction's authoritative scope. */
     Optional<CachePreparation> cachePreparationForTransaction(ClientSession session) {
-        verifyIndex();
         return load(session).map(Loaded::cachePreparation);
     }
 
     /** Rechecks the durable scope of a previously admitted runtime without reopening its connection. */
     Optional<CachePreparation> admittedCachePreparation(ClientSession session) {
         if (!MongoBindingReadFacts.supported(client)) return cachePreparationForTransaction(session);
+        return readAdmittedCachePreparation(session, () -> admittedFacts(session, false).preparation());
+    }
+
+    /** Checks the admitted binding and recovery record without a storage audit. */
+    Optional<CachePreparation> snapshotCachePreparation(ClientSession session) {
+        if (!MongoBindingReadFacts.supported(client)) return readSnapshotCachePreparation(session);
+        return readAdmittedCachePreparation(session, () -> readSnapshotCachePreparation(session));
+    }
+
+    private Optional<CachePreparation> readSnapshotCachePreparation(ClientSession session) {
+        var key = new Document("_id", SINGLETON_ID);
+        var cluster = identity.find(session, key).first();
+        var state = setup.find(session, key).first();
+        var stored = bindings.find(session, key).projection(new Document("cache", 0)).first();
+        return admittedFacts(cluster, state, stored, null,
+                (owner, mode, version, stage) -> MongoStorageRecoveryStore.read(session, database, owner, mode, version, stage)
+                        .preparation()).preparation();
+    }
+
+    private Optional<CachePreparation> readAdmittedCachePreparation(ClientSession session,
+            java.util.function.Supplier<Optional<CachePreparation>> fallback) {
+        var stages = MongoStartConfigRead.root();
+        stages.add(new Document("$project", new Document("root", MongoStartConfigRead.boundedValue())));
+        appendAdmittedPreparation(stages);
+        var row = identity.aggregate(session, stages).first();
+        var bound = MongoStartConfigRead.boundedRow(row, "binding", SINGLETON_ID);
+        var stage = MongoStartConfigRead.boundedRow(row, "setup", SINGLETON_ID);
+        var recovery = MongoStartConfigRead.boundedRow(row, "recovery", SINGLETON_ID);
+        if (row != null && row.get("root") instanceof Document root && SINGLETON_ID.equals(root.get("_id"))
+                && bound != null && stage != null && recovery != null)
+            return admittedObservationFacts(root, stage, bound, null, recovery).preparation();
+        return fallback.get();
+    }
+
+    static void appendAdmittedPreparation(List<Document> stages) {
+        var bindingFields = new Document("clusterId", 1).append("layoutId", 1).append(BINDING_VERSION, 1)
+                .append("installationId", 1).append("operationId", 1).append("generation", 1)
+                .append("mode", 1).append("defaultSourceId", 1).append("candidateHash", 1);
+        stages.add(new Document("$lookup", new Document("from", SystemCollections.STORAGE_BINDING.collectionName())
+                .append("as", "binding").append("pipeline", List.of(new Document("$match", new Document("_id", SINGLETON_ID)),
+                        new Document("$limit", 2), new Document("$project", bindingFields),
+                        new Document("$project", new Document("value", MongoStartConfigRead.boundedValue()))))));
+        stages.add(MongoStartConfigRead.boundedLookup(SystemCollections.STORAGE_SETUP, "setup", SINGLETON_ID));
+        stages.add(MongoStartConfigRead.boundedSingleton(SystemCollections.STORAGE_RECOVERY, "recovery"));
+    }
+
+    record AdmittedFacts(Optional<CachePreparation> preparation, Document version) {}
+
+    AdmittedFacts admittedFacts(ClientSession session, boolean readVersion) {
+        if (!MongoBindingReadFacts.supported(client)) return new AdmittedFacts(cachePreparationForTransaction(session), null);
         var stored = bindings.find(session, new Document("_id", SINGLETON_ID))
                 .projection(new Document("cache", 0)).first();
-        var facts = MongoBindingReadFacts.read(session, null, identity, setup, noteScopes, List.of());
-        var cluster = facts.identity();
+        var facts = MongoBindingReadFacts.read(session, null, identity, setup, noteScopes, List.of(), readVersion ? versions : null);
+        return admittedFacts(facts.identity(), facts.setup(), stored, facts.version(),
+                (owner, mode, version, stage) -> MongoStorageRecoveryStore.read(session, database, owner, mode, version, stage).preparation());
+    }
+
+    private final MongoStructureProof actuationStructures = new MongoStructureProof();
+
+    boolean supportsActuationBatch() {
+        if (!MongoReadBudget.supportsSnapshotReads(client)) return false;
+        try {
+            return actuationStructures.permits(MongoStructureProof.Kind.OBSERVATION, () ->
+                    MongoCacheMetadataStructure.simpleCollations(database, List.of(
+                            SystemCollections.PIPELINE_INTENTS, SystemCollections.OPERATOR_GENERATIONS, SystemCollections.PIPELINES,
+                            SystemCollections.CONFIG_CLUSTER_IDENTITY, SystemCollections.STORAGE_SETUP, SystemCollections.STORAGE_BINDING,
+                            SystemCollections.STORAGE_RECOVERY, SystemCollections.CONFIGURATION_VERSION)));
+        } catch (MongoCommandException failure) {
+            if (failure.getErrorCode() != 13) throw failure;
+            // Reading CONFIG collections can still succeed when the collation audit is unauthorized.
+            return false;
+        }
+    }
+
+    AdmittedFacts admittedObservationFacts(Document cluster, Document state, Document stored, Document version, Document recovery) {
+        return admittedFacts(cluster, state, stored, version, (owner, mode, binding, stage) ->
+                MongoStorageRecoveryStore.read(recovery, owner, mode, binding, () -> stage).preparation());
+    }
+
+    private interface RecoveryRead {
+        CachePreparation read(StorageSetupScope owner, StorageBinding.Mode mode, long version, Document stage);
+    }
+
+    private AdmittedFacts admittedFacts(Document cluster, Document state, Document stored, Document configuration, RecoveryRead recovery) {
         requireClusterIdentity(cluster);
         String clusterId = cluster.getString("clusterId");
         long version = cluster.getLong(BINDING_VERSION);
-        if (version == 0) return Optional.empty();
-        var state = facts.setup();
+        if (version == 0) return new AdmittedFacts(Optional.empty(), null);
         long generation = requireSetupIdentity(state, clusterId);
         try {
             if (stored == null || !clusterId.equals(stored.get("clusterId"))
@@ -414,18 +669,46 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
             if (!StorageBinding.defaultSourceId(mode).equals(defaultId)
                     || !(stored.get("candidateHash") instanceof String candidate)
                     || !candidate.equals(state.get("candidateHash"))) throw unreadable();
-            return Optional.of(MongoStorageRecoveryStore.read(session, database, owner, mode, version, state).preparation());
+            return new AdmittedFacts(Optional.of(recovery.read(owner, mode, version, state)), configuration);
         } catch (IllegalArgumentException | ClassCastException | NullPointerException invalid) {
             throw unreadable();
         }
+    }
+
+    record AlertHostFacts(Document setup,StorageBinding binding,Document schema,Document version,Document key,
+            Boolean deliveryIntentsEmpty) { }
+    AlertHostFacts admittedAlertHost(ClientSession session) {
+        return admittedAlertHost(session, false);
+    }
+    // Alert observations check live cluster, setup, binding, and recovery facts. Their callers validate the
+    // alert schema, version, and key. Full storage admission and alert writes audit the default source and
+    // global note scope independently.
+    AlertHostFacts admittedAlertHost(ClientSession session, boolean includeDelivery) {
+        return admittedAlertHost(session, includeDelivery, null);
+    }
+
+    AlertHostFacts admittedAlertHost(ClientSession session, boolean includeDelivery, MongoReadBudget budget) {
+        if(!MongoBindingReadFacts.supported(client))return null;
+        var facts=MongoBindingReadFacts.alertHost(session,database,includeDelivery,budget);var cluster=facts.identity();
+        requireClusterIdentity(cluster);long version=cluster.getLong(BINDING_VERSION);
+        // An unbound installation retains its full original admission checks.
+        if(version==0)return null;
+        long generation=requireSetupIdentity(facts.setup(),cluster.getString("clusterId"));
+        var bound = decodeBound(facts.binding(), cluster.getString("clusterId"), version, facts.setup(), generation);
+        if (facts.recovery() == null) MongoStorageRecoveryStore.read(session, budget == null ? database : budget.database(database), bound, facts.setup());
+        else MongoStorageRecoveryStore.read(facts.recovery(), bound.setup(), bound.mode(), version, facts::setup);
+        return new AlertHostFacts(facts.setup(), bound, facts.schema(), facts.version(), facts.key(), facts.deliveryIntentsEmpty());
     }
 
     boolean belongsTo(MongoClient expectedClient, String expectedDatabase) {
         return client == expectedClient && database.getName().equals(expectedDatabase);
     }
 
+    MongoConfigurationArtifactStore configurationArtifacts() {
+        return new MongoConfigurationArtifactStore(client, database, ciphers);
+    }
+
     Optional<StorageBinding> loadForTransaction(ClientSession session) {
-        verifyIndex();
         return load(session).map(Loaded::binding);
     }
 
@@ -433,8 +716,51 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         return read(session).loaded();
     }
 
+    boolean supportsAlertWriteFacts() { return MongoBindingReadFacts.supported(client); }
+
     TransactionFacts readForTransaction(ClientSession session) {
+        return read(session);
+    }
+
+    record StatusFacts(TransactionFacts facts, long revision) {
+        @Override public String toString() { return "StatusFacts[redacted]"; }
+    }
+
+    StatusFacts readStatusForStorageLifecycle(ClientSession session) {
         verifyIndex();
+        if (MongoReadBudget.supportsSnapshotReads(client)) {
+            var captured = auditedSnapshot(session, null, true);
+            if (captured.isPresent()) {
+                var snapshot = captured.orElseThrow();
+                return new StatusFacts(lifecycleFacts(snapshot), ConfigurationVersion.revision(snapshot.version()));
+            }
+        }
+        return new StatusFacts(read(session), ConfigurationVersion.read(session, versions));
+    }
+
+    TransactionFacts readForStorageNavigation(ClientSession session) {
+        verifyIndex();
+        if (MongoReadBudget.supportsSnapshotReads(client)) {
+            var captured = auditedSnapshot(session, null, false);
+            if (captured.isPresent()) return lifecycleFacts(captured.orElseThrow());
+        }
+        return read(session);
+    }
+
+    TransactionFacts readForStorageLifecycle(ClientSession session) {
+        verifyIndex();
+        return read(session);
+    }
+
+    private static TransactionFacts lifecycleFacts(AuditedSnapshot snapshot) {
+        var audited = snapshot.audited();
+        var loaded = new Loaded(audited.binding(), snapshot.stored().getString("candidateHash"),
+                audited.recovery(), audited.defaultSource());
+        return new TransactionFacts(Optional.of(loaded), snapshot.setup());
+    }
+
+    TransactionFacts readForStorageLifecycle(ClientSession session, MongoReadBudget budget) {
+        verifyIndex(sources.withTimeout(budget.operationMillis(), java.util.concurrent.TimeUnit.MILLISECONDS));
         return read(session);
     }
 
@@ -478,33 +804,75 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
         MongoStorageRecoveryStore.requireAbsent(session, database);
     }
 
+    /** Decodes a full binding audit with facts already read in the original CONFIG snapshot. */
+    CachePreparation auditedObservationBinding(Document cluster, Document stage, Document stored, Document recovery,
+            Document source, Document global, boolean conflictingResource) {
+        return auditedObservationFacts(cluster,stage,stored,recovery,source,global,conflictingResource).preparation();
+    }
+
+    record AuditedBinding(StorageBinding binding, MongoStorageRecoveryStore.Stored recovery, SourceResource defaultSource) {
+        CachePreparation preparation() { return recovery.preparation(); }
+        @Override public String toString() { return "AuditedBinding[redacted]"; }
+    }
+    AuditedBinding auditedObservationFacts(Document cluster,Document stage,Document stored,Document recovery,
+            Document source,Document global,boolean conflictingResource) {
+        requireClusterIdentity(cluster);
+        String clusterId = cluster.getString("clusterId");
+        long version = cluster.getLong(BINDING_VERSION);
+        long generation = requireSetupIdentity(stage, clusterId);
+        var binding = decodeBound(stored, clusterId, version, stage, generation);
+        var defaultSource = requireDefaultSource(stored, source, conflictingResource);
+        requireGlobalScope(global, clusterId);
+        if (recovery == null) throw unreadable();
+        return new AuditedBinding(binding,
+                MongoStorageRecoveryStore.read(recovery, binding.setup(), binding.mode(), version, () -> stage), defaultSource);
+    }
+
     private TransactionFacts readBound(ClientSession session, Document stored, MongoBindingReadFacts.Facts facts,
             String clusterId, Long version, Document state, long currentGeneration) {
+        return readBound(session,stored,facts,clusterId,version,state,currentGeneration,true);
+    }
+    private TransactionFacts readBound(ClientSession session,Document stored,MongoBindingReadFacts.Facts facts,
+            String clusterId,Long version,Document state,long currentGeneration,boolean audit) {
+        var binding = decodeBound(stored, clusterId, version, state, currentGeneration);
+        SourceResource defaultSource = null;
+        if (audit) {
+            String defaultId = binding.defaultSourceId();
+            var source = sources.find(session, new Document("_id", defaultId)).first();
+            defaultSource = requireDefaultSource(stored, source, facts == null ? hasOtherResource(session, defaultId) : facts.conflictingResource());
+            var global = facts == null ? noteScopes.find(session, new Document("_id", new Document(BINDING_VERSION, version)
+                    .append("namespace", "pdk.global-state"))).first() : facts.global();
+            requireGlobalScope(global, clusterId);
+        }
+        return new TransactionFacts(Optional.of(new Loaded(binding, stored.getString("candidateHash"),
+                MongoStorageRecoveryStore.read(session, database, binding, state), defaultSource)), state);
+    }
+
+    private SourceResource requireDefaultSource(Document stored, Document source, boolean conflictingResource) {
+        if (source == null || !DEFAULT_ROLE.equals(source.get(SYSTEM_ROLE_FIELD)) || conflictingResource) throw unreadable();
+        var decoded = codec.decode(source);
+        if (!(decoded instanceof SourceResource resource)
+                || !CanonicalHash.of(resource).equals(stored.get(SOURCE_HASH_FIELD))) throw unreadable();
+        return resource;
+    }
+
+    private StorageBinding decodeBound(Document stored, String clusterId, Long version, Document state, long currentGeneration) {
         try {
             if (stored == null || !clusterId.equals(stored.get("clusterId"))
                     || !MongoConfigurationDomain.LAYOUT.equals(stored.get("layoutId"))
                     || !version.equals(stored.get(BINDING_VERSION))) throw unreadable();
-            StorageSetupScope scope = new StorageSetupScope(clusterId, stored.getString("installationId"),
+            var scope = new StorageSetupScope(clusterId, stored.getString("installationId"),
                     stored.getString("operationId"), stored.getLong("generation"));
-            StorageBinding.Mode mode = StorageBinding.Mode.valueOf(stored.getString("mode"));
+            var mode = StorageBinding.Mode.valueOf(stored.getString("mode"));
             String defaultId = stored.getString("defaultSourceId");
             requireBoundSetup(state, scope, version, defaultId, currentGeneration);
-            Document source = sources.find(session, new Document("_id", defaultId)).first();
-            if (source == null || !DEFAULT_ROLE.equals(source.get("systemRole"))
-                    || (facts != null ? facts.conflictingResource() : hasOtherResource(session, defaultId))
-                    || !stored.get("sourceHash").equals(CanonicalHash.of(codec.decode(source)))) throw unreadable();
             String cacheJson = ciphers.current().decrypt(bindingContext(clusterId), "cache-binding", stored.getString("cache"));
-            StorageBinding.Connection cache = decodeConnection(cacheJson);
-            String candidateHash = fingerprint(mode, cacheJson, stored.getString("sourceHash"));
-            if (!candidateHash.equals(stored.get("candidateHash")) || !candidateHash.equals(state.get("candidateHash"))) throw unreadable();
-            Document global = facts != null ? facts.global() : noteScopes.find(session, new Document("_id", new Document(BINDING_VERSION, version)
-                    .append("namespace", "pdk.global-state"))).first();
-            requireGlobalScope(global, clusterId);
-            StorageBinding binding = new StorageBinding(scope, mode, version, defaultId, cache);
-            return new TransactionFacts(Optional.of(new Loaded(binding, candidateHash,
-                    MongoStorageRecoveryStore.read(session, database, binding, state))), state);
+            var cache = decodeConnection(cacheJson);
+            String candidate = fingerprint(mode, cacheJson, stored.getString("sourceHash"));
+            if (!candidate.equals(stored.get("candidateHash")) || !candidate.equals(state.get("candidateHash"))) throw unreadable();
+            return new StorageBinding(scope, mode, version, defaultId, cache);
         } catch (NullPointerException | IllegalArgumentException | ClassCastException invalid) {
-            // Stored or decrypted values may contain credentials. Never attach parser input or causes.
+            // Stored or decrypted values may contain credentials. Do not attach parser input or causes.
             throw unreadable();
         }
     }
@@ -544,6 +912,7 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
     private <T> T transaction(Function<ClientSession, T> body, Runnable requireCommit) {
         try (ClientSession session = client.startSession()) {
             return session.withTransaction(() -> {
+                MongoStructureFailureScope.beginCallback();
                 requireActive.run();
                 requireCommit.run();
                 T result = body.apply(session);
@@ -631,7 +1000,8 @@ public final class MongoStorageBindingStore implements StorageBindingStore {
     }
 
     record TransactionFacts(Optional<Loaded> loaded, Document setup) {}
-    record Loaded(StorageBinding binding, String candidateHash, MongoStorageRecoveryStore.Stored recovery) {
+    record Loaded(StorageBinding binding, String candidateHash, MongoStorageRecoveryStore.Stored recovery, SourceResource defaultSource) {
         CachePreparation cachePreparation() { return recovery.preparation(); }
+        @Override public String toString() { return "LoadedStorageBinding[redacted]"; }
     }
 }

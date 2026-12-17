@@ -14,7 +14,7 @@ import java.util.UUID;
 
 /** A target's operator identity and schema are independent of the default cache's runtime authority. */
 final class MongoCacheOperatorDatabases {
-    private static final List<SystemCollections> TABLES = List.of(SystemCollections.CACHE_IDENTITY,
+    static final List<SystemCollections> TABLES = List.of(SystemCollections.CACHE_IDENTITY,
             SystemCollections.CACHE_SCHEMA_MIGRATIONS, SystemCollections.CACHE_NEST_STATE, SystemCollections.CACHE_NEST_SHAPES);
     private MongoCacheOperatorDatabases() {}
 
@@ -76,9 +76,18 @@ final class MongoCacheOperatorDatabases {
         if (binding == null) throw MongoCachePipelineAccess.fenced();
         var structure = new MongoCacheMetadataStructure(target, MongoRateHistoryStore.DEFAULT_RETENTION);
         for (var table : TABLES) structure.verifyFacet(table);
+        return requireOwner(session, target, binding);
+    }
+
+    static String requireOwner(ClientSession session, MongoDatabase target, OperatorDatabaseBinding binding) {
+        if (binding == null) throw MongoCachePipelineAccess.fenced();
         var identities = SystemCollections.CACHE_IDENTITY.on(target);
         if (!identity(target, binding).equals(identities.find(session, new Document("_id", "operator")).first())
                 || identities.countDocuments(session) != 1) throw unavailable();
+        return requireSchema(session, target);
+    }
+
+    static String requireSchema(ClientSession session, MongoDatabase target) {
         var versions = SystemCollections.CACHE_SCHEMA_MIGRATIONS.on(target);
         Document version = versions.find(session, new Document("_id", "operator")).first();
         if (version == null || !version.keySet().equals(Set.of("_id", "installedVersion", "phase", "epoch", "operationId"))
@@ -89,7 +98,7 @@ final class MongoCacheOperatorDatabases {
         catch (IllegalArgumentException bad) { throw unavailable(); }
         return operationId;
     }
-    private static Document identity(MongoDatabase target, OperatorDatabaseBinding binding) {
+    static Document identity(MongoDatabase target, OperatorDatabaseBinding binding) {
         var scope = binding.scope();
         return new Document("_id", "operator").append("formatVersion", 1).append("layoutId", MongoConfigurationDomain.LAYOUT)
                 .append("purpose", "OPERATOR").append("clusterId", scope.clusterId()).append("bindingVersion", scope.bindingVersion())

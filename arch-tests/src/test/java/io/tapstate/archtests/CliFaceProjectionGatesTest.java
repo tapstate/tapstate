@@ -78,7 +78,7 @@ class CliFaceProjectionGatesTest {
      * registry with no verb must turn this gate red, and deleting its entry is how it earns one.
      */
     private static final Set<String> DEFERRED_WITH_NO_VERB = Set.of(
-            "ai-provider.get", "ai-provider.replace", "ai-provider.delete", "ai-provider.check",
+            "ai-provider.get", "ai-provider.replace", "ai-provider.delete", "ai-provider.check", "ai-provider.models",
             "pipeline-draft.assistant", "pipeline-draft.assistant-validate",
             "auth.current-user",
             "connector.get",
@@ -88,7 +88,7 @@ class CliFaceProjectionGatesTest {
             "pipeline.get", "pipeline.list", "pipeline.layout.get", "pipeline.layout.update", "pipeline.create", "pipeline.update",
             "pipeline.catalog",
             "pipeline-draft.list", "pipeline-draft.get", "pipeline-draft.create", "pipeline-draft.replace",
-            "pipeline-draft.delete", "pipeline-draft.preview", "pipeline-draft.publish", "pipeline-draft.rebase",
+            "pipeline-draft.delete", "pipeline-draft.preview", "pipeline-draft.node-models", "pipeline-draft.publish", "pipeline-draft.rebase",
             "pipeline.preview",
             "sample-source.list", "sample-source.install", "state-store.connect", "view.list",
             "user.create", "user.passwd", "user.list");

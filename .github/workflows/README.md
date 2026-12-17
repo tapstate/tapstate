@@ -6,10 +6,16 @@ explains the placement; the reviewer assesses the cost. `catalog-scripts` runs
 `one-verify.sh` and its smoke cases against the actual workflows. Changes to the
 trigger policy or test ownership must retain those regressions.
 
-`ci.yml` owns one complete reactor test suite, distributed over its existing
-shards and admitted by the `build` aggregate. Automatic feature-branch testing
-runs on pull request creation and updates. `push` tests the integration branch
-`main` and release tags `v*`; it does not also run the suite for a feature branch.
+`ci.yml` owns the sharded reactor suite admitted by the `build` aggregate.
+Pull requests and pushes to `main` run all discovered unit and architecture
+tests plus the integration methods, examples, and classes in
+[`ci-fast-integration.json`](../ci-fast-integration.json). New integration
+tests join full regression automatically. Release SonarQube dispatches on
+version tags use the same test selection as pushes to `main`. The workflow
+builds coverage at the tagged commit and checks the quality gate for that
+version. Ordinary manual CI runs the full reactor, including on tags.
+Automatic feature-branch testing runs on pull request creation
+and updates.
 This avoids a second suite both when a pull request already exists and when it
 is opened after a branch push. Before opening a pull request, explicitly run
 `gh workflow run ci.yml --ref <branch>` when CI validation is needed. Manual runs
@@ -20,6 +26,59 @@ Sonar concurrency group with cancellation disabled so in-flight server analyses
 finish. A newer PR update can therefore wait for the active run.
 Fork pull requests retain the same tests and explicit missing-secret Sonar
 notice; manual trusted Sonar analysis remains a separate maintainer action.
+
+## Prose-only pull requests
+
+The planner uses the classifier and its controls from the event's base commit to
+inspect the original PR commit identities and complete Git diff. A base without
+those controls selects full CI.
+Changes limited to regular, non-executable root README, contribution, security,
+code-of-conduct or changelog pages, or Markdown pages under `docs/`, use the
+lightweight documentation route. Existing documentation and hygiene gates still
+run. The stable `installer`, `build` and `sonarqube` checks explicitly report that compilation,
+tests, images and analysis were not evaluated. No test or coverage receipts are
+invented for this route.
+
+Code, scripts, fixtures, build files, workflows, mixed changes, symlinks,
+executable files and unknown comparisons retain full CI. Main pushes, release
+tags and manual dispatch always retain full CI, including documentation-only
+commits. The routing fixtures run in the planner; workflow shape controls retain
+the full suite and required check names.
+
+## Editable Pipeline models
+
+The app PR/main integration shard runs `DraftModelSaveRefreshIT` against MongoDB.
+The source-swap case counts actual column derivations after saving a draft. The
+affected Filter must run once and the independent Filter must run zero times.
+The HTTP case compares the selected model ID with a Jet sample preview and
+counts database commands for saved, cold and warm queries. It exercises cursor
+continuation on a 130-table source. The Mongo integration shard checks calculation
+lease takeover and retention of current and pending snapshots. Track longer
+running latency trends in Nightly. The PR assertions cover operation counts.
+
+The JS parser and output-model unit tests cover field presence, nullability and
+the output of each emit or return. The draft HTTP case verifies how those fields
+reach a target selector. PR and main run `a-script-emits-two-distinct-rows`
+with the built-in file connector in both execution modes. It checks the two
+row images captured by successive emits and the final count after returning
+null. Nightly runs the MySQL and MongoDB example
+`a-script-reshapes-the-assembled-document` with the published connectors to
+verify the document rewritten by a child insert after Nest.
+
+## Target match fields
+
+PR and main run the unit cases for stopped target selection, key pairing,
+source retention and writer coverage. `NativeStoppedTerminalRecheckTest`
+changes the configuration revision, desired state, execution plan or checkpoint during
+comparison and verifies that the original stop can no longer authorize it.
+
+The full connector suite runs `a-filtered-order-matches-its-renamed-key` and
+`renamed-tables-choose-their-own-match-fields` in both execution modes.
+`ExplicitTargetKeyIT` also interrupts the preparation write on a local replica
+set. It checks that private windows, shared subscriptions and target receipts
+survive the failure, then retries the same selection and checks the queued
+changes. These cases require the published MySQL and MongoDB connectors.
+Managed Atlas checks use the controlled fixture in `RealMySqlToAtlasPipelineIT`.
 
 ## Hundred-table verification
 
@@ -45,30 +104,135 @@ The independent entry requires a fresh report with one executed test and zero
 skips. It supplements the normal shard result and does not replace aggregate
 admission.
 
-## Nightly Test
+## Nightly Basic Test and Nightly Feature Test
 
-`nightly-test.yml` runs at 01:00 Asia/Shanghai and can be run manually from
-`main`. It checks real connectors, the full Join performance matrix, native
-CLI and MCP bundles for four platforms, the paired Cloud and OP image smoke,
-release-script self-tests, and distribution completeness. Release calls the
-same checks for its own selected source and Web revisions. Nightly only stores
-Actions artifacts. GitHub Release, GHCR pushes and Cloud registration belong
-to the separate release workflow.
+`pipeline-performance-health.yml` reconciles the daily Nightly slot from
+01:06 Asia/Shanghai. It dispatches a `nightly-batch.yml` run with one pinned
+default-branch revision from the coordinator event admitting the slot for both
+suites. A missed slot uses the revision of the first coordinator event that
+can admit it. Recovery preserves that revision across further attempts.
+Basic and Feature run independently. Recovery keeps the original slot and
+source and selects only a suite with no recorded test execution. If the old
+daily schedule already launched a run on the cutover date, the new schedule
+starts on the following date. The
+performance handoff reads a terminal Basic group with actual test execution.
+It retains its own version selection, seven-hour budget and notification policy.
+See [Test placement](#test-placement) for the selection rules.
 
-Configure the repository Actions secret `NIGHTLY_FEISHU_WEBHOOK` with the
-target Feishu group's bot URL. Scheduled failures send one message with the
-failed jobs and the Actions run link. Manual runs and scheduled successes
-are silent.
+Feature also retains native CLI and MCP bundles for four platforms, paired Cloud
+and OP image smoke, release-script self-tests and distribution completeness.
+A manual Nightly Test Batch can select both groups or one group. The direct
+suite workflows still support individual diagnostics, including `reactor-only`
+and an earlier pinned `source-sha` with a split policy. For older source revisions,
+use the original full scope of the legacy, manual-only `nightly-test.yml`.
+Nightly stores Actions artifacts; publication and registration belong to release.
+
+An automated CI follow-up supplies a canonical UUID in `automation-key`,
+`scope=both` and an exact default-branch `source-sha`. The request cannot also
+select a daily slot or generation. Both source artifacts retain the same
+`automation_key` and actual tested source. Its title includes `Auto <UUID>`
+so a dispatcher can reconcile a request whose response was lost. These batches
+run Basic and Feature and produce no performance handoff or batch messages.
+The report consumer also excludes this explicit purpose during fallback recovery.
+
+Release requires complete first-attempt Basic and Feature evidence for the same
+pinned commit and the default upstream connector-input mode. It reuses eligible
+results, waits for active runs and dispatches whichever suites are missing under
+one shared waiting deadline. Full and partial profiles remain distinct, and each
+suite verifies its own connector inputs. No cross-suite connector-digest equality
+or performance gate is added. Earlier source revisions retain their original
+full Nightly evidence path. Maintenance patches also use that full manual
+workflow, which validates the pinned backend, Web commit and patch version.
+Release still builds and checks the pinned
+CLI/MCP, OP/Cloud and distribution artifacts.
+
+Release temporarily omits the separate required-main-CI status lookups in its
+pin and gates jobs. The complete Nightly evidence gate must pass before release builds start.
+
+For a pre-merge OP candidate, select the Runtime work branch and pass the
+matching full Web commit SHA as `candidate-op-web-sha` in Nightly Feature Test. It runs the same
+on-prem image and native archive build used for release. Download the archive
+and checksum from the run's Actions artifacts. The candidate runs only the
+on-prem build and its packaging checks.
+
+The batch retains first-attempt notification intents independently of test
+results. A scheduled Basic report is for the test group, and a scheduled
+Feature report is for the Nightly owner. A manual full run produces one combined
+private report. Direct single-suite runs, release runs and reruns do not create
+batch messages. The scheduled Basic report uses the existing Basic group
+webhook. The authorized delivery host uses `consume-nightly-delivery.py` and
+the Feishu CLI to confirm that group message and send and confirm the owner
+reports. The delivery host can inspect one run or a time window using the
+same durable receipt ledger. An ambiguous send requires readback before it
+can be retried. To reconcile a Basic webhook that returned an ambiguous
+response, an operator with repository tag write access runs
+`consume-nightly-delivery.py --confirm-basic-receipt --run RUN_ID` with the
+configured group and ledger. The command verifies the existing message in
+that group and records the matching reservation without sending another
+message. The webhook
+also serves already-started legacy batches.
+Performance notifications use their existing channel.
+
+## Nightly Maven prewarm
+
+The full reactor and connector witness shards use one Maven preparation job.
+It resolves through the TapData Nexus Central proxy, publishes a verified
+repository for offline shard builds, and retains stable downloads across runs.
+Each new Nightly resolves moving SNAPSHOTs again. A retry of an existing Nightly
+uses that run's original sealed repository.
+
+Run the preparation alone from a terminal or the Actions tab on the default
+branch. The workflow skips test shards, images, and distribution builds.
+
+```sh
+gh workflow run nightly-maven-prewarm.yml --ref main -f mode=resume
+gh workflow run nightly-maven-prewarm.yml --ref main -f mode=clean
+```
+
+- `resume` continues compatible stable downloads retained by a failed prewarm.
+  Without newer unfinished progress, it starts from the latest verified cache.
+- `clean` starts with an empty local repository. The previous verified cache
+  remains usable until the replacement passes offline verification.
+- Maven commands that encounter a Central HTTP 429, or time out after making
+  download progress, get up to three attempts in the same job. If preparation
+  fails, the job retains stable downloads for a new `resume` dispatch.
+  Nightly uses the verified cache.
 
 ## Real connector fixture inputs
 
-The real-connectors workflow is called by Nightly Test and release. Its default
+The real-connectors workflow is called independently by both Nightly suites. Its default
 Nightly input policy builds seven checked upstream connector kinds,
 including `mongodb-atlas` and `aws-rds-mysql`. Connector production uses Maven
 3.9.16 with a verified distribution checksum. Its snapshot manifest, sealed JAR
 set and witness admission must agree; adding unchecked files to a cache is not
 a replacement for building the selected artifacts. For a pinned-artifact
 comparison, choose the `release` connector input policy on a manual Nightly run.
+
+Feature Connector keeps ten workers. The planner reserves the declared default-fork
+classes and balances the remaining witnesses by measured duration, putting at least
+one published example on each reused-JVM worker. Test classes stay whole; published
+specifications run as one unit with both tiers. The duration file uses conservative
+observations from five Nightly batches, including observed lower bounds for truncated
+runs. Register each new witness in the duration file and review that its fixtures
+can run with the shared JVM and alongside other jobs. Use a measured timing or an
+explicit `null` for a reviewed witness awaiting timing. The planner budgets 180
+seconds for a provisional entry and rejects unregistered witnesses. Keep witnesses
+requiring the default-fork profile on the declared exception list.
+
+The Feature matrix includes setup and evidence in its 45-minute daily target and
+60-minute job cap. The planner adds a 210-second allowance to estimated test time
+and reports over-budget workers. Reaching the daily target emits a warning and
+lets tests continue. The job stops selected tests at minute 53 to retain available
+receipts and reports. Partial coverage still fails admission. A Basic + Feature batch caps its Reactor matrices
+at two workers per lane and its native CLI matrix at three. With ten Connector
+workers per lane, this leaves three concurrent jobs for the image and gate branches.
+
+For pre-merge diagnostics, manually dispatch Nightly Feature Test on a non-default
+branch with `connector-only=true` and the exact branch head. This mode uses
+upstream connector inputs and records partial evidence. It runs the Feature
+connector plan, workers and aggregate without entering the Cloud build, Reactor,
+CLI, distribution or full Feature gate. External live Atlas fixtures require
+the ordinary controlled workflow.
 
 External managed Atlas acceptance is temporarily deferred under
 [#702](https://github.com/tapstate/tapstate/issues/702). The exact four live classes
@@ -115,7 +279,9 @@ the repository's Actions secrets before using that notification:
 
 The request carries the version and source revision; `git.extra` records the
 image tag, immutable image reference, digest, release URL, and workflow URL.
-Cloud provisioning continues to select the image by its version tag. Publication
+It also records whether the checked Cloud Boot JAR contains the managed
+Bedrock runtime configuration. The Cloud control plane can use this record
+to pin managed Bedrock launches to the approved image digest. Publication
 and registration share a cross-version concurrency queue so a delayed older
 insert cannot overtake the newer version's registration. Older
 release lines and releases already overtaken when the notification checks
@@ -148,14 +314,14 @@ branch to build both repositories at the selected ref (the branch must exist in
 both repositories). Select `minor`, `patch`, or `major`; the version calculator
 uses the tagged `main` history so an unmerged feature branch does not need a
 release tag ancestor. The selected ref still supplies the Tapstate and Web source.
-Dev runs create no Git tags or releases. Main may replace the shared candidate
-version's `-dev` tag; each feature build publishes a tag with the Tapstate source
-SHA suffix for manual validation without changing main's image or the dev catalog.
+Dev runs create no Git tags or releases. Each run of this workflow publishes
+the shared candidate tag and registers the image in the dev catalog. For a
+temporary test on one Cluster, use the branch-pair workflow below.
 
 | Lane | Image | Version tag policy |
 | --- | --- | --- |
-| Cloud dev from main | `ghcr.io/tapstate/tapstate-cloud:<version>-dev` | Replaced by another main dev build of that version |
-| Cloud dev from a branch | `ghcr.io/tapstate/tapstate-cloud:<version>-dev-<tapstate-sha>` | Source-specific tag; cannot replace main's candidate |
+| Cloud dev publication | `ghcr.io/tapstate/tapstate-cloud:<version>-dev` | Replaced by another dev publication of that version |
+| Temporary branch pair | `ghcr.io/tapstate/tapstate-cloud:<version>-dev-<manifest-hash>` | Identifies the verified OCI index for one build |
 | Cloud release | `ghcr.io/tapstate/tapstate-cloud:<version>` | Independently rebuilt by release; different bytes cannot overwrite an existing tag |
 
 Configure the `cloud-ghcr-dev` environment with the dev `VITE_CLOUD_CONSOLE_URL`
@@ -188,12 +354,10 @@ successful public push and digest readback, it registers `<version>-dev` with th
 main and Web revisions, image tag, digest reference, and workflow run URL. The
 caller rejects production endpoints and checks the returned record against the
 published image. It never follows redirects, logs credential-bearing response
-bodies, or retries a write whose delivery is uncertain. The API returns HTTP 409
-with `cluster.version-duplicate` for an existing version; the dev caller reports
-that it kept the first catalog record and completes without updating it. Other
-conflicts and authentication failures still fail the workflow. Rebuilds can
-replace the image tag while the catalog retains the first registration's Git
-and image metadata; use the current run summary for the rebuilt image's digest.
+bodies, or retries a write whose delivery is uncertain. The API returns HTTP 201
+for a new version and HTTP 200 when it refreshes an existing dev version in
+place. The caller checks the returned digest and provenance on both responses
+and reports the saved listing state. A conflict fails registration.
 The workflow maps `CLOUD_CLUSTER_VERSION_RELEASE_TOKEN_DEV` into the caller's
 `CLOUD_CLUSTER_VERSION_RELEASE_TOKEN` environment variable. A GitHub Secret alone
 does not configure the control plane's token.
@@ -206,19 +370,277 @@ with its own environment configuration and approval. This lane adds no automatic
 PR/main test suite; its runner cost is incurred on manual dev dispatch and once
 per release attempt after the release gates pass.
 
-Choose a location for new work before adding a workflow:
+## Cluster image from selected branches
 
-- Add ordinary unit, integration, or specification tests to the existing
-  reactor. Source discovery assigns them to the existing shards; do not copy a
-  full-reactor Maven test invocation into another automatic job or workflow.
-- Use a separate path- or label-gated lane for a distinct, expensive capability
-  whose evidence cannot come from the ordinary suite. Run only that capability's
-  selected tests, and explain its trigger and additional runner cost in review.
-- Put broad external-system, upstream-drift, and trend measurements in a
-  scheduled lane, with manual dispatch for investigation and release consumers.
-  Preserve a stable, non-matrix aggregate name when another workflow requires
-  its check. New required checks must execute on every event that requires them;
-  do not hide one behind a path or label filter.
+`build-cluster-image.yml` is the manual lane for packaging a Cloud cluster image
+from any Tapstate and tapstate-web branch pair. Fill `tapstate_branch` and
+`tapstate_web_branch` (default `main`); the run builds the Cloud Web bundle from
+the Web commit, the Boot JAR from the Tapstate commit, stages the locked
+connector seed, verifies both image platforms, and publishes
+`ghcr.io/tapstate/tapstate-cloud:<next-minor>-dev-<manifest-hash>`. The version calculator counts
+up from the tagged `main` history, so a feature branch needs no release tag of
+its own. The lane runs no test suite: the Boot JAR is packaged with
+`-DskipTests`, so test sources still compile for the modules that publish
+test-jars but no test executes. The Web step only bundles its pinned checkout,
+and the image check before the push is a packaging assertion.
+
+The job summary and the `json` job output carry the branch pair, build version,
+digest reference, tag, Web commit id, and run URL. Unlike the dev lane above,
+this workflow uses the full SHA-256 of the verified OCI index as the tag suffix,
+including for a main/main build. It skips dev catalog registration. Use the
+digest reference to update the selected Cluster. It uses the same
+`cloud-ghcr-dev` environment and Public `tapstate-cloud` package, so the branch
+policy of that environment must allow the selected Tapstate ref.
+
+## Maintenance releases
+
+Prepare the maintenance branch first. After the reviewed backports have landed
+and the required checks pass on the exact branch head, dispatch **Release** from
+`main` with **Maintenance tag** set to the latest published tag of that minor.
+The supported range starts at `v0.9.0` and includes the current minor of the
+current major. For example, with `v0.9.0` as Latest, selecting `v0.9.0` releases
+`v0.9.1` from `maintenance/0.9` and makes it Latest. If `v0.10.0` has shipped,
+a patch to `maintenance/0.9` preserves `v0.10.0` as Latest. A mainline release
+leaves **Maintenance tag** empty and selects the bump.
+
+- The release maintainer creates the Tapstate maintenance branch from the
+  selected tag. Create the same branch in Web or Skills only when that
+  repository has a reviewed backport. Use each repository's own matching tag
+  as its base. Review and merge the backports by PR. Release pins the branch
+  head or the base tag in an unchanged companion.
+- Before creating the maintenance branch, apply the lifecycle ruleset and the
+  separate PR approval, code owner, required CI, and force-push ruleset. Use a
+  required check that also runs on the exact maintenance-branch commit. If a
+  historical tag has no code owners, add the repository's designated reviewers
+  in the initial reviewed maintenance PR and ensure ownership is enforced
+  before shipping. The first maintenance PR also supplies any missing
+  maintenance CI triggers. In Tapstate that PR carries the protected maintenance
+  trigger exception in the CI budget check, the installer selection guard, and
+  removal of the legacy CI tag trigger.
+- Keep the selected maintenance branch heads steady until Nightly validates
+  the pinned inputs. Read the resolved references and SHAs in the Release
+  summary before approving. After verifying the release tags and artifacts,
+  the maintainer can delete the maintenance branches. Use the newly published
+  tag as **Maintenance tag** for the next maintenance patch.
+- To resume same-minor patches from `main` after a maintenance release, include
+  the latest published tag of that minor in `main` during release closeout. Use
+  a reviewed PR and a merge that preserves the tag's ancestry. The version
+  write-back PR updates the pins. Once the tag is an ancestor of `main`, a
+  mainline `patch` counts up from it. For example, bringing `v0.9.2` into
+  `main` lets the next mainline patch use `v0.9.3`.
+
+## Shared delivery verification
+
+The Shared delivery verification workflow prepares evidence for the approved
+scope of a same-repository PR to main. It starts on a PR update and can also be
+dispatched from the published PR branch with a PR number and the current full
+head SHA. The branch ref scopes preparation away from the main Nightly queue
+and its cache writes. It runs selected Maven test methods and matches
+approved targets against exact JUnit case names, including parameter instances.
+Case IDs use `Class#method` or `Class#method(types)[index]`; qualify ambiguous
+class names with the Java package. Targets requiring another execution mode
+still need their original evidence.
+
+Review the attempt-specific raw artifact, generated summary, and run logs alongside the candidate's
+test, build, and fixture changes. The JUnit was produced by the candidate;
+verify the cases independently when those changes make its evidence inconclusive.
+A newer update lets an active run retain its evidence, while the final scope and
+commit check withholds stale drafts.
+An all-passing, current run includes an unsigned draft for the maintainer to
+publish. Use the existing Ready procedure after publishing the draft. A failed,
+skipped, duplicate, or missing target, unsuccessful Maven invocation, or changed
+scope or candidate produces no draft. The normal checks and review still run.
+
+## Test placement
+
+Add new tests to the existing Maven reactor. Classify a new test or a material
+change to its behavior during development. Read the fixture, relevant product
+entry point and business assertion. Keep an existing assignment for a pure
+rename, updating the selector to the new path.
+
+| Stage | Purpose and selection |
+| --- | --- |
+| Nightly Basic Test | Review first for core workflow and architecture promises. Select a representative assertion that fills a gap or proves an existing promise more directly. This includes ordinary delivery and failure under which it must remain safe. |
+| Nightly Feature Test | Review next for functional behavior, module coordination, compatibility, concurrency or failure variants beyond the current representative coverage. |
+| PR tests | Cover the candidate change with the smallest discriminating case. Basic and Feature cases can also be selected. Today's execution keeps the reviewed [fast selection](../ci-fast-integration.json) and the default unit discovery. |
+
+Record the test scope independently from placement. L0 is local logic or a
+static contract, L1 is one module, L2 is coordination, and L3 exercises the full
+product or a system recovery. Names and dependencies help locate the code.
+The assertion determines placement. Keep current `Test`, `IT`, and example names.
+
+PR and main run `NodeModelDerivationTest` for ordered key components, field
+origins and operator cardinality. `MapTransformTest` checks the runtime numeric
+values on direct rename and computation. The Nest tests compare inferred fields
+with the documents produced by flat embeds and rollups. The focused runs covered
+20 model cases, one numeric Map case, two flat rendering cases and 19 rollup
+cases, with zero skips. The packaged OP acceptance uses MySQL and MongoDB to
+compare Builder candidates, published columns, pinned start versions and rows
+after dropping or renaming part of a composite key. External connector and
+performance trend coverage stays in the Nightly lanes.
+
+For a review-only recommendation, put the inspected evidence in an array of
+objects in a JSON file and run:
+
+```sh
+python3 .github/scripts/test-classification.py recommend --facts /path/to/evidence.json
+python3 .github/scripts/test-classification.py check-candidate
+```
+
+Each record identifies the Maven `module`, test `class` and, when relevant,
+`example`. Add `boundary` (`local`, `static_architecture`, `module`,
+`collaboration`, or `product`), `behavior` (`core`, `architecture`,
+`functional_design`, `module_coordination`, or `localized_regression`), the
+`promise` asserted, and an `evidence` array of source `path` and `line` objects.
+For core and architecture cases, set `coverage_relation` to `gap`, `stronger`,
+or `variant` after comparing the actual assertion with existing coverage.
+The tool applies the placement rules to these supplied observations.
+
+Accepted automatic recommendations keep `auto` provenance. Preserve
+`manual` overrides with the person, scope and reason. Legacy assignments with
+unknown provenance and unresolved recommendations require review. Review
+changes in stage, scope or execution modes before reducing coverage.
+The candidate policy is review-only. Its `nightly` values record proposed
+placements. A row whose `previous_assignment.assignment_source` is
+`pending_review` must retain `execution_disposition` as
+`preserve_baseline_pending_provenance`. Its proposed `auto` recommendation
+records the new semantic rule while the prior placement stays effective until
+its provenance is reviewed. `check-candidate` reports proposed counts separately
+from `effective_nightly_counts` and lists `blocked_provenance_moves`.
+A maintainer can resolve a prior automatic assignment by adding a
+`provenance_review` object to the candidate row. Retain the original
+`previous_assignment` as audit evidence. Record `assignment_source: "auto"`,
+`nightly` matching the current baseline stage, `baseline_policy_sha256`
+matching the active policy digest, and nonblank `reviewed_by`, `reason`, and
+`evidence` identifying the review and its supporting record. Remove
+`execution_disposition` only after recording that review. The validator checks
+the binding and required fields. The PR reviewer verifies the reviewer's
+authority and the referenced evidence. An unresolved prior manual override
+continues through explicit manual placement review. The tool accepts automatic
+provenance resolution only, and leaves active execution under the active policy.
+For example, a reconciled candidate row can carry this review record:
+
+```json
+"provenance_review": {
+  "assignment_source": "auto",
+  "nightly": "feature",
+  "baseline_policy_sha256": "<active policy digest>",
+  "reviewed_by": "<maintainer>",
+  "reason": "<why the earlier assignment was automatic>",
+  "evidence": "<review record URL or repository location>"
+}
+```
+
+The runtime still reads
+[ci-test-classification.json](../ci-test-classification.json), which accepts
+`R-BASIC` and `R-FEATURE` reasons.
+
+If the active policy changes, reconcile the candidate against that exact policy
+before running either candidate command. Compare each candidate's selector and
+`previous_assignment` with the updated active entry and review its rationale,
+provenance and required execution modes. Preserve explicit manual overrides and
+keep unresolved prior placements effective. After that comparison, update the
+candidate's `baseline` commit, policy digest and rule revision to the active
+policy. Updating only the digest does not establish that reconciliation. The
+`check` command prints the active digest and rule revision. Use a separate
+reconciled candidate file while reviewing the change:
+
+```sh
+python3 .github/scripts/test-classification.py check
+python3 .github/scripts/test-classification.py recommend --facts /path/to/evidence.json --candidate /path/to/reconciled.json
+python3 .github/scripts/test-classification.py check-candidate --candidate /path/to/reconciled.json
+```
+
+Unit and architecture tests retain automatic PR discovery and default nightly
+Basic placement; configuration can explicitly override their nightly assignment.
+Integration classes and every published `spec.e2e.yml` require an accepted
+assignment. Run these checks before review:
+
+```sh
+python3 .github/scripts/test-classification.py inspect
+python3 .github/scripts/test-classification.py check
+```
+
+`inspect` lists unconfigured cases and source paths for semantic review; it does
+not infer business meaning from keywords. `check` rejects missing, conflicting,
+stale or unknown assignments and proves the disjoint complete nightly partition.
+New methods inherit their class assignment, so changed responsibilities must
+trigger a review even when the checker is green. Split mixed-purpose classes
+when their normal and exceptional contracts need different nightly placement;
+retain all fixtures, invocations and assertions. Published examples retain both
+their synthetic and real-connector execution contexts; one cannot substitute
+for the other. Approved connector deferrals remain explicit, never passed.
+
+The PR selection may intentionally overlap the nightly selection. Expanding the
+fast list requires the critical path, per-change feedback rationale and measured
+cost. Reuse a smoke test, a single-invocation method or one published example
+where practical; the approved hundred-table witness remains selected. An
+unqualified class selection includes future methods.
+
+A product change still needs a discriminating end-to-end case under the
+[contribution guide](../../CONTRIBUTING.md#end-to-end-cases). For a nightly-only
+case, add it in the PR, run its focused command locally and record the result.
+Keep mutation evidence for changed end-to-end assertions and failing/passing
+observations for bug regressions. Existing PR tests, build, Sonar and review
+requirements remain; daily Nightly adds no merge gate. Follow existing defect
+handling if evidence attributes a defect to the current PR.
+
+The initial split preserves the current execution contexts and conditional skips.
+It does not enable opt-in browser peers, Cloud environments, performance runner
+entry points or unavailable connector fixtures. Reports retain skipped and
+zero-case coverage gaps separately; these are not successful test executions.
+Partition admission checks selected example identities without changing their
+existing conditions. The dedicated connector lane retains its existing strict
+zero-skip admission and approved explicit deferrals.
+
+### Evidence for report conclusions
+
+| Conclusion | Evidence required | If evidence is incomplete |
+| --- | --- | --- |
+| A candidate has a valid automatic placement | The recorded rule revision, stage and layer agree. Prior placement provenance is resolved before a proposed move can take effect. | Keep the active placement effective and report what needs review. |
+| Existing PR CI covers a candidate | The case identity is bound to the tested source and the independently verified baseline can execute it in its required context. Method-level narrowing also needs enough old and new source evidence to account for shared setup and affected callers. Python discovery membership requires independent per-case evidence from the same tested checkout. A configured command or a suite count establishes suite-level information. | Retain the candidate and applicable fallback. Report which coverage remains unproven. |
+| A planned Nightly run accepted the original invocation | The eligible batch follows the first failure. Its tested commit contains the fix, and its reports identify the original case, parameters and execution mode. A required fixture needs case-scoped evidence that it actually ran. An enum ordinal needs the verified provider at the tested revision. | Keep any proven method result and report the missing evidence. Track the first failure's cause independently. |
+
+When changing one of these decisions, exercise both a proven case and a nearly
+identical case missing just the evidence under review. Include the boundary in
+the report tool's smoke suite. The existing `catalog-scripts` job exercises all
+three report tools, and historical replays check that previously earned evidence
+still produces the same verdict under the revised rules.
+
+### Daily and manual execution
+
+The daily slot opens at **01:06 Asia/Shanghai**. Pipeline Performance Health
+checks every seven minutes when GitHub delivers the scheduled event. A daily
+plan and an atomic claim bind its generation to the original date, source and
+admitted run. A long-queued run keeps its slot. Recovery retains executed
+results and starts a missing group on the same source. At most three
+generations can be dispatched for one slot. If a group still never starts, the
+health check records the unexecuted groups and flags the slot for attention.
+Dispatch, claim, attempted tests and full verification are separate facts. An outage of GitHub
+Actions can delay both the scheduled check and recovery.
+
+Both groups are independently accountable for their own reports. Basic group
+status can be delivered while Feature is running. The performance handoff
+requires Basic's own test evidence and terminal state. Health checks revisit
+older managed slots until the Basic webhook accepts the report and the
+Performance handoff is settled. A terminal Performance run that stopped before
+measurement permits one new attempt on the same Basic source. Exhausting that
+retry remains visible as a preparation failure. Feishu readback confirms
+delivery separately from webhook acceptance. The shared run's
+conclusion is not a substitute for either group's result. Explicit manual,
+release and diagnostic launches remain independent of the daily slot.
+Release requires complete first-attempt evidence for both suites on a
+split-policy source, or the existing full manual path for earlier and
+maintenance sources.
+
+In the PR's **CI cost delta and lane placement** field, record the classifications,
+evidence, accepted recommendations or adjustments and measured cost. Aim for
+roughly 20 minutes of PR feedback. Distinct expensive capabilities may use a
+path- or label-gated lane with declared inputs and cost; keep broad drift and
+trend checks on scheduled lanes with manual diagnosis. Preserve stable aggregate check
+names and run required checks on every applicable event.
+
+### Measuring CI cost
 
 Measure with the same tool for the current change and its baseline, for example:
 
@@ -237,8 +659,10 @@ For a new lane, also state its selected scope and why its placement fits above.
 The timing delta is review evidence, never a fixed-duration pass/fail threshold.
 The structural gate checks executable Maven lifecycle and shard-driver calls in
 automatic push/PR workflows, rather than workflow comments or diagnostic text.
-The existing shard and aggregate gates prove that the one logical suite covers
-the entire discovered test set.
+Shard and aggregate admission independently rediscover the expected set for
+the selected mode and require a report from each planned class. Selected
+integration smoke cases must execute, including both tiers for each selected
+published example.
 
 The analysis job caches only `~/.sonar/cache`, separately from Maven packages.
 Every run reads the current server's plugin and scanner-engine indexes to key

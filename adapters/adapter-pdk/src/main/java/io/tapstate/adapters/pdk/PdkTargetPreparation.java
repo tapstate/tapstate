@@ -7,31 +7,36 @@ import io.tapdata.pdk.apis.context.TapConnectorContext;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import io.tapdata.pdk.apis.entity.TapAdvanceFilter;
 import io.tapdata.pdk.apis.entity.TapExecuteCommand;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.spi.sink.OnFullLoad;
 import io.tapstate.spi.capture.SourceOperationObserver;
 import io.tapstate.spi.sink.SinkPreparationNamespace;
 import io.tapstate.spi.sink.TargetTable;
+import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.KeyedStateStore;
+import io.tapstate.spi.store.SinkPreparationStore;
+import java.time.Duration;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * Prepares each table before writing; a durable receipt prevents destructive preparation on recovery.
  *
- * <p>A writer whose tables were prepared before it opened prepares nothing, and was checked for their receipts
- * as it opened ({@link #requirePrepared}). Preparing again from each of several writers is what that avoids -
- * the receipt is looked up and then written, not claimed, so two writers finding none would each clear the
- * table, and the second would clear rows the first had already written.
+ * <p>Ordinary tables are prepared by the coordinator. For deferred tables the first eligible writer claims
+ * the scoped attempt, which serializes physical preparation before any writer can write to that table.
  */
 final class PdkTargetPreparation {
     private static final Set<String> MONGO_TARGETS = Set.of(
             "mongodb", "mongodb-atlas", "aliyun-db-mongodb", "tencent-db-mongodb");
+    private final String connectorId;
     private final TapConnectorContext context;
     private final ConnectorFunctions functions;
     private final OnFullLoad onFullLoad;
@@ -42,6 +47,7 @@ final class PdkTargetPreparation {
     private final boolean mongoTarget;
     private final Runnable requireActive;
     private final Set<String> prepared = new HashSet<>();
+    private final Set<String> missingCreateIndexWarned = new HashSet<>();
     private final Set<TargetTable> verifiedReady = new HashSet<>();
     private final PdkSinkPreparations receipts;
 
@@ -101,6 +107,7 @@ final class PdkTargetPreparation {
             OnFullLoad onFullLoad,boolean fullLoad,PipelineNode node,KeyedStateStore stateStore,
             boolean preparedAhead,PipelineNode.Purpose purpose,Runnable requireActive,PdkSinkPreparations receipts) {
         if(receipts!=null)receipts.requireInputs(node,purpose,onFullLoad,fullLoad);
+        this.connectorId = connectorId;
         this.receipts=receipts;
         this.requireActive = java.util.Objects.requireNonNull(requireActive, "requireActive");
         this.context = context;
@@ -117,17 +124,34 @@ final class PdkTargetPreparation {
         if (!verifiedReady.contains(target)) prepare(target, table);
     }
 
+    void prepareAtOpen(TargetTable target, TapTable table) throws Throwable {
+        prepare(target, table, true, false);
+    }
+
     void prepare(TargetTable target, TapTable table) throws Throwable {
+        prepare(target, table, false, false);
+    }
+
+    void prepareMissing(TargetTable target, TapTable table) throws Throwable {
+        prepare(target, table, false, true);
+    }
+
+    private void prepare(TargetTable target, TapTable table, boolean opening, boolean wasMissing) throws Throwable {
         requireActive.run();
         if (receipts != null) {
-            if (target == null || preparedAhead || prepared.contains(target.name())) {
-                PdkSinkPreparations.host(() -> { receipts.requireReady(target); return null; });
+            if (target == null || (preparedAhead && !target.hasDeferredDecimal()) || prepared.contains(target.name())) {
+                PdkSinkPreparations.host(() -> {
+                    if (opening && preparedAhead && target != null) receipts.requireReady(java.util.List.of(target));
+                    else receipts.requireReady(target);
+                    return null;
+                });
                 // A prepared writer carries the frozen model and never issues preparation mutations.
                 // The caller still checks the exact execution immediately before writeRecord.
                 if (preparedAhead) verifiedReady.add(target);
                 return;
             }
-            prepareScoped(target, table);
+            prepareScoped(target, table, wasMissing);
+            if (preparedAhead) verifiedReady.add(target);
             return;
         }
         if (target == null || prepared.contains(target.name())) {
@@ -145,13 +169,13 @@ final class PdkTargetPreparation {
         if (mongoTarget && receipt == null && fullLoad) {
             // MongoDB create-table always reports new, and can already create indexes. Count or
             // clear first; both operations also accept a missing collection without creating it.
-            prepareExisting(table);
+            prepareExisting(table, wasMissing);
         }
         boolean created = create(table);
         boolean primaryKeyAlreadyCreated = created || (receipt != null && receipt[0] == 2);
         if (receipt == null) {
             if (!mongoTarget && !created && fullLoad) {
-                prepareExisting(table);
+                prepareExisting(table, wasMissing);
             }
             if (namespace != null && stateStore != null) {
                 // Before any row can land, and only after a successful clear/check. Rerun teardown owns
@@ -160,14 +184,7 @@ final class PdkTargetPreparation {
                 stateStore.save(namespace, target.name(), new byte[] {(byte) (created ? 2 : 1)});
             }
         }
-        if (functions.getCreateIndexFunction() != null) {
-            var event = TargetTapTable.createIndexEvent(target, primaryKeyAlreadyCreated);
-            if (event != null) {
-                event.setTableId(table.getId());
-                requireActive.run();
-                operation(table.getId(),SourceOperationObserver.Capability.TARGET_WRITE,()->{functions.getCreateIndexFunction().createIndex(context, table, event);return null;});
-            }
-        }
+        createIndexes(target, table, primaryKeyAlreadyCreated);
         // A failed index call is not success: retry it before the next write without clearing again.
         prepared.add(target.name());
     }
@@ -196,22 +213,92 @@ final class PdkTargetPreparation {
         }
     }
 
-    private void prepareScoped(TargetTable target,TapTable table)throws Throwable {
-        var held=PdkSinkPreparations.host(() -> receipts.load(target));boolean created;
-        if(held.phase()==io.tapstate.spi.store.SinkPreparationStore.Phase.READY)created=held.result().created();
-        else {
-            var original=PdkSinkPreparations.host(() -> receipts.begin(target));
+    /**
+     * Deferred tables are prepared by a writer. Multiple writers can observe the same pending
+     * receipt, but only the writer that issues the attempt may perform physical preparation.
+     */
+    private SinkPreparationStore.Attempt beginDeferred(TargetTable target) {
+        var observed = PdkSinkPreparations.host(() -> receipts.load(target));
+        if (observed.phase() == SinkPreparationStore.Phase.READY) return null;
+        if (observed.revision() == 0) {
+            try {
+                return PdkSinkPreparations.host(() -> receipts.begin(target));
+            } catch (TapstateException refusal) {
+                if (refusal.code() != IoError.PIPELINE_STATE_REBUILD_REQUIRED) throw refusal;
+                observed = PdkSinkPreparations.host(() -> receipts.load(target));
+                if (observed.revision() == 0) throw refusal;
+            }
+        }
+        while (observed.phase() != SinkPreparationStore.Phase.READY) {
             requireActive.run();
-            if(mongoTarget && fullLoad)prepareExisting(table);
-            created=create(table);
-            if(!mongoTarget && !created && fullLoad)prepareExisting(table);
-            requireActive.run();boolean confirmedCreated=created;PdkSinkPreparations.host(() -> {receipts.complete(original,confirmedCreated);return null;});
+            // Only a writer in this execution can publish an outstanding receipt. An older
+            // attempt may already have altered the target, so leave it for explicit recovery.
+            if (Thread.currentThread().isInterrupted() || !receipts.canAwait(observed)) {
+                PdkSinkPreparations.host(() -> { receipts.requireReady(target); return null; });
+                return null;
+            }
+            LockSupport.parkNanos(Duration.ofMillis(20).toNanos());
+            observed = PdkSinkPreparations.host(() -> receipts.load(target));
         }
-        if(functions.getCreateIndexFunction()!=null) {
-            var event=TargetTapTable.createIndexEvent(target,created);
-            if(event!=null){event.setTableId(table.getId());requireActive.run();operation(table.getId(),SourceOperationObserver.Capability.TARGET_WRITE,()->{functions.getCreateIndexFunction().createIndex(context,table,event);return null;});}
+        return null;
+    }
+
+    private void prepareScoped(TargetTable target,TapTable table,boolean wasMissing)throws Throwable {
+        var held=PdkSinkPreparations.host(() -> receipts.load(target));boolean created;
+        if(held.phase()==SinkPreparationStore.Phase.READY)created=held.result().created();
+        else {
+            var original = target.hasDeferredDecimal() ? beginDeferred(target)
+                    : PdkSinkPreparations.host(() -> receipts.begin(target));
+            if (original == null) {
+                created = PdkSinkPreparations.host(() -> receipts.load(target)).result().created();
+            } else {
+                requireActive.run();
+                if(mongoTarget && fullLoad)prepareExisting(table, wasMissing);
+                created=create(table);
+                if(!mongoTarget && !created && fullLoad)prepareExisting(table, wasMissing);
+                requireActive.run();boolean confirmedCreated=created;PdkSinkPreparations.host(() -> {receipts.complete(original,confirmedCreated);return null;});
+            }
         }
+        createIndexes(target, table, created);
         requireActive.run();prepared.add(target.name());
+    }
+
+    private void createIndexes(TargetTable target, TapTable table, boolean primaryKeyAlreadyCreated) throws Throwable {
+        List<String> writeKey = target.writeKey();
+        if (target.createMatchIndex() && writeKey.isEmpty()) {
+            warnSkippedMatchIndex("empty-key", target, writeKey);
+        }
+        if (functions.getCreateIndexFunction() != null) {
+            var event = TargetTapTable.createIndexEvent(target, primaryKeyAlreadyCreated);
+            if (event != null) {
+                event.setTableId(table.getId());
+                requireActive.run();
+                operation(table.getId(), SourceOperationObserver.Capability.TARGET_WRITE, () -> {
+                    functions.getCreateIndexFunction().createIndex(context, table, event);
+                    return null;
+                });
+            }
+        } else if (target.createMatchIndex() && !writeKey.isEmpty()) {
+            warnSkippedMatchIndex("no-function", target, writeKey);
+        }
+    }
+
+    private void warnSkippedMatchIndex(String reason, TargetTable target, List<String> writeKey) {
+        String connector = connectorId == null ? "(unknown)" : connectorId;
+        String tableName = target.name();
+        if (!missingCreateIndexWarned.add(reason + ":" + connector + ":" + tableName)) {
+            return;
+        }
+        var log = org.slf4j.LoggerFactory.getLogger(getClass());
+        if (log.isWarnEnabled()) {
+            if (writeKey.isEmpty()) {
+                log.warn("Target table {} has no write key; skipping create_match_index on connector {}",
+                        tableName, connector);
+            } else {
+                log.warn("Connector {} does not provide CreateIndexFunction; skipping create_match_index on target table {} for {}",
+                        connector, tableName, writeKey);
+            }
+        }
     }
 
     private boolean create(TapTable table) throws Throwable {
@@ -229,8 +316,10 @@ final class PdkTargetPreparation {
         });
     }
 
-    private void prepareExisting(TapTable table) throws Throwable {
-        switch (onFullLoad) {
+    private void prepareExisting(TapTable table, boolean wasMissing) throws Throwable {
+        // A collection may have appeared since discovery. Never clear it while another selected
+        // table is still awaiting physical verification.
+        switch (wasMissing && onFullLoad == OnFullLoad.CLEAR ? OnFullLoad.FAIL : onFullLoad) {
             case APPEND -> { }
             case CLEAR -> {
                 if (functions.getClearTableFunction() == null) {
@@ -259,7 +348,7 @@ final class PdkTargetPreparation {
                 });
                 if (rows > 0) {
                     throw new IllegalStateException("target table " + table.getId()
-                            + " is not empty; on_full_load is fail");
+                            + (wasMissing ? " appeared with rows during target verification" : " is not empty; on_full_load is fail"));
                 }
             }
         }

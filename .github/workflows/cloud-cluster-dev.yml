@@ -24,7 +24,7 @@ on:
   workflow_dispatch:
     inputs:
       bump:
-        description: "Next version from main's release history. Branch images receive a source-specific dev tag."
+        description: "Next version from main's release history. Publishes the shared dev tag and registers it in Cloud."
         type: choice
         options: [minor, patch, major]
         required: true
@@ -161,8 +161,15 @@ jobs:
       - name: stage the locked connector and license bytes
         env:
           GH_TOKEN: ${{ github.token }}
+          TAPSTATE_OP_DOWNLOAD_RETRY: "1"
+          TAPSTATE_OP_DOWNLOAD_DIAGNOSTICS: "1"
         run: |
           set -euo pipefail
+          if [[ -f deploy/cloud/stage-published-connectors.py ]]; then
+            PYTHONDONTWRITEBYTECODE=1 python3 deploy/cloud/stage-published-connectors.py \
+              --boot-jar app/target/app-*-boot.jar --profile cloud \
+              --stage-dir "$RUNNER_TEMP/cloud-stage"
+          else
           mkdir -p "$RUNNER_TEMP/cloud-jars"
           assets="$(jq -r '.connectors[].id + "-connector.jar", .licenseFiles[].name' deploy/cloud/connectors.lock.json)"
           patterns=()
@@ -174,6 +181,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 deploy/cloud/stage-connectors.py \
             --lock deploy/cloud/connectors.lock.json --jar-dir "$RUNNER_TEMP/cloud-jars" \
             --stage-dir "$RUNNER_TEMP/cloud-stage"
+          fi
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - name: build the dual-platform Cloud OCI archive
@@ -209,7 +217,7 @@ jobs:
           mkdir "$RUNNER_TEMP/cloud-layout"
           tar -xf "$RUNNER_TEMP/cloud-image.tar" -C "$RUNNER_TEMP/cloud-layout"
           PYTHONDONTWRITEBYTECODE=1 python3 deploy/cloud/verify-image.py \
-            --oci-layout "$RUNNER_TEMP/cloud-layout" --lock deploy/cloud/connectors.lock.json \
+            --oci-layout "$RUNNER_TEMP/cloud-layout" --lock "$RUNNER_TEMP/cloud-stage/release/connectors.lock.json" \
             --boot-jar "${boot_jars[0]}" --web-profile cloud --cloud-console-url "$CLOUD_CONSOLE_URL"
           PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/web-provenance.py create \
             --oci-layout "$RUNNER_TEMP/cloud-layout" --output "$RUNNER_TEMP/cloud-provenance.json" \
@@ -260,7 +268,7 @@ jobs:
         run: |
           {
             echo "Validate the dev image above in Cloud dev, using its digest reference."
-            echo "A repeated dev version may retain an older catalog record; verify the running image digest."
+            echo "Confirm that a new Cluster runs the digest verified in the catalog registration receipt."
             echo "Then review the draft release and use Review deployments to Approve or Reject this run."
             echo "Reject stops the release; the dev image and catalog entry remain available for diagnosis."
           } >> "$GITHUB_STEP_SUMMARY"

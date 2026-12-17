@@ -53,6 +53,25 @@ class HazelcastOperatorReadinessTest {
         }
     }
 
+    @Test void aTakeoverClosesOnlyTheReservedCaptureOnTheAdmittedMembers() {
+        try (var fixture = new RealMembers()) {
+            var left = mock(ScopedPipelineCaptureCoordinator.class);
+            var right = mock(ScopedPipelineCaptureCoordinator.class);
+            HazelcastOperatorReadiness.bindRetirement(fixture.a, left, () -> {});
+            HazelcastOperatorReadiness.bindRetirement(fixture.b, right, () -> {});
+            var original = fence(1);
+            var takeover = new WorkloadClaimFence(new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, "p"),
+                    new WorkloadOwner("b", "boot-b"), 4, 2, 1);
+            when(left.retireExact(original, takeover)).thenReturn(true);
+            when(right.retireExact(original, takeover)).thenReturn(true);
+            new HazelcastOperatorReadiness(fixture.b, Duration.ofSeconds(5))
+                    .closeOriginalCapture(original, takeover, () -> {});
+            verify(left).retireExact(original, takeover);
+            verify(right).retireExact(original, takeover);
+            verifyNoMoreInteractions(left, right);
+        }
+    }
+
     @Test void oneActualMemberRefusingTheSharedFreezeCannotProduceAnAllMemberTicket() {
         try(var f=new RealMembers()) {
             var plan=sharedPlan();var left=sharedReceiver(plan);var right=sharedReceiver(plan);
@@ -347,6 +366,10 @@ class HazelcastOperatorReadinessTest {
                 var bytes = new ByteArrayOutputStream(); try (var out = new ObjectOutputStream(bytes)) { out.writeObject(invocation.getArgument(0)); }
                 serializedTask.set(bytes.toByteArray()); dispatches.incrementAndGet(); dispatch.run(); return answers;
             });
+            when(executor.submitToMembers(any(HazelcastOperatorReadiness.CollectTerminal.class),anyCollection())).thenAnswer(invocation -> {
+                var bytes = new ByteArrayOutputStream(); try (var out = new ObjectOutputStream(bytes)) { out.writeObject(invocation.getArgument(0)); }
+                serializedTask.set(bytes.toByteArray()); dispatches.incrementAndGet(); dispatch.run(); return answers;
+            });
             when(executor.submitToMembers(any(HazelcastOperatorReadiness.SharedCall.class),anyCollection())).thenAnswer(invocation -> {
                 var bytes=new ByteArrayOutputStream();try(var out=new ObjectOutputStream(bytes)){out.writeObject(invocation.getArgument(0));}
                 serializedTask.set(bytes.toByteArray());dispatches.incrementAndGet();dispatch.run();return answers;
@@ -354,16 +377,20 @@ class HazelcastOperatorReadinessTest {
         }
         HazelcastOperatorReadiness readiness() { return new HazelcastOperatorReadiness(member,Duration.ofSeconds(1)); }
     }
-    private static final class RealMembers implements AutoCloseable {
+    static final class RealMembers implements AutoCloseable {
         final HazelcastInstance a,b; final OperatorMapBindings registryA,registryB; final AtomicBoolean refuseB = new AtomicBoolean();
         final Bytes bytes = new Bytes();
-        RealMembers() {
-            var first = config("operator-rpc-"+UUID.randomUUID(),"a"); first.getNetworkConfig().getJoin().getTcpIpConfig().setEnabled(true);
+        RealMembers() { this(false); }
+        RealMembers(boolean jet) { this(jet, new WorkloadOwner("a", "boot-a"), new WorkloadOwner("b", "boot-b")); }
+        RealMembers(boolean jet, WorkloadOwner left, WorkloadOwner right) {
+            var first = config("operator-rpc-"+UUID.randomUUID(),left); first.getNetworkConfig().getJoin().getTcpIpConfig().setEnabled(true);
+            first.getJetConfig().setEnabled(jet).setCooperativeThreadCount(1);
             a = Hazelcast.newHazelcastInstance(first);
             HazelcastInstance joined = null; OperatorMapBindings leftRegistry = null, rightRegistry = null;
             try {
-                var second = config(first.getClusterName(),"b"); second.getNetworkConfig().getJoin().getTcpIpConfig().setEnabled(true)
+                var second = config(first.getClusterName(),right); second.getNetworkConfig().getJoin().getTcpIpConfig().setEnabled(true)
                         .addMember("127.0.0.1:"+a.getCluster().getLocalMember().getAddress().getPort());
+                second.getJetConfig().setEnabled(jet).setCooperativeThreadCount(1);
                 joined = Hazelcast.newHazelcastInstance(second);
                 leftRegistry = OperatorMapBindings.bindTo(a,(binding,active) -> { active.run(); return bytes; });
                 rightRegistry = OperatorMapBindings.bindTo(joined,(binding,active) -> { active.run(); if (refuseB.get()) throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED,Map.of(),null); return bytes; });
@@ -374,9 +401,9 @@ class HazelcastOperatorReadinessTest {
             }
         }
         @Override public void close() { registryB.close(); registryA.close(); b.shutdown(); a.shutdown(); }
-        private static Config config(String cluster,String id) {
+        private static Config config(String cluster,WorkloadOwner owner) {
             var config = new Config().setClusterName(cluster); config.setProperty("hazelcast.partition.count","17");
-            config.getMemberAttributeConfig().setAttribute(ClusterMembershipGate.NODE_ID_ATTRIBUTE,id).setAttribute(ClusterMembershipGate.BOOT_ID_ATTRIBUTE,"boot-"+id);
+            config.getMemberAttributeConfig().setAttribute(ClusterMembershipGate.NODE_ID_ATTRIBUTE,owner.nodeId()).setAttribute(ClusterMembershipGate.BOOT_ID_ATTRIBUTE,owner.bootId());
             config.setProperty("hazelcast.phone.home.enabled","false"); config.setProperty("hazelcast.shutdownhook.enabled","false"); config.setProperty("hazelcast.logging.type","none");
             config.setProperty("hazelcast.operation.thread.count","2"); config.setProperty("hazelcast.operation.generic.thread.count","2");
             config.setProperty("hazelcast.io.input.thread.count","1"); config.setProperty("hazelcast.io.output.thread.count","1");
@@ -393,4 +420,90 @@ class HazelcastOperatorReadinessTest {
         @Override public void dropNamespace(String namespace) { values.keySet().removeIf(key -> key.startsWith(namespace+"/")); }
         @Override public long count(String namespace) { return values.keySet().stream().filter(key -> key.startsWith(namespace+"/")).count(); }
     }
+    @Test void actualMembersProveTerminalWithoutPerformingRetirementOrResolvingPendingSubmissions() throws Exception {
+        try (var f = new RealMembers(true)) {
+            var left = mock(ScopedPipelineCaptureCoordinator.class); var right = mock(ScopedPipelineCaptureCoordinator.class);
+            var pending = new AtomicBoolean();
+            HazelcastOperatorReadiness.bindRetirement(f.a, left, () -> {});
+            HazelcastOperatorReadiness.bindRetirement(f.b, right, () -> {});
+            HazelcastOperatorReadiness.bindTerminalRead(f.a, scope -> true, () -> {});
+            var reads = new HazelcastOperatorReadiness(f.a, Duration.ofSeconds(5));
+            var original = new WorkloadClaimFence(new WorkloadClaimKey(SCOPE.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, SCOPE.pipelineId()),
+                    new WorkloadOwner("a", "boot-a"), 3, 4, 1);
+            assertThatThrownBy(() -> reads.requireTerminal(SCOPE, original, () -> {})).isInstanceOf(TapstateException.class);
+            HazelcastOperatorReadiness.bindTerminalRead(f.b, scope -> !pending.get(), () -> {});
+            assertThatCode(() -> reads.requireTerminal(SCOPE, original, () -> {})).doesNotThrowAnyException();
+            var dag = new com.hazelcast.jet.core.DAG();
+            dag.newVertex("wait", com.hazelcast.jet.core.ProcessorMetaSupplier.of(TerminalWaitProcessor::new));
+            var job = f.a.getJet().newJob(dag, new com.hazelcast.jet.config.JobConfig().setName(SCOPE.pipelineId()));
+            try {
+                assertThatThrownBy(() -> reads.requireTerminal(SCOPE, original, () -> {})).isInstanceOf(TapstateException.class);
+            } finally {
+                job.cancel();
+                try { job.getFuture().get(10, TimeUnit.SECONDS); }
+                catch (ExecutionException | CancellationException ended) { }
+            }
+            pending.set(true);
+            assertThatThrownBy(() -> reads.requireTerminal(SCOPE, original, () -> {})).isInstanceOf(TapstateException.class);
+            pending.set(false);
+            var opening = new WorkloadClaimFence(original.key(), original.owner(), 3, 5, 1);
+            var exact = new ExecutionFence(SCOPE, opening);
+            when(left.hasPipelineWork(SCOPE.pipelineId())).thenReturn(true);
+            when(left.hasOtherPipelineWork(SCOPE.pipelineId(), exact)).thenReturn(false, true);
+            assertThatThrownBy(() -> reads.requireTerminal(SCOPE, original, () -> {})).isInstanceOf(TapstateException.class);
+            assertThatCode(() -> reads.requireTerminal(SCOPE, original, () -> {}, opening)).doesNotThrowAnyException();
+            assertThatThrownBy(() -> reads.requireTerminal(SCOPE, original, () -> {}, opening)).isInstanceOf(TapstateException.class);
+            when(left.hasPipelineWork(SCOPE.pipelineId())).thenReturn(false);
+            when(left.hasOtherPipelineWork(SCOPE.pipelineId(), exact)).thenReturn(false);
+            when(right.hasPipelineWork(SCOPE.pipelineId())).thenReturn(true);
+            assertThatThrownBy(() -> reads.requireTerminal(SCOPE, original, () -> {}, opening)).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(() -> reads.requireTerminal(SCOPE, original, () -> {})).isInstanceOf(TapstateException.class);
+            when(right.hasPipelineWork(SCOPE.pipelineId())).thenReturn(false);
+            var priorScope = new PipelineIntentScope(SCOPE.clusterId(), SCOPE.bindingVersion(), SCOPE.cacheIncarnation(), SCOPE.pipelineId(), SCOPE.stateGeneration() - 1);
+            var prior = new ExecutionFence(priorScope, original);
+            var binding = new OperatorMapBinding(new OperatorPlacement(priorScope, "cache", OperatorPlacement.Resource.NEST_STATE, "nest", "[]", "state"),
+                    prior, prior.operatorExecutionKey());
+            f.registryB.install(List.of(binding));
+            assertThatThrownBy(() -> reads.requireTerminal(SCOPE, original, () -> {})).isInstanceOf(TapstateException.class);
+            assertThat(f.registryB.release(binding)).isTrue();
+            assertThatCode(() -> reads.requireTerminal(SCOPE, original, () -> {})).doesNotThrowAnyException();
+            verify(left, never()).retireScope(any(), any()); verify(right, never()).retireScope(any(), any());
+        }
+    }
+
+    @Test void terminalProofRequiresAllOriginalMemberIdentitiesAndAStableRoster() {
+        var f = new MockMembers(); var original = new WorkloadClaimFence(new WorkloadClaimKey(SCOPE.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, SCOPE.pipelineId()),
+                new WorkloadOwner("a", "boot-a"), 3, 4, 1);
+        assertThatCode(() -> f.readiness().requireTerminal(SCOPE, original, () -> {})).doesNotThrowAnyException();
+        assertThat(f.serializedTask.get()).isNotEmpty();
+        f.answers.remove(f.b);
+        assertThatThrownBy(() -> f.readiness().requireTerminal(SCOPE, original, () -> {})).isInstanceOf(TapstateException.class);
+        f.answers.put(f.b, CompletableFuture.completedFuture(new HazelcastOperatorReadiness.Result(identity(f.b), null)));
+        f.dispatch = () -> f.members.set(new LinkedHashSet<>(List.of(f.a, member("b", "boot-b", UUID.randomUUID()))));
+        assertThatThrownBy(() -> f.readiness().requireTerminal(SCOPE, original, () -> {})).isInstanceOf(TapstateException.class);
+    }
+
+    private static final class TerminalWaitProcessor extends com.hazelcast.jet.core.AbstractProcessor {
+        @Override public boolean complete() { return false; }
+    }
+
+    @Test void anUnreturnedTerminalMemberUsesAtMostFiveSecondsThenRefusesTheOptimization() {
+        var f = new MockMembers();
+        var unanswered = new CompletableFuture<HazelcastOperatorReadiness.Result>();
+        f.answers.put(f.a, unanswered);
+        var original = new WorkloadClaimFence(new WorkloadClaimKey(SCOPE.clusterId(), WorkloadClaimType.PIPELINE_ACTUATION, SCOPE.pipelineId()),
+                new WorkloadOwner("a", "boot-a"), 3, 4, 1);
+        long start = System.nanoTime();
+        assertThatThrownBy(() -> new HazelcastOperatorReadiness(f.member, Duration.ofSeconds(60))
+                .requireTerminal(SCOPE, original, () -> {}))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ActuationError.OPERATOR_STATE_UNAVAILABLE_ON_MEMBER);
+                    assertThat(failure.args()).containsEntry("reason", "timeout");
+                });
+        long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        assertThat(elapsed).isBetween(4500L, 10000L);
+        System.out.printf("STOPPED_TERMINAL_BUDGET configured_ms=60000 elapsed_ms=%d unanswered=true fallback=timeout%n", elapsed);
+        assertThat(unanswered.isDone()).isFalse();
+    }
+
 }

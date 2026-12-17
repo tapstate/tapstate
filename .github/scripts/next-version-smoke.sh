@@ -77,6 +77,27 @@ git -C "$dir" tag v0.7.0
 check "a formal release advances the next minor" "0.8.0" "$(answer "$dir" minor main version)"
 check "a formal release advances the next patch" "0.7.1" "$(answer "$dir" patch main version)"
 
+# A current-minor maintenance release spends the tag before main includes its history.
+commit "$dir" "main release 0.9.1"
+git -C "$dir" tag v0.9.1
+git -C "$dir" checkout -qb maintenance/0.9
+commit "$dir" "maintenance backport"
+git -C "$dir" tag v0.9.2
+git -C "$dir" checkout -q main
+commit "$dir" "write back version pins on main"
+if collision="$(cd "$dir" && "$script" patch main 2>&1)"; then
+    echo "FAIL - a divergent main patch cannot reuse the maintenance tag"
+    failures=$((failures + 1))
+else
+    check "a spent patch explains how to continue from the published tag" \
+        "Use maintenance-tag with the latest published tag for 0.9, or preserve that tag's ancestry through a reviewed merge before retrying from main." \
+        "$(printf '%s\n' "$collision" | tail -1)"
+fi
+check "maintenance can publish the next patch immediately" "0.9.3" "$(answer "$dir" patch maintenance/0.9 version)"
+git -C "$dir" merge --no-ff --no-edit maintenance/0.9 >/dev/null
+check "main can publish the next patch after a history-preserving merge" "0.9.3" "$(answer "$dir" patch main version)"
+check "the reconciled tag is the release notes and changeset baseline" "v0.9.2" "$(answer "$dir" patch main base)"
+
 rm -rf "$dir"
 
 # A repository with no version tag at all has nothing to count up from. Answering 0.0.1 or 1.0.0 would
@@ -109,7 +130,8 @@ rm -rf "$dir"
 # over 0.6.0 walks the branch backwards, all six pins agree with each other so every existing check is
 # green, and the next release counts up from the wrong number.
 wf="$repo/.github/workflows/release.yml"
-if sed -n '/^  write-back:/,/^  [a-z]/p' "$wf" | grep -q "if: needs.version.outputs.is_latest == 'true'"; then
+if sed -n '/^  write-back:/,/^  [a-z]/p' "$wf" |
+    grep -Eq "^(    if:|      &&) needs[.]version[.]outputs[.]is_latest == 'true'$"; then
     echo "ok   - the write-back pull request is opened only when this release is the newest line"
 else
     echo "FAIL - the write-back pull request is not gated on is_latest"

@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.core.dsl.NodeColumns;
 import io.tapstate.spi.store.ContentHash;
 import io.tapstate.spi.store.DerivedSchemaStore;
 

@@ -1,6 +1,8 @@
 package io.tapstate.app;
 
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.mongostore.MongoReadBudget;
+import io.tapstate.adapters.mongostore.StoreError;
 import io.tapstate.control.core.*;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.*;
@@ -13,6 +15,60 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class StorageAuthenticationTest {
+    @Test void stopChecksTheSamePublicationAndCacheScopeBeforeAndAfterJwtAndAtRevalidation() {
+        withOpAuthentication(f -> {
+            String jwt = new HmacTokenSigner(new byte[32], HmacTokenSigner.DEFAULT_TTL, f.clock, f.scope).issue("admin", Scope.ADMIN);
+            clearInvocations(f.configuration, f.cache);
+            var proof = f.authentication.credentials().authenticateContext(jwt, CredentialAuthenticator.Request.PIPELINE_STOP).orElseThrow();
+            verify(f.configuration, times(2)).requireRequestAuthenticationPublished(eq(f.bound.preparation()), any(MongoReadBudget.class));
+            verify(f.cache, times(2)).loadRequestAuthScope(eq(f.scope), any(MongoReadBudget.class));
+            clearInvocations(f.configuration, f.cache);
+            proof.requireActive().run();
+            verify(f.configuration, times(2)).requireRequestAuthenticationPublished(eq(f.bound.preparation()), any(MongoReadBudget.class));
+            verify(f.cache, times(2)).loadRequestAuthScope(eq(f.scope), any(MongoReadBudget.class));
+            doThrow(new TapstateException(IoError.CACHE_AUTH_FENCED, Map.of(), null))
+                    .when(f.cache).loadRequestAuthScope(eq(f.scope), any(MongoReadBudget.class));
+            assertThatThrownBy(proof.requireActive()::run).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+        });
+    }
+
+    @Test void startAdmissionUsesOneAuthoritySnapshotAndRetainsExplicitRevalidation() {
+        withOpAuthentication(f -> {
+            String jwt = new HmacTokenSigner(new byte[32], HmacTokenSigner.DEFAULT_TTL, f.clock, f.scope)
+                    .issue("admin", Scope.ADMIN);
+            clearInvocations(f.configuration, f.cache);
+            var proof = f.authentication.credentials().authenticateStartContext(jwt).orElseThrow();
+            verify(f.configuration).requireRequestAuthenticationPublished(eq(f.bound.preparation()), any(MongoReadBudget.class));
+            verify(f.cache).loadRequestAuthScope(eq(f.scope), any(MongoReadBudget.class));
+            verify(f.configuration, never()).requireAuthenticationPublished(any(), any(MongoReadBudget.class));
+            verify(f.cache, never()).loadAuthScope(any(), any(MongoReadBudget.class));
+            proof.requireActive().run();
+            verify(f.configuration, times(2)).requireAuthenticationPublished(eq(f.bound.preparation()), any(MongoReadBudget.class));
+            verify(f.cache, times(2)).loadAuthScope(eq(f.scope), any(MongoReadBudget.class));
+            f.now.set(f.clock.instant().plusSeconds(16 * 60));
+            assertThatThrownBy(proof.evidence().orElseThrow().requireLocallyActive()::run)
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ControlError.UNAUTHENTICATED));
+        });
+    }
+
+    @Test void startAdmissionRefusesRetiredCacheAndDoesNotHideRevokedMachineTokens() {
+        withOpAuthentication(f -> {
+            String jwt = new HmacTokenSigner(new byte[32], HmacTokenSigner.DEFAULT_TTL, f.clock, f.scope)
+                    .issue("admin", Scope.ADMIN);
+            doThrow(new TapstateException(IoError.CACHE_AUTH_FENCED, Map.of(), null))
+                    .when(f.cache).loadRequestAuthScope(eq(f.scope), any(MongoReadBudget.class));
+            assertThatThrownBy(() -> f.authentication.credentials().authenticateStartContext(jwt))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+            var revoked = new TokenRecord("machine", "ADMIN", f.secrets.hash("test-secret"), true, f.clock.instant());
+            when(f.tokens.find("machine")).thenReturn(Optional.of(revoked));
+            assertThat(f.authentication.credentials().authenticateStartContext("cyxt_machine.test-secret")).isEmpty();
+            verify(f.tokens).find("machine");
+        });
+    }
+
     @Test void formalMachineEvidenceRetainsTheVerifiedRecordAndHasAPureLocalGuard() {
         withOpAuthentication(f -> {
             var record = new TokenRecord("machine", "ADMIN", f.secrets.hash("test-secret"), false, f.clock.instant());
@@ -45,6 +101,97 @@ class StorageAuthenticationTest {
             verifyNoInteractions(f.configuration, f.cache, f.tokens);
         });
     }
+    @Test void admissionKeepsTheAuthorityChecksAroundTheMachineRecordRead() {
+        withOpAuthentication(f -> {
+            var preparation = f.bound.preparation();
+            var record = new TokenRecord("machine", "ADMIN", f.secrets.hash("test-secret"), false, f.clock.instant());
+            when(f.tokens.find("machine")).thenAnswer(ignored -> {
+                doThrow(new TapstateException(StoreError.INITIALIZATION_REFUSED, Map.of(), null))
+                        .when(f.configuration).requireAuthenticationPublished(eq(preparation), any(MongoReadBudget.class));
+                return Optional.of(record);
+            });
+            assertThatThrownBy(() -> f.authentication.credentials().authenticateContext("cyxt_machine.test-secret"))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+            verify(f.configuration, times(2)).requireAuthenticationPublished(eq(preparation), any(MongoReadBudget.class));
+            verify(f.cache, times(1)).loadAuthScope(eq(f.scope), any(MongoReadBudget.class));
+            verify(f.tokens, times(1)).find("machine");
+        });
+    }
+
+    @Test void changedCacheAuthorityStillRefusesTheFinalVerification() {
+        withOpAuthentication(f -> {
+            var reads = new java.util.concurrent.atomic.AtomicInteger();
+            doAnswer(ignored -> {
+                if (reads.incrementAndGet() == 2)
+                    throw new TapstateException(IoError.CACHE_AUTH_FENCED, Map.of(), null);
+                return null;
+            }).when(f.cache).loadAuthScope(eq(f.scope), any(MongoReadBudget.class));
+            String jwt = new HmacTokenSigner(new byte[32], HmacTokenSigner.DEFAULT_TTL, f.clock, f.scope).issue("admin", Scope.ADMIN);
+            assertThatThrownBy(() -> f.authentication.credentials().authenticateContext(jwt))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+            assertThat(reads).hasValue(2);
+        });
+    }
+
+    @Test void epochInvalidationDuringVerificationAndReplacementAfterAdmissionRefuseTheOriginalOwner() {
+        withOpAuthentication(f -> {
+            String jwt = new HmacTokenSigner(new byte[32], HmacTokenSigner.DEFAULT_TTL, f.clock, f.scope).issue("admin", Scope.ADMIN);
+            var proof = f.authentication.credentials().authenticateContext(jwt).orElseThrow();
+            f.authentication.invalidateFormal();
+            f.authentication.install(f.bound);
+            assertThatThrownBy(proof.evidence().orElseThrow().requireLocallyActive()::run)
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ControlError.UNAUTHENTICATED));
+            var reads = new java.util.concurrent.atomic.AtomicInteger();
+            doAnswer(ignored -> {
+                if (reads.incrementAndGet() == 2) f.authentication.invalidateFormal();
+                return null;
+            }).when(f.cache).loadAuthScope(eq(f.scope), any(MongoReadBudget.class));
+            assertThatThrownBy(() -> f.authentication.credentials().authenticateContext(jwt))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ControlError.UNAUTHENTICATED));
+            assertThat(reads).hasValue(2);
+        });
+    }
+
+    @Test void laterRequestsAndExplicitRevalidationReadRevocationWithFreshBudgets() {
+        withOpAuthentication(f -> {
+            var record = new TokenRecord("machine", "ADMIN", f.secrets.hash("test-secret"), false, f.clock.instant());
+            when(f.tokens.find("machine")).thenReturn(Optional.of(record));
+            var proof = f.authentication.credentials().authenticateContext("cyxt_machine.test-secret").orElseThrow();
+            when(f.tokens.find("machine")).thenReturn(Optional.of(new TokenRecord(
+                    "machine", "ADMIN", record.secretHash(), true, record.createdAt())));
+            assertThat(f.authentication.credentials().authenticateContext("cyxt_machine.test-secret")).isEmpty();
+            assertThatThrownBy(proof.requireActive()::run).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ControlError.UNAUTHENTICATED));
+            verify(f.tokens, times(3)).find("machine");
+            var budgets = org.mockito.ArgumentCaptor.forClass(MongoReadBudget.class);
+            verify(f.configuration, times(6)).requireAuthenticationPublished(eq(f.bound.preparation()), budgets.capture());
+            var values = budgets.getAllValues();
+            assertThat(values.get(0)).isSameAs(values.get(1));
+            assertThat(values.get(2)).isSameAs(values.get(3)).isNotSameAs(values.get(0));
+            assertThat(values.get(4)).isSameAs(values.get(5)).isNotSameAs(values.get(2));
+        });
+    }
+
+    @Test void machineRecordReplacementCannotRevalidateAnEarlierIdentity() {
+        withOpAuthentication(f -> {
+            var record = new TokenRecord("machine", "ADMIN", f.secrets.hash("test-secret"), false, f.clock.instant());
+            when(f.tokens.find("machine")).thenReturn(Optional.of(record));
+            var proof = f.authentication.credentials().authenticateContext("cyxt_machine.test-secret").orElseThrow();
+            var replacement = new TokenRecord("machine", "READ", record.secretHash(), false, record.createdAt());
+            when(f.tokens.find("machine")).thenReturn(Optional.of(replacement));
+            assertThatThrownBy(proof.requireActive()::run).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ControlError.UNAUTHENTICATED));
+            var current = f.authentication.credentials().authenticateContext("cyxt_machine.test-secret").orElseThrow();
+            assertThat(current.token().scope()).isEqualTo(Scope.READ);
+            assertThat(current.evidence().orElseThrow().configurationTokenBinding()).contains(replacement.authenticationBinding());
+            verify(f.tokens, times(3)).find("machine");
+        });
+    }
+
     @Test void simultaneousCloudRequestsValidateOneFrozenCohort() throws Exception {
         var properties = new CloudProperties();
         properties.setBaseUrl("https://cloud.example"); properties.setClusterId("cluster");
@@ -65,7 +212,7 @@ class StorageAuthenticationTest {
         when(cache.cloudSessions(eq(scope), any(io.tapstate.adapters.mongostore.MongoReadBudget.class))).thenReturn(sessions);
         var identity = new CloudSessionIdentity("https://cloud.example", CloudSdkBridge.DEPLOYMENT_ORGANIZATION, "cluster");
         var context = new CloudSessionContext("organization", "cluster", "Org", "Cluster", "region");
-        when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any()))
+        when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any()))
                 .thenReturn(Optional.of(new CloudSessionRecord(identity, "jti", "hash", "user", "WRITE", false,
                         clock.instant(), clock.instant(), clock.instant().plusSeconds(600), context)));
         try (var authentication = new StorageAuthentication(configuration, CloudRuntimeSettings.resolve(properties),
@@ -83,17 +230,17 @@ class StorageAuthenticationTest {
             }));
             assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue(); start.countDown();
             for (var request : requests) assertThat(request.get(5, TimeUnit.SECONDS).organizationId()).contains("organization");
-            verify(sessions, times(1)).authenticate(eq(identity), eq("jti"), anyString(), any(), any());
+            verify(sessions, times(1)).authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any());
             var checks = new ArrayList<Future<?>>();
             for (var request : requests) checks.add(executor.submit(() -> { request.get().requireActive().run(); return null; }));
             for (var check : checks) check.get(5, TimeUnit.SECONDS);
-            verify(sessions, times(2)).authenticate(eq(identity), eq("jti"), anyString(), any(), any());
+            verify(sessions, times(2)).authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any());
             var mixed = new ArrayList<Future<?>>();
             for (int i = 0; i < 3; i++) mixed.add(executor.submit(() -> authentication.credentials().authenticateContext(cookie).orElseThrow()));
             for (int i = 0; i < 3; i++) mixed.add(executor.submit(() -> { requests.getFirst().get().requireActive().run(); return null; }));
             for (var check : mixed) check.get(5, TimeUnit.SECONDS);
-            verify(sessions, times(3)).authenticate(eq(identity), eq("jti"), anyString(), any(), any());
-            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any()))
+            verify(sessions, times(3)).authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any());
+            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any()))
                     .thenReturn(Optional.of(new CloudSessionRecord(identity, "jti", "hash", "different-user", "WRITE", false,
                             clock.instant(), clock.instant(), clock.instant().plusSeconds(600), context)));
             var changed = new ArrayList<Future<?>>();
@@ -101,14 +248,14 @@ class StorageAuthenticationTest {
             for (var check : changed) assertThatThrownBy(() -> check.get(5, TimeUnit.SECONDS))
                     .isInstanceOf(ExecutionException.class).cause().isInstanceOfSatisfying(TapstateException.class,
                             failure -> assertThat(failure.code()).isEqualTo(ControlError.UNAUTHENTICATED));
-            verify(sessions, times(4)).authenticate(eq(identity), eq("jti"), anyString(), any(), any());
+            verify(sessions, times(4)).authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any());
             // A subsequent request must observe durable revocation, even for the identical cookie.
-            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any())).thenReturn(Optional.empty());
+            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any())).thenReturn(Optional.empty());
             // Fill a new cohort without relying on scheduler timing or a completed result cache.
             var revoked = new ArrayList<Future<java.util.Optional<CredentialAuthentication>>>();
             for (int i = 0; i < 6; i++) revoked.add(executor.submit(() -> authentication.credentials().authenticateContext(cookie)));
             for (var request : revoked) assertThat(request.get(5, TimeUnit.SECONDS)).isEmpty();
-            verify(sessions, times(5)).authenticate(eq(identity), eq("jti"), anyString(), any(), any());
+            verify(sessions, times(5)).authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any());
         }
     }
 
@@ -127,13 +274,16 @@ class StorageAuthenticationTest {
         var bound = mock(StorageRuntime.Bound.class);
         var scope = new CacheAuthScope("cluster", 1, StorageBinding.Mode.CLOUD, "incarnation", 1);
         var preparation = new CachePreparation("operation", scope);
+        var currentSetup = new StorageSetupScope("cluster", "installation", "operation", 7);
+        when(configuration.requestAuthenticationSetup(eq(preparation), any(MongoReadBudget.class)))
+                .thenReturn(Optional.of(currentSetup));
         when(bound.preparation()).thenReturn(preparation); when(bound.cache()).thenReturn(cache);
         var sessions = mock(CloudSessionStore.class);
         when(cache.cloudSessions(scope)).thenReturn(sessions);
         when(cache.cloudSessions(eq(scope), any(io.tapstate.adapters.mongostore.MongoReadBudget.class))).thenReturn(sessions);
         var identity = new CloudSessionIdentity("https://cloud.example", CloudSdkBridge.DEPLOYMENT_ORGANIZATION, "cluster");
         var context = new CloudSessionContext("organization", "cluster", "Org", "Cluster", "region");
-        when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any()))
+        when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any()))
                 .thenReturn(Optional.of(new CloudSessionRecord(identity, "jti", "hash", "user", "WRITE", false,
                         clock.instant(), clock.instant(), clock.instant().plusSeconds(600), context)));
         try (var authentication = new StorageAuthentication(configuration, cloud, mock(CloudSdkBridge.class),
@@ -143,24 +293,30 @@ class StorageAuthenticationTest {
             var proof = authentication.credentials().authenticateContext(cookie).orElseThrow();
             assertThat(proof.organizationId()).contains("organization");
             assertThat(proof.storageScope()).contains(scope);
-            verify(sessions, times(1)).authenticate(eq(identity), eq("jti"), anyString(), any(), any());
+            assertThat(proof.setupScope()).contains(currentSetup);
+            verify(sessions, times(1)).authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any());
             var budgets = org.mockito.ArgumentCaptor.forClass(io.tapstate.adapters.mongostore.MongoReadBudget.class);
             verify(cache, times(1)).cloudSessions(eq(scope), budgets.capture());
             assertThat(budgets.getAllValues()).hasSize(1);
-            verify(configuration, times(1)).requireRequestAuthenticationPublished(eq(preparation), any(io.tapstate.adapters.mongostore.MongoReadBudget.class));
+            verify(configuration, times(1)).requestAuthenticationSetup(eq(preparation), any(io.tapstate.adapters.mongostore.MongoReadBudget.class));
             var evidence = proof.evidence().orElseThrow();
             assertThat(evidence.type()).isEqualTo(CredentialType.CLOUD_SESSION);
             assertThat(evidence.configurationTokenBinding()).isEmpty();
             clearInvocations(configuration, cache, sessions);
             evidence.requireLocallyActive().run();
             verifyNoInteractions(configuration, cache, sessions);
-            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any()))
+            var caller = StorageControlAccess.ordinary(StorageBinding.Mode.CLOUD,
+                    () -> { throw new AssertionError("validated setup scope must be reused"); },
+                    TapstatePrincipal.cloudSession(proof.token()), proof);
+            assertThat(caller.setup()).isEqualTo(currentSetup);
+            verify(sessions).authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any());
+            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any()))
                     .thenThrow(new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "timeout"), null));
             assertThatThrownBy(proof.requireActive()::run).isInstanceOfSatisfying(TapstateException.class,
                     failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
-            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any())).thenReturn(Optional.empty());
+            when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any())).thenReturn(Optional.empty());
             doThrow(StorageRuntime.unavailable()).when(configuration)
-                    .requireRequestAuthenticationPublished(eq(preparation), any(io.tapstate.adapters.mongostore.MongoReadBudget.class));
+                    .requestAuthenticationSetup(eq(preparation), any(io.tapstate.adapters.mongostore.MongoReadBudget.class));
             assertThatThrownBy(proof.requireActive()::run).isInstanceOfSatisfying(TapstateException.class,
                     failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
         }
@@ -212,14 +368,14 @@ class StorageAuthenticationTest {
             assertThat(proof.setupScope()).contains(scope);
             assertThat(proof.storageScope()).isEmpty();
             assertThat(proof.organizationId()).contains("organization");
-            verify(counted, times(1)).authenticate(any(), anyString(), anyString(), any(), any());
+            verify(counted, times(1)).authenticate(any(), anyString(), anyString(), any(), any(), any());
             var evidence = proof.evidence().orElseThrow();
             clearInvocations(configuration, states);
             evidence.requireLocallyActive().run();
             verifyNoInteractions(configuration, states);
             clearInvocations(counted);
             proof.requireActive().run();
-            verify(counted, times(1)).authenticate(any(), anyString(), anyString(), any(), any());
+            verify(counted, times(1)).authenticate(any(), anyString(), anyString(), any(), any(), any());
             var recovered = new CachePreparation(scope.operationId(),
                     new CacheAuthScope(scope.clusterId(), 1, StorageBinding.Mode.CLOUD, "recovered-incarnation", 2));
             doReturn(new StorageSetupStateStore.View(
@@ -248,7 +404,7 @@ class StorageAuthenticationTest {
 
     private record OpFixture(StorageAuthentication authentication, MongoConfigurationDomain configuration,
             io.tapstate.adapters.mongostore.MongoCacheDomain cache, TokenStore tokens, TokenSecrets secrets,
-            CacheAuthScope scope, Clock clock, AtomicReference<Instant> now) { }
+            CacheAuthScope scope, Clock clock, AtomicReference<Instant> now, StorageRuntime.Bound bound) { }
 
     private static void withOpAuthentication(java.util.function.Consumer<OpFixture> action) {
         var now = new AtomicReference<>(Instant.parse("2026-10-27T00:00:00Z"));
@@ -271,7 +427,7 @@ class StorageAuthenticationTest {
         var secrets = new RandomTokenSecrets();
         try (var authentication = new StorageAuthentication(configuration, CloudRuntimeSettings.resolve(new CloudProperties()), null, secrets, clock, new byte[32])) {
             authentication.install(bound);
-            action.accept(new OpFixture(authentication, configuration, cache, tokens, secrets, scope, clock, now));
+            action.accept(new OpFixture(authentication, configuration, cache, tokens, secrets, scope, clock, now, bound));
         }
     }
 }

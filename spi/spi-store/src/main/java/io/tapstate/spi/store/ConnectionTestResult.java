@@ -11,7 +11,8 @@ import java.util.Objects;
  * the connector it configures, carried for display. {@code outcome} is stored independently and is
  * never derived from the items — a warning item does not make the outcome FAILED. {@code items} are
  * held as an unmodifiable defensive copy in arrival order; a null list is normalized to empty.
- * {@code testedAt} is epoch milliseconds.
+ * {@code testedAt} is epoch milliseconds. The live probe can report source pre-image support for
+ * authoring; stored diagnostic history does not supply this capability.
  */
 public record ConnectionTestResult(
         String connectionId,
@@ -19,7 +20,14 @@ public record ConnectionTestResult(
         Outcome outcome,
         List<ConnectionTestItem> items,
         long testedAt,
-        boolean diagnosticsRedacted) {
+        boolean diagnosticsRedacted,
+        boolean supportsSourcePreImage) {
+
+    public ConnectionTestResult(
+            String connectionId, String connectorId, Outcome outcome,
+            List<ConnectionTestItem> items, long testedAt, boolean diagnosticsRedacted) {
+        this(connectionId, connectorId, outcome, items, testedAt, diagnosticsRedacted, false);
+    }
 
     /** Creates a result whose free-form diagnostics have not yet been checked for credentials. */
     public ConnectionTestResult(

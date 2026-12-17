@@ -14,6 +14,8 @@ import org.bson.Document;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -23,9 +25,13 @@ import java.util.UUID;
 
 /** The existing discovery writer/generation protocol, bound to one original CACHE domain. */
 final class MongoCacheSchemaStore implements SchemaStore {
+    private static final String REQUIRED_KEYS = "requiredUniqueKeys";
     private static final String WRITERS = "_writers";
     private static final String REVISION = "_revision";
     private static final String GENERATION = MongoSchemaStore.GENERATION;
+    private static final String ORDER = "order";
+    private static final String EVIDENCE_VERSION = "evidenceVersion";
+    private static final String CONNECTION_ID = "connectionId";
     private static final long WRITE_LEASE_MILLIS = 300_000L;
     private static final int ATTEMPTS = 8;
     private static final int INSERT_BATCH = 64;
@@ -33,10 +39,27 @@ final class MongoCacheSchemaStore implements SchemaStore {
     private static final Set<String> PUBLISHED = Set.of("_id", "cacheScope", WRITERS, REVISION, "modelVersion", "connectorId", "discoveredAt", GENERATION, "tableCount");
     private final MongoCacheMetadataAccess access;
     private final MongoCollection<Document> rows;
+    private final boolean startPlanning;
 
     MongoCacheSchemaStore(MongoCacheMetadataAccess access) {
+        this(access, false);
+    }
+
+    private final ModelWatchTiming watchTiming;
+
+    MongoCacheSchemaStore(MongoCacheMetadataAccess access, boolean startPlanning) {
+        this(access, startPlanning, ModelWatchTiming.DEFAULT);
+    }
+
+    MongoCacheSchemaStore(MongoCacheMetadataAccess access, boolean startPlanning, ModelWatchTiming watchTiming) {
+        this.watchTiming = watchTiming;
         this.access = Objects.requireNonNull(access, "access");
         this.rows = access.collection.withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
+        this.startPlanning = startPlanning;
+    }
+
+    @Override public PublicationFeed watchPublications() {
+        return new MongoSchemaPublicationFeed(rows, access, watchTiming);
     }
 
     @Override public void save(DiscoveredSourceModel discovered) {
@@ -45,15 +68,24 @@ final class MongoCacheSchemaStore implements SchemaStore {
         String generation = UUID.randomUUID().toString();
         var tables = new ArrayList<Document>();
         for (int order = 0; order < discovered.model().tables().size(); order++) {
-            tables.add(access.stamp(MongoSchemaStore.tableDocument(discovered.model().tables().get(order))
-                    .append("_id", tableKey(id, generation, order)).append(GENERATION, generation).append("order", order)));
+            var table = MongoSchemaStore.tableDocument(discovered.model().tables().get(order));
+            String key = tableKey(id, generation, order);
+            // Old Native readers round-trip the exact table body. Keep the optional evidence
+            // outside their source-id range, published by the very same generation switch.
+            Object evidence = table.remove(REQUIRED_KEYS);
+            if (evidence != null) {
+                tables.add(access.stamp(new Document("_id", "." + key).append(GENERATION, generation)
+                        .append(ORDER, order).append(EVIDENCE_VERSION, 1)
+                        .append("name", table.getString("name")).append(REQUIRED_KEYS, evidence)));
+            }
+            tables.add(access.stamp(table.append("_id", key).append(GENERATION, generation).append(ORDER, order)));
         }
         reserve(id, generation);
         try {
             // A schema may exceed one document or transaction budget. These rows remain unreachable.
             for (int at = 0; at < tables.size(); at += INSERT_BATCH) {
                 List<Document> batch = List.copyOf(tables.subList(at, Math.min(at + INSERT_BATCH, tables.size())));
-                access.verify(); StoreIo.run(id, () -> rows.insertMany(batch)); access.verify();
+                access.writeBatch(id, () -> rows.insertMany(batch));
             }
             publish(discovered, generation);
         } catch (RuntimeException failure) {
@@ -110,30 +142,238 @@ final class MongoCacheSchemaStore implements SchemaStore {
     }
 
     @Override public Optional<DiscoveredSourceModel> get(String id) {
-        Objects.requireNonNull(id, "connectionId"); ownedKeys(id);
+        Objects.requireNonNull(id, CONNECTION_ID); ownedKeys(id);
         // The envelope and its complete generation are read in one original CACHE snapshot.
         return access.read(session -> {
-            Document envelope = current(session, id);
+            Document captured = startPlanning ? startRows(session, id) : null;
+            Document envelope = captured == null ? current(session, id) : captured.get("envelope", Document.class);
+            if (captured != null && envelope != null) {
+                if (!access.inScope(envelope, id)) return Optional.empty();
+                validate(envelope, id);
+            }
             if (envelope == null || !envelope.containsKey(GENERATION)) return Optional.empty();
             String generation = envelope.getString(GENERATION);
-            var tables = new ArrayList<Document>();
-            try (var cursor = rows.find(session, scoped(new Document("_id", ownedKeys(id)).append(GENERATION, generation)))
-                    .sort(new Document("order", 1)).iterator()) {
-                while (cursor.hasNext()) {
-                    Document row = cursor.next(); int order = tables.size();
-                    if (!access.inScope(row, id) || !Integer.valueOf(order).equals(row.get("order"))
-                            || !tableKey(id, generation, order).equals(row.get("_id"))) throw unreadable(id);
-                    Document payload = access.payload(row); payload.remove("_id"); payload.remove(GENERATION); payload.remove("order");
-                    try {
-                        if (!payload.equals(MongoSchemaStore.tableDocument(MongoSchemaStore.toTable(payload, id)))) throw unreadable(id);
-                    } catch (TapstateException | IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(id); }
-                    tables.add(row);
+            if (captured != null) return decodeDiscovered(id, envelope, captured.getList("tables", Document.class).iterator());
+            try (var cursor = rows.find(session, scoped(generationRows(id).append(GENERATION, generation)))
+                    .sort(generationOrder()).iterator()) {
+                return decodeDiscovered(id, envelope, cursor);
+            }
+        });
+    }
+
+    @Override public Map<String, DiscoveredSourceModel> getAll(Set<String> connectionIds) {
+        Objects.requireNonNull(connectionIds, "connectionIds");
+        if (connectionIds.isEmpty()) return Map.of();
+        var ids = List.copyOf(connectionIds);
+        if (ids.size() == 1) {
+            String only = ids.getFirst();
+            return get(only).map(model -> Map.of(only, model)).orElseGet(Map::of);
+        }
+        for (String id : ids) {
+            Objects.requireNonNull(id, CONNECTION_ID);
+            ownedKeys(id);
+        }
+        return access.read(session -> {
+            var fallbackIds = new LinkedHashSet<String>();
+            var envelopes = readBatchEnvelopes(session, ids, fallbackIds);
+            var result = new LinkedHashMap<String, DiscoveredSourceModel>(ids.size());
+            if (!envelopes.isEmpty()) {
+                var rowsById = readBatchTableRows(session, envelopes, fallbackIds);
+                for (var entry : envelopes.entrySet()) {
+                    String id = entry.getKey();
+                    if (fallbackIds.contains(id)) continue;
+                    var tableRows = rowsById.getOrDefault(id, List.of());
+                    decodeDiscovered(id, entry.getValue(), tableRows.iterator())
+                            .ifPresent(model -> result.put(id, model));
                 }
             }
-            if (tables.size() != envelope.getInteger("tableCount")) throw unreadable(id);
-            try { return Optional.of(MongoSchemaStore.toDiscovered(envelope, tables)); }
-            catch (TapstateException | IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(id); }
+            for (String fallbackId : fallbackIds) {
+                if (!result.containsKey(fallbackId)) {
+                    readPointInSession(session, fallbackId).ifPresent(model -> result.put(fallbackId, model));
+                }
+            }
+            return Map.copyOf(result);
         });
+    }
+
+    private Optional<DiscoveredSourceModel> readPointInSession(ClientSession session, String id) {
+        Document envelope = current(session, id);
+        if (envelope == null || !envelope.containsKey(GENERATION)) return Optional.empty();
+        String generation = envelope.getString(GENERATION);
+        try (var cursor = rows.find(session, scoped(generationRows(id).append(GENERATION, generation)))
+                .sort(generationOrder()).iterator()) {
+            return decodeDiscovered(id, envelope, cursor);
+        }
+    }
+
+    private Map<String, Document> readBatchEnvelopes(ClientSession session, List<String> ids, Set<String> fallbackIds) {
+        var envelopes = new LinkedHashMap<String, Document>();
+        for (int at = 0; at < ids.size(); at += INSERT_BATCH) {
+            var slice = ids.subList(at, Math.min(at + INSERT_BATCH, ids.size()));
+            // Ask the collection's own collation which requested IDs matched each envelope;
+            // oversized or collation-aliased envelopes defer to point reads in the same snapshot.
+            var projection = capturedRow().append("matched", new Document("$filter",
+                    new Document("input", new Document("$literal", slice))
+                            .append("as", "req")
+                            .append("cond", new Document("$eq", List.of("$_id", "$$req")))));
+            var pipeline = List.of(
+                    new Document("$match", new Document("_id", new Document("$in", slice))),
+                    new Document("$project", projection));
+            try (var cursor = rows.aggregate(session, pipeline).iterator()) {
+                while (cursor.hasNext()) {
+                    collectBatchEnvelope(cursor.next(), envelopes, fallbackIds);
+                }
+            }
+        }
+        return envelopes;
+    }
+
+    private void collectBatchEnvelope(Document wrapped, Map<String, Document> envelopes, Set<String> fallbackIds) {
+        boolean large = Boolean.TRUE.equals(wrapped.get("large"));
+        Document row = large ? null : wrapped.get("value", Document.class);
+        String id = row != null && row.get("_id") instanceof String key ? key : null;
+        boolean exactMatch = classifyBatchMatches(wrapped.get("matched"), id, large, fallbackIds);
+        if (!exactMatch || row == null || id == null || !access.inScope(row, id)) {
+            return;
+        }
+        validate(row, id);
+        if (row.containsKey(GENERATION)) {
+            envelopes.put(id, row);
+        }
+    }
+
+    private static boolean classifyBatchMatches(Object matchedRaw, String id, boolean large, Set<String> fallbackIds) {
+        if (!(matchedRaw instanceof List<?> matched)) return false;
+        boolean exactMatch = false;
+        for (Object entry : matched) {
+            if (!(entry instanceof String reqId)) continue;
+            if (!large && reqId.equals(id)) {
+                exactMatch = true;
+            } else {
+                fallbackIds.add(reqId);
+            }
+        }
+        return exactMatch;
+    }
+
+    private Map<String, List<Document>> readBatchTableRows(ClientSession session, Map<String, Document> envelopes,
+            Set<String> fallbackIds) {
+        var rowsById = new LinkedHashMap<String, List<Document>>(envelopes.size());
+        var entries = List.copyOf(envelopes.entrySet());
+        for (int at = 0; at < entries.size(); at += 32) {
+            readBatchTableSlice(session, entries.subList(at, Math.min(at + 32, entries.size())), rowsById, fallbackIds);
+        }
+        rowsById.forEach(MongoCacheSchemaStore::sortGenerationRows);
+        return rowsById;
+    }
+
+    private void readBatchTableSlice(ClientSession session, List<Map.Entry<String, Document>> slice,
+            Map<String, List<Document>> rowsById, Set<String> fallbackIds) {
+        var branches = new ArrayList<Document>(slice.size() * 2);
+        var sliceGenById = new LinkedHashMap<String, String>(slice.size());
+        for (var entry : slice) {
+            String id = entry.getKey();
+            String generation = entry.getValue().getString(GENERATION);
+            sliceGenById.put(id, generation);
+            branches.add(new Document("_id", ownedKeys(id)).append(GENERATION, generation));
+            branches.add(new Document("_id", keyRange("." + id)).append(GENERATION, generation));
+        }
+        try (var cursor = rows.find(session, scoped(new Document("$or", branches))).iterator()) {
+            while (cursor.hasNext()) {
+                Document row = cursor.next();
+                String owner = ownerIdOfTableRow(row);
+                String expectedGen = owner == null ? null : sliceGenById.get(owner);
+                if (expectedGen == null || !expectedGen.equals(row.get(GENERATION))) {
+                    sliceGenById.keySet().forEach(rowsById::remove);
+                    fallbackIds.addAll(sliceGenById.keySet());
+                    return;
+                }
+                rowsById.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(row);
+            }
+        }
+    }
+
+    private static void sortGenerationRows(String id, List<Document> tableRows) {
+        for (Document row : tableRows) {
+            if (!(row.get(ORDER) instanceof Integer)) throw unreadable(id);
+            Object evidence = row.get(EVIDENCE_VERSION);
+            if (evidence != null && !(evidence instanceof Integer)) throw unreadable(id);
+        }
+        tableRows.sort(java.util.Comparator.<Document>comparingInt(row -> row.getInteger(ORDER))
+                .thenComparing(row -> row.getInteger(EVIDENCE_VERSION),
+                        java.util.Comparator.nullsLast(java.util.Comparator.reverseOrder())));
+    }
+
+    private static String ownerIdOfTableRow(Document row) {
+        if (!(row.get("_id") instanceof String key) || key.isEmpty()) return null;
+        int start = key.charAt(0) == '.' ? 1 : 0;
+        int dot = key.indexOf('.', start);
+        return dot > start ? key.substring(start, dot) : null;
+    }
+
+    private Document startRows(ClientSession session, String id) {
+        var filter = scoped(generationRows(id))
+                .append("$expr", new Document("$eq", List.of("$" + GENERATION, "$$generation")));
+        var envelopeProjection = capturedRow();
+        envelopeProjection.remove("_id");
+        var captured = rows.aggregate(session, List.of(new Document("$match", new Document("_id", id)),
+                new Document("$limit", 1),
+                new Document("$project", new Document("envelope", envelopeProjection)),
+                new Document("$lookup", new Document("from", rows.getNamespace().getCollectionName())
+                        .append("let", new Document("generation", "$envelope.value." + GENERATION))
+                        .append("pipeline", List.of(new Document("$match", filter), new Document("$sort", generationOrder()),
+                                new Document("$limit", 129), new Document("$project", capturedRow())))
+                        .append("as", "tables")))).first();
+        if (captured == null) return new Document("envelope", null).append("tables", List.of());
+        var envelope = captured.get("envelope", Document.class);
+        var tables = captured.getList("tables", Document.class);
+        if (Boolean.TRUE.equals(envelope.get("large")) || tables.size() > 128
+                || tables.stream().anyMatch(row -> Boolean.TRUE.equals(row.get("large")))) return null;
+        return new Document("envelope", envelope.get("value", Document.class))
+                .append("tables", tables.stream().map(row -> row.get("value", Document.class)).toList());
+    }
+
+    private static Document capturedRow() {
+        var size = new Document("$bsonSize", "$$ROOT");
+        return new Document("_id", 0).append("large", new Document("$gt", List.of(size, 64 * 1024)))
+                .append("value", new Document("$cond", java.util.Arrays.asList(
+                        new Document("$lte", List.of(size, 64 * 1024)), "$$ROOT", null)));
+    }
+
+    Optional<DiscoveredSourceModel> decodeDiscovered(String id, Document envelope, java.util.Iterator<Document> rows) {
+        if (!access.inScope(envelope, id)) return Optional.empty();
+        validate(envelope, id);
+        if (!envelope.containsKey(GENERATION)) return Optional.empty();
+        String generation = envelope.getString(GENERATION);
+        var tables = new ArrayList<Document>();
+        while (rows.hasNext()) {
+            Document row = rows.next();
+            int order = tables.size();
+            String key = tableKey(id, generation, order);
+            if (("." + key).equals(row.get("_id"))) {
+                Document evidence = row;
+                if (!access.inScope(evidence, id) || !generation.equals(evidence.get(GENERATION))
+                        || !Integer.valueOf(order).equals(evidence.get(ORDER))
+                        || !Integer.valueOf(1).equals(evidence.get(EVIDENCE_VERSION))
+                        || !evidence.keySet().equals(Set.of("_id", GENERATION, ORDER, EVIDENCE_VERSION,
+                                "name", REQUIRED_KEYS, "cacheScope")) || !rows.hasNext()) throw unreadable(id);
+                row = rows.next();
+                if (!Objects.equals(evidence.get("name"), row.get("name"))) throw unreadable(id);
+                if (row.containsKey(REQUIRED_KEYS)) throw unreadable(id);
+                row = new Document(row).append(REQUIRED_KEYS, evidence.get(REQUIRED_KEYS));
+            } else if (row.containsKey(REQUIRED_KEYS)) throw unreadable(id);
+            if (!access.inScope(row, id) || !Integer.valueOf(order).equals(row.get(ORDER))
+                    || !generation.equals(row.get(GENERATION)) || !key.equals(row.get("_id"))) throw unreadable(id);
+            Document payload = access.payload(row);
+            payload.remove("_id"); payload.remove(GENERATION); payload.remove(ORDER);
+            try {
+                if (!payload.equals(MongoSchemaStore.tableDocument(MongoSchemaStore.toTable(payload, id)))) throw unreadable(id);
+            } catch (TapstateException | IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(id); }
+            tables.add(row);
+        }
+        if (tables.size() != envelope.getInteger("tableCount")) throw unreadable(id);
+        try { return Optional.of(MongoSchemaStore.toDiscovered(envelope, tables)); }
+        catch (TapstateException | IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(id); }
     }
 
     private void reclaim(String id) {
@@ -153,7 +393,7 @@ final class MongoCacheSchemaStore implements SchemaStore {
             if (observed.containsKey(GENERATION)) protectedGenerations.add(observed.getString(GENERATION));
             Set<String> garbage = access.read(session -> {
                 var found = new HashSet<String>();
-                try (var cursor = rows.find(session, scoped(new Document("_id", ownedKeys(id))))
+                try (var cursor = rows.find(session, scoped(generationRows(id)))
                         .projection(new Document(GENERATION, 1).append("cacheScope", 1)).iterator()) {
                     while (cursor.hasNext()) {
                         Document row = cursor.next();
@@ -174,9 +414,9 @@ final class MongoCacheSchemaStore implements SchemaStore {
             });
             if (revoked) {
                 if (!garbage.isEmpty()) {
-                    Document exact = scoped(new Document("_id", ownedKeys(id)).append(GENERATION, new Document("$in", List.copyOf(garbage))));
+                    Document exact = scoped(generationRows(id).append(GENERATION, new Document("$in", List.copyOf(garbage))));
                     // Revocation won before deletion; a late writer cannot publish these exact UUIDs.
-                    access.verify(); StoreIo.run(id, () -> rows.deleteMany(exact)); access.verify();
+                    access.writeBatch(id, () -> rows.deleteMany(exact));
                 }
                 return;
             }
@@ -210,11 +450,24 @@ final class MongoCacheSchemaStore implements SchemaStore {
     }
     private static boolean canonicalUuid(String value) { try { return UUID.fromString(value).toString().equals(value); }
         catch (IllegalArgumentException invalid) { return false; } }
-    private static Document ownedKeys(String id) {
-        if (id.indexOf('.') >= 0) throw new IllegalArgumentException("connectionId must not contain '.'");
+    private static Document generationRows(String id) {
+        return new Document("$or", List.of(new Document("_id", ownedKeys(id)),
+                new Document("_id", keyRange("." + id))));
+    }
+
+    private static Document generationOrder() {
+        return new Document(ORDER, 1).append(EVIDENCE_VERSION, -1);
+    }
+
+    static Document ownedKeys(String id) {
+        if (id.isEmpty() || id.indexOf('.') >= 0) throw new IllegalArgumentException("connectionId must be nonempty and must not contain '.'");
+        return keyRange(id);
+    }
+
+    private static Document keyRange(String id) {
         return new Document("$gte", id + '.').append("$lt", id + '/');
     }
     private static String tableKey(String id, String generation, int order) { return id + '.' + generation + '.' + order; }
     private static TapstateException unreadable(String id) { return MongoCacheMetadataAccess.unreadable(id, "schema"); }
-    private static TapstateException contention(String id) { return new TapstateException(IoError.SCHEMA_WRITE_CONTENTION, Map.of("connectionId", id), null); }
+    private static TapstateException contention(String id) { return new TapstateException(IoError.SCHEMA_WRITE_CONTENTION, Map.of(CONNECTION_ID, id), null); }
 }

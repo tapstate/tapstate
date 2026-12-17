@@ -87,13 +87,11 @@ public final class ValidationKeyRecommendations {
             if (write.fields().size() > limits.fieldsPerModel()) throw limit("fields");
             budget.charge(128L + 64L * write.fields().size());
             var seen = new HashSet<String>();
-            var key = new ArrayList<String>();
             for (var field : write.fields()) {
                 name(field.name());
                 if (!seen.add(field.name())) throw invalid("keyRecommendations.duplicateWriteField");
-                if (field.primaryKey()) key.add(field.name());
             }
-            writeKey = key;
+            writeKey = write.writeKey();
         }
         var sourceCandidates = candidates(source, sourceFields, sourceDomains, List.of(), budget);
         var targetCandidates = candidates(target, targetFields, targetDomains, writeKey, budget);

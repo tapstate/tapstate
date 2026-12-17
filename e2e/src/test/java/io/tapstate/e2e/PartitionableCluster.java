@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.IntFunction;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -109,7 +110,7 @@ final class PartitionableCluster implements AutoCloseable {
      * on its command line and cannot be told any of it afterwards.
      */
     static PartitionableCluster start(String storeUri, String name, List<String> nodeIds) {
-        return start(storeUri, name + "-" + UUID.randomUUID(), nodeIds, false, ADMIN, PASSWORD, List.of());
+        return start(storeUri, name + "-" + UUID.randomUUID(), nodeIds, false, ADMIN, PASSWORD, List.of(), List.of());
     }
 
     /** The caller owns the installation and closes it only after every member has stopped. */
@@ -128,11 +129,32 @@ final class PartitionableCluster implements AutoCloseable {
     /** Uses a native installation prepared by the owning test; never invokes first-admin bootstrap. */
     static PartitionableCluster startPrepared(String configurationUri, String clusterId, List<String> nodeIds,
             String admin, String password, List<String> additionalArguments) {
-        return start(configurationUri, clusterId, nodeIds, true, admin, password, additionalArguments);
+        return startPrepared(configurationUri, clusterId, nodeIds, admin, password, additionalArguments, List.of());
+    }
+
+    static PartitionableCluster startPrepared(String configurationUri, String clusterId, List<String> nodeIds,
+            String admin, String password, List<String> additionalArguments, List<String> extraJvmOptions) {
+        return start(configurationUri, clusterId, nodeIds, true, admin, password, additionalArguments, extraJvmOptions);
     }
 
     private static PartitionableCluster start(String storeUri, String clusterId, List<String> nodeIds,
-            boolean preparedInstallation, String admin, String password, List<String> additionalArguments) {
+            boolean preparedInstallation, String admin, String password, List<String> additionalArguments,
+            List<String> extraJvmOptions) {
+        return start(storeUri, clusterId, nodeIds, preparedInstallation, admin, password, additionalArguments,
+                extraJvmOptions, server -> {});
+    }
+
+    /** Gives the fault witness control of each suspended JVM before it can join or schedule recovery. */
+    static PartitionableCluster startPreparedWithBreakpoints(PreparedNativeStore storage, List<String> nodeIds,
+            Consumer<RealProcessServer> beforeBoot) {
+        var jdwp = "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0";
+        return start(storage.configurationUri(), storage.clusterId(), nodeIds, true, storage.username(),
+                storage.password(), List.of(), List.of(jdwp), beforeBoot);
+    }
+
+    private static PartitionableCluster start(String storeUri, String clusterId, List<String> nodeIds,
+            boolean preparedInstallation, String admin, String password, List<String> additionalArguments,
+            List<String> extraJvmOptions, Consumer<RealProcessServer> beforeBoot) {
         if (nodeIds.isEmpty() || nodeIds.stream().distinct().count() != nodeIds.size())
             throw new IllegalArgumentException("initial cluster members must have distinct node ids");
         String bindAddress = RoutableAddress.ofThisMachine();
@@ -167,10 +189,11 @@ final class PartitionableCluster implements AutoCloseable {
             }
             for (String nodeId : nodeIds) {
                 preparedLaunches.put(nodeId, preparedInstallation
-                        ? RealProcessServer.preparePrepared(storeUri, "0.0.0.0", null, launchArguments.get(nodeId))
+                        ? RealProcessServer.preparePrepared(storeUri, "0.0.0.0", null, launchArguments.get(nodeId), extraJvmOptions)
                         : RealProcessServer.prepare(storeUri, "0.0.0.0", launchArguments.get(nodeId)));
                 RealProcessServer server = preparedLaunches.get(nodeId).launch();
                 servers.put(nodeId, server);
+                beforeBoot.accept(server);
                 server.awaitHealthy();
             }
             if (preparedInstallation) servers.values().forEach(RealProcessServer::awaitReady);
@@ -224,6 +247,10 @@ final class PartitionableCluster implements AutoCloseable {
     /** The control plane of one member. Every read face answers the same while the cluster is whole. */
     ControlPlane member(String nodeId) {
         return planes.get(requireKnown(nodeId));
+    }
+
+    RealProcessServer process(String nodeId) {
+        return servers.get(requireKnown(nodeId));
     }
 
     /** The link in front of one member -- what it carried, from whom, and what a cut severs. */
@@ -306,10 +333,15 @@ final class PartitionableCluster implements AutoCloseable {
      * come back on its own, so a case that wants to see it rejoin has to restart it.
      */
     void restart(String nodeId) {
+        restart(nodeId, null);
+    }
+
+    void restart(String nodeId, ProcessKeyAttempts attempts) {
         String known = requireKnown(nodeId);
         servers.get(known).close();
-        RealProcessServer replacement =
-                prepared ? RealProcessServer.startPrepared(storeUri, "0.0.0.0", launchArguments.get(known))
+        RealProcessServer replacement = attempts != null
+                ? attempts.replacement(storeUri, launchArguments.get(known))
+                : prepared ? RealProcessServer.startPrepared(storeUri, "0.0.0.0", launchArguments.get(known))
                         : RealProcessServer.start(storeUri, "0.0.0.0", launchArguments.get(known));
         servers.put(known, replacement);
         remember(known, replacement);

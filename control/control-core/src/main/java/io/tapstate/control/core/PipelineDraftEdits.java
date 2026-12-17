@@ -59,7 +59,7 @@ final class PipelineDraftEdits {
                 draft.description(), graph, wizard, toHash,
                 publishedHere ? Long.valueOf(revision) : draft.publishedDraftRevision(),
                 publishedHere ? toHash : draft.publishedArtifactHash(),
-                draft.createdAt(), at, principal);
+                draft.createdAt(), at, principal, draft.settings());
     }
 
     /** The graph with the policy set on the target or view node publishing {@code element}; null if none does. */
@@ -77,7 +77,7 @@ final class PipelineDraftEdits {
                 nodes.add(node);
             }
         }
-        return found ? new PipelineDraft.Graph(nodes, graph.edges(), graph.viewport()) : null;
+        return found ? new PipelineDraft.Graph(nodes, graph.edges(), graph.viewport(), graph.sourceNodeConfigs()) : null;
     }
 
     /** The wizard with the policy set on its output when the output publishes {@code element}; null if not. */
@@ -87,7 +87,8 @@ final class PipelineDraftEdits {
             return null;
         }
         return new PipelineDraft.Wizard(wizard.root(), wizard.related(), wizard.transforms(),
-                new PipelineDraft.Output(wizard.output().kind(), with(wizard.output().config(), policy)));
+                new PipelineDraft.Output(wizard.output().kind(), with(wizard.output().config(), policy)),
+                wizard.sourceNodeConfigs(), wizard.readMode());
     }
 
     private static Map<String, Object> with(Map<String, Object> config, String policy) {

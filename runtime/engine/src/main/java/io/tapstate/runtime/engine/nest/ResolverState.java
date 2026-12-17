@@ -49,6 +49,18 @@ public final class ResolverState implements Serializable {
     private final List<Waiting> waiting = new ArrayList<>();
     private final List<Release> releases = new ArrayList<>();
 
+    /** A drain owns its changes until the replacement has committed. */
+    ResolverState copy() {
+        var copy = new ResolverState();
+        copy.parentKey = parentKey;
+        copy.order = order;
+        copy.declaredAt = declaredAt;
+        copy.deleted = deleted;
+        copy.waiting.addAll(waiting);
+        copy.releases.addAll(releases);
+        return copy;
+    }
+
     /** The original handoff stays durable until its parent's source position is covered downstream. */
     record Release(SourceOrder order, Map<String, SourceOrder> covered, List<KeyedElement> deliveries,
             int children) implements Serializable {

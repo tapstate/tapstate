@@ -21,7 +21,7 @@ class ScopedSrsReadCursorPublisherFactoryTest {
     private static final PipelineIntentScope SCOPE = new PipelineIntentScope("cluster",3,"cache","pipeline",7);
     private static final WorkloadClaimFence FENCE = new WorkloadClaimFence(new WorkloadClaimKey("cluster",WorkloadClaimType.PIPELINE_ACTUATION,"pipeline"),new WorkloadOwner("node","boot"),2,5,9);
     private static final SrsConsumerRun RUN = SrsConsumerRun.of(SCOPE,new SrsConsumerMembership(
-            new SrsConsumerContext(new SrsConsumerKey("chain","pipeline","source"),7),4,false,Set.of("orders"),FENCE));
+            new SrsConsumerContext(new SrsConsumerKey("chain","pipeline","source"),7),4,false,Set.of("orders","items"),FENCE));
     @Test void serializedReaderUsesOriginalScopeAndMembershipAndCannotTreatReadAheadAsConfirmation() throws Exception {
         var original = new ScopedSrsReadCursorPublisherFactory(RUN,"orders"); var bytes = new ByteArrayOutputStream();
         try (var out = new ObjectOutputStream(bytes)) { out.writeObject(original); }
@@ -43,6 +43,19 @@ class ScopedSrsReadCursorPublisherFactoryTest {
         assertThat(reader.confirmedPosition(f.member)).contains(position);
         assertThatThrownBy(() -> new ScopedSrsReadCursorPublisherFactory(RUN,"unselected").confirmedPosition(f.member)).satisfies(ScopedSrsReadCursorPublisherFactoryTest::refused);
     }
+    @Test void tokenlessRecoveryPositionsMustRespectThePhysicalCeilingFloor() {
+        var f = new Fixture();
+        var reader = new ScopedSrsReadCursorPublisherFactory(RUN, "orders");
+        long ceiling = SourceOrder.MAX_FRONTIER_SEQUENCE;
+        var boundary = new ChainPosition(new SourceOrder(1, ceiling), null);
+        f.held.set(progress(4, 12L, boundary));
+        assertThat(reader.confirmedPosition(f.member)).isEmpty();
+        f.held.set(progress(4, ceiling, boundary));
+        assertThat(reader.confirmedPosition(f.member)).contains(boundary);
+        var finite = new ChainPosition(new SourceOrder(1, 12), null);
+        f.held.set(progress(4, 12L, finite));
+        assertThat(reader.confirmedPosition(f.member)).contains(finite);
+    }
     @Test void replacedMembershipAndLostLocalGuardCannotReadOrWriteThroughTheOldBinding() {
         var f = new Fixture(); var reader = new ScopedSrsReadCursorPublisherFactory(RUN,"orders"); var publish = reader.resolve(f.member);
         f.held.set(progress(5,9L,null)); assertThatThrownBy(() -> reader.recoverySequence(f.member)).satisfies(ScopedSrsReadCursorPublisherFactoryTest::refused);
@@ -51,6 +64,49 @@ class ScopedSrsReadCursorPublisherFactoryTest {
         clearInvocations(f.store); f.active.set(false);
         assertThatThrownBy(() -> publish.accept(21)).satisfies(ScopedSrsReadCursorPublisherFactoryTest::refused);
         verify(f.store,never()).advanceReadSequence(any(),anyLong(),anyString(),anyLong(),any());
+    }
+
+    @Test void releaseSweepSharesOneDurableReadingAcrossTablesOfItsOriginalConsumer() {
+        var f = new Fixture();
+        var other = SrsConsumerRun.of(SCOPE,new SrsConsumerMembership(
+                new SrsConsumerContext(new SrsConsumerKey("chain","pipeline","other-source"),7),4,false,Set.of("orders"),FENCE));
+        var floor = new ScopedSrsReplayFloorFactory(Map.of(
+                "orders-chain", new ScopedSrsSinkAckFactory.Source(RUN,"orders"),
+                "items-chain", new ScopedSrsSinkAckFactory.Source(RUN,"items"),
+                "other-chain", new ScopedSrsSinkAckFactory.Source(other,"orders"),
+                "missing-table", new ScopedSrsSinkAckFactory.Source(RUN,"missing"))).resolve(f.member);
+        var first = new ChainPosition(new SourceOrder(1,12),"t12");
+        var items = new ChainPosition(new SourceOrder(1,10),"t10");
+        var later = new ChainPosition(new SourceOrder(1,15),"t15");
+        f.held.set(progressForTables(4,12L,Map.of("orders",first,"items",items)));
+        var otherCursor = new ConsumerOffset(other.context().key().consumerId(),Map.of("orders",99L),null,
+                List.of(),null,0,Map.of("orders",later),ConsumerProgressKind.SRS);
+        var otherProgress = new SrsConsumerProgress(other.context(),4,1,otherCursor,null);
+        when(f.store.progress(other.context())).thenReturn(Optional.of(otherProgress));
+        var sweep = floor.forReleaseSweep();
+
+        assertThat(sweep.of("unbound-chain")).isEmpty();
+        verify(f.store,never()).progress(RUN.context());
+        assertThat(sweep.of("orders-chain")).contains(first.order());
+        f.held.set(progress(4,15L,later));
+        assertThat(sweep.of("orders-chain")).contains(first.order());
+        assertThat(sweep.of("items-chain")).contains(items.order());
+        assertThat(sweep.of("missing-table")).isEmpty();
+        assertThat(sweep.of("other-chain")).contains(later.order());
+        verify(f.store).progress(RUN.context());
+        verify(f.store).progress(other.context());
+
+        assertThat(floor.of("orders-chain")).contains(later.order());
+        assertThat(floor.forReleaseSweep().of("orders-chain")).contains(later.order());
+        verify(f.store,times(3)).progress(RUN.context());
+
+        f.active.set(false);
+        assertThatThrownBy(() -> sweep.of("items-chain")).satisfies(ScopedSrsReadCursorPublisherFactoryTest::refused);
+        verify(f.store,times(3)).progress(RUN.context());
+        f.active.set(true);
+        f.held.set(progress(5,15L,later));
+        assertThatThrownBy(() -> floor.forReleaseSweep().of("orders-chain"))
+                .satisfies(ScopedSrsReadCursorPublisherFactoryTest::refused);
     }
     private static final String RING = "ring-original";
     private static final WorkloadClaimFence CAPTURE = new WorkloadClaimFence(new WorkloadClaimKey("cluster",WorkloadClaimType.CAPTURE,"capture"),new WorkloadOwner("capture-node","capture-boot"),6,2,9);
@@ -143,8 +199,12 @@ class ScopedSrsReadCursorPublisherFactoryTest {
     private static void missingModel(Throwable failure) {assertThat(failure).isInstanceOfSatisfying(TapstateException.class,e -> assertThat(e.code()).isEqualTo(IoError.SRS_EVENT_MODEL_UNAVAILABLE));}
 
     private static SrsConsumerProgress progress(long membership,Long floor,ChainPosition confirmed) {
-        var cursor = new ConsumerOffset(RUN.context().key().consumerId(),Map.of("orders",99L),null,List.of(),null,0,
-                confirmed == null ? Map.of() : Map.of("orders",confirmed),ConsumerProgressKind.SRS);
+        return progressForTables(membership,floor,confirmed == null ? Map.of() : Map.of("orders",confirmed));
+    }
+
+    private static SrsConsumerProgress progressForTables(long membership,Long floor,Map<String,ChainPosition> confirmed) {
+        var cursor = new ConsumerOffset(RUN.context().key().consumerId(),Map.of("orders",99L,"items",99L),null,List.of(),null,0,
+                confirmed,ConsumerProgressKind.SRS);
         return new SrsConsumerProgress(RUN.context(),membership,1,cursor,null,null,floor == null ? Map.of() : Map.of("orders",floor));
     }
     private static void refused(Throwable failure) { assertThat(failure).isInstanceOfSatisfying(TapstateException.class,error -> assertThat(error.code()).isEqualTo(EngineError.EXECUTION_NOT_AUTHORIZED)); }

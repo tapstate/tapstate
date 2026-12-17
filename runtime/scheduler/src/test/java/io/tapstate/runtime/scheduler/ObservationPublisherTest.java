@@ -21,6 +21,8 @@ import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.core.common.TapstateException;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -28,10 +30,12 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -48,6 +52,129 @@ import static org.assertj.core.api.Assertions.entry;
  */
 class ObservationPublisherTest {
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = PipelineState.class, names = {"FAILED", "STOPPED"})
+    void settledScopedTerminalPublicationDoesNotReadTheReleasedDataPlaneAgain(PipelineState terminal) {
+        state.seed("orders", terminal);
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        var wired = withWatch(NestColdLayerAlert.NONE, id -> {
+            reads.incrementAndGet(); return Map.of("nest.orders.doc.$root", new NestStateReading(8, 100, 400, 2_000));
+        });
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var first = wired.publishScopedReading(scope, state, observations, null, true).orElseThrow();
+        var second = wired.publishScopedReading(scope, state, observations, null, true).orElseThrow();
+        assertThat(reads).as("terminal state refresh must not resample the released execution").hasValue(1);
+        assertThat(second.measured()).isFalse();
+        assertThat(first.measured()).isTrue();
+        assertThat(second.observation().state()).isEqualTo(terminal);
+        assertThat(second.observation().facts()).isEqualTo(first.observation().facts());
+        assertThat(second.observation().metrics()).isEqualTo(first.observation().metrics());
+        state.seed("orders", PipelineState.RUNNING);
+        wired.publishScopedReading(scope, state, observations, null, true);
+        assertThat(reads).hasValue(2);
+    }
+
+    @Test
+    void coherentTerminalRefreshDoesNotSeparatelyRereadTheCheckpointOrProjection() {
+        state.seed("orders", PipelineState.STOPPED);
+        var first = publisher.publishScopedReading(new PipelineIntentScope("cluster", 1, "cache", "orders", 1),
+                state, observations, null, true).orElseThrow().observation();
+        var scoped = new ObservationStore() {
+            public void save(Observation value) { throw new AssertionError("refresh already saved"); }
+            public Optional<Observation> read(String id) { throw new AssertionError("refresh already read"); }
+            public void delete(String id) { throw new AssertionError("no removal"); }
+            public Optional<Observation> refreshTerminal(Observation expected, long epoch, Instant at) {
+                assertThat(expected).isEqualTo(first); assertThat(epoch).isZero();
+                return Optional.of(new Observation(expected.pipelineId(), expected.state(), expected.metrics(),
+                        expected.snapshot(), expected.positions(), expected.failure(), at, expected.facts(), expected.initialLoad()));
+            }
+        };
+        var checkpointReads = new StateStore() {
+            public Optional<CheckpointDoc> read(String id) { throw new AssertionError("refresh already read checkpoint"); }
+            public void create(String id, String json, Instant at) { throw new AssertionError("no lifecycle mutation"); }
+            public CasOutcome compareAndSwap(String id, long epoch, String json, Instant at) { throw new AssertionError("no lifecycle mutation"); }
+            public void delete(String id) { throw new AssertionError("no removal"); }
+        };
+        var refreshed = publisher.publishScopedReading(new PipelineIntentScope("cluster", 1, "cache", "orders", 1),
+                checkpointReads, scoped, null, true).orElseThrow();
+        assertThat(refreshed.measured()).isFalse();
+        assertThat(refreshed.observation().facts()).isEqualTo(first.facts());
+    }
+
+    @Test
+    void aRefusedCoherentRefreshCannotReuseAnotherExecutionsTerminalDetails() {
+        state.seed("orders", PipelineState.FAILED);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var first = publisher.publishScopedReading(scope, state, observations, null, true).orElseThrow().observation();
+        var nextExecution = new ObservationStore() {
+            public void save(Observation value) { observations.save(value); }
+            public Optional<Observation> read(String id) { return Optional.of(first); }
+            public void delete(String id) { throw new AssertionError("no removal"); }
+            public Optional<Observation> refreshTerminal(Observation expected, long epoch, Instant at) {
+                return Optional.empty();
+            }
+        };
+        assertThat(publisher.publishScopedReading(scope, state, nextExecution, null, true)
+                .orElseThrow().measured()).isTrue();
+    }
+
+    @Test
+    void anOptionalTerminalReuseReadRefusalFallsBackToOrdinaryMeasurement() {
+        state.seed("orders", PipelineState.STOPPED);
+        var scoped = new RecordingObservationStore();
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        publisher.publishScopedReading(scope, state, scoped, null, true).orElseThrow();
+        scoped.nextReadFailure = new TapstateException(IoError.SRS_CHECKPOINT_UNPROVEN,
+                Map.of("chain", "orders"), null);
+        assertThat(publisher.publishScopedReading(scope, state, scoped, null, true).orElseThrow().measured()).isTrue();
+        assertThat(publisher.publishScopedReading(scope, state, scoped, null, true).orElseThrow().measured()).isFalse();
+    }
+
+    @Test
+    void aPartialFailedMeasurementIsRetriedBeforeAnyReuse() {
+        state.seed("orders", PipelineState.FAILED);
+        var reads = new java.util.concurrent.atomic.AtomicInteger();
+        var wired = new ObservationPublisher(state, observations, id -> OptionalLong.empty(), id -> {
+            if (reads.incrementAndGet() == 1)
+                throw new TapstateException(IoError.SRS_CHECKPOINT_UNPROVEN, Map.of("chain", "orders"), null);
+            return Map.of("orders", "recovered");
+        });
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        assertThat(wired.publishScopedReading(scope, state, observations, null, true).orElseThrow()
+                .observation().positions()).isEmpty();
+        var recovered = wired.publishScopedReading(scope, state, observations, null, true).orElseThrow();
+        assertThat(recovered.observation().positions()).containsEntry("orders", "recovered");
+        assertThat(recovered.measured()).isTrue();
+        assertThat(wired.publishScopedReading(scope, state, observations, null, true).orElseThrow().measured()).isFalse();
+        assertThat(reads).hasValue(2);
+    }
+
+    @Test
+    void terminalReuseExpiresAndCannotCrossScopeEpochOrUnmeasuredProjection() {
+        state.seed("orders", PipelineState.FAILED);
+        var clock = new MutableClock(OBSERVED_AT);
+        var wired = withClock(clock);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var first = wired.publishScopedReading(scope, state, observations, null, true).orElseThrow();
+        clock.advanceSeconds(1);
+        var reused = wired.publishScopedReading(scope, state, observations, null, true).orElseThrow();
+        assertThat(reused.measured()).isFalse();
+        assertThat(reused.observation().observedAt()).isAfter(first.observation().observedAt());
+        assertThat(reused.observation().facts()).isEqualTo(first.observation().facts());
+        clock.advanceSeconds(29);
+        assertThat(wired.publishScopedReading(scope, state, observations, null, true).orElseThrow().measured()).isTrue();
+        assertThat(wired.publishScopedReading(scope, state, observations, null, false).orElseThrow().measured()).isTrue();
+        var nextScope = new PipelineIntentScope("cluster", 1, "cache", "orders", 2);
+        assertThat(wired.publishScopedReading(nextScope, state, observations, null, true).orElseThrow().measured()).isTrue();
+        wired.forgetPipelinesOutside(List.of());
+        assertThat(wired.publishScopedReading(nextScope, state, observations, null, true).orElseThrow().measured()).isTrue();
+        wired.publishReconcileFailure("orders", 2);
+        assertThat(wired.publishScopedReading(nextScope, state, observations, null, true).orElseThrow().measured()).isTrue();
+        var checkpoint = state.docs.get("orders");
+        state.docs.put("orders", new CheckpointDoc("orders", StateJson.of(PipelineState.FAILED), checkpoint.epoch() + 1, T0));
+        assertThat(wired.publishScopedReading(nextScope, state, observations, null, true).orElseThrow().measured()).isTrue();
+    }
+
     @Test
     void keyInstrumentsAreAdditionalAndKeepTheLegacyFactsAndFlatValues() {
         state.seed("orders", PipelineState.RUNNING);
@@ -60,6 +187,51 @@ class ObservationPublisherTest {
                 .containsEntry("nestStateBackfills.nest.orders.doc.$root", 400L)
                 .containsEntry("nestStateKeyAccesses.nest.orders.doc.$root", 800L)
                 .containsEntry("nestStateColdKeys.nest.orders.doc.$root", 400L);
+    }
+
+    @Test
+    void mergesMonotonicLastIncrementalEventBySourceAndCarriesAcrossPausedStoppedAndFailed() {
+        var liveDelivery = new java.util.concurrent.atomic.AtomicReference<>(io.tapstate.core.lifecycle.DeliveryReading.NONE);
+        var wired = new ObservationPublisher(
+                state, observations,
+                id -> OptionalLong.empty(), id -> Map.of(), id -> SnapshotReading.NONE, id -> Map.of(), id -> Map.of(),
+                new NestColdLayerWatch(NestColdLayerPressure.DEFAULT, NestColdLayerAlert.NONE),
+                id -> Map.of(),
+                new FrontierStallWatch(FrontierStallPressure.DEFAULT, FrontierStallAlert.NONE),
+                id -> Map.of(), id -> Map.of(), id -> Map.of(),
+                id -> io.tapstate.core.lifecycle.CaptureReading.NONE,
+                id -> liveDelivery.get(),
+                id -> io.tapstate.core.lifecycle.StageReading.NONE,
+                Clock.fixed(OBSERVED_AT, ZoneOffset.UTC));
+
+        Instant t1 = Instant.parse("2026-12-14T10:00:00Z");
+        Instant t2 = Instant.parse("2026-12-14T10:05:00Z");
+        Instant t3 = Instant.parse("2026-12-14T10:02:00Z");
+
+        state.seed("orders", PipelineState.RUNNING);
+        liveDelivery.set(new io.tapstate.core.lifecycle.DeliveryReading(
+                Map.of(), Map.of(), Map.of(), null, Map.of(), null, null, null,
+                Map.of("src_a", t1.toEpochMilli(), "src_b", t2.toEpochMilli())));
+        var first = wired.publish("orders").orElseThrow().lastIncrementalEvent();
+        assertThat(first).isNotNull();
+        assertThat(first.at()).isEqualTo(t1);
+        assertThat(first.bySource()).containsExactly(entry("src_a", t1), entry("src_b", t2));
+
+        // Advancing src_a to t3 raises pipeline-wide min (at) to t3 while src_b never regresses.
+        liveDelivery.set(new io.tapstate.core.lifecycle.DeliveryReading(
+                Map.of(), Map.of(), Map.of(), null, Map.of(), null, null, null,
+                Map.of("src_a", t3.toEpochMilli(), "src_b", t1.toEpochMilli())));
+        var second = wired.publish("orders").orElseThrow().lastIncrementalEvent();
+        assertThat(second.at()).isEqualTo(t3);
+        assertThat(second.bySource()).containsExactly(entry("src_a", t3), entry("src_b", t2));
+
+        // Transitioning to PAUSED, STOPPED, and FAILED with empty delivery readings carries the watermark.
+        liveDelivery.set(io.tapstate.core.lifecycle.DeliveryReading.NONE);
+        for (PipelineState next : List.of(PipelineState.PAUSED, PipelineState.STOPPED, PipelineState.FAILED)) {
+            state.seed("orders", next);
+            var carried = wired.publish("orders").orElseThrow().lastIncrementalEvent();
+            assertThat(carried).as("state %s must carry lastIncrementalEvent", next).isEqualTo(second);
+        }
     }
 
     private static final Instant T0 = Instant.parse("2026-07-01T00:00:00Z");
@@ -102,6 +274,64 @@ class ObservationPublisherTest {
         public void cleared(String pipelineId, String namespace, NestStateWindow window) {
             cleared.add(namespace);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aPeriodicReadingLosesItsOriginalExecutionWhileCollecting(boolean batched) {
+        state.seed("orders", PipelineState.RUNNING);
+        var previous = publisher.publish("orders").orElseThrow();
+        var checkpoint = state.read("orders").orElseThrow();
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var current = new AtomicBoolean(true);
+        var collecting = withWatch(NestColdLayerAlert.NONE, id -> {
+            current.set(false);
+            return Map.of("nest.orders", new NestStateReading(8, 100, 400, 2_000));
+        });
+
+        var capture = new ObservationPublisher.CaptureSample(SnapshotReading.NONE, SnapshotReading.NONE, Map.of(), null);
+        var result = batched
+                ? collecting.publishRunning(scope, checkpoint, observations, capture, current::get)
+                : collecting.publishRunningScoped(scope, checkpoint, observations, current::get);
+        assertThat(result).isEmpty();
+        assertThat(current).isFalse();
+        assertThat(observations.read("orders").orElseThrow()).isSameAs(previous);
+    }
+
+    @Test
+    void aFailedPassRetainsTheOriginalFlatValuesWhenItsStoredLagFactsHaveOverflow() {
+        state.seed("orders", PipelineState.RUNNING);
+        Map<String, Long> times = new LinkedHashMap<>();
+        for (int i = 0; i < 1002; i++) {
+            times.put("table_" + i, T0.toEpochMilli());
+        }
+        var wired = new ObservationPublisher(state, observations, id -> OptionalLong.empty(), id -> Map.of(),
+                id -> new SnapshotReading(Map.of("landed", new TableSnapshot(1, 1L, 100, true)), T0),
+                id -> Map.of(), id -> Map.of(),
+                new NestColdLayerWatch(NestColdLayerPressure.DEFAULT, NestColdLayerAlert.NONE),
+                id -> Map.of(), new FrontierStallWatch(FrontierStallPressure.DEFAULT, FrontierStallAlert.NONE),
+                id -> Map.of(), id -> Map.of(), id -> Map.of(), id -> io.tapstate.core.lifecycle.CaptureReading.NONE,
+                id -> new io.tapstate.core.lifecycle.DeliveryReading(Map.of(), Map.of(), times, T0),
+                Clock.fixed(OBSERVED_AT, ZoneOffset.UTC));
+        var raw = wired.publish("orders").orElseThrow();
+        assertThat(observations.read("orders").orElseThrow().facts()).anySatisfy(fact ->
+                assertThat(fact.points()).anySatisfy(point ->
+                        assertThat(point.attributes()).containsEntry("otel.metric.overflow", "true")));
+
+        wired.publishReconcileFailure("orders", 2);
+
+        var saved = observations.read("orders").orElseThrow();
+        assertThat(saved.metrics()).containsAllEntriesOf(raw.metrics()).containsEntry("reconcileFailuresInARow", 2L);
+        assertThat(saved.snapshot()).isEqualTo(raw.snapshot());
+
+        state.seed("orders", PipelineState.COMPLETED);
+        observations.save(new Observation(saved.pipelineId(), PipelineState.COMPLETED, saved.metrics(),
+                saved.snapshot(), saved.positions(), saved.failure(), saved.observedAt(), saved.facts(), saved.initialLoad()));
+        var terminal = wired.publish("orders").orElseThrow();
+        assertThat(terminal.metrics()).isEqualTo(raw.metrics());
+        assertThat(terminal.facts()).filteredOn(fact -> fact.name().equals("tapstate.pipeline.lag"))
+                .singleElement().satisfies(fact -> assertThat(fact.points()).hasSize(1001));
+        assertThat(observations.read("orders").orElseThrow()).isEqualTo(terminal);
     }
 
     @Test
@@ -577,6 +807,34 @@ class ObservationPublisherTest {
     }
 
     @Test
+    void unavailableCaptureMeasurementsDoNotHideAStopRefusal() {
+        var closed = new java.util.concurrent.atomic.AtomicBoolean();
+        var unavailable = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+        var refusal = new ObservationFailure(IoError.SRS_CHECKPOINT_UNPROVEN.code(), Map.of("chain", "orders"));
+        var wired = new ObservationPublisher(state, observations, id -> OptionalLong.of(17),
+                id -> { if (closed.get()) throw unavailable; return Map.of("orders", "original-position"); },
+                id -> new SnapshotReading(Map.of("orders", new TableSnapshot(1, 1L, 100, true)), T0));
+        state.seed("orders", PipelineState.RUNNING);
+        var previous = wired.publish("orders").orElseThrow();
+        closed.set(true);
+
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var publication = wired.publishStopRefusalScoped(scope, state.read("orders").orElseThrow(),
+                state, observations, refusal).orElseThrow();
+
+        assertThat(publication.measured()).isFalse();
+        var published = publication.observation();
+        assertThat(observations.read("orders")).contains(published);
+        assertThat(published.state()).isEqualTo(PipelineState.RUNNING);
+        assertThat(published.failure()).isEqualTo(refusal);
+        assertThat(published.snapshot()).isEqualTo(previous.snapshot());
+        assertThat(published.positions()).isEqualTo(previous.positions());
+        assertThat(published.metrics()).isEqualTo(previous.metrics());
+        assertThat(published.facts()).isEqualTo(previous.facts());
+        assertThat(published.initialLoad()).isEqualTo(previous.initialLoad());
+    }
+
+    @Test
     void aFailedCheckpointWithoutAPreviousObservationNeedsNoInventedMeasurement() {
         var unavailable = new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", "orders"), null);
         var cause = new ObservationFailure(unavailable.code().code(), Map.of("chain", "orders"));
@@ -701,9 +959,9 @@ class ObservationPublisherTest {
     @Test
     void aRecoveredPipelineKeepsTheFailuresItAlreadyHad() {
         state.seed("orders", PipelineState.FAILED);
-        publisher.publish("orders", new ObservationFailure("engine.job-failed", Map.of()));
+        publisher.publish("orders", new ObservationFailure("TS0440008", Map.of()));
         assertThat(observations.read("orders").orElseThrow().metrics())
-                .containsOnly(entry("errors.engine.job-failed", 1L));
+                .containsOnly(entry("errors.TS0440008", 1L));
 
         // Recovery goes through STOPPED (stop -> start). The other inversion: the number used to drop back
         // to zero here, because it tracked the state. A counter that went down on recovery is one every
@@ -713,7 +971,7 @@ class ObservationPublisherTest {
         publisher.publish("orders");
 
         assertThat(observations.read("orders").orElseThrow().metrics())
-                .containsOnly(entry("errors.engine.job-failed", 1L));
+                .containsOnly(entry("errors.TS0440008", 1L));
     }
 
     @Test
@@ -757,6 +1015,14 @@ class ObservationPublisherTest {
         assertThat(new ObservationPublisher(state, observations).publish("orders").orElseThrow().snapshot())
                 .isEqualTo(last.snapshot());
 
+        var refusal = new ObservationFailure("TS0480001", Map.of());
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var refused = publisher.publishStopRefusalScoped(scope, state.read("orders").orElseThrow(),
+                state, observations, refusal).orElseThrow().observation();
+        assertThat(refused.failure()).isEqualTo(refusal);
+        assertThat(refused.snapshot()).isEqualTo(last.snapshot());
+        assertThat(refused.facts()).isEqualTo(last.facts());
+
         state.seed("orders", PipelineState.STOPPED);
         assertThat(publisher.publish("orders").orElseThrow().snapshot()).isEmpty();
     }
@@ -766,13 +1032,13 @@ class ObservationPublisherTest {
         state.seed("orders", PipelineState.FAILED);
 
         publisher.publish("orders", new ObservationFailure(
-                "engine.job-failed", Map.of("pipeline", "orders", "cause", "the sink rejected the batch")));
+                "TS0440008", Map.of("pipeline", "orders", "cause", "the sink rejected the batch")));
 
         Observation published = observations.read("orders").orElseThrow();
         // A dead job is observable as a state and a count, but neither says why. The failure carries the
         // canonical code and its named arguments, so the read face can answer that from the store alone.
         assertThat(published.failure()).isNotNull();
-        assertThat(published.failure().code()).isEqualTo("engine.job-failed");
+        assertThat(published.failure().code()).isEqualTo("TS0440008");
         assertThat(published.failure().params())
                 .containsOnly(entry("pipeline", "orders"), entry("cause", "the sink rejected the batch"));
     }
@@ -794,20 +1060,20 @@ class ObservationPublisherTest {
         // still-FAILED pipeline keeps the reason it already published rather than going reasonless the
         // moment its publisher loses whatever in-memory copy it held.
         state.seed("orders", PipelineState.FAILED);
-        publisher.publish("orders", new ObservationFailure("engine.job-failed", Map.of("cause", "boom")));
+        publisher.publish("orders", new ObservationFailure("TS0440008", Map.of("cause", "boom")));
 
         publisher.publish("orders", null);
 
         ObservationFailure kept = observations.read("orders").orElseThrow().failure();
         assertThat(kept).isNotNull();
-        assertThat(kept.code()).isEqualTo("engine.job-failed");
+        assertThat(kept.code()).isEqualTo("TS0440008");
         assertThat(kept.params()).containsOnly(entry("cause", "boom"));
     }
 
     @Test
     void republishClearsTheFailureWhenThePipelineRecovers() {
         state.seed("orders", PipelineState.FAILED);
-        publisher.publish("orders", new ObservationFailure("engine.job-failed", Map.of("pipeline", "orders")));
+        publisher.publish("orders", new ObservationFailure("TS0440008", Map.of("pipeline", "orders")));
         assertThat(observations.read("orders").orElseThrow().failure()).isNotNull();
 
         state.seed("orders", PipelineState.RUNNING);
@@ -866,7 +1132,7 @@ class ObservationPublisherTest {
         // A pass that could not run witnessed no transition in the failure reason or the source positions,
         // any more than it witnessed one in the state: a dead pipeline whose reconcile then starts throwing
         // must keep saying why it died and where each table's read had gotten to, not go blank on both.
-        ObservationFailure priorFailure = new ObservationFailure("engine.job-failed", Map.of("cause", "boom"));
+        ObservationFailure priorFailure = new ObservationFailure("TS0440008", Map.of("cause", "boom"));
         Map<String, String> priorPositions = Map.of("orders", "binlog.000123:456");
         observations.save(new Observation(
                 "orders", PipelineState.FAILED, Map.of("reconcileFailuresInARow", 1L), Map.of(),
@@ -982,14 +1248,26 @@ class ObservationPublisherTest {
     }
 
     /** In-memory observation store double. */
-    private static final class RecordingObservationStore implements ObservationStore {
+    private final class RecordingObservationStore implements ObservationStore {
         @Override
         public void delete(String pipelineId) {
             throw new UnsupportedOperationException("removal is not exercised by this double");
         }
 
 
+        @Override
+        public Optional<Observation> refreshTerminal(Observation expected, long epoch, Instant at) {
+            var checkpoint = state.read(expected.pipelineId()).orElseThrow();
+            if (checkpoint.epoch() != epoch || StateJson.parse(checkpoint.stateJson()) != expected.state()
+                    || !read(expected.pipelineId()).filter(expected::equals).isPresent()) return Optional.empty();
+            var updated = new Observation(expected.pipelineId(), expected.state(), expected.metrics(), expected.snapshot(),
+                    expected.positions(), expected.failure(), at, expected.facts(), expected.initialLoad());
+            save(updated);
+            return Optional.of(updated);
+        }
+
         private final Map<String, Observation> docs = new HashMap<>();
+        private TapstateException nextReadFailure;
 
         @Override
         public void save(Observation observation) {
@@ -998,6 +1276,9 @@ class ObservationPublisherTest {
 
         @Override
         public Optional<Observation> read(String pipelineId) {
+            if (nextReadFailure != null) {
+                var failure = nextReadFailure; nextReadFailure = null; throw failure;
+            }
             return Optional.ofNullable(docs.get(pipelineId));
         }
     }

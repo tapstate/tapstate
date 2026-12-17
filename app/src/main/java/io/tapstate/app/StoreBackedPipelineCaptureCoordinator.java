@@ -396,19 +396,19 @@ final class StoreBackedPipelineCaptureCoordinator implements PipelineCaptureCoor
                 // use would pay for a second read per source on every start.
                 SourceModel discovered = modelInputs.apply(source);
                 Optional<SourceCaptureResolution> selected =
-                        SourceCaptureResolution.forPipeline(pipeline, source, discovered);
+                        SourceCaptureResolution.forPipeline(pipeline, ref, source, discovered);
                 if (selected.isEmpty()) {
                     continue;
                 }
                 SourceCaptureResolution resolution = selected.orElseThrow();
                 CaptureRunSpec spec = deriveSpec(
-                        pipelineId, pipeline.settings(), source, resolution, srsSwitchOf(pipelineId, ref),
+                        pipelineId, pipeline.settings(), ref, source, resolution, srsSwitchOf(pipelineId, ref),
                         snapshotEpoch);
                 CaptureId captureId = CaptureId.of(spec);
                 if (managedOwnership && !ownedCaptures.containsKey(captureId) && !permits.containsKey(captureId)) {
                     permits.put(captureId, permitOrNotYet(pipelineId, captureId, spec));
                 }
-                plans.add(new SourcePlan(sourceId, discovered, resolution, spec, captureId));
+                plans.add(new SourcePlan(ref.binding(), discovered, resolution, spec, captureId));
             }
             requestSharedSelections(plans);
             requireRemoteSelections(pipelineId, plans, permits);
@@ -1517,11 +1517,11 @@ final class StoreBackedPipelineCaptureCoordinator implements PipelineCaptureCoor
                 for (SourceRef ref : pipeline.sources()) {
                     SourceResource source = StoredArtifacts.requireSource(captured, ref.id());
                     Optional<SourceCaptureResolution> selected = SourceCaptureResolution.forPipeline(
-                            pipeline, source, SourceDiscovery.model(storePort, source));
+                            pipeline, ref, source, SourceDiscovery.model(storePort, source));
                     if (selected.isEmpty()) {
                         continue;
                     }
-                    CaptureRunSpec spec = deriveSpec(pipelineId, pipeline.settings(), source, selected.get(),
+                    CaptureRunSpec spec = deriveSpec(pipelineId, pipeline.settings(), ref, source, selected.get(),
                             srsSwitchOf(pipelineId, ref));
                     byChain.computeIfAbsent(spec.miningChainId(), ignored -> new ArrayList<>()).add(spec);
                 }
@@ -1562,15 +1562,20 @@ final class StoreBackedPipelineCaptureCoordinator implements PipelineCaptureCoor
     static CaptureRunSpec deriveSpec(
             String pipelineId, Settings settings, SourceResource source, SourceCaptureResolution resolution,
             boolean srsEnabled) {
-        return deriveSpec(pipelineId, settings, source, resolution, srsEnabled, 1L);
+        return deriveSpec(pipelineId, settings, null, source, resolution, srsEnabled, 1L);
+    }
+
+    static CaptureRunSpec deriveSpec(
+            String pipelineId, Settings settings, SourceRef reference, SourceResource source,
+            SourceCaptureResolution resolution, boolean srsEnabled) {
+        return deriveSpec(pipelineId, settings, reference, source, resolution, srsEnabled, 1L);
     }
 
     private static CaptureRunSpec deriveSpec(
-            String pipelineId, Settings settings, SourceResource source, SourceCaptureResolution resolution,
-            boolean srsEnabled, long snapshotEpoch) {
+            String pipelineId, Settings settings, SourceRef reference, SourceResource source,
+            SourceCaptureResolution resolution, boolean srsEnabled, long snapshotEpoch) {
         ReadMode readMode = readModeOf(settings);
-        String startFromRaw = settings != null && settings.startFrom() != null
-                ? settings.startFrom() : "latest";
+        String startFromRaw = io.tapstate.core.model.StartFromResolution.resolveRaw(settings, reference);
         String retention = source.srs() != null ? source.srs().retention() : null;
         return new CaptureRunSpec(
                 // Unscoped on purpose. The run scopes its own config to the pipeline and source it names,
@@ -1585,7 +1590,7 @@ final class StoreBackedPipelineCaptureCoordinator implements PipelineCaptureCoor
                 StartFrom.parse(startFromRaw),
                 retention,
                 MOCK_SCHEMA_VER,
-                snapshotEpoch).withConsumerId(SrsConsumerId.of(pipelineId, source.id()).value());
+                snapshotEpoch).withConsumerId(SrsConsumerId.of(pipelineId, resolution.sourceId()).value());
     }
 
     private static ReadMode readModeOf(Settings settings) {
@@ -1609,6 +1614,11 @@ final class StoreBackedPipelineCaptureCoordinator implements PipelineCaptureCoor
 
     @Override
     public synchronized Optional<Throwable> captureFailure(String pipelineId) {
+        return captureFailureFact(pipelineId).map(io.tapstate.core.common.FailureFact::cause);
+    }
+
+    @Override
+    public synchronized Optional<io.tapstate.core.common.FailureFact> captureFailureFact(String pipelineId) {
         List<PipelineRun> runs = runsByPipeline.get(pipelineId);
         if (runs == null) {
             return Optional.empty();
@@ -1617,12 +1627,12 @@ final class StoreBackedPipelineCaptureCoordinator implements PipelineCaptureCoor
         // snapshot-only capture has no shared tail; its owner's load failure belongs to that owner alone.
         return runs.stream()
                 .map(run -> {
-                    Optional<Throwable> ownFailure = run.run.failure();
+                    var ownFailure = run.run.health().failureFact();
                     if (ownFailure.isPresent()) {
                         return ownFailure;
                     }
                     OwnedCapture shared = run.sharedTail ? ownedCaptures.get(run.captureId) : null;
-                    return shared == null ? Optional.<Throwable>empty() : shared.run.failure();
+                    return shared == null ? Optional.<io.tapstate.core.common.FailureFact>empty() : shared.run.health().failureFact();
                 })
                 .filter(Optional::isPresent)
                 .map(Optional::get)

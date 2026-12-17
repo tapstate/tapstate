@@ -2,14 +2,20 @@ package io.tapstate.runtime.engine;
 
 import com.hazelcast.jet.core.metrics.JobMetrics;
 import com.hazelcast.jet.core.metrics.Measurement;
+import com.hazelcast.jet.core.metrics.MetricTags;
+import io.tapstate.core.lifecycle.CdcDeliveryTotals;
+import io.tapstate.core.lifecycle.PendingCdcWrite;
 import io.tapstate.core.lifecycle.HistogramBounds;
 import io.tapstate.core.lifecycle.HistogramValue;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -36,6 +42,72 @@ class WhatAJobsOwnStatisticsSayAboutDeliveryTest {
         valuesByMetric.forEach((metric, values) -> measurements.put(metric,
                 values.stream().map(value -> Measurement.of(metric, value, 0L, Map.of())).toList()));
         return JobMetrics.of(measurements);
+    }
+
+    @Test
+    void pendingCdcUsesTheLargestAgeFromFreshSinkSamples() {
+        String name = JetDeliveryGauge.OLDEST_PENDING_CDC;
+        var samples = List.of(Measurement.of(name, 97_000, 99_000, Map.of()),
+                Measurement.of(name, 96_000, 100_000, Map.of()),
+                Measurement.of(name, 500, 39_000, Map.of()),
+                Measurement.of(name, 0, 100_000, Map.of()),
+                Measurement.of(name, 100_001, 100_000, Map.of()));
+        var now = Instant.ofEpochMilli(100_000);
+
+        assertThat(Engine.pendingCdcWriteIn(JobMetrics.of(Map.of(name, samples)), now))
+                .isEqualTo(new PendingCdcWrite(4_000, now));
+        assertThat(Engine.pendingCdcWriteIn(JobMetrics.of(Map.of(name, samples.subList(2, 5))), now))
+                .isNull();
+    }
+
+    @Test
+    void cdcTotalsRequireMatchingWriterAndScrape() {
+        String count = JetDeliveryGauge.CDC_COUNT;
+        String millis = JetDeliveryGauge.CDC_TOTAL_MILLIS;
+        Map<String, String> first = Map.of(MetricTags.VERTEX, "sink", MetricTags.PROCESSOR, "0");
+        Map<String, String> second = Map.of(MetricTags.VERTEX, "sink", MetricTags.PROCESSOR, "1");
+        var counts = List.of(Measurement.of(count, 10, 500, first), Measurement.of(count, 5, 600, second));
+        var firstTotal = Measurement.of(millis, 1_000, 500, first);
+        var secondTotal = Measurement.of(millis, 600, 600, second);
+
+        assertThat(Engine.cdcDeliveryIn(JobMetrics.of(Map.of(count, counts, millis,
+                List.of(secondTotal, firstTotal))))).isEqualTo(new CdcDeliveryTotals(15, 1_600));
+        assertThat(Engine.cdcDeliveryIn(JobMetrics.of(Map.of(count, counts, millis,
+                List.of(firstTotal, Measurement.of(millis, 400, 599, second)))))).isNull();
+        assertThat(Engine.cdcDeliveryIn(JobMetrics.of(Map.of(count, counts, millis,
+                List.of(firstTotal, Measurement.of(millis, 600, 600, first)))))).isNull();
+    }
+
+    @Test
+    void theOutboundZeroMustCoverEveryContributingWriterInThisExecution() {
+        String start = JetDeliveryGauge.SINCE_METRIC;
+        String rows = "recordsOut.i.orders";
+        String bytes = "bytesOut.orders";
+        String received = com.hazelcast.jet.core.metrics.MetricNames.RECEIVED_COUNT;
+        String memberStart = com.hazelcast.jet.core.metrics.MetricNames.EXECUTION_START_TIME;
+        Set<String> participants = Set.of("first", "second");
+        Map<String, String> first = Map.of(MetricTags.MEMBER, "a", MetricTags.ADDRESS, "first", MetricTags.EXECUTION, "live",
+                MetricTags.VERTEX, "sink", MetricTags.PROCESSOR, "0", MetricTags.PROCESSOR_TYPE, "SinkProcessor");
+        Map<String, String> second = Map.of(MetricTags.MEMBER, "b", MetricTags.ADDRESS, "second", MetricTags.EXECUTION, "live",
+                MetricTags.VERTEX, "sink", MetricTags.PROCESSOR, "1", MetricTags.PROCESSOR_TYPE, "SinkProcessor");
+        var starts = List.of(Measurement.of(start, 100, 500, first), Measurement.of(start, 110, 500, second));
+        var records = List.of(Measurement.of(rows, 10, 500, first));
+        var payload = List.of(Measurement.of(bytes, 90, 500, second));
+        var receipts = List.of(Measurement.of(received, 10, 500, first), Measurement.of(received, 0, 500, second));
+        var members = List.of(Measurement.of(memberStart, 1, 500, first), Measurement.of(memberStart, 1, 500, second));
+        var complete = Map.of(start, starts, rows, records, bytes, payload, received, receipts, memberStart, members);
+
+        assertThat(Engine.outboundZeroAt(JobMetrics.of(complete), "live", participants))
+                .isEqualTo(Instant.ofEpochMilli(100));
+        assertThat(Engine.outboundZeroAt(JobMetrics.of(complete), "previous", participants)).isNull();
+        assertThat(Engine.outboundZeroAt(JobMetrics.of(Map.of(start, List.of(starts.getFirst()),
+                received, receipts, memberStart, members)), "live", participants))
+                .as("a writer still has no start").isNull();
+        assertThat(Engine.outboundZeroAt(JobMetrics.of(Map.of(start, List.of(starts.getFirst()),
+                received, List.of(receipts.getFirst()), memberStart, List.of(members.getFirst()))), "live", participants))
+                .as("another participating member has no snapshot").isNull();
+        assertThat(Engine.outboundZeroAt(JobMetrics.of(Map.of(start, starts, received, receipts, memberStart, members,
+                rows, List.of(Measurement.of(rows, 10, 499, first)))), "live", participants)).isNull();
     }
 
     @Test

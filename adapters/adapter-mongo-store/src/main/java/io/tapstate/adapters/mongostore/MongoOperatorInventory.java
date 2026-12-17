@@ -39,6 +39,14 @@ final class MongoOperatorInventory {
     }
 
     static void requireInitial(ClientSession session, MongoDatabase database, PipelineIntentScope scope, String preparationId) {
+        requireInitial(session, database, scope, preparationId, true);
+    }
+
+    static void requireInitial(ClientSession session, MongoDatabase database, PipelineIntentScope scope, String preparationId,
+            boolean verifyStructure) {
+        if (verifyStructure) {
+            new MongoCacheMetadataStructure(database, MongoRateHistoryStore.DEFAULT_RETENTION).verifyFacet(SystemCollections.CACHE_OPERATOR_CLEANUP);
+        }
         Document root = require(session, database, scope);
         if (!preparationId.equals(root.get("preparationId")) || !Long.valueOf(0).equals(root.get("revision"))
                 || !root.getList("databases", Document.class).isEmpty() || !root.getList("shapes", Document.class).isEmpty() || !root.getList("placements", Document.class).isEmpty())
@@ -46,9 +54,20 @@ final class MongoOperatorInventory {
     }
 
     static Document require(ClientSession session, MongoDatabase database, PipelineIntentScope scope) {
-        new MongoCacheMetadataStructure(database, MongoRateHistoryStore.DEFAULT_RETENTION).verifyFacet(SystemCollections.CACHE_OPERATOR_CLEANUP);
+        return require(session, database, scope, null);
+    }
+
+    static Document require(ClientSession session, MongoDatabase database, PipelineIntentScope scope, Document claimRow) {
         Document root = SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).find(session, new Document("_id", MongoPipelinePreparationFacts.scope(scope))).first();
-        return decode(session, database, scope, root, true);
+        if (claimRow != null) {
+            decode(session, database, scope, root, true, false);
+            if (!(claimRow.get("pipelinePreparation") instanceof Document preparation)
+                    || !root.getString("preparationId").equals(preparation.get("preparationId"))) {
+                throw unreadable(scope);
+            }
+            return root;
+        }
+        return decode(session, database, scope, root, true, true);
     }
 
     private static Document decode(ClientSession session, MongoDatabase database, PipelineIntentScope scope, Document root, boolean current) {
@@ -61,6 +80,10 @@ final class MongoOperatorInventory {
             Set<String> expected = new HashSet<>(FIELDS);
             if (!current) expected.add("retirement");
             if (current && root != null && root.containsKey("retirement")) throw MongoCachePipelineAccess.claimFenced();
+            if (current && root != null && root.containsKey(MongoLocalNestWrites.FIELD)) {
+                if (!MongoLocalNestWrites.valid(root.get(MongoLocalNestWrites.FIELD), scope)) throw unreadable(scope);
+                expected.add(MongoLocalNestWrites.FIELD);
+            }
             if (root == null || !root.keySet().equals(expected) || !MongoPipelinePreparationFacts.scope(scope).equals(root.get("_id"))
                     || !Integer.valueOf(1).equals(root.get("formatVersion")) || !(root.get("revision") instanceof Long revision)
                     || revision < 0 || revision == Long.MAX_VALUE || !(root.get("preparationId") instanceof String preparationId)
@@ -98,10 +121,12 @@ final class MongoOperatorInventory {
     }
 
     /** Frozen old locations remain verifiable after the canonical claim points to its successor. */
-    static void retire(ClientSession session, MongoDatabase database, io.tapstate.spi.store.PipelineRebuildPreparation original) {
-        var scope = original.request().originalScope(); Document root = require(session, database, scope);
+    static void retire(ClientSession session, MongoDatabase database, io.tapstate.spi.store.PipelineRebuildPreparation original, Document claimRow) {
+        var scope = original.request().originalScope();
+        Document root = require(session, database, scope, claimRow);
         if (!original.previousPreparationId().equals(root.get("preparationId"))) throw unreadable(scope);
         Document marker = retirement(original); marker.append("contentHash", frozenHash(root, marker));
+        MongoLocalNestWrites.revoke(session, database, scope, root);
         if (SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).updateOne(session,
                 new Document("_id", root.get("_id")).append("preparationId", root.get("preparationId"))
                         .append("revision", root.get("revision")).append("retirement", new Document("$exists", false)),
@@ -110,8 +135,15 @@ final class MongoOperatorInventory {
     }
 
     static Document requireRetired(ClientSession session, MongoDatabase database, io.tapstate.spi.store.PipelineRebuildPreparation original) {
+        return requireRetired(session, database, original, true);
+    }
+
+    static Document requireRetired(ClientSession session, MongoDatabase database, io.tapstate.spi.store.PipelineRebuildPreparation original,
+            boolean verifyStructure) {
         var scope = original.request().originalScope();
-        new MongoCacheMetadataStructure(database, MongoRateHistoryStore.DEFAULT_RETENTION).verifyFacet(SystemCollections.CACHE_OPERATOR_CLEANUP);
+        if (verifyStructure) {
+            new MongoCacheMetadataStructure(database, MongoRateHistoryStore.DEFAULT_RETENTION).verifyFacet(SystemCollections.CACHE_OPERATOR_CLEANUP);
+        }
         Document root = SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).find(session,
                 new Document("_id", MongoPipelinePreparationFacts.scope(scope))).first();
         decode(session, database, scope, root, false);
@@ -121,14 +153,16 @@ final class MongoOperatorInventory {
     }
 
     static String retireDeletion(ClientSession session,MongoDatabase database,io.tapstate.spi.store.PipelineRetirementPreparation original,
-            io.tapstate.spi.store.WorkloadClaimFence retired,long epoch,long writeFence) {
-        var scope=original.request().scope();var root=require(session,database,scope);
+            io.tapstate.spi.store.WorkloadClaimFence retired,long epoch,long writeFence,Document claimRow) {
+        var scope = original.request().scope();
+        var root = require(session, database, scope, claimRow);
         if(!original.previousPreparation().preparationId().equals(root.get("preparationId")))throw unreadable(scope);
         var marker=new Document("phase","RETIRED").append("purpose","DELETE").append("operationId",original.request().operationId())
                 .append("definitionHash",original.request().definitionHash()).append("privateScopesHash",original.privateScopesHash())
                 .append("privateScopesCount",original.privateScopesCount()).append("claim",WorkloadClaimDocuments.stored(retired))
                 .append("checkpointEpoch",epoch).append("runtimeWriteFence",writeFence);
         String hash=frozenHash(root,marker);marker.append("contentHash",hash);
+        MongoLocalNestWrites.revoke(session, database, scope, root);
         if(SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).updateOne(session,new Document("_id",root.get("_id"))
                         .append("preparationId",root.get("preparationId")).append("revision",root.get("revision")).append("retirement",new Document("$exists",false)),
                 new Document("$set",new Document("retirement",marker))).getMatchedCount()!=1)throw unreadable(scope);
@@ -183,6 +217,27 @@ final class MongoOperatorInventory {
                 new Document("scope", root.get("_id")).append("preparationId", root.get("preparationId"))
                         .append("revision", root.get("revision")).append("databases", root.get("databases")).append("shapes", root.get("shapes"))
                         .append("placements", root.get("placements")).append("retirement", marker)));
+    }
+
+    static Set<String> registeredDatabases(ClientSession session, MongoDatabase database,
+            io.tapstate.spi.store.CacheBusinessScope scope) {
+        var filter = new Document("_id.clusterId", scope.clusterId()).append("_id.bindingVersion", scope.bindingVersion())
+                .append("_id.cacheIncarnation", scope.cacheIncarnation()).append("databases.0", new Document("$exists", true));
+        var registered = new java.util.TreeMap<String, String>();
+        try (var rows = SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).find(session, filter).batchSize(64).iterator()) {
+            while (rows.hasNext()) {
+                var row = rows.next();
+                var owner = MongoPipelinePreparationFacts.scope(row.get("_id", Document.class));
+                decode(session, database, owner, row, !row.containsKey("retirement"), false);
+                for (var entry : row.getList("databases", Document.class)) {
+                    var name = entry.getString("database");
+                    var operation = entry.getString("operationId");
+                    var previous = registered.putIfAbsent(name, operation);
+                    if (previous != null && !previous.equals(operation)) throw unreadable(owner);
+                }
+            }
+        }
+        return java.util.Collections.unmodifiableSet(registered.navigableKeySet());
     }
 
     /** Historical identity facts do not borrow another Pipeline's current execution authority. */
@@ -266,7 +321,7 @@ final class MongoOperatorInventory {
                 .append("namespace", OperatorStateText.encode(placement.namespace()));
     }
 
-    private static OperatorPlacement placement(PipelineIntentScope scope, Document location) {
+    static OperatorPlacement placement(PipelineIntentScope scope, Document location) {
         if (!location.keySet().equals(Set.of("database", "resource", "stepId", "pathId", "namespace"))) throw unreadable(scope);
         return new OperatorPlacement(scope, location.getString("database"), OperatorPlacement.Resource.valueOf(location.getString("resource")),
                 OperatorStateText.decode(location.getString("stepId")), OperatorStateText.decode(location.getString("pathId")), OperatorStateText.decode(location.getString("namespace")));

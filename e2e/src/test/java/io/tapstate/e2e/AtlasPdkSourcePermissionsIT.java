@@ -4,16 +4,19 @@ import com.mongodb.MongoCommandException;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
+import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.adapters.pdk.ConnectorError;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.common.JsonWriter;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.spi.store.ContentHash;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.containers.wait.strategy.WaitAllStrategy;
@@ -21,6 +24,7 @@ import org.testcontainers.images.builder.Transferable;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
 
+import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -44,6 +48,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class AtlasPdkSourcePermissionsIT {
 
     private static final String CONNECTOR = "mongodb-atlas";
+    private static final String PREIMAGE_REFUSAL_ARTIFACT =
+            "515c1e4babfe252a26d3b8034072ac9eec6efaf22c258cc44afb35147a59c879";
     private static final String TABLE = "probe";
     private static final String REPLICA_SET = "pdk-permissions-rs";
     private static final String PASSWORD = "controlled-pdk-permissions-password";
@@ -70,6 +76,13 @@ class AtlasPdkSourcePermissionsIT {
                 .withStartupTimeout(Duration.ofSeconds(90));
     }
 
+    private static ServerHandle launchWithProductEvents(AtlasRuntime runtime, AtlasRuntime.Mode mode) {
+        List<String> sources = mode == AtlasRuntime.Mode.CLOUD
+                ? List.of("--spring.main.sources=" + io.tapstate.app.LoopbackProductEventsFixture.class.getName())
+                : List.of();
+        return runtime.launch(Tiers.IN_PROCESS, sources);
+    }
+
     @BeforeAll
     static void initializeCheckedReplicaSet() throws Exception {
         RealConnectorGate.require(CONNECTOR);
@@ -81,6 +94,42 @@ class AtlasPdkSourcePermissionsIT {
             Await.until("the authenticated source primary", Duration.ofSeconds(30),
                     () -> Boolean.TRUE.equals(admin.getDatabase("admin").runCommand(new Document("hello", 1))
                             .getBoolean("isWritablePrimary")), () -> "the source has not elected its primary");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(AtlasRuntime.Mode.class)
+    void rejectedCredentialsAreHiddenInImmediateAndLatestReports(AtlasRuntime.Mode mode) throws Exception {
+        String username = "p2-atlas-witness-user";
+        String id = "atlas_wrong_user";
+        try (var prepared = mode == AtlasRuntime.Mode.CLOUD ? PreparedNativeStore.createCloud() : PreparedNativeStore.create();
+             var runtime = new AtlasRuntime(mode, prepared);
+             var server = launchWithProductEvents(runtime, mode)) {
+            var control = runtime.control(server, true);
+            runtime.register(control, CONNECTOR);
+            assertThat(control.testConnection("atlas_valid_user", CONNECTOR, settings(uri("root", "admin")))
+                    .outcome()).isEqualTo("PASSED");
+            var immediate = control.sourceRequest("POST", "/api/connections:test",
+                    Map.of("id", id, "connectorId", CONNECTOR, "settings", settings(uri(username, "admin"))),
+                    null, 200);
+            var latest = control.sourceRequest("GET", "/api/connections/" + id + "/test-result",
+                    null, null, 200);
+
+            assertThat(immediate.body()).doesNotContain(username, PASSWORD);
+            assertThat(latest.body()).doesNotContain(username, PASSWORD);
+            var report = (Map<?, ?>) JsonReader.parse(immediate.body());
+            assertThat(report.get("outcome")).isEqualTo("FAILED");
+            assertThat(report.get("checks").toString()).contains("Exception authenticating", "MongoCredential<redacted>");
+            assertThat((List<?>) report.get("checks")).anySatisfy(value ->
+                    assertThat(((Map<?, ?>) value).get("diagnostic")).isInstanceOf(Map.class));
+            assertThat(JsonReader.parse(latest.body())).isEqualTo(report);
+            if (mode == AtlasRuntime.Mode.CLOUD) {
+                Await.until("the managed control plane receives both connection outcomes", Duration.ofSeconds(20),
+                        () -> runtime.productEventCount("data_source_connection_success") == 1
+                                && runtime.productEventCount("data_source_connection_failed") == 1,
+                        () -> "waiting for authenticated connection result delivery");
+            }
+            runtime.assertAuthenticationBoundary();
         }
     }
 
@@ -99,34 +148,71 @@ class AtlasPdkSourcePermissionsIT {
              AutoCloseable targetCleanup = () -> targetClient.getDatabase(targetDatabase).drop();
              PreparedNativeStore prepared = mode == AtlasRuntime.Mode.ON_PREM
                      ? PreparedNativeStore.create() : PreparedNativeStore.createCloud();
-             AtlasRuntime runtime = new AtlasRuntime(mode, prepared);
-             ServerHandle server = runtime.launch(Tiers.IN_PROCESS)) {
-            ControlPlane control = runtime.control(server, true);
-            runtime.register(control, CONNECTOR);
-            control.apply(workspace(source, target, pipeline, fixture.sourceUri(), targetUri, "snapshot_only"));
-            control.discoverSchema(source, CONNECTOR, settings(fixture.sourceUri()));
-            fixture.permissions(false, true);
-            try (MongoClient reader = MongoClients.create(fixture.sourceUri())) {
-                assertDenied(() -> reader.getDatabase(fixture.database).getCollection(TABLE).find().first());
-            }
-            control.lifecycle(pipeline, LifecycleVerb.START);
-            assertSafeCaptureFailure(control, pipeline, fixture.sourceUri(),
-                    "Missing privileges when read data on mongodb.");
-            MongoCollection<Document> targetRows = targetClient.getDatabase(targetDatabase).getCollection(TABLE);
-            assertThat(rows(targetRows)).as("a refused source read delivers no rows").isEmpty();
+             AtlasRuntime runtime = new AtlasRuntime(mode, prepared)) {
+            runtime.rejectSuccessfulRuns(true);
+            try (ServerHandle server = launchWithProductEvents(runtime, mode)) {
+                ControlPlane control = runtime.control(server, true);
+                runtime.register(control, CONNECTOR);
+                control.apply(workspace(source, target, pipeline, settings(fixture.sourceUri()), targetUri, "snapshot_only"));
+                control.discoverSchema(source, CONNECTOR, settings(fixture.sourceUri()));
+                fixture.permissions(false, true);
+                try (MongoClient reader = MongoClients.create(fixture.sourceUri())) {
+                    assertDenied(() -> reader.getDatabase(fixture.database).getCollection(TABLE).find().first());
+                }
+                control.lifecycle(pipeline, LifecycleVerb.START);
+                assertSafeCaptureFailure(control, pipeline, fixture.sourceUri(),
+                        "Missing privileges when read data on mongodb.");
+                MongoCollection<Document> targetRows = targetClient.getDatabase(targetDatabase).getCollection(TABLE);
+                assertThat(rows(targetRows)).as("a refused source read delivers no rows").isEmpty();
 
-            fixture.permissions(true, true);
-            assertThat(control.testConnection(source, CONNECTOR, settings(fixture.sourceUri())).outcome())
-                    .as("the same credentials with find restored pass the real connector test").isEqualTo("PASSED");
-            control.stop(pipeline, false);
-            awaitState(control, pipeline, PipelineState.STOPPED);
-            control.lifecycle(pipeline, LifecycleVerb.START);
-            awaitRows(targetRows, Map.of("first", 10L, "second", 20L), "the restored source snapshot");
-            Await.until("the restored snapshot's explicit read count", TIMEOUT,
-                    () -> Long.valueOf(2).equals(control.snapshotRowsRead(pipeline).get(TABLE)),
-                    () -> String.valueOf(control.snapshotRowsRead(pipeline)));
-            awaitSnapshotProgress(control, pipeline);
-            awaitState(control, pipeline, PipelineState.COMPLETED);
+                fixture.permissions(true, true);
+                assertThat(control.testConnection(source, CONNECTOR, settings(fixture.sourceUri())).outcome())
+                        .as("the same credentials with find restored pass the real connector test").isEqualTo("PASSED");
+                control.stop(pipeline, false);
+                awaitState(control, pipeline, PipelineState.STOPPED);
+                control.lifecycle(pipeline, LifecycleVerb.START);
+                awaitRows(targetRows, Map.of("first", 10L, "second", 20L), "the restored source snapshot");
+                Await.until("the restored snapshot's explicit read count", TIMEOUT,
+                        () -> Long.valueOf(2).equals(control.snapshotRowsRead(pipeline).get(TABLE)),
+                        () -> String.valueOf(control.snapshotRowsRead(pipeline)));
+                awaitSnapshotProgress(control, pipeline);
+                awaitState(control, pipeline, PipelineState.COMPLETED);
+                if (mode == AtlasRuntime.Mode.CLOUD) {
+                    Await.until("the first runtime attempted its completed checkpoint", Duration.ofSeconds(25),
+                            runtime::sawRejectedRun, () -> "waiting for first delivery");
+                    Await.until("the failed run reached Cloud", Duration.ofSeconds(25),
+                            () -> runtime.productEventCount("task_run_failed") == 1, () -> "waiting for failed run");
+                }
+            }
+            if (mode == AtlasRuntime.Mode.CLOUD) {
+                int liveActivations = runtime.activationRequests();
+                runtime.rejectSuccessfulRuns(false);
+                try (var replacement = launchWithProductEvents(runtime, mode)) {
+                    var expected = List.of("pipeline_created", "pipeline_activated", "task_run_failed", "task_run_success");
+                    Await.until("replacement replays the original checkpoint key and time exactly once", TIMEOUT,
+                            () -> runtime.replayedRejectedRun() && expected.stream().allMatch(name -> runtime.productEventCount(name) == 1),
+                            () -> expected.stream().map(name -> name + "=" + runtime.productEventCount(name)).toList().toString());
+                    var starts = runtime.productPayloads("task_run_start");
+                    assertThat(starts).as("both accepted Starts have their own attempt").hasSize(2);
+                    var first = runtime.productPayloads("task_run_failed").getFirst();
+                    var retry = runtime.productPayloads("task_run_success").getFirst();
+                    assertThat(first.get("operation_id")).isInstanceOf(String.class).isEqualTo(retry.get("operation_id"));
+                    assertThat(first.get("attempt_id")).isInstanceOf(String.class).isNotEqualTo(retry.get("attempt_id"));
+                    assertThat(first.get("retry_count")).isEqualTo(0L);
+                    assertThat(retry.get("retry_count")).isEqualTo(1L);
+                    assertThat(starts).allSatisfy(start -> {
+                        var terminal = start.get("retry_count").equals(0L) ? first : retry;
+                        assertThat(start.get("attempt_id")).isEqualTo(terminal.get("attempt_id"));
+                        assertThat(start.get("operation_id")).isEqualTo(terminal.get("operation_id"));
+                        assertThat(start.get("source_type")).isEqualTo("mongodb");
+                        assertThat(start.get("connector_type")).isEqualTo(CONNECTOR);
+                    });
+                    assertThat(first.get("duration_ms")).isInstanceOfSatisfying(Number.class,
+                            duration -> assertThat(duration.longValue()).isNotNegative());
+                    assertThat(List.of(first, retry).toString()).doesNotContain(PASSWORD, source, target, pipeline);
+                }
+                assertThat(runtime.activationRequests()).as("terminal replay sends only the run result").isEqualTo(liveActivations);
+            }
             runtime.assertAuthenticationBoundary();
         }
     }
@@ -167,7 +253,7 @@ class AtlasPdkSourcePermissionsIT {
             ControlPlane control = runtime.control(server, true);
             runtime.register(control, CONNECTOR);
             control.apply(workspace("permission_snapshot_source", "permission_snapshot_target", snapshot,
-                    fixture.sourceUri(), snapshotTargetUri, "snapshot_only"));
+                    settings(fixture.sourceUri()), snapshotTargetUri, "snapshot_only"));
             control.discoverSchema("permission_snapshot_source", CONNECTOR, settings(fixture.sourceUri()));
             control.lifecycle(snapshot, LifecycleVerb.START);
             MongoCollection<Document> snapshotRows = targetClient.getDatabase(snapshotTargetDatabase).getCollection(TABLE);
@@ -178,9 +264,11 @@ class AtlasPdkSourcePermissionsIT {
             awaitSnapshotProgress(control, snapshot);
             awaitState(control, snapshot, PipelineState.COMPLETED);
 
-            control.apply(workspace(source, "permission_cdc_target", cdc, fixture.sourceUri(), cdcTargetUri,
+            // Exercise watch authorization independently of the permission to prepare pre-images.
+            var cdcSettings = Map.<String, Object>of("isUri", true, "uri", fixture.sourceUri(), "preImage", false);
+            control.apply(workspace(source, "permission_cdc_target", cdc, cdcSettings, cdcTargetUri,
                     "snapshot_and_cdc"));
-            control.discoverSchema(source, CONNECTOR, settings(fixture.sourceUri()));
+            control.discoverSchema(source, CONNECTOR, cdcSettings);
             control.lifecycle(cdc, LifecycleVerb.START);
             // The connector's stream reader uses its shared write-privilege exception collector.
             // The successful snapshot and refused watch above identify this as a CDC permission failure.
@@ -206,6 +294,120 @@ class AtlasPdkSourcePermissionsIT {
             control.stop(cdc, false);
             awaitState(control, cdc, PipelineState.STOPPED);
         }
+    }
+
+    @ParameterizedTest(name = "shared capture: {0}")
+    @ValueSource(booleans = {false, true})
+    void missingPreImagePreparationPrivilegeKeepsTheOriginalRefusal(boolean shared) throws Exception {
+        String artifactHash;
+        try (var artifact = Files.newInputStream(ConnectorJars.pathFor(CONNECTOR))) {
+            artifactHash = ContentHash.of(artifact);
+        }
+        String suffix = suffix(AtlasRuntime.Mode.ON_PREM);
+        String targetDatabase = "ts_plan_preimage_target_" + suffix;
+        String targetUri = SharedMongo.replicaSetUrl(targetDatabase);
+        String pipeline = "permission_preimage_pipeline";
+        String source = "permission_preimage_source";
+        try (SourceUser fixture = new SourceUser("ts_plan_preimage_source_" + suffix);
+             MongoClient targetClient = MongoClients.create(targetUri);
+             AutoCloseable targetCleanup = () -> targetClient.getDatabase(targetDatabase).drop();
+             PreparedNativeStore prepared = PreparedNativeStore.create();
+             AtlasRuntime runtime = new AtlasRuntime(AtlasRuntime.Mode.ON_PREM, prepared);
+             ServerHandle server = runtime.launch(Tiers.IN_PROCESS)) {
+            fixture.permissions(true, true);
+            fixture.admin.getDatabase("admin").runCommand(new Document("setParameter", 1)
+                    .append("logComponentVerbosity", new Document("command", new Document("verbosity", 1))
+                            .append("accessControl", new Document("verbosity", 2))));
+            try (MongoClient reader = MongoClients.create(fixture.sourceUri())) {
+                assertDenied(() -> reader.getDatabase(fixture.database).runCommand(new Document("collMod", TABLE)
+                        .append("changeStreamPreAndPostImages", new Document("enabled", true))));
+            }
+            Await.until("the direct collMod refusal in the database command log", Duration.ofSeconds(5),
+                    () -> collModDenials(fixture.database) == 1,
+                    () -> "denied collMod commands=" + collModDenials(fixture.database));
+            long before = collModDenials(fixture.database);
+            var control = runtime.control(server, true);
+            runtime.register(control, CONNECTOR);
+            var policy = Map.<String, Object>of("enabled", true, "intervalMillis", 1000L,
+                    "maxDurationMillis", 10000L);
+            assertThat(control.replaceRetrySettings(0, policy).statusCode()).isEqualTo(200);
+            var sourceSettings = Map.<String, Object>of("isUri", true, "uri", fixture.sourceUri(), "preImage", true);
+            var definitions = workspace(source, "permission_preimage_target", pipeline, sourceSettings, targetUri,
+                    "snapshot_and_cdc");
+            definitions.computeIfPresent(pipeline + ".tap.yml", (filename, yaml) ->
+                    yaml.replace("source: " + source + "\n", "source: [ { id: " + source + ", srs: " + shared + " } ]\n"));
+            control.apply(definitions);
+            control.discoverSchema(source, CONNECTOR, sourceSettings);
+            control.lifecycle(pipeline, LifecycleVerb.START);
+            try {
+                Await.until("the permanent PreImage preparation refusal to become terminal", Duration.ofSeconds(35),
+                        () -> control.state(pipeline).filter(PipelineState.FAILED::equals).isPresent(),
+                        () -> "state=" + control.state(pipeline) + ", logs=" + control.logs(pipeline));
+                String published = awaitPublishedFailure(control, pipeline);
+                assertPreImageRefusal(published, artifactHash, fixture.sourceUri());
+
+                assertThat(runtime.stopPublishingObservationsAndAwaitWorkers(server)).isPositive();
+                try (var mongo = MongoClients.create(prepared.cacheUri())) {
+                    var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION
+                            .on(mongo.getDatabase(prepared.cacheDatabase()));
+                    assertThat(observations.deleteMany(new Document("pipelineId", pipeline)).getDeletedCount())
+                            .isPositive();
+                }
+                String fromCheckpoint = control.sourceRequest("GET", "/api/pipelines/" + pipeline + "/status",
+                        null, null, 200).body();
+                assertThat(((Map<?, ?>) JsonReader.parse(fromCheckpoint)).containsKey("observedAt")).isFalse();
+                assertPreImageRefusal(fromCheckpoint, artifactHash, fixture.sourceUri());
+
+                long attempts = collModDenials(fixture.database) - before;
+                System.out.println("PREIMAGE_DENIED_COMMANDS shared=" + shared + " count=" + attempts);
+                if (PREIMAGE_REFUSAL_ARTIFACT.equals(artifactHash)) {
+                    assertThat(attempts).as("the known read refusal must not repeat collMod").isOne();
+                } else {
+                    assertThat(attempts).as("the source rejected a real preparation command").isPositive();
+                }
+            } finally {
+                control.stop(pipeline, false);
+            }
+        }
+    }
+
+    private static String awaitPublishedFailure(ControlPlane control, String pipeline) {
+        return Await.answered("a measured FAILED observation", TIMEOUT, () -> {
+            var body = control.sourceRequest("GET", "/api/pipelines/" + pipeline + "/status", null, null, 200).body();
+            var status = (Map<?, ?>) JsonReader.parse(body);
+            return status.containsKey("observedAt") && "FAILED".equals(status.get("observedState"))
+                    ? java.util.Optional.of(body) : java.util.Optional.empty();
+        });
+    }
+
+    private static void assertPreImageRefusal(String status, String artifactHash, String sourceUri) {
+        assertThat(status).doesNotContain(PASSWORD, sourceUri);
+        var failure = (Map<?, ?>) ((Map<?, ?>) JsonReader.parse(status)).get("failure");
+        assertThat(failure).as("the terminal status carries the operation failure").isNotNull();
+        assertThat(failure.get("code")).isEqualTo(ConnectorError.CAPTURE_FAILED.code());
+        var diagnostic = (Map<?, ?>) failure.get("diagnostic");
+        assertThat(diagnostic).as("the terminal status carries the connector diagnostic").isNotNull();
+        var upstream = (Map<?, ?>) diagnostic.get("cause");
+        assertThat(upstream).as("the operation failure has a connector cause").isNotNull();
+        if (PREIMAGE_REFUSAL_ARTIFACT.equals(artifactHash)) {
+            assertThat(upstream.get("code")).isEqualTo("MONGODB370011");
+            assertThat(upstream.get("originalCode")).isEqualTo("370011");
+            assertThat(upstream.get("artifactSha256")).isEqualTo(artifactHash);
+            assertThat(upstream.get("codeSource")).isEqualTo("connector");
+        } else {
+            assertThat(String.valueOf(upstream.get("code"))).isIn("370011", "MONGODB370011");
+        }
+        assertThat(upstream.get("arguments")).isEqualTo(List.of(TABLE));
+    }
+
+    private static long collModDenials(String database) {
+        return MONGO.getLogs().lines()
+                .filter(line -> line.contains("\"id\":51803") && line.contains("\"errCode\":13"))
+                .map(JsonReader::parse)
+                .map(value -> (Map<?, ?>) ((Map<?, ?>) value).get("attr"))
+                .filter(event -> event.get("command") instanceof Map<?, ?> command
+                        && TABLE.equals(command.get("collMod")) && database.equals(command.get("$db")))
+                .count();
     }
 
     private static void assertSafeCaptureFailure(ControlPlane control, String pipeline, String sourceUri,
@@ -266,8 +468,8 @@ class AtlasPdkSourcePermissionsIT {
         return Map.of("isUri", true, "uri", uri);
     }
 
-    private static Map<String, String> workspace(String source, String target, String pipeline, String sourceUri,
-            String targetUri, String readMode) {
+    private static Map<String, String> workspace(String source, String target, String pipeline,
+            Map<String, Object> sourceSettings, String targetUri, String readMode) {
         Map<String, String> resources = new LinkedHashMap<>();
         resources.put(source + ".tap.yml", """
                 version: tapstate/v1
@@ -277,7 +479,7 @@ class AtlasPdkSourcePermissionsIT {
                 config: %s
                 mode: %s
                 tables: [ probe ]
-                """.formatted(source, JsonWriter.write(settings(sourceUri)),
+                """.formatted(source, JsonWriter.write(sourceSettings),
                 "snapshot_only".equals(readMode) ? "snapshot" : "cdc"));
         resources.put(target + ".tap.yml", """
                 version: tapstate/v1

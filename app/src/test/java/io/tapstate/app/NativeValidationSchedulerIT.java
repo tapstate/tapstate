@@ -26,6 +26,124 @@ class NativeValidationSchedulerIT {
         final AtomicReference<Instant> now=new AtomicReference<>(Instant.parse("2026-10-29T00:00:01Z"));
         @Override public ZoneId getZone(){return ZoneOffset.UTC;}@Override public Clock withZone(ZoneId zone){return this;}@Override public Instant instant(){return now.get();}
     }
+    @Test void discoveryRefusalRecordsTheOriginalTaskAndCauseWithoutAnAttempt()throws Exception{
+        var reads=new AtomicInteger();
+        try(var f=new NativeValidationOwnerReservationsIT.Fixture();
+                var alerts=new NativeValidationAlertFacts(f.configuration,()->{
+                    if(reads.incrementAndGet()==1)throw new io.tapstate.core.common.TapstateException(
+                            ValidationError.READ_FAILED,Map.of("table","first alert authority read"),null);
+                },new io.tapstate.core.logging.SecretRedactor())){
+            var time=new Time();var saved=f.tasks.read("flow","task").orElseThrow();
+            var full=new ValidationTaskStore.Full(ValidationMethod.COUNT,1,new ValidationSchedule.Cron("* * * * *","UTC"),true,10);
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task,1,f.comparison,
+                    new ValidationTaskStore.Settings(full,saved.settings().incremental()),UUID.randomUUID()))).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var cause=new io.tapstate.core.common.TapstateException(ValidationError.SCHEDULE_SEARCH_EXHAUSTED,Map.of("limit",1),
+                    new IllegalArgumentException("original schedule cause"));
+            var calculator=new ValidationSchedule.Calculator(){
+                @Override public ValidationSchedule.Preview preview(ValidationSchedule schedule,Instant base,long revision,ValidationSchedule.SearchBudget budget){
+                    throw new AssertionError("discovery does not preview");
+                }
+                @Override public Instant nextAfter(ValidationSchedule schedule,Instant after,ValidationSchedule.SearchBudget budget){throw cause;}
+            };
+            try(var router=new ValidationOwnerRouter(f.member,f.gate,()->WorkloadClaimFence.from(f.node),f.owners::readOwner,f.owners,()->{},Duration.ofSeconds(5));
+                    var coordinator=new NativeValidationStartCoordinator(f.member,f.configuration,router,f.resources,f.process,()->{},Duration.ofSeconds(12),time);
+                    var scheduler=new NativeValidationScheduler(f.configuration,f.resources,f.process,()->coordinator,new MemoryValidationSchedules(),
+                            time,calculator,()->{},System::nanoTime,alerts)){
+                scheduler.start();
+                await(()->alerts.snapshot().failures().size()==1);
+                assertThat(alerts.snapshot().failures()).singleElement().satisfies(failure->{
+                    assertThat(failure.occurrence().task()).isEqualTo(f.task);
+                    assertThat(failure.occurrence().command()).isNull();
+                    assertThat(failure.runId()).isNull();
+                    assertThat(failure.revision()).isEqualTo(2);
+                    assertThat(failure.errorCode()).isEqualTo(cause.code().code());
+                    assertThat(failure.localDiagnosis().technical()).contains("original schedule cause");
+                    assertThat(failure.firstLaterFullSequence()).isEqualTo(1);
+                });
+                assertThat(reads.get()).isGreaterThan(1);
+                assertThat(f.tasks.read("flow","task").orElseThrow().full().permission()).isNull();
+            }
+        }
+    }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    @Timeout(90)
+    void manualAndScheduledWorkersRetireOneOriginalFailure(boolean scheduled) throws Exception {
+        var allowFailure = new CountDownLatch(1);
+        var activeRun = new AtomicReference<ValidationRunIdentity>();
+        var clock = new Time();
+        Runnable active = () -> {};
+        var redactor = new io.tapstate.core.logging.SecretRedactor();
+        try (var f = NativeValidationOwnerReservationsIT.Fixture.withSuccessHandoff();
+                var alerts = new NativeValidationAlertFacts(f.configuration, active, redactor)) {
+            var saved = f.tasks.read("flow", "task").orElseThrow();
+            var due = clock.instant().plusSeconds(60);
+            var full = new ValidationTaskStore.Full(ValidationMethod.COUNT, 1,
+                    new ValidationSchedule.Interval(1, ValidationSchedule.Unit.MINUTES, clock.instant(), "UTC"), true, 10);
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, saved.revision(), f.comparison,
+                    new ValidationTaskStore.Settings(full, saved.settings().incremental()), UUID.randomUUID())))
+                    .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var configured = f.tasks.read("flow", "task").orElseThrow();
+            f.owners.close();
+            String expectedCode = (scheduled ? ValidationError.READ_FAILED : ValidationError.UNEXPECTED_FAILURE).code();
+            NativeValidationFullJob.Factory failure = original -> {
+                activeRun.set(original.resources().budget().identity());
+                try {
+                    if (!allowFailure.await(20, TimeUnit.SECONDS)) throw new AssertionError("the live worker was not observed");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+                if (scheduled) throw new io.tapstate.core.common.TapstateException(ValidationError.READ_FAILED,
+                        Map.of("table", "orders"), new IllegalStateException("original worker failure"));
+                throw new IllegalStateException("original worker failure");
+            };
+            var schedules = new MemoryValidationSchedules();
+            try (var owners = f.owner(f.resources, alerts);
+                    var runs = new NativeValidationRuns(owners, f.resources, f.process, f.timers, clock, redactor);
+                    var processors = new ValidationProcessorRegistry(f.member, active);
+                    var router = new ValidationOwnerRouter(f.member, f.gate, () -> WorkloadClaimFence.from(f.node),
+                            owners::readOwner, owners, new NativeValidationCommands(owners, runs, f.member, processors, f.process, failure),
+                            active, Duration.ofSeconds(5));
+                    var coordinator = new NativeValidationStartCoordinator(f.member, f.configuration, router, f.resources,
+                            f.process, active, Duration.ofSeconds(12), clock);
+                    var scheduler = new NativeValidationScheduler(f.configuration, f.resources, f.process, () -> coordinator,
+                            schedules, clock, new ValidationScheduleCalculator(), active, System::nanoTime, alerts)) {
+                UUID manualCommand = UUID.randomUUID();
+                try {
+                    if (scheduled) {
+                        scheduler.start();
+                        await(() -> fact(schedules, coordinator, f.task, configured.revision())
+                                .filter(value -> due.equals(value.nextDue())).isPresent());
+                        clock.now.set(due);
+                    } else {
+                        var operation = new ValidationOperation(coordinator.context(), "flow", "task", f.task.generation(),
+                                configured.revision(), 1, manualCommand);
+                        try (var receipt = coordinator.start(operation)) {
+                            assertThat(receipt.value().outcome()).isIn(ValidationOperation.Outcome.PENDING, ValidationOperation.Outcome.ACCEPTED);
+                        }
+                    }
+                    await(() -> activeRun.get() != null && runs.read(activeRun.get()).state() == ValidationRunState.RUNNING);
+                } finally {
+                    allowFailure.countDown();
+                }
+                await(() -> alerts.snapshot().complete() && alerts.snapshot().failures().size() == 1);
+                var fact = alerts.snapshot().failures().getFirst();
+                assertThat(fact.occurrence().task()).isEqualTo(f.task);
+                assertThat(fact.runId()).isEqualTo(activeRun.get().runId());
+                assertThat(fact.errorCode()).isEqualTo(expectedCode);
+                var reference = new ValidationReports.Reference("flow", "task", ValidationMode.FULL, fact.runId(),
+                        f.task.generation(), 1);
+                await(() -> f.configuration.validationReports(active).find(reference)
+                        .map(report -> report.closed() && report.terminal() == ValidationRunState.FAILED).orElse(false));
+                var originalCommand = scheduled ? ValidationScheduleIdentity.command(
+                        "cluster", "flow", "task", f.task.generation(), configured.revision(), due) : manualCommand;
+                assertThat(fact.occurrence().command()).isEqualTo(originalCommand.toString());
+                assertThat(alerts.successes(null, 8)).isEmpty();
+            }
+        }
+    }
+
     @Test @Timeout(90) void aFutureIntervalSealsAnExpiredBornPermissionBeforeStartingANewPdkRun()throws Exception{
         try(var f=new NativeValidationOwnerReservationsIT.Fixture(Duration.ofSeconds(2))){
             var source="expired_source_"+f.suffix;var target="expired_target_"+f.suffix;var time=new Time();
@@ -134,6 +252,11 @@ class NativeValidationSchedulerIT {
                 }finally{peerResources.close();}
             }finally{
                 if(peerLease!=null){var stopped=peer;peerLease.stopAndClose(()->{if(stopped!=null)stopped.shutdown();});}else if(peer!=null)peer.shutdown();
+                // A peer's shutdown return does not publish its departure on this member. Let the
+                // surviving view settle before its own graceful Jet shutdown broadcasts to members.
+                var local = f.member.getCluster().getLocalMember().getUuid();
+                await(() -> f.member.getCluster().getMembers().size() == 1
+                        && f.member.getCluster().getMembers().iterator().next().getUuid().equals(local));
                 f.raw.getDatabase(source).drop();f.raw.getDatabase(target).drop();
             }
         }
@@ -157,10 +280,29 @@ class NativeValidationSchedulerIT {
                         time.now.set(Instant.parse("2026-10-29T00:01:00Z"));await(()->fact(facts,coordinator,task,1).map(value->value.state()==ValidationScheduleObservations.State.SKIPPED_BUSY).orElse(false));
                         assertThat(f.member.getJet().getJobs()).isEmpty();assertThat(f.tasks.read("flow",task.taskId()).orElseThrow().full().nextStartSequence()).isEqualTo(2);
                         try(var ignored=coordinator.stop(manual)){}
-                        await(()->f.tasks.read("flow",task.taskId()).orElseThrow().full().permission().phase()==ValidationTaskStore.Phase.CLOSED);
+                        // A closed permission is not proof that the stopped actor released its control and report resources.
+                        await(()->f.tasks.read("flow",task.taskId()).orElseThrow().full().permission().phase()==ValidationTaskStore.Phase.CLOSED
+                                &&f.configuration.validationReports(()->{}).history("flow",task.taskId(),ValidationMode.FULL,new ValidationReports.Paging(0,10))
+                                        .items().stream().anyMatch(row->row.reference().sequence()==manual.sequence()&&row.closed()&&row.terminal()==ValidationRunState.STOPPED)
+                                &&f.resources.snapshot().metadataFrames()==0);
+                        // Durable closure precedes physical drain; establish an idle run before advancing to another occurrence.
+                        await(()->{try(var stopped=coordinator.read(manual)){return stopped.value().drain()==ValidationOperation.Drain.DRAINED;}});
                         time.now.set(Instant.parse("2026-10-29T00:03:10Z"));await(()->fact(facts,coordinator,task,1).map(value->value.state()==ValidationScheduleObservations.State.SKIPPED_LATE).orElse(false));
-                        assertThat(f.member.getJet().getJobs()).isEmpty();ready.set(true);time.now.set(Instant.parse("2026-10-29T00:04:00Z"));
-                        await(()->f.configuration.validationReports(()->{}).history("flow",task.taskId(),ValidationMode.FULL,new ValidationReports.Paging(0,10)).items().stream().anyMatch(row->row.terminal()==ValidationRunState.COMPLETED));
+                        assertThat(f.member.getJet().getJobs()).isEmpty();
+                        // The CLOSED permission can be visible while the original STOP still owns validation control.
+                        await(() -> {
+                            try (var response = coordinator.read(manual)) {
+                                var status = response.value();
+                                return "STOPPED".equals(status.state()) && status.retired()
+                                        && status.drain() == ValidationOperation.Drain.DRAINED && !status.controlUnknown()
+                                        && f.configuration.validationReports(() -> {}).history("flow", task.taskId(),
+                                                ValidationMode.FULL, new ValidationReports.Paging(0, 10)).items().stream()
+                                                .anyMatch(row -> row.reference().sequence() == manual.sequence()
+                                                        && row.terminal() == ValidationRunState.STOPPED);
+                            }
+                        });
+                        ready.set(true);time.now.set(Instant.parse("2026-10-29T00:04:00Z"));
+                        awaitScheduledCompletion(f,facts,coordinator,task,Instant.parse("2026-10-29T00:04:00Z"),2,1);
                         assertThat(f.member.getJet().getJobs()).hasSize(1);
                         scheduler.close();time.now.set(Instant.parse("2026-10-29T00:10:10Z"));
                         try(var restarted=new NativeValidationScheduler(f.configuration,f.resources,f.process,()->coordinator,facts,time,new ValidationScheduleCalculator(),()->{})){
@@ -169,7 +311,7 @@ class NativeValidationSchedulerIT {
                             assertThat(f.configuration.validationReports(()->{}).history("flow",task.taskId(),ValidationMode.FULL,new ValidationReports.Paging(0,10)).total()).isEqualTo(2);
                             assertThat(f.tasks.read("flow",task.taskId()).orElseThrow().full().nextStartSequence()).isEqualTo(3);
                             time.now.set(Instant.parse("2026-10-29T00:11:00Z"));
-                            await(()->f.configuration.validationReports(()->{}).history("flow",task.taskId(),ValidationMode.FULL,new ValidationReports.Paging(0,10)).items().stream().filter(row->row.terminal()==ValidationRunState.COMPLETED).count()==2);
+                            awaitScheduledCompletion(f,facts,coordinator,task,Instant.parse("2026-10-29T00:11:00Z"),3,2);
                             assertThat(f.tasks.disableSchedule(new ValidationTaskStore.DisableSchedule(task,1,UUID.randomUUID()))).isEqualTo(ValidationTaskStore.Write.APPLIED);
                             time.now.set(Instant.parse("2026-10-29T00:12:00Z"));
                             await(()->fact(facts,coordinator,task,1).isEmpty());
@@ -178,6 +320,25 @@ class NativeValidationSchedulerIT {
                     }
                 }
             }finally{f.raw.getDatabase(source).drop();f.raw.getDatabase(target).drop();}
+        }
+    }
+    private static void awaitScheduledCompletion(NativeValidationOwnerReservationsIT.Fixture fixture,
+            MemoryValidationSchedules facts,NativeValidationStartCoordinator coordinator,
+            ValidationReportAdmission.Task task,Instant occurrence,long sequence,long completed)throws Exception{
+        try{
+            await(()->fact(facts,coordinator,task,1).map(value->
+                    value.state()==ValidationScheduleObservations.State.START_REQUESTED
+                            &&occurrence.equals(value.lastDue())&&value.sequence()==sequence).orElse(false)
+                    &&fixture.configuration.validationReports(()->{}).history("flow",task.taskId(),ValidationMode.FULL,
+                            new ValidationReports.Paging(0,10)).items().stream()
+                            .filter(row->row.terminal()==ValidationRunState.COMPLETED).count()==completed);
+        }catch(org.awaitility.core.ConditionTimeoutException failed){
+            throw new AssertionError("scheduled completion: due="+occurrence+"; fact="+fact(facts,coordinator,task,1)
+                    +"; original="+observed(facts,coordinator,task,1)
+                    +"; mode="+fixture.tasks.read("flow",task.taskId()).map(value->String.valueOf(value.full())).orElse("<absent>")
+                    +"; resources="+fixture.resources.snapshot()
+                    +"; reports="+fixture.configuration.validationReports(()->{}).history("flow",task.taskId(),ValidationMode.FULL,
+                            new ValidationReports.Paging(0,10)),failed);
         }
     }
     private static ValidationReportAdmission.Task create(NativeValidationOwnerReservationsIT.Fixture f,Time time,ValidationSchedule schedule,io.tapstate.adapters.pdk.ConnectorRef artifact){

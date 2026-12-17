@@ -2,6 +2,7 @@ package io.tapstate.control.core;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.DesiredState;
+import io.tapstate.core.logging.SecretRedactor;
 import io.tapstate.core.model.PipelineResource;
 
 import java.time.Clock;
@@ -102,6 +103,22 @@ public final class StartCheckEvaluator {
 
     StartEvaluation evaluate(String pipelineId, PipelineResource definition, String contentHash,
             Optional<DesiredState> prior, StartIntent intent, Optional<io.tapstate.spi.store.DesiredStore.StartIntent> original) {
+        return evaluate(pipelineId, definition, contentHash, prior, intent, original, checks);
+    }
+
+    List<StartFinding> evaluateAcceptedCdc(PipelineResource definition, io.tapstate.spi.store.PipelineIntentSnapshot accepted) {
+        var checksForStart = checks.stream().filter(check -> check.id().equals(CdcStartCheck.ID)).toList();
+        if (checksForStart.isEmpty()) return List.of();
+        var desired = accepted.desired();
+        var original = new io.tapstate.spi.store.DesiredStore.StartIntent(Optional.of(desired),
+                Optional.of(accepted.scope()), accepted.intentRevision());
+        return evaluate(definition.id(), definition, desired.revision(), Optional.of(desired),
+                desired.purgeState() ? StartIntent.RERUN : StartIntent.START, Optional.of(original), checksForStart).findings();
+    }
+
+    private StartEvaluation evaluate(String pipelineId, PipelineResource definition, String contentHash,
+            Optional<DesiredState> prior, StartIntent intent, Optional<io.tapstate.spi.store.DesiredStore.StartIntent> original,
+            List<StartCheck> selectedChecks) {
         Instant started = clock.instant();
         StartPlan plan = null;
         TapstateException planUnavailable = null;
@@ -113,7 +130,7 @@ public final class StartCheckEvaluator {
         ExecutorService probes = Executors.newVirtualThreadPerTaskExecutor();
         Map<StartCheck, Future<List<StartFinding>>> running = new LinkedHashMap<>();
         try {
-            List<StartCheck> applicable = checks.stream().filter(check -> check.mayApply(definition)).toList();
+            List<StartCheck> applicable = selectedChecks.stream().filter(check -> check.mayApply(definition)).toList();
             Instant checkDeadline = clock.instant().plus(budget);
             StartCheckContext context = new StartCheckContext(pipelineId, intent, definition, contentHash, plan,
                     planUnavailable, probe, probes, clock, checkDeadline, perTarget, this::describe);
@@ -177,7 +194,7 @@ public final class StartCheckEvaluator {
 
     /** A coded failure as a person reads it, for a finding's {@code reason}. */
     String describe(TapstateException coded) {
-        return messages.render(coded.code(), coded.args());
+        return SecretRedactor.redactConnectionDiagnostic(messages.render(coded.code(), coded.args()), List.of());
     }
 
     /**
@@ -201,10 +218,10 @@ public final class StartCheckEvaluator {
         return new StartCheckReport.Finding(finding.key(), finding.check(),
                 new StartCheckReport.Subject(subject.kind(), subject.id(), subject.element(), subject.label()),
                 finding.behavior(), finding.evaluation(), finding.code().code(), finding.params(),
-                messages.render(finding.code(), finding.params()),
+                messages.renderText(finding.code(), finding.params()),
                 finding.actions().stream()
                         .map(action -> new StartCheckReport.Action(action.id(), action.kind(), action.destructive(),
-                                action.code().code(), messages.render(action.code(), action.params()),
+                                action.code().code(), messages.renderText(action.code(), action.params()),
                                 action.changes()))
                         .toList());
     }

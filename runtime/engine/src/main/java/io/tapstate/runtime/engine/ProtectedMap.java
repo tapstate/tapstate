@@ -102,6 +102,14 @@ public final class ProtectedMap<K, V> {
         });
     }
 
+    /** Publishes an already committed value using the map's configured TTL. */
+    public void putTransient(K key, V value) {
+        waitingOut(() -> {
+            map.putTransient(key, value, -1, java.util.concurrent.TimeUnit.SECONDS);
+            return null;
+        });
+    }
+
     public V put(K key, V value) {
         return waitingOut(() -> map.put(key, value));
     }

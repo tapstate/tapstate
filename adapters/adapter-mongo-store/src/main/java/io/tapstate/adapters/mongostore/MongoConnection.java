@@ -56,6 +56,7 @@ import org.bson.Document;
  * lands later.
  */
 public final class MongoConnection implements AutoCloseable {
+    private static final String DATABASE_ARGUMENT = "database";
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(MongoConnection.class);
 
     /** The database used when the connection URI names none. */
@@ -69,9 +70,12 @@ public final class MongoConnection implements AutoCloseable {
     private final MongoConnectionSettings settings;
     private final String explicitDatabase;
     private final String caPem;
+    static final String MAX_IDLE_TIME_PROPERTY = "tapstate.store.mongo.max-idle-time-ms";
     private final boolean strictStorage;
     private final boolean userAtlas;
+    private CacheProbeRollback cacheProbeRollback;
     private MongoClient client;
+    private MongoClientSettings verifiedSettings;
     private MongoDatabase database;
     private String databaseName;
     private SourceConfigKeyringHandle sourceConfigKeyring;
@@ -94,6 +98,12 @@ public final class MongoConnection implements AutoCloseable {
         if (!validDatabase(binding.database())) throw unsupportedStorage();
         return new MongoConnection(new MongoConnectionSettings(binding.uri(), null, timeout, processId),
                 binding.database(), binding.caPem(), true, binding.kind() == StorageBinding.Connection.Kind.ATLAS);
+    }
+
+    static MongoConnection forCachePreflight(StorageBinding.Connection binding, Duration timeout, CacheProbeRollback rollback) {
+        var connection = forCache(binding, timeout, null);
+        connection.cacheProbeRollback = Objects.requireNonNull(rollback);
+        return connection;
     }
 
     private MongoConnection(MongoConnectionSettings settings, String explicitDatabase, String caPem,
@@ -182,7 +192,7 @@ public final class MongoConnection implements AutoCloseable {
                             || collection.updateOne(session, new Document("_id", id),
                                     new Document("$set", new Document(PROBE_VALUE_FIELD, "updated"))).getModifiedCount() != 1
                             || collection.deleteOne(session, new Document("_id", id)).getDeletedCount() != 1) {
-                        throw new TapstateException(StoreError.DATABASE_ACCESS_FAILED, Map.of("database", database), null);
+                        throw new TapstateException(StoreError.DATABASE_ACCESS_FAILED, Map.of(DATABASE_ARGUMENT, database), null);
                     }
                 } catch (RuntimeException | Error failure) {
                     // Preserve a programmer defect rather than allowing cleanup to replace it.
@@ -193,7 +203,7 @@ public final class MongoConnection implements AutoCloseable {
                 session.abortTransaction();
             } catch (MongoException unavailable) {
                 // Driver messages can contain credentials. Only the already validated database name travels out.
-                throw new TapstateException(StoreError.DATABASE_ACCESS_FAILED, Map.of("database", database), null);
+                throw new TapstateException(StoreError.DATABASE_ACCESS_FAILED, Map.of(DATABASE_ARGUMENT, database), null);
             }
         }
     }
@@ -210,9 +220,25 @@ public final class MongoConnection implements AutoCloseable {
      * document becomes durable, including when authorization fails halfway through the check.
      */
     public void verifyStoragePermissions() {
+        verifyStoragePermissions(false);
+    }
+
+    io.tapstate.spi.store.StorageConnectionProbe.Write measureStoragePermissions() {
+        return verifyStoragePermissions(true);
+    }
+
+    private io.tapstate.spi.store.StorageConnectionProbe.Write verifyStoragePermissions(boolean measure) {
         UUID probeId = UUID.randomUUID();
         var collection = SystemCollections.accessProbeOn(database(), probeId);
         String id = probeId.toString();
+        var document = new Document("_id", id).append(PROBE_VALUE_FIELD, PROBE_INITIAL_VALUE);
+        int bytes = 0;
+        if (measure) {
+            cacheProbeRollback.begin(probeId);
+            document.append("padding", "");
+            document.put("padding", "x".repeat(1024 - bsonSize(document)));
+            bytes = bsonSize(document);
+        }
         try (var session = client().startSession()) {
             session.startTransaction(TransactionOptions.builder().readConcern(ReadConcern.LOCAL)
                     .writeConcern(WriteConcern.MAJORITY.withJournal(true))
@@ -221,23 +247,52 @@ public final class MongoConnection implements AutoCloseable {
                 // Preserve URI policy on the probe handle while omitting per-command concern for DDL.
                 collection.withWriteConcern(WriteConcern.ACKNOWLEDGED).createIndex(session, new Document(PROBE_VALUE_FIELD, 1),
                         new com.mongodb.client.model.IndexOptions().name("storage_probe_value").unique(true));
-                collection.insertOne(session, new Document("_id", id).append(PROBE_VALUE_FIELD, PROBE_INITIAL_VALUE));
+                long started = measure ? System.nanoTime() : 0;
+                collection.insertOne(session, document);
+                long elapsed = measure ? System.nanoTime() - started : 0;
                 Document read = collection.find(session, new Document("_id", id)).first();
                 if (read == null || !PROBE_INITIAL_VALUE.equals(read.get(PROBE_VALUE_FIELD))
+                        || (measure && !document.equals(read))
                         || collection.updateOne(session, new Document("_id", id),
                         new Document("$set", new Document(PROBE_VALUE_FIELD, "updated"))).getModifiedCount() != 1
                         || collection.deleteOne(session, new Document("_id", id)).getDeletedCount() != 1) {
                     throw new TapstateException(StoreError.DATABASE_ACCESS_FAILED,
-                            Map.of("database", databaseName), null);
+                            Map.of(DATABASE_ARGUMENT, databaseName), null);
                 }
+                return measure ? new io.tapstate.spi.store.StorageConnectionProbe.Write(elapsed, bytes) : null;
             } finally {
                 if (session.hasActiveTransaction()) session.abortTransaction();
             }
         } catch (MongoException refused) {
             var classified = StoreIo.coded(refused);
             if (classified.code() == IoError.STORE_QUOTA_EXCEEDED) throw classified;
-            throw new TapstateException(StoreError.DATABASE_ACCESS_FAILED, Map.of("database", databaseName), null);
+            throw MongoProbeDiagnostics.capture(new TapstateException(StoreError.DATABASE_ACCESS_FAILED, Map.of(DATABASE_ARGUMENT, databaseName), null),
+                    io.tapstate.spi.store.StorageProbeFailure.Step.TRANSACTIONAL_PERMISSIONS, refused);
         }
+    }
+
+    private static int bsonSize(Document document) {
+        try (var buffer = new org.bson.io.BasicOutputBuffer(); var writer = new org.bson.BsonBinaryWriter(buffer)) {
+            new org.bson.codecs.DocumentCodec().encode(writer, document, org.bson.codecs.EncoderContext.builder().build());
+            return buffer.getSize();
+        }
+    }
+
+    static TapstateException connectionFailure(MongoException e, String target) {
+        // Classify explicit server authentication results. The driver also wraps SASL socket failures
+        // in MongoSecurityException; those remain connectivity failures.
+        var authenticationFailure = e instanceof com.mongodb.MongoSecurityException
+                && e.getCause() instanceof com.mongodb.MongoCommandException command ? command : null;
+        var failure = authenticationFailure != null && authenticationFailure.getErrorCode() == 334 ? unsupportedStorage()
+                : authenticationFailure != null && (authenticationFailure.getErrorCode() == 18 || authenticationFailure.getErrorCode() == 8000) ? StoreIo.coded(e)
+                : new TapstateException(StoreError.UNREACHABLE, Map.of("target", target), null);
+        // Driver messages and causes can contain credentials. Log only bounded type and numeric metadata.
+        Throwable cause = e.getCause();
+        LOG.warn("Storage connection check failed [code={}, driver_type={}, driver_code={}, cause_type={}, cause_code={}]",
+                failure.code().code(), e.getClass().getSimpleName(), e.getCode(),
+                cause == null ? "none" : cause.getClass().getSimpleName(),
+                cause instanceof MongoException mongo ? mongo.getCode() : -1);
+        return MongoProbeDiagnostics.capture(failure, io.tapstate.spi.store.StorageProbeFailure.Step.CONNECT, e);
     }
 
     /** Verifies existing Source envelopes and logical identity before handing out the store connection. */
@@ -287,20 +342,7 @@ public final class MongoConnection implements AutoCloseable {
             if (opened != null) {
                 opened.close();
             }
-            // Classify explicit server authentication results. The driver also wraps SASL socket failures
-            // in MongoSecurityException; those remain connectivity failures.
-            var authenticationFailure = e instanceof com.mongodb.MongoSecurityException
-                    && e.getCause() instanceof com.mongodb.MongoCommandException command ? command : null;
-            var failure = authenticationFailure != null && authenticationFailure.getErrorCode() == 334 ? unsupportedStorage()
-                    : authenticationFailure != null && (authenticationFailure.getErrorCode() == 18 || authenticationFailure.getErrorCode() == 8000) ? StoreIo.coded(e)
-                    : new TapstateException(StoreError.UNREACHABLE, Map.of("target", target), null);
-            // Driver messages and causes can contain credentials. Log only bounded type and numeric metadata.
-            Throwable cause = e.getCause();
-            LOG.warn("Storage connection check failed [code={}, driver_type={}, driver_code={}, cause_type={}, cause_code={}]",
-                    failure.code().code(), e.getClass().getSimpleName(), e.getCode(),
-                    cause == null ? "none" : cause.getClass().getSimpleName(),
-                    cause instanceof MongoException mongo ? mongo.getCode() : -1);
-            throw failure;
+            throw connectionFailure(e, target);
         }
         // A replica-set member reports setName; a sharded router reports msg=isdbgrid.
         // A standalone server reports neither and cannot host checkpoint transactions.
@@ -309,7 +351,35 @@ public final class MongoConnection implements AutoCloseable {
             throw new TapstateException(StoreError.NOT_REPLICA_SET, Map.of("target", target), null);
         }
         this.database = opened.getDatabase(databaseName);
+        for (var listener : clientSettings.getCommandListeners()) {
+            if (listener instanceof MongoStructureFailureScope.CommandObserver observer) observer.bind(opened);
+            if (listener instanceof MongoCacheAdmissionQueue.Observer observer) observer.bind(opened);
+        }
         this.client = opened;
+        this.verifiedSettings = clientSettings;
+    }
+
+    ModelWatchTiming modelWatchTiming() {
+        if (verifiedSettings == null) throw new IllegalStateException("store connection not verified");
+        return ModelWatchTiming.forClient(verifiedSettings);
+    }
+
+    /** Reuses all options and credentials of the verified endpoint in a separate driver pool. */
+    MongoClient openNodeSessionClient() {
+        if (verifiedSettings == null) throw new IllegalStateException("store connection not verified");
+        return MongoClients.create(verifiedSettings);
+    }
+
+    MongoClient openCacheLatencyClient(com.mongodb.event.CommandListener listener) {
+        var original = verifiedSettings;
+        if (original == null) throw new IllegalStateException("store connection not verified");
+        return MongoClients.create(MongoClientSettings.builder(original)
+                .addCommandListener(listener)
+                .applicationName("tapstate-cache-latency")
+                .applyToClusterSettings(cluster -> cluster.serverSelectionTimeout(2, TimeUnit.SECONDS))
+                .applyToSocketSettings(socket -> socket.connectTimeout(2, TimeUnit.SECONDS))
+                .applyToConnectionPoolSettings(pool -> pool.minSize(0).maxSize(1))
+                .build());
     }
 
     static boolean isTransactionCapableTopology(Document hello) {
@@ -422,6 +492,11 @@ public final class MongoConnection implements AutoCloseable {
     MongoClientSettings buildClientSettings(ConnectionString connectionString) {
         MongoClientSettings.Builder builder = MongoClientSettings.builder()
                 .addCommandListener(MongoCommandObservation.LISTENER)
+                .addCommandListener(new MongoStructureFailureScope.CommandObserver())
+                .addCommandListener(new MongoCacheAdmissionQueue.Observer())
+                .addCommandListener(MongoStructureFailureScope.listener(() -> client, () -> database,
+                        explicitDatabase != null ? SystemCollections.Database.CACHE
+                                : strictStorage ? SystemCollections.Database.CONFIG : SystemCollections.Database.STORE))
                 .applyToConnectionPoolSettings(pool -> pool.addConnectionPoolListener(MongoHttpDiagnosticsScope.POOL_LISTENER))
                 .applyConnectionString(connectionString)
                 .addCommandListener(new com.mongodb.event.CommandListener() {
@@ -431,6 +506,24 @@ public final class MongoConnection implements AutoCloseable {
                 })
                 .applyToClusterSettings(b ->
                         b.serverSelectionTimeout(settings.serverSelectionTimeout().toMillis(), TimeUnit.MILLISECONDS));
+        if (cacheProbeRollback != null) {
+            builder.addCommandListener(cacheProbeRollback)
+                    .applyToSocketSettings(socket -> socket.connectTimeout(2, TimeUnit.SECONDS))
+                    .timeout(Math.max(1L, settings.serverSelectionTimeout().toMillis()), TimeUnit.MILLISECONDS);
+        }
+        if (strictStorage && connectionString.getMaxConnectionIdleTime() == null) {
+            String configured = System.getProperty(MAX_IDLE_TIME_PROPERTY);
+            if (configured != null) {
+                long millis;
+                try {
+                    millis = Long.parseLong(configured);
+                } catch (NumberFormatException invalid) {
+                    throw new IllegalArgumentException(MAX_IDLE_TIME_PROPERTY + " must be a non-negative number of milliseconds");
+                }
+                if (millis < 0) throw new IllegalArgumentException(MAX_IDLE_TIME_PROPERTY + " must be non-negative");
+                builder.applyToConnectionPoolSettings(pool -> pool.maxConnectionIdleTime(millis, TimeUnit.MILLISECONDS));
+            }
+        }
         // TLS follows the URI (applyConnectionString already applied it). A CA file is meaningful only
         // when TLS is on, so it is applied then and ignored otherwise: it trusts the self-signed chain
         // without touching the JVM-wide trust store.
@@ -633,6 +726,7 @@ public final class MongoConnection implements AutoCloseable {
 
     @Override
     public void close() {
+        verifiedSettings = null;
         sourceConfigKeyring = null;
         if (client != null) {
             client.close();

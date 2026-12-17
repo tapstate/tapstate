@@ -25,32 +25,70 @@ final class NativeValidationScheduler implements AutoCloseable {
     private final MongoConfigurationDomain configuration;private final ValidationMemberResources.Member resources;private final ValidationMemberResources process;
     private final Supplier<NativeValidationStartCoordinator> coordinators;private final MemoryValidationSchedules observations;private final Clock clock;
     private final ValidationSchedule.Calculator calculator;private final Runnable active;
+    private final java.util.function.LongSupplier nanoTime;
+    private final NativeValidationAlertFacts alertFacts;
     private final Map<Key,Entry> entries=new LinkedHashMap<>();private final AtomicBoolean discovering=new AtomicBoolean();
     private ScheduledFuture<?> polling;private ValidationMemberResources.Unbound allocation;private ThreadPoolExecutor starts;
     private NativeValidationStartCoordinator coordinator;private MemoryValidationSchedules.Writer writer;private ValidationScheduleObservations.Origin origin;
-    private String pipeline,afterPipeline,afterTask;private volatile boolean closed;private boolean started;private Instant highWater;private long nextDiscovery;
+    private String pipeline,afterPipeline,afterTask;private volatile boolean closed;private boolean started;private Instant highWater;private volatile long nextDiscovery;
+    private Long scanRevision, completedRevision;
+    private boolean scanFailed, capacityDeferred;
     NativeValidationScheduler(MongoConfigurationDomain configuration,ValidationMemberResources.Member resources,ValidationMemberResources process,
             Supplier<NativeValidationStartCoordinator> coordinators,MemoryValidationSchedules observations,Clock clock,ValidationSchedule.Calculator calculator,Runnable active){
+        this(configuration,resources,process,coordinators,observations,clock,calculator,active,System::nanoTime);
+    }
+    NativeValidationScheduler(MongoConfigurationDomain configuration,ValidationMemberResources.Member resources,ValidationMemberResources process,
+            Supplier<NativeValidationStartCoordinator> coordinators,MemoryValidationSchedules observations,Clock clock,ValidationSchedule.Calculator calculator,Runnable active,
+            java.util.function.LongSupplier nanoTime){
+        this(configuration,resources,process,coordinators,observations,clock,calculator,active,nanoTime,null);
+    }
+    NativeValidationScheduler(MongoConfigurationDomain configuration,ValidationMemberResources.Member resources,ValidationMemberResources process,
+            Supplier<NativeValidationStartCoordinator> coordinators,MemoryValidationSchedules observations,Clock clock,ValidationSchedule.Calculator calculator,Runnable active,
+            java.util.function.LongSupplier nanoTime,NativeValidationAlertFacts alertFacts){
+        this.alertFacts=alertFacts;
         this.configuration=Objects.requireNonNull(configuration);this.resources=Objects.requireNonNull(resources);this.process=Objects.requireNonNull(process);
         this.coordinators=Objects.requireNonNull(coordinators);this.observations=Objects.requireNonNull(observations);this.clock=Objects.requireNonNull(clock);
         this.calculator=Objects.requireNonNull(calculator);this.active=Objects.requireNonNull(active);
+        this.nanoTime=Objects.requireNonNull(nanoTime);
     }
     synchronized void start(){if(closed||started)return;started=true;polling=process.controlTicks(this::dispatch);}
     private void dispatch(){
         if(closed)return;
         try{active.run();sendDue();}catch(TapstateException unavailable){return;}
-        long now=System.nanoTime();if(now-nextDiscovery<0||!discovering.compareAndSet(false,true))return;nextDiscovery=now+TimeUnit.MILLISECONDS.toNanos(100);
+        long now=nanoTime.getAsLong();if(now-nextDiscovery<0||!discovering.compareAndSet(false,true))return;
+        now=nanoTime.getAsLong();
+        if(now-nextDiscovery<0){discovering.set(false);return;}
+        nextDiscovery=now+TimeUnit.MILLISECONDS.toNanos(100);
         final ValidationMemberResources.Control work;
         try{work=resources.admitMaintenanceControl();}
         catch(TapstateException unavailable){discovering.set(false);return;}
-        try{work.execute(()->{try{scan();}catch(TapstateException unavailable){/* Unknown or unprepared storage grants no schedule. */}
-            finally{discovering.set(false);}});}
+        try{work.execute(()->{try{discover();}finally{discovering.set(false);}});}
         catch(RejectedExecutionException|TapstateException unavailable){work.close();discovering.set(false);}
+    }
+    private void discover(){
+        try{scan();}catch(TapstateException unavailable){scanFailed=true;}
+        catch(RuntimeException|Error failure){scanFailed=true;throw failure;}
     }
     /** One identity per pass avoids ambient definition enumeration and starvation behind a damaged task. */
     private void scan(){
-        require();var tasks=configuration.validationTasks(this::require);
-        if(pipeline==null){var found=tasks.pipelines(afterPipeline,1);if(found.isEmpty()){afterPipeline=null;return;}pipeline=found.getFirst();afterTask=null;}
+        require();
+        if(scanRevision==null){
+            long revision=configuration.configurationRevision();require();
+            if(Objects.equals(completedRevision,revision)){nextDiscovery=nanoTime.getAsLong()+TimeUnit.SECONDS.toNanos(1);return;}
+            scanRevision=revision;scanFailed=false;capacityDeferred=false;
+        }
+        final ValidationTaskStore tasks;
+        try{tasks=configuration.pollingValidationTasks(this::require);}
+        catch(TapstateException unavailable){nextDiscovery=nanoTime.getAsLong()+TimeUnit.SECONDS.toNanos(1);throw unavailable;}
+        if(pipeline==null){var found=tasks.pipelines(afterPipeline,1);if(found.isEmpty()){
+            long revision=configuration.configurationRevision();require();
+            synchronized(this){
+                completedRevision=!scanFailed&&!(capacityDeferred&&entries.size()<MAX_TASKS)
+                        &&Objects.equals(scanRevision,revision)?revision:null;
+            }
+            scanRevision=null;afterPipeline=null;afterTask=null;
+            nextDiscovery=nanoTime.getAsLong()+TimeUnit.SECONDS.toNanos(completedRevision==null?0:1);return;
+        }pipeline=found.getFirst();afterTask=null;}
         var current=pipeline;List<String> ids;
         try{ids=tasks.taskIds(current,afterTask,1);}catch(TapstateException failed){afterPipeline=pipeline;pipeline=null;afterTask=null;throw failed;}
         if(ids.isEmpty()){afterPipeline=pipeline;pipeline=null;afterTask=null;return;}
@@ -63,12 +101,17 @@ final class NativeValidationScheduler implements AutoCloseable {
             if(saved.full().scheduledAdmission()==null){entries.remove(key);publish(saved.task(),saved.revision(),null,null,ValidationScheduleObservations.State.FAILED,ValidationError.RULE_UNSUPPORTED.code(),null,null);return;}
             var previous=entries.get(key);
             if(previous!=null&&previous.task.equals(saved.task())&&previous.revision==saved.revision())return;
-            if(previous==null&&entries.size()==MAX_TASKS){publish(saved.task(),saved.revision(),null,null,ValidationScheduleObservations.State.FAILED,ValidationError.VALUE_LIMIT_EXCEEDED.code(),null,null);return;}
+            if(previous==null&&entries.size()==MAX_TASKS){capacityDeferred=true;publish(saved.task(),saved.revision(),null,null,ValidationScheduleObservations.State.FAILED,ValidationError.VALUE_LIMIT_EXCEEDED.code(),null,null);return;}
             final Instant next;
             try{next=calculator.nextAfter(full.schedule(),clock.instant(),ValidationSchedule.SearchBudget.DEFAULT);}
-            catch(TapstateException invalid){publish(saved.task(),saved.revision(),null,null,ValidationScheduleObservations.State.FAILED,invalid.code().code(),null,null);return;}
+            catch(TapstateException invalid){publish(saved.task(),saved.revision(),null,null,ValidationScheduleObservations.State.FAILED,invalid.code().code(),null,null,0,invalid);return;}
             var entry=new Entry(saved,next);entries.put(key,entry);publish(entry.task,entry.revision,next,null,ValidationScheduleObservations.State.WAITING,null,null,null);
         }
+    }
+    private void waitForEmptyInventoryPoll() {
+        // The fast ticks walk populated inventories and dispatch due occurrences. An empty
+        // inventory needs only a bounded change probe, matching report-history discovery.
+        nextDiscovery=nanoTime.getAsLong()+TimeUnit.SECONDS.toNanos(1);
     }
     private void ensureRegistry(){
         if(starts!=null)return;require();var reserved=resources.reserve(new ValidationLocalBudget.Amount(8L*1024*1024,1,0,0),0);
@@ -124,8 +167,12 @@ final class NativeValidationScheduler implements AutoCloseable {
                 };
                 publish(task,due.entry().revision,due.entry().next,due.at(),state,value.reason(),due.command(),value.run(),sequence);
             }
-        }catch(TapstateException failed){publish(due.entry(),due,ValidationScheduleObservations.State.FAILED,failed.code().code(),null);}
-        catch(RuntimeException|Error defect){publish(due.entry(),due,ValidationScheduleObservations.State.FAILED,null,null);throw defect;}
+        }catch(TapstateException failed){
+            publish(due.entry().task,due.entry().revision,due.entry().next,due.at(),ValidationScheduleObservations.State.FAILED,failed.code().code(),due.command(),null,0,failed);
+        }catch(RuntimeException|Error defect){
+            publish(due.entry().task,due.entry().revision,due.entry().next,due.at(),ValidationScheduleObservations.State.FAILED,null,due.command(),null,0,defect);
+            throw defect;
+        }
         finally{synchronized(this){due.entry().pending=false;}}
     }
     private boolean late(Due due){var now=clock.instant();return now.isBefore(due.at())||now.isAfter(due.at().plus(LATENESS));}
@@ -136,7 +183,16 @@ final class NativeValidationScheduler implements AutoCloseable {
         publish(task,revision,next,last,state,reason,command,run,0);
     }
     private synchronized void publish(ValidationReportAdmission.Task task,long revision,Instant next,Instant last,ValidationScheduleObservations.State state,String reason,UUID command,String run,long sequence){
-        if(closed||writer==null)return;writer.publish(new ValidationScheduleObservations.Fact(task,revision,origin,clock.instant(),next,last,state,reason,command,run,sequence));
+        publish(task,revision,next,last,state,reason,command,run,sequence,null);
+    }
+    private synchronized void publish(ValidationReportAdmission.Task task,long revision,Instant next,Instant last,
+            ValidationScheduleObservations.State state,String reason,UUID command,String run,long sequence,Throwable cause){
+        if(closed||writer==null)return;
+        var at=clock.instant();
+        writer.publish(new ValidationScheduleObservations.Fact(task,revision,origin,at,next,last,state,reason,command,run,sequence));
+        // A refused coordinator can supply a deterministic candidate ID even if CONFIG never admitted it.
+        if(state==ValidationScheduleObservations.State.FAILED&&alertFacts!=null)
+            alertFacts.schedule(task,revision,at,command==null?null:command.toString(),last,reason,cause);
     }
     private void require(){if(closed)throw new TapstateException(ValidationError.INVALID_CONTRACT,Map.of("field","schedule.contextClosed"),null);active.run();}
     @Override public synchronized void close(){

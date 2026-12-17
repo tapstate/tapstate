@@ -20,13 +20,52 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class NativeValidationMaintenanceAdmissionTest {
+    @Test void emptyDiscoveryOnlyRepeatsWhenConfigurationChanges() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var tasks = mock(ValidationTaskStore.class);
+        when(configuration.pollingValidationTasks(any())).thenReturn(tasks);
+        when(configuration.configurationRevision()).thenReturn(7L);
+        when(tasks.pipelines(null, 1)).thenReturn(List.of());
+        try (var process = new ValidationMemberResources()) {
+            var member = process.bind("cluster", "node", "boot", 4, () -> {});
+            try (var scheduler = new NativeValidationScheduler(configuration, member, process,
+                    () -> mock(NativeValidationStartCoordinator.class), mock(MemoryValidationSchedules.class),
+                    Clock.systemUTC(), mock(ValidationSchedule.Calculator.class), () -> {})) {
+                for (int i = 0; i < 5; i++) ReflectionTestUtils.invokeMethod(scheduler, "scan");
+                verify(tasks).pipelines(null, 1);
+                verify(configuration).pollingValidationTasks(any());
+                when(configuration.configurationRevision()).thenReturn(8L);
+                ReflectionTestUtils.invokeMethod(scheduler, "scan");
+                verify(tasks, times(2)).pipelines(null, 1);
+                verify(configuration, times(2)).pollingValidationTasks(any());
+            }
+        }
+    }
+
+    @Test void aConfigurationChangeDuringDiscoveryCannotBeRememberedAsCompleted() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var tasks = mock(ValidationTaskStore.class);
+        when(configuration.pollingValidationTasks(any())).thenReturn(tasks);
+        when(configuration.configurationRevision()).thenReturn(7L, 8L, 8L, 8L, 8L);
+        when(tasks.pipelines(null, 1)).thenReturn(List.of());
+        try (var process = new ValidationMemberResources()) {
+            var member = process.bind("cluster", "node", "boot", 4, () -> {});
+            try (var scheduler = new NativeValidationScheduler(configuration, member, process,
+                    () -> mock(NativeValidationStartCoordinator.class), mock(MemoryValidationSchedules.class),
+                    Clock.systemUTC(), mock(ValidationSchedule.Calculator.class), () -> {})) {
+                for (int i = 0; i < 3; i++) ReflectionTestUtils.invokeMethod(scheduler, "scan");
+                verify(tasks, times(2)).pipelines(null, 1);
+            }
+        }
+    }
+
     @Test void schedulerDiscoveryLeavesTheFinalTwoFramesForForegroundAndRetriesAfterRelease() throws Exception {
         var release = new CountDownLatch(1);
         var reads = new AtomicInteger();
         var configuration = mock(MongoConfigurationDomain.class);
         var tasks = mock(ValidationTaskStore.class);
         when(tasks.pipelines(null, 1)).thenReturn(List.of());
-        when(configuration.validationTasks(any())).thenAnswer(call -> {
+        when(configuration.pollingValidationTasks(any())).thenAnswer(call -> {
             reads.incrementAndGet();
             assertThat(release.await(2, TimeUnit.SECONDS)).isTrue();
             return tasks;
@@ -63,12 +102,34 @@ class NativeValidationMaintenanceAdmissionTest {
         }
     }
 
+    @Test void historyDoesNotRediscoverAnEmptyTaskSetUntilConfigurationChanges() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var tasks = mock(ValidationTaskStore.class);
+        when(configuration.pollingValidationTasks(any())).thenReturn(tasks);
+        when(configuration.validationDiscoveryRevision()).thenReturn(7L);
+        when(tasks.pipelines(null, 1)).thenReturn(List.of());
+        try (var process = new ValidationMemberResources()) {
+            var member = process.bind("cluster", "node", "boot", 4, () -> {});
+            try (var history = new NativeValidationReportHistory(configuration, mock(MongoCacheDomain.class),
+                    new CacheBusinessScope("cluster", 1, "cache"), () -> null, () -> {}, member, process,
+                    mock(NativeValidationOwnerReservations.class), Clock.systemUTC())) {
+                ((java.util.concurrent.ScheduledFuture<?>) ReflectionTestUtils.getField(history, "polling")).cancel(false);
+                for (int i = 0; i < 5; i++) history.scan();
+                verify(tasks).pipelines(null, 1);
+                when(configuration.validationDiscoveryRevision()).thenReturn(8L);
+                history.scan();
+                verify(tasks, times(2)).pipelines(null, 1);
+                verify(configuration, times(2)).pollingValidationTasks(any());
+            }
+        }
+    }
+
     @Test void historyDefersBeforeReadingOrAdvancingItsCursorAndAllowsTheNextScanAfterRelease() throws Exception {
         var tickEntered = new CountDownLatch(1);
         var releaseTick = new CountDownLatch(1);
         var configuration = mock(MongoConfigurationDomain.class);
         var tasks = mock(ValidationTaskStore.class);
-        when(configuration.validationTasks(any())).thenReturn(tasks);
+        when(configuration.pollingValidationTasks(any())).thenReturn(tasks);
         when(tasks.pipelines(null, 1)).thenReturn(List.of());
         try (var process = new ValidationMemberResources()) {
             var member = process.bind("cluster", "node", "boot", 4, () -> {});
@@ -88,7 +149,7 @@ class NativeValidationMaintenanceAdmissionTest {
                             assertThat(refused.args()).containsEntry("limit", "validation.metadataFrames");
                         });
                         verifyNoInteractions(tasks);
-                        verify(configuration, never()).validationTasks(any());
+                        verify(configuration, never()).pollingValidationTasks(any());
                         try (var read = member.admitMetadata(); var probe = member.admitMetadata()) {
                             assertThat(member.snapshot().metadataFrames()).isEqualTo(4);
                         }

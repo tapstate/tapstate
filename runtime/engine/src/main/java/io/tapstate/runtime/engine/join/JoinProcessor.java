@@ -1,15 +1,21 @@
 package io.tapstate.runtime.engine.join;
 
+import com.hazelcast.internal.metrics.DynamicMetricsProvider;
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
 import com.hazelcast.jet.core.Processor;
 import io.tapstate.runtime.engine.StageTimer;
 import com.hazelcast.jet.core.AbstractProcessor;
 import com.hazelcast.jet.core.Inbox;
 import com.hazelcast.jet.core.Watermark;
+import com.hazelcast.jet.datamodel.Tuple2;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.lifecycle.Stage;
 import io.tapstate.core.lifecycle.Staged;
 import io.tapstate.runtime.engine.SettledPositions;
+import io.tapstate.runtime.engine.NodeFlowObservation;
 import io.tapstate.runtime.engine.LevelBounds;
 
 import java.util.ArrayList;
@@ -44,7 +50,7 @@ import java.util.Objects;
  * remove. The re-offer rule is unchanged and simply applies to the delivery: it is absorbed once, and
  * the items stay where they are until everything they meant has gone out.
  */
-public final class JoinProcessor extends AbstractProcessor implements Staged {
+public final class JoinProcessor extends AbstractProcessor implements Staged, DynamicMetricsProvider {
 
     @Override
     public Stage stage() {
@@ -84,6 +90,10 @@ public final class JoinProcessor extends AbstractProcessor implements Staged {
 
     /** How many arrivals before the next settlement marker have already been taken into the state. */
     private int taken;
+    private final java.util.concurrent.atomic.AtomicReference<NodeFlowObservation> observation =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private int observedBatchRows;
+    private long observedBatchNanos;
     private final Map<String, ChainPosition> takenPositions = new LinkedHashMap<>();
 
     /**
@@ -100,6 +110,13 @@ public final class JoinProcessor extends AbstractProcessor implements Staged {
     @Override
     protected void init(Processor.Context context) {
         this.timer = StageTimer.of(stage(), context);
+        observation.set(NodeFlowObservation.forJoin(context));
+    }
+
+    @Override
+    public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
+        NodeFlowObservation measured = observation.get();
+        if (measured != null) measured.collect(descriptor, context);
     }
 
     @Override
@@ -121,7 +138,7 @@ public final class JoinProcessor extends AbstractProcessor implements Staged {
         while (!inbox.isEmpty()) {
             if (inbox.peek() instanceof SettledPositions) {
                 // Finish earlier recomputes before promising that a later position has settled.
-                if (!driver.drainUpdates(this::tryEmit) || !tryEmit(inbox.peek())) {
+                if (!drainUpdates() || !tryEmit(inbox.peek())) {
                     return;
                 }
                 inbox.poll();
@@ -129,19 +146,23 @@ public final class JoinProcessor extends AbstractProcessor implements Staged {
             }
             if (taken == 0) {
                 List<SourceChange> changes = new ArrayList<>(inbox.size());
+                int businessRows = 0;
                 // Keep batching contiguous rows, but never absorb rows beyond a settlement marker.
                 for (Object item : inbox) {
                     if (item instanceof SettledPositions) {
                         break;
                     }
-                    Envelope event = (Envelope) item;
-                    changes.add(new SourceChange(source, event));
-                    SettledPositions.fold(takenPositions, event.positions());
+                    SourceChange change = item instanceof Tuple2<?, ?> owned
+                            ? new SourceChange(source, (Envelope) owned.f1(), (String) owned.f0())
+                            : new SourceChange(source, (Envelope) item);
+                    changes.add(change);
+                    if (observation.get() != null && change.event().op() != Op.DDL) businessRows++;
+                    SettledPositions.fold(takenPositions, change.event().positions());
                 }
-                driver.absorb(changes);
+                absorb(changes, businessRows);
                 taken = changes.size();
             }
-            if (!driver.drainUpdates(this::tryEmit)) {
+            if (!drainUpdates()) {
                 return;
             }
             // Dimensions with no referrers and unmatched inner facts still have landed in join state.
@@ -157,6 +178,56 @@ public final class JoinProcessor extends AbstractProcessor implements Staged {
         }
     }
 
+    @Override
+    public void close() {
+        if (observation.get() != null) observation.get().stop();
+    }
+
+    private void absorb(List<SourceChange> changes, int businessRows) {
+        if (businessRows == 0) {
+            driver.absorb(changes);
+            return;
+        }
+        long started = System.nanoTime();
+        observedBatchRows = businessRows;
+        boolean succeeded = false;
+        try {
+            driver.absorb(changes);
+            succeeded = true;
+        } finally {
+            if (succeeded) observedBatchNanos = System.nanoTime() - started;
+            else finishWork(started, false);
+        }
+    }
+
+    private boolean drainUpdates() {
+        if (observation.get() == null) return driver.drainUpdates(this::tryEmit);
+        if (observedBatchRows == 0) return driver.drainUpdates(this::emitObserved);
+        long started = System.nanoTime();
+        boolean returned = false;
+        try {
+            boolean complete = driver.drainUpdates(this::emitObserved);
+            if (complete) finishWork(started, true);
+            else observedBatchNanos += System.nanoTime() - started;
+            returned = true;
+            return complete;
+        } finally {
+            if (!returned) finishWork(started, false);
+        }
+    }
+
+    private void finishWork(long started, boolean succeeded) {
+        observation.get().recordWork(observedBatchNanos + System.nanoTime() - started, succeeded, observedBatchRows);
+        observedBatchRows = 0;
+        observedBatchNanos = 0;
+    }
+
+    private boolean emitObserved(JoinUpdate update) {
+        boolean accepted = tryEmit(update);
+        observation.get().offered(update.event(), accepted);
+        return accepted;
+    }
+
     /**
      * Run when there is nothing arriving. What is left of a recompute is pushed here, which is the only
      * moment a fan-out larger than one call's worth of room ever finishes on a stream that has caught
@@ -164,7 +235,7 @@ public final class JoinProcessor extends AbstractProcessor implements Staged {
      */
     @Override
     public boolean tryProcess() {
-        return driver.drainUpdates(this::tryEmit);
+        return drainUpdates();
     }
 
     /**
@@ -173,13 +244,13 @@ public final class JoinProcessor extends AbstractProcessor implements Staged {
      */
     @Override
     public boolean complete() {
-        return driver.drainUpdates(this::tryEmit);
+        return drainUpdates();
     }
 
     /** A table's bound is combined only across the inputs that carry that table. */
     @Override
     public boolean tryProcessWatermark(int ordinal, Watermark watermark) {
-        return bounds == null || (driver.drainUpdates(this::tryEmit)
+        return bounds == null || (drainUpdates()
                 && bounds.advance(ordinal, watermark, this::tryEmit));
     }
 

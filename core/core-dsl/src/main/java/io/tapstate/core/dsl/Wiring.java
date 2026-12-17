@@ -8,7 +8,12 @@ import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TableRef;
+import io.tapstate.core.model.TransformBody;
+import io.tapstate.core.model.TransformResource;
 import io.tapstate.core.model.ViewBlock;
+import io.tapstate.core.sql.JoinTree;
+import io.tapstate.core.sql.SqlFrontEnd;
+import io.tapstate.core.sql.SqlFrontEndException;
 import io.tapstate.core.validation.ValidationError;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -41,30 +46,43 @@ final class Wiring {
     private final Set<String> openSources = new LinkedHashSet<>();
     private final Set<String> indexedSources = new HashSet<>();
     private final InspectionBudget inspection;
+    private final boolean writeKeyOnly;
 
-    Wiring(PipelineResource pipeline, Map<String, Resource> byId) { this(pipeline, byId, null); }
+    Wiring(PipelineResource pipeline, Map<String, Resource> byId) { this(pipeline, byId, null, false); }
 
-    private Wiring(PipelineResource pipeline, Map<String, Resource> byId, InspectionBudget inspection) {
+    private Wiring(PipelineResource pipeline, Map<String, Resource> byId, InspectionBudget inspection, boolean writeKeyOnly) {
         this.inspection = inspection;
+        this.writeKeyOnly = writeKeyOnly;
         this.pipeline = pipeline;
         this.byId = byId;
-        if (inspection != null) {
-            int steps = pipeline.transforms() == null ? 0 : pipeline.transforms().size();
-            if (pipeline.sources().size() + (long)steps + (pipeline.view() == null ? 0 : 1) > inspection.limits.nodes()) throw inspection.limit("nodes");
-        }
-        if (inspection != null) {
-            for (var source : pipeline.sources()) inspection.charge(128L + 2L * source.id().length());
-        }
-        this.allSources = new LinkedHashSet<>(pipeline.sourceIds());
-        if (pipeline.transforms() != null) {
-            for (Step step : pipeline.transforms()) {
-                if (inspection != null) inspection.nodeDeclaration(step.id(), nodeFrom.containsKey(step.id()) || allSources.contains(step.id()));
-                nodeFrom.put(step.id(), step.from());
-                stepsById.put(step.id(), step);
-            }
-        }
+        chargeInspection(pipeline, inspection);
+        this.allSources = new LinkedHashSet<>(pipeline.sourceBindings());
+        indexTransforms(pipeline);
         indexView(pipeline.view());
-        if (inspection == null) for (String sourceId : allSources) indexSource(sourceId);
+        if (inspection == null) {
+            for (String sourceId : allSources) indexSource(sourceId);
+        }
+    }
+
+    private static void chargeInspection(PipelineResource pipeline, InspectionBudget inspection) {
+        if (inspection == null) return;
+        int steps = pipeline.transforms() == null ? 0 : pipeline.transforms().size();
+        int viewCount = pipeline.view() == null ? 0 : 1;
+        if (pipeline.sources().size() + (long) steps + viewCount > inspection.limits.nodes()) {
+            throw inspection.limit("nodes");
+        }
+        for (var source : pipeline.sources()) inspection.charge(128L + 2L * source.id().length());
+    }
+
+    private void indexTransforms(PipelineResource pipeline) {
+        if (pipeline.transforms() == null) return;
+        for (Step step : pipeline.transforms()) {
+            if (inspection != null) {
+                inspection.nodeDeclaration(step.id(), nodeFrom.containsKey(step.id()) || allSources.contains(step.id()));
+            }
+            nodeFrom.put(step.id(), step.from());
+            stepsById.put(step.id(), step);
+        }
     }
 
     private void indexView(ViewBlock view) {
@@ -84,12 +102,13 @@ final class Wiring {
 
     private void indexSource(String sourceId) {
         if (!indexedSources.add(sourceId)) return;
+        String artifactId = pipeline.sourceReference(sourceId).id();
         if (inspection != null) {
-            inspection.sourceDeclarations.add(sourceId); inspection.charge(128L + 2L * sourceId.length());
-            if (!(byId.get(sourceId) instanceof SourceResource source) || !sourceId.equals(source.id())) throw missing("source", sourceId);
+            inspection.sourceDeclarations.add(artifactId); inspection.charge(128L + 2L * sourceId.length());
+            if (!(byId.get(artifactId) instanceof SourceResource source) || !artifactId.equals(source.id())) throw missing("source", sourceId);
         }
         Set<String> tables = new LinkedHashSet<>();
-        if (!(byId.get(sourceId) instanceof SourceResource source) || source.tables() == null) {
+        if (!(byId.get(artifactId) instanceof SourceResource source) || source.tables() == null) {
             openSources.add(sourceId);      // no table selector: the whole source is in play
             tablesBySelector.put(sourceId, tables);
             return;
@@ -119,6 +138,90 @@ final class Wiring {
         return attributed(reached);
     }
 
+    /**
+     * Source tables whose discovered primary keys supply the write key for rows arriving at
+     * {@code from}. Follows only inputs that determine target upsert identity: an {@code aggregate}
+     * or a {@code nest} with an explicit {@code root.key} keys its own output, a {@code nest}
+     * without {@code root.key} follows only its root branch, and a {@code join} follows only its
+     * driving (fact) table.
+     */
+    static Set<Upstream> writeKeySources(PipelineResource pipeline, Map<String, Resource> byId, FromClause from) {
+        Wiring wiring = new Wiring(pipeline, byId, null, true);
+        Set<Upstream> reached = new LinkedHashSet<>();
+        wiring.collect(from, reached, new HashSet<>(), null, List.of());
+        return reached.stream()
+                .map(wiring::physicalUpstream)
+                .collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+    }
+
+    /**
+     * Upstream references of a step that carry its write key, or empty when the step supplies its
+     * own output key (such as an aggregate or a nest declaring {@code root.key}).
+     */
+    static List<FromRef> writeKeyInputs(FromClause from, TransformBody body) {
+        return switch (body) {
+            case TransformBody.Aggregate ignored -> List.of();
+            case TransformBody.Nest nest -> {
+                if (nest.root().key() != null && !nest.root().key().isEmpty()) {
+                    yield List.of();
+                }
+                FromRef root = from instanceof FromClause.Aliases aliases
+                        ? aliases.aliases().get(nest.root().from()) : null;
+                yield root == null ? List.of() : List.of(root);
+            }
+            case TransformBody.Join join -> {
+                FromRef fact = joinFactRef(from, join.sql());
+                yield fact == null ? refsOf(from) : List.of(fact);
+            }
+            case null, default -> refsOf(from);
+        };
+    }
+
+    /**
+     * Resolves a join's driving (fact) input using the exact alias contract enforced at join
+     * compilation: every SQL source must name a declared alias in the step's {@code from:} map.
+     * Returns {@code null} when the SQL cannot be parsed or references an undeclared alias, so
+     * callers fall back conservatively to all declared inputs instead of admitting joins that
+     * startup compilation rejects.
+     */
+    private static FromRef joinFactRef(FromClause from, String sql) {
+        if (!(from instanceof FromClause.Aliases aliases)) {
+            return null;
+        }
+        JoinTree tree;
+        try {
+            tree = SqlFrontEnd.fromTree(sql);
+        } catch (SqlFrontEndException ignored) {
+            return null;
+        }
+        Map<String, FromRef> declared = aliases.aliases();
+        List<JoinTree.Source> sources = tree.sources();
+        for (JoinTree.Source source : sources) {
+            if (!declared.containsKey(source.declared())) {
+                return null;
+            }
+        }
+        return declared.get(sources.getFirst().declared());
+    }
+
+    private static List<FromRef> refsOf(FromClause from) {
+        return switch (from) {
+            case null -> List.of();
+            case FromClause.Flow flow -> flow.refs();
+            case FromClause.Aliases aliases -> List.copyOf(aliases.aliases().values());
+        };
+    }
+
+    private FromClause writeKeyClause(Step step) {
+        TransformBody body = switch (step) {
+            case Step.Inline inline -> inline.body();
+            case Step.Use use -> byId.get(use.use()) instanceof TransformResource definition
+                    ? definition.body() : null;
+        };
+        List<FromRef> inputs = writeKeyInputs(step.from(), body);
+        return inputs.isEmpty() ? null : new FromClause.Flow(inputs);
+    }
+
     /** One source-table path, with its transforms in the order rows encounter them. */
     record Route(Upstream upstream, List<Step> steps) {
     }
@@ -132,7 +235,7 @@ final class Wiring {
         collect(from, new LinkedHashSet<>(), new HashSet<>(), routes, new ArrayList<>());
         if (routes.isEmpty() && inspection == null) {
             for (Upstream upstream : whole(allSources)) {
-                routes.add(new Route(upstream, List.of()));
+                routes.add(new Route(physicalUpstream(upstream), List.of()));
             }
         }
         return List.copyOf(routes);
@@ -172,7 +275,7 @@ final class Wiring {
         Objects.requireNonNull(pipeline, "pipeline"); Objects.requireNonNull(byId, "byId");
         Objects.requireNonNull(selected, "selected");
         var budget = new InspectionBudget(Objects.requireNonNull(limits, "limits"));
-        new Wiring(pipeline, byId, budget).routesReaching(selected);
+        new Wiring(pipeline, byId, budget, false).routesReaching(selected);
         return new Inspection(budget.routes, budget.nodes, budget.sourceDeclarations, budget.pending, budget.bytes);
     }
 
@@ -208,7 +311,8 @@ final class Wiring {
      * unattributable name gets.
      */
     private Set<Upstream> attributed(Set<Upstream> reached) {
-        return reached.isEmpty() ? whole(allSources) : reached;
+        return (reached.isEmpty() ? whole(allSources) : reached).stream()
+                .map(this::physicalUpstream).collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
     }
 
     private void collect(FromClause from, Set<Upstream> reached, Set<String> visiting,
@@ -319,7 +423,8 @@ final class Wiring {
         if (trackStep) {
             steps.add(step);
         }
-        collect(nodeFrom.get(token), reached, visiting, routes, steps);
+        FromClause upstream = writeKeyOnly && step != null ? writeKeyClause(step) : nodeFrom.get(token);
+        collect(upstream, reached, visiting, routes, steps);
         if (routes != null) {
             if (trackStep) {
                 steps.removeLast();
@@ -336,10 +441,15 @@ final class Wiring {
         if (routes != null) {
             List<Step> ordered = List.copyOf(steps.reversed());
             for (Upstream up : upstream) {
-                if (inspection != null) inspection.route(up, selector, ordered);
-                routes.add(new Route(up, ordered));
+                Upstream physical = physicalUpstream(up);
+                if (inspection != null) inspection.route(physical, selector, ordered);
+                routes.add(new Route(physical, ordered));
             }
         }
+    }
+
+    private Upstream physicalUpstream(Upstream input) {
+        return new Upstream(pipeline.sourceReference(input.source()).id(), input.table());
     }
 
     /** Every table of each named source — the answer where the wiring names no single one. */

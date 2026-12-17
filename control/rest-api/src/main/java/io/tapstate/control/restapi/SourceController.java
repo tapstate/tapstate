@@ -1,5 +1,6 @@
 package io.tapstate.control.restapi;
 
+import io.tapstate.control.core.SchemaDiscoveryService;
 import io.tapstate.control.core.SchemaReport;
 import io.tapstate.control.core.SourceSchemaQueryService;
 import io.tapstate.control.core.SourceInput;
@@ -7,6 +8,8 @@ import io.tapstate.control.core.SourceError;
 import io.tapstate.control.core.SourceProjectionService;
 import io.tapstate.control.core.SourceView;
 import io.tapstate.core.common.TapstateException;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -32,20 +35,31 @@ class SourceController {
 
     private final SourceProjectionService sources;
     private final SourceSchemaQueryService schemas;
+    private final ObjectProvider<SchemaDiscoveryService> discovery;
 
     SourceController(SourceProjectionService sources, SourceSchemaQueryService schemas) {
+        this(sources, schemas, null);
+    }
+
+    @Autowired
+    SourceController(
+            SourceProjectionService sources,
+            SourceSchemaQueryService schemas,
+            ObjectProvider<SchemaDiscoveryService> discovery) {
         this.sources = Objects.requireNonNull(sources, "sources");
         this.schemas = Objects.requireNonNull(schemas, "schemas");
+        this.discovery = discovery;
     }
 
     @Verb("source.create")
     @PostMapping("/sources")
     ResponseEntity<SourceView> create(@RequestBody SourceInput input) {
         SourceView created = sources.create(AuthenticatedCaller.subject(), input);
-        return ResponseEntity.created(UriComponentsBuilder.fromPath("/api/sources/{id}")
-                        .buildAndExpand(created.id()).encode().toUri())
-                .eTag(created.contentHash())
-                .body(created);
+        return ConditionalHttpHeaders.created(
+                UriComponentsBuilder.fromPath("/api/sources/{id}")
+                        .buildAndExpand(created.id()).encode().toUri(),
+                created.contentHash(),
+                created);
     }
 
     @Verb("source.list")
@@ -60,13 +74,22 @@ class SourceController {
     @GetMapping("/sources/{id}")
     ResponseEntity<SourceView> get(@PathVariable("id") String id) {
         SourceView view = sources.get(id);
-        return ResponseEntity.ok().eTag(view.contentHash()).body(view);
+        return ConditionalHttpHeaders.ok(view.contentHash(), view);
     }
 
     @Verb("source.schema")
     @GetMapping("/sources/{id}/schema")
     ResponseEntity<SchemaReport> schema(@PathVariable("id") String id) {
         return ResponseEntity.of(schemas.find(id));
+    }
+
+    @Verb("source.discover-schema")
+    @PostMapping("/sources/{id}:discover-schema")
+    SchemaReport discoverSchema(@PathVariable("id") String id) {
+        if (discovery == null) {
+            throw new IllegalStateException("SchemaDiscoveryService is unavailable");
+        }
+        return discovery.getObject().discoverSource(id, AuthenticatedCaller.subject());
     }
 
     @Verb("source.update")
@@ -77,7 +100,7 @@ class SourceController {
             @RequestBody SourceInput input) {
         SourceView replaced = sources.replace(
                 AuthenticatedCaller.subject(), id, expectedHash(id, ifMatch), input);
-        return ResponseEntity.ok().eTag(replaced.contentHash()).body(replaced);
+        return ConditionalHttpHeaders.ok(replaced.contentHash(), replaced);
     }
 
     @Verb("source.delete")

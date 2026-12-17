@@ -1,5 +1,7 @@
 package io.tapstate.cli;
 
+import io.tapstate.core.common.ConnectorCatalogErrorDefinitions;
+import io.tapstate.core.common.DiagnosticProjection;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.control.client.ControlResponse;
 import io.tapstate.control.client.HttpControlClient;
@@ -25,9 +27,12 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -65,6 +70,8 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
     private final Duration probeTimeout;
     private final Duration heavyTimeout;
     private final RequestBudget connectionBudget;
+    private final Duration streamPingInterval;
+    private final Duration streamPongTimeout;
     private HttpClient httpClient;
     private final HttpControlClient sharedClient;
 
@@ -82,6 +89,19 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
     }
 
     private HttpControlPlaneClient(Duration probeTimeout, Duration heavyTimeout, RequestBudget connectionBudget) {
+        this(probeTimeout, heavyTimeout, connectionBudget, Duration.ofSeconds(5), Duration.ofSeconds(15));
+    }
+
+    HttpControlPlaneClient(Duration probeTimeout, Duration heavyTimeout, Duration pingInterval, Duration pongTimeout) {
+        this(probeTimeout, heavyTimeout, RequestBudget.HEAVY, pingInterval, pongTimeout);
+    }
+
+    private HttpControlPlaneClient(Duration probeTimeout, Duration heavyTimeout, RequestBudget connectionBudget,
+            Duration pingInterval, Duration pongTimeout) {
+        if (pingInterval.isNegative() || pingInterval.isZero() || pongTimeout.isNegative() || pongTimeout.isZero())
+            throw new IllegalArgumentException("stream liveness budgets must be positive");
+        this.streamPingInterval = pingInterval;
+        this.streamPongTimeout = pongTimeout;
         this.probeTimeout = probeTimeout;
         this.heavyTimeout = heavyTimeout;
         this.connectionBudget = connectionBudget;
@@ -493,7 +513,7 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
     @Override
     public ApplyOutcome apply(URI baseUrl, String credential, List<LocalDraft> drafts) {
         try {
-            HttpRequest request = authed(baseUrl, "/api/artifacts:apply", credential)
+            HttpRequest request = authed(baseUrl, "/api/artifacts:apply", credential, heavyTimeout)
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(applyBody(drafts), StandardCharsets.UTF_8))
                     .build();
@@ -659,8 +679,8 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
                         ? new ConnectionTestOutcome.Unreachable()
                         : new ConnectionTestOutcome.Tested(report);
             }
-            Rejection r = rejection(response.body(), "The server refused the connection test.");
-            return new ConnectionTestOutcome.Rejected(r.code(), r.message());
+            Rejection r = rejection(response.body(), "The server refused the connection test.", true);
+            return new ConnectionTestOutcome.Rejected(r.code(), r.message(), r.params(), r.diagnostic());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return new ConnectionTestOutcome.Unreachable();
@@ -691,8 +711,8 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
             if (status == 404) {
                 return new ConnectionTestResultOutcome.Absent();
             }
-            Rejection r = rejection(response.body(), "The server refused the read.");
-            return new ConnectionTestResultOutcome.Rejected(r.code(), r.message());
+            Rejection r = rejection(response.body(), "The server refused the read.", true);
+            return new ConnectionTestResultOutcome.Rejected(r.code(), r.message(), r.params(), r.diagnostic());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return new ConnectionTestResultOutcome.Unreachable();
@@ -791,6 +811,58 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
     }
 
     @Override
+    public java.util.Optional<ConnectorRegisterOutcome> downloadConnector(URI baseUrl, String credential, String id) {
+        if (!id.matches("[A-Za-z0-9][A-Za-z0-9_.-]*")) return java.util.Optional.empty();
+        try {
+            var request = authed(baseUrl, "/api/connector-center/" + id + ":download", credential)
+                    .POST(HttpRequest.BodyPublishers.noBody()).build();
+            var response = send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (response.statusCode() != 200 && response.statusCode() != 202) {
+                var rejected = rejection(response.body(), "The server refused the connector download.");
+                if (response.statusCode() == 404
+                        && !ConnectorCatalogErrorDefinitions.NOT_FOUND.code().equals(rejected.code())
+                        && !"connector.not-found".equals(rejected.code()))
+                    return java.util.Optional.empty();
+                return java.util.Optional.of(new ConnectorRegisterOutcome.Rejected(rejected.code(), rejected.message()));
+            }
+            if (!(JsonReader.parse(response.body()) instanceof Map<?, ?> accepted)
+                    || !(accepted.get("operationId") instanceof String operation)
+                    || !operation.matches("[a-f0-9-]{36}")) {
+                return java.util.Optional.of(new ConnectorRegisterOutcome.Unreachable());
+            }
+            return java.util.Optional.of(awaitConnectorDownload(baseUrl, credential, operation));
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return java.util.Optional.of(new ConnectorRegisterOutcome.Unreachable());
+        } catch (HttpTimeoutException timeout) {
+            return java.util.Optional.of(new ConnectorRegisterOutcome.TimedOut());
+        } catch (IOException | IllegalArgumentException unavailable) {
+            return java.util.Optional.of(new ConnectorRegisterOutcome.Unreachable());
+        }
+    }
+
+    private ConnectorRegisterOutcome awaitConnectorDownload(URI baseUrl, String credential, String operation)
+            throws IOException, InterruptedException {
+        String path = "/api/connector-center/operations/" + operation;
+        long limit = System.nanoTime() + java.time.Duration.ofMinutes(5).toNanos();
+        while (System.nanoTime() < limit) {
+            var response = send(authed(baseUrl, path, credential).GET().build(),
+                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (response.statusCode() != 200 || !(JsonReader.parse(response.body()) instanceof Map<?, ?> value))
+                return new ConnectorRegisterOutcome.Unreachable();
+            if ("INSTALLED".equals(value.get("state")) && value.get("connectorId") instanceof String connector
+                    && value.get("sha256") instanceof String hash) {
+                return new ConnectorRegisterOutcome.Registered(new RegisteredConnector(connector, hash,
+                        stringOrNull(value.get("pdkApiVersion")), Boolean.TRUE.equals(value.get("newlyRegistered"))));
+            }
+            if ("FAILED".equals(value.get("state")) && value.get("errorCode") instanceof String error)
+                return new ConnectorRegisterOutcome.Rejected(error, "The connector download or installation failed.");
+            Thread.sleep(500);
+        }
+        return new ConnectorRegisterOutcome.TimedOut();
+    }
+
+    @Override
     public ConnectorListOutcome connectorList(URI baseUrl, String credential) {
         try {
             HttpRequest request = authed(baseUrl, "/api/connectors", credential).GET().build();
@@ -834,9 +906,11 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
         List<RemotePipeline> pipelines = new ArrayList<>();
         String clusterId = null;
         Long revision = null;
+        RemoteClusterDetails details = null;
         if (JsonReader.parse(body) instanceof Map<?, ?> map) {
             clusterId = stringOrNull(map.get("clusterId"));
             revision = map.get("topologyRevision") instanceof Number n ? n.longValue() : null;
+            details = clusterDetails(map);
             if (map.get("members") instanceof List<?> list) {
                 for (Object o : list) {
                     if (o instanceof Map<?, ?> m) {
@@ -846,13 +920,61 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
                                 stringOrNull(m.get("bootId")),
                                 stringOrNull(m.get("hzAddress")),
                                 stringOrNull(m.get("controlUrl")),
-                                stringOrNull(m.get("state"))));
+                                stringOrNull(m.get("state")), stringOrNull(m.get("heartbeatDeadline")),
+                                m.get("sessionLeased") instanceof Boolean leased ? leased : null, stringOrNull(m.get("source"))));
                     }
                 }
             }
             pipelines.addAll(pipelines(map));
         }
-        return new ClusterMembersOutcome.Listed(clusterId, revision, members, pipelines);
+        return new ClusterMembersOutcome.Listed(clusterId, revision, members, pipelines, details);
+    }
+
+    private static RemoteClusterDetails clusterDetails(Map<?, ?> body) {
+        var observation = body.get("observation") instanceof Map<?, ?> o ? new RemoteClusterDetails.Observation(
+                stringOrNull(o.get("revision")), stringOrNull(o.get("measuredAt")),
+                o.get("quorumPresent") instanceof Boolean quorum ? quorum : null,
+                o.get("qualified") instanceof Boolean eligible ? eligible : null, stringOrNull(o.get("source"))) : null;
+        var recovery = body.get("recovery") instanceof Map<?, ?> r ? new RemoteClusterDetails.Recovery(
+                stringOrNull(r.get("status")), stringOrNull(r.get("cause"))) : null;
+        var rejection = body.get("lastProfileRejection") instanceof Map<?, ?> r ? new RemoteClusterDetails.ProfileRejection(
+                stringOrNull(r.get("nodeId")), stringOrNull(r.get("bootId")), stringOrNull(r.get("candidateProfileHash")),
+                stringOrNull(r.get("observedAt")), stringOrNull(r.get("state")), stringOrNull(r.get("code"))) : null;
+        return new RemoteClusterDetails(longOrNull(body.get("profileGeneration")), stringOrNull(body.get("profileHash")),
+                clusterCapacity(body.get("capacity")), observation, recovery, rejection);
+    }
+
+    private static RemoteClusterDetails.Capacity clusterCapacity(Object value) {
+        if (!(value instanceof Map<?, ?> capacity)) return null;
+        var inputs = new java.util.TreeMap<String, String>();
+        if (capacity.get("inputs") instanceof Map<?, ?> map) map.forEach((key, input) -> {
+            if (key instanceof String name && input instanceof String text) inputs.put(name, text);
+        });
+        var used = new java.util.TreeMap<String, Map<String, Long>>();
+        if (capacity.get("used") instanceof Map<?, ?> map) map.forEach((key, counters) -> {
+            if (key instanceof String name) used.put(name, longsByName(counters));
+        });
+        var refusal = capacity.get("lastRefusal") instanceof Map<?, ?> r ? new RemoteClusterDetails.Refusal(
+                stringOrNull(r.get("pipeline")), stringOrNull(r.get("member")), stringOrNull(r.get("dimension"))) : null;
+        return new RemoteClusterDetails.Capacity(longOrNull(capacity.get("profileGeneration")),
+                stringOrNull(capacity.get("profileHash")), inputs, longsByName(capacity.get("limits")), used, refusal);
+    }
+
+    private static RemoteClusterDetails.QueueItem queueItem(Object value) {
+        if (!(value instanceof Map<?, ?> item)) return null;
+        RemoteClusterDetails.Reason reason = null;
+        if (item.get("reason") instanceof Map<?, ?> r) {
+            Map<String, Object> params = new java.util.TreeMap<>();
+            if (r.get("params") instanceof Map<?, ?> arguments) arguments.forEach((key, argument) -> {
+                if (key instanceof String name) params.put(name, argument);
+            });
+            reason = new RemoteClusterDetails.Reason(stringOrNull(r.get("kind")), stringOrNull(r.get("code")), params);
+        }
+        return new RemoteClusterDetails.QueueItem(stringOrNull(item.get("cause")), stringOrNull(item.get("status")),
+                stringOrNull(item.get("phase")), longOrNull(item.get("sequence")), longOrNull(item.get("queuePosition")),
+                longOrNull(item.get("attempt")), longOrNull(item.get("intentRevision")), longOrNull(item.get("profileGeneration")),
+                longOrNull(item.get("oldExecutionGeneration")), longOrNull(item.get("newExecutionGeneration")),
+                stringOrNull(item.get("retryEligibleAt")), reason, stringOrNull(item.get("source")));
     }
 
     /** The pipeline half of a topology body; a field the server did not send stays null. */
@@ -900,7 +1022,8 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
                     stringOrNull(m.get("measuredAt")),
                     measuredFrom,
                     awaiting,
-                    vertices));
+                    vertices, strings(m.get("participating")), stringOrNull(m.get("participationSource")),
+                    longOrNull(m.get("executionGeneration")), queueItem(m.get("recovery"))));
         }
         return pipelines;
     }
@@ -912,7 +1035,8 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
                 stringOrNull(claim.get("ownerBootId")),
                 claim.get("claimGeneration") instanceof Number n ? n.longValue() : null,
                 claim.get("executionGeneration") instanceof Number n ? n.longValue() : null,
-                claim.get("leased") instanceof Boolean b ? b : null);
+                claim.get("leased") instanceof Boolean b ? b : null,
+                longOrNull(claim.get("topologyRevision")), stringOrNull(claim.get("leaseUntil")));
     }
 
     /** A map of names to whole numbers as the server sent it, keeping only the entries that are both. */
@@ -942,7 +1066,10 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
                             longsByName(p.get("frontierGaps")),
                             longsByName(p.get("frontierStalledMillis")),
                             longsByName(p.get("queuedByStream")),
-                            longsByName(p.get("inFlightByTable"))));
+                            longsByName(p.get("inFlightByTable")),
+                            p.get("context") instanceof Map<?, ?> c ? new RemoteProcessor.Context(
+                                    stringOrNull(c.get("source")), stringOrNull(c.get("measuredAt")),
+                                    strings(c.get("measuredFrom")), stringOrNull(c.get("localIndexSource"))) : null));
                 }
             }
         }
@@ -1082,7 +1209,8 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
                             && c.get("status") instanceof String status) {
                         checks.add(new ConnectionReport.Check(name, status,
                                 stringOrNull(c.get("message")), stringOrNull(c.get("reason")),
-                                stringOrNull(c.get("solution")), stringOrNull(c.get("connectorErrorCode"))));
+                                stringOrNull(c.get("solution")), stringOrNull(c.get("connectorErrorCode")),
+                                DiagnosticProjection.read(c.get("diagnostic"))));
                     }
                 }
             }
@@ -1198,7 +1326,8 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
             Rejection r = rejection(response.body(), "The server refused to read the start checks.");
             // A server released before start checks has no such resource at all: its 404 carries no code of
             // ours, which is what tells it apart from a pipeline this server does not have.
-            if (response.statusCode() == 404 && !r.code().startsWith("lifecycle.")) {
+            if (response.statusCode() == 404 && !r.code().startsWith("lifecycle.")
+                    && !io.tapstate.core.common.LifecycleErrorDefinitions.UNKNOWN_PIPELINE.code().equals(r.code())) {
                 return new StartChecksOutcome.NotSupported();
             }
             return new StartChecksOutcome.Rejected(r.code(), r.params(), r.message());
@@ -1392,21 +1521,40 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
         }
         List<HistoryOutcome.Point> out = new ArrayList<>();
         for (Object item : list) {
-            if (!(item instanceof Map<?, ?> point)
-                    || !(point.get("intervalStart") instanceof String start)
-                    || !(point.get("intervalEnd") instanceof String end)) {
+            HistoryOutcome.Point point = historyPoint(item);
+            if (point == null) {
                 return null;
             }
-            HistoryOutcome.Rate records = rate(point, "recordsOut");
-            HistoryOutcome.Rate bytes = rate(point, "bytesOut");
-            List<HistoryOutcome.Lag> lag = historyLag(point.get("lag"));
-            if (lag == null || point.containsKey("recordsOut") && records == null
-                    || point.containsKey("bytesOut") && bytes == null) {
-                return null;
-            }
-            out.add(new HistoryOutcome.Point(start, end, records, bytes, lag));
+            out.add(point);
         }
         return List.copyOf(out);
+    }
+
+    private static HistoryOutcome.Point historyPoint(Object raw) {
+        if (!(raw instanceof Map<?, ?> point)
+                || !(point.get("intervalStart") instanceof String start)
+                || !(point.get("intervalEnd") instanceof String end)) {
+            return null;
+        }
+        HistoryOutcome.Rate records = rate(point, "recordsOut");
+        HistoryOutcome.Rate bytes = rate(point, "bytesOut");
+        List<HistoryOutcome.Lag> lag = historyLag(point.get("lag"));
+        HistoryOutcome.CdcDelivery cdc = historyCdcDelivery(point.get("cdcDelivery"));
+        if (lag == null || point.containsKey("recordsOut") && records == null
+                || point.containsKey("bytesOut") && bytes == null
+                || point.containsKey("cdcDelivery") && cdc == null) {
+            return null;
+        }
+        return new HistoryOutcome.Point(start, end, records, bytes, lag, cdc);
+    }
+
+    private static HistoryOutcome.CdcDelivery historyCdcDelivery(Object raw) {
+        if (raw instanceof Map<?, ?> delivery
+                && delivery.get("sampleCount") instanceof Long count && count > 0
+                && delivery.get("averageMillis") instanceof Number average && average.doubleValue() >= 0) {
+            return new HistoryOutcome.CdcDelivery(count, average);
+        }
+        return null;
     }
 
     private static HistoryOutcome.Rate rate(Map<?, ?> point, String name) {
@@ -1511,9 +1659,69 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
         if (map.get("plan") != null && plan == null || awaitingRebalance == null) {
             return null;
         }
+        List<ExplainOutcome.Rollup> rollups = explanationRollups(map.get("rollups"));
+        if (rollups == null) {
+            return null;
+        }
+        List<ExplainOutcome.Aggregate> aggregates = explanationAggregates(map.get("aggregates"));
+        if (aggregates == null) {
+            return null;
+        }
         return new ExplainOutcome.Found(pipelineId, state, kind, message, (String) rawObservedAt,
                 rawAge == null ? null : ((Number) rawAge).longValue(), freshness,
-                evidence, cannotSay, next, pending, plan, awaitingRebalance);
+                evidence, cannotSay, next, pending, plan, awaitingRebalance, rollups, aggregates);
+    }
+
+    /** The aggregate steps an explanation lists; absent is none, and anything malformed is no answer. */
+    private static List<ExplainOutcome.Aggregate> explanationAggregates(Object raw) {
+        if (raw == null) {
+            return List.of();
+        }
+        if (!(raw instanceof List<?> list)) {
+            return null;
+        }
+        List<ExplainOutcome.Aggregate> aggregates = new ArrayList<>();
+        for (Object item : list) {
+            if (!(item instanceof Map<?, ?> a) || !(a.get("step") instanceof String step)
+                    || !(a.get("entriesPerRow") instanceof Number perRow)) {
+                return null;
+            }
+            List<String> kept = a.get("keptInputFields") == null ? List.of() : strings(a.get("keptInputFields"));
+            if (kept == null) {
+                return null;
+            }
+            aggregates.add(new ExplainOutcome.Aggregate(step, perRow.intValue(), kept,
+                    a.get("inputRows") instanceof Number rows ? rows.longValue() : null,
+                    a.get("estimatedEntries") instanceof Number estimated ? estimated.longValue() : null,
+                    a.get("storedEntries") instanceof Number stored ? stored.longValue() : null));
+        }
+        return aggregates;
+    }
+
+    /** The rollup fields an explanation lists; absent is none, and anything malformed is no answer. */
+    private static List<ExplainOutcome.Rollup> explanationRollups(Object raw) {
+        if (raw == null) {
+            return List.of();
+        }
+        if (!(raw instanceof List<?> list)) {
+            return null;
+        }
+        List<ExplainOutcome.Rollup> rollups = new ArrayList<>();
+        for (Object item : list) {
+            if (!(item instanceof Map<?, ?> r)) {
+                return null;
+            }
+            List<String> references = r.get("references") == null ? List.of() : strings(r.get("references"));
+            if (!(r.get("step") instanceof String step) || !(r.get("level") instanceof String level)
+                    || !(r.get("embed") instanceof String embed) || !(r.get("field") instanceof String field)
+                    || !(r.get("function") instanceof String function) || references == null) {
+                return null;
+            }
+            rollups.add(new ExplainOutcome.Rollup(step, level, embed, field, function,
+                    r.get("argument") instanceof String argument ? argument : null,
+                    r.get("filter") instanceof String filter ? filter : null, references));
+        }
+        return rollups;
     }
 
     private static ExplainOutcome.Plan explanationPlan(Object raw) {
@@ -1726,7 +1934,7 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
     public SnapshotOutcome snapshot(URI baseUrl, String credential, String pipelineId) {
         try {
             HttpRequest request =
-                    authed(baseUrl, "/api/pipelines/" + pipelineId + "/snapshot", credential).GET().build();
+                    authed(baseUrl, "/api/pipelines/" + pipelineId + "/snapshot?view=current", credential).GET().build();
             HttpResponse<String> response =
                     send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (response.statusCode() == 200) {
@@ -1749,44 +1957,38 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
      * when that field is absent. A malformed failure block is a contract error, not a healthy pipeline.
      */
     private static StatusOutcome statusFound(String body) {
-        Object parsed = JsonReader.parse(body);
-        if (parsed instanceof Map<?, ?> pending && pending.get("pipelineId") instanceof String
-                && pending.get("state") == null && pending.get("observedState") == null
-                && (pending.containsKey("displayState") || pending.containsKey("desiredState"))) {
-            return new StatusOutcome.NoObservation();
+        if (!(JsonReader.parse(body) instanceof Map<?, ?> m) || !(m.get("pipelineId") instanceof String id)) {
+            return null;
         }
-        if (parsed instanceof Map<?, ?> m
-                && m.get("pipelineId") instanceof String id
-                && m.get("state") instanceof String state) {
-            boolean aggregate = m.containsKey("observedState")
-                    || m.containsKey("desiredState") || m.containsKey("displayState");
-            if (aggregate) {
-                Object observed = m.get("observedState");
-                if (observed == null) {
-                    return new StatusOutcome.NoObservation();
-                }
-                if (!(observed instanceof String observedState)) {
-                    return null;
-                }
-                state = observedState;
-            }
-            // How old the reading is, as the server measured it. Absent on a server that does not report
-            // it and on an observation stored before the time was recorded; both read back null, which
-            // means "nobody can say" and is never replaced by a subtraction against this machine's clock.
-            Long ageMillis = m.get("observedAgeMillis") instanceof Number age ? age.longValue() : null;
-            Object rawFailure = m.get("failure");
-            if (rawFailure == null) {
-                return new StatusOutcome.Found(id, state, null, null, ageMillis);
-            }
+        String stopState = stringOrNull(m.get("stopState"));
+        String failureCode = null;
+        String failureMessage = null;
+        var params = new LinkedHashMap<String, Object>();
+        Map<String, Object> diagnostic = Map.of();
+        Object rawFailure = m.get("failure");
+        if (rawFailure != null) {
             if (!(rawFailure instanceof Map<?, ?> failure) || !(failure.get("code") instanceof String code)) {
                 return null;
             }
-            // The message is the server's rendering of that code; when it is absent the code still names
-            // the diagnosis, so it stands in rather than the whole read degrading to unreachable.
-            String message = failure.get("message") instanceof String rendered ? rendered : code;
-            return new StatusOutcome.Found(id, state, code, message, ageMillis);
+            failureCode = code;
+            failureMessage = failure.get("message") instanceof String rendered ? rendered : code;
+            if (failure.get("params") instanceof Map<?, ?> supplied) {
+                supplied.forEach((key, value) -> { if (key instanceof String name) params.put(name, value); });
+            }
+            diagnostic = io.tapstate.core.common.RuntimeDiagnosticProjection.read(failure.get("diagnostic"));
         }
-        return null;
+        boolean aggregate = m.containsKey("observedState") || m.containsKey("desiredState") || m.containsKey("displayState");
+        Object state = m.get("state");
+        if (aggregate && (state instanceof String || state == null && (m.containsKey("displayState") || m.containsKey("desiredState")))) {
+            Object observed = m.get("observedState");
+            if (observed == null) {
+                return new StatusOutcome.NoObservation(new StatusOutcome.StopDetails(stopState, failureCode, failureMessage, params));
+            }
+            if (state instanceof String) state = observed;
+        }
+        if (!(state instanceof String observedState)) return null;
+        Long ageMillis = m.get("observedAgeMillis") instanceof Number age ? age.longValue() : null;
+        return new StatusOutcome.Found(id, observedState, failureCode, failureMessage, ageMillis, params, diagnostic, stopState);
     }
 
     /**
@@ -1904,7 +2106,7 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
                     tables.put(table, new RemoteTableSnapshot(rowsDone.longValue(), rowsTotal, donePct, landed));
                 }
             }
-            return new SnapshotOutcome.Found(id, tables);
+            return new SnapshotOutcome.Found(id, tables, "current".equals(m.get("snapshotView")));
         }
         return null;
     }
@@ -1978,6 +2180,68 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
         return steps;
     }
 
+    @Override
+    public AggregateCheckOutcome aggregateCheck(URI baseUrl, String credential, String pipelineId, String step,
+            boolean repair, Map<String, String> group, String after) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        if (group != null) {
+            body.put("group", group);
+        }
+        if (after != null) {
+            body.put("after", after);
+        }
+        try {
+            HttpRequest request = authed(baseUrl, "/api/pipelines/" + pipelineId + "/aggregates/" + encode(step)
+                            + (repair ? ":repair" : ":check"), credential)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(JsonOut.compact(body), StandardCharsets.UTF_8))
+                    .build();
+            HttpResponse<String> response =
+                    send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (response.statusCode() == 200) {
+                AggregateCheckOutcome.Found found = aggregateReport(response.body());
+                return found == null ? new AggregateCheckOutcome.Unreachable() : found;
+            }
+            Rejection r = rejection(response.body(), repair ? "The server refused the repair." : "The server refused the check.");
+            return new AggregateCheckOutcome.Rejected(r.code(), r.message());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return new AggregateCheckOutcome.Unreachable();
+        } catch (IOException | RuntimeException e) {
+            return new AggregateCheckOutcome.Unreachable();
+        }
+    }
+
+    /**
+     * The step's answer decoded from a 200 body, or {@code null} when the body is not the object this
+     * contract promises. A group's key value that is JSON null stays a null: it is the null of that
+     * column, not a missing answer.
+     */
+    static AggregateCheckOutcome.Found aggregateReport(String body) {
+        if (!(JsonReader.parse(body) instanceof Map<?, ?> report) || !(report.get("groups") instanceof Number groups)
+                || !(report.get("findings") instanceof List<?> listed)) {
+            return null;
+        }
+        List<AggregateCheckOutcome.Finding> findings = new ArrayList<>();
+        for (Object entry : listed) {
+            if (!(entry instanceof Map<?, ?> finding) || !(finding.get("group") instanceof Map<?, ?> named)
+                    || !(finding.get("verdict") instanceof String verdict)) {
+                return null;
+            }
+            Map<String, String> group = new LinkedHashMap<>();
+            named.forEach((name, value) -> group.put(String.valueOf(name), value == null ? null : String.valueOf(value)));
+            List<String> fields = new ArrayList<>();
+            if (finding.get("fields") instanceof List<?> names) {
+                names.forEach(name -> fields.add(String.valueOf(name)));
+            }
+            findings.add(new AggregateCheckOutcome.Finding(group, verdict, fields, string(finding.get("code")),
+                    string(finding.get("field"))));
+        }
+        return new AggregateCheckOutcome.Found(groups.intValue(), findings, string(report.get("next")),
+                report.get("conflicts") instanceof Number conflicts ? conflicts.longValue() : 0,
+                report.get("withheld") instanceof Number withheld ? withheld.longValue() : 0);
+    }
+
     /** A JSON cell as a string, or null where it is absent - which is what an absent side means here. */
     private static String string(Object value) {
         return value instanceof String s ? s : null;
@@ -1985,9 +2249,15 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
 
     @Override
     public LogsOutcome logs(URI baseUrl, String credential, String pipelineId) {
+        return logs(baseUrl, credential, pipelineId, null);
+    }
+
+    @Override
+    public LogsOutcome logs(URI baseUrl, String credential, String pipelineId, RemoteLogCursor after) {
         try {
+            String suffix = after == null ? "" : "?after=" + encode(after.token());
             HttpRequest request =
-                    authed(baseUrl, "/api/pipelines/" + pipelineId + "/logs", credential).GET().build();
+                    authed(baseUrl, "/api/pipelines/" + pipelineId + "/logs" + suffix, credential).GET().build();
             HttpResponse<String> response =
                     send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (response.statusCode() == 200) {
@@ -2014,12 +2284,59 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
                         && line.get("timestampMillis") instanceof Number ts
                         && line.get("level") instanceof String level
                         && line.get("message") instanceof String message) {
-                    parsed.add(new RemoteLogLine(ts.longValue(), level, message));
+                    parsed.add(new RemoteLogLine(ts.longValue(), level, message, io.tapstate.core.common.RuntimeDiagnosticProjection.read(line.get("diagnostic"))));
                 }
             }
-            return new LogsOutcome.Found(id, parsed);
+            RemoteLogCursor cursor = null;
+            if (m.get("nextCursor") instanceof Map<?, ?> next
+                    && next.get("generation") instanceof String generation
+                    && next.get("sequence") instanceof Number sequence) {
+                cursor = new RemoteLogCursor(generation, sequence.longValue());
+            }
+            boolean truncated = m.get("truncated") instanceof Boolean value && value;
+            return new LogsOutcome.Found(id, parsed, cursor, truncated);
         }
         return null;
+    }
+
+    @Override
+    public PipelineLogLevelOutcome logLevel(URI baseUrl, String credential, String pipelineId, String level) {
+        try {
+            HttpRequest request = authed(baseUrl, "/api/pipelines/" + pipelineId + ":log-level", credential)
+                    .POST(HttpRequest.BodyPublishers.ofString(JsonOut.write(Map.of("level", level)), StandardCharsets.UTF_8))
+                    .build();
+            HttpResponse<String> response = send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (response.statusCode() == 200 && JsonReader.parse(response.body()) instanceof String changed) {
+                return new PipelineLogLevelOutcome.Changed(changed);
+            }
+            Rejection rejection = rejection(response.body(), "The server refused the log level change.");
+            return new PipelineLogLevelOutcome.Rejected(rejection.code(), rejection.message());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return new PipelineLogLevelOutcome.Unreachable();
+        } catch (IOException | RuntimeException unavailable) {
+            return new PipelineLogLevelOutcome.Unreachable();
+        }
+    }
+
+    @Override
+    public PipelineLogLevelOutcome logLevel(URI baseUrl, String credential, String pipelineId) {
+        try {
+            HttpRequest request = authed(baseUrl, "/api/pipelines/" + pipelineId + ":log-level", credential)
+                    .GET()
+                    .build();
+            HttpResponse<String> response = send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (response.statusCode() == 200 && JsonReader.parse(response.body()) instanceof String current) {
+                return new PipelineLogLevelOutcome.Current(current);
+            }
+            Rejection rejection = rejection(response.body(), "The server refused the log level read.");
+            return new PipelineLogLevelOutcome.Rejected(rejection.code(), rejection.message());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return new PipelineLogLevelOutcome.Unreachable();
+        } catch (IOException | RuntimeException unavailable) {
+            return new PipelineLogLevelOutcome.Unreachable();
+        }
     }
 
     // --- streaming reads over a websocket (status --watch / logs --follow) -----------------------
@@ -2036,7 +2353,7 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
         return stream(wsUri(baseUrl, "/api/pipelines/" + pipelineId + "/status/watch"), credential, stop, frame -> {
             StatusOutcome decoded = statusFound(frame);
             if (decoded instanceof StatusOutcome.Found found) {
-                sink.state(found.pipelineId(), found.state(), found.failureCode(), found.failureMessage());
+                sink.state(found);
             }
         });
     }
@@ -2044,10 +2361,24 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
     @Override
     public String followLogs(URI baseUrl, String credential, String pipelineId,
             LogStream sink, BooleanSupplier stop) {
-        return stream(wsUri(baseUrl, "/api/pipelines/" + pipelineId + "/logs/follow"), credential, stop, frame -> {
+        return followLogs(baseUrl, credential, pipelineId, null, sink, stop);
+    }
+
+    @Override
+    public String followLogs(URI baseUrl, String credential, String pipelineId, RemoteLogCursor after,
+            LogStream sink, BooleanSupplier stop) {
+        AtomicReference<RemoteLogCursor> cursor = new AtomicReference<>(after);
+        return stream(() -> {
+            RemoteLogCursor latest = cursor.get();
+            String suffix = latest == null ? "" : "?after=" + encode(latest.token());
+            return wsUri(baseUrl, "/api/pipelines/" + pipelineId + "/logs/follow" + suffix);
+        }, credential, stop, frame -> {
             LogsOutcome.Found found = logsFound(frame);
-            if (found != null && !found.lines().isEmpty()) {
-                sink.lines(found.pipelineId(), found.lines());
+            if (found != null && (!found.lines().isEmpty() || found.truncated())) {
+                if (found.nextCursor() != null) {
+                    cursor.set(found.nextCursor());
+                }
+                sink.page(found);
             }
         });
     }
@@ -2112,24 +2443,44 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
      * though, so that every caller gets it without having to remember to.
      */
     private String stream(URI wsUri, String credential, BooleanSupplier stop, Consumer<String> onFrame) {
+        return stream(() -> wsUri, credential, stop, onFrame);
+    }
+
+    /** Resolves the endpoint once so a cursor can be included when opening the stream. */
+    private String stream(Supplier<URI> wsUri, String credential, BooleanSupplier stop, Consumer<String> onFrame) {
         if (stop.getAsBoolean()) {
             return null;
         }
         CountDownLatch closed = new CountDownLatch(1);
         AtomicReference<String> refusal = new AtomicReference<>();
-        WebSocket ws;
+        var liveness = new StreamLiveness(streamPingInterval, streamPongTimeout, closed);
+        var listener = new StreamListener(onFrame, closed, refusal, liveness);
+        long deadline = System.nanoTime() + probeTimeout.toNanos();
+        CompletableFuture<WebSocket> upgrade;
         try {
-            ws = client().newWebSocketBuilder()
+            upgrade = client().newWebSocketBuilder()
+                    .connectTimeout(probeTimeout)
                     .header("Authorization", "Bearer " + credential)
-                    .buildAsync(wsUri, new StreamListener(onFrame, closed, refusal))
-                    .join();
+                    .buildAsync(wsUri.get(), listener);
         } catch (RuntimeException handshakeFailed) {
-            // join() wraps a refused (401/403) or unreachable handshake in a CompletionException (a
-            // RuntimeException); either way this node is not serving the stream right now.
+            // Member selection belongs to the caller; do not retry the same address here.
             sleepUnlessStopped(RECONNECT_BACKOFF, stop);
             return null;
         }
-        awaitClosedOrStop(closed, stop);
+        WebSocket ws;
+        try {
+            ws = awaitUpgrade(upgrade, deadline, stop, listener);
+        } catch (ExecutionException | TimeoutException handshakeFailed) {
+            sleepUnlessStopped(RECONNECT_BACKOFF, stop);
+            return null;
+        }
+        if (ws == null) {
+            return null;
+        }
+        // Accept the upgrade before opening receive demand. The peer can send its first frame with
+        // the upgrade response, while this thread can still abandon the attempt.
+        ws.request(1);
+        awaitClosedOrStop(closed, stop, ws, liveness);
         ws.abort();
         if (refusal.get() != null) {
             return refusal.get();
@@ -2138,6 +2489,61 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
             sleepUnlessStopped(RECONNECT_BACKOFF, stop);
         }
         return null;
+    }
+
+    private static WebSocket awaitUpgrade(CompletableFuture<WebSocket> upgrade, long deadline,
+            BooleanSupplier stop, StreamListener listener) throws ExecutionException, TimeoutException {
+        WebSocket socket = null;
+        try {
+            socket = waitForUpgrade(upgrade, deadline, stop);
+            return socket;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return null;
+        } finally {
+            if (socket == null) {
+                listener.abandon();
+                cancelUnfinishedUpgrade(upgrade, deadline);
+            }
+        }
+    }
+
+    private static WebSocket waitForUpgrade(CompletableFuture<WebSocket> upgrade, long deadline,
+            BooleanSupplier stop) throws ExecutionException, InterruptedException, TimeoutException {
+        while (!stop.getAsBoolean()) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                throw new TimeoutException();
+            }
+            WebSocket socket = pollUpgrade(upgrade, Math.min(remaining, STOP_POLL.toNanos()));
+            if (socket != null) {
+                return Thread.currentThread().isInterrupted() || stop.getAsBoolean() ? null : socket;
+            }
+        }
+        return null;
+    }
+
+    private static WebSocket pollUpgrade(CompletableFuture<WebSocket> upgrade, long nanos)
+            throws InterruptedException, ExecutionException {
+        try {
+            return upgrade.get(nanos, TimeUnit.NANOSECONDS);
+        } catch (TimeoutException stillUpgrading) {
+            return null;
+        }
+    }
+
+    private static void cancelUnfinishedUpgrade(CompletableFuture<WebSocket> upgrade, long deadline) {
+        if (upgrade.isDone()) {
+            return;
+        }
+        // The HTTP timeout can end at the headers. Bound the response body too.
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) {
+            upgrade.cancel(true);
+        } else {
+            CompletableFuture.delayedExecutor(remaining, TimeUnit.NANOSECONDS)
+                    .execute(() -> upgrade.cancel(true));
+        }
     }
 
     /** The {@code ws(s)} endpoint for {@code path} against an {@code http(s)} base, tolerating a trailing slash. */
@@ -2158,9 +2564,10 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
     }
 
     /** Waits until the connection closes or {@code stop} is signalled, whichever comes first. */
-    private static void awaitClosedOrStop(CountDownLatch closed, BooleanSupplier stop) {
+    private static void awaitClosedOrStop(CountDownLatch closed, BooleanSupplier stop, WebSocket socket, StreamLiveness liveness) {
         try {
             while (!stop.getAsBoolean()) {
+                liveness.tick(socket, System.nanoTime());
                 if (closed.await(STOP_POLL.toMillis(), TimeUnit.MILLISECONDS)) {
                     return;
                 }
@@ -2195,27 +2602,63 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
         private final CountDownLatch closed;
         private final AtomicReference<String> refusal;
         private final StringBuilder partial = new StringBuilder();
+        private final StreamLiveness liveness;
 
-        StreamListener(Consumer<String> onFrame, CountDownLatch closed, AtomicReference<String> refusal) {
+        private volatile boolean abandoned;
+        private final AtomicReference<WebSocket> opened = new AtomicReference<>();
+
+        StreamListener(Consumer<String> onFrame, CountDownLatch closed, AtomicReference<String> refusal, StreamLiveness liveness) {
             this.onFrame = onFrame;
             this.closed = closed;
             this.refusal = refusal;
+            this.liveness = liveness;
+        }
+
+        void abandon() {
+            abandoned = true;
+            WebSocket socket = opened.get();
+            if (socket != null) socket.abort();
+        }
+
+        @Override
+        public void onOpen(WebSocket socket) {
+            opened.set(socket);
+            if (abandoned) {
+                socket.abort();
+            }
+        }
+
+        @Override
+        public CompletionStage<?> onPong(WebSocket socket, java.nio.ByteBuffer payload) {
+            liveness.pong(payload, System.nanoTime());
+            socket.request(1);
+            return null;
         }
 
         @Override
         public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+            if (abandoned) {
+                webSocket.abort();
+            } else {
+                receiveText(data, last);
+                webSocket.request(1);
+            }
+            return null;
+        }
+
+        private void receiveText(CharSequence data, boolean last) {
             partial.append(data);
             if (last) {
                 String frame = partial.toString();
                 partial.setLength(0);
                 try {
-                    onFrame.accept(frame);
+                    if (!abandoned) {
+                        onFrame.accept(frame);
+                    }
                 } catch (RuntimeException malformed) {
                     // A malformed frame is dropped, never crashes the stream.
                 }
             }
-            webSocket.request(1);
-            return null;
         }
 
         @Override
@@ -2473,7 +2916,8 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
     }
 
     /** A parsed coded refusal: the server's code and message, or a fixed generic message if not coded. */
-    private record Rejection(String code, String message, Map<String, Object> params) {
+    private record Rejection(
+            String code, String message, Map<String, Object> params, Map<String, Object> diagnostic) {
     }
 
     /**
@@ -2482,6 +2926,10 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
      * (e.g. a container 500 page) is still a refusal, never a crash and never leaked raw to the user.
      */
     private static Rejection rejection(String body, String genericMessage) {
+        return rejection(body, genericMessage, false);
+    }
+
+    private static Rejection rejection(String body, String genericMessage, boolean readDiagnostic) {
         try {
             if (JsonReader.parse(body) instanceof Map<?, ?> map && map.get("code") instanceof String code) {
                 String message = map.get("message") instanceof String m ? m : code;
@@ -2491,12 +2939,14 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
                 if (map.get("params") instanceof Map<?, ?> raw) {
                     raw.forEach((key, value) -> params.put(String.valueOf(key), value));
                 }
-                return new Rejection(code, message, Collections.unmodifiableMap(params));
+                Map<String, Object> diagnostic = readDiagnostic
+                        ? DiagnosticProjection.read(map.get("diagnostic")) : Map.of();
+                return new Rejection(code, message, Collections.unmodifiableMap(params), diagnostic);
             }
         } catch (RuntimeException malformed) {
             // fall through: a non-coded / unparseable error body is still a refusal, not a crash
         }
-        return new Rejection("", genericMessage, Map.of());
+        return new Rejection("", genericMessage, Map.of(), Map.of());
     }
 
     private static RemoteCreatedToken createdToken(Object body) {

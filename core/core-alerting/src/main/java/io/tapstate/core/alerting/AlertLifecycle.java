@@ -33,7 +33,8 @@ public final class AlertLifecycle {
         }
         boolean gap = old.lastObservedAt() == null
                 || old.lastSequence() == Long.MAX_VALUE || signal.sequence() != old.lastSequence() + 1
-                || old.lastObservedAt().plus(rule.maxGap()).isBefore(signal.observedAt())
+                || (old.lastObservedAt().plus(rule.maxGap()).isBefore(signal.observedAt())
+                    && !(signal.condition() == Condition.BAD && pendingValidationFailure(old)))
                 || old.quality() != Quality.VALID;
         Status status = old.status();
         Instant pending = gap ? null : old.pendingSince();
@@ -104,10 +105,17 @@ public final class AlertLifecycle {
         if (old.lastObservedAt() != null && old.lastObservedAt().isAfter(now)) {
             return uncertain(old, Quality.CLOCK_INVALID, now);
         }
-        if (old.lastObservedAt() == null || old.lastObservedAt().plus(old.rule().maxAge()).isBefore(now)) {
+        if (old.lastObservedAt() == null || (!pendingValidationFailure(old)
+                && old.lastObservedAt().plus(old.rule().maxAge()).isBefore(now))) {
             return uncertain(old, Quality.STALE, now);
         }
         return new AlertUpdate(old, List.of(), false);
+    }
+
+    private static boolean pendingValidationFailure(AlertSnapshot snapshot) {
+        // A confirmed validation failure remains evidence while waiting for its next publication turn.
+        return snapshot.status() == Status.PENDING && snapshot.quality() == Quality.VALID
+                && BuiltinAlarmTypes.VALIDATION_FAILED.equals(snapshot.rule().key().typeId());
     }
 
     /** Current-producer input was refused or lost. Never advance its accepted sample frontier. */

@@ -148,6 +148,12 @@ final class IssuerBinding {
                 && issuer.equals(ISSUER_PREFIX + clusterId);
     }
 
+    static void verifyProjection(String issuer, String reportedCluster, URI endpoint) {
+        if (reportedCluster != null && !issuedBy(issuer, reportedCluster)) {
+            throw mismatch(issuer, ISSUER_PREFIX + reportedCluster, endpoint);
+        }
+    }
+
     private static TapstateException failure(CliError code, Map<String, Object> args) {
         return new TapstateException(code, args, null);
     }

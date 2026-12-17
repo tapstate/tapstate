@@ -1,8 +1,13 @@
 package io.tapstate.app;
 
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.ClusterMembership;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.List;
 import java.lang.reflect.Proxy;
@@ -10,6 +15,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import com.hazelcast.cluster.Member;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ClusterMembershipGateTest {
 
@@ -134,6 +141,45 @@ class ClusterMembershipGateTest {
         assertThat(gate.apply(members)).isFalse();
         assertThat(gate.businessEligible()).isFalse();
         assertThat(gate.canCommit(Set.of("a", "b"))).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"matching", "empty", "duplicate-node", "lite", "different-profile", "stale-generation", "missing-boot"})
+    void everyExecutionMemberMustProveItsExactProfileAndInstance(String scenario) {
+        var gate = productionGate();
+        gate.bindProfile("agreed-profile", 3);
+        var local = profileAttributes("a", "boot-a");
+        var peer = profileAttributes("b", "boot-b");
+        switch (scenario) {
+            case "duplicate-node" -> peer.put(ClusterMembershipGate.NODE_ID_ATTRIBUTE, "a");
+            case "different-profile" -> peer.put(ClusterMembershipGate.PROFILE_HASH_ATTRIBUTE, "other-profile");
+            case "stale-generation" -> peer.put(ClusterMembershipGate.PROFILE_GENERATION_ATTRIBUTE, "2");
+            case "missing-boot" -> peer.remove(ClusterMembershipGate.BOOT_ID_ATTRIBUTE);
+            default -> { }
+        }
+        List<Member> sample = scenario.equals("empty") ? List.of()
+                : List.of(profiledMember(local, false), profiledMember(peer, scenario.equals("lite")));
+
+        if (scenario.equals("matching")) {
+            assertThatCode(() -> gate.requireCompatibleProfile(sample)).doesNotThrowAnyException();
+        } else {
+            assertThatThrownBy(() -> gate.requireCompatibleProfile(sample)).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(BootError.CLUSTER_PROFILE_INVALID));
+        }
+    }
+
+    private static Map<String, String> profileAttributes(String nodeId, String bootId) {
+        return new HashMap<>(Map.of(ClusterMembershipGate.NODE_ID_ATTRIBUTE, nodeId, ClusterMembershipGate.BOOT_ID_ATTRIBUTE, bootId,
+                ClusterMembershipGate.PROFILE_HASH_ATTRIBUTE, "agreed-profile", ClusterMembershipGate.PROFILE_GENERATION_ATTRIBUTE, "3"));
+    }
+
+    private static Member profiledMember(Map<String, String> attributes, boolean lite) {
+        return (Member) Proxy.newProxyInstance(Member.class.getClassLoader(), new Class<?>[]{Member.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getAttribute" -> attributes.get(args[0]);
+                    case "isLiteMember" -> lite;
+                    default -> throw new AssertionError("unexpected member metadata call: " + method.getName());
+                });
     }
 
     private static Member member(String nodeId) {

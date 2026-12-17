@@ -1,0 +1,42 @@
+# Both destinations see the key after Map. Child IDs remain local to the items array.
+name: two-targets-follow-a-renamed-nest-key
+setup:
+  databases:
+    src: { kind: mysql }
+    tgt: { kind: mongo }
+  connectors: [mysql, mongodb]
+  apply: [src_mysql.tap.yml, tgt_mongo.tap.yml, pipeline.tap.yml]
+  discover: [src_mysql]
+pipeline: pipeline.tap.yml
+seed:
+  src_mysql.orders:
+    values:
+      - { id: 100, tenant: ada }
+      - { id: 200, tenant: grace }
+  src_mysql.order_items:
+    values:
+      - { id: 5, order_id: 100, sku: tea }
+      - { id: 6, order_id: 100, sku: coffee }
+steps:
+  - start
+  - await: { doc: { tgt_mongo.live_orders: { where: { order_no: 100 }, expect: { tenant: ada }, size: { items: 2 }, absent: [id] } } }
+  - await: { doc: { tgt_mongo.audit_orders: { where: { order_no: 100 }, expect: { tenant: ada }, size: { items: 2 }, absent: [id] } } }
+  - cdc: { src_mysql.order_items: { delete: { where: { id: 5 } } } }
+  - await: { doc: { tgt_mongo.live_orders: { where: { order_no: 100 }, expect: { "items[0].id": 6, "items[0].sku": coffee }, size: { items: 1 } } } }
+  - await: { doc: { tgt_mongo.audit_orders: { where: { order_no: 100 }, expect: { "items[0].id": 6, "items[0].sku": coffee }, size: { items: 1 } } } }
+  - cdc: { src_mysql.order_items: { update: { where: { id: 6 }, set: { order_id: 200 } } } }
+  - await: { doc: { tgt_mongo.live_orders: { where: { order_no: 200 }, expect: { tenant: grace, "items[0].id": 6, "items[0].order_id": 200 }, size: { items: 1 } } } }
+  - await: { doc: { tgt_mongo.audit_orders: { where: { order_no: 200 }, expect: { tenant: grace, "items[0].id": 6, "items[0].order_id": 200 }, size: { items: 1 } } } }
+  - await: { doc: { tgt_mongo.live_orders: { where: { order_no: 100 }, size: { items: 0 } } } }
+  - await: { doc: { tgt_mongo.audit_orders: { where: { order_no: 100 }, size: { items: 0 } } } }
+  - cdc: { src_mysql.orders: { update: { where: { id: 100 }, set: { id: 101 } } } }
+  - cdc: { src_mysql.orders: { update: { where: { id: 101 }, set: { id: 102 } } } }
+  - await: { doc: { tgt_mongo.live_orders: { where: { order_no: 102 }, expect: { tenant: ada }, absent: [id] } } }
+  - await: { doc: { tgt_mongo.audit_orders: { where: { order_no: 102 }, expect: { tenant: ada }, absent: [id] } } }
+  - assert: { count: { tgt_mongo.live_orders: 2 } }
+  - assert: { count: { tgt_mongo.audit_orders: 2 } }
+  - cdc: { src_mysql.orders: { delete: { where: { id: 102 } } } }
+  - await: { count: { tgt_mongo.live_orders: 1 } }
+  - await: { count: { tgt_mongo.audit_orders: 1 } }
+  - assert: { doc: { tgt_mongo.live_orders: { where: { order_no: 200 }, expect: { tenant: grace, "items[0].id": 6, "items[0].order_id": 200 }, size: { items: 1 } } } }
+  - assert: { doc: { tgt_mongo.audit_orders: { where: { order_no: 200 }, expect: { tenant: grace, "items[0].id": 6, "items[0].order_id": 200 }, size: { items: 1 } } } }

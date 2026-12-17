@@ -1,15 +1,22 @@
 package io.tapstate.app;
 
 import com.mongodb.client.MongoClients;
+import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
+import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.pdk.ConnectorArtifactRegistrar;
+import io.tapstate.adapters.pdk.LocalConnectorArtifacts;
 import io.tapstate.control.core.*;
 import io.tapstate.core.model.*;
+import io.tapstate.core.validation.ValidationError;
 import io.tapstate.spi.store.*;
 import io.tapstate.testsupport.RequiresDocker;
+import java.math.BigDecimal;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.*;
 import java.util.*;
 import org.bson.Document;
+import org.bson.types.Decimal128;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -17,6 +24,7 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.http.MediaType;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientResponseException;
 import org.testcontainers.containers.*;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.junit.jupiter.Container;
@@ -33,9 +41,231 @@ class NativeValidationRelationalApiIT {
     @Test @Timeout(180) void mysqlMappingsAndAllMethodsUseTheRealHttpAndScheduledRun()throws Exception{verify(true);}
     @Test @Timeout(180) void postgresMappingsAndAllMethodsUseTheRealHttpAndScheduledRun()throws Exception{verify(false);}
 
+    @Test
+    @Timeout(180)
+    void mysqlCustomerBalanceCanBeValidatedAfterCopyToAtlas() throws Exception {
+        String table = "bmsql_customer";
+        String ddl = "CREATE TABLE bmsql_customer (c_w_id INT NOT NULL, c_d_id INT NOT NULL, "
+                + "c_id INT NOT NULL, c_balance DECIMAL(12,2) NOT NULL, c_no BIGINT NOT NULL, "
+                + "PRIMARY KEY (c_w_id,c_d_id,c_id), UNIQUE KEY business_key (c_w_id,c_no))";
+        var seeds = Files.createDirectory(work.resolve("seeds"));
+        for (var connector : List.of("mysql", "mongodb-atlas")) {
+            Files.copy(artifact(connector), seeds.resolve(connector + "-connector.jar"));
+        }
+        try (var mysql = new GenericContainer<>("mysql:8.0").withExposedPorts(3306)
+                .withEnv("MYSQL_ROOT_PASSWORD", PASSWORD).withEnv("MYSQL_DATABASE", DB)
+                .withCommand("--innodb-buffer-pool-size=64M", "--max-connections=20")
+                .waitingFor(Wait.forLogMessage(".*mysqld: ready for connections\\..*port: 3306.*\\n", 1))
+                .withStartupTimeout(Duration.ofSeconds(75))) {
+            mysql.start();
+            var seed = mysql.execInContainer("mysql", "--protocol=TCP", "--host=127.0.0.1", "--user=root",
+                    "--password=" + PASSWORD, DB, "-e", ddl + "; INSERT INTO bmsql_customer VALUES (1,1,1,-10.00,41),(1,1,2,-10.00,42)");
+            assertThat(seed.getExitCode()).as(seed.getStderr()).isZero();
+            var inputSettings = Map.<String, Object>of("host", mysql.getHost(), "port", mysql.getMappedPort(3306),
+                    "database", DB, "username", "root", "password", PASSWORD, "timezone", "+00:00",
+                    "oldVersionTimezone", false, "addtionalString", "useSSL=false&allowPublicKeyRetrieval=true");
+            var storage = NativeAppStorage.createOnPremWithAdmin(MONGO, "customer_balance", "admin", PASSWORD);
+            try (var raw = MongoClients.create(storage.configurationUri())) {
+                try (var schema = io.tapstate.adapters.mongostore.MongoConfigurationDomain.prepareValidationSchema(
+                        new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)),
+                        storage.clusterId(), UUID.randomUUID());
+                        var cache = io.tapstate.adapters.mongostore.MongoCacheDomain.connect(
+                                new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
+                                        storage.cacheUri(), storage.cacheDatabase(), null),
+                                Duration.ofSeconds(5), "customer-balance-fixture")) {
+                    schema.prepareCache(cache);
+                    while (!schema.advance(20).ready()) {}
+                }
+                var collection = raw.getDatabase(storage.masterDatabase()).getCollection(table);
+                try (var app = new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated()).run(
+                        "--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR",
+                        "--tapstate.hz.member-port=0", "--tapstate.hz.jet.cooperative-thread-count=2",
+                        "--tapstate.store.mongo.uri=" + storage.configurationUri(),
+                        "--tapstate.connectors.seed-dir=" + seeds,
+                        "--tapstate.connectors.plugins-dir=" + work.resolve("plugins"),
+                        "--tapstate.control.auth.jwt-secret=customer-balance-http-signing-key")) {
+                    NativeAppStorage.awaitBusiness(app);
+                    var child = NativeAppStorage.business(app);
+                    var artifacts = child.getBean(ArtifactStore.class);
+                    assertThat(artifacts.create(new SourceResource("input", null, "mysql", inputSettings,
+                            SourceMode.SNAPSHOT, List.of(TableRef.literal(table)), null, null))).isEqualTo(ArtifactMutation.CREATED);
+                    assertThat(artifacts.create(new SourceResource("target", null, "mongodb-atlas",
+                            Map.of("uri", storage.masterUri(), "database", storage.masterDatabase(), "isUri", true),
+                            null, null, null, null))).isEqualTo(ArtifactMutation.CREATED);
+                    assertThat(artifacts.create(new PipelineResource("balance_flow", null, List.of(SourceRef.spec("input", false)),
+                            null, null, new ServeBlock.Inline("serve", FromClause.list(FromRef.literal("input." + table)),
+                            List.of(new SyncElement("out", "target", WriteMode.UPSERT, null, null)), null, null),
+                            null, null))).isEqualTo(ArtifactMutation.CREATED);
+                    var tokens = child.getBean(TokenService.class);
+                    String write = tokens.create(Scope.WRITE), read = tokens.create(Scope.READ);
+                    var http = RestClient.create("http://127.0.0.1:" + ((WebServerApplicationContext) app).getWebServer().getPort());
+                    http.post().uri("/api/connections:discover-schema").header("Authorization", "Bearer " + write)
+                            .contentType(MediaType.APPLICATION_JSON).body(Map.of(
+                                    "id", "input", "connectorId", "mysql", "settings", inputSettings))
+                            .retrieve().toBodilessEntity();
+                    http.post().uri("/api/pipelines/balance_flow:start").header("Authorization", "Bearer " + write)
+                            .retrieve().toBodilessEntity();
+                    try {
+                        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
+                                assertThat(collection.countDocuments(new Document("c_balance", new Document("$exists", true)))).isEqualTo(2));
+                    } catch (org.awaitility.core.ConditionTimeoutException timedOut) {
+                        throw new AssertionError("Copy did not write the customer row. Pipeline status: "
+                                + get(http, read, "/api/pipelines/balance_flow/status"), timedOut);
+                    }
+
+                    var selection = Map.of("pipelineId", "balance_flow", "taskId", "balance", "expectedRevision", "0",
+                            "mappings", List.of(Map.of("mappingId", "customer", "outputId", "out", "sourceId", "input", "table", table)));
+                    var input = new LinkedHashMap<String, Object>(selection);
+                    input.put("method", "UNIQUE_KEY");
+                    input.put("confirmations", Map.of());
+                    var models = post(http, write, "evaluate", input);
+                    input.put("method", "FULL_COLUMN");
+                    var fields = List.of("c_w_id", "c_d_id", "c_id").stream()
+                            .map(field -> Map.of("source", field, "target", field)).toList();
+                    input.put("confirmations", Map.of("customer", Map.of("id", UUID.randomUUID().toString(), "fields", fields)));
+                    String taskPath = "/api/pipelines/balance_flow/validation-tasks/balance";
+                    Map<String, Object> evaluated;
+                    try {
+                        evaluated = post(http, write, "evaluate", input);
+                    } catch (RestClientResponseException refused) {
+                        int taskStatus = http.get().uri(taskPath).header("Authorization", "Bearer " + read)
+                                .exchange((request, response) -> response.getStatusCode().value());
+                        var connectors = child.getBean(io.tapstate.adapters.pdk.ConnectorProvisioner.class);
+                        throw new AssertionError("Expected FULL_COLUMN evaluation of the copied customer balance. Runtime: "
+                                + get(http, read, "/version") + "; MySQL SHA-256 " + connectors.resolve("mysql").contentHash()
+                                + "; Atlas SHA-256 " + connectors.resolve("mongodb-atlas").contentHash() + "; DDL: " + ddl
+                                + "; BSON: " + collection.find().first().toJson() + "; live models: " + models
+                                + "; evaluate HTTP " + refused.getStatusCode().value() + ": " + refused.getResponseBodyAsString()
+                                + "; save was not reached; task reload HTTP " + taskStatus, refused);
+                    }
+                    assertThat(evaluated.get("fingerprint")).isInstanceOf(String.class);
+                    var saved = post(http, write, "save", Map.of("input", input, "fingerprint", evaluated.get("fingerprint"),
+                            "commandId", UUID.randomUUID().toString(), "historyLimit", 10, "scheduleEnabled", false));
+                    assertThat(saved).containsEntry("outcome", "APPLIED");
+                    var task = get(http, read, taskPath);
+                    assertThat(task).containsEntry("revision", "1").containsEntry("taskGeneration", saved.get("taskGeneration"));
+                    assertThat(collection.find().first()).containsKey("_id");
+                    var cleanRun = Map.of("context", task.get("context"), "pipeline", "balance_flow",
+                            "task", "balance", "taskGeneration", task.get("taskGeneration"), "revision", task.get("revision"),
+                            "sequence", "1", "command", UUID.randomUUID().toString());
+                    assertThat(run(http, write, read, cleanRun))
+                            .containsEntry("result", "COMPLETE_NO_ISSUES_OBSERVED").containsEntry("rootCount", "0");
+                    assertThat(collection.updateOne(new Document("c_id", 1), new Document("$set",
+                            new Document("c_balance", new Decimal128(new BigDecimal("-11.00"))))).getModifiedCount()).isEqualTo(1);
+                    var driftRun = new LinkedHashMap<>(cleanRun);
+                    driftRun.put("sequence", "2");
+                    driftRun.put("command", UUID.randomUUID().toString());
+                    var report = run(http, write, read, driftRun);
+                    assertThat(report).containsEntry("result", "COMPLETE_WITH_OBSERVATIONS").containsEntry("rootCount", "1");
+                    var reference = (Map<?, ?>) report.get("reference");
+                    String rootsPath = taskPath + "/reports/" + reference.get("run") + "/roots";
+                    String query = "?generation=" + reference.get("generation") + "&sequence=" + reference.get("sequence");
+                    var roots = get(http, read, rootsPath + query);
+                    assertThat((List<Map>) roots.get("items")).singleElement().satisfies(root -> {
+                        var detail = get(http, read, rootsPath + "/" + root.get("id") + query);
+                        var observation = (Map<?, ?>) detail.get("observation");
+                        assertThat((List<Map>) reportField(observation, "samples").get("value")).singleElement().satisfies(sample -> {
+                            var finding = reportField(sample, "finding");
+                            assertThat(reportField(finding, "kind").get("value")).isEqualTo("TARGET_VALUE");
+                            var path = reportField(reportField(finding, "location"), "fieldPath");
+                            assertThat((List<Map>) path.get("value")).extracting(part -> part.get("value"))
+                                    .containsExactly("c_balance");
+                            assertBalanceSample(reportField(sample, "source"), new BigDecimal("-10.00"));
+                            assertBalanceSample(reportField(sample, "target"), new BigDecimal("-11.00"));
+                        });
+                    });
+                    assertThat(collection.updateOne(new Document("c_id", 1), new Document("$set",
+                            new Document("c_balance", new Decimal128(new BigDecimal("-10.00"))))).getModifiedCount()).isOne();
+                    verifyStoppedKeyCorrespondence(http, write, read, collection, input);
+                } finally {
+                    for (String database : List.of(storage.configurationDatabase(), storage.cacheDatabase(), storage.masterDatabase())) {
+                        raw.getDatabase(database).drop();
+                    }
+                }
+            }
+        }
+    }
+
+    // Reuse the copied table and real validation readers. The old and proposed keys share c_w_id.
+    private static void verifyStoppedKeyCorrespondence(RestClient http, String write, String read,
+            com.mongodb.client.MongoCollection<Document> collection, Map<String, Object> selection) {
+        http.post().uri("/api/pipelines/balance_flow:stop").header("Authorization", "Bearer " + write)
+                .contentType(MediaType.APPLICATION_JSON).body(Map.of("purgeState", false)).retrieve().toBodilessEntity();
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(35)).untilAsserted(() -> {
+            var status = get(http, read, "/api/pipelines/balance_flow/status");
+            assertThat(status.getOrDefault("observedState", status.get("state"))).isEqualTo("STOPPED");
+        });
+        assertThat(collection.listIndexes().into(new ArrayList<>())).anySatisfy(index -> {
+            assertThat(index.get("key")).isEqualTo(new Document("c_w_id", 1).append("c_no", 1));
+            assertThat(index.get("unique")).isEqualTo(true);
+        });
+        var first = collection.find(new Document("c_id", 1)).first().get("_id");
+        var second = collection.find(new Document("c_id", 2)).first().get("_id");
+        assignNumbers(collection, 42, 41);
+        assertThat(collection.find(new Document("c_no", 41)).first().get("_id")).isEqualTo(second);
+        assertThat(collection.find(new Document("c_no", 42)).first().get("_id")).isEqualTo(first);
+
+        var input = new LinkedHashMap<>(selection);
+        input.put("taskId", "correspondence");
+        input.put("method", "UNIQUE_KEY");
+        var fields = List.of("c_w_id", "c_d_id", "c_id", "c_no").stream()
+                .map(field -> Map.of("source", field, "target", field)).toList();
+        input.put("confirmations", Map.of("customer", Map.of("id", UUID.randomUUID().toString(), "fields", fields)));
+        var evaluated = post(http, write, "evaluate", input);
+        var saved = post(http, write, "save", Map.of("input", input, "fingerprint", evaluated.get("fingerprint"),
+                "commandId", UUID.randomUUID().toString(), "historyLimit", 10, "scheduleEnabled", false));
+        assertThat(saved).containsEntry("outcome", "APPLIED");
+        var operation = new LinkedHashMap<String, Object>(Map.of("context", evaluated.get("context"),
+                "pipeline", "balance_flow", "task", "correspondence", "taskGeneration", saved.get("taskGeneration"),
+                "revision", "1", "sequence", "1", "command", UUID.randomUUID().toString()));
+        // Both sets of keys are unchanged. Two expected pairs are missing and two unexpected pairs exist.
+        var swapped = run(http, write, read, operation);
+        assertThat((List<?>) swapped.get("tableFailures")).isEmpty();
+        assertThat(swapped).containsEntry("result", "COMPLETE_WITH_OBSERVATIONS").containsEntry("rootCount", "4");
+
+        assignNumbers(collection, 41, 42);
+        collection.updateMany(new Document(), new Document("$set", new Document("target_only", "retained")));
+        operation.put("sequence", "2");
+        operation.put("command", UUID.randomUUID().toString());
+        assertThat(run(http, write, read, operation))
+                .containsEntry("result", "COMPLETE_NO_ISSUES_OBSERVED").containsEntry("rootCount", "0");
+        assertThat(collection.countDocuments(new Document("target_only", "retained"))).isEqualTo(2);
+        assertThat(collection.find(new Document("c_no", 41)).first().get("_id")).isEqualTo(first);
+        assertThat(collection.find(new Document("c_no", 42)).first().get("_id")).isEqualTo(second);
+    }
+
+    private static void assignNumbers(com.mongodb.client.MongoCollection<Document> collection, long first, long second) {
+        // Use a spare value to keep the unique index active throughout the swap.
+        for (var change : List.of(List.of(1L, 43L), List.of(2L, second), List.of(1L, first))) {
+            assertThat(collection.updateOne(new Document("c_id", change.getFirst()),
+                    new Document("$set", new Document("c_no", change.getLast()))).getModifiedCount()).isOne();
+        }
+    }
+
+    private static Map<?, ?> reportField(Map<?, ?> object, String name) {
+        var fields = (List<Map<?, ?>>) object.get("value");
+        return fields.stream().filter(field -> name.equals(field.get("name")))
+                .map(field -> (Map<?, ?>) field.get("value"))
+                .findFirst().orElseThrow(() -> new AssertionError("Missing report field " + name));
+    }
+
+    private static void assertBalanceSample(Map<?, ?> side, BigDecimal expected) {
+        var row = reportField(side, "row");
+        var entries = (List<Map<?, ?>>) reportField(row, "entries").get("value");
+        assertThat(entries).anySatisfy(entry -> {
+            assertThat(reportField(entry, "name").get("value")).isEqualTo("c_balance");
+            var balance = reportField(reportField(entry, "value"), "value");
+            assertThat(reportField(balance, "kind").get("value")).isEqualTo("DECIMAL");
+            assertThat(reportField(balance, "scale").get("value")).isEqualTo(Integer.toString(expected.scale()));
+            assertThat(reportField(balance, "unscaled").get("value")).isEqualTo(expected.unscaledValue().toString());
+        });
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings={"UNIQUE_KEY","FULL_COLUMN"})
     @Timeout(180) void smallPostgresPairsFitTheOriginalProcessCapacityAndReadBothSides(String method)throws Exception{
+        var seeds = Files.createDirectory(work.resolve("seeds"));
+        Files.copy(artifact("postgres"), seeds.resolve("postgres-connector.jar"));
         try(var sql=new GenericContainer<>("postgres:16").withExposedPorts(5432).withEnv("POSTGRES_PASSWORD",PASSWORD)
                 .withEnv("POSTGRES_USER","validation").withEnv("POSTGRES_DB",DB).withStartupTimeout(Duration.ofSeconds(75))
                 .withCommand("postgres","-c","log_statement=all")
@@ -53,10 +283,10 @@ class NativeValidationRelationalApiIT {
             }
             try(var app=new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated()).run(
                     "--server.address=127.0.0.1","--server.port=0","--logging.level.root=ERROR","--logging.level.io.tapstate.app.NativeValidationOwnerReservations=WARN","--tapstate.hz.member-port=0","--tapstate.hz.jet.cooperative-thread-count=2",
-                    "--tapstate.store.mongo.uri="+storage.configurationUri(),"--tapstate.connectors.seed-dir="+work.resolve("no-seeds"),
+                    "--tapstate.store.mongo.uri="+storage.configurationUri(),"--tapstate.connectors.seed-dir="+seeds,
                     "--tapstate.connectors.plugins-dir="+work.resolve("plugins"),"--tapstate.control.auth.jwt-secret=postgres-pair-http-signing-key")){
                 NativeAppStorage.awaitBusiness(app);var child=NativeAppStorage.business(app);
-                var connector=child.getBean(ConnectorArtifactRegistrar.class).register(artifact("postgres"),RegistrationSource.REGISTER).registration().connectorId();
+                var connector="postgres";
                 var artifacts=child.getBean(ArtifactStore.class);
                 assertThat(artifacts.create(new SourceResource("input",null,connector,connection,SourceMode.SNAPSHOT,List.of(TableRef.literal("orders")),null,null))).isEqualTo(ArtifactMutation.CREATED);
                 assertThat(artifacts.create(new SourceResource("target",null,connector,connection,null,null,null,null))).isEqualTo(ArtifactMutation.CREATED);
@@ -68,8 +298,39 @@ class NativeValidationRelationalApiIT {
                         "mappings",List.of(Map.of("mappingId","orders","outputId","out","sourceId","input","table","orders")),
                         "confirmations",Map.of("orders",Map.of("id",UUID.randomUUID().toString(),"fields",List.of(Map.of("source","id","target","id")))));
                 var evaluated=post(http,write,"evaluate",input);
+                var mapping = (Map) ((List) evaluated.get("mappings")).getFirst();
+                for (String side : List.of("source", "target")) {
+                    var model = (Map) mapping.get(side);
+                    assertThat(model.get("modelVersion")).isInstanceOf(String.class);
+                    assertThat((List<Map>) model.get("fields")).anySatisfy(field ->
+                            assertThat(field).containsEntry("name", "id").containsEntry("keyDomain", "EXACT_NUMBER"));
+                }
+                String taskPath = "/api/pipelines/flow/validation-tasks/pair";
+                if (method.equals("UNIQUE_KEY")) {
+                    var incompatible = new LinkedHashMap<String, Object>(input);
+                    incompatible.put("confirmations", Map.of("orders", Map.of("id", UUID.randomUUID().toString(),
+                            "fields", List.of(Map.of("source", "id", "target", "payload")))));
+                    assertThatThrownBy(() -> post(http, write, "evaluate", incompatible))
+                            .isInstanceOfSatisfying(RestClientResponseException.class, refused -> {
+                                assertThat(refused.getStatusCode().value()).isEqualTo(400);
+                                assertThat(refused.getResponseBodyAsString()).contains("TS0300007", "key-domain-mismatch");
+                            });
+                    assertThatThrownBy(() -> post(http, write, "save", Map.of("input", incompatible,
+                            "fingerprint", evaluated.get("fingerprint"), "commandId", UUID.randomUUID().toString(),
+                            "historyLimit", 10, "scheduleEnabled", false)))
+                            .isInstanceOfSatisfying(RestClientResponseException.class, refused -> {
+                                assertThat(refused.getStatusCode().value()).isEqualTo(409);
+                                assertThat(refused.getResponseBodyAsString()).contains("CONFLICT");
+                            });
+                    assertThatThrownBy(() -> get(http, read, taskPath))
+                            .isInstanceOf(org.springframework.web.client.HttpClientErrorException.NotFound.class);
+                }
                 var saved=post(http,write,"save",Map.of("input",input,"fingerprint",evaluated.get("fingerprint"),"commandId",UUID.randomUUID().toString(),"historyLimit",10,"scheduleEnabled",false));
                 assertThat(saved).containsEntry("outcome","APPLIED");
+                var reloaded = get(http, read, taskPath);
+                assertThat(reloaded).containsEntry("revision", "1").containsEntry("taskGeneration", saved.get("taskGeneration"));
+                var savedKeys = (Map) ((Map) ((List) reloaded.get("mappings")).getFirst()).get("keys");
+                assertThat(savedKeys.get("fields")).isEqualTo(List.of(Map.of("source", List.of("id"), "target", List.of("id"))));
                 assertThat(child.getBean(ValidationMemberResources.Member.class).snapshot().data().capacity().bytes()).isEqualTo(256L*1024*1024);
                 if(method.equals("FULL_COLUMN"))try(var query=java.util.concurrent.Executors.newSingleThreadExecutor();var decode=java.util.concurrent.Executors.newSingleThreadExecutor()){
                     var resource=StoredArtifacts.requireSource(artifacts,"input");
@@ -160,10 +421,14 @@ class NativeValidationRelationalApiIT {
 
     private void exercise(String kind,Map<String,Object> source,boolean textOnly,boolean wide,boolean smallerCap,boolean duplicatePages,String nested,GenericContainer sql)throws Exception{
         var storage=NativeAppStorage.createOnPremWithAdmin(MONGO,"relational_http","admin",PASSWORD);
-        try(var schema=io.tapstate.adapters.mongostore.MongoConfigurationDomain.prepareValidationSchema(
-                new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(),null,Duration.ofSeconds(5)),storage.clusterId(),UUID.randomUUID());
+        var configuration = new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
+        try(var schema=MongoConfigurationDomain.prepareValidationSchema(configuration,storage.clusterId(),UUID.randomUUID());
                 var cache=io.tapstate.adapters.mongostore.MongoCacheDomain.connect(new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,storage.cacheUri(),storage.cacheDatabase(),null),Duration.ofSeconds(5),"relational-http-fixture")){
             schema.prepareCache(cache);while(!schema.advance(20).ready()){}
+        }
+        if ("json".equals(nested)) {
+            assertThat(MongoConfigurationDomain.prepareValidationAlerts(configuration, storage.clusterId(),
+                    "fixture-installation", StorageBinding.Mode.OP, UUID.randomUUID()).ready()).isTrue();
         }
         var targetName="relational_http_"+UUID.randomUUID().toString().replace("-","");
         try(var observer=MongoClients.create(storage.configurationUri())){
@@ -187,9 +452,12 @@ class NativeValidationRelationalApiIT {
                     "--server.address=127.0.0.1","--server.port=0","--logging.level.root=ERROR","--logging.level.io.tapstate.app.NativeValidationOwnerReservations=WARN","--tapstate.hz.member-port=0","--tapstate.hz.jet.cooperative-thread-count=2",
                     "--tapstate.store.mongo.uri="+storage.configurationUri(),"--tapstate.connectors.seed-dir="+work.resolve("no-seeds"),
                     "--tapstate.connectors.plugins-dir="+work.resolve("plugins"),"--tapstate.control.auth.jwt-secret=relational-validation-http-signing-key")){
-                NativeAppStorage.awaitBusiness(app);var child=NativeAppStorage.business(app);var registrar=child.getBean(ConnectorArtifactRegistrar.class);
-                var sourceConnector=registrar.register(artifact(kind),RegistrationSource.REGISTER).registration().connectorId();
-                var targetConnector=registrar.register(artifact("mongodb"),RegistrationSource.REGISTER).registration().connectorId();
+                NativeAppStorage.awaitBusiness(app);var child=NativeAppStorage.business(app);
+                var local=child.getBean(LocalConnectorArtifacts.class);
+                var sourceConnector=local.register(Files.readAllBytes(artifact(kind)),RegistrationSource.REGISTER)
+                        .registration().connectorId();
+                var targetConnector=local.register(Files.readAllBytes(artifact("mongodb")),RegistrationSource.REGISTER)
+                        .registration().connectorId();
                 var artifacts=child.getBean(ArtifactStore.class);
                 artifacts.create(new SourceResource("input",null,sourceConnector,source,SourceMode.SNAPSHOT,textOnly?List.of(TableRef.literal("orders"),TableRef.literal("items"),TableRef.literal("text_orders")):List.of(TableRef.literal("orders"),TableRef.literal("items")),null,null));
                 artifacts.create(new SourceResource("target",null,targetConnector,Map.of("uri",MONGO.getReplicaSetUrl(targetName),"database",targetName,"isUri",true),null,null,null,null));
@@ -245,20 +513,35 @@ class NativeValidationRelationalApiIT {
                     if(nested.equals("array"))assertThatThrownBy(()->post(http,write,"evaluate",selection("full_column","FULL_COLUMN")))
                             .isInstanceOfSatisfying(org.springframework.web.client.HttpClientErrorException.class,refused->{
                                 assertThat(refused.getStatusCode().value()).isEqualTo(400);
-                                assertThat(refused.getResponseBodyAsString()).contains("validation.rule-unsupported","native-nested-codec-expansion-unproven","payload");
+                                assertThat(refused.getResponseBodyAsString()).contains("TS0300007","native-nested-codec-expansion-unproven","payload");
                             });
                     else{
                         var input=selection("full_column","FULL_COLUMN");var evaluated=post(http,write,"evaluate",input);
                         var saved=post(http,write,"save",Map.of("input",input,"fingerprint",evaluated.get("fingerprint"),"commandId",UUID.randomUUID().toString(),"historyLimit",10,"scheduleEnabled",false));
                         var operation=Map.<String,Object>of("context",evaluated.get("context"),"pipeline","flow","task","full_column","taskGeneration",saved.get("taskGeneration"),"revision","1","sequence","1","command",UUID.randomUUID().toString());
                         var report=runWithFailure(http,write,read,operation);
-                        assertThat(report).containsEntry("terminal","FAILED");assertThat(report.get("result").toString()).startsWith("INCOMPLETE");
+                        assertThat(report).containsEntry("terminal", "FAILED").containsEntry("result", "INCOMPLETE")
+                                .containsEntry("closed", true);
+                        assertThat((Map<String, Object>) report.get("failure"))
+                                .containsEntry("code", ValidationError.VALUE_LIMIT_EXCEEDED.code())
+                                .containsEntry("params", Map.of("limit", "bytes"));
+                        assertThat(post(http, read, "progress", operation)).containsEntry("original", operation)
+                                .containsEntry("state", "FAILED").containsEntry("admitted", true);
                     }
                     for(String method:List.of("COUNT","UNIQUE_KEY")){
                         String task=method.toLowerCase(Locale.ROOT);var input=selection(task,method);var evaluated=post(http,write,"evaluate",input);
                         var saved=post(http,write,"save",Map.of("input",input,"fingerprint",evaluated.get("fingerprint"),"commandId",UUID.randomUUID().toString(),"historyLimit",10,"scheduleEnabled",false));
                         var operation=Map.<String,Object>of("context",evaluated.get("context"),"pipeline","flow","task",task,"taskGeneration",saved.get("taskGeneration"),"revision","1","sequence","1","command",UUID.randomUUID().toString());
-                        assertThat(run(http,write,read,operation)).containsEntry("result","COMPLETE_NO_ISSUES_OBSERVED").containsEntry("rootCount","0");
+                        var report = run(http, write, read, operation);
+                        assertThat(report).containsEntry("result", "COMPLETE_NO_ISSUES_OBSERVED").containsEntry("rootCount", "0");
+                        if ("json".equals(nested) && "COUNT".equals(method)) {
+                            assertThat((List<Map<String, Object>>) report.get("counts")).hasSize(2)
+                                    .allSatisfy(count -> assertThat(count).containsEntry("source", "2")
+                                            .containsEntry("target", "2").containsEntry("difference", "0"));
+                        }
+                    }
+                    if ("json".equals(nested)) {
+                        verifyScalarColumns(http, write, read);
                     }
                     assertThat(StoredArtifacts.requireSource(artifacts,"input").config()).isEqualTo(source);
                     return;
@@ -305,7 +588,7 @@ class NativeValidationRelationalApiIT {
                                 var failure=(Map<?,?>)value;
                                 assertThat(failure.get("mapping")).isEqualTo("orders");
                                 assertThat(failure.get("side")).isEqualTo("SOURCE");
-                                assertThat(((Map<?,?>)failure.get("failure")).get("code")).isEqualTo("validation.read-failed");
+                                assertThat(((Map<?,?>)failure.get("failure")).get("code")).isEqualTo("TS0300015");
                             });
                             assertThat(StoredArtifacts.requireSource(artifacts,"input").config()).isEqualTo(source);
                         }else assertThat(report).containsEntry("result","COMPLETE_NO_ISSUES_OBSERVED").containsEntry("rootCount","0");
@@ -366,6 +649,26 @@ class NativeValidationRelationalApiIT {
             }finally{for(var name:List.of(targetName,storage.configurationDatabase(),storage.cacheDatabase(),storage.masterDatabase()))observer.getDatabase(name).drop();}
         }
     }
+    private static void verifyScalarColumns(RestClient http, String write, String read) {
+        String task = "scalar_columns";
+        var input = new LinkedHashMap<>(selection(task, "FULL_COLUMN"));
+        var mappings = (List<Map<String, Object>>) input.get("mappings");
+        input.put("mappings", mappings.stream().filter(mapping -> "items".equals(mapping.get("mappingId"))).toList());
+        var confirmations = (Map<String, Object>) input.get("confirmations");
+        input.put("confirmations", Map.of("items", confirmations.get("items")));
+        var evaluated = post(http, write, "evaluate", input);
+        var saved = post(http, write, "save", Map.of("input", input, "fingerprint", evaluated.get("fingerprint"),
+                "commandId", UUID.randomUUID().toString(), "historyLimit", 10, "scheduleEnabled", false));
+        var operation = Map.<String, Object>of("context", evaluated.get("context"), "pipeline", "flow",
+                "task", task, "taskGeneration", saved.get("taskGeneration"), "revision", "1", "sequence", "1",
+                "command", UUID.randomUUID().toString());
+        var report = run(http, write, read, operation);
+        assertThat(report).containsEntry("method", "FULL_COLUMN").containsEntry("result", "COMPLETE_NO_ISSUES_OBSERVED")
+                .containsEntry("rootCount", "0");
+        assertThat((List<Map<String, Object>>) report.get("mappings")).singleElement()
+                .satisfies(mapping -> assertThat(mapping).containsEntry("id", "items"));
+    }
+
     private static void collectMultiplicity(Object value,List<String> counts){
         if(value instanceof Map<?,?> map){
             if("occurrences".equals(map.get("name"))&&map.get("value") instanceof Map<?,?> scalar)counts.add(String.valueOf(scalar.get("value")));

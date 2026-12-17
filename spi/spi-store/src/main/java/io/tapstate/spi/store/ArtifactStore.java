@@ -54,6 +54,11 @@ public interface ArtifactStore {
         return new ReadableInventory(listReadable(), Optional.empty());
     }
 
+    /** One background start's authored Pipeline, dependencies and managed binding in the same snapshot. */
+    default Optional<ReadableInventory> runtimeStartInventory(String pipelineId) {
+        return Optional.empty();
+    }
+
     /** A complete draft dependency slice, including the original target if it exists. */
     default Optional<ReadableInventory> draftPublicationInventory(io.tapstate.core.model.PipelineResource candidate) {
         return Optional.empty();
@@ -67,7 +72,35 @@ public interface ArtifactStore {
     default ReadableInventory readableInventory(String kind, String id) {
         var resource = get(id).filter(value -> kind.equals(value.kind()));
         return new ReadableInventory(resource.stream().toList(), Optional.empty(),
-                "source".equals(kind) && resource.isPresent() ? managedDefaultSourceId() : Optional.empty());
+                "source".equals(kind) && resource.isPresent() ? managedDefaultSourceId() : Optional.empty(),
+                resource.filter(value -> id.equals(value.id())).isPresent() ? Set.of(id) : Set.of());
+    }
+
+    /** Typed batch point read with the same display facts as {@link #readableInventory(String, String)}. */
+    default ReadableInventory readableInventory(String kind, Set<String> ids) {
+        Objects.requireNonNull(kind, "kind");
+        Objects.requireNonNull(ids, "ids");
+        if (ids.isEmpty()) return new ReadableInventory(List.of(), Optional.empty());
+        var resources = new ArrayList<Resource>();
+        var exactLookupIds = new java.util.HashSet<String>();
+        Optional<String> managed = Optional.empty();
+        for (String id : ids) {
+            var single = readableInventory(kind, id);
+            resources.addAll(single.resources());
+            exactLookupIds.addAll(single.exactLookupIds());
+            if (managed.isEmpty() && single.managedDefaultSourceId().isPresent()) {
+                managed = single.managedDefaultSourceId();
+            }
+        }
+        return new ReadableInventory(resources, Optional.empty(), managed, exactLookupIds);
+    }
+
+    /**
+     * Typed batch point read that may skip cross-kind untyped-lookup proofs when the caller only
+     * consumes typed summaries and will not reuse the result for untyped {@link #get(String)} hits.
+     */
+    default ReadableInventory readableInventory(String kind, Set<String> ids, boolean verifyUntypedLookup) {
+        return readableInventory(kind, ids);
     }
 
     /** Typed daily inventory; persistent adapters can select one physical collection directly. */
@@ -216,6 +249,13 @@ public interface ArtifactStore {
     /** Returns the stored resource for the id, or empty if none is stored. */
     Optional<Resource> get(String id);
 
+    /** Resolve only named dependencies. Keys are the requested lookup IDs, including supported aliases. */
+    default Map<String, Resource> getAll(Set<String> ids) {
+        var found = new java.util.LinkedHashMap<String, Resource>();
+        for (String id : ids) get(id).ifPresent(resource -> found.put(id, resource));
+        return Map.copyOf(found);
+    }
+
     /**
      * Captures the Source and its original lifetime/binding atomically. Empty means no Source exists;
      * missing identity capability must refuse rather than substitute a hash or a new random identity.
@@ -224,6 +264,11 @@ public interface ArtifactStore {
         Objects.requireNonNull(id, "id");
         throw new io.tapstate.core.common.TapstateException(IoError.SOURCE_IDENTITY_UNAVAILABLE,
                 Map.of("id", id), null);
+    }
+
+    /** Captures the current target Source for sink startup, retaining the ordinary read contract. */
+    default Optional<SourceBindingSnapshot> sourceBindingForSinkStartup(String id) {
+        return sourceBinding(id);
     }
 
     /** Verified deployment-owned target identity; absent only for a store without a storage binding. */

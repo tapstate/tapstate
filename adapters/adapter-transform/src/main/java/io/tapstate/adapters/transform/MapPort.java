@@ -1,10 +1,13 @@
 package io.tapstate.adapters.transform;
 
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
 import io.tapstate.spi.transform.TransformPort;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -30,17 +33,21 @@ final class MapPort implements TransformPort {
     private final Set<String> droppedNames;
     // Source fields a rename takes: consumed, so they are not passed through under their old name.
     private final Set<String> consumedSources;
+    // Output names produced by renames from a given source field, used to translate upstream removals.
+    private final Map<String, List<String>> renamedTo;
 
     MapPort(MapSpec spec) {
         this.spec = spec;
         Map<String, RowExpressionProgram> compiled = new HashMap<>();
         Set<String> dropped = new HashSet<>();
         Set<String> consumed = new HashSet<>();
+        Map<String, List<String>> renamed = new LinkedHashMap<>();
         for (MapRule rule : spec.rules()) {
             if (rule instanceof MapRule.Computed c) {
                 compiled.put(c.output(), RowExpressionProgram.value(c.expr()));
             } else if (rule instanceof MapRule.Rename r) {
                 consumed.add(r.source());
+                renamed.computeIfAbsent(r.source(), ignored -> new ArrayList<>()).add(r.output());
             } else if (rule instanceof MapRule.Drop d) {
                 dropped.add(d.output());
             }
@@ -48,6 +55,7 @@ final class MapPort implements TransformPort {
         this.computed = compiled;
         this.droppedNames = dropped;
         this.consumedSources = consumed;
+        this.renamedTo = renamed;
     }
 
     @Override
@@ -55,16 +63,78 @@ final class MapPort implements TransformPort {
         if (event.before() == null && event.after() == null) {
             return List.of(event);
         }
-        return List.of(new Envelope(event.op(), event.ts(), event.src(),
-                project(event, event.before()), project(event, event.after()), event.schema())
-                // Carried through, not added to. What travels beside a row is the set of fields an
-                // earlier step said the row no longer has, and it is the only way a target ever hears
-                // that one went - so a projection that rebuilds the row and forgets it silently
-                // withdraws the statement, leaving the target on the old value with every row that
-                // arrives still correct. Dropping a field here is a different thing and deliberately
-                // adds nothing: it means the field is not carried onward, never that a target should
-                // delete what it already holds. Rebuilding two rows is two chances to lose it.
-                .withRemoved(event.removed()));
+        String marker = spec.softDelete();
+        if (marker != null && event.op() == Op.DELETE) {
+            return List.of(softDeleted(event, marker));
+        }
+        Map<String, Object> before = marked(project(event, event.before()), marker, false);
+        Map<String, Object> after = marked(project(event, event.after()), marker, false);
+        return List.of(new Envelope(event.op(), event.ts(), event.src(), before, after, event.schema())
+                // Carried through, translated across renames, and stripped where a rule now sets the
+                // output field. Dropping a field here still adds nothing: dropping means not carried
+                // onward, never that a target should delete what it already holds.
+                .withRemoved(carriedRemovals(event, after, marker)));
+    }
+
+    /**
+     * A delete turned into an update of the row it removed. Both sides are that row through the rules,
+     * so the update changes nothing but the marker: before it the row read as live, after it as
+     * deleted. Keeping the before side is what lets a downstream step that compares the two - a nest
+     * deciding whether an element moved, a filter deciding whether a row left - see one column change
+     * and nothing else. The rules read the removed row exactly as they would have read it live.
+     *
+     * <p>The update holds only what the delete carried. A source that sends a whole earlier row gives
+     * a whole row marked deleted; one that sends only the identifying columns gives just those and the
+     * marker, which a target applying the update field by field keeps beside what it already holds.
+     */
+    private Envelope softDeleted(Envelope event, String marker) {
+        Envelope reading = new Envelope(Op.UPDATE, event.ts(), event.src(), event.before(), event.before(),
+                event.schema());
+        Map<String, Object> was = project(reading, event.before());
+        Map<String, Object> after = marked(was, marker, true);
+        return new Envelope(Op.UPDATE, event.ts(), event.src(),
+                marked(was, marker, false), after, event.schema())
+                .withRemoved(carriedRemovals(event, after, marker));
+    }
+
+    /**
+     * Translates upstream removals into projected output names: renamed sources move to their
+     * declared output names, dropped fields are omitted, and any field produced in {@code after}
+     * (including literals, computed values, or the soft-delete marker) is no longer removed.
+     */
+    private Set<String> carriedRemovals(Envelope event, Map<String, Object> projectedAfter, String marker) {
+        if (event.removed().isEmpty()) {
+            return event.removed();
+        }
+        Set<String> kept = new LinkedHashSet<>();
+        for (String field : event.removed()) {
+            List<String> outputs = renamedTo.get(field);
+            if (outputs != null) {
+                for (String output : outputs) {
+                    if (!output.equals(marker) && (projectedAfter == null || !projectedAfter.containsKey(output))) {
+                        kept.add(output);
+                    }
+                }
+            }
+            if (!consumedSources.contains(field) && !droppedNames.contains(field)
+                    && !field.equals(marker) && (projectedAfter == null || !projectedAfter.containsKey(field))) {
+                kept.add(field);
+            }
+        }
+        return kept;
+    }
+
+    /**
+     * The projected row with the marker set to {@code deleted}, in the place the projection gave it, or
+     * the row itself where there is no marker or no row.
+     */
+    private static Map<String, Object> marked(Map<String, Object> row, String marker, boolean deleted) {
+        if (row == null || marker == null) {
+            return row;
+        }
+        Map<String, Object> out = new LinkedHashMap<>(row);
+        out.put(marker, deleted);
+        return out;
     }
 
     /**
@@ -99,6 +169,11 @@ final class MapPort implements TransformPort {
                 case MapRule.Literal l -> out.put(l.output(), l.value());
                 case MapRule.Computed c -> out.put(c.output(), computed.get(c.output()).eval(reading));
             }
+        }
+        // The soft-delete marker sits right after the rules, where the derived schema puts it. It is
+        // written as live here; the delete path flips the same entry, so its position never moves.
+        if (spec.softDelete() != null) {
+            out.put(spec.softDelete(), Boolean.FALSE);
         }
         // A source field passes through unless a rule already produced its name (so a rename / literal
         // / computed output wins over the same-named source), a rename consumed it, or a drop removed

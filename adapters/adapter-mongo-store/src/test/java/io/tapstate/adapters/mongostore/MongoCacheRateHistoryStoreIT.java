@@ -12,6 +12,7 @@ import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import com.mongodb.event.CommandSucceededEvent;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.PipelineNodeMetrics;
 import io.tapstate.core.lifecycle.RateSample;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
@@ -61,6 +62,156 @@ class MongoCacheRateHistoryStoreIT {
     private static final Runnable ACTIVE = () -> {};
     private static final Instant T0 = Instant.now().truncatedTo(ChronoUnit.MILLIS);
     private static RateSample sample(long seconds, long count) { return new RateSample("orders", T0.plusSeconds(seconds), Map.of("records.out", count), Map.of("orders", 3L), T0.minusSeconds(100)); }
+
+    @Test void retriesAnAbortedNodeHistoryAppendWithoutDuplicatingTheFacts() {
+        withFixture(Duration.ofDays(15), f -> {
+            f.domain().prepareNodeMetrics(BUSINESS, ACTIVE);
+            var start = T0.truncatedTo(ChronoUnit.MINUTES);
+            var end = start.plus(PipelineNodeMetrics.WINDOW);
+            var execution = new PipelineNodeMetrics.Execution(1, 2);
+            var node = new PipelineNodeMetrics.Node("map", PipelineNodeMetrics.NodeKind.TRANSFORM);
+            var graph = new PipelineNodeMetrics.Graph(execution, "config-1", start, List.of(node), List.of());
+            var counts = new PipelineNodeMetrics.Counts(1L, 1L, 1L, null, null);
+            var minute = new PipelineNodeMetrics.Minute(execution, node.id(), "collector", start, start, end,
+                    counts, List.of());
+            var writer = f.domain().pipelineNodeMetrics(SCOPE, WorkloadClaimFence.from(f.claim()), ACTIVE);
+            var namespace = SystemCollections.CACHE_PIPELINE_EXECUTION_GRAPHS.on(f.database()).getNamespace();
+            failpoint(f.client(), new Document("failCommands", List.of("update"))
+                    .append("namespace", namespace.getFullName()).append("errorCode", 112));
+            try {
+                writer.append(graph, end, List.of(minute), Duration.ofSeconds(2));
+            } finally {
+                clearFailpoint(f.client());
+            }
+            var reader = f.domain().pipelineNodeMetrics(SCOPE, null, ACTIVE);
+            var result = reader.select(start, end, execution, List.of(node.id()), 2, Duration.ofSeconds(2));
+            assertThat(result.executions()).containsExactly(new MongoCacheNodeMetricsStore.GraphEntry(graph, end));
+            assertThat(result.minutes()).containsExactly(minute);
+        });
+    }
+
+    @Test void nodeMetricsPrepareAdditivelyAndKeepOriginalRateHistoryAndRunIdentity() {
+        withFixture(Duration.ofDays(15), f -> {
+            var original = sample(0, 1);
+            f.writer().append(original);
+            f.domain().prepareNodeMetrics(BUSINESS, ACTIVE);
+            f.domain().prepareNodeMetrics(BUSINESS, ACTIVE);
+
+            var allowance = Duration.ofSeconds(5);
+            var start = T0.minus(Duration.ofDays(10)).truncatedTo(ChronoUnit.MINUTES);
+            var end = start.plus(PipelineNodeMetrics.WINDOW);
+            var execution = new PipelineNodeMetrics.Execution(1, 2);
+            var node = new PipelineNodeMetrics.Node("map", PipelineNodeMetrics.NodeKind.TRANSFORM);
+            var graph = new PipelineNodeMetrics.Graph(execution, "config-1", start, List.of(node), List.of(), Map.of(node.id(), 2));
+            var counts = new PipelineNodeMetrics.Counts(3L, 2L, 0L, null, null);
+            var timing = new PipelineNodeMetrics.Timing(PipelineNodeMetrics.Metric.PROCESSING,
+                    PipelineNodeMetrics.Unit.EVENT, PipelineNodeMetrics.Outcome.SUCCESS, 2, 12_000L,
+                    new PipelineNodeMetrics.Distribution(1, List.of(2L, 0L)));
+            var first = new PipelineNodeMetrics.Minute(execution, node.id(), "collector-a", start, start, end, counts,
+                    List.of(timing));
+            var second = new PipelineNodeMetrics.Minute(execution, node.id(), "collector-b", start, start, end, counts,
+                    List.of(timing));
+
+            var reader = f.domain().pipelineNodeMetrics(SCOPE, null, ACTIVE);
+            var writer = f.domain().pipelineNodeMetrics(SCOPE, WorkloadClaimFence.from(f.claim()), ACTIVE);
+            assertCode(() -> reader.append(graph, end, List.of(first), allowance), IoError.CACHE_BUSINESS_FENCED);
+            writer.append(graph, end, List.of(second, first), allowance);
+            writer.append(graph, end, List.of(first), allowance);
+            var nextExecution = new PipelineNodeMetrics.Execution(1, 3);
+            var nextGraph = new PipelineNodeMetrics.Graph(nextExecution, "config-2", end, List.of(
+                    new PipelineNodeMetrics.Node("renamed", PipelineNodeMetrics.NodeKind.TRANSFORM)), List.of());
+            writer.append(nextGraph, end.plusSeconds(1), List.of(), allowance);
+
+            assertThat(reader.graphs(start, end.plusSeconds(2), 5, allowance).entries()).containsExactly(
+                    new MongoCacheNodeMetricsStore.GraphEntry(nextGraph, end.plusSeconds(1)),
+                    new MongoCacheNodeMetricsStore.GraphEntry(graph, end));
+            var page = reader.minutes(execution, node.id(), start, end, null, 1, allowance);
+            assertThat(page.entries()).containsExactly(first);
+            assertThat(page.hasMore()).isTrue();
+            var next = reader.minutes(execution, node.id(), start, end,
+                    new MongoCacheNodeMetricsStore.MinuteKey(start, first.collector()), 1, allowance);
+            assertThat(next.entries()).containsExactly(second);
+            assertThat(next.hasMore()).isFalse();
+            assertThat(reader.minutes(nextExecution, node.id(), start, end, null, 5, allowance).entries()).isEmpty();
+            var selected = reader.select(start.plusSeconds(5), end.plusSeconds(2), execution,
+                    List.of(node.id(), "unrelated"), 8, allowance);
+            assertThat(selected.selected().graph()).isEqualTo(graph);
+            assertThat(selected.selected().graph().expectedCollectors()).containsEntry(node.id(), 2);
+            assertThat(selected.executions()).extracting(MongoCacheNodeMetricsStore.GraphEntry::graph)
+                    .containsExactly(nextGraph, graph);
+            assertThat(selected.minutes()).containsExactly(first, second);
+            assertThat(selected.truncated()).isFalse();
+            var latest = reader.select(start, end.plusSeconds(2), null, List.of(), 8, allowance);
+            assertThat(latest.selected().graph()).isEqualTo(nextGraph);
+            assertThat(latest.minutes()).isEmpty();
+            var earlier = reader.select(start, end, null, List.of(), 8, allowance);
+            assertThat(earlier.selected().graph()).isEqualTo(graph);
+            assertThat(earlier.minutes()).containsExactly(first, second);
+            var nodeRows = SystemCollections.CACHE_PIPELINE_NODE_MINUTES.on(f.database());
+            var retainedRow = nodeRows.find().first();
+            var originalKey = retainedRow.get("_id", Document.class);
+            var unrelated = new ArrayList<Document>();
+            for (int number = 0; number < 500; number++) {
+                var otherScope = new Document(originalKey.get("scope", Document.class))
+                        .append("pipelineId", "unrelated-" + number);
+                unrelated.add(new Document(retainedRow).append("_id", new Document(originalKey).append("scope", otherScope)));
+            }
+            nodeRows.insertMany(unrelated);
+
+            var capturedFind = new java.util.concurrent.atomic.AtomicReference<org.bson.BsonDocument>();
+            var settings = com.mongodb.MongoClientSettings.builder()
+                    .applyConnectionString(new com.mongodb.ConnectionString(MONGO.getReplicaSetUrl()))
+                    .addCommandListener(new com.mongodb.event.CommandListener() {
+                        @Override public void commandStarted(com.mongodb.event.CommandStartedEvent event) {
+                            if ("find".equals(event.getCommandName()) && event.getCommand().getString("find").getValue()
+                                    .equals(SystemCollections.CACHE_PIPELINE_NODE_MINUTES.collectionName())) {
+                                var find = org.bson.BsonDocument.parse(event.getCommand().toJson(
+                                        org.bson.json.JsonWriterSettings.builder().outputMode(org.bson.json.JsonMode.EXTENDED).build()));
+                                capturedFind.set(new org.bson.BsonDocument("find", find.getString("find"))
+                                        .append("filter", find.getDocument("filter"))
+                                        .append("sort", find.getDocument("sort")).append("limit", find.get("limit")));
+                            }
+                        }
+                    }).build();
+            try (var client = MongoClients.create(settings)) {
+                var observedReader = new MongoCacheNodeMetricsStore(new MongoCachePipelineAccess(client,
+                        client.getDatabase(f.database().getName()), SCOPE, null, ACTIVE, f.retention()));
+                assertThat(observedReader.select(start, end, execution, List.of(node.id()), 8, allowance).minutes())
+                        .containsExactly(first, second);
+                var find = capturedFind.get();
+                assertThat(find).isNotNull();
+                var stats = f.database().runCommand(new org.bson.BsonDocument("explain", find)
+                                .append("verbosity", new org.bson.BsonString("executionStats")))
+                        .get("executionStats", Document.class);
+                assertThat(stats.getInteger("nReturned")).isEqualTo(2);
+                assertThat(stats.getInteger("totalDocsExamined")).isEqualTo(2);
+                assertThat(stats.getInteger("totalKeysExamined")).isLessThanOrEqualTo(3);
+            }
+
+            assertThat(f.domain().pipelineRateHistory(SCOPE).readPage("orders", T0, T0.plusSeconds(1), null, 2).entries())
+                    .extracting(RateHistoryStore.Entry::sample).containsExactly(original);
+        });
+    }
+
+    @Test void startupEvidenceRoundTripsAlongsideOriginalRows() {
+        withFixture(Duration.ofDays(15), f -> {
+            var original = sample(0, 1);
+            var before = new RateSample("orders", T0.plusSeconds(1), Map.of("recordCount", 0L), Map.of(), null,
+                    new RateSample.StartupEvidence(11, 22, null));
+            Instant origin = T0.plusSeconds(2);
+            var confirmed = new RateSample("orders", T0.plusSeconds(3), Map.of("records.out", 4L, "bytes.out", 120L),
+                    Map.of(), origin, new RateSample.StartupEvidence(11, 22, origin));
+            var writer = f.writer();
+            writer.append(original);
+            writer.append(before);
+            writer.append(confirmed);
+            assertThat(f.domain.pipelineRateHistory(SCOPE).readPage("orders", T0, T0.plusSeconds(4), null, 10).entries())
+                    .extracting(RateHistoryStore.Entry::sample).containsExactly(original, before, confirmed);
+            assertThat(f.rows().countDocuments(new Document("startupEvidence", new Document("$exists", false))))
+                    .isEqualTo(1);
+            assertThat(MongoRateHistoryStore.toDocument(confirmed)).doesNotContainKey("startupEvidence");
+        });
+    }
 
     @Test void sameTimeSamplesHaveStableDistinctKeysAndBoundedPagesAndBoundariesKeepTheOriginalNumbers() {
         withFixture(Duration.ofDays(15), f -> {
@@ -174,6 +325,106 @@ class MongoCacheRateHistoryStoreIT {
                 assertThat(inserts).hasValue(1); assertThat(commits.get()).isGreaterThanOrEqualTo(2);
                 assertThat(f.rows().countDocuments()).isEqualTo(1); assertThat(f.claimWrites()).isEqualTo(1);
             }
+        });
+    }
+
+    @Test void runtimeSamplingRecoversFromAClaimConflictWithinTheOriginalDeadline() {
+        withFixture(Duration.ofDays(15), f -> {
+            var metadataReads = new AtomicInteger();
+            var claimWrites = new AtomicInteger();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    var command = event.getCommandName();
+                    if ("listIndexes".equals(command)
+                            && "pipeline_rate_history".equals(event.getCommand().getString(command).getValue())) {
+                        metadataReads.incrementAndGet();
+                        // Model a slow catalog check while the sampled pipeline is under write pressure.
+                        try { Thread.sleep(Duration.ofMillis(1200)); }
+                        catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(interrupted);
+                        }
+                    }
+                    if ("update".equals(command)
+                            && "workload_claims".equals(event.getCommand().getString(command).getValue())) {
+                        claimWrites.incrementAndGet();
+                    }
+                }
+            };
+            try (var observed = client(listener)) {
+                observed.getDatabase("admin").runCommand(new Document("ping", 1));
+                failpoint(f.client, new Document("failCommands", List.of("update"))
+                        .append("namespace", f.database.getName() + ".workload_claims")
+                        .append("errorCode", 112).append("errorLabels", List.of("TransientTransactionError")));
+                try {
+                    f.writer(observed, ACTIVE).appendWithin(sample(0, 1), Duration.ofSeconds(2));
+                } catch (TapstateException failure) {
+                    throw new AssertionError("sample did not survive the transient conflict: " + metadataReads.get()
+                            + " metadata reads and " + claimWrites.get() + " claim writes", failure);
+                } finally { clearFailpoint(f.client); }
+                assertThat(metadataReads).hasValue(1);
+                assertThat(claimWrites).hasValue(2);
+                assertThat(f.rows().countDocuments()).isEqualTo(1);
+                assertThat(f.claimWrites()).isEqualTo(1);
+            }
+        });
+    }
+
+    @Test void aRetriedRuntimeSampleRechecksRetentionAfterAnAbortedInsert() {
+        withFixture(Duration.ofDays(15), f -> {
+            var changedRetention = new AtomicBoolean();
+            var listener = new CommandListener() {
+                @Override public void commandSucceeded(CommandSucceededEvent event) {
+                    if ("abortTransaction".equals(event.getCommandName())
+                            && changedRetention.compareAndSet(false, true)) {
+                        f.database.runCommand(new Document("collMod", "pipeline_rate_history")
+                                .append("index", new Document("keyPattern", new Document("observedAt", 1))
+                                        .append("expireAfterSeconds", Duration.ofDays(3).toSeconds())));
+                    }
+                }
+            };
+            try (var observed = client(listener)) {
+                failpoint(f.client, new Document("failCommands", List.of("insert"))
+                        .append("namespace", f.database.getName() + ".pipeline_rate_history")
+                        .append("errorCode", 112).append("errorLabels", List.of("TransientTransactionError")));
+                try {
+                    assertCode(() -> f.writer(observed, ACTIVE).appendWithin(sample(0, 1), Duration.ofSeconds(5)),
+                            StoreError.HISTORY_RETENTION_MISMATCH);
+                } finally { clearFailpoint(f.client); }
+            }
+            assertThat(changedRetention).isTrue();
+            assertThat(f.rows().countDocuments()).isZero();
+            assertThat(f.claimWrites()).isZero();
+        });
+    }
+
+    @Test void runtimeSamplingBudgetAlsoBoundsAMetadataStall() {
+        withFixture(Duration.ofDays(15), f -> {
+            var before = f.snapshot();
+            var reachedMetadata = new AtomicBoolean();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    if (event.getCommandName().equals("listCollections") && event.getDatabaseName().equals(f.database.getName()))
+                        reachedMetadata.set(true);
+                }
+            };
+            try (var observed = client(listener)) {
+                observed.getDatabase("admin").runCommand(new Document("ping", 1));
+                failpoint(f.client, new Document("failCommands", List.of("listCollections"))
+                        .append("blockConnection", true).append("blockTimeMS", 4000));
+                long started = System.nanoTime();
+                try {
+                    assertCode(() -> f.writer(observed, ACTIVE).appendWithin(sample(0, 1), Duration.ofMillis(400)),
+                            IoError.STORE_UNAVAILABLE);
+                    assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(3));
+                    assertThat(reachedMetadata).as("the timed append reached the blocked metadata command").isTrue();
+                } finally {
+                    clearFailpoint(f.client);
+                }
+            }
+            assertThat(f.snapshot()).isEqualTo(before);
+            f.writer(f.client, ACTIVE).append(sample(0, 1));
+            assertThat(f.rows().countDocuments()).isEqualTo(1);
         });
     }
 

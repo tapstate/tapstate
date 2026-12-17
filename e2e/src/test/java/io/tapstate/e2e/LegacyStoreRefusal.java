@@ -65,17 +65,21 @@ final class LegacyStoreRefusal implements AutoCloseable {
 
     void requireRefused(RealProcessServer server) throws Exception {
         server.awaitReady();
+        requireRefused(server, "legacy-admin", "legacy-test-password");
+        requireUnchanged();
+    }
+
+    static void requireRefused(ServerHandle server, String user, String password) throws Exception {
         try (HttpClient http = HttpClient.newHttpClient()) {
             var entry = http.send(HttpRequest.newBuilder(server.baseUrl().resolve("/auth/storage-entry"))
                     .timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());
             assertThat(entry.statusCode()).isEqualTo(200);
             assertThat(Document.parse(entry.body())).containsEntry("entry", "UNAVAILABLE");
+            String credentials = new Document("username", user).append("password", password).toJson();
             for (String path : List.of("/auth/login", "/auth/bootstrap")) {
                 var response = http.send(HttpRequest.newBuilder(server.baseUrl().resolve(path))
                         .timeout(Duration.ofSeconds(5)).header("Content-Type", "application/json")
-                        .POST(HttpRequest.BodyPublishers.ofString("""
-                                {"username":"legacy-admin","password":"legacy-test-password"}
-                                """)).build(), HttpResponse.BodyHandlers.ofString());
+                        .POST(HttpRequest.BodyPublishers.ofString(credentials)).build(), HttpResponse.BodyHandlers.ofString());
                 boolean bootstrap = path.equals("/auth/bootstrap");
                 assertThat(response.statusCode()).as(path).isEqualTo(bootstrap ? 403 : 503);
                 assertThat(ControlPlane.interpretClusterRefusal(response.statusCode(), response.body()))
@@ -88,7 +92,6 @@ final class LegacyStoreRefusal implements AutoCloseable {
             assertThat(ControlPlane.interpretClusterRefusal(business.statusCode(), business.body()))
                     .contains(ControlError.STORAGE_UNAVAILABLE.code());
         }
-        requireUnchanged();
     }
 
     void requireUnchanged() {

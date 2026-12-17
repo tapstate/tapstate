@@ -1,5 +1,7 @@
 package io.tapstate.app;
 
+import io.tapstate.core.dsl.NodeColumns;
+
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.TransformBody;
 import java.util.Map;
@@ -20,7 +22,7 @@ class UnwindColumnCollisionTest {
         Throwable failure = catchThrowable(() -> derive(ordinal, elementKey));
         assertThat(failure).isInstanceOf(TapstateException.class);
         TapstateException refusal = (TapstateException) failure;
-        assertThat(refusal.code().code()).isEqualTo("dsl.unwind-column-already-exists");
+        assertThat(refusal.code().code()).isEqualTo("TS0010027");
         assertThat(refusal.args()).containsEntry("column", column).containsEntry("option", option);
     }
 

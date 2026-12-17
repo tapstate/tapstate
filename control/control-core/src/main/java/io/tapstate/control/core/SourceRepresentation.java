@@ -72,8 +72,7 @@ public final class SourceRepresentation {
                 }
             }
         }
-        if (isMongoConnector(draft.connector()) && config.get("uri") instanceof String uri
-                && MongoUriUserInfo.isRedactedDisplay(uri)) {
+        if (config.get("uri") instanceof String uri && MongoUriUserInfo.isRedactedDisplay(uri)) {
             Object saved = existing != null && existing.connector().equals(draft.connector())
                     ? existing.config().get("uri") : null;
             if (!(saved instanceof String savedUri) || !uri.equals(MongoUriUserInfo.redact(savedUri))) {

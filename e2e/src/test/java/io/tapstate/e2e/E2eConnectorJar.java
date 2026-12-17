@@ -109,10 +109,18 @@ final class E2eConnectorJar {
 
     /** Keeps version-compatibility witnesses on the same packaging path as every other case. */
     static Path buildInto(Path directory, String connectorId, String pdkApiVersion) {
+        return buildInto(directory, connectorId, pdkApiVersion, "1.0");
+    }
+
+    static Path buildVersionInto(Path directory, String version) {
+        return buildInto(directory, CONNECTOR_ID, PDK_API_VERSION, version);
+    }
+
+    private static Path buildInto(Path directory, String connectorId, String pdkApiVersion, String version) {
         Path jar = directory.resolve(connectorId + ".jar");
         Path classes = packageDirectory();
         try (OutputStream out = Files.newOutputStream(jar);
-                JarOutputStream jos = new JarOutputStream(out, manifest(pdkApiVersion))) {
+                JarOutputStream jos = new JarOutputStream(out, manifest(pdkApiVersion, version))) {
             for (Path file : classFiles(classes)) {
                 jos.putNextEntry(new JarEntry(PACKAGE_PATH + file.getFileName()));
                 Files.copy(file, jos);
@@ -156,10 +164,11 @@ final class E2eConnectorJar {
         }
     }
 
-    private static Manifest manifest(String pdkApiVersion) {
+    private static Manifest manifest(String pdkApiVersion, String version) {
         Manifest manifest = new Manifest();
         Attributes attributes = manifest.getMainAttributes();
         attributes.put(Attributes.Name.MANIFEST_VERSION, "1.0");
+        attributes.put(Attributes.Name.IMPLEMENTATION_VERSION, version);
         attributes.put(new Attributes.Name("PDK-API-Version"), pdkApiVersion);
         return manifest;
     }

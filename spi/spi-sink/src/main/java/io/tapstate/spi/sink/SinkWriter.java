@@ -17,12 +17,25 @@ import java.util.concurrent.CompletionStage;
 public interface SinkWriter extends AutoCloseable {
 
     /**
-     * Writes a batch of events asynchronously. The returned stage completes with the number of
-     * events the target accepted once it has taken the batch. Ownership of {@code records} passes to
+     * Writes a batch of events asynchronously. The returned stage completes with the write and
+     * acknowledgement counts once the target responds. Ownership of {@code records} passes to
      * the writer for the duration of the write; the caller must not mutate the list until the
      * returned stage completes.
      */
     CompletionStage<WriteResult> write(List<Envelope> records);
+
+    /** Captures a safe attachment using this writer's fixed source context, before terminal flattening. */
+    default java.util.Map<String, Object> diagnostic(Throwable failure) {
+        return java.util.Map.of();
+    }
+
+    /** Keeps the original throwable paired with all owner-redacted public fields. */
+    default io.tapstate.core.common.FailureFact failureFact(Throwable failure) {
+        return new io.tapstate.core.common.FailureFact(failure, diagnostic(failure));
+    }
+
+    /** The runtime has delivered every snapshot row on this input, including an empty snapshot. */
+    default void snapshotDelivered(String stream) { }
 
     /** Closes the writer, releasing the target resource. Idempotent. */
     @Override

@@ -8,11 +8,15 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.*;
+import io.tapstate.testsupport.ConfigurationKeyWriteAudit;
 import io.tapstate.testsupport.RequiresDocker;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.bson.Document;
@@ -43,7 +47,8 @@ class NativeBusinessCandidateLifecycleIT {
     void nativeConvergenceCannotReadPipelineIntentsUntilItsCandidateFinishesStartup() {
         var storage=NativeAppStorage.createOnPremWithAdmin(MONGO,"startup_gate","admin","candidate-password");
         var candidate=new java.util.concurrent.atomic.AtomicReference<NativeBusinessContext>();
-        var reads=new AtomicInteger();var prematureReads=new AtomicInteger();var exercised=new AtomicInteger();
+        var manualRead = new ThreadLocal<Boolean>();
+        var prematureReads=new AtomicInteger();var exercised=new AtomicInteger();
         try(var observer=MongoClients.create(storage.configurationUri())) {
             try(var application=new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated())
                     .initializers(parent -> {
@@ -74,8 +79,11 @@ class NativeBusinessCandidateLifecycleIT {
                                 var ports=(ConvergenceDriver.ScopedPorts)ReflectionTestUtils.getField(driver,"scoped");
                                 var intents=org.mockito.Mockito.spy(ports.intents());
                                 org.mockito.Mockito.doAnswer(read -> {
-                                    reads.incrementAndGet();if(!starting.get())prematureReads.incrementAndGet();return read.callRealMethod();
-                                }).when(intents).pipelineIds();
+                                    if (!starting.get()) prematureReads.incrementAndGet();
+                                    Object resultOfRead = read.callRealMethod();
+                                    if (manualRead.get() != null) manualRead.set(true);
+                                    return resultOfRead;
+                                }).when(intents).scanCandidates();
                                 ReflectionTestUtils.setField(driver,"scoped",new ConvergenceDriver.ScopedPorts(intents,ports.stores(),ports.requireActive(),
                                         ports.actuators(),ports.rebuilds(),ports.retainRebuilds()));
                                 var cache=observer.getDatabase(storage.cacheDatabase());
@@ -123,12 +131,65 @@ class NativeBusinessCandidateLifecycleIT {
                 } catch (java.io.IOException failure) { throw new java.io.UncheckedIOException(failure); }
                 catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); throw new AssertionError(interrupted); }
 
-                assertThat(candidate.get().available()).isTrue();int before=reads.get();
-                NativeAppStorage.business(application).getBean(ConvergenceDriver.class).reconcile();
-                assertThat(reads.get()).as("the same real store is enumerated once the candidate has finished startup").isGreaterThan(before);
+                assertThat(candidate.get().available()).isTrue();
+                var driver = NativeAppStorage.business(application).getBean(ConvergenceDriver.class);
+                // An in-flight scheduled scan can skip this pass. Only credit a synchronous read in this call.
+                await().alias("manual reconciliation completes a real intent scan after startup")
+                        .atMost(Duration.ofSeconds(10)).until(() -> {
+                            manualRead.set(false);
+                            try {
+                                driver.reconcile();
+                                return manualRead.get();
+                            } finally {
+                                manualRead.remove();
+                            }
+                        });
                 assertThat(prematureReads.get()).isZero();
             } finally {
                 observer.getDatabase(storage.configurationDatabase()).drop();observer.getDatabase(storage.cacheDatabase()).drop();observer.getDatabase(storage.masterDatabase()).drop();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"update", "findAndModify"})
+    void sharedClientDetectsRejectedAndAbortedWrites(String operation) throws Exception {
+        var storage = NativeAppStorage.createOnPremWithAdmin(MONGO, "shared", "fixture-user", "fixture-password");
+        var settings = new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
+        try (var observer = MongoClients.create(storage.configurationUri());
+             var shared = new SharedKeyWrites();
+             var domain = MongoConfigurationDomain.open(settings, storage.clusterId())) {
+            var database = observer.getDatabase(storage.configurationDatabase());
+            var connection = (MongoConnection) ReflectionTestUtils.getField(domain, "connection");
+            var setup = domain.bindings().load().orElseThrow().setup();
+            var scope = new io.tapstate.core.alerting.AlarmKey.Scope(setup.installationId(), storage.clusterId());
+            var owner = new WorkloadOwner(storage.clusterId(), UUID.randomUUID().toString());
+            var key = new AlertNodeLifecycleStore.Key(scope, owner.nodeId(), owner.bootId());
+            var fence = new WorkloadClaimFence(new WorkloadClaimKey(storage.clusterId(), WorkloadClaimType.NODE_SESSION,
+                    owner.nodeId()), owner, 1, 0, 1);
+            var registration = new AlertNodeLifecycleStore.Registration(key, setup, storage.preparation().authScope(),
+                    fence, UUID.randomUUID().toString(), 1);
+            var lifecycle = domain.alertNodeLifecycles(scope, setup, () -> {});
+            try (var workers = Executors.newFixedThreadPool(2);
+                 var audit = new ConfigurationKeyWriteAudit(database);
+                 var attempts = shared.observe(connection)) {
+                var start = new CyclicBarrier(2);
+                var allowed = workers.submit(() -> {
+                    start.await(5, TimeUnit.SECONDS);
+                    return lifecycle.register(registration, java.time.Instant.now(), () -> {});
+                });
+                var rejected = workers.submit(() -> {
+                    start.await(5, TimeUnit.SECONDS);
+                    KeyWriteAttempts.reject(connection, operation);
+                    return null;
+                });
+                rejected.get(10, TimeUnit.SECONDS);
+                assertThat(allowed.get(10, TimeUnit.SECONDS).registration()).isEqualTo(registration);
+                // Keep the rollback out of the competing writer's lock interval.
+                workers.submit(() -> KeyWriteAttempts.abort(connection, operation)).get(10, TimeUnit.SECONDS);
+                audit.verify("shared-client-" + operation);
+                attempts.verifyControl(operation);
+                assertThatThrownBy(attempts::assertNoUnexpectedWrites).isInstanceOf(AssertionError.class).hasMessageContaining(operation);
             }
         }
     }
@@ -156,7 +217,11 @@ class NativeBusinessCandidateLifecycleIT {
                 var configDatabase=observer.getDatabase(configName);
                 int auditedBefore=beginKeyWriteAudit(configDatabase);
                 var admin=observer.getDatabase("admin");
-                try (var application=new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated())
+                // Preserve a primary scenario failure if the final profiler check fails too.
+                try (AuditEnd profile = () -> finishKeyWriteAudit(configDatabase, auditedBefore);
+                     AuditEnd owners = () -> factory.failed.forEach(candidate -> candidate.nativeOwner.close());
+                     var shared = new SharedKeyWrites();
+                     var application=new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated())
                         .initializers(context -> {
                             var definition=new RootBeanDefinition(StorageBusinessFactory.class,() -> (StorageBusinessFactory)bound ->
                                     factory.create(context.getBean(StorageRoot.class),bound,context)); definition.setPrimary(true);
@@ -178,40 +243,7 @@ class NativeBusinessCandidateLifecycleIT {
                     assertThat(root.runtime().business()).isEmpty();
                     assertThat(root.runtime().cleanupRequired()).isEqualTo(unknownCleanup);
                     if (!unknownCleanup) {
-                        root.loadExisting(bound -> factory.create(root,bound,application));
-                        assertThat(factory.calls.get()).isEqualTo(4);
-                        await().atMost(Duration.ofSeconds(15)).until(root.runtime()::businessStarted);
-                        var successor=(NativeBusinessContext)root.runtime().business().orElseThrow();
-                        var child=(ConfigurableApplicationContext)ReflectionTestUtils.getField(successor,"context");
-                        var member=child.getBean(HazelcastInstance.class); var node=child.getBean(NodeSessionLease.class);
-                        var exact=node.currentFence().orElseThrow();
-                        var claims=retained.cache().workloadClaims(retained.preparation().businessScope());
-                        await().atMost(Duration.ofSeconds(15)).until(() ->
-                                SystemCollections.ALERT_NODE_LIFECYCLES.on(configDatabase).countDocuments(new Document("nodeId",exact.owner().nodeId())
-                                        .append("bootId",exact.owner().bootId()).append("phase","EXPECTED"))==1);
-                        await().atMost(Duration.ofSeconds(15)).until(() -> successor.alertHealth()
-                                .map(health -> health.maintenance().get("lastSuccess")!=null).orElse(false));
-                        var admittedKey=SystemCollections.CLUSTER_KEYS.on(configDatabase).find().first();
-                        long originalKeyWrites=armKeyWrites(admin,configName);
-                        try {
-                            var before=claims.read(exact.key()).orElseThrow(); assertThat(before.leased()).isTrue();
-                            assertThat(WorkloadClaimFence.from(before.claim())).isEqualTo(exact);
-                            factory.failed.forEach(candidate -> candidate.nativeOwner.close());
-                            factory.failed.forEach(Candidate::assertStopped);
-                            await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> {
-                                var live=claims.read(exact.key()).orElseThrow();
-                                assertThat(live.leased()).isTrue(); assertThat(WorkloadClaimFence.from(live.claim())).isEqualTo(exact);
-                                assertThat(live.claim().leaseUntil()).isAfter(before.claim().leaseUntil());
-                            });
-                            assertThat(child.isActive()).isTrue(); assertThat(member.getLifecycleService().isRunning()).isTrue();
-                            assertThat(node.currentFence()).contains(exact); assertThat(root.runtime().current()).contains(retained);
-                            retained.cache().verifyBusinessReady(retained.preparation().businessScope());
-                            root.loadExisting(bound -> { throw new AssertionError("a published successor cannot assemble again"); });
-                            assertThat(factory.calls.get()).isEqualTo(4);
-                            assertThat(SystemCollections.CLUSTER_KEYS.on(configDatabase).find().first()).isEqualTo(admittedKey);
-                        } finally {
-                            assertThat(keyWritesOff(admin)).as("ordinary CACHE renewal and stale-owner cleanup never write CONFIG keys").isEqualTo(originalKeyWrites);
-                        }
+                        verifySuccessorSurvivesEarlierCandidates(root, retained, application, factory, configDatabase, shared);
                     }
                     int port=((WebServerApplicationContext)application).getWebServer().getPort();
                     var http=org.springframework.web.client.RestClient.create("http://127.0.0.1:"+port);
@@ -223,20 +255,15 @@ class NativeBusinessCandidateLifecycleIT {
                     assertThat(status).containsEntry("businessPhase",unknownCleanup ? "CLEANUP_REQUIRED" : "READY");
                     assertThat(factory.calls.get()).isEqualTo(unknownCleanup ? 1 : 4);
                     assertThat(fingerprints(observer.getDatabase(configName))).isEqualTo(original);
-                } finally {
-                    factory.failed.forEach(candidate -> candidate.nativeOwner.close());
-                    finishKeyWriteAudit(configDatabase,auditedBefore);
                 }
-                long positive=armKeyWrites(admin,configName);
-                try {
-                    var key=SystemCollections.CLUSTER_KEYS.on(observer.getDatabase(configName)).find().first();
-                    assertThatThrownBy(() -> SystemCollections.CLUSTER_KEYS.on(observer.getDatabase(configName))
-                            .updateOne(new Document(),new Document("$set",new Document("keyId",key.getString("keyId")))))
-                            .isInstanceOfSatisfying(com.mongodb.MongoException.class,failure -> assertThat(failure.getCode()).isEqualTo(13));
-                } finally { assertThat(keyWritesOff(admin)).isEqualTo(positive+1); }
+                KeyWriteFailpoint.verifyRejectedKeyWrites(settings, admin, configName);
                 assertThat(fingerprints(observer.getDatabase(configName))).isEqualTo(original);
             } finally { observer.getDatabase(configName).drop(); observer.getDatabase(cacheName).drop(); observer.getDatabase(masterName).drop(); }
         }
+    }
+
+    private interface AuditEnd extends AutoCloseable {
+        @Override void close();
     }
 
     private static List<Document> keyWriteAudit(MongoDatabase database) {
@@ -263,22 +290,67 @@ class NativeBusinessCandidateLifecycleIT {
         assertThat(rows.getFirst().get("command",Document.class).get("u",Document.class))
                 .as("the no-op positive control was not evicted from the profiler")
                 .isEqualTo(new Document("$set",new Document("keyId",current.get("keyId"))));
+        var fenceField = "$sourceWriteFence";
+        var fenceType = new Document("$type", fenceField);
+        var boundedFence = new Document("$or", List.of(
+                new Document("$eq", List.of(fenceType, "missing")),
+                new Document("$and", List.of(
+                        new Document("$in", List.of(fenceType, List.of("int", "long"))),
+                        new Document("$gte", List.of(fenceField, 0L)),
+                        new Document("$lt", List.of(fenceField, Long.MAX_VALUE))))));
+        var expectedQuery = new Document("_id", current.get("_id"))
+                .append("keyId", current.get("keyId")).append("$expr", boundedFence);
         for(var row:rows.subList(before,rows.size())) {
-            assertThat(row.getString("op")).isEqualTo("update");
-            var command=row.get("command",Document.class);
-            assertThat(command.get("q",Document.class)).isEqualTo(new Document("_id",current.get("_id")).append("keyId",current.get("keyId")));
-            assertThat(command.get("u",Document.class)).isEqualTo(new Document("$inc",new Document("sourceWriteFence",1L)));
+            var command = row.get("command", Document.class);
+            boolean findAndModify = "command".equals(row.getString("op"));
+            if (findAndModify) {
+                assertThat(command.getString("findAndModify")).isEqualTo("cluster_keys");
+                assertThat(command.getBoolean("remove", false)).isFalse();
+            } else {
+                assertThat(row.getString("op")).isEqualTo("update");
+            }
+            assertThat(command.get(findAndModify ? "query" : "q", Document.class))
+                    .as("the current cluster key and its bounded source write fence")
+                    .isEqualTo(expectedQuery);
+            assertThat(command.get(findAndModify ? "update" : "u", Document.class))
+                    .isEqualTo(new Document("$inc", new Document("sourceWriteFence", 1L)));
             assertThat(command.getBoolean("multi",false)).isFalse();assertThat(command.getBoolean("upsert",false)).isFalse();
         }
     }
 
-    private static long armKeyWrites(MongoDatabase admin,String database) {
-        return ((Number)admin.runCommand(new Document("configureFailPoint","failCommand").append("mode",new Document("times",1))
-                .append("data",new Document("namespace",database+".cluster_keys").append("failCommands",List.of("update","findAndModify","insert","delete"))
-                        .append("errorCode",13))).get("count")).longValue();
-    }
-    private static long keyWritesOff(MongoDatabase admin) {
-        return ((Number)admin.runCommand(new Document("configureFailPoint","failCommand").append("mode","off")).get("count")).longValue();
+    private static void verifySuccessorSurvivesEarlierCandidates(StorageRoot root, StorageRuntime.Bound retained,
+            ConfigurableApplicationContext application, Candidates factory, MongoDatabase configDatabase, SharedKeyWrites shared) {
+        root.loadExisting(bound -> factory.create(root,bound,application));
+        assertThat(factory.calls.get()).isEqualTo(4);
+        await().atMost(Duration.ofSeconds(15)).until(root.runtime()::businessStarted);
+        var successor=(NativeBusinessContext)root.runtime().business().orElseThrow();
+        var child=(ConfigurableApplicationContext)ReflectionTestUtils.getField(successor,"context");
+        var member=child.getBean(HazelcastInstance.class); var node=child.getBean(NodeSessionLease.class);
+        var exact=node.currentFence().orElseThrow();
+        var claims=retained.cache().workloadClaims(retained.preparation().businessScope());
+        await().atMost(Duration.ofSeconds(15)).until(() -> successor.alertHealth()
+                .map(health -> health.maintenance().get("lastSuccess")!=null).orElse(false));
+        // The successor continues evaluating alerts while already stopped owners close again.
+        try (var audit = new ConfigurationKeyWriteAudit(configDatabase);
+             var attempts = new KeyWriteAttempts();
+             var window = shared.observe((MongoConnection) ReflectionTestUtils.getField(root.runtime().requireConfiguration(), "connection"))) {
+            var before=claims.read(exact.key()).orElseThrow(); assertThat(before.leased()).isTrue();
+            assertThat(WorkloadClaimFence.from(before.claim())).isEqualTo(exact);
+            factory.failed.forEach(candidate -> candidate.nativeOwner.close());
+            factory.failed.forEach(Candidate::assertStopped);
+            var live = claims.read(exact.key()).orElseThrow();
+            assertThat(live.leased()).isTrue();
+            assertThat(WorkloadClaimFence.from(live.claim())).isEqualTo(exact);
+            assertThat(live.claim().leaseUntil()).isEqualTo(before.claim().leaseUntil());
+            assertThat(child.isActive()).isTrue(); assertThat(member.getLifecycleService().isRunning()).isTrue();
+            assertThat(node.currentFence()).contains(exact); assertThat(root.runtime().current()).contains(retained);
+            retained.cache().verifyBusinessReady(retained.preparation().businessScope());
+            root.loadExisting(bound -> { throw new AssertionError("a published successor cannot assemble again"); });
+            assertThat(factory.calls.get()).isEqualTo(4);
+            attempts.assertNoWrites();
+            audit.verify("stale owner cleanup and retained successor reload");
+            window.assertNoUnexpectedWrites();
+        }
     }
 
     private static Map<String,String> fingerprints(MongoDatabase database) {
@@ -310,7 +382,10 @@ class NativeBusinessCandidateLifecycleIT {
         @Override public void start() {
             nativeOwner.start(); child=(ConfigurableApplicationContext)ReflectionTestUtils.getField(nativeOwner,"context");
             member=child.getBean(HazelcastInstance.class);
-            executors.add((ExecutorService)ReflectionTestUtils.getField(child.getBean(NodeSessionLease.class),"renewer"));
+            var lease = child.getBean(NodeSessionLease.class);
+            assertThat(lease.active()).isTrue();
+            assertThat(ReflectionTestUtils.getField(lease, "renewer"))
+                    .as("a process-owned node has no Mongo renewal executor").isNull();
             executors.add((ExecutorService)ReflectionTestUtils.getField(child.getBean(ExecutionAuthorization.class),"refresher"));
             var cleanup=ReflectionTestUtils.getField(nativeOwner,"payloadCleanup");
             if (cleanup!=null && ReflectionTestUtils.getField(cleanup,"worker") instanceof ExecutorService executor) executors.add(executor);

@@ -20,24 +20,33 @@ public final class SecretRedactor {
     private static final Pattern WORD = Pattern.compile("[\\p{L}\\p{N}_]+");
     private static final Pattern WORD_BOUNDARY = Pattern.compile("(?<![\\p{L}\\p{N}_])%s(?![\\p{L}\\p{N}_])");
 
+    private static final Pattern HTTP_AUTHORIZATION = Pattern.compile(
+            "(?i)(\\bAuthorization\"?\\h*+[:=]\\h*+[\"\\[]?\\h*+(?:Basic|Bearer)\\h++)[A-Za-z0-9._~+/\\-]+=*");
+
     private final Map<String, List<String>> valuesByOwner = new LinkedHashMap<>();
     private final AtomicReference<List<String>> snapshot = new AtomicReference<>(List.of());
 
     /** Replaces every secret associated with {@code owner}. Blank values are ignored. */
     public synchronized void replace(String owner, Collection<String> values) {
         Objects.requireNonNull(owner, "owner");
-        Objects.requireNonNull(values, "values");
-        List<String> normalized = values.stream()
-                .filter(Objects::nonNull)
-                .filter(value -> !value.isBlank())
-                .distinct()
-                .toList();
+        List<String> normalized = normalize(values);
+        if (normalized.equals(valuesByOwner.getOrDefault(owner, List.of()))) return;
         if (normalized.isEmpty()) {
             valuesByOwner.remove(owner);
         } else {
             valuesByOwner.put(owner, normalized);
         }
         rebuildSnapshot();
+    }
+
+    /** Whether this observation agrees with the current registration for the same owner. */
+    public synchronized boolean matches(String owner, Collection<String> values) {
+        return normalize(values).equals(valuesByOwner.getOrDefault(Objects.requireNonNull(owner), List.of()));
+    }
+
+    private static List<String> normalize(Collection<String> values) {
+        return Objects.requireNonNull(values, "values").stream().filter(Objects::nonNull)
+                .filter(value -> !value.isBlank()).distinct().toList();
     }
 
     /** Removes every secret associated with {@code owner}. */
@@ -63,6 +72,15 @@ public final class SecretRedactor {
     /** Also hides connection credential structures at an operational log output boundary. */
     public String redactLog(String text) {
         return redact(MongoLogSanitizer.redact(text));
+    }
+
+    /** Hides connection credentials and the admitted operation's known secret values. */
+    public static String redactConnectionDiagnostic(String text, Collection<String> values) {
+        if (text == null) {
+            return null;
+        }
+        String safe = HTTP_AUTHORIZATION.matcher(text).replaceAll("$1" + MongoUriUserInfo.REDACTED);
+        return redactValues(MongoLogSanitizer.redactReport(safe), values, MongoUriUserInfo.REDACTED);
     }
 
     /** Redacts supplied values using the same matcher as the process-wide log registry. */
@@ -94,6 +112,10 @@ public final class SecretRedactor {
     }
 
     private static String replaceOutsideMarkers(String text, String secret, String replacement) {
+        if (!EXISTING_MARKERS.contains(secret) && EXISTING_MARKERS.stream().anyMatch(secret::contains)) {
+            // A complete admitted credential outranks marker-like text contained within it.
+            return text.replace(secret, replacement);
+        }
         StringBuilder result = new StringBuilder(text.length());
         int segmentStart = 0;
         int cursor = 0;

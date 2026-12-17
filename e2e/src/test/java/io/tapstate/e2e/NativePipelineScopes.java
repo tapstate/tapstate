@@ -7,6 +7,7 @@ import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.PipelineIntentSnapshot;
 import io.tapstate.spi.store.PipelinePreparation;
 import io.tapstate.spi.store.PipelineStateMapping;
 import java.time.Duration;
@@ -17,8 +18,12 @@ final class NativePipelineScopes {
     private NativePipelineScopes() {}
 
     static PipelineIntentScope current(PreparedNativeStore storage, String pipeline) {
+        return intent(storage, pipeline).scope();
+    }
+
+    static PipelineIntentSnapshot intent(PreparedNativeStore storage, String pipeline) {
         try (var configuration = open(storage)) {
-            return configuration.intents().load(pipeline).orElseThrow().scope();
+            return configuration.intents().load(pipeline).orElseThrow();
         }
     }
 

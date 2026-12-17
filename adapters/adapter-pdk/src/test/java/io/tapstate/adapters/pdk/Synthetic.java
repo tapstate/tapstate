@@ -10,7 +10,7 @@ import java.util.Map;
  * write behaviour a test needs; the lifecycle and discovery methods are inert unless the test drives
  * them.
  */
-final class Synthetic {
+public final class Synthetic {
 
     private Synthetic() {
     }
@@ -147,6 +147,10 @@ final class Synthetic {
      * it issued", rather than only as "the call did not throw".
      */
     static Path positionedSource(Path dir) {
+        return positionedSource(dir, 1, 2);
+    }
+
+    static Path positionedSource(Path dir, int snapshotRows, int cdcRows) {
         String source = ""
                 + "package synthetic;"
                 + "import io.tapdata.pdk.apis.TapConnector;"
@@ -184,6 +188,8 @@ final class Synthetic {
                 + "      List<TapEvent> evs = new ArrayList<>();"
                 + row("r1", 1)
                 + "      evs.add(TapInsertRecordEvent.create().table(\"t1\").referenceTime(1L).after(r1));"
+                + "      if (size != 1000) throw new AssertionError(size);"
+                + "      while (evs.size() < " + snapshotRows + ") evs.add(evs.get(0));"
                 + "      consumer.accept(evs, null);"
                 + "    });"
                 + "    functions.supportStreamRead((context, tables, offset, size, consumer) -> {"
@@ -194,6 +200,8 @@ final class Synthetic {
                 + "      batch.add(TapInsertRecordEvent.create().table(\"t1\").referenceTime(1L).after(a));"
                 + "      Map<String,Object> b = new LinkedHashMap<>(); b.put(\"id\", \"second\");"
                 + "      batch.add(TapInsertRecordEvent.create().table(\"t1\").referenceTime(2L).after(b));"
+                + "      if (size != 1000) throw new AssertionError(size);"
+                + "      while (batch.size() < " + cdcRows + ") batch.add(batch.get(1));"
                 + "      consumer.accept(batch, new Offset(\"batch-9\"));"
                 + "      consumer.streamReadEnded();"
                 + "    });"
@@ -259,7 +267,8 @@ final class Synthetic {
                 + "      String startedAt = (offset instanceof Offset) ? ((Offset) offset).mark : \"none\";"
                 + "      List<TapEvent> batch = new ArrayList<>();"
                 + "      Map<String,Object> a = new LinkedHashMap<>(); a.put(\"id\", startedAt);"
-                + "      batch.add(TapInsertRecordEvent.create().table(\"t1\").referenceTime(1L).after(a));"
+                + "      long eventTime = startedAt.startsWith(\"at:\") ? Long.parseLong(startedAt.substring(3)) : 1L;"
+                + "      batch.add(TapInsertRecordEvent.create().table(\"t1\").referenceTime(eventTime).after(a));"
                 + "      consumer.accept(batch, new Offset(\"batch-9\"));"
                 + "      consumer.streamReadEnded();"
                 + "    });"
@@ -280,6 +289,145 @@ final class Synthetic {
                 + "  public int tableCount(TapConnectionContext c) { return 1; }"
                 + "}";
         return SyntheticJar.compileToJar(dir, "synthetic.TimestampEchoingSource", source);
+    }
+
+    static Path cdcCapabilityParitySource(Path dir, String channel) {
+        return SyntheticJar.compileToJar(dir, "synthetic.CapabilityParitySource", """
+                package synthetic;
+                import io.tapdata.pdk.apis.TapConnector;
+                import io.tapdata.pdk.apis.context.TapConnectionContext;
+                import io.tapdata.pdk.apis.entity.ConnectionOptions;
+                import io.tapdata.pdk.apis.entity.TestItem;
+                import io.tapdata.pdk.apis.entity.cdc.*;
+                import io.tapdata.pdk.apis.functions.ConnectorFunctions;
+                import io.tapdata.entity.codec.TapCodecsRegistry;
+                import io.tapdata.entity.schema.TapTable;
+                import io.tapdata.entity.schema.TapField;
+                import io.tapdata.entity.event.TapEvent;
+                import io.tapdata.entity.event.dml.TapInsertRecordEvent;
+                import io.tapdata.entity.utils.DataMap;
+                import java.util.List;
+                import java.util.Map;
+                import java.util.function.Consumer;
+
+                public class CapabilityParitySource implements TapConnector {
+                    private boolean initialized;
+                    public static class Offset implements java.io.Serializable {
+                        public String mark;
+                        public Offset() {}
+                        public Offset(String mark) { this.mark = mark; }
+                    }
+
+                    public void registerCapabilities(ConnectorFunctions functions, TapCodecsRegistry codecs) {
+                        functions.supportTimestampToStreamOffset((context, timestamp) -> {
+                            if (!initialized) throw new AssertionError("the real reader must initialize");
+                            System.setProperty("%1$s.resolved", "once");
+                            return new Offset(timestamp == null ? "present" : "at:" + timestamp);
+                        });
+                        functions.supportCdcEventCapabilities((context, request) -> {
+                            if (initialized) throw new AssertionError("the probe shares a live reader");
+                            var start = request.getStartPosition();
+                            var offset = (Offset) start.getReaderOffset();
+                            if (offset == null || context.getTableMap().get("t1") == null
+                                    || !"effective".equals(context.getConnectionConfig().get("readerValue"))
+                                    || !"effective".equals(context.getNodeConfig().get("readerValue"))
+                                    || !(context.getConnectionConfig().get("smallLong") instanceof Long)
+                                    || !(context.getNodeConfig().get("decimal") instanceof java.math.BigDecimal)
+                                    || !Boolean.FALSE.equals(context.getTableNodeConfig().get("t1").get("enabled"))) {
+                                throw new AssertionError("the probe lacks effective reader configuration");
+                            }
+                            System.setProperty("%1$s.probe", start.getKind() + ":" + start.getTimestampEpochMillis()
+                                    + ":" + offset.mark + ":" + request.getReadOptions().get("cutoffEpochMillis")
+                                    + ":" + request.getReadOptions().get("batchSize") + ":" + request.getTableIds());
+                            offset.mark = "probe-mutated-copy";
+                            var full = new CdcEventCapability(CdcEventEmission.SUPPORTED, CdcBeforeImage.FULL);
+                            return new CdcEventCapabilitiesResult(1, Map.of("UPDATE", full, "DELETE", full), Map.of());
+                        });
+                        functions.supportStreamRead((context, tables, offset, size, consumer) -> {
+                            var actual = (Offset) offset;
+                            System.setProperty("%1$s.read", actual.mark + ":" + size + ":" + tables);
+                            consumer.streamReadStarted();
+                            List<TapEvent> events = List.of(TapInsertRecordEvent.create().table("t1")
+                                    .referenceTime(1000L).after(Map.of("id", actual.mark)));
+                            consumer.accept(events, new Offset("after-batch"));
+                            consumer.streamReadEnded();
+                        });
+                    }
+                    public void init(TapConnectionContext context) {
+                        initialized = true;
+                        context.getConnectionConfig().put("readerValue", "effective");
+                        context.getConnectionConfig().put("smallLong", Long.valueOf(1));
+                        context.getNodeConfig().put("readerValue", "effective");
+                        context.getNodeConfig().put("decimal", new java.math.BigDecimal("1.00"));
+                        context.setTableNodeConfig(Map.of("t1", DataMap.create(Map.of("enabled", false))));
+                    }
+                    public void stop(TapConnectionContext context) {}
+                    public void discoverSchema(TapConnectionContext context, List<String> tables, int size,
+                            Consumer<List<TapTable>> consumer) {
+                        consumer.accept(tables.stream().map(name -> new TapTable(name).add(new TapField("id", "string"))).toList());
+                    }
+                    public ConnectionOptions connectionTest(TapConnectionContext context, Consumer<TestItem> consumer) {
+                        throw new AssertionError("the probe must not test the connection");
+                    }
+                    public int tableCount(TapConnectionContext context) { return 2; }
+                }
+                """.formatted(channel));
+    }
+
+    public static Path cdcCapabilityProbeSource(Path dir, String channel) {
+        return SyntheticJar.compileToJar(dir, "synthetic.CapabilityProbe", """
+                package synthetic;
+                import io.tapdata.pdk.apis.TapConnector;
+                import io.tapdata.pdk.apis.context.TapConnectionContext;
+                import io.tapdata.pdk.apis.entity.ConnectionOptions;
+                import io.tapdata.pdk.apis.entity.TestItem;
+                import io.tapdata.pdk.apis.entity.cdc.*;
+                import io.tapdata.pdk.apis.functions.ConnectorFunctions;
+                import io.tapdata.entity.codec.TapCodecsRegistry;
+                import io.tapdata.entity.schema.TapTable;
+                import java.util.HashMap;
+                import java.util.List;
+                import java.util.Map;
+                import java.util.function.Consumer;
+
+                public class CapabilityProbe implements TapConnector {
+                    public void registerCapabilities(ConnectorFunctions functions, TapCodecsRegistry codecs) {
+                        functions.supportTimestampToStreamOffset((context, timestamp) -> { throw noEffects(); });
+                        functions.supportStreamRead((context, tables, offset, size, consumer) -> { throw noEffects(); });
+                        functions.supportCdcEventCapabilities((context, request) -> {
+                            if (!CdcEventCapabilitiesRequest.STREAM_READ.equals(request.getReadVariant())) {
+                                throw new AssertionError("Unexpected reader variant");
+                            }
+                            var start = request.getStartPosition();
+                            var options = request.getReadOptions();
+                            System.setProperty("%s", start.getKind() + ":" + start.getTimestampEpochMillis()
+                                    + ":" + start.getReaderOffset() + ":" + options.get("cutoffEpochMillis")
+                                    + ":" + options.get("batchSize") + ":" + request.getTableIds());
+                            if (request.getTableIds().contains("with-write")) context.getStateMap().put("test", 1);
+                            var full = new CdcEventCapability(CdcEventEmission.SUPPORTED, CdcBeforeImage.FULL);
+                            var malformed = new CdcEventCapability(CdcEventEmission.UNSUPPORTED, CdcBeforeImage.FULL);
+                            var overrides = new HashMap<String, Map<String, CdcEventCapability>>();
+                            overrides.put("t2", Map.of("UPDATE", malformed, "DELETE", full));
+                            overrides.put("t3", null);
+                            int version = request.getTableIds().contains("future-schema") ? 2 : 1;
+                            return new CdcEventCapabilitiesResult(version,
+                                    Map.of("UPDATE", full, "DELETE", full, "FUTURE_EVENT", full), overrides);
+                        });
+                    }
+
+                    private static AssertionError noEffects() {
+                        return new AssertionError("A capability probe started a source operation");
+                    }
+
+                    public void init(TapConnectionContext context) { throw noEffects(); }
+                    public void stop(TapConnectionContext context) { throw noEffects(); }
+                    public void discoverSchema(TapConnectionContext context, List<String> tables,
+                            int size, Consumer<List<TapTable>> consumer) { throw noEffects(); }
+                    public ConnectionOptions connectionTest(TapConnectionContext context,
+                            Consumer<TestItem> consumer) { throw noEffects(); }
+                    public int tableCount(TapConnectionContext context) { throw noEffects(); }
+                }
+                """.formatted(channel));
     }
 
     /**
@@ -370,6 +518,74 @@ final class Synthetic {
     }
 
     /** Batch-reads two snapshot rows and streams an insert / update / delete; a full source connector. */
+    static Path retryingSnapshotSource(Path dir, String counter, boolean withOffset) {
+        String offset = withOffset ? "1L" : "null";
+        String firstRow = "evs.add(TapInsertRecordEvent.create().table(\"t1\").referenceTime(100L).after(r1));";
+        String register = "functions.supportErrorHandleFunction((context, method, failure) -> {"
+                + "  if (method != io.tapdata.pdk.apis.functions.PDKMethod.SOURCE_BATCH_READ) throw new AssertionError(method);"
+                + "  return io.tapdata.pdk.apis.functions.connection.RetryOptions.create().needRetry(false).beforeRetryMethod(() -> "
+                + "{ ((java.util.concurrent.atomic.AtomicInteger) System.getProperties().get(\"" + counter + ".prepare\")).incrementAndGet();"
+                + "  if (System.getProperties().containsKey(\"" + counter + ".prepareFailure\")) throw new java.io.UncheckedIOException(new java.io.IOException(\"re-open temporarily failed\"));"
+                + "});"
+                + "});"
+                + "functions.supportBatchRead((context, table, offset, size, consumer) -> {"
+                + "  int call = ((java.util.concurrent.atomic.AtomicInteger) System.getProperties().get(\"" + counter + "\")).incrementAndGet();"
+                + "  List<TapEvent> evs = new ArrayList<>();"
+                + row("r1", 1)
+                + row("r2", 2)
+                + "  if (call % 2 == 1) {" + firstRow
+                + "    consumer.accept(evs, " + offset + "); throw new java.io.IOException(\"transient snapshot fault\");"
+                + "  }"
+                + "  if (!java.util.Objects.equals(" + offset + ", offset)) throw new IllegalStateException(\"wrong retry offset\");"
+                + (withOffset ? "" : firstRow)
+                + "  evs.add(TapInsertRecordEvent.create().table(\"t1\").referenceTime(100L).after(r2));"
+                + "  consumer.accept(evs, " + (withOffset ? "2L" : "null") + ");"
+                + "});"
+                + "functions.supportTimestampToStreamOffset((context, time) -> 0L);";
+        return SyntheticJar.compileToJar(dir, "synthetic.RetryingSnapshotSource", source("RetryingSnapshotSource", "", register));
+    }
+
+    static Path asyncFailingStreamSource(Path dir, String channel, boolean interruptDuringDelivery) {
+        String register = "functions.supportTimestampToStreamOffset((context, time) -> 0L);"
+                + "functions.supportStreamRead((context, tables, offset, size, consumer) -> {"
+                + "  consumer.streamReadStarted();"
+                + row("a", 1)
+                + "  var events = List.<TapEvent>of(TapInsertRecordEvent.create().table(\"t1\").referenceTime(1L).after(a));"
+                + "  Thread.ofVirtual().start(() -> { try { consumer.accept(events, 1L); } finally {"
+                + "    ((java.util.concurrent.CountDownLatch) System.getProperties().get(\"" + channel + ".delivered\")).countDown(); } });"
+                + "  if (!((java.util.concurrent.CountDownLatch) System.getProperties().get(\"" + channel + ".entered\")).await(5, java.util.concurrent.TimeUnit.SECONDS))"
+                + "    throw new AssertionError(\"delivery was not admitted\");"
+                + (interruptDuringDelivery ? "" : "  if (!((java.util.concurrent.CountDownLatch) System.getProperties().get(\"" + channel
+                        + ".delivered\")).await(5, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError(\"delivery did not finish\");")
+                + "  throw new java.io.IOException(\"new source interruption\");"
+                + "});";
+        return SyntheticJar.compileToJar(dir, "synthetic.AsyncFailingStreamSource",
+                source("AsyncFailingStreamSource", "", register));
+    }
+
+    static Path recoverySignalStreamSource(Path dir, String channel) {
+        String register = "functions.supportStreamRead((context, tables, offset, size, consumer) -> {"
+                + "  String mode = (String) System.getProperties().get(\"" + channel + ".mode\");"
+                + "  ((java.util.concurrent.CountDownLatch) System.getProperties().get(\"" + channel + ".entered\")).countDown();"
+                + "  if (mode.equals(\"started\") || mode.equals(\"started-heartbeat\")) {"
+                + "    consumer.streamReadStarted();"
+                + "    ((java.util.concurrent.CountDownLatch) System.getProperties().get(\"" + channel + ".started\")).countDown();"
+                + "  }"
+                + "  if (mode.equals(\"started-heartbeat\")) {"
+                + "    consumer.accept(List.of(new io.tapdata.entity.event.control.HeartbeatEvent().init()), null);"
+                + "    ((java.util.concurrent.CountDownLatch) System.getProperties().get(\"" + channel + ".heartbeat\")).countDown();"
+                + "  }"
+                + "  if (mode.equals(\"return\")) {"
+                + "    ((java.util.concurrent.CountDownLatch) System.getProperties().get(\"" + channel + ".ended\")).countDown(); return; }"
+                + "  String command = ((java.util.concurrent.BlockingQueue<String>) System.getProperties().get(\"" + channel + ".commands\")).take();"
+                + "  if (command.equals(\"fail\")) throw new java.io.IOException(\"controlled source interruption\");"
+                + "  if (command.equals(\"return\")) { consumer.streamReadEnded();"
+                + "    ((java.util.concurrent.CountDownLatch) System.getProperties().get(\"" + channel + ".ended\")).countDown(); }"
+                + "});";
+        return SyntheticJar.compileToJar(dir, "synthetic.RecoverySignalStreamSource",
+                source("RecoverySignalStreamSource", "", register));
+    }
+
     static Path emittingSource(Path dir) {
         String register = ""
                 + "functions.supportBatchRead((context, table, offset, size, consumer) -> {"
@@ -1173,6 +1389,20 @@ final class Synthetic {
                 dir, "synthetic.IdentifierRejecting", source("IdentifierRejecting", "", register));
     }
 
+    /** Reports a rejected row through the callback, then successfully flushes the remaining rows. */
+    static Path partiallyRejectedSink(Path dir) {
+        String register = """
+                functions.supportWriteRecord((context, events, table, consumer) -> {
+                    var failed = new io.tapdata.pdk.apis.entity.WriteListResult<io.tapdata.entity.event.dml.TapRecordEvent>();
+                    failed.addError(events.get(0), new IllegalArgumentException("target rejected the row"));
+                    consumer.accept(failed);
+                    consumer.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>(events.size() - 1, 0, 0));
+                });
+                """;
+        return SyntheticJar.compileToJar(dir, "synthetic.PartiallyRejected",
+                source("PartiallyRejected", "", register));
+    }
+
     /** A sink connector whose writeRecord reports each batch in two flushes — proves count accumulation. */
     static Path multiFlushSink(Path dir) {
         String register = "functions.supportWriteRecord((context, events, table, consumer) -> {"
@@ -1246,6 +1476,23 @@ final class Synthetic {
                 + "  public int tableCount(TapConnectionContext c) { return 0; }"
                 + "}";
         return SyntheticJar.compileToJar(dir, "synthetic.StaticThrows", src);
+    }
+
+    static Path refusedInitSource(Path dir, String channel) {
+        String code = source("RefusedInitSource", "",
+                "functions.supportBatchRead((a,b,c,d,e) -> {});functions.supportStreamRead((a,b,c,d,e) -> {});")
+                .replace("public void init(TapConnectionContext c) {}",
+                        "public void init(TapConnectionContext c) { throw (RuntimeException) System.getProperties().get(\""
+                                + channel + "\"); }");
+        return SyntheticJar.compileToJar(dir, "synthetic.RefusedInitSource", code);
+    }
+
+    static Path fatalInitSource(Path dir, String channel) {
+        String code = source("FatalInitSource", "", "functions.supportBatchRead((a,b,c,d,e) -> {});")
+                .replace("public void init(TapConnectionContext c) {}",
+                        "public void init(TapConnectionContext c) { throw (Error) System.getProperties().get(\""
+                                + channel + "\"); }");
+        return SyntheticJar.compileToJar(dir, "synthetic.FatalInitSource", code);
     }
 
     /**
@@ -1540,6 +1787,16 @@ final class Synthetic {
     }
 
     /** A connector whose discoverSchema throws — discovery could not complete, a coded drive failure. */
+    static Path declaredAuthenticationRejectedDiscoverSource(Path dir) {
+        String body = "throw new RuntimeException(new io.tapdata.exception.TapPdkUserPwdInvalidEx(\"demo\", \"fixture\", new java.sql.SQLException(\"password rejected marker\", \"72000\")));";
+        return SyntheticJar.compileToJar(dir, "synthetic.DeclaredAuthenticationDiscover", discoverSource("DeclaredAuthenticationDiscover", body));
+    }
+
+    static Path authenticationRejectedDiscoverSource(Path dir, String sqlState) {
+        String body = "throw new RuntimeException(new java.sql.SQLException(\"password rejected marker\", \"" + sqlState + "\"));";
+        return SyntheticJar.compileToJar(dir, "synthetic.AuthenticationDiscover", discoverSource("AuthenticationDiscover", body));
+    }
+
     static Path throwingDiscoverSource(Path dir) {
         String body = "throw new RuntimeException(\"discover boom\");";
         return SyntheticJar.compileToJar(dir, "synthetic.ThrowingDiscover", discoverSource("ThrowingDiscover", body));

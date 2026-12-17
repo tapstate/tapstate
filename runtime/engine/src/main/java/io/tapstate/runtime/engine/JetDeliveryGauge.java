@@ -1,11 +1,18 @@
 package io.tapstate.runtime.engine;
 
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
+import com.hazelcast.internal.metrics.ProbeLevel;
+import com.hazelcast.internal.metrics.ProbeUnit;
+import com.hazelcast.jet.core.metrics.MetricTags;
+import io.tapstate.core.lifecycle.CdcDeliveryTotals;
 import io.tapstate.core.lifecycle.HistogramValue;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Publishes a sink's delivery readings as run statistics of the job it belongs to, one per table and
@@ -39,6 +46,9 @@ final class JetDeliveryGauge implements DeliveryGauge {
     /** What a per-table newest-settled event time is named, with the table appended. */
     static final String REACHED_PREFIX = "outEventTime.";
 
+    /** What a per-source-binding newest-settled incremental event time is named, with the binding appended. */
+    static final String INCREMENTAL_PREFIX = "incEventTime.";
+
     /** What the moment this sink began counting is named. One per sink, with nothing appended. */
     static final String SINCE_METRIC = "outCountingSince";
 
@@ -55,9 +65,15 @@ final class JetDeliveryGauge implements DeliveryGauge {
     private final Map<String, JobStatistic> deliveredByKey = new HashMap<>();
     private final Map<String, JobStatistic> carriedByTable = new HashMap<>();
     private final Map<String, JobStatistic> reachedByTable = new HashMap<>();
+    private final Map<String, JobStatistic> incrementalBySource = new HashMap<>();
     private final Map<String, JobStatistic> durationParts = new HashMap<>();
     private final Map<String, JobStatistic> waitingByName = new HashMap<>();
-    private JobStatistic since;
+    static final String OLDEST_PENDING_CDC = "cdcOldestPendingWriteEventTime";
+    private volatile long oldestPendingCdc;
+
+    static final String CDC_COUNT = "cdcDeliveryCount";
+    static final String CDC_TOTAL_MILLIS = "cdcDeliveryTotalMillis";
+    private final AtomicReference<CdcSnapshot> cdcDelivery = new AtomicReference<>();
 
     @Override
     public void delivered(Map<String, Map<String, Long>> rowsByTableAndOp) {
@@ -99,6 +115,38 @@ final class JetDeliveryGauge implements DeliveryGauge {
     }
 
     @Override
+    public void incrementalReached(Map<String, Long> lastIncrementalEventBySource) {
+        lastIncrementalEventBySource.forEach((binding, eventTime) ->
+                incrementalBySource.computeIfAbsent(binding, JetDeliveryGauge::incrementalMetricFor).set(eventTime));
+    }
+
+    @Override
+    public void cdcDelivered(CdcDeliveryTotals totals) {
+        CdcSnapshot current = cdcDelivery.get();
+        cdcDelivery.set(new CdcSnapshot(current.startMillis(), totals));
+    }
+
+    @Override
+    public void oldestPendingCdc(long eventMillis) {
+        oldestPendingCdc = eventMillis;
+    }
+
+    void collectCdcDelivery(MetricDescriptor descriptor, MetricsCollectionContext context) {
+        // The collector can run on another thread. Read the start and both totals together.
+        CdcSnapshot snapshot = cdcDelivery.get();
+        if (snapshot != null) {
+            descriptor.withTag(MetricTags.USER, "true");
+            context.collect(descriptor, SINCE_METRIC, ProbeLevel.INFO, ProbeUnit.MS, snapshot.startMillis());
+            context.collect(descriptor, OLDEST_PENDING_CDC, ProbeLevel.INFO, ProbeUnit.MS, oldestPendingCdc);
+            context.collect(descriptor, CDC_COUNT, ProbeLevel.INFO, ProbeUnit.COUNT, snapshot.totals().count());
+            context.collect(descriptor, CDC_TOTAL_MILLIS, ProbeLevel.INFO, ProbeUnit.MS, snapshot.totals().totalMillis());
+        }
+    }
+
+    private record CdcSnapshot(long startMillis, CdcDeliveryTotals totals) {
+    }
+
+    @Override
     public void took(Map<String, HistogramValue> durationByTable) {
         durationByTable.forEach((table, histogram) -> {
             part(DURATION_COUNT_PREFIX + table).set(histogram.count());
@@ -121,10 +169,10 @@ final class JetDeliveryGauge implements DeliveryGauge {
 
     @Override
     public void countingSince(long epochMillis) {
-        if (since == null) {
-            since = new JobStatistic(SINCE_METRIC);
+        if (cdcDelivery.get() == null) {
+            // Cooperative processors can initialize before Jet binds the thread-local metrics API.
+            cdcDelivery.set(new CdcSnapshot(epochMillis, CdcDeliveryTotals.ZERO));
         }
-        since.set(epochMillis);
     }
 
     /**
@@ -164,6 +212,15 @@ final class JetDeliveryGauge implements DeliveryGauge {
         }
         String table = metric.substring(REACHED_PREFIX.length());
         return table.isEmpty() ? null : table;
+    }
+
+    /** The source binding an incremental event-time reading named {@code metric} concerns, or {@code null}. */
+    static String incrementalSourceOf(String metric) {
+        if (!metric.startsWith(INCREMENTAL_PREFIX)) {
+            return null;
+        }
+        String binding = metric.substring(INCREMENTAL_PREFIX.length());
+        return binding.isEmpty() ? null : binding;
     }
 
     /** The table a duration count named {@code metric} concerns, or {@code null} when it is not one. */
@@ -223,5 +280,9 @@ final class JetDeliveryGauge implements DeliveryGauge {
 
     private static JobStatistic reachedMetricFor(String table) {
         return new JobStatistic(REACHED_PREFIX + table);
+    }
+
+    private static JobStatistic incrementalMetricFor(String binding) {
+        return new JobStatistic(INCREMENTAL_PREFIX + binding);
     }
 }

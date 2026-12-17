@@ -10,6 +10,7 @@ import io.tapstate.core.lifecycle.TableSnapshot;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.ProxySelector;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -84,13 +85,23 @@ final class ControlPlane {
     private static final String ERRORS_PREFIX = "errors.";
 
     private final URI baseUrl;
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(TIMEOUT).build();
+    private final HttpClient http;
 
     private String credential;
     private boolean cloudCookie;
 
     ControlPlane(URI baseUrl) {
+        this(baseUrl, HttpClient.newBuilder().connectTimeout(TIMEOUT).build());
+    }
+
+    static ControlPlane direct(URI baseUrl) {
+        return new ControlPlane(baseUrl,
+                HttpClient.newBuilder().connectTimeout(TIMEOUT).proxy(ProxySelector.of(null)).build());
+    }
+
+    private ControlPlane(URI baseUrl, HttpClient http) {
         this.baseUrl = baseUrl;
+        this.http = http;
     }
 
     /** Actual View projection, read with this scenario's original authenticated session. */
@@ -114,8 +125,8 @@ final class ControlPlane {
     boolean alertCenterAvailable() {
         var response = send(authed("/api/alerts/center", "{\"limit\":1}"));
         String code = codeOf(response.body());
-        if ("control.storage-unavailable".equals(code)) return false;
-        if ("io.document-unreadable".equals(code)) {
+        if ("TS0210030".equals(code)) return false;
+        if ("TS0480004".equals(code) || "io.document-unreadable".equals(code)) {
             var params = paramsOf(response.body());
             if ("alert-store".equals(params.get("id")) && "schema-capability".equals(params.get("field"))) {
                 return false;
@@ -201,6 +212,19 @@ final class ControlPlane {
     /** Reads admission through the same native snapshot used by the application. */
     Map<?, ?> storageStatus() {
         var response = send(authed("/api/storage/status", "{}"));
+        return readStorageStatus(response);
+    }
+
+    Optional<Map<?, ?>> storageStatusDuringStartup() {
+        var response = send(authed("/api/storage/status", "{}"));
+        if (response.statusCode() == 503
+                && io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code().equals(codeOf(response.body()))) {
+            return Optional.empty();
+        }
+        return Optional.of(readStorageStatus(response));
+    }
+
+    private static Map<?, ?> readStorageStatus(HttpResponse<String> response) {
         expect(response, 200, "read native storage admission");
         return (Map<?, ?>) JsonReader.parse(response.body());
     }
@@ -231,6 +255,12 @@ final class ControlPlane {
     Optional<Instant> observedAt(String pipelineId) {
         HttpResponse<String> response = send(authedGet("/api/pipelines/" + urlSegment(pipelineId) + "/status"));
         return interpretObservedAt(response.statusCode(), response.body(), pipelineId);
+    }
+
+    Map<?, ?> explain(String pipelineId) {
+        var response = send(authedGet("/api/pipelines/" + urlSegment(pipelineId) + "/explain"));
+        expect(response, 200, "explain pipeline " + pipelineId);
+        return (Map<?, ?>) JsonReader.parse(response.body());
     }
 
     static Optional<Instant> interpretObservedAt(int status, String body, String pipelineId) {
@@ -276,6 +306,12 @@ final class ControlPlane {
      */
     List<Map<String, Object>> preview(
             String pipelineId, String outputId, int rootLimit, String sampleId, List<PreviewDraft> drafts) {
+        return preview(pipelineId, outputId, rootLimit, sampleId, drafts, null);
+    }
+
+    List<Map<String, Object>> preview(
+            String pipelineId, String outputId, int rootLimit, String sampleId, List<PreviewDraft> drafts,
+            String language) {
         List<Map<String, String>> encodedDrafts = drafts.stream()
                 .map(draft -> Map.of("source", draft.source(), "content", draft.content()))
                 .toList();
@@ -285,7 +321,7 @@ final class ControlPlane {
         request.put("rootLimit", rootLimit);
         request.put("sampleId", sampleId);
         request.put("drafts", encodedDrafts);
-        HttpResponse<String> response = send(authed("/api/artifacts:preview", JsonWriter.write(request)));
+        HttpResponse<String> response = sourceResponse("POST", "/api/artifacts:preview", request, null, language);
         expect(response, 200, "preview Pipeline " + pipelineId);
         String contentType = response.headers().firstValue("content-type").orElse("");
         if (!contentType.startsWith("application/x-ndjson")) {
@@ -394,12 +430,15 @@ final class ControlPlane {
     }
 
     /** A fault witness can wait through the driver's transaction retry window, preserving coded refusals. */
-    Optional<List<String>> artifactIdsIfConfigurationAvailable(Duration timeout) {
+    Optional<List<String>> artifactIdsIfConfigurationAvailable(Duration timeout, String... publishedUnavailableCodes) {
         HttpResponse<String> response = send(authedGet("/api/artifacts", timeout));
-        if (response.statusCode() == 503
-                && Set.of(io.tapstate.spi.store.IoError.STORE_UNAVAILABLE.code(),
-                        io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code()).contains(codeOf(response.body()))) {
-            return Optional.empty();
+        if (response.statusCode() == 503) {
+            String code = codeOf(response.body());
+            if (io.tapstate.spi.store.IoError.STORE_UNAVAILABLE.code().equals(code)
+                    || io.tapstate.control.core.ControlError.STORAGE_UNAVAILABLE.code().equals(code)
+                    || java.util.Arrays.asList(publishedUnavailableCodes).contains(code)) {
+                return Optional.empty();
+            }
         }
         return Optional.of(artifactIds(response));
     }
@@ -506,7 +545,8 @@ final class ControlPlane {
         }
         List<String> nodeIds = new ArrayList<>();
         for (Object member : members) {
-            if (member instanceof Map<?, ?> one && one.get("nodeId") instanceof String nodeId) {
+            if (member instanceof Map<?, ?> one && one.get("nodeId") instanceof String nodeId
+                    && !"LOST".equals(one.get("state")) && !"INCOMPATIBLE".equals(one.get("state"))) {
                 nodeIds.add(nodeId);
             }
         }
@@ -881,18 +921,37 @@ final class ControlPlane {
 
     /** The merged catalog that backs the Web list. */
     List<String> pipelineCatalogIds() {
-        HttpResponse<String> response = send(authedGet("/api/pipelines?limit=200&offset=0"));
+        return pipelineCatalogIds(0);
+    }
+
+    List<String> pipelineCatalogIds(int offset) {
+        return pipelineCatalogItems(offset).stream().map(item -> (String) item.get("id")).toList();
+    }
+
+    List<Map<String, Object>> pipelineCatalogItems(int offset) {
+        return readPipelineCatalogItems(offset).stream().map(item -> {
+            if (!(item instanceof Map<?, ?> entry) || !(entry.get("id") instanceof String)) {
+                throw new AssertionError("the pipeline catalog contained an invalid entry: " + item);
+            }
+            return asObject(entry);
+        }).toList();
+    }
+
+    Map<String, Object> pipelineCatalogItem(String id) {
+        for (Object item : readPipelineCatalogItems(0)) {
+            if (item instanceof Map<?, ?> entry && id.equals(entry.get("id"))) return asObject(entry);
+        }
+        throw new AssertionError("Pipeline missing from the catalog: " + id);
+    }
+
+    private List<?> readPipelineCatalogItems(int offset) {
+        HttpResponse<String> response = send(authedGet("/api/pipelines?limit=200&offset=" + offset));
         expect(response, 200, "read the Pipeline catalog");
         if (!(JsonReader.parse(response.body()) instanceof Map<?, ?> map)
                 || !(map.get("items") instanceof List<?> items)) {
             throw new AssertionError("the pipeline catalog was not a list: " + response.body());
         }
-        return items.stream().map(item -> {
-            if (!(item instanceof Map<?, ?> entry) || !(entry.get("id") instanceof String id)) {
-                throw new AssertionError("the pipeline catalog contained an invalid entry: " + item);
-            }
-            return id;
-        }).toList();
+        return items;
     }
 
     /** Removes the applied Pipeline and the exact authoring revision the caller read. */
@@ -957,6 +1016,17 @@ final class ControlPlane {
     /** Removes the artifact {@code id}, offering {@code expectedContentHash} as the version the caller read. */
     void deleteArtifact(String id, String expectedContentHash) {
         expect(send(authedDelete(id, expectedContentHash)), 204, "delete " + id);
+    }
+
+    /** Returns false only when the current server refuses the deletion with its workload claim fence. */
+    boolean deleteArtifactWhenClaimAvailable(String id, String expectedContentHash) {
+        var response = send(authedDelete(id, expectedContentHash));
+        if (response.statusCode() == 500
+                && io.tapstate.spi.store.IoError.WORKLOAD_CLAIM_FENCED.code().equals(codeOf(response.body()))) {
+            return false;
+        }
+        expect(response, 204, "delete " + id);
+        return true;
     }
 
     /**
@@ -1048,6 +1118,16 @@ final class ControlPlane {
                 .map(each -> each instanceof Map<?, ?> row ? row.get("id") : null)
                 .map(String::valueOf)
                 .toList();
+    }
+
+    /** Reads the published model comparison through the authenticated product boundary. */
+    List<?> derivedSchemas(String pipelineId) {
+        HttpResponse<String> response = send(authedGet("/api/pipelines/" + urlSegment(pipelineId) + "/derived-schema"));
+        expect(response, 200, "read derived schemas of " + pipelineId);
+        if (!(JsonReader.parse(response.body()) instanceof List<?> reports)) {
+            throw new AssertionError("derived-schema response is not a list: " + response.body());
+        }
+        return reports;
     }
 
     /** Discovers a source's model, which is what a target table is later derived from. */
@@ -1422,7 +1502,7 @@ final class ControlPlane {
 
     private static boolean refusedAsAlreadyRunning(String body) {
         return JsonReader.parse(body) instanceof Map<?, ?> refusal
-                && "lifecycle.illegal-transition".equals(refusal.get("code"))
+                && "TS0280001".equals(refusal.get("code"))
                 && refusal.get("params") instanceof Map<?, ?> params
                 && PipelineState.RUNNING.name().equals(params.get("from"));
     }
@@ -1621,11 +1701,13 @@ final class ControlPlane {
      * <p>Empty when the pipeline has published no observation yet, on the same terms as {@link #metricsNamed}:
      * not yet is a reading, and a specification asserting a fact waits for it.
      */
-    @SuppressWarnings("unchecked")
     List<Map<String, Object>> metricFacts(String pipelineId) {
         HttpResponse<String> response = send(authedGet("/api/pipelines/" + pipelineId + "/metrics"));
-        int status = response.statusCode();
-        String body = response.body();
+        return interpretMetricFacts(response.statusCode(), response.body(), pipelineId);
+    }
+
+    @SuppressWarnings("unchecked")
+    static List<Map<String, Object>> interpretMetricFacts(int status, String body, String pipelineId) {
         if (status == 404 && MonitorError.NO_OBSERVATION.code().equals(codeOf(body))) {
             return List.of();
         }
@@ -2421,6 +2503,22 @@ final class ControlPlane {
     }
 
     /** The same request as a replacement rather than a submission, for the one face that takes a PUT. */
+    HttpResponse<String> retrySettings() {
+        var response = send(authedGet("/api/retry-settings"));
+        expect(response, 200, "read the cluster retry settings");
+        return response;
+    }
+
+    HttpResponse<String> replaceRetrySettings(long revision, Map<String, Object> defaults) {
+        return replaceRetrySettings(revision, defaults, Map.of());
+    }
+
+    HttpResponse<String> replaceRetrySettings(long revision, Map<String, Object> defaults,
+            Map<String, Map<String, Object>> operations) {
+        return send(authedPut("/api/retry-settings", JsonWriter.write(
+                Map.of("revision", revision, "defaults", defaults, "operations", operations))));
+    }
+
     private HttpRequest authedPut(String path, String body) {
         return authenticate(HttpRequest.newBuilder(baseUrl.resolve(path))
                 .timeout(TIMEOUT)
@@ -2460,8 +2558,22 @@ final class ControlPlane {
 
     /** Leaves an explicitly tested alternative outcome to the calling witness's own assertions. */
     HttpResponse<String> sourceResponse(String method,String path,Map<String,?> body,String etag) {
-        HttpRequest.Builder request = authenticate(HttpRequest.newBuilder(baseUrl.resolve(path)).timeout(TIMEOUT))
+        return sourceResponse(method, path, body, etag, TIMEOUT, null);
+    }
+
+    HttpResponse<String> sourceResponse(String method,String path,Map<String,?> body,String etag,Duration timeout) {
+        return sourceResponse(method, path, body, etag, timeout, null);
+    }
+
+    HttpResponse<String> sourceResponse(String method, String path, Map<String, ?> body, String etag, String language) {
+        return sourceResponse(method, path, body, etag, TIMEOUT, language);
+    }
+
+    private HttpResponse<String> sourceResponse(String method, String path, Map<String, ?> body, String etag,
+                                              Duration timeout, String language) {
+        HttpRequest.Builder request = authenticate(HttpRequest.newBuilder(baseUrl.resolve(path)).timeout(timeout))
                 .header("Content-Type", "application/json");
+        if (language != null) request.header("Accept-Language", language);
         if (etag != null) request.header("If-Match", etag);
         request.method(method, body == null ? HttpRequest.BodyPublishers.noBody()
                 : HttpRequest.BodyPublishers.ofString(JsonWriter.write(body), StandardCharsets.UTF_8));

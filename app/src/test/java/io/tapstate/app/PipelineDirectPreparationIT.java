@@ -27,6 +27,7 @@ import org.testcontainers.utility.DockerImageName;
 import java.time.*;
 import java.util.*;
 import static org.assertj.core.api.Assertions.*;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.*;
 
 /** Native preparation and producer/writer recovery over separate replica sets; no registered connector, running Jet job or target I/O is exercised. */
@@ -69,18 +70,32 @@ class PipelineDirectPreparationIT {
                     var discovered=SourceModelSnapshot.capture(id,List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
                     var inputs=discovered.preparationInputs(scope,pipeline,pipeline,Map.of("input",f.source()));f.preparer(f.configuration,f.cache).prepare(scope,inputs);
                     var original=claims.advanceExecution(claims.readPipeline(scope).orElseThrow().claim(),1,Set.of(OWNER.nodeId())).orElseThrow();var claim=WorkloadClaimFence.from(original);
-                    var run=root.forRun(scope,claim,new ExecutionFence(scope,claim));run.startCapture(id,ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()),discovered);
+                    var run=root.forRun(scope,claim,new ExecutionFence(scope,claim));
+                    startRetainedReader(run, id, ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()), discovered);
                     var saved=run.captureBindings().logged().get("input");long expected=start.equals("earliest")?-1:start.equals("latest")?stores.log().bounds(SrsRingbuffer.ringName(saved.run().miningChainId(),"orders")).largestSequence():0;
                     assertThat(saved.recoveryAfter()).containsEntry("orders",expected);run.stopCapture(id,false);
                     physical.listener.get().onBatch(List.of(Envelope.insert(5,"orders",Map.of("id",3),null)),Optional.of(new SourcePosition("after-"+id)));
                     var next=WorkloadClaimFence.from(claims.advanceExecution(original,1,Set.of(OWNER.nodeId())).orElseThrow());
-                    var restart=root.forRun(scope,next,new ExecutionFence(scope,next));restart.startCapture(id,ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()),discovered);
+                    var restart=root.forRun(scope,next,new ExecutionFence(scope,next));
+                    startRetainedReader(restart, id, ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()), discovered);
                     assertThat(restart.captureBindings().logged().get("input").recoveryAfter()).isEqualTo(saved.recoveryAfter());restart.stopCapture(id,false);
                 }
                 first.stopCapture("flow",false);
             } finally {member.shutdown();}
         });
     }
+
+    private static void startRetainedReader(PipelineCaptureCoordinator run, String id,
+            ArtifactStore artifacts, SourceModelSnapshot models) {
+        // Convergence retries this signal when owner maintenance temporarily defers attachment.
+        await("shared capture readiness for " + id).pollInSameThread()
+                .pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(50)).atMost(Duration.ofSeconds(5))
+                .ignoreException(RingNotOpenYet.class).until(() -> {
+                    run.startCapture(id, artifacts, models);
+                    return true;
+                });
+    }
+
     @ParameterizedTest @ValueSource(strings={"complete","lost-d-reply","new-start"})
     void nativeSharedRecoveryFinalizesTheEndedOriginalAndResumesItsExactAppliedReceipt(String mode) {
         nativeSharedRecoveryCase(mode);
@@ -89,11 +104,10 @@ class PipelineDirectPreparationIT {
         nativeSharedRecoveryCase("ring-reopen");
     }
     private void nativeSharedRecoveryCase(String mode) {
-        withFixture(f -> {
+        withFixture(true, f -> {
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.SNAPSHOT_AND_CDC,"latest",null));
             var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
             f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs());
-            f.configuration.bindings().complete(new StorageSetupScope("cluster","installation","setup",1));
             f.configuration.firstAdmin().create(f.configuration.firstAdmin().load().orElseThrow().scope(),new User("admin","fixture-hash","admin"));
             var claims=f.cache.workloadClaims(f.business());
             var fence=WorkloadClaimFence.from(claims.advanceExecution(claims.readPipeline(f.scope).orElseThrow().claim(),1,Set.of(OWNER.nodeId())).orElseThrow());
@@ -255,43 +269,42 @@ class PipelineDirectPreparationIT {
                 assertThat(stores.chains().load(chain).orElseThrow().checkpoint()).isNotNull();
                 var prepared=f.configuration.capturePreparations().read(f.business(),io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain)).orElseThrow();
                 var captureKey=new WorkloadClaimKey(f.business().clusterId(),WorkloadClaimType.CAPTURE,prepared.captureId());
-                synchronized(coordinator) {
-                    // Remove only these model bodies; all original control and private history remains authoritative.
-                    var bodies=f.cacheDatabase.getCollection("srs_models").find(new Document("_id.chain",chain)).into(new ArrayList<>());
-                    assertThat(bodies).hasSize(2);
-                    for(var body:bodies)assertThat(f.cacheDatabase.getCollection("srs_models").deleteOne(new Document("_id",body.get("_id"))).getDeletedCount()).isOne();
-                    assertThatThrownBy(() -> stores.chains().load(chain)).isInstanceOf(TapstateException.class);
-                    var observed=stores.consumers().inspectSharedRecovery(prepared);assertThat(observed.pipelines().keySet()).containsExactly("flow");
-                    var capture=claims.read(captureKey).orElseThrow();assertThat(capture.leased()).isTrue();
-                    if(missingControls) {
-                        var offsets=f.cacheDatabase.getCollection("srs_consumer_offsets");
-                        var offset=offsets.find(new Document("_id.chain",chain)).first();assertThat(offset).isNotNull();
-                        assertThat(offsets.deleteOne(new Document("_id",offset.get("_id"))).getDeletedCount()).isOne();
-                        assertThatThrownBy(() -> stores.consumers().inspectSharedRecovery(prepared)).isInstanceOf(TapstateException.class);
-                        var damaged=sharedCleanupControls(f);
-                        assertThatThrownBy(() -> first.stopCapture("flow",false)).isInstanceOf(TapstateException.class);
-                        assertThat(physical.closed).hasValue(0);assertThat(coordinator.hasScope(f.scope)).isTrue();
-                        var retainedClaim=claims.read(captureKey).orElseThrow();
-                        assertThat(retainedClaim.claim()).isEqualTo(capture.claim());assertThat(retainedClaim.leased()).isTrue();
-                        assertThat(sharedCleanupControls(f)).isEqualTo(damaged);
-                        return;
-                    }
-                    var before=sharedCleanupControls(f);
-                    assertThatThrownBy(() -> coordinator.retireShared(prepared,observed.captureFence())).isInstanceOf(TapstateException.class);
-                    assertThatThrownBy(() -> coordinator.requireSharedRetired(prepared,observed.captureFence())).isInstanceOf(TapstateException.class);
-                    first.stopCapture("flow",false);
-                    assertThat(physical.closed).hasValue(1);assertThat(first.isCapturing("flow")).isFalse();assertThat(coordinator.hasScope(f.scope)).isFalse();
-                    var ended=claims.read(captureKey).orElseThrow();assertThat(ended.leased()).isFalse();
-                    assertThat(WorkloadClaimFence.from(ended.claim())).isEqualTo(WorkloadClaimFence.from(capture.claim()));
-                    assertThat(ended.claim().executionNodeIds()).isEqualTo(capture.claim().executionNodeIds());
-                    assertThat(sharedCleanupControls(f)).isEqualTo(before);
-                    assertThat(f.cacheDatabase.getCollection("srs_models").countDocuments(new Document("_id.chain",chain))).isZero();
-                    assertThatThrownBy(() -> stores.chains().load(chain)).isInstanceOf(TapstateException.class);
-                    var retained=stores.consumers().inspectSharedRecovery(prepared);
-                    assertThat(retained.consumers()).isEqualTo(observed.consumers());assertThat(retained.captureFence()).isEqualTo(observed.captureFence());
-                    coordinator.retireShared(prepared,retained.captureFence());coordinator.requireSharedRetired(prepared,observed.captureFence());
-                    assertThat(physical.closed).hasValue(1);
+                stopFixtureMaintenance(coordinator);
+                // Remove only these model bodies; all original control and private history remains authoritative.
+                var bodies=f.cacheDatabase.getCollection("srs_models").find(new Document("_id.chain",chain)).into(new ArrayList<>());
+                assertThat(bodies).hasSize(2);
+                for(var body:bodies)assertThat(f.cacheDatabase.getCollection("srs_models").deleteOne(new Document("_id",body.get("_id"))).getDeletedCount()).isOne();
+                assertFreshChainReadReportsMissingModel(f, chain);
+                var observed=stores.consumers().inspectSharedRecovery(prepared);assertThat(observed.pipelines().keySet()).containsExactly("flow");
+                var capture=claims.read(captureKey).orElseThrow();assertThat(capture.leased()).isTrue();
+                if(missingControls) {
+                    var offsets=f.cacheDatabase.getCollection("srs_consumer_offsets");
+                    var offset=offsets.find(new Document("_id.chain",chain)).first();assertThat(offset).isNotNull();
+                    assertThat(offsets.deleteOne(new Document("_id",offset.get("_id"))).getDeletedCount()).isOne();
+                    assertThatThrownBy(() -> stores.consumers().inspectSharedRecovery(prepared)).isInstanceOf(TapstateException.class);
+                    var damaged=sharedCleanupControls(f);
+                    assertThatThrownBy(() -> first.stopCapture("flow",false)).isInstanceOf(TapstateException.class);
+                    assertThat(physical.closed).hasValue(0);assertThat(coordinator.hasScope(f.scope)).isTrue();
+                    var retainedClaim=claims.read(captureKey).orElseThrow();
+                    assertThat(retainedClaim.claim()).isEqualTo(capture.claim());assertThat(retainedClaim.leased()).isTrue();
+                    assertThat(sharedCleanupControls(f)).isEqualTo(damaged);
+                    return;
                 }
+                var before=sharedCleanupControls(f);
+                assertThatThrownBy(() -> coordinator.retireShared(prepared,observed.captureFence())).isInstanceOf(TapstateException.class);
+                assertThatThrownBy(() -> coordinator.requireSharedRetired(prepared,observed.captureFence())).isInstanceOf(TapstateException.class);
+                first.stopCapture("flow",false);
+                assertThat(physical.closed).hasValue(1);assertThat(first.isCapturing("flow")).isFalse();assertThat(coordinator.hasScope(f.scope)).isFalse();
+                var ended=claims.read(captureKey).orElseThrow();assertThat(ended.leased()).isFalse();
+                assertThat(WorkloadClaimFence.from(ended.claim())).isEqualTo(WorkloadClaimFence.from(capture.claim()));
+                assertThat(ended.claim().executionNodeIds()).isEqualTo(capture.claim().executionNodeIds());
+                assertThat(sharedCleanupControls(f)).isEqualTo(before);
+                assertThat(f.cacheDatabase.getCollection("srs_models").countDocuments(new Document("_id.chain",chain))).isZero();
+                assertThatThrownBy(() -> stores.chains().load(chain)).isInstanceOf(TapstateException.class);
+                var retained=stores.consumers().inspectSharedRecovery(prepared);
+                assertThat(retained.consumers()).isEqualTo(observed.consumers());assertThat(retained.captureFence()).isEqualTo(observed.captureFence());
+                coordinator.retireShared(prepared,retained.captureFence());coordinator.requireSharedRetired(prepared,observed.captureFence());
+                assertThat(physical.closed).hasValue(1);
             } finally {member.shutdown();}
         });
     }
@@ -461,59 +474,60 @@ class PipelineDirectPreparationIT {
                 assertCode(() -> firstPhysical.listener.get().onBatch(List.of(Envelope.insert(2,"orders",Map.of("id",99),null)),Optional.of(new SourcePosition("late-closed-tail"))),IoError.CACHE_BUSINESS_FENCED);
                 assertThat(f.cacheDatabase.getCollection("srs_events").countDocuments()).isEqualTo(events);
                 if(!retainedStatus.equals("healthy")) {
-                    synchronized(firstRoot) { synchronized(otherRoot) {
-                        status(f,otherScope,otherFence,retainedStatus.equals("PAUSED")?"PAUSED":"RUNNING");
-                        assertThat(f.cacheDatabase.getCollection("srs_models").deleteMany(new Document("_id.chain",chain)).getDeletedCount()).isPositive();
-                        assertThatThrownBy(() -> stores.chains().load(chain)).isInstanceOf(TapstateException.class);
-                        status(f,f.scope,firstFence,"STOPPED");
-                        // The remote consumer still needs this original physical owner even when model bodies are lost.
-                        var stopped=sharedCleanupControls(f);
-                        first.stopCapture("flow",false);
-                        assertThat(widened.closed).hasValue(0);assertThat(firstRoot.hasScope(f.scope)).isFalse();
-                        assertThat(sharedCleanupControls(f)).isEqualTo(stopped);
-                        var key=new WorkloadClaimKey("cluster",WorkloadClaimType.CAPTURE,
-                                io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain));
-                        assertThat(claims.read(key).orElseThrow().leased()).isTrue();
-                        var prepared=f.configuration.capturePreparations().read(f.business(),key.resourceId()).orElseThrow();
-                        var retained=stores.consumers().inspectSharedRecovery(prepared);
-                        assertThat(retained.pipelines()).containsKeys("flow","other");
-                        assertThatThrownBy(() -> firstRoot.retireShared(prepared,retained.captureFence())).isInstanceOf(TapstateException.class);
+                    stopFixtureMaintenance(firstRoot);
+                    stopFixtureMaintenance(otherRoot);
+                    status(f,otherScope,otherFence,retainedStatus.equals("PAUSED")?"PAUSED":"RUNNING");
+                    assertThat(f.cacheDatabase.getCollection("srs_models").deleteMany(new Document("_id.chain",chain)).getDeletedCount()).isPositive();
+                    assertFreshChainReadReportsMissingModel(f, chain);
+                    status(f,f.scope,firstFence,"STOPPED");
+                    // The remote consumer still needs this original physical owner even when model bodies are lost.
+                    var stopped=sharedCleanupControls(f);
+                    first.stopCapture("flow",false);
+                    assertThat(widened.closed).hasValue(0);assertThat(firstRoot.hasScope(f.scope)).isFalse();
+                    assertThat(sharedCleanupControls(f)).isEqualTo(stopped);
+                    var key=new WorkloadClaimKey("cluster",WorkloadClaimType.CAPTURE,
+                            io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain));
+                    assertThat(claims.read(key).orElseThrow().leased()).isTrue();
+                    var prepared=f.configuration.capturePreparations().read(f.business(),key.resourceId()).orElseThrow();
+                    var retained=stores.consumers().inspectSharedRecovery(prepared);
+                    assertThat(retained.pipelines()).containsKeys("flow","other");
+                    assertThatThrownBy(() -> firstRoot.retireShared(prepared,retained.captureFence())).isInstanceOf(TapstateException.class);
+                    assertThatThrownBy(() -> firstRoot.requireSharedRetired(prepared,retained.captureFence())).isInstanceOf(TapstateException.class);
+                    assertThat(widened.closed).hasValue(0);assertThat(sharedCleanupControls(f)).isEqualTo(stopped);
+                    status(f,otherScope,otherFence,"STOPPED");other.stopCapture("other",false);
+                    var beforeRetirement=sharedCleanupControls(f);
+                    var wrong=new WorkloadClaimFence(key,retained.captureFence().owner(),retained.captureFence().claimGeneration()+1,
+                            retained.captureFence().executionGeneration(),retained.captureFence().topologyRevision());
+                    assertThatThrownBy(() -> firstRoot.retireShared(prepared,wrong)).isInstanceOf(TapstateException.class);
+                    assertThat(widened.closed).hasValue(0);
+                    if(retainedStatus.startsWith("release-")) {
+                        var attempts=new java.util.concurrent.atomic.AtomicInteger();
+                        var unavailable=new TapstateException(IoError.STORE_UNAVAILABLE,Map.of("detail","release response unavailable"),null);
+                        doAnswer(call -> {
+                            if(attempts.incrementAndGet()==1) {
+                                if(retainedStatus.equals("release-after"))call.callRealMethod();
+                                throw unavailable;
+                            }
+                            return call.callRealMethod();
+                        }).when(firstOwnership).release(any());
+                        assertThatThrownBy(() -> firstRoot.retireShared(prepared,retained.captureFence())).isSameAs(unavailable);
                         assertThatThrownBy(() -> firstRoot.requireSharedRetired(prepared,retained.captureFence())).isInstanceOf(TapstateException.class);
-                        assertThat(widened.closed).hasValue(0);assertThat(sharedCleanupControls(f)).isEqualTo(stopped);
-                        status(f,otherScope,otherFence,"STOPPED");other.stopCapture("other",false);
-                        var beforeRetirement=sharedCleanupControls(f);
-                        var wrong=new WorkloadClaimFence(key,retained.captureFence().owner(),retained.captureFence().claimGeneration()+1,
-                                retained.captureFence().executionGeneration(),retained.captureFence().topologyRevision());
-                        assertThatThrownBy(() -> firstRoot.retireShared(prepared,wrong)).isInstanceOf(TapstateException.class);
-                        assertThat(widened.closed).hasValue(0);
-                        if(retainedStatus.startsWith("release-")) {
-                            var attempts=new java.util.concurrent.atomic.AtomicInteger();
-                            var unavailable=new TapstateException(IoError.STORE_UNAVAILABLE,Map.of("detail","release response unavailable"),null);
-                            doAnswer(call -> {
-                                if(attempts.incrementAndGet()==1) {
-                                    if(retainedStatus.equals("release-after"))call.callRealMethod();
-                                    throw unavailable;
-                                }
-                                return call.callRealMethod();
-                            }).when(firstOwnership).release(any());
-                            assertThatThrownBy(() -> firstRoot.retireShared(prepared,retained.captureFence())).isSameAs(unavailable);
-                            assertThatThrownBy(() -> firstRoot.requireSharedRetired(prepared,retained.captureFence())).isInstanceOf(TapstateException.class);
-                            assertThat(widened.closed).hasValue(1);
-                            assertThat(claims.read(key).orElseThrow().leased()).isEqualTo(retainedStatus.equals("release-before"));
-                            assertThat(sharedCleanupControls(f)).isEqualTo(beforeRetirement);
-                        }
-                        firstRoot.retireShared(prepared,retained.captureFence());firstRoot.requireSharedRetired(prepared,retained.captureFence());
-                        assertThat(widened.closed).hasValue(1);var ended=claims.read(key).orElseThrow();assertThat(ended.leased()).isFalse();
-                        assertThat(WorkloadClaimFence.from(ended.claim())).isEqualTo(retained.captureFence());
+                        assertThat(widened.closed).hasValue(1);
+                        assertThat(claims.read(key).orElseThrow().leased()).isEqualTo(retainedStatus.equals("release-before"));
                         assertThat(sharedCleanupControls(f)).isEqualTo(beforeRetirement);
-                    } }
+                    }
+                    firstRoot.retireShared(prepared,retained.captureFence());firstRoot.requireSharedRetired(prepared,retained.captureFence());
+                    assertThat(widened.closed).hasValue(1);var ended=claims.read(key).orElseThrow();assertThat(ended.leased()).isFalse();
+                    assertThat(WorkloadClaimFence.from(ended.claim())).isEqualTo(retained.captureFence());
+                    assertThat(sharedCleanupControls(f)).isEqualTo(beforeRetirement);
                     return;
                 }
                 status(f,f.scope,firstFence,"STOPPED");first.stopCapture("flow",false);assertThat(widened.closed).hasValue(0);
                 widened.listener.get().onBatch(List.of(Envelope.insert(3,"quiet",Map.of("id",3),null)),Optional.of(new SourcePosition("quiet-two")));
                 assertThat(stores.consumers().progress(binding.run().context()).orElseThrow()).isEqualTo(progress);
                 firstRoot.close();assertThat(widened.closed).hasValue(1);
-                awaitNative(() -> !otherPorts.isEmpty());var successor=otherPorts.getFirst();
+                awaitNative(() -> !otherPorts.isEmpty() && otherPorts.getFirst().start.get() != null);
+                var successor = otherPorts.getFirst();
                 assertThat(other.captureFailure("other")).isEmpty();assertThat(successor.start.get()).isEqualTo(CaptureStart.resume(new SourcePosition("quiet-two")));
                 assertThat(stores.chains().load(chain).orElseThrow().epoch()).isEqualTo(3);
                 assertThat(other.captureBindings().logged().get(otherSource.id())).isEqualTo(binding);
@@ -525,6 +539,23 @@ class PipelineDirectPreparationIT {
             assertThat(f.configDatabase.getCollection("capture_preparations").countDocuments()).isOne();
         });
     }
+    private static void assertFreshChainReadReportsMissingModel(Fixture fixture, String chain) {
+        try (var reader = MongoCacheDomain.connect(fixture.cacheConnection, Duration.ofSeconds(5), "srs-model-loss-check")) {
+            var chains = reader.srs(fixture.business(), ACTIVE).chains();
+            assertCode(() -> chains.load(chain), IoError.SRS_MODEL_UNAVAILABLE);
+        }
+    }
+
+    private static void stopFixtureMaintenance(ScopedPipelineCaptureCoordinator coordinator) throws Exception {
+        for (String fieldName : List.of("maintenance", "ownerOperations")) {
+            var field = ScopedPipelineCaptureCoordinator.class.getDeclaredField(fieldName);
+            field.setAccessible(true);
+            var worker = (java.util.concurrent.ExecutorService) field.get(coordinator);
+            worker.shutdown();
+            assertThat(worker.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
     private static void status(Fixture f,PipelineIntentScope scope,WorkloadClaimFence original,String status) {
         var states=f.cache.pipelineStates(scope,original,ACTIVE);var prior=states.read(scope.pipelineId()).orElseThrow();
         assertThat(states.compareAndSwap(scope.pipelineId(),prior.epoch(),status,CLOCK.instant())).isInstanceOf(io.tapstate.core.lifecycle.CasOutcome.Applied.class);
@@ -544,6 +575,16 @@ class PipelineDirectPreparationIT {
                 .map(SrsChainState::checkpoint).map(checkpoint -> checkpoint.position().token())
                 .filter(token::equals).isPresent());
     }
+    private static void stubInitialCapture(CaptureOwnership ownership, Fixture fixture) {
+        var claims = (DeadlineWorkloadClaimStore) fixture.cache.workloadClaims(fixture.business());
+        when(ownership.acquireInitial(any())).thenAnswer(call -> {
+            CaptureId capture = call.getArgument(0);
+            var key = new WorkloadClaimKey(fixture.business().clusterId(), WorkloadClaimType.CAPTURE, capture.value());
+            var attempt = claims.withInitialCaptureAcquisition(key, () -> {}, () -> claims.acquire(key, OWNER, 1, TTL));
+            return new CaptureOwnership.Permit(attempt.acquired(), attempt.claim());
+        });
+    }
+
     private static CaptureOwnership cacheOwnership(Fixture f,WorkloadOwner owner) {
         return cacheOwnership(f, owner, () -> true);
     }
@@ -567,7 +608,7 @@ class PipelineDirectPreparationIT {
     }
     private static io.tapstate.adapters.pdk.ConnectorProvisioner fixtureProvisioner() {return fixtureProvisioner("c".repeat(64));}
     private static io.tapstate.adapters.pdk.ConnectorProvisioner fixtureProvisioner(String hash) {
-        var provisioner=mock(io.tapstate.adapters.pdk.ConnectorProvisioner.class);var ref=new io.tapstate.adapters.pdk.ConnectorRef(List.of(),"not.loaded","2.0.8",null,null,hash,false);
+        var provisioner=mock(io.tapstate.adapters.pdk.ConnectorProvisioner.class,CALLS_REAL_METHODS);var ref=new io.tapstate.adapters.pdk.ConnectorRef(List.of(),"not.loaded","2.0.8",null,null,hash,false);
         when(provisioner.resolve("mongodb")).thenReturn(ref);when(provisioner.resolve("mongodb",hash)).thenReturn(ref);return provisioner;
     }
     private static HazelcastInstance sharedMember(SrsLogStore log) {return sharedMember(log,false);}
@@ -663,7 +704,7 @@ class PipelineDirectPreparationIT {
                 var discovered=new SourceTable(changedTable.name(),changedTable.fields(),changedTable.primaryKey(),changedTable.indexes(),999L);
                 f.cache.schemas(f.business(),ACTIVE).save(new DiscoveredSourceModel("input",f.source().connector(),2,new SourceModel(List.of(discovered,quiet))));
                 var rebuild=new PipelineRebuildCoordinator(new PipelineRebuildCoordinator.Stores(f.configuration.artifacts(),f.cache.schemas(f.business(),ACTIVE),
-                        f.cache,stores.consumers(),f.configuration.rebuilds(),f.cache.pipelineRebuilds(f.business(),ACTIVE)),
+                        f.cache,stores.consumers(),f.configuration.rebuilds(),f.cache.pipelineRebuilds(f.business(),ACTIVE), f.configuration.keyMoveWindows()),
                         new PipelinePrivateNoteRetirement(f.configuration.requiredNotes(),f.configuration.rebuilds(),(held,config,purpose,cluster,guard) -> {throw new AssertionError("unchanged source needs no external retirement");}),
                         () -> f.node,ACTIVE,(request,manifest) -> {assertThat(coordinator.hasScope(f.scope)).isFalse();assertThat(oldPhysical.closed).hasValue(1);},TTL,CLOCK);
                 var prepared=rebuild.rebuild(new PipelineConvergencePass(f.configuration.intents().load("flow").orElseThrow(),firstFence,f.cache,ACTIVE),Optional.empty());
@@ -808,6 +849,7 @@ class PipelineDirectPreparationIT {
             var claims=f.cache.workloadClaims(f.business());var initial=claims.readPipeline(f.scope).orElseThrow().claim();
             var running=claims.advanceExecution(initial,1,Set.of(OWNER.nodeId())).orElseThrow();var original=WorkloadClaimFence.from(running);
             var ownership=mock(CaptureOwnership.class);
+            stubInitialCapture(ownership, f);
             when(ownership.acquire(any())).thenAnswer(call -> {
                 var id=call.getArgument(0,CaptureId.class);var attempt=claims.acquire(new WorkloadClaimKey("cluster",WorkloadClaimType.CAPTURE,id.value()),OWNER,1,TTL);
                 return new CaptureOwnership.Permit(attempt.acquired(),attempt.claim());
@@ -832,6 +874,8 @@ class PipelineDirectPreparationIT {
                 var artifacts=ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts());var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
                 var first=coordinator.forRun(f.scope,original,new ExecutionFence(f.scope,original));first.startCapture("flow",artifacts,models);awaitLoadedCounts(first);awaitStarted(ports.getFirst().direct);
                 var one=first.captureBindings().direct().get("input");assertThat(one.snapshotEpoch()).isOne();assertThat(one.epoch()).isOne();
+                assertThat(first.recoveryStreams("flow")).containsExactlyInAnyOrder("orders", "quiet");
+                assertThat(first.recoverySourcesAccepted("flow")).isFalse();
                 assertThat(buffer.drain(first.captureBindings().bufferKey("input"),SrsRingbuffer.ringName(one.context().channelId(),"orders")))
                         .singleElement().satisfies(row -> assertThat(row.position().order()).isEqualTo(SourceOrder.snapshotRow(1)));
                 var firstFactory=copied(new ScopedSrsSinkAckFactory(Map.of(),Map.of("orders",new ScopedDirectSinkAckFactory.Source(one,"orders"),"quiet",new ScopedDirectSinkAckFactory.Source(one,"quiet")),"first-snapshot"));
@@ -853,17 +897,23 @@ class PipelineDirectPreparationIT {
                 assertThat(mixed.tables().get("quiet").stage()).isEqualTo(io.tapstate.core.lifecycle.InitialLoad.Stage.LANDING);
                 assertThat(mixed.phase(io.tapstate.core.lifecycle.PipelineState.RUNNING)).isEqualTo(io.tapstate.core.lifecycle.InitialLoad.Phase.MIXED);
                 ports.getFirst().direct.listener.get().onBatch(List.of(Envelope.insert(1,"orders",Map.of("id",2),null)),Optional.of(new SourcePosition("settled")));
+                assertThat(first.recoverySourcesAccepted("flow")).isTrue();
                 var changes=buffer.drain(first.captureBindings().bufferKey("input"),SrsRingbuffer.ringName(one.context().channelId(),"orders"));
                 firstAck.advance("orders",changes.getFirst().position(),original);awaitTold(ports.getFirst().direct,"settled");first.stopCapture("flow",false);
                 var next=WorkloadClaimFence.from(claims.advanceExecution(running,1,Set.of(OWNER.nodeId())).orElseThrow());
                 var second=coordinator.forRun(f.scope,next,new ExecutionFence(f.scope,next));second.startCapture("flow",artifacts,models);awaitLoadedCounts(second);awaitStarted(ports.getLast().direct);
                 var two=second.captureBindings().direct().get("input");assertThat(two.epoch()).isEqualTo(2);assertThat(two.snapshotEpoch()).isOne();assertThat(two.loadEpoch()).isOne();
+                assertThat(second.recoverySourcesAccepted("flow")).isFalse();
                 assertThat(ports.getLast().reads).containsExactly("quiet");assertThat(ports.getLast().request.get().replayAnchor()).isEqualTo(new SourcePosition("sampled-original"));
                 assertThat(ports.getLast().direct.start.get()).isEqualTo(CaptureStart.resume(new SourcePosition("settled")));
                 assertThat(second.snapshotProgress("flow").byTable().get("orders").rowsDone()).isOne();assertThat(second.snapshotProgress("flow").byTable().get("quiet").rowsDone()).isZero();
                 var secondFactory=copied(new ScopedSrsSinkAckFactory(Map.of(),Map.of("orders",new ScopedDirectSinkAckFactory.Source(two,"orders"),"quiet",new ScopedDirectSinkAckFactory.Source(two,"quiet")),"second-snapshot"));
                 secondFactory.beginRun(member,Map.of("orders",List.of("writer"),"quiet",List.of("writer")),next);
+                assertThat(secondFactory.completedSnapshotInputs(member, Set.of("orders", "quiet")))
+                        .containsExactly("orders");
                 assertThat(second.loadDelivered("flow")).isFalse();secondFactory.resolve(member).forWriter("writer").bounded("quiet",SourceOrder.snapshotRow(1),next);
+                assertThat(secondFactory.completedSnapshotInputs(member, Set.of("orders", "quiet")))
+                        .containsExactlyInAnyOrder("orders", "quiet");
                 assertThat(second.loadDelivered("flow")).isTrue();second.stopCapture("flow",false);
             }
             assertThat(f.cacheDatabase.getCollection("srs_chains").countDocuments()).isZero();
@@ -911,6 +961,7 @@ class PipelineDirectPreparationIT {
             var claims=f.cache.workloadClaims(f.business());var initial=claims.readPipeline(f.scope).orElseThrow().claim();
             var running=claims.advanceExecution(initial,1,Set.of(OWNER.nodeId())).orElseThrow();var original=WorkloadClaimFence.from(running);
             var ownership=mock(CaptureOwnership.class);
+            stubInitialCapture(ownership, f);
             when(ownership.acquire(any())).thenAnswer(call -> {
                 var id=call.getArgument(0,CaptureId.class);
                 var attempt=claims.acquire(new WorkloadClaimKey("cluster",WorkloadClaimType.CAPTURE,id.value()),OWNER,1,TTL);
@@ -964,6 +1015,225 @@ class PipelineDirectPreparationIT {
             assertThat(f.cacheDatabase.getCollection("snapshot_orders").find().first().getLong("order")).isZero();
         });
     }
+    @Test void stoppedSnapshotSwitchVerifiesBothPrivateReadersBeforePublishing() {
+        stoppedPrivateSwitchWaitsForBothReadersAndAllocatesTheirWindowsTogether(true);
+    }
+
+    @Test void stoppedCdcOnlySwitchVerifiesBothPrivateReadersBeforePublishing() {
+        stoppedPrivateSwitchWaitsForBothReadersAndAllocatesTheirWindowsTogether(false);
+    }
+
+    private void stoppedPrivateSwitchWaitsForBothReadersAndAllocatesTheirWindowsTogether(boolean snapshot) {
+        withFixture(f -> {
+            var peer = source("peer", "second", null);
+            var parser = new io.tapstate.core.dsl.DslParser();
+            var definition = """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: [{id: input, srs: false}, {id: peer, srs: false}]
+                    settings: {read_mode: %s, start_from: latest}
+                    serve:
+                      from: [input.orders, peer.quiet]
+                      sync: [{id: copy, source: archive, on_full_load: clear}]
+                    """.formatted(snapshot ? "snapshot_and_cdc" : "cdc_only");
+            var pipeline = (PipelineResource) parser.parse(definition);
+            var candidate = (PipelineResource) parser.parse(definition.replace("id: copy,", "id: copy, match_fields: [id],"));
+            f.configuration.artifacts().create(peer);
+            f.configuration.artifacts().save(pipeline);
+            var sources = Map.of("input", f.source(), "peer", peer);
+            var tables = Map.of("orders", new SourceTable("orders", List.of(new SourceField("id", "INT")), List.of("id"), List.of()),
+                    "quiet", new SourceTable("quiet", List.of(new SourceField("id", "INT")), List.of("id"), List.of()));
+            var selectedTable = Map.of("input", "orders", "peer", "quiet");
+            for (var id : sources.keySet()) {
+                f.cache.schemas(f.business(), ACTIVE).save(new DiscoveredSourceModel(id, "mongodb", 0, new SourceModel(List.copyOf(tables.values()))));
+            }
+            var models = SourceModelSnapshot.capture("flow", sources.values(), f.cache.schemas(f.business(), ACTIVE));
+            var inputs = models.preparationInputs(f.scope, pipeline, pipeline, sources);
+            f.preparer(f.configuration, f.cache).prepare(f.scope, inputs);
+            var claims = f.cache.workloadClaims(f.business());
+            var initial = claims.readPipeline(f.scope).orElseThrow().claim();
+            var running = claims.advanceExecution(initial, 1, Set.of(OWNER.nodeId())).orElseThrow();
+            var original = WorkloadClaimFence.from(running);
+            var ports = new ConcurrentHashMap<String, DirectPort>();
+            var buffer = new SnapshotBuffer(8);
+            var channels = f.cache.directChannels(f.business(), ACTIVE);
+            var sourceViews = mock(SrsStoreViews.class, org.mockito.AdditionalAnswers.delegatesTo(f.cache));
+            var retried = new java.util.concurrent.atomic.AtomicBoolean();
+            doAnswer(call -> {
+                var actual = f.cache.directChannels(call.getArgument(0), call.getArgument(1));
+                var observed = spy(actual);
+                doAnswer(publication -> {
+                    publication.callRealMethod();
+                    // Lose the successful return before either listener can advance. Repeat the same request.
+                    Map<String, DirectChannelProgress> stopped = publication.getArgument(0);
+                    var committed = stopped.values().stream().map(row -> channels.load(row.context())).toList();
+                    publication.callRealMethod();
+                    assertThat(stopped.values().stream().map(row -> channels.load(row.context())).toList()).isEqualTo(committed);
+                    retried.set(true);
+                    return null;
+                }).when(observed).beginRetainedCaptures(anyMap(), anyMap(), any(), any());
+                return observed;
+            }).when(sourceViews).directChannels(any(), any());
+            var artifacts = ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts());
+            var member = mock(HazelcastInstance.class);
+            when(member.getUserContext()).thenReturn(new ConcurrentHashMap<>());
+            try (var authorization = ExecutionAuthorization.scoped(f.business(), claims, Duration.ofSeconds(2), System::nanoTime, () -> true);
+                    var runtime = new NativeSrsCaptureRunUnit(f.business(), f.cache.srs(f.business(), ACTIVE), member);
+                    var coordinator = new ScopedPipelineCaptureCoordinator(new ScopedPipelineCaptureCoordinator.Stores(f.business(),
+                            f.cache, sourceViews, f.configuration.capturePreparations(), f.cache.capturePreparations(f.business(), ACTIVE),
+                            f.configuration.requiredNotes()), new ScopedPipelineCaptureCoordinator.Execution(() -> Optional.of(f.node),
+                                    authorization, cacheOwnership(f, OWNER), Duration.ofSeconds(10), ACTIVE, CLOCK),
+                            runtime, buffer, fixtureProvisioner(), (fixed, config, guard, preparation, stream) -> {
+                                var id = config.node().nodeId();
+                                if (preparation != null) {
+                                    var load = new NativeDirectSnapshotPort(guard, preparation, "cut-" + id, "cut-" + id, ACTIVE);
+                                    assertThat(ports.putIfAbsent(id, load.direct)).isNull();
+                                    return load;
+                                }
+                                if (stream != null) stream.prepare(Map.of(selectedTable.get(id), tables.get(selectedTable.get(id))));
+                                var port = new DirectPort("cut-" + id);
+                                assertThat(ports.putIfAbsent(id, port)).isNull();
+                                return port;
+                            });
+                    var workers = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+                var first = coordinator.forRun(f.scope, original, new ExecutionFence(f.scope, original));
+                first.startCapture("flow", artifacts, models);
+                if (snapshot) for (var port : ports.values()) awaitStarted(port);
+                var prior = new LinkedHashMap<String, DirectChannelProgress>();
+                first.captureBindings().direct().forEach((alias, binding) -> {
+                    assertThat(channels.beginWriterRun(binding.context(), 1, "old", Map.of(
+                            selectedTable.get(alias), List.of("writer")), original)).isTrue();
+                    if (snapshot) {
+                        for (var table : binding.tables()) {
+                            assertThat(channels.advanceWriter(binding.context(), 1, "old", table, "writer",
+                                    new WriterProgress(SourceOrder.snapshotRow(1), null), original)).isTrue();
+                        }
+                    }
+                    prior.put(alias, channels.load(binding.context()));
+                });
+                assertThat(prior).containsOnlyKeys("input", "peer");
+                first.stopCapture("flow", false);
+                var sinks = f.cache.sinkPreparations(f.scope, original, ACTIVE);
+                var physical = new io.tapstate.core.common.PreparedTargetModel("orders",
+                        List.of(new io.tapstate.core.common.PreparedTargetModel.Field("id", "INT", true, null, null, null)), List.of());
+                var targets = List.of("orders", "quiet").stream().map(table -> new SinkPreparationStore.Input(
+                        new SinkPreparationStore.Key(f.scope, PipelineNode.Purpose.SYNC, "copy", table),
+                        table.equals("orders") ? physical.modelHash() : "a".repeat(64), OnFullLoad.CLEAR, snapshot)).toList();
+                sinks.prepareTargets(targets, List.of(new SinkPreparationStore.Prepared(targets.getFirst(), physical.canonical())));
+                for (var target : targets) sinks.complete(sinks.begin(target), new SinkPreparationStore.Result(false));
+                var selected = targets.stream().map(target -> new SinkPreparationStore.Input(target.key(),
+                        target.modelHash(), target.policy(), target.fullLoad(), List.of("id"), "b".repeat(64))).toList();
+                var baseline = f.cache.stoppedTargetBatch(f.scope, original, inputs, ACTIVE, selected);
+                f.configuration.artifacts().save(candidate);
+                var updated = ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts());
+                assertThat(StoreBackedDagSource.retainedMatchDefinition(
+                        StoredArtifacts.requirePipeline(updated, "flow"), baseline))
+                        .isEqualTo(StoredArtifacts.requirePipeline(artifacts, "flow"));
+                var proposed = models.preparationInputs(f.scope, candidate, candidate, sources);
+                var change = new SinkPreparationStore.MatchFieldChange(baseline, proposed, selected.reversed(),
+                        SinkPreparationStore.MatchLayout.of(candidate.serve()));
+                var receipts = f.cacheDatabase.getCollection("sink_preparations");
+                var last = new Document("_id", receipts.find().sort(new Document("_id", -1)).first().get("_id"));
+                var next = WorkloadClaimFence.from(claims.advanceExecution(running, 1, Set.of(OWNER.nodeId())).orElseThrow());
+                var execution = new ExecutionFence(f.scope, next);
+                var offsets = f.cacheDatabase.getCollection("direct_channel_offsets");
+                var second = new Document("_id.sourceId", "peer");
+                for (var attempt : List.of("stop-quiet", "retire-quiet", "failed-reader",
+                        "lost-after-attach", "changed-receipt", "changed-target", "success")) {
+                    ports.clear();
+                    var checks = new java.util.concurrent.atomic.AtomicInteger();
+                    var run = coordinator.forRetainedRun(execution, change, new StoppedWriterCoverage(Map.copyOf(prior), Map.of()),
+                            checks::incrementAndGet, () -> {
+                        for (var old : prior.values()) assertThat(channels.load(old.context())).isEqualTo(old);
+                        if (attempt.equals("lost-after-attach")) {
+                            ports.get("peer").listener.get().onError(new IllegalStateException("lost after attachment"));
+                        }
+                        if (attempt.equals("changed-target")) {
+                            assertThat(receipts.updateOne(last, new Document("$set", new Document("result.created", true))).getModifiedCount()).isOne();
+                        }
+                        if (attempt.equals("changed-receipt")) {
+                            assertThat(offsets.updateOne(second, new Document("$inc", new Document("revision", 1L))).getModifiedCount()).isOne();
+                        }
+                        return Map.of();
+                    }, Duration.ofSeconds(10));
+                    var start = workers.submit(() -> run.startCapture("flow", updated, models));
+                    await().atMost(Duration.ofSeconds(10)).until(() -> start.isDone()
+                            || ports.size() == 2 && ports.values().stream().allMatch(p -> p.listener.get() != null));
+                    if (start.isDone()) start.get();
+                    assertThat(workers.submit(() -> coordinator.hasScope(f.scope)).get(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                    assertThat(coordinator.hasPipelineWork("flow")).isTrue();
+                    assertThat(coordinator.hasOtherPipelineWork("flow", execution)).isFalse();
+                    var callbacks = new ArrayList<java.util.concurrent.Future<?>>();
+                    for (var id : List.of("input", "peer")) {
+                        var port = ports.get(id);
+                        assertThat(port.start.get()).isEqualTo(CaptureStart.resume(new SourcePosition("cut-" + id)));
+                        assertThat(channels.load(prior.get(id).context())).isEqualTo(prior.get(id));
+                        if (id.equals("peer") && attempt.equals("stop-quiet")) {
+                            workers.submit(() -> run.stopCapture("flow", false)).get(5, java.util.concurrent.TimeUnit.SECONDS);
+                        } else if (id.equals("peer") && attempt.equals("retire-quiet")) {
+                            assertThat(coordinator.retireExact(execution, next)).isFalse();
+                        } else if (id.equals("peer") && attempt.equals("failed-reader")) {
+                            port.listener.get().onError(new IllegalStateException("log expired"));
+                        } else {
+                            callbacks.add(workers.submit(() -> port.listener.get().onBatch(
+                                    List.of(Envelope.insert(1, selectedTable.get(id), Map.of("id", id), null)),
+                                    Optional.of(new SourcePosition("next-" + id)))));
+                        }
+                    }
+                    if (!attempt.equals("success")) {
+                        var failure = org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.ExecutionException.class,
+                                () -> start.get(10, java.util.concurrent.TimeUnit.SECONDS));
+                        assertThat(failure.getCause()).isInstanceOfSatisfying(TapstateException.class, refused -> {
+                            if (attempt.equals("retire-quiet"))
+                                assertThat(refused.code()).isEqualTo(CaptureError.RECOVERY_PROGRESS_UNPROVEN);
+                        });
+                        for (var callback : callbacks) {
+                            assertThatThrownBy(() -> callback.get(5, java.util.concurrent.TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class);
+                        }
+                        if (attempt.equals("changed-receipt")) {
+                            assertThat(offsets.updateOne(second, new Document("$inc", new Document("revision", -1L))).getModifiedCount()).isOne();
+                        }
+                        if (attempt.equals("changed-target")) {
+                            assertThat(receipts.updateOne(last, new Document("$set", new Document("result.created", false))).getModifiedCount()).isOne();
+                        }
+                        assertThat(f.cache.stoppedTargetBatch(f.scope, next, inputs, ACTIVE, null)).isEqualTo(baseline);
+                        for (var old : prior.values()) assertThat(channels.load(old.context())).isEqualTo(old);
+                        assertThat(run.isCapturing("flow")).isFalse();
+                        if (attempt.equals("retire-quiet")) assertThat(coordinator.retireExact(execution, next)).isTrue();
+                        continue;
+                    }
+                    start.get(10, java.util.concurrent.TimeUnit.SECONDS);
+                    for (var callback : callbacks) callback.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                    assertThat(checks).hasValue(2);
+                    assertThat(retried).isTrue();
+                    var switched = f.cache.stoppedTargetBatch(f.scope, next, proposed, ACTIVE, null);
+                    assertThat(StoreBackedDagSource.retainedMatchDefinition(pipeline, switched)).isEqualTo(candidate);
+                    assertThat(switched.modeled()).containsExactly(targets.getFirst().key());
+                    var reopened = f.cache.sinkPreparations(f.scope, next, ACTIVE);
+                    assertThat(reopened.retainedModel(targets.getFirst().key(), OnFullLoad.CLEAR, snapshot, proposed)
+                            .orElseThrow().canonical()).isEqualTo(physical.canonical());
+                    assertThat(switched.receipts()).extracting(SinkPreparationStore.Snapshot::input)
+                            .containsExactlyInAnyOrderElementsOf(selected);
+                    assertThat(switched.receipts()).usingRecursiveComparison().ignoringFields("input").isEqualTo(baseline.receipts());
+                    assertThatThrownBy(() -> f.cache.stoppedTargetBatch(f.scope, next, inputs, ACTIVE, null))
+                            .isInstanceOf(TapstateException.class);
+                    assertThat(run.loadDelivered("flow")).isTrue();
+                    run.captureBindings().direct().forEach((id, binding) -> {
+                        assertThat(binding.epoch()).isEqualTo(2);
+                        assertThat(binding.snapshotEpoch()).isEqualTo(snapshot ? 1L : 0L);
+                        assertThat(channels.load(binding.context()).resumeToken()).isEqualTo("cut-" + id);
+                        assertThat(channels.pending(binding.context(), 2)).extracting(batch -> batch.boundary().token())
+                                .containsExactly("next-" + id);
+                        var rows = buffer.drain(run.captureBindings().bufferKey(id), SrsRingbuffer.ringName(binding.context().channelId(), selectedTable.get(id)));
+                        assertThat(rows).extracting(row -> row.after().get("id")).containsExactly(id);
+                    });
+                    run.stopCapture("flow", false);
+                }
+            }
+        });
+    }
+
     @Test void actualScopedCoordinatorUsesNativePreparationNotesAndCountsAcrossAKeepStateRestart() {
         withFixture(f -> {
             var definition=(PipelineResource)new io.tapstate.core.dsl.DslParser().parse("""
@@ -984,6 +1254,7 @@ class PipelineDirectPreparationIT {
             var claims=f.cache.workloadClaims(f.business()); var initial=claims.readPipeline(f.scope).orElseThrow().claim();
             var running=claims.advanceExecution(initial,1,Set.of(OWNER.nodeId())).orElseThrow(); var original=WorkloadClaimFence.from(running);
             var ownership=mock(CaptureOwnership.class);
+            stubInitialCapture(ownership, f);
             when(ownership.acquire(any())).thenAnswer(call -> {
                 var id=call.getArgument(0,CaptureId.class);
                 var attempt=claims.acquire(new WorkloadClaimKey(f.scope.clusterId(),WorkloadClaimType.CAPTURE,id.value()),OWNER,1,TTL);
@@ -1045,8 +1316,11 @@ class PipelineDirectPreparationIT {
     }
     private static List<SinkPreparationStore.Input> buildBoundedDag(Fixture f,
             io.tapstate.adapters.pdk.ConnectorProvisioner provisioner,PipelineCaptureBindings bindings) {
-        var mixed=mock(StorePort.class);when(mixed.artifacts()).thenReturn(f.configuration.artifacts());
-        when(mixed.schemas()).thenReturn(f.cache.schemas(f.business(),ACTIVE));
+        var mixed = mock(ThreeLayerStorePort.class);
+        when(mixed.artifacts()).thenReturn(f.configuration.artifacts());
+        var schemas = f.cache.schemas(f.business(), ACTIVE);
+        when(mixed.schemas()).thenReturn(schemas);
+        when(mixed.startSchemas()).thenReturn(f.cache.admittedStartSchemas(f.business(), ACTIVE));
         var views=mock(PipelineStoreViews.class,org.mockito.AdditionalAnswers.delegatesTo(f.cache));
         var inputs=new AtomicReference<List<SinkPreparationStore.Input>>();
         doAnswer(call -> {
@@ -1526,7 +1800,9 @@ class PipelineDirectPreparationIT {
         }
     }
 
-    private static void withFixture(Scenario scenario) {
+    private static void withFixture(Scenario scenario) { withFixture(false, scenario); }
+
+    private static void withFixture(boolean publishClusterHistory, Scenario scenario) {
         String suffix = UUID.randomUUID().toString().replace("-",""); var configName = "direct_cfg_"+suffix; var cacheName = "direct_cache_"+suffix;
         try (var configClient = MongoClients.create(CONFIG.getReplicaSetUrl()); var cacheClient = MongoClients.create(CACHE.getReplicaSetUrl())) {
             var configDb = configClient.getDatabase(configName); var cacheDb = cacheClient.getDatabase(cacheName);
@@ -1537,13 +1813,34 @@ class PipelineDirectPreparationIT {
                 var master = new SourceResource(StorageBinding.defaultSourceId(StorageBinding.Mode.OP),null,"mongodb",Map.of("uri","mongodb://master.invalid/master"),null,null,null,null);
                 var committed = configuration.bindings().commitWithFirstCache(new StorageSetupScope("cluster","installation","setup",1),StorageBinding.Mode.OP,cacheConnection,master);
                 var business = committed.preparation().businessScope(); cache.prepareFirstAuth(committed.firstCreation().orElseThrow()); cache.prepareInitialBusiness(committed.preparation(),ACTIVE);
+                if (publishClusterHistory) {
+                    configuration.bindings().complete(committed.binding().setup());
+                    configuration.prepareClusterRecoveryStorage(committed.preparation(), cache, ACTIVE);
+                }
                 configuration.artifacts().create(source("input","x",null)); configuration.artifacts().create(pipeline("input",false,ReadMode.CDC_ONLY,"latest",null));
                 var scope = new PipelineIntentScope(business.clusterId(),business.bindingVersion(),business.cacheIncarnation(),"flow",1);
-                var node = WorkloadClaimFence.from(cache.workloadClaims(business).acquire(new WorkloadClaimKey("cluster",WorkloadClaimType.NODE_SESSION,OWNER.nodeId()),OWNER,1,TTL).claim());
-                scenario.run(new Fixture(configuration,cache,configDb,cacheDb,cacheConnection,scope,node));
+                var claims = (DeadlineWorkloadClaimStore) cache.workloadClaims(business);
+                var node = WorkloadClaimFence.from(claims.acquire(new WorkloadClaimKey("cluster",WorkloadClaimType.NODE_SESSION,OWNER.nodeId()),OWNER,1,TTL).claim());
+                try (var claimDrain = (AutoCloseable) () -> closeCacheClaims(cache, claims)) {
+                    scenario.run(new Fixture(configuration,cache,configDb,cacheDb,cacheConnection,scope,node));
+                }
             } finally { configDb.drop(); cacheDb.drop(); }
         } catch (RuntimeException | Error failure) { throw failure; }
         catch (Exception failure) { throw new AssertionError(failure); }
+    }
+    static void closeCacheClaims(MongoCacheDomain cache, DeadlineWorkloadClaimStore claims) {
+        try { cache.close(); }
+        catch (TapstateException busy) {
+            if (busy.code() != IoError.WORKLOAD_CLAIM_FENCED) throw busy;
+            // The refused close stops new admission; original I/O and transaction cleanup must finish.
+            try {
+                claims.awaitQuiescence(System.nanoTime() + Duration.ofSeconds(5).toNanos());
+                cache.close();
+            } catch (RuntimeException | Error unresolved) {
+                if (unresolved != busy) unresolved.addSuppressed(busy);
+                throw unresolved;
+            }
+        }
     }
     private record Fixture(MongoConfigurationDomain configuration,MongoCacheDomain cache,MongoDatabase configDatabase,MongoDatabase cacheDatabase,
             StorageBinding.Connection cacheConnection,PipelineIntentScope scope,WorkloadClaimFence node) {

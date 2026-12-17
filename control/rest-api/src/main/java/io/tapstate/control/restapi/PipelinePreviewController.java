@@ -5,6 +5,7 @@ import io.tapstate.control.core.PipelinePreviewEvent;
 import io.tapstate.control.core.PipelinePreviewCommand;
 import io.tapstate.control.core.PipelinePreviewSession;
 import io.tapstate.control.core.PipelinePreviewService;
+import io.tapstate.messages.MessageCatalog;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpHeaders;
@@ -24,8 +25,11 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -35,7 +39,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 class PipelinePreviewController {
 
     private static final Set<String> REQUEST_FIELDS =
-            Set.of("pipelineId", "outputId", "rootLimit", "sampleId", "drafts");
+            Set.of("pipelineId", "outputId", "rootLimit", "sampleId", "drafts", "draftModel");
     private static final Set<String> DRAFT_FIELDS = Set.of("source", "content", "expectedContentHash");
     static final int MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 
@@ -55,9 +59,9 @@ class PipelinePreviewController {
             throw MalformedRequest.rejecting("preview request exceeds the 4 MiB limit", null);
         }
         byte[] bytes = readBounded(request.getInputStream(), MAX_REQUEST_BYTES);
-        PipelinePreviewCommand command = parse(decodeRequest(bytes, json));
+        PipelinePreviewCommand command = parse(decodeRequest(bytes, json), json);
         PreviewResponse response = new PreviewResponse(json, previews.open(AuthenticatedCaller.subject(), command),
-                servletResponse);
+                servletResponse, ApiExceptionHandler.localeFor(request));
         try {
             WebAsyncUtils.getAsyncManager(request).registerCallableInterceptor(response, response);
             return ResponseEntity.ok()
@@ -81,12 +85,15 @@ class PipelinePreviewController {
         private final ObjectMapper json;
         private final PipelinePreviewSession stream;
         private final HttpServletResponse servletResponse;
+        private final Locale locale;
         private final AtomicBoolean closed = new AtomicBoolean();
 
-        private PreviewResponse(ObjectMapper json, PipelinePreviewSession stream, HttpServletResponse servletResponse) {
+        private PreviewResponse(ObjectMapper json, PipelinePreviewSession stream, HttpServletResponse servletResponse,
+                                Locale locale) {
             this.json = json;
             this.stream = stream;
             this.servletResponse = servletResponse;
+            this.locale = locale;
         }
 
         @Override
@@ -94,7 +101,7 @@ class PipelinePreviewController {
             PreviewResponse owner = this;
             try (owner) {
                 // The framework can suppress output-stream flushes; commit each event through the servlet.
-                writeEvents(json, output, stream, servletResponse::flushBuffer);
+                writeEvents(json, output, stream, servletResponse::flushBuffer, locale);
             }
         }
 
@@ -138,7 +145,7 @@ class PipelinePreviewController {
         return bytes;
     }
 
-    static PipelinePreviewCommand parse(Map<?, ?> body) {
+    static PipelinePreviewCommand parse(Map<?, ?> body, ObjectMapper json) {
         if (body == null) {
             throw MalformedRequest.rejecting("request body is required", null);
         }
@@ -166,7 +173,41 @@ class PipelinePreviewController {
                     content,
                     optionalText(draft.get("expectedContentHash"), "expectedContentHash must be a string")));
         }
-        return new PipelinePreviewCommand(pipelineId, outputId, rootLimit, sampleId, drafts);
+        if (!body.containsKey("draftModel")) {
+            return new PipelinePreviewCommand(pipelineId, outputId, rootLimit, sampleId, drafts);
+        }
+        if (!(body.get("draftModel") instanceof Map<?, ?> selected)) {
+            throw MalformedRequest.rejecting("draftModel must be an object", null);
+        }
+        rejectUnknown(selected, Set.of("nodeId", "revision", "candidate"), "draftModel");
+        String node = text(selected.get("nodeId"), "draftModel.nodeId is required");
+        if (!(selected.get("revision") instanceof Number revision)) {
+            throw MalformedRequest.rejecting("draftModel.revision is required", null);
+        }
+        long version;
+        try {
+            version = new BigDecimal(revision.toString()).longValueExact();
+            if (version < 1) throw new IllegalArgumentException();
+        } catch (IllegalArgumentException | ArithmeticException invalid) {
+            throw MalformedRequest.rejecting("draftModel.revision must be a positive integer", null);
+        }
+        if (!selected.containsKey("candidate")) {
+            return new PipelinePreviewCommand(pipelineId, outputId, rootLimit, sampleId, drafts, node, version);
+        }
+        if (!(selected.get("candidate") instanceof Map<?, ?> candidate)) {
+            throw MalformedRequest.rejecting("draftModel.candidate must be a draft object", null);
+        }
+        String viewId;
+        try {
+            var draft = PipelineDraftJson.read(json, candidate, pipelineId, version, "preview");
+            viewId = io.tapstate.control.core.PipelineDraftCompiler.viewOutputId(draft, node);
+        } catch (IllegalArgumentException invalid) {
+            throw MalformedRequest.rejecting("invalid draftModel.candidate", null);
+        }
+        if (viewId == null || outputId != null && !viewId.equals(outputId)) {
+            throw MalformedRequest.rejecting("draft node and candidate view differ", null);
+        }
+        return new PipelinePreviewCommand(pipelineId, outputId, rootLimit, sampleId, drafts, node, version, viewId);
     }
 
     private static void rejectUnknown(Map<?, ?> body, Set<String> allowed, String label) {
@@ -209,7 +250,12 @@ class PipelinePreviewController {
     }
 
     static void writeEvents(ObjectMapper json, OutputStream output, PipelinePreviewSession stream) throws IOException {
-        writeEvents(json, output, stream, output::flush);
+        writeEvents(json, output, stream, Locale.ENGLISH);
+    }
+
+    static void writeEvents(ObjectMapper json, OutputStream output, PipelinePreviewSession stream, Locale locale)
+            throws IOException {
+        writeEvents(json, output, stream, output::flush, locale);
     }
 
     @FunctionalInterface
@@ -218,12 +264,12 @@ class PipelinePreviewController {
     }
 
     private static void writeEvents(ObjectMapper json, OutputStream output, PipelinePreviewSession stream,
-                                    EventFlush eventFlush) throws IOException {
+                                    EventFlush eventFlush, Locale locale) throws IOException {
         SerializationOutputStream serializationOutput = new SerializationOutputStream(output);
         try {
             PipelinePreviewEvent event;
             while ((event = stream.next()) != null) {
-                json.writeValue(serializationOutput, event);
+                json.writeValue(serializationOutput, localizeFailure(event, locale));
                 output.write('\n');
                 eventFlush.flush();
                 if ("run.completed".equals(event.kind()) || "run.failed".equals(event.kind())) {
@@ -244,6 +290,48 @@ class PipelinePreviewController {
             stream.cancel();
             throw disconnected;
         }
+    }
+
+    private static final MessageCatalog MESSAGES = MessageCatalog.bundled();
+
+    private static PipelinePreviewEvent localizeFailure(PipelinePreviewEvent event, Locale locale) {
+        var payload = event.payload();
+        if (!"run.failed".equals(event.kind())
+                || !(payload.get("code") instanceof String code)
+                || !(payload.get("params") instanceof Map<?, ?> rawParameters)) {
+            return event;
+        }
+        Optional<Map<String, Object>> extracted = extractParameters(rawParameters);
+        if (extracted.isEmpty()) {
+            return event;
+        }
+        Map<String, Object> parameters = extracted.orElseThrow();
+        if (MESSAGES.renderComplete(code, parameters).isEmpty()) {
+            return event;
+        }
+        MessageCatalog.Rendered rendered = MESSAGES.render(code, parameters, locale);
+        var localized = new LinkedHashMap<>(payload);
+        localized.put("reason", rendered.message());
+        if (rendered.solution() != null && !rendered.solution().isBlank()) {
+            localized.put("solution", rendered.solution());
+        }
+        return new PipelinePreviewEvent(event.runId(), event.candidateHash(), event.seq(), event.kind(),
+                event.at(), localized);
+    }
+
+    private static Optional<Map<String, Object>> extractParameters(Map<?, ?> rawParameters) {
+        Map<String, Object> parameters = new LinkedHashMap<>();
+        for (var entry : rawParameters.entrySet()) {
+            if (!(entry.getKey() instanceof String name) || !isSafeScalar(entry.getValue())) {
+                return Optional.empty();
+            }
+            parameters.put(name, entry.getValue());
+        }
+        return Optional.of(parameters);
+    }
+
+    private static boolean isSafeScalar(Object value) {
+        return value instanceof String || value instanceof Number || value instanceof Boolean;
     }
 
     private static final class SerializationOutputStream extends OutputStream {

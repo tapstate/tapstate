@@ -24,6 +24,13 @@ name: Installer e2e
 
 on:
   workflow_dispatch:
+    inputs:
+      upgrade-from:
+        description: "Published starting tag for the upgrade (optional)."
+        type: string
+      upgrade-to:
+        description: "Published target tag for the upgrade (optional)."
+        type: string
   schedule:
     # Off the hour, like every scheduled lane here: on-the-hour slots queue behind everyone else's.
     - cron: "45 20 * * *"
@@ -122,10 +129,12 @@ jobs:
         # about $HOME/.tapstate, and installing an older version underneath them would answer for both.
         env:
           GH_TOKEN: ${{ github.token }}
+          UPGRADE_FROM_TAG: ${{ inputs.upgrade-from }}
+          UPGRADE_TO_TAG: ${{ inputs.upgrade-to }}
         run: |
           set -eu
-          prev="$(.github/scripts/latest-release-tag.sh --previous)"
-          newest="$(.github/scripts/latest-release-tag.sh)"
+          range="$(.github/scripts/latest-release-tag.sh --upgrade-range)"
+          read -r prev newest <<< "$range"
           dir="$HOME/upgrade"
           mkdir -p "$dir"
           reports() {   # $1 = the version the binary must claim
@@ -140,7 +149,12 @@ jobs:
           reports "${prev#v}"
           # The upgrade itself is the plain one-liner a second time -- no version named, no flag. That
           # is what a user runs, and it is the form the documentation gives them.
-          curl -sSL https://install.tapstate.dev/cli | TAPSTATE_INSTALL_DIR="$dir" sh
+          if [ -n "$UPGRADE_TO_TAG" ]; then
+            curl -sSL https://install.tapstate.dev/cli \
+              | TAPSTATE_INSTALL_DIR="$dir" TAPSTATE_VERSION="${newest#v}" sh
+          else
+            curl -sSL https://install.tapstate.dev/cli | TAPSTATE_INSTALL_DIR="$dir" sh
+          fi
           reports "${newest#v}"
           # The stable entry has to have moved with it. A binary that reports the new version while the
           # link still names the old directory is one `rm` of the old version away from a broken install,

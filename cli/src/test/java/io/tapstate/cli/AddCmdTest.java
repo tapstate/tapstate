@@ -2,6 +2,8 @@ package io.tapstate.cli;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import picocli.CommandLine;
 
 import java.io.PrintWriter;
@@ -27,6 +29,15 @@ class AddCmdTest {
         cl.setOut(new PrintWriter(out));
         cl.setErr(new PrintWriter(err));
         return new Run(cl.execute(args), out.toString(), err.toString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"add", "new"})
+    void transformTypeHelpListsUnwind(String command) {
+        Run help = run(command, "--help");
+
+        assertThat(help.code()).isZero();
+        assertThat(help.out()).containsPattern("(?m)^\\h*--type=TYPE\\h+Transform type:[\\w,\\s]*\\bunwind\\b");
     }
 
     @Test

@@ -1,0 +1,10 @@
+{
+  "TS0380001": {
+    "message": "Connector '{connector}' is not present in the online catalog.",
+    "solution": "To choose a connector or request its form metadata, run `tapstate connectors` to list registered connectors. Register the connector first if needed. For Connector Center downloads or installation status, check the connector ID or installation operation ID in the request."
+  },
+  "TS0380002": {
+    "message": "The download target for connector '{connector}' has changed.",
+    "solution": "Review the current version and confirm the new target."
+  }
+}

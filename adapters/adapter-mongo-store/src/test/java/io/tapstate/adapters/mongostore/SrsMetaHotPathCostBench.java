@@ -6,19 +6,24 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.event.CommandListener;
+import com.mongodb.event.CommandStartedEvent;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.spi.store.ConsumerOffset;
 import io.tapstate.spi.store.SchemaVersion;
-import com.mongodb.event.CommandListener;
-import com.mongodb.event.CommandStartedEvent;
 import io.tapstate.testsupport.RequiresDocker;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.IntStream;
+import org.bson.BsonDocument;
+import org.bson.BsonInt32;
+import org.bson.BsonString;
+import org.bson.BsonValue;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.MongoDBContainer;
@@ -31,25 +36,21 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Measures what one cdc run pays the coordination record against a real endpoint, so that making the
  * record's writes rarer can be argued from a number rather than from the shape of the code.
  *
- * <p>The cdc write path touches one document — the chain's — and touches it three ways per run of
- * changes: the headroom bound reads it, the durable-frontier bound reads it again, and the advanced
- * read offset writes it. All three are paid synchronously on the connector's own callback thread, so
- * the source reads nothing further while they are outstanding: their sum is the run's floor, and the
- * reciprocal of that sum is the ceiling on how fast changes can be taken.
+ * <p>The CDC write path reads consumer cursors for the headroom and durable-frontier bounds and
+ * writes the chain's advanced read offset. These operations are paid synchronously on the connector's
+ * callback thread. The cursor read merges the chain's legacy embedded cursors with separate
+ * per-consumer documents.
  *
- * <p>Two axes grow the document: a consumer offset per pipeline sharing the chain, and a schema
- * version per DDL the source has emitted — the second until the record's history reaches the bound it
- * keeps its entries under, the first for as long as the pipelines exist. Both are walked here rather
- * than assumed, because a read whose cost does not move with the document is a different problem from
- * one that does, and both move it in a long-lived deployment.
+ * <p>The fixture varies the number of consumer documents and the chain root's schema history.
+ * The history grows with DDL until it reaches its configured bound. Consumer cursors are retained
+ * for as long as the pipelines exist.
  *
  * <p>The absent read is the floor every other number sits on: it carries no document back, so what is
  * left is the round trip and the lookup. Reading a real number as the record's own cost without taking
  * that off would credit the record with the endpoint's latency.
  *
- * <p>This is an instrument, not a regression test: wall-clock numbers against a container do not
- * belong in a build gate. Its name keeps it out of the default surefire selection and out of the
- * failsafe one, so it costs a build nothing and is run deliberately:
+ * <p>The timing methods report wall-clock measurements. The command-shape probe asserts the reads
+ * observed by the MongoDB driver. This class runs by explicit selection:
  *
  * <pre>{@code mvn -o test -pl adapters/adapter-mongo-store -am -Dtest=SrsMetaHotPathCostBench \
  *   -DfailIfNoTests=false -Dapi.version=1.44}</pre>
@@ -59,10 +60,7 @@ class SrsMetaHotPathCostBench {
 
     private static final DockerImageName MONGO_IMAGE = DockerImageName.parse("mongo:7.0");
 
-    /**
-     * Consumer offsets on the chain — one per pipeline sharing it. Nothing trims these while the
-     * pipelines exist, and every one of them is carried back on every read of the record.
-     */
+    /** Number of consumer cursor documents associated with the chain. */
     private static final List<Integer> CONSUMERS = List.of(1, 4, 16);
 
     /**
@@ -294,21 +292,25 @@ class SrsMetaHotPathCostBench {
             MongoSrsMetaStore store, String chain, int consumers, int ddls, int completed, int tables) {
         store.create(chain, "P7D");
         for (int c = 0; c < consumers; c++) {
-            Map<String, Long> perTable = new LinkedHashMap<>();
-            for (int t = 0; t < tables; t++) {
-                perTable.put("table_" + t, (long) (t * 1000 + c));
-            }
-            store.upsertConsumerOffset(chain, new ConsumerOffset(
-                    "pipeline-" + c, perTable,
-                    new ChainPosition(new SourceOrder(1L, c), "acked-token-" + c)));
+            ConsumerOffset offset = seedOffset(c, tables);
+            store.upsertConsumerOffset(chain, offset);
             // Through the real mutator, so what is measured is the document the sink actually leaves.
             for (int t = 0; t < completed; t++) {
-                store.markSnapshotComplete(chain, "pipeline-" + c, "table_" + t);
+                store.markSnapshotComplete(chain, offset.pipelineId(), "table_" + t);
             }
         }
         for (int d = 0; d < ddls; d++) {
             store.appendSchemaVersion(chain, new SchemaVersion(d + 1, columns(), d + 1));
         }
+    }
+
+    private static ConsumerOffset seedOffset(int consumer, int tables) {
+        Map<String, Long> perTable = new LinkedHashMap<>();
+        for (int table = 0; table < tables; table++) {
+            perTable.put("table_" + table, (long) (table * 1000 + consumer));
+        }
+        return new ConsumerOffset("pipeline-" + consumer, perTable,
+                new ChainPosition(new SourceOrder(1L, consumer), "acked-token-" + consumer));
     }
 
     /** A schema of the size a real table's carries, so the history axis grows at a realistic rate. */
@@ -411,84 +413,60 @@ class SrsMetaHotPathCostBench {
     }
 
     /**
-     * The one thing in here that fails rather than prints: reading what every consumer has acked costs the
-     * same however many of them there are.
-     *
-     * <p>The rest of this file is an instrument. It reports times, and a time is the wrong thing to assert
-     * on -- a threshold in microseconds passes or fails on how busy the machine is, and the figure it would
-     * be compared against is from another day and another machine. What the design actually claims is
-     * structural: the slowest consumer is found in one round trip to the record, not in one per consumer.
-     * That is a count, it is the same everywhere, and an implementation that asked per consumer shows
-     * sixteen against one.
-     *
-     * <p>Counted at the driver rather than inside the store, because the store is the thing under test:
-     * asking it how many times it went to the endpoint would be taking its own word for it. Only read
-     * commands are counted -- the connection's own chatter is not a trip this code chose to make.
-     *
-     * <p>A first call is made and discarded before each count, or the first shape pays for whatever the
-     * driver does once per collection and the comparison is between a cold read and a warm one.
+     * A warm cursor read projects the legacy field on the chain root and fetches the split cursors
+     * in one chain-scoped query. Both fixture sizes fit in the initial batch. Larger reads can
+     * require cursor pagination.
      */
     @Test
     void takingTheSlowestConsumerCostsOneRoundTripHoweverManyThereAre() {
-        CountingReads counting = new CountingReads();
+        ReadCommands reads = new ReadCommands();
         MongoClientSettings settings = MongoClientSettings.builder()
                 .applyConnectionString(new ConnectionString(REPLICA_SET.getReplicaSetUrl()))
-                .addCommandListener(counting)
+                .addCommandListener(reads)
                 .build();
         try (MongoClient client = MongoClients.create(settings)) {
-            MongoCollection<Document> collection =
-                    client.getDatabase("tapstate").getCollection("srs_meta");
-            MongoSrsMetaStore store = new MongoSrsMetaStore(client, collection);
+            MongoDatabase database = client.getDatabase("tapstate");
+            MongoSrsMetaStore store = new MongoSrsMetaStore(client,
+                    SystemCollections.SRS_META.on(database), SystemCollections.SRS_CONSUMER_OFFSETS.on(database));
 
-            long forOne = readsFor(counting, store, "count-c1", 1);
-            long forSixteen = readsFor(counting, store, "count-c16", 16);
-
-            assertThat(forOne)
-                    .as("reads the hot path makes for a chain with one consumer -- the bound it needs is a "
-                            + "function of the consumer offsets, and they are one record")
-                    .isEqualTo(1);
-            assertThat(forSixteen)
-                    .as("and for a chain with sixteen: the same, because the slowest is found in the record "
-                            + "rather than by asking each consumer. An implementation that asked per "
-                            + "consumer reads sixteen here and one above -- the shape this catches and no "
-                            + "timing on one machine reliably would")
-                    .isEqualTo(forOne);
+            assertCursorRead(reads, store, "count-c1", 1);
+            assertCursorRead(reads, store, "count-c16", 16);
         }
     }
 
-    /** The read commands one hot-path read costs, over a chain seeded with the given consumer count. */
-    private static long readsFor(
-            CountingReads counting, MongoSrsMetaStore store, String chain, int consumers) {
-        seed(store, chain, consumers, 0, 0, TABLES);
+    private static void assertCursorRead(
+            ReadCommands reads, MongoSrsMetaStore store, String chain, int consumers) {
+        seed(store, chain, consumers, 1, 0, TABLES);
         store.consumerOffsets(chain);
-        counting.reset();
-        store.consumerOffsets(chain);
-        return counting.count();
+        reads.commands.clear();
+
+        List<ConsumerOffset> offsets = store.consumerOffsets(chain);
+
+        assertThat(reads.commands).as("MongoDB reads for %d consumers", consumers).containsExactly(
+                new ReadCommand("find", new BsonString(MongoStorePort.SRS_META),
+                        new BsonDocument("_id", new BsonString(chain)),
+                        new BsonDocument("consumerOffsets", new BsonInt32(1))),
+                new ReadCommand("find", new BsonString(MongoStorePort.SRS_CONSUMER_OFFSETS),
+                        new BsonDocument("miningChainId", new BsonString(chain)), null));
+        assertThat(offsets).as("returned cursors for %d consumers", consumers).containsExactlyInAnyOrderElementsOf(
+                IntStream.range(0, consumers).mapToObj(consumer -> seedOffset(consumer, TABLES)).toList());
     }
 
-    /**
-     * Counts the driver's read commands. Monitoring and handshake traffic is left out: that is the
-     * connection keeping itself alive, not a trip this code asked for.
-     */
-    private static final class CountingReads implements CommandListener {
+    private record ReadCommand(String name, BsonValue collection, BsonValue filter, BsonValue projection) { }
 
-        private static final Set<String> READS = Set.of("find", "aggregate", "getMore", "count");
-
-        private final AtomicLong seen = new AtomicLong();
+    private static final class ReadCommands implements CommandListener {
+        private static final Set<String> READS = Set.of("find", "aggregate", "getMore", "count", "distinct");
+        private final List<ReadCommand> commands = new ArrayList<>();
 
         @Override
         public void commandStarted(CommandStartedEvent event) {
-            if (READS.contains(event.getCommandName())) {
-                seen.incrementAndGet();
+            String name = event.getCommandName();
+            if (READS.contains(name)) {
+                // The driver's command document can reference a buffer reused after the callback.
+                BsonDocument command = event.getCommand().clone();
+                commands.add(new ReadCommand(name, command.get(name), command.get("filter"),
+                        command.get("projection")));
             }
-        }
-
-        void reset() {
-            seen.set(0);
-        }
-
-        long count() {
-            return seen.get();
         }
     }
 }

@@ -158,6 +158,54 @@ class PreviewSelectionPlannerTest {
     }
 
     @Test
+    void refusesADroppedCompositeAssociationKeyBeforeReadingAnySamples() throws Exception {
+        String source = "banking";
+        String orders = "banking.bmsql_oorder";
+        String customers = "banking.bmsql_customer";
+        Map<String, String> joinKeys = Map.of("c_w_id", "o_w_id", "c_d_id", "o_d_id", "c_id", "o_c_id");
+        var sourceView = sourceView(List.of(
+                bankingTable(source, "bmsql_oorder", List.of("o_w_id", "o_d_id", "o_id", "o_c_id"),
+                        List.of("o_w_id", "o_d_id", "o_id")),
+                bankingTable(source, "bmsql_customer", List.of("c_w_id", "c_d_id", "c_id", "c_credit"),
+                        List.of("c_w_id", "c_d_id", "c_id"))), Set.of(orders, customers));
+
+        for (String droppedKey : List.of("c_w_id", "c_d_id", "c_id")) {
+            Step map = Step.inline("customer_pre", FromClause.list(FromRef.literal(customers)),
+                    new TransformBody.MapProjection(Map.of(droppedKey, FieldRule.drop()), null), null);
+            var customer = new Embed("customer", joinKeys, EmbedAs.FLAT, null,
+                    List.of("c_w_id", "c_d_id", "c_id"), null, null, null, null);
+            Step nest = Step.inline("nest", FromClause.aliases(Map.of(
+                    "root", FromRef.literal(orders), "customer", FromRef.literal("customer_pre"))),
+                    new TransformBody.Nest(null, null, new NestRoot("root",
+                            List.of("o_w_id", "o_d_id", "o_id"), null, null, List.of(customer))), null);
+            PipelineResource pipeline = new PipelineResource("pipeline", null,
+                    List.of(SourceRef.spec(source, true)), List.of(map, nest),
+                    new ViewBlock.Inline("orders_view", FromRef.literal("nest"), "o_id", null), null, null, null);
+            withPlanner(sourceView, (request, calls) -> rows(List.of(Envelope.read(NOW.toEpochMilli(), orders,
+                    Map.of("o_w_id", 1, "o_d_id", 2, "o_id", 3, "o_c_id", 4), Map.of()))),
+                    (planner, member, calls) -> {
+                        assertThatThrownBy(() -> planner.load("author", "pipeline", "dropped-" + droppedKey,
+                                pipeline, null, 1, NOW.plusSeconds(10), new BoundedQueryCancellation()))
+                                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                                    assertThat(failure.code())
+                                            .isEqualTo(ActuationError.PREVIEW_ASSOCIATION_KEY_DROPPED);
+                                    assertThat(failure.args()).isEqualTo(Map.of("relation", "customer",
+                                            "field", droppedKey, "transform", "customer_pre", "droppedField", droppedKey));
+                                });
+                        assertThat(calls).as("sample reads before refusing dropped key %s", droppedKey).hasValue(0);
+                    });
+        }
+    }
+
+    private static PreviewSourceTable bankingTable(String source, String name, List<String> columns,
+            List<String> key) {
+        return new PreviewSourceTable(source + "." + name, source, "test", Map.of(),
+                new TableSchema(name, columns.stream().map(field -> new FieldSchema(field, "integer")).toList()),
+                new SourceTable(name, columns.stream().map(field -> new SourceField(field, "integer")).toList(),
+                        key, List.of()));
+    }
+
+    @Test
     void mergesRepeatedSourceReadsByDiscoveredPrimaryKey() throws Exception {
         withPlanner(oneSource(), (request, calls) -> rows(List.of()), (planner, member, calls) -> {
             Object context = context(planner, PIPELINE, oneSource());
@@ -466,6 +514,190 @@ class PreviewSelectionPlannerTest {
         return new PipelineResource("pipeline", null, List.of(SourceRef.spec("orders_src", true)),
                 List.of(map, filter, unwind, nest),
                 new ViewBlock.Inline("orders_view", FromRef.literal("nest"), "id", null), null, null, null);
+    }
+
+    @Test
+    void resolvesSingleTableAliasedSourceReferencesUsingPhysicalSourceIdAndOwnNodeConfig() throws Exception {
+        InMemoryStorePort store = new InMemoryStorePort();
+        var parser = new io.tapstate.core.dsl.DslParser();
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: HPI
+                connector: postgres
+                config: { host: localhost, username: u, password: p }
+                mode: cdc
+                """));
+        store.artifacts().save(parser.parse("""
+                version: tapstate/v1
+                kind: source
+                id: atlas_store
+                connector: mongodb
+                config: { uri: mongodb://localhost:27017/test }
+                """));
+        store.schemas().save(new io.tapstate.spi.store.DiscoveredSourceModel("HPI", "postgres", 1L,
+                new io.tapstate.spi.store.SourceModel(List.of(
+                        new SourceTable("cpi_case", List.of(
+                                new SourceField("hospital_code", "varchar", io.tapstate.core.common.TapstateType.STRING),
+                                new SourceField("case_no", "varchar", io.tapstate.core.common.TapstateType.STRING),
+                                new SourceField("patient_key", "varchar", io.tapstate.core.common.TapstateType.STRING)),
+                                List.of("hospital_code", "case_no"), List.of()),
+                        new SourceTable("cpi_patient", List.of(
+                                new SourceField("patient_key", "varchar", io.tapstate.core.common.TapstateType.STRING),
+                                new SourceField("name", "varchar", io.tapstate.core.common.TapstateType.STRING)),
+                                List.of("patient_key"), List.of()),
+                        new SourceTable("cpi_patient_hospital_data", List.of(
+                                new SourceField("patient_key", "varchar", io.tapstate.core.common.TapstateType.STRING),
+                                new SourceField("hospital_code", "varchar", io.tapstate.core.common.TapstateType.STRING)),
+                                List.of("patient_key", "hospital_code"), List.of()),
+                        new SourceTable("discharge_information", List.of(
+                                new SourceField("hospital_code", "varchar", io.tapstate.core.common.TapstateType.STRING),
+                                new SourceField("case_no", "varchar", io.tapstate.core.common.TapstateType.STRING)),
+                                List.of("hospital_code", "case_no"), List.of())))));
+
+        PipelineResource pipeline = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: mdm_case
+                source:
+                  - id: HPI
+                    as: input_root
+                    srs: true
+                    nodeConfig:
+                      batchReadThreadSize: 4
+                  - id: HPI
+                    srs: true
+                  - id: HPI
+                    as: input_hosp
+                    srs: true
+                    nodeConfig:
+                      batchReadThreadSize: 8
+                transforms:
+                  - id: mdm_case_nest
+                    type: nest
+                    from:
+                      root: input_root.cpi_case
+                      patient: HPI.cpi_patient
+                      hosp: input_hosp.cpi_patient_hospital_data
+                      discharge: HPI.discharge_information
+                    root:
+                      from: root
+                      key: [hospital_code, case_no]
+                      embed:
+                        - from: patient
+                          on: { patient_key: patient_key }
+                          as: object
+                          path: cpi_patient
+                          key: [patient_key]
+                          embed:
+                            - from: hosp
+                              on: { patient_key: patient_key }
+                              as: array
+                              path: hospital_data
+                              key: [patient_key, hospital_code]
+                        - from: discharge
+                          on: { hospital_code: hospital_code, case_no: case_no }
+                          as: array
+                          path: discharge_information
+                          key: [hospital_code, case_no]
+                serve:
+                  from: mdm_case_nest
+                  sync:
+                    - id: out
+                      source: atlas_store
+                """);
+
+        StoreBackedDagSource dagSource = new StoreBackedDagSource(store);
+        var requests = new java.util.ArrayList<io.tapstate.spi.capture.BoundedSnapshotQueryRequest>();
+        PreviewSelectionPlanner.SourceView dagView = new PreviewSelectionPlanner.SourceView() {
+            @Override
+            public List<PreviewSourceTable> sourceTables(PipelineResource candidate) {
+                return dagSource.previewSourceTables(candidate);
+            }
+
+            @Override
+            public Set<String> inputSourceKeys(PipelineResource candidate) {
+                return dagSource.previewInputSourceKeys(candidate);
+            }
+        };
+        withPlanner(dagView, (request, calls) -> {
+            requests.add(request);
+            return switch (request.table().name()) {
+                case "cpi_case" -> rows(List.of(Envelope.read(NOW.toEpochMilli(), "cpi_case",
+                        Map.of("hospital_code", "H1", "case_no", "C1", "patient_key", "P1"), Map.of())));
+                case "cpi_patient" -> rows(List.of(Envelope.read(NOW.toEpochMilli(), "cpi_patient",
+                        Map.of("patient_key", "P1", "name", "Ada"), Map.of())));
+                case "cpi_patient_hospital_data" -> rows(List.of(Envelope.read(NOW.toEpochMilli(),
+                        "cpi_patient_hospital_data",
+                        Map.of("patient_key", "P1", "hospital_code", "H1"), Map.of())));
+                case "discharge_information" -> rows(List.of(Envelope.read(NOW.toEpochMilli(),
+                        "discharge_information",
+                        Map.of("hospital_code", "H1", "case_no", "C1"), Map.of())));
+                default -> rows(List.of());
+            };
+        }, (planner, member, calls) -> {
+            PreviewSelectionPlanner.Sample sample = planner.load("author", "mdm_case", "aliased", pipeline,
+                    dagSource, 2, NOW.plusSeconds(10), new BoundedQueryCancellation());
+            assertThat(sample.rootSourceKeys()).containsExactly("input_root");
+            assertThat(sample.rowsBySourceKey().keySet()).containsExactlyInAnyOrder(
+                    "input_root", "HPI.cpi_patient", "input_hosp", "HPI.discharge_information");
+            assertThat(requests).allSatisfy(request -> assertThat(request.sourceId()).isEqualTo("HPI"));
+            assertThat(requests).filteredOn(r -> r.table().name().equals("cpi_case"))
+                    .singleElement().satisfies(r -> assertThat(r.nodeConfig()).containsEntry("batchReadThreadSize", 4));
+            assertThat(requests).filteredOn(r -> r.table().name().equals("cpi_patient_hospital_data"))
+                    .singleElement().satisfies(r -> assertThat(r.nodeConfig()).containsEntry("batchReadThreadSize", 8));
+            assertThat(requests).filteredOn(r -> r.table().name().equals("cpi_patient"))
+                    .singleElement().satisfies(r -> assertThat(r.nodeConfig()).isEmpty());
+        });
+
+        // Two bindings of the same physical source selecting the same table keep their own coordinates.
+        PipelineResource dualBinding = (PipelineResource) parser.parse("""
+                version: tapstate/v1
+                kind: pipeline
+                id: dual_binding
+                source:
+                  - id: HPI
+                    srs: true
+                  - id: HPI
+                    as: input_alt
+                    srs: true
+                    nodeConfig:
+                      batchReadThreadSize: 2
+                transforms:
+                  - id: pair_nest
+                    type: nest
+                    from:
+                      root: HPI.cpi_case
+                      alt: input_alt.cpi_case
+                    root:
+                      from: root
+                      key: [hospital_code, case_no]
+                      embed:
+                        - from: alt
+                          on: { hospital_code: hospital_code, case_no: case_no }
+                          as: object
+                          path: mirror
+                          key: [hospital_code, case_no]
+                serve:
+                  from: pair_nest
+                  sync:
+                    - id: out
+                      source: atlas_store
+                """);
+        requests.clear();
+        withPlanner(dagView, (request, calls) -> {
+            requests.add(request);
+            return rows(List.of(Envelope.read(NOW.toEpochMilli(), "cpi_case",
+                    Map.of("hospital_code", "H1", "case_no", "C1", "patient_key", "P1"), Map.of())));
+        }, (planner, member, calls) -> {
+            PreviewSelectionPlanner.Sample sample = planner.load("author", "dual_binding", "dual",
+                    dualBinding, dagSource, 2, NOW.plusSeconds(10), new BoundedQueryCancellation());
+            assertThat(sample.rootSourceKeys()).containsExactly("HPI");
+            assertThat(sample.rowsBySourceKey().keySet()).containsExactlyInAnyOrder("HPI", "input_alt");
+            assertThat(requests).hasSize(2);
+            assertThat(requests.get(0).nodeConfig()).isEmpty();
+            assertThat(requests.get(1).nodeConfig()).containsEntry("batchReadThreadSize", 2);
+        });
     }
 
     private static BoundedSnapshotQueryResult rows(List<Envelope> rows) {

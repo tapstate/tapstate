@@ -137,15 +137,29 @@ class SchemaGeneratorTest {
     }
 
     @Test
-    void fromClauseIsAListOrAnAliasMapOfReferences() {
+    void inlineAndReusableServeAcceptTheCanonicalSingleReferenceAndMultipleInputs() {
+        Json.Obj defs = (Json.Obj) generator.generateTree().get("$defs");
+        for (String name : List.of("ServeBlock.Inline", "ServeBlock.Use")) {
+            Json.Obj properties = (Json.Obj) ((Json.Obj) defs.get(name)).get("properties");
+            Json.Obj from = (Json.Obj) properties.get("from");
+            assertThat(((Json.Arr) from.get("oneOf")).items()).as(name).containsExactly(
+                    Json.ref("FromRef"),
+                    new Json.Obj(List.of(
+                            new Json.Entry("type", new Json.Str("array")),
+                            new Json.Entry("items", Json.ref("FromRef")))));
+        }
+    }
+
+    @Test
+    void transformInputsAcceptTheSameFlowFormsAsServeAndAlsoAliasMaps() {
         Json.Obj defs = (Json.Obj) generator.generateTree().get("$defs");
 
         Json.Obj fromClause = (Json.Obj) defs.get("FromClause");
         Json.Arr oneOf = (Json.Arr) fromClause.get("oneOf");
+        Json.Obj serveProperties = (Json.Obj) ((Json.Obj) defs.get("ServeBlock.Inline")).get("properties");
+        Json.Obj serveFrom = (Json.Obj) serveProperties.get("from");
         assertThat(oneOf.items()).containsExactly(
-                new Json.Obj(List.of(
-                        new Json.Entry("type", new Json.Str("array")),
-                        new Json.Entry("items", Json.ref("FromRef")))),
+                new Json.Obj(List.of(new Json.Entry("oneOf", serveFrom.get("oneOf")))),
                 new Json.Obj(List.of(
                         new Json.Entry("type", new Json.Str("object")),
                         new Json.Entry("additionalProperties", Json.ref("FromRef")))));
@@ -187,6 +201,42 @@ class SchemaGeneratorTest {
 
         Json.Obj sync = (Json.Obj) ((Json.Obj) defs.get("SyncElement")).get("properties");
         assertThat(((Json.Obj) sync.get("write_mode")).get("default")).isEqualTo(new Json.Str("upsert"));
+        assertThat(((Json.Obj) sync.get("create_match_index")).get("type")).isEqualTo(new Json.Str("boolean"));
+        assertThat(((Json.Obj) sync.get("create_match_index")).get("default")).isEqualTo(new Json.Bool(false));
+    }
+
+    @Test
+    void syncMatchFieldsAreOrderedStringListsAndFinalTableOverrides() {
+        Json.Obj defs = (Json.Obj) generator.generateTree().get("$defs");
+        Json.Obj sync = (Json.Obj) ((Json.Obj) defs.get("SyncElement")).get("properties");
+        Json.Obj fields = (Json.Obj) sync.get("match_fields");
+        Json.Obj byTable = (Json.Obj) sync.get("match_fields_by_table");
+
+        assertThat(fields.get("type")).isEqualTo(new Json.Str("array"));
+        assertThat(fields.get("minItems")).isEqualTo(new Json.Num("1"));
+        assertThat(fields.get("uniqueItems")).isEqualTo(new Json.Bool(true));
+        assertNonblankString((Json.Obj) fields.get("items"));
+        assertThat(byTable.get("type")).isEqualTo(new Json.Str("object"));
+        assertThat(byTable.get("minProperties")).isEqualTo(new Json.Num("1"));
+        assertNonblankString((Json.Obj) byTable.get("propertyNames"));
+        Json.Obj values = (Json.Obj) byTable.get("additionalProperties");
+        assertThat(values.get("type")).isEqualTo(new Json.Str("array"));
+        assertThat(values.get("minItems")).isEqualTo(new Json.Num("1"));
+        assertThat(values.get("uniqueItems")).isEqualTo(new Json.Bool(true));
+        assertNonblankString((Json.Obj) values.get("items"));
+
+        Json.Arr conditions = (Json.Arr) ((Json.Obj) defs.get("SyncElement")).get("allOf");
+        Json.Obj condition = (Json.Obj) conditions.items().getFirst();
+        Json.Obj conditionSchema = (Json.Obj) condition.get("if");
+        Json.Obj createsIndex = new Json.Obj(List.of(
+                new Json.Entry("properties", new Json.Obj(List.of(
+                        new Json.Entry("create_match_index", new Json.Obj(List.of(
+                                new Json.Entry("const", new Json.Bool(true)))))))),
+                new Json.Entry("required", new Json.Arr(List.of(new Json.Str("create_match_index"))))));
+        assertThat(conditionSchema.get("anyOf")).isEqualTo(new Json.Arr(List.of(
+                required("match_fields"), required("match_fields_by_table"), createsIndex)));
+        Json.Obj writeMode = (Json.Obj) ((Json.Obj) condition.get("then")).get("properties");
+        assertThat(((Json.Obj) writeMode.get("write_mode")).get("const")).isEqualTo(new Json.Str("upsert"));
     }
 
     @Test
@@ -208,14 +258,13 @@ class SchemaGeneratorTest {
         assertThat(element).contains(
                 new Json.Obj(List.of(new Json.Entry("type", new Json.Str("string")))),
                 new Json.Obj(List.of(new Json.Entry("$ref", new Json.Str("#/$defs/SourceRef.Spec")))));
-        // Both keys are required on the object form: `srs` is registered as having no constant
-        // default, because reading it back as absent would mean "take the source's value" -- the
-        // link the field exists to cut.
+        // Either local setting may be omitted on an authored Source reference.
         Json.Obj spec = (Json.Obj) defs.get("SourceRef.Spec");
         assertThat(((Json.Arr) spec.get("required")).items())
-                .containsExactlyInAnyOrder(new Json.Str("id"), new Json.Str("srs"));
-        assertThat(((Json.Obj) ((Json.Obj) spec.get("properties")).get("srs")).get("type"))
-                .isEqualTo(new Json.Str("boolean"));
+                .containsExactly(new Json.Str("id"));
+        Json.Obj refProperties = (Json.Obj) spec.get("properties");
+        assertThat(((Json.Obj) refProperties.get("srs")).get("type")).isEqualTo(new Json.Str("boolean"));
+        assertThat(((Json.Obj) refProperties.get("nodeConfig")).get("type")).isEqualTo(new Json.Str("object"));
 
         // embed keeps camelCase keys (the canonical writer's exception to snake_case).
         Json.Obj embed = (Json.Obj) ((Json.Obj) defs.get("Embed")).get("properties");
@@ -239,24 +288,49 @@ class SchemaGeneratorTest {
     }
 
     @Test
-    void flatEmbedOmitsPathAndArrayKeyWhileOtherShapesStillRequirePath() {
+    void flatAndRollupEmbedsOmitPathWhileOtherShapesStillRequireIt() {
         Json.Obj defs = (Json.Obj) generator.generateTree().get("$defs");
         Json.Obj embed = (Json.Obj) defs.get("Embed");
 
         assertThat(((Json.Arr) embed.get("required")).items())
                 .containsExactlyInAnyOrder(new Json.Str("from"), new Json.Str("on"), new Json.Str("as"));
         Json.Obj conditional = (Json.Obj) ((Json.Arr) embed.get("allOf")).items().getFirst();
-        Json.Obj when = (Json.Obj) conditional.get("if");
-        Json.Obj whenProperties = (Json.Obj) when.get("properties");
-        assertThat(((Json.Obj) whenProperties.get("as")).get("const")).isEqualTo(new Json.Str("flat"));
-        Json.Obj otherwise = (Json.Obj) conditional.get("else");
-        assertThat(((Json.Arr) otherwise.get("required")).items()).containsExactly(new Json.Str("path"));
+        assertThat(shapeOf(conditional)).isEqualTo(new Json.Str("flat"));
         Json.Arr flatRules = (Json.Arr) ((Json.Obj) conditional.get("then")).get("allOf");
-        assertThat(flatRules.items()).containsExactly(
-                new Json.Obj(List.of(new Json.Entry("not", new Json.Obj(List.of(
-                        new Json.Entry("required", new Json.Arr(List.of(new Json.Str("path"))))))))),
-                new Json.Obj(List.of(new Json.Entry("not", new Json.Obj(List.of(
-                        new Json.Entry("required", new Json.Arr(List.of(new Json.Str("arrayKey"))))))))));
+        assertThat(flatRules.items()).containsExactly(not(required("path")), not(required("arrayKey")),
+                not(required("rollup")));
+
+        Json.Obj rollup = (Json.Obj) conditional.get("else");
+        assertThat(shapeOf(rollup)).isEqualTo(new Json.Str("rollup"));
+        Json.Arr rollupRules = (Json.Arr) ((Json.Obj) rollup.get("then")).get("allOf");
+        assertThat(rollupRules.items()).containsExactly(not(required("path")), required("rollup"));
+        assertThat(rollup.get("else")).isEqualTo(required("path"));
+
+        Json.Obj properties = (Json.Obj) embed.get("properties");
+        assertThat(properties.get("rollup")).isNotNull();
+        Json.Obj field = (Json.Obj) ((Json.Obj) defs.get("RollupField")).get("properties");
+        assertThat(field.get("count_distinct")).isNotNull();
+        assertThat(field.get("default")).isNotNull();
+        assertThat(field.get("last")).isNotNull();
+    }
+
+    private static Json shapeOf(Json.Obj conditional) {
+        Json.Obj when = (Json.Obj) conditional.get("if");
+        return ((Json.Obj) ((Json.Obj) when.get("properties")).get("as")).get("const");
+    }
+
+    private static void assertNonblankString(Json.Obj schema) {
+        assertThat(schema.get("type")).isEqualTo(new Json.Str("string"));
+        assertThat(schema.get("minLength")).isEqualTo(new Json.Num("1"));
+        assertThat(schema.get("pattern")).isEqualTo(new Json.Str("\\S"));
+    }
+
+    private static Json.Obj required(String field) {
+        return new Json.Obj(List.of(new Json.Entry("required", new Json.Arr(List.of(new Json.Str(field))))));
+    }
+
+    private static Json.Obj not(Json.Obj schema) {
+        return new Json.Obj(List.of(new Json.Entry("not", schema)));
     }
 
     @Test
@@ -265,5 +339,17 @@ class SchemaGeneratorTest {
                 .as("every grammar type, field and enum constant needs an @Doc — an undocumented "
                         + "element would reach the schema without a description")
                 .isEmpty();
+    }
+
+    @Test
+    void sourceRefSpecDeclaresStartFromPropertyAndMatchesBundledSchema() {
+        Json.Obj defs = (Json.Obj) generator.generateTree().get("$defs");
+        Json.Obj spec = (Json.Obj) defs.get("SourceRef.Spec");
+        Json.Obj properties = (Json.Obj) spec.get("properties");
+        assertThat(properties.entries()).extracting(Json.Entry::key)
+                .containsExactlyInAnyOrder("id", "as", "srs", "start_from", "nodeConfig");
+        Json.Obj startFrom = (Json.Obj) properties.get("start_from");
+        assertThat(startFrom.get("type")).isEqualTo(new Json.Str("string"));
+        assertThat(TapstateSchema.json()).isEqualTo(generator.generate());
     }
 }

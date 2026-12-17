@@ -1,5 +1,7 @@
 package io.tapstate.e2e;
 
+import io.tapstate.testsupport.ConfigurationKeyWriteAudit;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.mongodb.client.MongoClient;
@@ -49,61 +51,62 @@ class SplitStoreProcessLeaseIT {
         String configDb = prepared.configDb(), cacheDb = prepared.cacheDb();
         try (MongoClient configObserver = MongoClients.create(CONFIG.getReplicaSetUrl(configDb));
              MongoClient cacheObserver = MongoClients.create(CACHE.getReplicaSetUrl(cacheDb));
-             var cluster = start(prepared)) {
+             var cluster = start(prepared, ProcessKeyAttempts.LIVE)) {
             for (String node : NODES) assertThat(cluster.awaitMembers(node, 3)).containsExactlyInAnyOrderElementsOf(NODES);
-            Await.until("all original node boots to be durably observed",()->configObserver.getDatabase(configDb).getCollection("alert_node_lifecycles")
-                    .countDocuments(new Document("phase","EXPECTED"))==3,()->"the original lifecycle facts are incomplete");
             for(String node:NODES)cluster.member(node).awaitInitialAlertMaintenance();
-            var keys = configObserver.getDatabase(configDb).getCollection("cluster_keys").find().into(new ArrayList<>());
-            assertThat(keys).hasSize(1);
-            assertThat(cluster.member(NODES.getFirst()).artifactIds()).contains("views");
-            var original = claims(cacheObserver, cacheDb);
-            assertThat(original.keySet()).containsExactlyInAnyOrderElementsOf(NODES);
-            CONFIG.getDockerClient().pauseContainerCmd(CONFIG.getContainerId()).exec();
-            try {
-                long pausedAt = System.nanoTime();
-                var paused = claims(cacheObserver, cacheDb);
-                assertThat(cluster.member(NODES.getFirst()).artifactIdsIfConfigurationAvailable(CONFIGURATION_REFUSAL)).isEmpty();
-                Await.until("all three original boots to renew beyond one lease while configuration is paused",
-                        TTL.plusSeconds(15), () -> {
-                            var current = claims(cacheObserver, cacheDb);
-                            return System.nanoTime() - pausedAt > TTL.toNanos() && NODES.stream().allMatch(node -> current.containsKey(node)
-                                    && current.get(node).getString("ownerBootId").equals(original.get(node).getString("ownerBootId"))
-                                    && current.get(node).get("claimGeneration").equals(original.get(node).get("claimGeneration"))
-                                    && current.get(node).getDate("leaseUntil").toInstant()
-                                            .isAfter(paused.get(node).getDate("leaseUntil").toInstant().plus(TTL)));
-                        }, () -> "original node leases did not all advance");
-                for (String node : NODES) assertThat(cluster.isAlive(node)).isTrue();
-            } finally { CONFIG.getDockerClient().unpauseContainerCmd(CONFIG.getContainerId()).exec(); }
-            Await.until("configuration reads to recover", CONFIGURATION_REFUSAL,
-                    () -> cluster.member(NODES.getFirst()).artifactIdsIfConfigurationAvailable(CONFIGURATION_REFUSAL)
-                            .filter(ids -> ids.contains("views")).isPresent(), () -> "configuration unavailable");
-            assertThat(configObserver.getDatabase(configDb).getCollection("cluster_keys").find().into(new ArrayList<>()))
-                    .as("lease renewal during the outage performs no CONFIG write").isEqualTo(keys);
-            String oldBoot = original.get(NODES.getFirst()).getString("ownerBootId");
-            long generation = ((Number) original.get(NODES.getFirst()).get("claimGeneration")).longValue();
-            var restarting = cluster.member(NODES.getFirst());
-            Await.until("the restarting node to read the alert store again", Duration.ofSeconds(30),
-                    restarting::alertCenterAvailable, () -> "the alert store is unavailable after CONFIG recovered");
-            cluster.restart(NODES.getFirst());
-            cluster.awaitMembers(NODES.getFirst(), 3);
-            var replacement = claims(cacheObserver, cacheDb).get(NODES.getFirst());
-            assertThat(replacement.getString("ownerBootId")).isNotEqualTo(oldBoot);
-            assertThat(((Number) replacement.get("claimGeneration")).longValue()).isGreaterThan(generation);
-            String replacementBoot=replacement.getString("ownerBootId");
-            Await.until("the orderly retirement and replacement boot facts",()->{
-                var facts=configObserver.getDatabase(configDb).getCollection("alert_node_lifecycles");
-                return facts.countDocuments(new Document("nodeId",NODES.getFirst()).append("bootId",oldBoot).append("phase","RETIRING"))==1
-                        &&facts.countDocuments(new Document("nodeId",NODES.getFirst()).append("bootId",replacementBoot).append("phase","EXPECTED"))==1;
-            },()->"the original retirement or replacement lifecycle fact is absent");
-            var after=configObserver.getDatabase(configDb).getCollection("cluster_keys").find().into(new ArrayList<>());assertThat(after).hasSize(1);
-            var originalIdentity=new Document(keys.getFirst());originalIdentity.remove("sourceWriteFence");
-            var replacementIdentity=new Document(after.getFirst());replacementIdentity.remove("sourceWriteFence");
-            assertThat(replacementIdentity).isEqualTo(originalIdentity);
-            assertThat(after.getFirst().getLong("sourceWriteFence")).isGreaterThanOrEqualTo(keys.getFirst().getLong("sourceWriteFence")+2);
-            assertThat(configObserver.getDatabase(configDb).listCollectionNames().into(new ArrayList<>()))
-                    .doesNotContain("workload_claims", "keyring_acks", "source_config_keyring_sessions");
-            assertThat(cluster.unattributedConnections()).isZero();
+            try (var attempts = ProcessKeyAttempts.watch(configDb, cacheDb, NODES.stream().map(cluster::process).toArray(RealProcessServer[]::new));
+                 var keyAudit = new ConfigurationKeyWriteAudit(configObserver.getDatabase(configDb))) {
+                var keys = configObserver.getDatabase(configDb).getCollection("cluster_keys").find().into(new ArrayList<>());
+                assertThat(keys).hasSize(1);
+                assertThat(cluster.member(NODES.getFirst()).artifactIds()).contains("views");
+                var original = claims(cacheObserver, cacheDb);
+                assertThat(original.keySet()).containsExactlyInAnyOrderElementsOf(NODES);
+                var members = cluster.member(NODES.getFirst()).clusterMembers();
+                assertThat(members).extracting(ClusterMemberFacts::nodeId).containsExactlyInAnyOrderElementsOf(NODES);
+                for (var member : members) {
+                    assertThat(member.bootId()).isNotBlank().isEqualTo(original.get(member.nodeId()).getString("ownerBootId"));
+                }
+                CONFIG.getDockerClient().pauseContainerCmd(CONFIG.getContainerId()).exec();
+                try {
+                    long pausedAt = System.nanoTime();
+                    var paused = claims(cacheObserver, cacheDb);
+                    assertThat(cluster.member(NODES.getFirst()).artifactIdsIfConfigurationAvailable(CONFIGURATION_REFUSAL)).isEmpty();
+                    Await.until("all three original boots to renew beyond one lease while configuration is paused",
+                            TTL.plusSeconds(15), () -> {
+                                var current = claims(cacheObserver, cacheDb);
+                                return System.nanoTime() - pausedAt > TTL.toNanos() && NODES.stream().allMatch(node -> current.containsKey(node)
+                                        && current.get(node).getString("ownerBootId").equals(original.get(node).getString("ownerBootId"))
+                                        && current.get(node).get("claimGeneration").equals(original.get(node).get("claimGeneration"))
+                                        && current.get(node).getDate("leaseUntil").toInstant()
+                                                .isAfter(paused.get(node).getDate("leaseUntil").toInstant().plus(TTL)));
+                            }, () -> "original node leases did not all advance");
+                    for (String node : NODES) assertThat(cluster.isAlive(node)).isTrue();
+                } finally { CONFIG.getDockerClient().unpauseContainerCmd(CONFIG.getContainerId()).exec(); }
+                Await.until("configuration reads to recover", CONFIGURATION_REFUSAL,
+                        () -> cluster.member(NODES.getFirst()).artifactIdsIfConfigurationAvailable(CONFIGURATION_REFUSAL)
+                                .filter(ids -> ids.contains("views")).isPresent(), () -> "configuration unavailable");
+                keyAudit.verify("configuration-recovered");
+                String oldBoot = original.get(NODES.getFirst()).getString("ownerBootId");
+                long generation = ((Number) original.get(NODES.getFirst()).get("claimGeneration")).longValue();
+                var restarting = cluster.member(NODES.getFirst());
+                Await.until("the restarting node to read the alert store again", Duration.ofSeconds(30),
+                        restarting::alertCenterAvailable, () -> "the alert store is unavailable after CONFIG recovered");
+                cluster.restart(NODES.getFirst(), attempts);
+                cluster.awaitMembers(NODES.getFirst(), 3);
+                var replacement = claims(cacheObserver, cacheDb).get(NODES.getFirst());
+                assertThat(replacement.getString("ownerBootId")).isNotEqualTo(oldBoot);
+                assertThat(((Number) replacement.get("claimGeneration")).longValue()).isGreaterThan(generation);
+                String replacementBoot = replacement.getString("ownerBootId");
+                Await.until("a surviving member to observe only the replacement boot",
+                        () -> cluster.member(NODES.get(1)).clusterMembers().stream()
+                                .filter(member -> member.nodeId().equals(NODES.getFirst()))
+                                .map(ClusterMemberFacts::bootId).toList().equals(List.of(replacementBoot)),
+                        () -> "the surviving member has not observed the replacement session");
+                keyAudit.verify("process-replaced");
+                assertThat(configObserver.getDatabase(configDb).listCollectionNames().into(new ArrayList<>()))
+                        .doesNotContain("workload_claims", "keyring_acks", "source_config_keyring_sessions");
+                assertThat(cluster.unattributedConnections()).isZero();
+            }
         }
     }
 
@@ -121,8 +124,9 @@ class SplitStoreProcessLeaseIT {
                     .singleElement().satisfies(row -> assertThat(row.bootId()).isEqualTo(oldBoot));
             MongoDatabase admin = observer.getDatabase("admin");
             long entered = ((Number) admin.runCommand(new Document("configureFailPoint", "failCommand")
-                    .append("mode", new Document("times", 1))
+                    .append("mode", "alwaysOn")
                     .append("data", new Document("failCommands", List.of("findAndModify"))
+                            .append("namespace", prepared.cacheDb() + ".workload_claims")
                             .append("blockConnection", true).append("blockTimeMS", 120000).append("appName", appName)))
                     .get("count")).longValue();
             try {
@@ -189,11 +193,15 @@ class SplitStoreProcessLeaseIT {
     }
 
     private PartitionableCluster start(Prepared prepared) {
+        return start(prepared, List.of());
+    }
+
+    private PartitionableCluster start(Prepared prepared, List<String> options) {
         var arguments = List.of("--tapstate.cluster.node-session-ttl=" + TTL.toSeconds() + "s", "--tapstate.cluster.node-session-renew-interval=1s",
                 "--tapstate.hz.jet.cooperative-thread-count=2", "--SDK_STATUS_SENDER_ENABLED=false",
                 "--tapstate.connectors.seed-dir=" + work.resolve("no-seeds"));
         return PartitionableCluster.startPrepared(prepared.configUri(), prepared.clusterId(), NODES,
-                "admin", "split-process-password", arguments);
+                "admin", "split-process-password", arguments, options);
     }
 
     private record Prepared(String clusterId, String configDb, String cacheDb, String configUri) {}

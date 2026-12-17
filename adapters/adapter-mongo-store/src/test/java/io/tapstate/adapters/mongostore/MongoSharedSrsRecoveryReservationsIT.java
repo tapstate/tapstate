@@ -37,7 +37,7 @@ class MongoSharedSrsRecoveryReservationsIT {
     private static final StorageSetupScope SETUP = new StorageSetupScope("cluster-a", "install-a", "setup-a", 1);
 
     @Test void appliedLookupCannotCreateOrCancelAnUnappliedOriginalAttempt() {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var original=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var cache=rows(f.cache);var configuration=rows(f.config);
             assertThat(f.domain.sharedSrsRecoveries(f.scope,ACTIVE).applied(original)).isEmpty();
@@ -51,7 +51,7 @@ class MongoSharedSrsRecoveryReservationsIT {
     }
 
     @Test void appliedLookupReturnsTheExactRetiredReceiptWithoutRecheckingLaterAuthoring() {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var original=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var committed=f.domain.sharedSrsRecoveries(f.scope,ACTIVE).replace(original,f.node);f.changeSource();
             var cache=rows(f.cache);var configuration=rows(f.config);
@@ -67,7 +67,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"root","claim"})
     void appliedLookupCannotRepairAnIncompleteOrConflictingRetiredResult(String fault) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var original=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             f.domain.sharedSrsRecoveries(f.scope,ACTIVE).replace(original,f.node);
             if(fault.equals("root"))assertThat(SystemCollections.SRS_CHAINS.on(f.cache).deleteOne(new Document("_id",original.replacement().chainId())).getDeletedCount()).isOne();
@@ -83,7 +83,7 @@ class MongoSharedSrsRecoveryReservationsIT {
     }
 
     @Test void copiedPreparationValuesCannotReadAStoreIssuedAppliedReceipt() {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var original=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             f.domain.sharedSrsRecoveries(f.scope,ACTIVE).replace(original,f.node);
             var copied=new SharedSrsRecoveryPreparation() {
@@ -229,7 +229,7 @@ class MongoSharedSrsRecoveryReservationsIT {
     }
 
     @Test void replacementRetiresOnlyTheOriginalPhysicalControlAndReplaysWithoutAnotherWrite() {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();
             var confirmed=f.confirmed();var reservation=f.configuration.sharedRecoveryPreparations().reserve(confirmed);
             var config=rows(f.config);var cache=rows(f.cache);var oldRoot=f.chain(f.previous.chainId());
@@ -290,7 +290,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"pipeline","capture"})
     void replacementRefusesALiveOriginalTenureWithoutPartialCacheMutation(String live) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             if(live.equals("capture")) {
                 f.endAffectedTenures();
                 f.domain.workloadClaims(f.scope).acquire(new WorkloadClaimKey(f.scope.clusterId(),WorkloadClaimType.CAPTURE,f.previous.captureId()),OWNER,1,TTL);
@@ -313,7 +313,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"root","member"})
     void changedActualControlAfterPreviewCannotApplyTheOriginalReplacement(String changed) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var claims=f.domain.workloadClaims(f.scope);
             if(changed.equals("root")) {
@@ -332,7 +332,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"root","model","context","member","offset","event","bounds"})
     void anOccupiedReplacementNamespaceIsRetainedAndNeverAdopted(String occupied) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             // Deliberately corrupt only the proposed target; this supplies no original creation authority.
             String chain=reservation.replacement().chainId(),ring="srs."+chain+".orders";
@@ -352,7 +352,7 @@ class MongoSharedSrsRecoveryReservationsIT {
     }
 
     @Test void retainedCheckpointControlsCanReplaceLostBodiesWithoutInventingANewCheckpoint() {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             // This is actual adapter history, without claiming a connector callback or a target write.
             var originalCapture=f.publishStoreHistory();f.endAffectedTenures();
             var originalRoot=f.chain(f.previous.chainId());
@@ -389,7 +389,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"before-commit","after-commit"})
     void cacheAuthorizationLossRollsBackOrReplaysTheSameCommittedPhysicalReplacement(String cut) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var config=rows(f.config);var cache=rows(f.cache);var calls=new java.util.concurrent.atomic.AtomicInteger();
             int failAt=cut.equals("before-commit")?3:4;
@@ -413,7 +413,7 @@ class MongoSharedSrsRecoveryReservationsIT {
     }
 
     @Test void reopenedConfigAndCacheClientsRecognizeTheSameReceiptBeforeConfigCompletion() {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             f.domain.sharedSrsRecoveries(f.scope,ACTIVE).replace(reservation,f.node).requireCurrent();
             var config=rows(f.config);var cache=rows(f.cache);
@@ -433,7 +433,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"new-root-fence-type","capture-write-counter","new-model","new-event","new-root-scope","old-offset"})
     void anAppliedReceiptCannotAdoptDamagedOrUnexpectedPoststageControls(String damage) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var offset=SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(f.cache).find().first();
             var receipt=f.domain.sharedSrsRecoveries(f.scope,ACTIVE).replace(reservation,f.node);receipt.requireCurrent();
@@ -457,7 +457,7 @@ class MongoSharedSrsRecoveryReservationsIT {
     }
 
     @Test void completionPublishesReadyAndCompleteAtomicallyWithoutChangingCacheOrPipelineScopes() {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var receipt=f.domain.sharedSrsRecoveries(f.scope,ACTIVE).replace(reservation,f.node);
             var cache=rows(f.cache);var oldA=f.mapping("a");var oldB=f.mapping("b");var oldC=f.mapping("c");
@@ -484,7 +484,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"metadata","identity"})
     void completionUsesTheFixedCommittedScopeAcrossAuthoringChangesAndReplaysWithoutWrites(String change) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var receipt=f.domain.sharedSrsRecoveries(f.scope,ACTIVE).replace(reservation,f.node);
             if(change.equals("metadata"))f.changeSource();else f.changeSourceIdentity();
@@ -517,7 +517,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"before-commit","after-commit"})
     void completionAuthorizationLossRollsBackOrRecognizesTheCommittedUnknownResult(String cut) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var receipt=f.domain.sharedSrsRecoveries(f.scope,ACTIVE).replace(reservation,f.node);
             var config=rows(f.config);var cache=rows(f.cache);long version=f.configuration.configurationRevision();
@@ -541,7 +541,7 @@ class MongoSharedSrsRecoveryReservationsIT {
     }
 
     @Test void reopenedClientsCompleteUsingTheirOwnFreshPendingHandleAndAppliedReceipt() {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var oldReceipt=f.domain.sharedSrsRecoveries(f.scope,ACTIVE).replace(reservation,f.node);
             var config=rows(f.config);var cache=rows(f.cache);long version=f.configuration.configurationRevision();
@@ -564,7 +564,7 @@ class MongoSharedSrsRecoveryReservationsIT {
     }
 
     @Test void historicalCompletionReplayCannotRestoreAGateAfterAnExplicitStoreFullAdvancesThePipeline() {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var receipt=f.domain.sharedSrsRecoveries(f.scope,ACTIVE).replace(reservation,f.node);
             var completed=f.configuration.sharedRecoveryPreparations().complete(receipt);
@@ -592,7 +592,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"physical","canonical","foreign"})
     void aCompletedFullResolvesItsCanonicalCaptureToOnlyTheCurrentPhysicalNamespace(String coordinate) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var receipt=f.domain.sharedSrsRecoveries(f.scope,ACTIVE).replace(reservation,f.node);
             f.configuration.sharedRecoveryPreparations().complete(receipt);
@@ -620,7 +620,7 @@ class MongoSharedSrsRecoveryReservationsIT {
     }
 
     @Test void cancellationExcludesTheOriginalAttemptWithoutChangingItsConfigOrCreatingReplacementHistory() {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var config=rows(f.config);var cache=rows(f.cache);var originalRoot=f.chain(f.previous.chainId());
             var cancelled=f.domain.sharedSrsRecoveries(f.scope,ACTIVE).cancel(reservation,f.node);
@@ -642,7 +642,7 @@ class MongoSharedSrsRecoveryReservationsIT {
                 if(entry.getKey().equals(SystemCollections.SRS_CHAINS.collectionName()) || entry.getKey().equals(SystemCollections.CACHE_IDENTITY.collectionName()))continue;
                 if(entry.getKey().equals(SystemCollections.CACHE_WORKLOAD_CLAIMS.collectionName())) {
                     for(var before:entry.getValue()) {
-                        if(before.getString("resourceType").equals(WorkloadClaimType.NODE_SESSION.name()))continue;
+                        if(WorkloadClaimType.NODE_SESSION.name().equals(before.getString("resourceType")))continue;
                         assertThat(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.cache).find(new Document("_id",before.get("_id"))).first()).isEqualTo(before);
                     }
                 } else assertThat(after.get(entry.getKey())).isEqualTo(entry.getValue());
@@ -658,7 +658,7 @@ class MongoSharedSrsRecoveryReservationsIT {
     }
 
     @Test void cancellationRecognizesAnAlreadyAppliedReplacementAndAllowsItsOriginalCompletion() {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             f.domain.sharedSrsRecoveries(f.scope,ACTIVE).replace(reservation,f.node).requireCurrent();
             var config=rows(f.config);var cache=rows(f.cache);
@@ -671,7 +671,7 @@ class MongoSharedSrsRecoveryReservationsIT {
     }
 
     @Test void concurrentCancellationAndReplacementResolveOnlyAtTheOriginalRoot() {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var config=rows(f.config);
             try(var threads=Executors.newFixedThreadPool(2)) {
@@ -699,7 +699,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"before-commit","after-commit"})
     void cancellationAuthorizationCutsRollBackOrRetainTheSingleCancellation(String cut) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var config=rows(f.config);var cache=rows(f.cache);var calls=new java.util.concurrent.atomic.AtomicInteger();
             int failAt=cut.equals("before-commit")?7:8;
@@ -719,7 +719,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"claim","late-member"})
     void cancellationUsesCurrentTypedControlsWhenTheOriginalPreviewHasBecomeStale(String changed) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var claims=f.domain.workloadClaims(f.scope);
             if(changed.equals("claim")) {
@@ -741,7 +741,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"root","model","context","member","offset","event","bounds"})
     void cancellationCannotDeleteOrAdoptAnOccupiedReplacementNamespace(String occupied) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             String chain=reservation.replacement().chainId(),ring="srs."+chain+".orders";
             var table=switch(occupied) {
@@ -761,7 +761,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"annex","root","missing-root"})
     void cancellationRefusesMissingOrConflictingOriginalControlsWithoutRepair(String damage) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             if(damage.equals("annex"))SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.cache).updateOne(
                     new Document("_id",MongoWorkloadClaimStore.id(reservation.plan().manifest().sharedSrs().captureFence().key())),
@@ -774,7 +774,7 @@ class MongoSharedSrsRecoveryReservationsIT {
     }
 
     @Test void aVerifiedCancellationReplansTheSameOperationWhileKeepingItsOriginalReservedMapping() {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var reservation=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var cancelled=f.domain.sharedSrsRecoveries(f.scope,ACTIVE).cancel(reservation,f.node);
             var manifest=f.manifest(cancelled.cancelledSnapshot());
@@ -797,7 +797,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"original-members","late-member"})
     void aReconfirmedCancellationRebindsOneIdentityAndCompletesOnlyItsFreshActualClosure(String members) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var original=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             if(members.equals("late-member")) {
                 var context=new SrsConsumerContext(new SrsConsumerKey(f.previous.chainId(),"c","input"),1);
@@ -843,7 +843,7 @@ class MongoSharedSrsRecoveryReservationsIT {
     }
 
     @Test void reopenedClientsReconstructTheOldReservedHashSeparatelyFromTheNewPlannedHash() {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var original=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var cancelled=f.domain.sharedSrsRecoveries(f.scope,ACTIVE).cancel(original,f.node);
             var replanned=f.configuration.sharedRecoveryPreparations().replan(cancelled,f.manifest(cancelled.cancelledSnapshot()));
@@ -869,7 +869,7 @@ class MongoSharedSrsRecoveryReservationsIT {
     }
 
     @Test void genericEntryPointsOldConfirmationsAndConflictingSelectionsCannotRetargetAReservedRetry() {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var oldConfirmed=f.confirmed();var original=f.configuration.sharedRecoveryPreparations().reserve(oldConfirmed);
             var cancelled=f.domain.sharedSrsRecoveries(f.scope,ACTIVE).cancel(original,f.node);var manifest=f.manifest(cancelled.cancelledSnapshot());
             var otherSelection=new Manifest(new Selection(Extent.CLUSTER,Set.of()),manifest.affectedPipelineIds(),manifest.definitionHashes(),
@@ -893,7 +893,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"before-commit","after-commit"})
     void replanAuthorizationCutsRollBackOrReplayTheExactNewPlan(String cut) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var original=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var cancelled=f.domain.sharedSrsRecoveries(f.scope,ACTIVE).cancel(original,f.node);var manifest=f.manifest(cancelled.cancelledSnapshot());
             var config=rows(f.config);var cache=rows(f.cache);long revision=f.configuration.configurationRevision();
@@ -915,7 +915,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"before-commit","after-commit"})
     void reconfirmedReserveAuthorizationCutsRollBackOrReplayTheSameFixedIdentity(String cut) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();var original=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var cancelled=f.domain.sharedSrsRecoveries(f.scope,ACTIVE).cancel(original,f.node);
             var replanned=f.configuration.sharedRecoveryPreparations().replan(cancelled,f.manifest(cancelled.cancelledSnapshot()));
@@ -941,7 +941,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"cache-first","config-after-proof"})
     void aDelayedOldCancellationCannotReplaceTheCancellationHashOfALaterConfirmedAttempt(String boundary) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.endAffectedTenures();
             var entered=new CountDownLatch(1);var release=new CountDownLatch(1);
             var configCalls=new java.util.concurrent.atomic.AtomicInteger();var cacheCalls=new java.util.concurrent.atomic.AtomicInteger();
@@ -992,7 +992,7 @@ class MongoSharedSrsRecoveryReservationsIT {
 
     @ParameterizedTest @ValueSource(strings={"planned","confirmed"})
     void actualWholeCacheLossCanSupersedeAReservedSharedReconfirmationThroughTheExistingClusterRecovery(String phase) {
-        withFixture(f -> {
+        withClusterHistory(f -> {
             f.configuration.firstAdmin().create(f.configuration.firstAdmin().load().orElseThrow().scope(),new User("admin","fixture-hash","admin"));
             f.endAffectedTenures();var original=f.configuration.sharedRecoveryPreparations().reserve(f.confirmed());
             var cancelled=f.domain.sharedSrsRecoveries(f.scope,ACTIVE).cancel(original,f.node);
@@ -1046,7 +1046,11 @@ class MongoSharedSrsRecoveryReservationsIT {
         normalized.put("leaseUntil",before.get("leaseUntil"));assertThat(normalized).isEqualTo(before);
     }
 
-    private static void withFixture(Scenario scenario) {
+    private static void withFixture(Scenario scenario) { withFixture(false, scenario); }
+
+    private static void withClusterHistory(Scenario scenario) { withFixture(true, scenario); }
+
+    private static void withFixture(boolean publishClusterHistory, Scenario scenario) {
         String suffix = UUID.randomUUID().toString().replace("-", "");
         String configName = "shared_reservation_cfg_" + suffix, cacheName = "shared_reservation_cache_" + suffix;
         try (var configAdmin = MongoClients.create(CONFIG.getReplicaSetUrl()); var cacheAdmin = MongoClients.create(CACHE.getReplicaSetUrl())) {
@@ -1059,6 +1063,7 @@ class MongoSharedSrsRecoveryReservationsIT {
                 var binding = configuration.bindings().commitWithFirstCache(SETUP, StorageBinding.Mode.OP, connection, master);
                 domain.prepareFirstAuth(binding.firstCreation().orElseThrow()); var scope = domain.prepareInitialBusiness(binding.preparation(), ACTIVE);
                 configuration.bindings().complete(SETUP);
+                if (publishClusterHistory) configuration.prepareClusterRecoveryStorage(binding.preparation(), domain, ACTIVE);
                 var claims = domain.workloadClaims(scope);
                 var node = WorkloadClaimFence.from(claims.acquire(new WorkloadClaimKey("cluster-a", WorkloadClaimType.NODE_SESSION, OWNER.nodeId()), OWNER, 0, TTL).claim());
                 configuration.artifacts().create(new SourceResource("input", null, "mysql", Map.of("host", "server-a", "password", "secret-sentinel"),

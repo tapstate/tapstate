@@ -25,6 +25,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.spi.sink.SinkWriter;
 import io.tapstate.spi.sink.WriteResult;
+import io.tapstate.spi.store.IoError;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -243,7 +244,7 @@ class EngineTest {
         assertThat(engine.failureOf("orders-pipe"))
                 .get()
                 .isInstanceOfSatisfying(TapstateException.class, coded -> {
-                    assertThat(coded.code().code()).isEqualTo("engine.out-of-memory");
+                    assertThat(coded.code().code()).isEqualTo("TS0440009");
                     assertThat(coded.args()).containsEntry("pipeline", "orders-pipe");
                     assertThat(coded.getCause()).isSameAs(error);
                 });
@@ -291,7 +292,53 @@ class EngineTest {
         assertThat(engine.failureOf("orders-pipe"))
                 .get()
                 .isInstanceOfSatisfying(TapstateException.class, coded ->
-                        assertThat(coded.code().code()).isEqualTo("engine.out-of-memory"));
+                        assertThat(coded.code().code()).isEqualTo("TS0440009"));
+    }
+
+    @Test
+    void lostRunKeepsItsEarlierFailureWhenShutdownAlsoInterruptsTheStore() {
+        var engine = new Engine(member);
+        var identity = new TestRunIdentity("cache-a", 1, "boot-a", 1, 1);
+        var job = engine.submitRun("orders", failingSinkDag(), Map.of(),
+                io.tapstate.runtime.engine.nest.NestSettings.defaults(), identity);
+        awaitStatus(member.getJet().getJob("orders"), JobStatus.FAILED);
+        var record = JobFailureRegistry.of(member).existing("orders", job.jobId(), identity);
+        var earlier = record.get().orElseThrow();
+        assertThat(earlier).isInstanceOfSatisfying(TapstateException.class,
+                failure -> assertThat(failure.code()).isEqualTo(TestWriteFailed.CODE));
+        MemberOutOfMemory.watch(member);
+
+        OutOfMemoryOnAMemberThread.raise(member);
+        var interruption = new TapstateException(IoError.STORE_UNAVAILABLE,
+                Map.of("detail", "MongoInterruptedException"), null);
+        record.record(interruption);
+
+        assertThat(engine.failureOfLostRun("orders", identity)).containsSame(earlier);
+        assertThat(record.get()).containsSame(interruption);
+        assertThat(engine.failureOfLostRun("unrelated", identity)).isEmpty();
+        assertThat(engine.failureOfLostRun("orders", new TestRunIdentity("cache-a", 1, "boot-a", 1, 2))).isEmpty();
+    }
+
+    @Test
+    void lostRunKeepsItsEarlierInterruptionWhileOrdinaryReadersStillSeeALaterTimeout() {
+        var engine = new Engine(member);
+        var identity = new TestRunIdentity("cache-a", 1, "boot-a", 1, 1);
+        var job = engine.submitRun("orders", foreverDag(), Map.of(),
+                io.tapstate.runtime.engine.nest.NestSettings.defaults(), identity);
+        var record = JobFailureRegistry.of(member).existing("orders", job.jobId(), identity);
+        var earlier = new TapstateException(IoError.STORE_UNAVAILABLE,
+                Map.of("detail", "MongoInterruptedException"), null);
+        record.record(earlier);
+        MemberOutOfMemory.watch(member);
+
+        OutOfMemoryOnAMemberThread.raise(member);
+        assertThat(engine.failureOfLostRun("orders", identity)).containsSame(earlier);
+
+        var unavailable = new TapstateException(IoError.STORE_UNAVAILABLE,
+                Map.of("detail", "MongoTimeoutException"), null);
+        record.record(unavailable);
+        assertThat(engine.failureOfLostRun("orders", identity)).containsSame(earlier);
+        assertThat(record.get()).containsSame(unavailable);
     }
 
     @Test
@@ -317,7 +364,7 @@ class EngineTest {
             assertThat(engine.failureOf("orders-pipe"))
                     .get()
                     .isInstanceOfSatisfying(TapstateException.class, coded -> {
-                        assertThat(coded.code().code()).isEqualTo("engine.out-of-memory");
+                        assertThat(coded.code().code()).isEqualTo("TS0440009");
                         assertThat(coded.getCause()).isSameAs(escaping.error());
                     });
             assertThat(engine.hasLiveJob("orders-pipe")).isFalse();
@@ -361,11 +408,15 @@ class EngineTest {
         Engine engine = new Engine(member);
         engine.submit("orders-pipe", foreverDag());
         awaitStatus(member.getJet().getJob("orders-pipe"), JobStatus.RUNNING);
+        var identity = new TestRunIdentity("cache-a", 1, "boot-a", 1, 1);
+        engine.submitRun("scoped-orders", foreverDag(), Map.of(),
+                io.tapstate.runtime.engine.nest.NestSettings.defaults(), identity);
         MemberOutOfMemory.watch(member);
 
         member.shutdown();
 
         assertThat(engine.isLost()).isFalse();
+        assertThat(engine.failureOfLostRun("scoped-orders", identity)).isEmpty();
         assertThatCode(() -> engine.refuseIfLost("orders-pipe")).doesNotThrowAnyException();
         assertThatThrownBy(() -> engine.failureOf("orders-pipe"))
                 .isInstanceOf(HazelcastInstanceNotActiveException.class);
@@ -471,7 +522,7 @@ class EngineTest {
                 .isInstanceOf(io.tapstate.core.common.TapstateException.class)
                 .satisfies(e -> {
                     io.tapstate.core.common.TapstateException coded = (io.tapstate.core.common.TapstateException) e;
-                    assertThat(coded.code().code()).isEqualTo("engine.no-such-job");
+                    assertThat(coded.code().code()).isEqualTo("TS0440001");
                     assertThat(coded.args()).containsEntry("pipeline", "ghost");
                 });
     }
@@ -492,7 +543,7 @@ class EngineTest {
         assertThatThrownBy(() -> engine.resume("ghost"))
                 .isInstanceOf(io.tapstate.core.common.TapstateException.class)
                 .satisfies(e -> assertThat(((io.tapstate.core.common.TapstateException) e).code().code())
-                        .isEqualTo("engine.no-such-job"));
+                        .isEqualTo("TS0440001"));
     }
 
     @Test
@@ -553,7 +604,7 @@ class EngineTest {
         assertThatThrownBy(() -> engine.suspend("orders-pipe"))
                 .isInstanceOf(io.tapstate.core.common.TapstateException.class)
                 .satisfies(e -> assertThat(((io.tapstate.core.common.TapstateException) e).code().code())
-                        .isEqualTo("engine.no-such-job"));
+                        .isEqualTo("TS0440001"));
     }
 
     @Test
@@ -568,7 +619,7 @@ class EngineTest {
         assertThatThrownBy(() -> engine.resume("orders-pipe"))
                 .isInstanceOf(io.tapstate.core.common.TapstateException.class)
                 .satisfies(e -> assertThat(((io.tapstate.core.common.TapstateException) e).code().code())
-                        .isEqualTo("engine.no-such-job"));
+                        .isEqualTo("TS0440001"));
     }
 
     @Test
@@ -1080,7 +1131,7 @@ class EngineTest {
     private static void refusedForWantOfMemory(ThrowingCallable operation) {
         assertThatThrownBy(operation)
                 .isInstanceOfSatisfying(TapstateException.class, coded -> {
-                    assertThat(coded.code().code()).isEqualTo("engine.out-of-memory");
+                    assertThat(coded.code().code()).isEqualTo("TS0440009");
                     assertThat(coded.args()).containsEntry("pipeline", "orders-pipe");
                 });
     }

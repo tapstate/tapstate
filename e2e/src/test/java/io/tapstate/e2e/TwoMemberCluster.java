@@ -44,9 +44,9 @@ final class TwoMemberCluster implements AutoCloseable {
     private static final Duration JOIN_BUDGET = Duration.ofSeconds(90);
 
     private final RealProcessServer first;
-    private final RealProcessServer second;
+    private RealProcessServer second;
     private final ControlPlane a;
-    private final ControlPlane b;
+    private ControlPlane b;
     private final String storeUri;
     private final String clusterId;
     private final String bindAddress;
@@ -80,9 +80,25 @@ final class TwoMemberCluster implements AutoCloseable {
         return start(storage.configurationUri(), storage.clusterId(), nodeSessionTtl, true, true, Map.of(), storage);
     }
 
+    static TwoMemberCluster startObserved(PreparedNativeStore storage, Duration ttl) {
+        return start(storage.configurationUri(), storage.clusterId(), ttl, true, true, Map.of(), storage,
+                List.of(), List.of(), ProcessKeyAttempts.LIVE);
+    }
+
+    static TwoMemberCluster startReleased(PreparedNativeStore storage, Duration nodeSessionTtl, Path release) {
+        return start(storage.configurationUri(), storage.clusterId(), nodeSessionTtl, true, true, Map.of(), storage,
+                List.of(), List.of(), List.of(), release);
+    }
+
     /** Retains the sequential launch contract for lifecycle ordering witnesses. */
     static TwoMemberCluster startPreparedSequentially(PreparedNativeStore storage) {
-        return start(storage.configurationUri(), storage.clusterId(), null, false, true, Map.of(), storage);
+        return startPreparedSequentially(storage, List.of(), List.of());
+    }
+
+    static TwoMemberCluster startPreparedSequentially(PreparedNativeStore storage,
+            List<String> firstMemberArguments, List<String> secondMemberArguments) {
+        return start(storage.configurationUri(), storage.clusterId(), null, false, true, Map.of(), storage,
+                firstMemberArguments, secondMemberArguments);
     }
 
     /**
@@ -109,6 +125,12 @@ final class TwoMemberCluster implements AutoCloseable {
         return start(storeUri, name + "-" + UUID.randomUUID(), nodeSessionTtl, false, false, Map.of());
     }
 
+    static TwoMemberCluster startPreparedWithClaimBreakpoints(PreparedNativeStore storage) {
+        return start(storage.configurationUri(), storage.clusterId(), null, false, true, Map.of(), storage,
+                List.of(), List.of(),
+                List.of("-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0"));
+    }
+
     /** Starts both JVMs before waiting, so first-boot coordination executes concurrently. */
     static TwoMemberCluster startConcurrently(String storeUri, String name, Duration nodeSessionTtl) {
         return start(storeUri, name + "-" + UUID.randomUUID(), nodeSessionTtl, true, false, Map.of());
@@ -116,10 +138,16 @@ final class TwoMemberCluster implements AutoCloseable {
 
     /** Restarts the entire stopped cluster with its original durable identity and existing administrator. */
     TwoMemberCluster restarted() {
+        return restarted(null);
+    }
+
+    /** Runs a witness after the first replacement is responsive and before the second starts. */
+    TwoMemberCluster restarted(Runnable beforeSecondMember) {
         if (first.isAlive() || second.isAlive()) {
             throw new IllegalStateException("both original processes must stop before a cluster restart");
         }
-        return start(storeUri, clusterId, nodeSessionTtl, true, true, stagingByNode, prepared);
+        return start(storeUri, clusterId, nodeSessionTtl, true, true, stagingByNode, prepared,
+                List.of(), List.of(), List.of(), null, beforeSecondMember);
     }
 
     /**
@@ -147,6 +175,37 @@ final class TwoMemberCluster implements AutoCloseable {
 
     private static TwoMemberCluster start(String storeUri, String clusterId, Duration nodeSessionTtl,
             boolean concurrent, boolean existingAdministrator, Map<String, Path> stagingByNode, PreparedNativeStore preparedStore) {
+        return start(storeUri, clusterId, nodeSessionTtl, concurrent, existingAdministrator, stagingByNode, preparedStore,
+                List.of(), List.of());
+    }
+
+    private static TwoMemberCluster start(String storeUri, String clusterId, Duration nodeSessionTtl,
+            boolean concurrent, boolean existingAdministrator, Map<String, Path> stagingByNode,
+            PreparedNativeStore preparedStore, List<String> firstMemberArguments, List<String> secondMemberArguments) {
+        return start(storeUri, clusterId, nodeSessionTtl, concurrent, existingAdministrator, stagingByNode,
+                preparedStore, firstMemberArguments, secondMemberArguments, List.of());
+    }
+
+    private static TwoMemberCluster start(String storeUri, String clusterId, Duration nodeSessionTtl,
+            boolean concurrent, boolean existingAdministrator, Map<String, Path> stagingByNode,
+            PreparedNativeStore preparedStore, List<String> firstMemberArguments, List<String> secondMemberArguments,
+            List<String> jvmOptions) {
+        return start(storeUri, clusterId, nodeSessionTtl, concurrent, existingAdministrator, stagingByNode,
+                preparedStore, firstMemberArguments, secondMemberArguments, jvmOptions, null);
+    }
+
+    private static TwoMemberCluster start(String storeUri, String clusterId, Duration nodeSessionTtl,
+            boolean concurrent, boolean existingAdministrator, Map<String, Path> stagingByNode,
+            PreparedNativeStore preparedStore, List<String> firstMemberArguments, List<String> secondMemberArguments,
+            List<String> jvmOptions, Path release) {
+        return start(storeUri, clusterId, nodeSessionTtl, concurrent, existingAdministrator, stagingByNode,
+                preparedStore, firstMemberArguments, secondMemberArguments, jvmOptions, release, null);
+    }
+
+    private static TwoMemberCluster start(String storeUri, String clusterId, Duration nodeSessionTtl,
+            boolean concurrent, boolean existingAdministrator, Map<String, Path> stagingByNode,
+            PreparedNativeStore preparedStore, List<String> firstMemberArguments, List<String> secondMemberArguments,
+            List<String> jvmOptions, Path release, Runnable beforeSecondMember) {
         String bindAddress = RoutableAddress.ofThisMachine();
         Map<String, Integer> memberPorts = new LinkedHashMap<>();
         Map<String, RealProcessServer.PreparedLaunch> preparedLaunches = new LinkedHashMap<>();
@@ -160,18 +219,28 @@ final class TwoMemberCluster implements AutoCloseable {
             int memberPortB = RealProcessServer.reservePort();
             memberPorts.put(NODE_B, memberPortB);
             seeds = bindAddress + ":" + memberPortA + "," + bindAddress + ":" + memberPortB;
-            java.util.function.IntFunction<List<String>> firstArguments = httpPort -> arguments(
-                    clusterId, NODE_A, memberPortA, seeds, httpPort, bindAddress, nodeSessionTtl);
-            java.util.function.IntFunction<List<String>> secondArguments = httpPort -> arguments(
-                    clusterId, NODE_B, memberPortB, seeds, httpPort, bindAddress, nodeSessionTtl);
-            preparedLaunches.put(NODE_A, preparedStore == null
-                    ? RealProcessServer.prepare(storeUri, "0.0.0.0", staging(NODE_A, stagingByNode), firstArguments)
-                    : RealProcessServer.preparePrepared(storeUri, "0.0.0.0", staging(NODE_A, stagingByNode), firstArguments));
+            java.util.function.IntFunction<List<String>> firstArguments = httpPort -> {
+                var settings = new ArrayList<>(arguments(
+                        clusterId, NODE_A, memberPortA, seeds, httpPort, bindAddress, nodeSessionTtl));
+                settings.addAll(firstMemberArguments);
+                return settings;
+            };
+            java.util.function.IntFunction<List<String>> secondArguments = httpPort -> {
+                var settings = new ArrayList<>(arguments(
+                        clusterId, NODE_B, memberPortB, seeds, httpPort, bindAddress, nodeSessionTtl));
+                settings.addAll(secondMemberArguments);
+                return settings;
+            };
+            preparedLaunches.put(NODE_A, prepareLaunch(storeUri, staging(NODE_A, stagingByNode),
+                    firstArguments, preparedStore, jvmOptions, release));
             first = preparedLaunches.get(NODE_A).launch();
             if (!concurrent) first.awaitHealthy();
-            preparedLaunches.put(NODE_B, preparedStore == null
-                    ? RealProcessServer.prepare(storeUri, "0.0.0.0", staging(NODE_B, stagingByNode), secondArguments)
-                    : RealProcessServer.preparePrepared(storeUri, "0.0.0.0", staging(NODE_B, stagingByNode), secondArguments));
+            if (beforeSecondMember != null) {
+                first.awaitReady();
+                beforeSecondMember.run();
+            }
+            preparedLaunches.put(NODE_B, prepareLaunch(storeUri, staging(NODE_B, stagingByNode),
+                    secondArguments, preparedStore, jvmOptions, release));
             second = preparedLaunches.get(NODE_B).launch();
             if (!concurrent) second.awaitHealthy();
         } catch (RuntimeException | Error failure) {
@@ -226,6 +295,14 @@ final class TwoMemberCluster implements AutoCloseable {
         return cluster;
     }
 
+    private static RealProcessServer.PreparedLaunch prepareLaunch(String uri, Path staging,
+            java.util.function.IntFunction<List<String>> arguments, PreparedNativeStore prepared,
+            List<String> jvmOptions, Path release) {
+        if (release != null) return RealProcessServer.preparePrepared(uri, "0.0.0.0", staging, arguments, jvmOptions, release);
+        if (prepared != null) return RealProcessServer.preparePrepared(uri, "0.0.0.0", staging, arguments, jvmOptions);
+        return RealProcessServer.prepare(uri, "0.0.0.0", staging, arguments);
+    }
+
     private static RealProcessServer launchMember(String uri, Path staging,
             java.util.function.IntFunction<List<String>> arguments, boolean concurrent, PreparedNativeStore prepared) {
         if (prepared != null) return concurrent
@@ -242,6 +319,21 @@ final class TwoMemberCluster implements AutoCloseable {
 
     /** The control plane of the member carrying {@link #NODE_B}. */
     ControlPlane second() {
+        return b;
+    }
+
+    /** Replaces the second process with default member settings while the first remains running. */
+    ControlPlane restartSecond() {
+        second.close();
+        Await.until(NODE_B + " to leave the cluster", JOIN_BUDGET,
+                () -> a.clusterMemberNodeIdsIfAnswered().filter(nodes -> !nodes.contains(NODE_B)).isPresent(),
+                () -> "members = " + a.clusterMemberNodeIdsIfAnswered());
+        second = launching(NODE_B);
+        second.awaitReady();
+        b = signedInAt(second);
+        Await.until(NODE_B + " to rejoin the cluster", JOIN_BUDGET,
+                () -> a.clusterMemberNodeIdsIfAnswered().filter(nodes -> nodes.contains(NODE_B)).isPresent(),
+                () -> "members = " + a.clusterMemberNodeIdsIfAnswered());
         return b;
     }
 
@@ -384,7 +476,7 @@ final class TwoMemberCluster implements AutoCloseable {
         }
     }
 
-    private static List<String> arguments(String clusterId, String nodeId, int memberPort, String seeds,
+    static List<String> arguments(String clusterId, String nodeId, int memberPort, String seeds,
             int httpPort, String bindAddress, Duration nodeSessionTtl) {
         List<String> arguments = new ArrayList<>(List.of(
                 // Also the name of the member protocol's cluster, which is why it carries this run's own.
@@ -393,6 +485,7 @@ final class TwoMemberCluster implements AutoCloseable {
                 // Exactly two is what this profile is for, and it is checked against the bootstrap
                 // count rather than assumed from the name - the default count is three.
                 "--tapstate.cluster.profile=process-failure-only",
+                ClusterMemberJvm.COOPERATIVE_THREADS,
                 "--tapstate.cluster.bootstrap-min-members=2",
                 // Where it really listens, which is also the only kind of URL it is allowed
                 // to advertise: a member that named the loopback here is refused at startup.

@@ -3,8 +3,10 @@ package io.tapstate.runtime.scheduler;
 import io.tapstate.core.lifecycle.FrontierStall;
 import io.tapstate.core.lifecycle.FrontierStallPressure;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalLong;
@@ -21,9 +23,8 @@ import java.util.Set;
  *
  * <p>The duration does the judging and the distance rides along, because they answer different halves of
  * one question: how long says the position is pinned at all — which the distance cannot, reading zero both
- * for a chain held back by pending changes and for one keeping up — and the distance says which of the two
- * pins it is, and therefore which end to work on. A chain reporting no distance keeps that absence rather
- * than being given a zero; it has never advanced, which is the worse case, not the resting one.
+ * for a chain held back by pending changes and for one keeping up — and a measured distance identifies
+ * which end to work on. The watch preserves an unmeasured distance as absent.
  *
  * <p>A chain that stops being reported is dropped rather than called recovered. It has either caught up
  * or its job has stopped, and those are indistinguishable from here while meaning opposite things — a
@@ -37,8 +38,7 @@ import java.util.Set;
  * other's readings — and a joined name would answer that with a separator that has to be absent from every
  * pipeline id there will ever be.
  *
- * <p>Not thread-safe, and does not need to be: it is fed from the pass that publishes observations, which
- * is one caller at a time.
+ * <p>Protects the accumulated readings from concurrent publishers. Notifications run outside the lock.
  */
 public final class FrontierStallWatch {
 
@@ -60,38 +60,56 @@ public final class FrontierStallWatch {
      * chain that is pinned may report no distance, and a chain that reports one may not be pinned. Only
      * the pinned ones are judged here, each carrying whatever distance it has.
      */
-    public void saw(String pipelineId, Map<String, Long> stalls, Map<String, Long> gaps) {
+    public synchronized void saw(String pipelineId, Map<String, Long> stalls, Map<String, Long> gaps) {
         Objects.requireNonNull(pipelineId, "pipelineId");
         Objects.requireNonNull(stalls, "stalls");
         Objects.requireNonNull(gaps, "gaps");
-        Map<String, Boolean> held = byPipeline.computeIfAbsent(pipelineId, ignored -> new HashMap<>());
-        held.keySet().retainAll(stalls.keySet());
-        stalls.forEach((chain, pinnedMillis) -> {
-            Long gap = gaps.get(chain);
-            judge(pipelineId, held, new FrontierStall(chain, pinnedMillis,
-                    gap == null ? OptionalLong.empty() : OptionalLong.of(gap)));
-        });
-        if (held.isEmpty()) {
-            byPipeline.remove(pipelineId);
+        List<Runnable> notices = new ArrayList<>();
+        synchronized (byPipeline) {
+            Map<String, Boolean> held = byPipeline.computeIfAbsent(pipelineId, ignored -> new HashMap<>());
+            held.keySet().retainAll(stalls.keySet());
+            stalls.forEach((chain, pinnedMillis) -> {
+                Long gap = gaps.get(chain);
+                judge(pipelineId, held, new FrontierStall(chain, pinnedMillis,
+                        gap == null ? OptionalLong.empty() : OptionalLong.of(gap)), notices);
+            });
+            if (held.isEmpty()) {
+                byPipeline.remove(pipelineId);
+            }
         }
+        Throwable failure = null;
+        for (var notice : notices) {
+            try { notice.run(); }
+            catch (RuntimeException | Error problem) {
+                if (failure == null) failure = problem;
+                else if (problem instanceof Error && !(failure instanceof Error)) {
+                    problem.addSuppressed(failure);
+                    failure = problem;
+                } else if (failure != problem) failure.addSuppressed(problem);
+            }
+        }
+        if (failure instanceof Error fatal) throw fatal;
+        if (failure instanceof RuntimeException refused) throw refused;
     }
 
     /** Which chains are currently held, as pipeline and chain together — what a caller asserts on. */
-    Set<String> watching() {
+    synchronized Set<String> watching() {
         Set<String> held = new HashSet<>();
-        byPipeline.forEach((pipelineId, chains) ->
-                chains.keySet().forEach(chain -> held.add(pipelineId + "/" + chain)));
+        synchronized (byPipeline) {
+            byPipeline.forEach((pipelineId, chains) ->
+                    chains.keySet().forEach(chain -> held.add(pipelineId + "/" + chain)));
+        }
         return held;
     }
 
-    private void judge(String pipelineId, Map<String, Boolean> held, FrontierStall stall) {
+    private void judge(String pipelineId, Map<String, Boolean> held, FrontierStall stall, List<Runnable> notices) {
         boolean nowOver = pressure.isOver(stall);
         boolean wasOver = Boolean.TRUE.equals(held.get(stall.chain()));
         held.put(stall.chain(), nowOver);
         if (nowOver && !wasOver) {
-            alert.crossed(pipelineId, stall);
+            notices.add(() -> alert.crossed(pipelineId, stall));
         } else if (!nowOver && wasOver) {
-            alert.cleared(pipelineId, stall);
+            notices.add(() -> alert.cleared(pipelineId, stall));
         }
     }
 }

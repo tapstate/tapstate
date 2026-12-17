@@ -50,11 +50,29 @@ final class PipelineFirstStatePreparer {
         requireActive.run();cache.verifySources(original,inputs);requireActive.run();
     }
 
+    PipelineCachePreparations.RetainedSinks verifyRetainedSourcesAndInspectSinks(PipelineIntentScope scope, PipelinePreparationInputs inputs,
+            WorkloadClaimFence original, Runnable requireSinkActive) {
+        requireActive.run();
+        var prepared = cache.verifySourcesAndInspectSinks(scope, inputs, original, requireSinkActive);
+        requireActive.run();
+        return prepared;
+    }
+
     /** Runtime preparation requires the current captured source contract even when CONFIG already says COMPLETE. */
     PipelinePreparation prepare(PipelineIntentScope original,PipelinePreparationInputs inputs) {
         Objects.requireNonNull(inputs,"inputs"); requireActive.run();
         var result = prepareAttempt(original,inputs,null,() -> {}); requireActive.run();
         cache.verifySources(original,inputs); requireActive.run(); return result;
+    }
+
+    /** Keeps CONFIG admission and preparation; the owning startup verifies retained CACHE sources. */
+    void prepareForStartIntent(PipelineIntentScope original, PipelinePreparationInputs inputs) {
+        prepareForStartIntent(original, inputs, null);
+    }
+
+    void prepareForStartIntent(PipelineIntentScope original, PipelinePreparationInputs inputs, Long intentRevision) {
+        prepareAttempt(original, Objects.requireNonNull(inputs, "inputs"), null, () -> {}, intentRevision);
+        requireActive.run();
     }
 
     void prepareDeferred(io.tapstate.spi.store.PipelineIntentStore.PendingStart pending) {
@@ -93,6 +111,11 @@ final class PipelineFirstStatePreparer {
 
     private PipelinePreparation prepareAttempt(PipelineIntentScope original,PipelinePreparationInputs inputs,
             io.tapstate.spi.store.CacheRecoveryStore.FullPreparation confirmation,Runnable verifyPredecessor) {
+        return prepareAttempt(original, inputs, confirmation, verifyPredecessor, null);
+    }
+
+    private PipelinePreparation prepareAttempt(PipelineIntentScope original, PipelinePreparationInputs inputs,
+            io.tapstate.spi.store.CacheRecoveryStore.FullPreparation confirmation, Runnable verifyPredecessor, Long intentRevision) {
         Objects.requireNonNull(original, "original");
         if (!business.equals(new CacheBusinessScope(original.clusterId(), original.bindingVersion(), original.cacheIncarnation()))) throw fenced();
         requireActive.run();
@@ -109,6 +132,7 @@ final class PipelineFirstStatePreparer {
         requireActive.run();
         if (facts.phase() == PipelinePreparation.Phase.UNASSIGNED) {
             var issued = confirmation!=null ? configuration.issueRecoveredFirstCreate(original,node,inputs,confirmation,verifyPredecessor)
+                    : intentRevision != null ? configuration.issueFirstCreate(original, node, inputs, intentRevision)
                     : inputs == null ? configuration.issueFirstCreate(original,node) : configuration.issueFirstCreate(original,node,inputs);
             requireActive.run();
             if (issued instanceof FirstPipelineCreationResult.Issued winner) {

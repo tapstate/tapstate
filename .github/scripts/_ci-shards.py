@@ -37,7 +37,7 @@ def write(path, value):
 
 
 def key(test):
-    return class_key(test) + ((test['example'],) if 'example' in test else ())
+    return class_key(test) + tuple(test[field] for field in ('example', 'method') if field in test)
 
 
 def class_key(test):
@@ -102,7 +102,7 @@ def reactor(root):
     return modules
 
 
-def discover(root):
+def discover(root, *, source_paths=None):
     tests = []
     for module, bound_it in reactor(root):
         for source in sorted((root / module / 'src/test/java').rglob('*.java')):
@@ -131,6 +131,8 @@ def discover(root):
                     if requires_cloud_release_inputs:
                         test['requires_cloud_release_inputs'] = True
                     tests.append(test)
+                    if source_paths is not None:
+                        source_paths[key(test)] = source.relative_to(root).as_posix()
     return sorted(tests, key=key)
 
 
@@ -150,10 +152,10 @@ def seconds(value):
 
 
 def hint_key(test):
-    return test['class'] + ('#' + test['example'] if 'example' in test else '')
+    return '#'.join([test['class'], *(test[field] for field in ('example', 'method') if field in test)])
 
 
-def balance(tests, count, hints, fallback=1.0):
+def balance(tests, count, hints, fallback=1.0, *, seed=None):
     require(type(count) is int and count > 0, 'shard count must be positive')
     require(isinstance(hints, dict), 'invalid duration hints')
     fallback = seconds(fallback)
@@ -163,7 +165,16 @@ def balance(tests, count, hints, fallback=1.0):
         identity = hint_key(test)
         value = hints.get(test['module'] + '/' + identity, hints.get(identity, fallback))
         return seconds(value)
-    for test in sorted(tests, key=lambda t: (-duration(t), key(t))):
+    ordered = sorted(tests, key=lambda t: (-duration(t), key(t)))
+    if seed is not None:
+        seeds = [test for test in ordered if seed(test)][:count]
+        require(len(seeds) == count, 'too few required seed tests for the shard count')
+        for slot, test in enumerate(seeds):
+            bins[slot].append(test)
+            totals[slot] = duration(test)
+        identities = {key(test) for test in seeds}
+        ordered = [test for test in ordered if key(test) not in identities]
+    for test in ordered:
         slot = min(range(count), key=lambda n: (totals[n], n))
         bins[slot].append(test)
         totals[slot] += duration(test)
@@ -176,6 +187,41 @@ def sha(root):
 
 
 LAYOUT_PATH = '.github/ci-shard-layout.json'
+FAST_LAYOUT_PATH = '.github/ci-fast-layout.json'
+FAST_TESTS_PATH = '.github/ci-fast-integration.json'
+
+
+def nightly_tests(root, discovered, lane):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('test_classification', Path(__file__).with_name('_test-classification.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.select(root, discovered, lane, discover(root))
+
+
+def fast_tests(root, discovered):
+    integrations = {(test['module'], test['class']): test
+                    for test in discovered if test['kind'] == 'it'}
+    selected = [test for test in discovered if test['kind'] == 'unit']
+    for entry in read(owned_path(root, FAST_TESTS_PATH, 'fast integration policy')):
+        require(set(entry) in ({'module', 'class'}, {'module', 'class', 'example'},
+                               {'module', 'class', 'method'}), 'invalid fast test selector')
+        identity = (entry['module'], entry['class'])
+        require(identity in integrations, 'fast integration test missing from reactor: ' + entry['class'])
+        if 'example' in entry:
+            validate_example(root, entry)
+        if 'method' in entry:
+            require(re.fullmatch(r'[A-Za-z_$][\w$]*', entry['method']), 'invalid fast test method')
+        selected.append({**integrations[identity], **entry})
+    return sorted(selected, key=key)
+
+
+def validate_example(root, test):
+    example = safe_path(test['example'])
+    require(test['class'].endswith('.PublishedExamplesIT') and test['module'] == 'e2e'
+            and test.get('kind', 'it') == 'it' and example.parts[0] == 'examples'
+            and example.name.endswith('.e2e.yml') and (root / 'e2e' / example).is_file(),
+            'invalid example scheduling unit')
 
 
 def layout_config(args, root, name=None):
@@ -262,8 +308,52 @@ def default_groups(tests, hints, layout):
     return groups
 
 
+def reactor_input_profile(name, tests):
+    """The original reactor wrapper's fixture boundary, before suite filtering."""
+    return {'prepare_e2e_inputs': name.startswith('e2e-'),
+            'prepare_app_inputs': name.startswith('app-'),
+            'prepare_cloud_inputs': any(cloud_inputs_required(test)
+                or (not (test['module'] == 'e2e' and test['kind'] == 'it')
+                    and test['module'] != 'runtime/engine') for test in tests)}
+
+
+def fixture_metadata(shard):
+    return dict(shard.get('input_profile') or reactor_input_profile(shard['id'], shard['tests']))
+
+
+def nightly_groups(tests, original_groups, hints, fallback):
+    groups = []
+    for name, original, unused in original_groups:
+        identities = {class_key(test) for test in original}
+        chosen = [test for test in tests if class_key(test) in identities]
+        if chosen:
+            rows, total = balance(chosen, 1, hints, fallback)[0]
+            groups.append((name, rows, total))
+    require(groups, 'nightly selection has no source execution contexts')
+    return groups
+
+
+def validate_nightly_profiles(plan, source):
+    original = default_groups(source, {}, plan['layout'])
+    profiles = {name: reactor_input_profile(name, tests) for name, tests, _ in original}
+    owners = {class_key(test): profiles[name] for name, tests, _ in original for test in tests}
+    app_owners = {}
+    for shard in plan['shards']:
+        require(shard['id'] in profiles and shard.get('input_profile') == profiles[shard['id']],
+                'nightly input profile differs from the original reactor')
+        for test in shard['tests']:
+            require(owners.get(class_key(test)) == shard['input_profile'],
+                    'nightly test moved into a different fixture context: ' + test['class'])
+            if test['module'] == 'app':
+                family = (test['module'], test['class'])
+                require(app_owners.setdefault(family, shard['id']) == shard['id'],
+                        'nightly App source class is split across shards')
+
+
 def matrix(plan):
-    require(plan['selection'] == 'default-reactor' and 'layout' in plan, 'matrix requires a layout-bound default reactor plan')
+    if plan['selection'] in ('nightly-basic', 'nightly-feature'):
+        return {'include': [{'shard': shard['id'], **fixture_metadata(shard)} for shard in plan['shards']]}
+    require(plan['selection'] in ('default-reactor', 'fast-reactor') and 'layout' in plan, 'matrix requires a layout-bound default reactor plan')
     expected = default_groups(plan['expected'], {}, plan['layout'])
     require([row[0] for row in expected] == [shard['id'] for shard in plan['shards']], 'matrix shard IDs differ from layout')
     for (name, tests, unused), shard in zip(expected, plan['shards']):
@@ -282,29 +372,45 @@ def matrix(plan):
                 if test['module'] != 'app': continue
                 family = (test['module'], test['class'])
                 require(owners.setdefault(family, shard['id']) == shard['id'], 'App source class is split across shards')
-    return {'include': [{'shard': shard['id'], 'prepare_cloud_inputs': any(
-        cloud_inputs_required(test)
-        or (not (test['module'] == 'e2e' and test['kind'] == 'it') and test['module'] != 'runtime/engine')
-        for test in shard['tests'])} for shard in plan['shards']]}
+    return {'include': [{'shard': shard['id'], **fixture_metadata(shard)} for shard in plan['shards']]}
 
 
 def make_plan(args, root):
     tests = read(args.inventory) if args.inventory else discover(root)
+    original_tests = tests
+    lane = getattr(args, 'nightly', None)
+    binding = None
+    if lane:
+        require(not args.inventory, 'nightly reactor selection cannot use an external inventory')
+        tests, binding = nightly_tests(root, tests, lane)
+    if args.fast:
+        tests = fast_tests(root, tests)
     require(tests and len({key(t) for t in tests}) == len(tests), 'empty or duplicate test inventory')
     hints = read(args.durations) if args.durations else {}
     require(isinstance(hints, dict), 'invalid duration hints')
     for value in hints.values():
         seconds(value)
-    if args.inventory:
+    if lane:
+        layout, source = layout_config(args, root)
+        original_groups = default_groups(original_tests, hints, layout)
+        groups = nightly_groups(tests, original_groups, hints, layout['new_test_seconds'])
+    elif args.inventory:
         groups = [(f'shard-{i+1}', ts, total) for i, (ts, total) in enumerate(balance(tests, args.count, hints))]
     else:
-        layout, source = layout_config(args, root)
+        layout, source = layout_config(args, root, FAST_LAYOUT_PATH if args.fast else None)
         groups = default_groups(tests, hints, layout)
     plan = dict(schema=1, source_sha=sha(root), cohort_hash=cohort(tests),
-                selection='inventory' if args.inventory else 'default-reactor', expected=tests,
+                selection='nightly-' + lane if lane else 'fast-reactor' if args.fast else 'inventory' if args.inventory else 'default-reactor',
+                expected=tests,
                 shards=[dict(id=name, tests=ts, estimated_seconds=round(total, 3), required_exec=execs(ts))
                         for name, ts, total in groups])
-    if not args.inventory:
+    if lane:
+        plan['classification'] = binding
+        plan.update(layout=layout, layout_source=source)
+        profiles = {name: reactor_input_profile(name, rows) for name, rows, _ in original_groups}
+        for shard in plan['shards']:
+            shard['input_profile'] = profiles[shard['id']]
+    elif not args.inventory:
         plan.update(layout=layout, layout_source=source, duration_hints={
             'sha256': hashlib.sha256(Path(args.durations).read_bytes()).hexdigest() if args.durations else None,
             'fallback_seconds': layout['new_test_seconds'], 'estimates_only': True,
@@ -322,8 +428,19 @@ def load_plan(args, root):
     require(plan['cohort_hash'] == cohort(tests), 'invalid cohort hash')
     require(len({key(t) for t in tests}) == len(tests), 'duplicate expected class')
     discovered = discover(root)
+    original_discovered = discovered
     source_metadata, planned_metadata = cloud_input_metadata(discovered), cloud_input_metadata(tests)
-    if plan['selection'] == 'default-reactor':
+    if plan['selection'] in ('nightly-basic', 'nightly-feature'):
+        discovered, binding = nightly_tests(root, discovered, plan['selection'].removeprefix('nightly-'))
+        require(plan.get('classification') == binding, 'classification changed after planning')
+        require(cohort(discovered) == plan['cohort_hash'], 'nightly source selection differs from plan')
+        require(cloud_input_metadata(discovered) == planned_metadata, 'nightly Cloud metadata differs from plan')
+        validate_nightly_profiles(plan, original_discovered)
+    elif plan['selection'] in ('default-reactor', 'fast-reactor'):
+        if plan['selection'] == 'fast-reactor':
+            discovered = fast_tests(root, discovered)
+            source_metadata = cloud_input_metadata(discovered)
+            require(plan.get('layout_source', {}).get('path') == FAST_LAYOUT_PATH, 'fast layout is missing')
         require(cohort(discovered) == plan['cohort_hash'], 'source-selected cohort differs from plan')
         require(source_metadata == planned_metadata, 'source Cloud input metadata differs from plan')
     else:
@@ -332,11 +449,8 @@ def load_plan(args, root):
                 'source Cloud input metadata differs from plan')
         for test in tests:
             if 'example' in test:
-                example = safe_path(test['example'])
-                require(test['class'].endswith('.PublishedExamplesIT') and test['module'] == 'e2e'
-                        and test['kind'] == 'it' and example.parts[0] == 'examples'
-                        and example.name.endswith('.e2e.yml') and (root / 'e2e' / example).is_file(),
-                        'invalid example scheduling unit')
+                validate_example(root, test)
+            require('method' not in test, 'method selector requires the fast reactor')
     ids = [s['id'] for s in plan['shards']]
     require(len(set(ids)) == len(ids), 'duplicate shard ID')
     for shard in plan['shards']:
@@ -857,7 +971,8 @@ def run_shard(args, root, plan):
         write(runtime_directory / 'capture-origin.json', receipt)
     command = ['mvn', '-B', '-Dapi.version=1.44', '-Dmaven.repo.local=' + str(Path(args.repo_local).resolve()), '-pl', ','.join(modules), 'verify']
     for kind, flag in [('unit', 'test'), ('it', 'it.test')]:
-        names = sorted({t['class'] for t in shard['tests'] if t['kind'] == kind})
+        names = sorted({t['class'] + ('#' + t['method'] if 'method' in t else '')
+                        for t in shard['tests'] if t['kind'] == kind})
         command.append('-D' + flag + '=' + (','.join(names) if names else '__ci_shard_no_tests__'))
     if args.case_evidence:
         command += ['-Dmaven.test.additionalClasspath=' + str(root / 'test-support/target/test-classes'),
@@ -896,10 +1011,66 @@ def run_shard(args, root, plan):
         write(marker, receipt)
 
 
-def reports(root, shard):
+def validate_smoke_reports(tests, cases):
+    rows = []
+    for case in cases:
+        require(case.find('skipped') is None, 'fast integration testcase skipped')
+        markers = [line.removeprefix('tapstate.published-case=')
+                   for out in case.findall('system-out') for line in (out.text or '').splitlines()
+                   if line.startswith('tapstate.published-case=')]
+        rows.append((case.get('name', '').removesuffix('()'), markers))
+    examples = [t['example'] for t in tests if 'example' in t]
+    methods = [t['method'] for t in tests if 'method' in t]
+    if examples:
+        require(all(len(markers) == 1 for _, markers in rows)
+                and Counter(marker for _, markers in rows for marker in markers) ==
+                Counter(f'{example} on {tier}' for example in examples for tier in ('IN_PROCESS', 'REAL_PROCESS')),
+                'published smoke execution differs from selected examples and tiers')
+    elif methods:
+        require(Counter(name for name, _ in rows) == Counter(methods), 'fast smoke method was not executed exactly once')
+    else:
+        require(rows, 'fast integration class executed no testcases')
+
+
+def validate_nightly_reports(tests, cases):
+    """Keep existing conditions while admitting only the selected example invocations."""
+    examples = [test['example'] for test in tests if 'example' in test]
+    if not examples:
+        return
+    expected = Counter(f'{example} on {tier}' for example in examples
+                       for tier in ('IN_PROCESS', 'REAL_PROCESS'))
+    markers = []
+    unidentified_skips = 0
+    executed = 0
+    for case in cases:
+        identities = [line.removeprefix('tapstate.published-case=')
+                      for out in case.findall('system-out') for line in (out.text or '').splitlines()
+                      if line.startswith('tapstate.published-case=')]
+        if case.find('skipped') is None:
+            executed += 1
+            require(len(identities) == 1, 'executed nightly example needs one identity')
+        elif not identities:
+            unidentified_skips += 1
+        require(len(identities) <= 1, 'nightly example has duplicate identities')
+        markers.extend(identities)
+    actual = Counter(markers)
+    require(not actual - expected, 'nightly published execution contains unselected or duplicate invocations')
+    # A class-level condition can prevent parameter expansion. Retain the old skip
+    # verdict and counters, without inventing successful example executions.
+    if not executed and not actual:
+        return
+    require(sum((expected - actual).values()) == unidentified_skips,
+            'nightly published execution differs from selected examples and tiers')
+
+
+def reports(root, shard, *, fast=False, nightly=False):
     actual = set()
     seen = set()
     paths = []
+    smoke = {}
+    for test in shard['tests']:
+        if (fast and test['kind'] == 'it') or (nightly and 'example' in test):
+            smoke.setdefault(class_key(test), [])
     statistics = dict(reported_classes=0, tests=0, skipped=0, zero_case_classes=0)
     modules = ({module for module, _ in reactor(root)} if (root / 'pom.xml').exists() else
                {p.parent.parent.parent.relative_to(root).as_posix()
@@ -922,8 +1093,12 @@ def reports(root, shard):
                         'non-success test report: ' + name)
                 # Nested JUnit suites belong to the source-selected outer class. A zero-case
                 # outer suite is legitimate; its nested suites and disabled tests still count.
-                actual.add((module, kind, name.split('$', 1)[0]))
-                for case in suite.findall('testcase'):
+                identity = (module, kind, name.split('$', 1)[0])
+                actual.add(identity)
+                cases = suite.findall('testcase')
+                if identity in smoke:
+                    smoke[identity].extend(cases)
+                for case in cases:
                     case_name = case.get('classname', name).split('$', 1)[0]
                     require(case_name == name.split('$', 1)[0], 'testcase outside report class: ' + case_name)
                 count = int(suite.get('tests', '0'))
@@ -936,6 +1111,12 @@ def reports(root, shard):
                 paths.append(path)
     expected = {class_key(t) for t in shard['tests']}
     require(actual == expected, 'report class set differs: missing=' + str(sorted(expected - actual)) + ' extra=' + str(sorted(actual - expected)))
+    for identity, cases in smoke.items():
+        selected_tests = [test for test in shard['tests'] if class_key(test) == identity]
+        if nightly:
+            validate_nightly_reports(selected_tests, cases)
+        else:
+            validate_smoke_reports(selected_tests, cases)
     for test in shard['tests']:
         compiled = root / test['module'] / 'target/test-classes' / (test['class'].replace('.', '/') + '.class')
         require(compiled.is_file() and not compiled.is_symlink(), 'missing compiled test class: ' + str(compiled))
@@ -960,7 +1141,8 @@ def pack(args, root, plan):
                     for name, digest in bindings.items()),
                 'case observer classes/service changed after selected verify')
     witness_ledgers = ledger_paths(root, shard)
-    report_paths, statistics, report_classes = reports(root, shard)
+    report_paths, statistics, report_classes = reports(root, shard, fast=plan['selection'] == 'fast-reactor',
+                                                         nightly=plan['selection'] in ('nightly-basic', 'nightly-feature'))
     output = Path(args.output)
     require(not output.exists(), 'artifact output already exists: ' + str(output))
     files = output / 'files'
@@ -1028,7 +1210,8 @@ def verify(args, root, plan):
                 'raw run provenance differs: ' + shard['id'])
         actual_ledgers = [p.relative_to(files).as_posix() for p in ledger_paths(files, shard)]
         require(actual_ledgers == ledgers, 'witness ledger file set differs: ' + shard['id'])
-        _, statistics, report_classes = reports(files, shard)
+        _, statistics, report_classes = reports(files, shard, fast=plan['selection'] == 'fast-reactor',
+                                                      nightly=plan['selection'] in ('nightly-basic', 'nightly-feature'))
         require(statistics == declared_statistics and report_classes == declared_classes,
                 'report evidence differs from manifest: ' + shard['id'])
         print(shard['id'] + ': ' + json.dumps(statistics, sort_keys=True))
@@ -1093,7 +1276,10 @@ def main():
         command.add_argument('--root', default='.')
         if name == 'plan':
             command.add_argument('--durations')
-            command.add_argument('--inventory')
+            selection = command.add_mutually_exclusive_group()
+            selection.add_argument('--inventory')
+            selection.add_argument('--fast', action='store_true')
+            selection.add_argument('--nightly', choices=['basic', 'feature'])
             command.add_argument('--count', type=int, default=4)
             command.add_argument('--layout', default=LAYOUT_PATH)
             command.add_argument('--output', required=True)

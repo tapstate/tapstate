@@ -7,5 +7,14 @@ public record ManagedAuthenticationContext(CloudAuthenticationService service, R
     public ManagedAuthenticationContext {
         Objects.requireNonNull(service, "service"); Objects.requireNonNull(requireActive, "requireActive");
     }
-    @FunctionalInterface public interface Provider { ManagedAuthenticationContext current(); }
+    @FunctionalInterface public interface Provider {
+        ManagedAuthenticationContext current();
+
+        /** Returns the selected owner after its initial activity check. */
+        default ManagedAuthenticationContext currentActive() {
+            var selected = current();
+            if (selected != null) selected.requireActive().run();
+            return selected;
+        }
+    }
 }

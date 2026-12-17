@@ -4,8 +4,15 @@ import io.tapstate.core.event.Op;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.core.lifecycle.CheckpointJobReadings;
+import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.CaptureReading;
+import io.tapstate.core.lifecycle.CdcDeliveryTotals;
 import io.tapstate.core.lifecycle.DeliveryReading;
+import io.tapstate.core.lifecycle.PendingCdcWrite;
+import io.tapstate.core.lifecycle.RateSample;
+import io.tapstate.spi.store.ResumeMetrics;
+import io.tapstate.spi.store.ResumeMetrics.Producer;
 import io.tapstate.core.lifecycle.FlatMetricProjection;
 import io.tapstate.core.lifecycle.FlatReduction;
 import io.tapstate.core.lifecycle.FrontierStallPressure;
@@ -17,10 +24,12 @@ import io.tapstate.core.lifecycle.MetricType;
 import io.tapstate.core.lifecycle.NestColdLayerPressure;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.core.lifecycle.InitialLoad;
+import io.tapstate.core.lifecycle.LastIncrementalEvent;
 import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.NestOrigin;
 import io.tapstate.core.lifecycle.NestStateReading;
 import io.tapstate.core.lifecycle.StateCommitReading;
+import io.tapstate.core.lifecycle.StateWeightReading;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.SnapshotReading;
 import io.tapstate.core.lifecycle.StageReading;
@@ -35,7 +44,9 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.EnumMap;
 import java.util.LinkedHashMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -44,6 +55,8 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -194,6 +207,10 @@ public final class ObservationPublisher {
     static final String STATE_COMMIT_KEYS_METRIC = "tapstate.pipeline.state.commit.keys";
     static final String STATE_COMMIT_ROUND_TRIPS_METRIC = "tapstate.pipeline.state.commit.round_trips";
     static final String STATE_COMMIT_DURATION_METRIC = "tapstate.pipeline.state.commit.duration";
+    static final String STATE_DOCUMENT_BYTES_METRIC = "tapstate.pipeline.state.document.bytes";
+    static final String STATE_DOCUMENT_BYTES_MAX_METRIC = "tapstate.pipeline.state.document.bytes.max";
+    static final String STATE_COMMIT_BYTES_METRIC = "tapstate.pipeline.state.commit.bytes";
+    static final String ROLLUP_FOLD_DURATION_METRIC = "tapstate.pipeline.nest.rollup.fold.duration";
     static final String STATE_EVICTIONS_METRIC = "tapstate.pipeline.state.evictions";
     /**
      * Where each namespace comes from in the pipeline's definition, as one reading of 1 per namespace whose
@@ -205,6 +222,8 @@ public final class ObservationPublisher {
     private static final String NEST_DEAD_LETTERED_METRIC = "tapstate.pipeline.nest.dead_lettered";
     private static final String JOIN_RECOMPUTE_ROWS_METRIC = "tapstate.pipeline.join.recompute.rows";
     private static final String JOIN_RECOMPUTE_ROWS_TOTAL_METRIC = "tapstate.pipeline.join.recompute.rows.total";
+
+    private static final String RECORD_UNIT = "{record}";
 
     /**
      * The three measurements of a pipeline's movement that carry their dimensions as attributes rather
@@ -298,6 +317,30 @@ public final class ObservationPublisher {
     private static final String CHAIN_ID_ATTRIBUTE = MetricAttributes.CHAIN_ID;
     private static final String NEST_NAMESPACE_ATTRIBUTE = MetricAttributes.NEST_NAMESPACE;
     private static final String JOIN_NAMESPACE_ATTRIBUTE = MetricAttributes.JOIN_NAMESPACE;
+    private static final String AGGREGATE_STEP_ATTRIBUTE = MetricAttributes.AGGREGATE_STEP;
+
+    /** One family of what an aggregate step reports: its flat prefix, its canonical name and its unit. */
+    private record AggregateFamily(String prefix, String metric, String unit) {
+    }
+
+    /**
+     * What an aggregate step reports about itself, by the prefix its reading arrives under, which is also
+     * its flat key with the step appended. The sizes are as of the last pass the step finished over its
+     * state and are absent until one has, so an absence is "not measured yet". The count of inputs not
+     * applied is absent until there is one, for the reason the discarded changes of a nest are.
+     */
+    private static final List<AggregateFamily> AGGREGATE_FAMILIES = List.of(
+            new AggregateFamily("aggregateRows.", "tapstate.pipeline.aggregate.rows", "{row}"),
+            new AggregateFamily("aggregateGroups.", "tapstate.pipeline.aggregate.groups", "{group}"),
+            new AggregateFamily("aggregateStateEntries.", "tapstate.pipeline.aggregate.state.entries", "{entry}"),
+            new AggregateFamily("aggregateTombstones.", "tapstate.pipeline.aggregate.tombstones", "{entry}"),
+            new AggregateFamily("aggregateLargestGroupRows.", "tapstate.pipeline.aggregate.group.rows.largest",
+                    "{row}"),
+            new AggregateFamily("aggregateFailedGroups.", "tapstate.pipeline.aggregate.groups.failed", "{group}"),
+            new AggregateFamily("aggregateInputs.", "tapstate.pipeline.aggregate.inputs", "{event}"),
+            new AggregateFamily("aggregateStateWrites.", "tapstate.pipeline.aggregate.state.writes", "{commit}"),
+            new AggregateFamily("aggregateOrderConflicts.", "tapstate.pipeline.aggregate.order_conflicts",
+                    "{event}"));
     private static final String DIRECTION_ATTRIBUTE = MetricAttributes.DIRECTION;
     private static final String OP_ATTRIBUTE = MetricAttributes.OP;
     private static final String INBOUND = "in";
@@ -315,7 +358,7 @@ public final class ObservationPublisher {
      * <p>Collapsing is not the same as dropping and is recorded separately by the projection, so what a
      * reader of this face is actually looking at stays answerable.
      */
-    static final Map<String, FlatReduction> FLAT_REDUCTIONS = Map.ofEntries(
+    private static final Map<String, FlatReduction> NAMED_REDUCTIONS = Map.ofEntries(
             Map.entry(RECORDS_METRIC, keyed("records.", DIRECTION_ATTRIBUTE)),
             Map.entry(BYTES_METRIC, keyed("bytes.", DIRECTION_ATTRIBUTE)),
             Map.entry(LAG_METRIC, keyed("lag.", TABLE_ID_ATTRIBUTE)),
@@ -354,6 +397,16 @@ public final class ObservationPublisher {
             // canonical fact does, and the flat face keeps their bare keys.
             Map.entry(RECORDS_DRIVEN_METRIC, attributes -> RECORDS_DRIVEN_FLAT),
             Map.entry(RECONCILE_STREAK_METRIC, attributes -> RECONCILE_STREAK_FLAT));
+
+    /** Every rule above, and one per family an aggregate step reports: its prefix and then the step. */
+    static final Map<String, FlatReduction> FLAT_REDUCTIONS = flatReductions();
+
+    private static Map<String, FlatReduction> flatReductions() {
+        Map<String, FlatReduction> reductions = new HashMap<>(NAMED_REDUCTIONS);
+        AGGREGATE_FAMILIES.forEach(family ->
+                reductions.put(family.metric(), keyed(family.prefix(), AGGREGATE_STEP_ATTRIBUTE)));
+        return Map.copyOf(reductions);
+    }
 
     /**
      * A rule spelling a point's flat key as {@code prefix} and the value of {@code dimension}, and
@@ -406,6 +459,7 @@ public final class ObservationPublisher {
     private static final Map<String, String> OP_NAMES = Arrays.stream(Op.values())
             .collect(Collectors.toUnmodifiableMap(Op::symbol, op -> op.name().toLowerCase(Locale.ROOT)));
 
+    private final StoredObservationFacts storedFacts = new StoredObservationFacts();
     private final StateStore state;
     private final ObservationStore observations;
     private final Function<String, OptionalLong> recordCounts;
@@ -413,6 +467,11 @@ public final class ObservationPublisher {
     private final Function<String, SnapshotReading> snapshots;
     private final Function<String, SnapshotReading> runSnapshots;
     private final Function<String, InitialLoad> initialLoads;
+    private final java.util.function.BiFunction<String, Instant, CaptureMeasurements> captureMeasurements;
+    private final AtomicReference<Function<String, CheckpointJobReadings>> checkpointJobReadings =
+            new AtomicReference<>();
+    private final AtomicReference<Function<String, Map<String, Long>>> aggregateReadings =
+            new AtomicReference<>(id -> Map.of());
     private final Function<String, Map<String, Long>> frontierGaps;
     private final Function<String, Map<String, NestStateReading>> nestStateReadings;
     private final Function<String, Map<String, Long>> frontierStalls;
@@ -438,6 +497,23 @@ public final class ObservationPublisher {
      * tell a restart from a total that went backwards. Carrying totals across restarts and keeping
      * restarts visible cannot both be had, and every counter on this face has already chosen the second.
      */
+    /** Separates a new measurement from a refreshed lifecycle projection. */
+    public record Publication(Observation observation, boolean measured, RateSample.StartupEvidence startupEvidence) {
+        public Publication(Observation observation, boolean measured) {
+            this(observation, measured, null);
+        }
+    }
+
+    private record TerminalMeasurement(PipelineIntentScope scope, long epoch,
+            Observation projection, Instant measuredAt) { }
+    private final Map<String, TerminalMeasurement> terminalMeasurements = new ConcurrentHashMap<>();
+    private static final long TERMINAL_MEASUREMENT_SECONDS = 30;
+
+    private record IncrementalWatermarkKey(String pipelineId, PipelineIntentScope scope) { }
+    private record CachedIncrementalEvent(LastIncrementalEvent value) { }
+    private final Map<IncrementalWatermarkKey, CachedIncrementalEvent> lastIncrementalEvents =
+            new ConcurrentHashMap<>();
+
     private final Map<String, Map<String, Long>> failuresByPipelineAndCode = new ConcurrentHashMap<>();
 
     /** When this publisher opened the failure account above; every failure point accumulates from it. */
@@ -743,6 +819,30 @@ public final class ObservationPublisher {
             Function<String, SnapshotReading> runSnapshots,
             Function<String, InitialLoad> initialLoads,
             Clock clock) {
+        this(state, observations, recordCounts, positions, snapshots, frontierGaps, nestStateReadings,
+                coldLayer, frontierStalls, frontierStall, nestDeadLetters, joinRecomputeDone,
+                joinRecomputeExpected, captures, deliveries, stages, runSnapshots, initialLoads, null, clock);
+    }
+
+    public ObservationPublisher(StateStore state, ObservationStore observations,
+            Function<String, OptionalLong> recordCounts, Function<String, Map<String, String>> positions,
+            Function<String, SnapshotReading> snapshots,
+            Function<String, Map<String, Long>> frontierGaps,
+            Function<String, Map<String, NestStateReading>> nestStateReadings,
+            NestColdLayerWatch coldLayer,
+            Function<String, Map<String, Long>> frontierStalls,
+            FrontierStallWatch frontierStall,
+            Function<String, Map<String, Long>> nestDeadLetters,
+            Function<String, Map<String, Long>> joinRecomputeDone,
+            Function<String, Map<String, Long>> joinRecomputeExpected,
+            Function<String, CaptureReading> captures,
+            Function<String, DeliveryReading> deliveries,
+            Function<String, StageReading> stages,
+            Function<String, SnapshotReading> runSnapshots,
+            Function<String, InitialLoad> initialLoads,
+            java.util.function.BiFunction<String, Instant, CaptureMeasurements> captureMeasurements,
+            Clock clock) {
+        this.captureMeasurements = captureMeasurements;
         this.initialLoads = Objects.requireNonNull(initialLoads, "initialLoads");
         this.captures = Objects.requireNonNull(captures, "captures");
         this.deliveries = Objects.requireNonNull(deliveries, "deliveries");
@@ -769,6 +869,89 @@ public final class ObservationPublisher {
     }
 
     /**
+     * This publisher, also reporting what the aggregate steps of a pipeline's live run say about
+     * themselves. {@code readings} yields them keyed by a kind's prefix and then the step; a pipeline
+     * with no aggregate step yields none.
+     */
+    @FunctionalInterface public interface ResumeSample {
+        Optional<NativeSample> read(PipelineIntentScope scope, ResumeMetrics.Binding binding, Instant at);
+    }
+
+    public record NativeSample(long jobId, List<MetricFact> facts, Map<Producer, Long> starts,
+            Map<String, Long> lastIncrementalEventBySource) {
+        public NativeSample(long jobId, List<MetricFact> facts, Map<Producer, Long> starts) {
+            this(jobId, facts, starts, Map.of());
+        }
+
+        public NativeSample {
+            facts = List.copyOf(facts);
+            starts = Map.copyOf(starts);
+            lastIncrementalEventBySource = lastIncrementalEventBySource == null
+                    ? Map.of() : Map.copyOf(lastIncrementalEventBySource);
+        }
+
+        public static NativeSample from(long jobId, String pipelineId, Instant at,
+                CaptureReading captured, DeliveryReading delivered, StageReading stages) {
+            var starts = new EnumMap<Producer, Long>(Producer.class);
+            captured.start().ifPresent(start -> starts.put(Producer.IN, start.toEpochMilli()));
+            delivered.start().ifPresent(start -> starts.put(Producer.OUT, start.toEpochMilli()));
+            stages.start().ifPresent(start -> starts.put(Producer.STAGE, start.toEpochMilli()));
+            return new NativeSample(jobId, nativeFacts(pipelineId, at, captured, delivered, stages), starts,
+                    delivered.lastIncrementalEventBySource());
+        }
+    }
+
+    @FunctionalInterface public interface OrdinaryResumeSample {
+        Optional<OrdinarySample> read(PipelineIntentScope scope, ScopedPipelineStateStore state,
+                CheckpointDoc checkpoint, Instant at);
+    }
+
+    public record OrdinarySample(NativeSample sample, ResumeMetrics.Window window, ResumeMetrics.Baseline baseline,
+            DeliveryReading delivery) {
+        public static final OrdinarySample AWAITING_SAMPLE = new OrdinarySample(null, null, null, null);
+    }
+
+    private OrdinaryResumeSample ordinaryResumeSample = (scope, state, checkpoint, at) -> Optional.empty();
+
+    public ObservationPublisher withOrdinaryResumeSample(OrdinaryResumeSample source) {
+        ordinaryResumeSample = Objects.requireNonNull(source);
+        return this;
+    }
+
+    private ResumeSample resumeSample;
+
+    public ObservationPublisher withResumeSample(ResumeSample source) {
+        resumeSample = Objects.requireNonNull(source);
+        return this;
+    }
+
+    public ObservationPublisher withCheckpointJobReadings(Function<String, CheckpointJobReadings> readings) {
+        checkpointJobReadings.set(Objects.requireNonNull(readings, "readings"));
+        return this;
+    }
+
+    public ObservationPublisher withAggregateReadings(Function<String, Map<String, Long>> readings) {
+        this.aggregateReadings.set(Objects.requireNonNull(readings, "readings"));
+        return this;
+    }
+
+    /** One fact per family that reported, one point per step. */
+    static List<MetricFact> aggregateFacts(String pipelineId, Instant at, Map<String, Long> readings) {
+        List<MetricFact> facts = new ArrayList<>();
+        for (AggregateFamily family : AGGREGATE_FAMILIES) {
+            Map<String, Long> bySteps = new java.util.TreeMap<>();
+            readings.forEach((name, value) -> {
+                if (name.startsWith(family.prefix())) {
+                    bySteps.put(name.substring(family.prefix().length()), value);
+                }
+            });
+            readingsAt(pipelineId, family.metric(), family.unit(), at, AGGREGATE_STEP_ATTRIBUTE, bySteps)
+                    .ifPresent(facts::add);
+        }
+        return facts;
+    }
+
+    /**
      * Publishes the pipeline's latest observation from its actual state; a no-op, answering empty, if it
      * has no checkpoint.
      */
@@ -786,24 +969,114 @@ public final class ObservationPublisher {
      * the reason its previous run died of the moment it leaves FAILED.
      */
     public Optional<Observation> publish(String pipelineId, ObservationFailure failure) {
-        return publish(pipelineId, failure, state, observations, false);
+        return publish(pipelineId, failure, state, observations, null, false, null).map(Publication::observation);
     }
 
     /** Projects through the fixed state and original-claim observation views captured by this pass. */
     public Optional<Observation> publishScoped(PipelineIntentScope scope, StateStore scopedState,
             ObservationStore scopedObservations, ObservationFailure failure) {
-        Objects.requireNonNull(scope, "scope");
-        return publish(scope.pipelineId(), failure, Objects.requireNonNull(scopedState, "scopedState"),
-                Objects.requireNonNull(scopedObservations, "scopedObservations"), true);
+        return publishScopedReading(scope, scopedState, scopedObservations, failure, false)
+                .map(Publication::observation);
     }
 
-    private Optional<Observation> publish(String pipelineId, ObservationFailure failure, StateStore state,
-            ObservationStore observations, boolean requirePreparedState) {
+    /** Reuse is allowed only when no consumer requires a fresh terminal metric sample. */
+    public Optional<Publication> publishScopedReading(PipelineIntentScope scope, StateStore scopedState,
+            ObservationStore scopedObservations, ObservationFailure failure, boolean allowTerminalReuse) {
+        return publishScopedReading(scope, scopedState, scopedObservations, failure, allowTerminalReuse, null);
+    }
+
+    public Optional<Publication> publishScopedReading(PipelineIntentScope scope, StateStore scopedState,
+            ObservationStore scopedObservations, ObservationFailure failure, boolean allowTerminalReuse,
+            DeliveryReading stoppedDelivery) {
+        Objects.requireNonNull(scope, "scope");
+        return publish(scope.pipelineId(), failure, Objects.requireNonNull(scopedState, "scopedState"),
+                Objects.requireNonNull(scopedObservations, "scopedObservations"), scope, allowTerminalReuse, stoppedDelivery);
+    }
+
+    /** Publishes a retryable Stop diagnosis using the checkpoint observed by the refused pass. */
+    public Optional<Publication> publishStopRefusalScoped(PipelineIntentScope scope, CheckpointDoc checkpoint,
+            StateStore state, ObservationStore observations, ObservationFailure refusal) {
+        return publishCheckpoint(Optional.of(checkpoint), refusal, observations, true, () -> true, scope, null,
+                state instanceof ScopedPipelineStateStore scoped ? scoped : null, null, false);
+    }
+
+    /**
+     * Publishes a periodic RUNNING reading for the checkpoint and claim captured by convergence.
+     * A stale request never measures the successor by pipeline ID or refreshes its last observation.
+     */
+    public Optional<Publication> publishRunningScoped(PipelineIntentScope scope, CheckpointDoc checkpoint,
+            ObservationStore observations, BooleanSupplier stillCurrent) {
+        return publishRunningScoped(scope, checkpoint, observations, stillCurrent, null);
+    }
+
+    public Optional<Publication> publishRunningScoped(PipelineIntentScope scope, CheckpointDoc checkpoint,
+            ObservationStore observations, BooleanSupplier stillCurrent, ScopedPipelineStateStore state) {
+        if (!scope.pipelineId().equals(checkpoint.pipelineId())
+                || StateJson.parse(checkpoint.stateJson()) != PipelineState.RUNNING) {
+            throw new IllegalArgumentException("periodic observations require the original running checkpoint");
+        }
+        return publishCheckpoint(Optional.of(checkpoint), null, observations, true, stillCurrent, scope, null, state, null, true);
+    }
+
+    /** Capture facts obtained together for the current execution and checked against its checkpoint. */
+    public record CaptureSample(SnapshotReading loaded, SnapshotReading run, Map<String, String> positions,
+            InitialLoad initialLoad) {
+        public CaptureSample {
+            Objects.requireNonNull(loaded); Objects.requireNonNull(run); positions = Map.copyOf(positions);
+        }
+    }
+
+    public Optional<Publication> publishRunning(PipelineIntentScope scope, CheckpointDoc checkpoint,
+            ObservationStore store, CaptureSample capture, BooleanSupplier stillCurrent) {
+        return publishRunning(scope, checkpoint, store, capture, stillCurrent, null);
+    }
+
+    public Optional<Publication> publishRunning(PipelineIntentScope scope, CheckpointDoc checkpoint,
+            ObservationStore store, CaptureSample capture, BooleanSupplier stillCurrent, ScopedPipelineStateStore state) {
+        if (!scope.pipelineId().equals(checkpoint.pipelineId()) || StateJson.parse(checkpoint.stateJson()) != PipelineState.RUNNING)
+            throw new IllegalArgumentException("a combined observation requires its running checkpoint");
+        return publishCheckpoint(Optional.of(checkpoint), null, store, true, stillCurrent, scope,
+                Objects.requireNonNull(capture), state, null, true);
+    }
+
+    private Optional<Publication> publish(String pipelineId, ObservationFailure failure, StateStore state,
+            ObservationStore observations, PipelineIntentScope scope, boolean allowTerminalReuse, DeliveryReading stoppedDelivery) {
+        boolean requirePreparedState = scope != null;
         Objects.requireNonNull(pipelineId, "pipelineId");
+        var terminalReading = terminalMeasurements.get(pipelineId);
+        Instant refreshAt = observedNow();
+        if (allowTerminalReuse && stoppedDelivery == null && failure == null
+                && terminalReading != null && terminalReading.scope().equals(scope)
+                && !refreshAt.isBefore(terminalReading.measuredAt())
+                && refreshAt.isBefore(terminalReading.measuredAt().plusSeconds(TERMINAL_MEASUREMENT_SECONDS))) {
+            Optional<Observation> refreshed;
+            try { refreshed = observations.refreshTerminal(terminalReading.projection(), terminalReading.epoch(), refreshAt); }
+            catch (TapstateException unavailable) { refreshed = Optional.empty(); }
+            if (refreshed.isPresent()) {
+                var projection = refreshed.orElseThrow();
+                terminalMeasurements.put(pipelineId,
+                        new TerminalMeasurement(scope, terminalReading.epoch(), projection, terminalReading.measuredAt()));
+                return Optional.of(new Publication(projection, false));
+            }
+        }
         var current = state.read(pipelineId);
         if (requirePreparedState && current.isEmpty()) throw missingCheckpoint(pipelineId);
-        return current.map(checkpoint -> {
+        return publishCheckpoint(current, failure, observations, requirePreparedState, () -> true, scope, null,
+                state instanceof ScopedPipelineStateStore scoped ? scoped : null, stoppedDelivery, true);
+    }
+
+    private Optional<Publication> publishCheckpoint(Optional<CheckpointDoc> expected, ObservationFailure failure,
+            ObservationStore observations, boolean requirePreparedState, BooleanSupplier stillCurrent,
+            PipelineIntentScope scope, CaptureSample capture, ScopedPipelineStateStore state, DeliveryReading stoppedDelivery,
+            boolean countExecutionFailure) {
+        return expected.flatMap(checkpoint -> {
+            if (!stillCurrent.getAsBoolean()) {
+                return Optional.empty();
+            }
+            String pipelineId = checkpoint.pipelineId();
             PipelineState actual = StateJson.parse(checkpoint.stateJson());
+            // A partial fallback or failed save must never become a reusable successful sample.
+            terminalMeasurements.remove(pipelineId);
             if (actual == PipelineState.COMPLETED) {
                 Optional<Observation> previous = observations.read(pipelineId)
                         .filter(last -> last.state() == PipelineState.COMPLETED && last.observedAt() != null);
@@ -816,18 +1089,21 @@ public final class ObservationPublisher {
                     retainedMetrics.remove(RECONCILE_STREAK_FLAT);
                     Observation terminal = new Observation(pipelineId, actual,
                             retainedMetrics, last.snapshot(),
-                            last.positions(), null, observedNow(), retained, terminalLoad(pipelineId, last));
-                    save(observations, terminal, requirePreparedState ? checkpoint.epoch() : null);
-                    return terminal;
+                            last.positions(), countExecutionFailure ? null : failure,
+                            observedNow(), retained, terminalLoad(pipelineId, last),
+                            last.lastIncrementalEvent());
+                    save(observations, terminal, requirePreparedState ? checkpoint.epoch() : null, scope);
+                    return Optional.of(new Publication(terminal, true));
                 }
             }
             ObservationFailure carried = failure;
             if (carried == null && actual == PipelineState.FAILED) {
                 carried = observations.read(pipelineId).map(Observation::failure).orElse(null);
             }
+            LastIncrementalEvent priorIncremental = loadPriorIncrementalEvent(pipelineId, scope, checkpoint, observations);
             // Counted on the pass that witnesses it, which is the only pass handed a cause. A later pass
             // over a pipeline still FAILED is handed null and adds nothing, so one death is one count.
-            if (failure != null) {
+            if (countExecutionFailure && failure != null) {
                 failuresByPipelineAndCode
                         .computeIfAbsent(pipelineId, id -> new ConcurrentHashMap<>())
                         .merge(failure.code(), 1L, Long::sum);
@@ -837,46 +1113,182 @@ public final class ObservationPublisher {
             Map<String, Long> gaps = Map.of();
             Map<String, Long> pinned = Map.of();
             boolean measuredSuccessfully = false;
+            RateSample.StartupEvidence startupEvidence = null;
+            ResumeMetrics.Publication continuation = null;
             Observation published;
             try {
                 // Share each measurement between the observation and its alert watches. A second read
                 // could describe a different pass, especially while a failed execution is being released.
                 readings = nestStateReadings.apply(pipelineId);
-                gaps = frontierGaps.apply(pipelineId);
-                pinned = frontierStalls.apply(pipelineId);
-                SnapshotReading loaded = snapshots.apply(pipelineId);
-                SnapshotReading readThisRun = runSnapshots.apply(pipelineId);
-                List<MetricFact> measured = facts(pipelineId, actual, at, readings, gaps, pinned,
-                        nestDeadLetters.apply(pipelineId), joinRecomputeDone.apply(pipelineId),
-                        joinRecomputeExpected.apply(pipelineId), loaded, readThisRun);
+                var source = checkpointJobReadings.get();
+                var operators = actual == PipelineState.RUNNING && source != null ? source.apply(pipelineId) : null;
+                gaps = operators == null ? frontierGaps.apply(pipelineId) : operators.gaps();
+                pinned = operators == null ? frontierStalls.apply(pipelineId) : operators.stalls();
+                CaptureMeasurements measuredCapture = capture == null && captureMeasurements != null
+                        ? Objects.requireNonNull(captureMeasurements.apply(pipelineId, at), "capture measurements") : null;
+                SnapshotReading loaded = capture != null ? capture.loaded()
+                        : measuredCapture == null ? snapshots.apply(pipelineId) : measuredCapture.snapshot();
+                SnapshotReading readThisRun = capture != null ? capture.run()
+                        : measuredCapture == null ? runSnapshots.apply(pipelineId) : measuredCapture.runSnapshot();
+                boolean sampledBeforeStop = actual == PipelineState.STOPPED && stoppedDelivery != null;
+                var movement = movement(checkpoint, actual, scope, state, at, sampledBeforeStop ? stoppedDelivery : null);
+                if (movement == null) return Optional.empty();
+                continuation = movement.continuation();
+                var nativeDelivery = movement.nativeDelivery();
+                var movementFacts = movement.facts();
+                List<MetricFact> measured = new ArrayList<>(facts(pipelineId, actual, at, readings, gaps, pinned,
+                        operators == null ? nestDeadLetters.apply(pipelineId) : operators.discarded(),
+                        operators == null ? joinRecomputeDone.apply(pipelineId) : operators.rebuildDone(),
+                        operators == null ? joinRecomputeExpected.apply(pipelineId) : operators.rebuildExpected(), loaded, readThisRun, movementFacts));
+                boolean unavailable = state != null && state.unavailable();
+                if (unavailable)
+                    measured.removeIf(fact -> switch (fact.name()) {
+                        case RECORDS_METRIC, BYTES_METRIC, RECORD_DELIVERY_DURATION_METRIC, PROCESS_DURATION_METRIC,
+                                CdcDeliveryTotals.COUNT_METRIC, CdcDeliveryTotals.TOTAL_MILLIS_METRIC -> true;
+                        default -> false;
+                    });
+                measured.addAll(aggregateFacts(pipelineId, at,
+                        operators == null ? aggregateReadings.get().apply(pipelineId) : operators.aggregates()));
+                LastIncrementalEvent nextIncremental = LastIncrementalEvent.merge(
+                        priorIncremental, movement.lastIncrementalEventBySource());
                 published = new Observation(pipelineId, actual,
                         FlatMetricProjection.of(measured, FLAT_REDUCTIONS).metrics(),
-                        loaded.byTable(), positions.apply(pipelineId), carried, at, measured, initialLoadAt(pipelineId, at));
+                        loaded.byTable(), capture != null ? capture.positions()
+                                : measuredCapture == null ? positions.apply(pipelineId)
+                                : measuredCapture.positions().orElseGet(() -> positions.apply(pipelineId)), carried, at, measured,
+                        capture != null ? capture.initialLoad() == null ? null : capture.initialLoad().at(at)
+                                : measuredCapture == null ? initialLoadAt(pipelineId, at) : measuredCapture.initialLoad(),
+                        nextIncremental);
                 measuredSuccessfully = true;
+                // Carried totals have a different origin from the current execution's native delivery.
+                if (requirePreparedState && (actual == PipelineState.RUNNING || sampledBeforeStop)
+                        && nativeDelivery != null && !unavailable) {
+                    startupEvidence = nativeDelivery.startupEvidence();
+                }
             } catch (TapstateException unavailable) {
+                if (!countExecutionFailure && unavailable.code() == IoError.PIPELINE_INTENT_FENCED) {
+                    var retained = retainStopRefusal(pipelineId, actual, carried, observations, at, priorIncremental);
+                    save(observations, retained, checkpoint.epoch(), scope);
+                    return Optional.of(new Publication(retained, false));
+                }
                 if (actual != PipelineState.FAILED) throw unavailable;
                 // A durable failure must remain visible when its own damaged recovery data cannot be
                 // measured. Retain only the previous positions/load and the locally witnessed failures;
                 // neither an empty reading nor the measurement error is a new execution fact.
                 Observation previous = observations.read(pipelineId).orElse(null);
                 List<MetricFact> known = failures(pipelineId, at).stream().toList();
+                LastIncrementalEvent retainedIncremental = previous != null && previous.lastIncrementalEvent() != null
+                        ? previous.lastIncrementalEvent() : priorIncremental;
                 published = new Observation(pipelineId, actual,
                         FlatMetricProjection.of(known, FLAT_REDUCTIONS).metrics(),
                         previous != null ? previous.snapshot() : Map.of(),
                         previous != null ? previous.positions() : Map.of(), carried, at, known,
-                        previous != null ? previous.initialLoad() : null);
+                        previous != null ? previous.initialLoad() : null, retainedIncremental);
             }
             // Both paths use the original observation port. Its scope, checkpoint and claim checks
             // remain authoritative, and a refusal here cannot be mistaken for unreadable telemetry.
-            save(observations, published, requirePreparedState ? checkpoint.epoch() : null);
+            if (!stillCurrent.getAsBoolean()) {
+                return Optional.empty();
+            }
+            if (continuation == null) save(observations, published, requirePreparedState ? checkpoint.epoch() : null, scope);
+            else if (!observations.saveResumed(storedFacts.project(published, scope), checkpoint.epoch(), continuation))
+                return Optional.empty();
+            if (!stillCurrent.getAsBoolean()) {
+                return Optional.empty();
+            }
+            var committedIncremental = published.lastIncrementalEvent();
             if (measuredSuccessfully) {
-                coldLayer.saw(pipelineId, readings);
-                frontierStall.saw(pipelineId, pinned, gaps);
+                var committedReadings = readings;
+                var committedPinned = pinned;
+                var committedGaps = gaps;
+                var committedObservation = published;
+                observations.afterSave(() -> {
+                    rememberIncrementalEvent(pipelineId, scope, committedIncremental);
+                    coldLayer.saw(pipelineId, committedReadings);
+                    frontierStall.saw(pipelineId, committedPinned, committedGaps);
+                    if (requirePreparedState && (actual == PipelineState.FAILED || actual == PipelineState.STOPPED))
+                        terminalMeasurements.put(pipelineId,
+                                new TerminalMeasurement(scope, checkpoint.epoch(), committedObservation, at));
+                });
+            } else if (committedIncremental != null) {
+                observations.afterSave(() -> rememberIncrementalEvent(pipelineId, scope, committedIncremental));
             }
             // Handed back so that whoever runs the pass can take a sample off exactly what was published,
             // at the time it was published, rather than reading it back or measuring it again.
-            return published;
+            return Optional.of(new Publication(published, true, startupEvidence));
         });
+    }
+
+    private LastIncrementalEvent loadPriorIncrementalEvent(String pipelineId, PipelineIntentScope scope,
+            CheckpointDoc checkpoint, ObservationStore store) {
+        var key = new IncrementalWatermarkKey(pipelineId, scope);
+        CachedIncrementalEvent cached = lastIncrementalEvents.get(key);
+        if (cached != null) {
+            return cached.value();
+        }
+        // A brand-new generation-1 checkpoint at epoch 0 has never run an incremental event.
+        if (scope != null && scope.stateGeneration() == 1 && checkpoint.epoch() == 0) {
+            lastIncrementalEvents.put(key, new CachedIncrementalEvent(null));
+            return null;
+        }
+        LastIncrementalEvent loaded = store.latestIncrementalEvent(pipelineId).orElse(null);
+        lastIncrementalEvents.put(key, new CachedIncrementalEvent(loaded));
+        return loaded;
+    }
+
+    private void rememberIncrementalEvent(String pipelineId, PipelineIntentScope scope, LastIncrementalEvent value) {
+        var key = new IncrementalWatermarkKey(pipelineId, scope);
+        lastIncrementalEvents.keySet().removeIf(existing ->
+                existing.pipelineId().equals(pipelineId) && !Objects.equals(existing.scope(), scope));
+        lastIncrementalEvents.put(key, new CachedIncrementalEvent(value));
+    }
+
+    private static Observation retainStopRefusal(String pipelineId, PipelineState actual, ObservationFailure refusal,
+            ObservationStore observations, Instant at, LastIncrementalEvent priorIncremental) {
+        var previous = observations.read(pipelineId).orElse(null);
+        if (previous == null) return new Observation(pipelineId, actual, Map.of(), Map.of(), Map.of(), refusal, at,
+                List.of(), null, priorIncremental);
+        var metrics = new LinkedHashMap<>(previous.metrics());
+        metrics.remove(RECONCILE_STREAK_FLAT);
+        var facts = previous.facts().stream().filter(fact -> !fact.name().equals(RECONCILE_STREAK_METRIC)).toList();
+        return new Observation(pipelineId, actual, metrics, previous.snapshot(), previous.positions(),
+                refusal, at, facts, previous.initialLoad(),
+                previous.lastIncrementalEvent() != null ? previous.lastIncrementalEvent() : priorIncremental);
+    }
+
+    private record Movement(List<MetricFact> facts, DeliveryReading nativeDelivery,
+            ResumeMetrics.Publication continuation, Map<String, Long> lastIncrementalEventBySource) {}
+
+    private Movement movement(CheckpointDoc checkpoint, PipelineState actual, PipelineIntentScope scope,
+            ScopedPipelineStateStore state, Instant at, DeliveryReading stoppedDelivery) {
+        if (state != null && actual == PipelineState.RUNNING) {
+            var ordinary = ordinaryResumeSample.read(scope, state, checkpoint, at).orElse(null);
+            if (ordinary != null) return ordinaryMovement(ordinary);
+            var resume = state.resumeCheckpoint(checkpoint);
+            if (resume != null) {
+                var sample = Objects.requireNonNull(resumeSample).read(scope, resume.applied(), at);
+                var projection = ResumeMetricProjection.project(scope, resume, sample.orElse(null));
+                return projection == null ? null : new Movement(projection.facts(), null, projection.publication(),
+                        sample.map(NativeSample::lastIncrementalEventBySource).orElse(Map.of()));
+            }
+        }
+        String pipelineId = checkpoint.pipelineId();
+        var delivery = stoppedDelivery == null ? deliveries.apply(pipelineId) : stoppedDelivery;
+        return new Movement(nativeFacts(pipelineId, at, captures.apply(pipelineId), delivery, stages.apply(pipelineId)),
+                delivery, null, delivery == null ? Map.of() : delivery.lastIncrementalEventBySource());
+    }
+
+    private static Movement ordinaryMovement(OrdinarySample ordinary) {
+        if (ordinary.sample() == null) return null;
+        var facts = ordinary.sample().facts();
+        if (ordinary.window() != null) {
+            facts = ResumeMetricProjection.applyOrdinary(ordinary.baseline(), facts, ordinary.window());
+        }
+        Map<String, Long> incremental = ordinary.delivery() != null
+                && !ordinary.delivery().lastIncrementalEventBySource().isEmpty()
+                ? ordinary.delivery().lastIncrementalEventBySource()
+                : ordinary.sample().lastIncrementalEventBySource();
+        return new Movement(facts, ordinary.delivery(), null, incremental);
     }
 
     private InitialLoad initialLoadAt(String pipelineId, Instant at) {
@@ -908,7 +1320,7 @@ public final class ObservationPublisher {
         } catch (RuntimeException unavailable) {
             // This path must still report when the state store itself is what the pass could not read.
         }
-        publishReconcileFailure(pipelineId, consecutiveFailures, observations, current, null);
+        publishReconcileFailure(pipelineId, consecutiveFailures, observations, current, null, null);
     }
 
     /** A failed pass still uses its original ports, including when no projection has been made yet. */
@@ -918,11 +1330,12 @@ public final class ObservationPublisher {
         Objects.requireNonNull(scopedState, "scopedState");
         Objects.requireNonNull(scopedObservations, "scopedObservations");
         var current = scopedState.read(scope.pipelineId()).orElseThrow(() -> missingCheckpoint(scope.pipelineId()));
-        publishReconcileFailure(scope.pipelineId(), consecutiveFailures, scopedObservations, StateJson.parse(current.stateJson()), current.epoch());
+        publishReconcileFailure(scope.pipelineId(), consecutiveFailures, scopedObservations,
+                StateJson.parse(current.stateJson()), current.epoch(), scope);
     }
 
     private void publishReconcileFailure(String pipelineId, long consecutiveFailures, ObservationStore observations,
-            PipelineState unpublishedState, Long checkpointEpoch) {
+            PipelineState unpublishedState, Long checkpointEpoch, PipelineIntentScope scope) {
         Objects.requireNonNull(pipelineId, "pipelineId");
         Observation previous = observations.read(pipelineId).orElse(null);
         if (checkpointEpoch != null && unpublishedState == PipelineState.STOPPED
@@ -947,16 +1360,22 @@ public final class ObservationPublisher {
                     .forEach(measured::add);
         }
         measured.add(readAt(pipelineId, RECONCILE_STREAK_METRIC, "{pass}", at, consecutiveFailures));
-        var observation = new Observation(pipelineId, lastState,
-                FlatMetricProjection.of(measured, FLAT_REDUCTIONS).metrics(),
+        // Stored facts may have folded away a table dimension. Retain the original flat values
+        // rather than feeding an overflow series back through a per-table flat reduction.
+        Map<String, Long> flat = keepLoad ? new LinkedHashMap<>(previous.metrics()) : new LinkedHashMap<>();
+        flat.put(RECONCILE_STREAK_FLAT, consecutiveFailures);
+        var observation = new Observation(pipelineId, lastState, flat,
                 keepLoad ? previous.snapshot() : null, lastPositions, lastFailure, at, measured,
-                keepLoad ? previous.initialLoad() : null);
-        save(observations, observation, checkpointEpoch);
+                keepLoad ? previous.initialLoad() : null,
+                previous != null ? previous.lastIncrementalEvent() : null);
+        save(observations, observation, checkpointEpoch, scope);
     }
 
-    private static void save(ObservationStore store, Observation observation, Long checkpointEpoch) {
-        if (checkpointEpoch == null) store.save(observation);
-        else store.save(observation, checkpointEpoch);
+    private void save(ObservationStore store, Observation observation, Long checkpointEpoch,
+            PipelineIntentScope scope) {
+        var stored = storedFacts.project(observation, scope);
+        if (checkpointEpoch == null) store.save(stored);
+        else store.save(stored, checkpointEpoch);
     }
 
     private static TapstateException missingCheckpoint(String pipelineId) {
@@ -1033,10 +1452,19 @@ public final class ObservationPublisher {
             Map<String, NestStateReading> nestReadings, Map<String, Long> gaps, Map<String, Long> pinned,
             Map<String, Long> discarded, Map<String, Long> rebuildDone, Map<String, Long> rebuildExpected,
             SnapshotReading loaded, SnapshotReading readThisRun) {
+        return facts(pipelineId, actual, at, nestReadings, gaps, pinned, discarded, rebuildDone, rebuildExpected,
+                loaded, readThisRun, nativeFacts(pipelineId, at, captures.apply(pipelineId),
+                        deliveries.apply(pipelineId), stages.apply(pipelineId)));
+    }
+
+    private List<MetricFact> facts(String pipelineId, PipelineState actual, Instant at,
+            Map<String, NestStateReading> nestReadings, Map<String, Long> gaps, Map<String, Long> pinned,
+            Map<String, Long> discarded, Map<String, Long> rebuildDone, Map<String, Long> rebuildExpected,
+            SnapshotReading loaded, SnapshotReading readThisRun, List<MetricFact> movementFacts) {
         List<MetricFact> facts = new ArrayList<>();
         failures(pipelineId, at).ifPresent(facts::add);
         recordCounts.apply(pipelineId)
-                .ifPresent(count -> facts.add(readAt(pipelineId, RECORDS_DRIVEN_METRIC, "{record}", at, count)));
+                .ifPresent(count -> facts.add(readAt(pipelineId, RECORDS_DRIVEN_METRIC, RECORD_UNIT, at, count)));
         // One point per chain that reported a reading, so a chain keeping up and a chain that has stalled
         // stay distinguishable; a chain that reported none is absent rather than zero, which would read as
         // the healthy end of the same scale. The distance is dimensionless: what it counts is a position's
@@ -1089,12 +1517,13 @@ public final class ObservationPublisher {
                 .ifPresent(facts::add);
         readingsAt(pipelineId, NEST_BACKFILL_TIME_METRIC, "ms", at, NEST_NAMESPACE_ATTRIBUTE, backfillMillis)
                 .ifPresent(facts::add);
-        readingsAt(pipelineId, NEST_PENDING_HIGH_WATER_METRIC, "{record}", at, NEST_NAMESPACE_ATTRIBUTE,
+        readingsAt(pipelineId, NEST_PENDING_HIGH_WATER_METRIC, RECORD_UNIT, at, NEST_NAMESPACE_ATTRIBUTE,
                 pendingHighWater).ifPresent(facts::add);
         readingsAt(pipelineId, NEST_STORED_METRIC, "{entry}", at, NEST_NAMESPACE_ATTRIBUTE, stored)
                 .ifPresent(facts::add);
         rootsRendered(pipelineId, at, nestReadings).ifPresent(facts::add);
         facts.addAll(stateCommits(pipelineId, at, nestReadings));
+        facts.addAll(stateWeights(pipelineId, at, nestReadings));
         nestOrigins(pipelineId, at, nestReadings).ifPresent(facts::add);
         // One point per namespace that discarded something, and none for a namespace that discarded
         // nothing. The absence is load-bearing here rather than merely tidy: rows that never reach a
@@ -1110,9 +1539,7 @@ public final class ObservationPublisher {
                 .ifPresent(facts::add);
         readingsAt(pipelineId, JOIN_RECOMPUTE_ROWS_TOTAL_METRIC, "{row}", at, JOIN_NAMESPACE_ATTRIBUTE,
                 rebuildExpected).ifPresent(facts::add);
-        movement(pipelineId, at, captures.apply(pipelineId), deliveries.apply(pipelineId))
-                .forEach(facts::add);
-        spent(pipelineId, at, stages.apply(pipelineId)).ifPresent(facts::add);
+        facts.addAll(movementFacts);
         load(pipelineId, at, loaded).forEach(facts::add);
         runLoad(pipelineId, at, readThisRun).ifPresent(facts::add);
         return facts;
@@ -1167,6 +1594,48 @@ public final class ObservationPublisher {
                 new MetricFact(STATE_COMMIT_DURATION_METRIC, MetricType.HISTOGRAM,
                         HistogramBounds.STATE_COMMIT_DURATION.unit(), took),
                 new MetricFact(STATE_EVICTIONS_METRIC, MetricType.COUNTER, "{entry}", evicted));
+    }
+
+    /**
+     * How heavy each namespace's state is to keep, one point per namespace that has written any: bytes per
+     * written key (at a root level, per document), the largest of them, bytes per commit group, and where a level
+     * renders rollup fields, how long folding them took. Nothing at all for a pipeline that has written nothing.
+     */
+    private static List<MetricFact> stateWeights(String pipelineId, Instant at,
+            Map<String, NestStateReading> nestReadings) {
+        List<MetricPoint> documents = new ArrayList<>();
+        List<MetricPoint> largest = new ArrayList<>();
+        List<MetricPoint> groups = new ArrayList<>();
+        List<MetricPoint> folds = new ArrayList<>();
+        nestReadings.forEach((namespace, reading) -> {
+            StateWeightReading weight = reading.weight();
+            if (weight == null) {
+                return;
+            }
+            Map<String, String> attributes =
+                    Map.of(PIPELINE_ID_ATTRIBUTE, pipelineId, NEST_NAMESPACE_ATTRIBUTE, namespace);
+            Instant since = weight.countingSince();
+            documents.add(MetricPoint.distribution(attributes, since, at, weight.documentBytes()));
+            largest.add(MetricPoint.reading(attributes, at, weight.largestDocumentBytes()));
+            groups.add(MetricPoint.distribution(attributes, since, at, weight.commitBytes()));
+            if (weight.foldDuration() != null) {
+                folds.add(MetricPoint.distribution(attributes, since, at, weight.foldDuration()));
+            }
+        });
+        if (documents.isEmpty()) {
+            return List.of();
+        }
+        List<MetricFact> facts = new ArrayList<>(List.of(
+                new MetricFact(STATE_DOCUMENT_BYTES_METRIC, MetricType.HISTOGRAM,
+                        HistogramBounds.STATE_DOCUMENT_BYTES.unit(), documents),
+                new MetricFact(STATE_DOCUMENT_BYTES_MAX_METRIC, MetricType.GAUGE, "By", largest),
+                new MetricFact(STATE_COMMIT_BYTES_METRIC, MetricType.HISTOGRAM,
+                        HistogramBounds.STATE_COMMIT_BYTES.unit(), groups)));
+        if (!folds.isEmpty()) {
+            facts.add(new MetricFact(ROLLUP_FOLD_DURATION_METRIC, MetricType.HISTOGRAM,
+                    HistogramBounds.ROLLUP_FOLD_DURATION.unit(), folds));
+        }
+        return facts;
     }
 
     private static Optional<MetricFact> nestOrigins(String pipelineId, Instant at,
@@ -1252,7 +1721,11 @@ public final class ObservationPublisher {
      */
     public void forgetPipelinesOutside(Collection<String> live) {
         Objects.requireNonNull(live, "live");
-        failuresByPipelineAndCode.keySet().retainAll(Set.copyOf(live));
+        Set<String> retained = Set.copyOf(live);
+        failuresByPipelineAndCode.keySet().retainAll(retained);
+        terminalMeasurements.keySet().retainAll(retained);
+        lastIncrementalEvents.keySet().removeIf(key -> !retained.contains(key.pipelineId()));
+        storedFacts.retain(live);
     }
 
     /**
@@ -1293,6 +1766,14 @@ public final class ObservationPublisher {
         return facts;
     }
 
+    /** Project the capture, delivery and stage values collected from one native Job sample. */
+    public static List<MetricFact> nativeFacts(String pipelineId, Instant at, CaptureReading captured,
+            DeliveryReading delivered, StageReading stages) {
+        var facts = movement(pipelineId, at, captured, delivered);
+        spent(pipelineId, at, stages).ifPresent(facts::add);
+        return facts;
+    }
+
     /**
      * The facts a pipeline's movement makes: how many rows of each table and operation crossed each end of
      * it, and how old the newest row of each table to reach a target is. Empty for a pipeline reporting
@@ -1313,7 +1794,7 @@ public final class ObservationPublisher {
      * for another; each is left out on its own account, and a check covering several would be a second
      * place for the same decision to be made.
      */
-    private List<MetricFact> movement(
+    private static List<MetricFact> movement(
             String pipelineId, Instant at, CaptureReading captured, DeliveryReading delivered) {
         List<MetricFact> facts = new ArrayList<>();
         List<MetricPoint> rows = new ArrayList<>();
@@ -1331,7 +1812,7 @@ public final class ObservationPublisher {
             });
         }
         if (!rows.isEmpty()) {
-            facts.add(new MetricFact(RECORDS_METRIC, MetricType.COUNTER, "{record}", rows));
+            facts.add(new MetricFact(RECORDS_METRIC, MetricType.COUNTER, RECORD_UNIT, rows));
         }
         if (!payload.isEmpty()) {
             facts.add(new MetricFact(BYTES_METRIC, MetricType.COUNTER, "By", payload));
@@ -1345,6 +1826,19 @@ public final class ObservationPublisher {
                 at, ageInSeconds(at, eventTime))));
         if (!ages.isEmpty()) {
             facts.add(new MetricFact(LAG_METRIC, MetricType.GAUGE, "s", ages));
+        }
+        if (delivered.cdcDelivery() != null) {
+            var cdc = delivered.cdcDelivery();
+            var scope = Map.of(PIPELINE_ID_ATTRIBUTE, pipelineId);
+            facts.add(MetricFact.single(CdcDeliveryTotals.COUNT_METRIC, MetricType.COUNTER, RECORD_UNIT,
+                    MetricPoint.accumulated(scope, delivered.countingSince(), at, cdc.count())));
+            facts.add(MetricFact.single(CdcDeliveryTotals.TOTAL_MILLIS_METRIC, MetricType.COUNTER, "ms",
+                    MetricPoint.accumulated(scope, delivered.countingSince(), at, cdc.totalMillis())));
+        }
+        var pending = delivered.pendingCdcWrite();
+        if (pending != null && PendingCdcWrite.isCurrent(pending.observedAt(), at)) {
+            facts.add(MetricFact.single(PendingCdcWrite.METRIC, MetricType.GAUGE, "ms",
+                    MetricPoint.reading(Map.of(PIPELINE_ID_ATTRIBUTE, pipelineId), pending.observedAt(), pending.ageMillis())));
         }
         // The distribution accumulates from the same start as the counts: it is over the same rows.
         delivered.start().ifPresent(start -> {

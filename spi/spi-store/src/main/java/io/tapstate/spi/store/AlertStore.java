@@ -4,6 +4,7 @@ import io.tapstate.core.alerting.*;
 import java.net.URI;
 import java.time.*;
 import java.util.*;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** CONFIG-only alert persistence. No callback exposes a driver session or performs external delivery. */
@@ -42,10 +43,44 @@ public interface AlertStore {
         public Access { if((actor==null)!=(cloudSubject!=null)||actor==null&&(cloudSubject.isBlank()||cloudOrganization==null||cloudOrganization.isBlank()||cloudGrantedScope==null))throw new IllegalArgumentException("missing verified caller");Objects.requireNonNull(revalidate);Objects.requireNonNull(locallyActive);Objects.requireNonNull(currentVerifierBinding); }
     }
     /** Ephemeral producer proof. The guard is pure; its lease was read before entering CONFIG. */
-    record EvaluationProof(PipelineIntentSnapshot pipeline,Runnable requireCurrent) {
+    record EvaluationProof(PipelineIntentSnapshot pipeline,Runnable requireCurrent,ValidationEvaluation validation) {
+        public EvaluationProof(PipelineIntentSnapshot pipeline,Runnable requireCurrent) { this(pipeline,requireCurrent,null); }
+        /** Pure local guard retained by an original Pipeline-owned operational producer. */
+        public interface PipelineOperationGuard extends Runnable { }
         public static EvaluationProof operation(Runnable pureOriginal){return new EvaluationProof(null,pureOriginal);}
         public EvaluationProof { Objects.requireNonNull(requireCurrent);if(pipeline!=null && pipeline.deleted())throw new IllegalArgumentException("deleted producer intent"); }
     }
+    record ValidationEvaluation(AlertInput.Validation input, ValidationReportAdmission.Start completion, Instant completedAt, Long episode) {
+        public ValidationEvaluation(AlertInput.Validation input,ValidationReportAdmission.Start completion,Instant completedAt){
+            this(input,completion,completedAt,null);
+        }
+        public ValidationEvaluation {
+            Objects.requireNonNull(input);
+            if (input.completed() ? completion == null || completedAt == null : completion != null || completedAt != null)
+                throw new IllegalArgumentException("invalid validation evaluation proof");
+            if(episode!=null&&(!input.completed()||episode<1))throw new IllegalArgumentException("invalid original validation fault round");
+        }
+    }
+    record ValidationRecovery(AlarmKey alarm,long episode) {
+        public ValidationRecovery {Objects.requireNonNull(alarm);if(episode<1)throw new IllegalArgumentException("invalid original validation fault round");}
+    }
+    record ValidationHandoff(boolean frozen,boolean deliveriesPending,ValidationRecovery recovery,boolean complete) { }
+    default Optional<ValidationHandoff> validationHandoff(ValidationReportAdmission.Start start,Instant completedAt){return Optional.empty();}
+    default boolean freezeValidationHandoff(ValidationReportAdmission.Start start,Instant completedAt,PlanVersion version,
+            List<AlertIntent.Record> targets,List<ValidationRecovery> recovery){throw new UnsupportedOperationException();}
+    record ValidationHandoffTargets(List<AlertIntent.Record> deliveries, List<ValidationRecovery> recovery) {
+        public ValidationHandoffTargets {
+            deliveries = List.copyOf(deliveries);
+            recovery = List.copyOf(recovery);
+        }
+    }
+    /** Plan from the CONFIG transaction snapshot. The pure callback may be retried, or return empty to defer. */
+    default boolean freezeValidationHandoff(ValidationReportAdmission.Start start, Instant completedAt,
+            Function<Planning, Optional<ValidationHandoffTargets>> planner) {
+        throw new UnsupportedOperationException();
+    }
+    default void advanceValidationDeliveries(ValidationReportAdmission.Start start,Instant completedAt){throw new UnsupportedOperationException();}
+    default void advanceValidationRecovery(ValidationReportAdmission.Start start,Instant completedAt,ValidationRecovery recovery){throw new UnsupportedOperationException();}
     record StateChange(long revision,AlertStateRecord.Head before,AlertStateRecord.Head after,List<AlertStateRecord.Transition> transitions,AlertSignal diagnosticSignal,EvaluationProof proof,Long expectedRuleRevision) {
         public StateChange(long revision,AlertStateRecord.Head before,AlertStateRecord.Head after,List<AlertStateRecord.Transition> transitions,AlertSignal signal,EvaluationProof proof){this(revision,before,after,transitions,signal,proof,null);}
         public StateChange(long revision,AlertStateRecord.Head before,AlertStateRecord.Head after,List<AlertStateRecord.Transition> transitions,AlertSignal diagnosticSignal){this(revision,before,after,transitions,diagnosticSignal,null,null);}
@@ -78,8 +113,34 @@ public interface AlertStore {
         }
         public Planning { definitions=List.copyOf(definitions);states=List.copyOf(states);schedules=List.copyOf(schedules);
             intents=Map.copyOf(intents);episodes=Map.copyOf(episodes);limits=Map.copyOf(limits);dependencies=Set.copyOf(dependencies);unavailableRules=Map.copyOf(unavailableRules); }
+
+        /** Original validation failures that the completed FULL can cover before an episode opens. */
+        public List<Stored<AlertStateRecord.Head>> coveredValidationTriggers(ValidationReportAdmission.Start full) {
+            var task = full.task();
+            return states.stream().filter(row -> {
+                var head = row.value();
+                var snapshot = head.snapshot();
+                var binding = head.binding();
+                var proof = head.validationFault();
+                if (head.retiredAt() != null || !snapshot.enabled() || binding == null || proof == null
+                        || !host.scope().equals(snapshot.rule().key().scope())
+                        || (snapshot.status() != AlertSnapshot.Status.PENDING && snapshot.status() != AlertSnapshot.Status.CLEAR)
+                        || proof.recoveredBy() >= proof.recoveryFloor() || !proof.canRecover(full.sequence())) return false;
+                var original = proof.task();
+                return original.pipelineId().equals(task.pipelineId()) && original.taskId().equals(task.taskId())
+                        && original.generation().equals(task.generation())
+                        && definitions.stream().anyMatch(definition -> definition instanceof AlertConfiguration.Rule rule
+                                && rule.header().identity().equals(binding.ruleIdentity())
+                                && rule.evaluationRevision() == binding.evaluation().revision()
+                                && rule.matches(snapshot.rule().key()));
+            }).toList();
+        }
     }
     Planning planning();
+    /** Empty only when live authoring metadata still matches the caller's complete no-destination proof. */
+    default Optional<Planning> planningIfConfigurationChanged(long revision){return Optional.of(planning());}
+    /** Conservative fallback for stores without a scoped all-purpose existence probe. */
+    default boolean deliveryIntentsEmpty(){return false;}
     default Optional<AlertMaintenance> maintenance() { return Optional.empty(); }
     record Commit(CommitKind kind,StateChange state,List<IntentChange> intents,List<ScheduleChange> schedules,PlanVersion version) {
         public Commit(CommitKind kind,StateChange state,List<IntentChange> intents,List<ScheduleChange> schedules){this(kind,state,intents,schedules,null);}
@@ -134,6 +195,9 @@ public interface AlertStore {
     /** Background evaluation only, scoped by the original Host; unknown records fail the whole page. */
     DefinitionPage evaluationRules(String after,int limit);
     EvaluationPage evaluationStates(AlarmKey after,int limit);
+    /** All current rules and one retained-state page. Cluster-node rows require evaluationStates after observer refresh. */
+    record EvaluationSnapshot(DefinitionPage rules,EvaluationPage states) { }
+    EvaluationSnapshot evaluationSnapshot(AlarmKey after,int limit);
     Outcome saveDefinition(AlertConfiguration.Definition before,AlertConfiguration.Definition after,Access access);
     Outcome saveReceiver(AlertReceiver before,AlertReceiver after,PrivateMaterial replacement,boolean retainOriginalMaterial,Access access);
     enum PrivateField { AUTHENTICATION,PRIVATE_CA,ENDPOINT }

@@ -20,13 +20,41 @@ class RetiredPipelinePayloadCleanupTest {
                 "retire", UUID.randomUUID().toString(), "a".repeat(64));
     }
 
+    @Test void onlyTheGenerationHoldingTheUnsettledMoveKeepsItsPayloadUntilRetirement() {
+        var store = mock(RetiredPipelinePayloads.class);
+        var windows = mock(PipelineKeyMoveWindows.class);
+        var older = original("flow");
+        var protectedScope = new PipelineIntentScope("cluster", 1, "cache", "flow", 2);
+        var held = new RetiredPipelinePayloads.Original(protectedScope, "retire", UUID.randomUUID().toString(), "b".repeat(64));
+        var move = mock(PipelineKeyMoveWindows.Window.class);
+        when(move.scope()).thenReturn(protectedScope);
+        when(windows.read("flow")).thenReturn(Optional.of(move));
+        when(store.listAfter(null, 1)).thenReturn(List.of(older.scope()));
+        when(store.listAfter(older.scope(), 1)).thenReturn(List.of(protectedScope));
+        when(store.listAfter(protectedScope, 1)).thenReturn(List.of());
+        when(store.find(older.scope())).thenReturn(Optional.of(older));
+        when(store.find(protectedScope)).thenReturn(Optional.of(held));
+        try (var cleanup = new RetiredPipelinePayloadCleanup(guard -> store, windows, () -> Optional.of(NODE), () -> true)) {
+            cleanup.runOnce();
+            cleanup.runOnce();
+            verify(store).reclaim(older, NODE);
+            verify(store, never()).reclaim(held, NODE);
+            cleanup.runOnce();
+            verify(store).listAfter(protectedScope, 1);
+            when(windows.read("flow")).thenReturn(Optional.empty());
+            cleanup.runOnce();
+            cleanup.runOnce();
+            verify(store).reclaim(held, NODE);
+        }
+    }
+
     @Test void aFullBatchContinuesTheSameFrozenOriginalBeforeAdvancingAndWrapping() {
         var store = mock(RetiredPipelinePayloads.class); var old = original("deleted");
         when(store.listAfter(null, 1)).thenReturn(List.of(old.scope()));
         when(store.find(old.scope())).thenReturn(Optional.of(old));
         when(store.listAfter(old.scope(), 1)).thenReturn(List.of());
         when(store.reclaim(old, NODE)).thenReturn(256L, 14L, 0L);
-        try (var cleanup = new RetiredPipelinePayloadCleanup(guard -> store, () -> Optional.of(NODE), () -> true)) {
+        try (var cleanup = new RetiredPipelinePayloadCleanup(guard -> store, mock(PipelineKeyMoveWindows.class), () -> Optional.of(NODE), () -> true)) {
             cleanup.runOnce(); cleanup.runOnce(); cleanup.runOnce(); cleanup.runOnce();
         }
         var order = inOrder(store);
@@ -48,7 +76,7 @@ class RetiredPipelinePayloadCleanupTest {
         var failure = new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "fixture"), null);
         if (duringFind) when(store.find(old.scope())).thenThrow(failure).thenReturn(Optional.of(old));
         else when(store.reclaim(old, NODE)).thenThrow(failure).thenReturn(0L);
-        try (var cleanup = new RetiredPipelinePayloadCleanup(guard -> store, () -> Optional.of(NODE), () -> true)) {
+        try (var cleanup = new RetiredPipelinePayloadCleanup(guard -> store, mock(PipelineKeyMoveWindows.class), () -> Optional.of(NODE), () -> true)) {
             cleanup.runOnce(); cleanup.runOnce(); cleanup.runOnce(); cleanup.runOnce();
         }
         verify(store, times(duringFind ? 1 : 2)).reclaim(old, NODE); verify(store).reclaim(other, NODE);
@@ -60,13 +88,13 @@ class RetiredPipelinePayloadCleanupTest {
         var current = new AtomicReference<>(Optional.of(NODE));
         when(store.listAfter(null, 1)).thenAnswer(call -> { current.set(Optional.empty()); return List.of(old.scope()); });
         when(store.find(old.scope())).thenReturn(Optional.of(old));
-        try (var cleanup = new RetiredPipelinePayloadCleanup(guard -> store, current::get, () -> true)) { cleanup.runOnce(); }
+        try (var cleanup = new RetiredPipelinePayloadCleanup(guard -> store, mock(PipelineKeyMoveWindows.class), current::get, () -> true)) { cleanup.runOnce(); }
         verify(store).reclaim(old, NODE);
     }
 
     @Test void ineligibleOrClosedWorkersCannotReadOrReuseTheirOriginalStorageGuard() {
         var store = mock(RetiredPipelinePayloads.class); var heldGuard = new AtomicReference<Runnable>();
-        var cleanup = new RetiredPipelinePayloadCleanup(guard -> { heldGuard.set(guard); return store; }, () -> Optional.of(NODE), () -> false);
+        var cleanup = new RetiredPipelinePayloadCleanup(guard -> { heldGuard.set(guard); return store; }, mock(PipelineKeyMoveWindows.class), () -> Optional.of(NODE), () -> false);
         cleanup.runOnce(); cleanup.close(); cleanup.runOnce();
         assertThatThrownBy(heldGuard.get()::run).isInstanceOfSatisfying(TapstateException.class,
                 failure -> assertThat(failure.code()).isEqualTo(IoError.CACHE_BUSINESS_FENCED));
@@ -76,7 +104,7 @@ class RetiredPipelinePayloadCleanupTest {
     @Test void anInvariantFailureIsNotLaunderedIntoARetryableStorageRefusal() {
         var store = mock(RetiredPipelinePayloads.class); var failure = new IllegalStateException("fixture invariant");
         when(store.listAfter(null, 1)).thenThrow(failure);
-        try (var cleanup = new RetiredPipelinePayloadCleanup(guard -> store, () -> Optional.of(NODE), () -> true)) {
+        try (var cleanup = new RetiredPipelinePayloadCleanup(guard -> store, mock(PipelineKeyMoveWindows.class), () -> Optional.of(NODE), () -> true)) {
             assertThatThrownBy(cleanup::runOnce).isSameAs(failure);
         }
     }

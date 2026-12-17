@@ -3,6 +3,13 @@ package io.tapstate.control.restapi;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import io.tapstate.control.core.AuditGate;
 import io.tapstate.control.core.AuthenticationMode;
+import io.tapstate.control.core.ClusterClaimView;
+import io.tapstate.control.core.ClusterMemberView;
+import io.tapstate.control.core.ClusterPipelineView;
+import io.tapstate.control.core.ClusterProcessorView;
+import io.tapstate.control.core.ClusterRecoveryView;
+import io.tapstate.control.core.ClusterTopologyView;
+import io.tapstate.control.core.ConnectionTestReport;
 import io.tapstate.control.core.CurrentUserQueryService;
 import io.tapstate.control.core.OperationRegistry;
 import io.tapstate.control.core.SourceDraft;
@@ -10,6 +17,7 @@ import io.tapstate.control.core.SourceTableView;
 import io.tapstate.control.core.SourceView;
 import io.tapstate.control.core.TokenAdminService;
 import io.tapstate.control.core.TokenService;
+import io.tapstate.control.core.ViewCatalogItem;
 import org.springframework.boot.jackson.autoconfigure.JsonMapperBuilderCustomizer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.beans.factory.ObjectProvider;
@@ -17,7 +25,9 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import tools.jackson.databind.DeserializationFeature;
 
+import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 
 /**
  * The public assembly entry point for the whole HTTP control face: the path-prefix configuration, Spring
@@ -39,12 +49,12 @@ import java.util.List;
  */
 @Configuration
 @Import({RestApiConfiguration.class, RestApiSecurityConfiguration.class, ArtifactController.class, AlertController.class, ConnectionController.class,
-        ConnectorController.class, DataBrowserController.class, DataBrowserStreamConfiguration.class,
+        ConnectorController.class, ConnectorCenterController.class, DataBrowserController.class, DataBrowserStreamConfiguration.class,
         PipelineController.class, PipelineObservationController.class, PipelineObservabilityController.class,
         PipelineLogsController.class,
         PipelinePositionController.class,
         PipelineStreamConfiguration.class, ClusterController.class, HealthController.class,
-        VersionController.class, BrowserAuthController.class, AuthController.class, CloudAuthController.class, CurrentUserController.class,
+        VersionController.class, PdkVersionController.class, BrowserAuthController.class, AuthController.class, CloudAuthController.class, CurrentUserController.class,
         ClusterContextController.class,
         IssuerDiscoveryController.class, TokenController.class,
         SourceController.class,
@@ -56,10 +66,11 @@ import java.util.List;
         PipelineDeletionController.class,
         PipelineLayoutController.class,
         PipelineDraftController.class,
-        AiProviderController.class, PipelineAssistantController.class,
+        AiProviderController.class, PipelineAssistantController.class, RetrySettingsController.class,
         PipelinePreviewController.class, ValidationConfigurationController.class, ValidationReportController.class,
         SourceDraftController.class,
         DerivedSchemaController.class,
+        AggregateStepController.class,
         ApiExceptionHandler.class})
 public class ControlHttpFace {
 
@@ -79,7 +90,57 @@ public class ControlHttpFace {
                 .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                 .addMixIn(SourceView.class, SourceScopeJson.class)
                 .addMixIn(SourceTableView.class, NonNullSourceJson.class)
-                .addMixIn(SourceDraft.SourceSrs.class, NonNullSourceJson.class);
+                .addMixIn(SourceDraft.SourceSrs.class, NonNullSourceJson.class)
+                .addMixIn(ConnectionTestReport.Check.class, ConnectionTestCheckJson.class)
+                .addMixIn(ViewCatalogItem.Freshness.class, ViewFreshnessJson.class)
+                .addMixIn(ClusterTopologyView.class, ClusterTopologyJson.class)
+                .addMixIn(ClusterMemberView.class, ClusterMemberJson.class)
+                .addMixIn(ClusterClaimView.class, ClusterClaimJson.class)
+                .addMixIn(ClusterPipelineView.class, ClusterPipelineJson.class)
+                .addMixIn(ClusterProcessorView.class, ClusterProcessorJson.class)
+                .addMixIn(ClusterTopologyView.MembershipObservation.class, OptionalClusterFactsJson.class)
+                .addMixIn(ClusterProcessorView.Context.class, OptionalClusterFactsJson.class)
+                .addMixIn(ClusterRecoveryView.class, OptionalClusterFactsJson.class)
+                .addMixIn(ClusterRecoveryView.Reason.class, OptionalClusterFactsJson.class);
+    }
+
+    private interface ClusterTopologyJson {
+        @JsonInclude(JsonInclude.Include.NON_NULL) Long profileGeneration();
+        @JsonInclude(JsonInclude.Include.NON_NULL) String profileHash();
+        @JsonInclude(JsonInclude.Include.NON_NULL) ClusterTopologyView.Recovery recovery();
+        @JsonInclude(JsonInclude.Include.NON_NULL) ClusterTopologyView.ProfileRejection lastProfileRejection();
+    }
+
+    private interface ClusterMemberJson {
+        @JsonInclude(JsonInclude.Include.NON_NULL) Instant heartbeatDeadline();
+        @JsonInclude(JsonInclude.Include.NON_NULL) Boolean sessionLeased();
+    }
+
+    private interface ClusterClaimJson {
+        @JsonInclude(JsonInclude.Include.NON_NULL) Instant leaseUntil();
+    }
+
+    private interface ClusterPipelineJson {
+        @JsonInclude(JsonInclude.Include.NON_NULL) Long executionGeneration();
+        @JsonInclude(JsonInclude.Include.NON_NULL) ClusterPipelineView.ParticipationSource participationSource();
+        @JsonInclude(JsonInclude.Include.NON_NULL) ClusterRecoveryView recovery();
+    }
+
+    private interface ClusterProcessorJson {
+        @JsonInclude(JsonInclude.Include.NON_NULL) ClusterProcessorView.Context context();
+    }
+
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private interface OptionalClusterFactsJson {}
+
+    private abstract static class ViewFreshnessJson {
+        @JsonInclude(JsonInclude.Include.NON_NULL)
+        abstract String aggregation();
+    }
+
+    private abstract static class ConnectionTestCheckJson {
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        abstract Map<String, Object> diagnostic();
     }
 
     @JsonInclude(JsonInclude.Include.NON_NULL)

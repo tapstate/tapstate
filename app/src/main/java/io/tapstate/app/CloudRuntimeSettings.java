@@ -108,6 +108,11 @@ final class CloudRuntimeSettings {
         return mode == Mode.CLOUD;
     }
 
+    static boolean permitsCredentialTransport(URI origin, boolean loopbackFixture) {
+        return "https".equalsIgnoreCase(origin.getScheme())
+                || (loopbackFixture && "http".equalsIgnoreCase(origin.getScheme()) && "127.0.0.1".equals(origin.getHost()));
+    }
+
     URI baseUrl() {
         return baseUrl;
     }

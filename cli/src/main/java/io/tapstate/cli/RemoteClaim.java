@@ -19,5 +19,11 @@ record RemoteClaim(
         String ownerBootId,
         Long claimGeneration,
         Long executionGeneration,
-        Boolean leased) {
+        Boolean leased,
+        Long topologyRevision,
+        String leaseUntil) {
+    RemoteClaim(String resourceId, String ownerNodeId, String ownerBootId, Long claimGeneration,
+            Long executionGeneration, Boolean leased) {
+        this(resourceId, ownerNodeId, ownerBootId, claimGeneration, executionGeneration, leased, null, null);
+    }
 }

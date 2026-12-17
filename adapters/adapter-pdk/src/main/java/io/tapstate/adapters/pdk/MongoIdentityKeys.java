@@ -17,10 +17,14 @@ import java.util.Map;
 final class MongoIdentityKeys {
     private MongoIdentityKeys() { }
 
+    static boolean validFieldName(String field) {
+        return !field.isBlank() && !field.contains(".") && !field.startsWith("$") && field.indexOf('\0') < 0;
+    }
+
     static Map<String, Object> key(TargetIdentityPlan plan, Map<String, Object> image) {
         Map<String, Object> key = new LinkedHashMap<>();
         for (String field : plan.writeKey()) {
-            if (field.isBlank() || field.contains(".") || field.startsWith("$") || field.indexOf('\0') >= 0) {
+            if (!validFieldName(field)) {
                 throw TargetIdentityProjection.failure(plan, "invalid-field-name");
             }
             key.put(field, Map.of("$eq", scalar(plan, image.get(field))));

@@ -80,10 +80,18 @@ final class MongoPipelineSourcePreparations {
     }
     static void seedInitial(ClientSession session,MongoDatabase database,PipelineIntentScope scope,PipelinePreparationInputs inputs) {
         requireEmpty(session,database,scope);
+        insertInitial(session, database, scope, inputs);
+    }
+
+    /** Caller has already verified DIRECT_CHANNEL_OFFSETS and DIRECT_BATCHES are absent in this snapshot transaction. */
+    static void insertInitial(ClientSession session, MongoDatabase database, PipelineIntentScope scope, PipelinePreparationInputs inputs) {
+        var rows = new ArrayList<Document>();
         for (var channel : inputs.directChannels()) {
             if (!channel.context().scope().equals(scope)) throw rebuild(scope);
-            SystemCollections.DIRECT_CHANNEL_OFFSETS.on(database).insertOne(session,MongoDirectChannelRecords.progress(MongoDirectChannelRecords.initial(channel.context(),channel.tables())));
+            rows.add(MongoDirectChannelRecords.progress(MongoDirectChannelRecords.initial(channel.context(), channel.tables())));
         }
+        if (rows.size() == 1) SystemCollections.DIRECT_CHANNEL_OFFSETS.on(database).insertOne(session, rows.getFirst());
+        else if (!rows.isEmpty()) SystemCollections.DIRECT_CHANNEL_OFFSETS.on(database).insertMany(session, rows);
     }
     static void verifyInitial(ClientSession session,MongoDatabase database,PipelineIntentScope scope,PipelinePreparationInputs inputs) {
         var expected = new HashMap<Document,Document>();
@@ -97,7 +105,7 @@ final class MongoPipelineSourcePreparations {
         var expected = new HashMap<Document,DirectChannelPreparation>();
         for (var channel : inputs.directChannels()) expected.put(MongoDirectChannelRecords.id(channel.context()),channel);
         var business = new CacheBusinessScope(scope.clusterId(),scope.bindingVersion(),scope.cacheIncarnation());
-        var direct = new MongoDirectChannelStore(client,database,business,active,MongoRateHistoryStore.DEFAULT_RETENTION);
+        var direct = new MongoDirectChannelStore(client,database,business,active);
         for (var row : SystemCollections.DIRECT_CHANNEL_OFFSETS.on(database).find(session,offsets(scope))) {
             var original = expected.remove(row.get("_id",Document.class)); if (original == null) throw rebuild(scope);
             var actual = MongoDirectChannelRecords.progress(row); if (!original.tables().equals(actual.tables())) throw rebuild(scope);

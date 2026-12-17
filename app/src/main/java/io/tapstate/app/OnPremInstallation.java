@@ -4,6 +4,7 @@ import io.tapstate.adapters.mongostore.*;
 import io.tapstate.control.core.*;
 import io.tapstate.control.restapi.InstallationHttpAccess;
 import io.tapstate.core.common.JsonWriter;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.*;
@@ -41,8 +42,19 @@ final class OnPremInstallation implements InstallationHttpAccess, AutoCloseable 
     void onStartupCompleted(Runnable action) { startupCompleted = Objects.requireNonNull(action); }
     @Override public Map<String,Object> initializationProgress() {
         var stage = files.stage();
-        return root.initializationProgress().snapshot().filter(value -> value.operationId().equals(stage.scope().operationId()))
+        return root.initializationProgress().snapshot()
+                .filter(value -> value.operationId().equals(stage.scope().operationId()))
+                .filter(value -> !restoredPublicationAlreadyReady(stage, value))
                 .map(StorageControlDispatcher::progress).orElse(Map.of());
+    }
+
+    private boolean restoredPublicationAlreadyReady(InstallationFiles.Stage stage, StorageInitializationProgress.View progress) {
+        return stage.handoff() == InstallationFiles.Handoff.CONFIGURED
+                && progress.restored() && progress.state() == StorageInitializationProgress.State.RUNNING
+                && progress.milestones().stream().anyMatch(milestone ->
+                        milestone.id() == StorageInitializationProgress.Stage.PUBLISH_READY
+                                && milestone.state() == StorageInitializationProgress.State.RUNNING)
+                && root.phase() == StorageRoot.Phase.BUSINESS_READY && root.runtime().businessStarted();
     }
 
     OnPremInstallation(StorageRoot root, InstallationFiles files, MongoProperties mongo, StorageSetupService.DefaultTarget target, Clock clock) {
@@ -77,7 +89,10 @@ final class OnPremInstallation implements InstallationHttpAccess, AutoCloseable 
     StorageSetupService setups() { return setups; }
     boolean normalStartupAllowed() { return states.load().phase() == StorageSetupStateStore.Phase.COMPLETE; }
     boolean firstAdministratorReady() {
-        return !closed && installationReady && root.phase() == StorageRoot.Phase.BUSINESS_READY && root.runtime().businessStarted();
+        return firstAdministratorPublished() && root.runtime().businessStarted();
+    }
+    private boolean firstAdministratorPublished() {
+        return !closed && installationReady && root.phase() == StorageRoot.Phase.BUSINESS_READY;
     }
 
     void attach(Connector connector) {
@@ -188,11 +203,13 @@ final class OnPremInstallation implements InstallationHttpAccess, AutoCloseable 
         if (stage.handoff().ordinal() < InstallationFiles.Handoff.CREATE_STARTED.ordinal()) return;
         var connection = connection(files);
         if (!configurationHash(connection).equals(stage.configurationHash())) throw StorageRuntime.unavailable();
-        if (root.runtime().configuration().isEmpty()) {
-            if (stage.handoff() != InstallationFiles.Handoff.CREATE_STARTED) throw StorageRuntime.unavailable();
+        if (stage.handoff() == InstallationFiles.Handoff.CREATE_STARTED) {
             var expected = stage.scope();
-            adopt(MongoConfigurationBootstrap.resume(settings(files, mongo), expected.clusterId(), expected.installationId(), expected.operationId(), expected.generation()), connection);
-        }
+            var prepared = MongoConfigurationBootstrap.resume(settings(files, mongo), expected.clusterId(),
+                    expected.installationId(), expected.operationId(), expected.generation());
+            if (root.runtime().configuration().isEmpty()) adopt(prepared, connection);
+            else prepared.close();
+        } else if (root.runtime().configuration().isEmpty()) throw StorageRuntime.unavailable();
         var status = states.load();
         if (status.phase() != StorageSetupStateStore.Phase.COMPLETE) {
             files.locked(() -> { files.saveStage(files.stage().withScope(status.scope()).withHandoff(InstallationFiles.Handoff.CONFIGURED, stage.configurationHash())); return null; });
@@ -219,8 +236,9 @@ final class OnPremInstallation implements InstallationHttpAccess, AutoCloseable 
         root.requireActive();
         if (installationReady) return;
         var status = states.load();
-        if (status.phase() != StorageSetupStateStore.Phase.COMPLETE || root.phase() != StorageRoot.Phase.BUSINESS_READY
-                || !root.runtime().businessStarted()) throw StorageRuntime.unavailable();
+        if (status.phase() != StorageSetupStateStore.Phase.COMPLETE || root.phase() != StorageRoot.Phase.BUSINESS_READY)
+            throw StorageRuntime.unavailable();
+        requireBusinessAdmission();
         files.locked(() -> {
             var stage = files.stage(); files.saveStage(stage.withScope(status.scope()).withHandoff(InstallationFiles.Handoff.CONFIGURED, stage.configurationHash()));
             if (files.capability().filter(value -> value.purpose() == StorageSetupStateStore.Purpose.SETUP).isPresent()) files.removeCapability();
@@ -233,9 +251,18 @@ final class OnPremInstallation implements InstallationHttpAccess, AutoCloseable 
         if (closed) throw StorageRuntime.unavailable();
         root.requireActive();
         if (startupCompletedDelivered) return;
-        if (!firstAdministratorReady()) throw StorageRuntime.unavailable();
+        if (!firstAdministratorPublished()) throw StorageRuntime.unavailable();
+        requireBusinessAdmission();
         startupCompleted.run();
         startupCompletedDelivered = true;
+    }
+
+    private void requireBusinessAdmission() {
+        if (!root.runtime().businessStarted()) throw new BusinessAdmissionUnavailable();
+    }
+
+    static final class BusinessAdmissionUnavailable extends TapstateException {
+        private BusinessAdmissionUnavailable() { super(ControlError.STORAGE_UNAVAILABLE, Map.of(), null); }
     }
 
     StorageRecoveryService recoveryService() {

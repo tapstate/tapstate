@@ -40,14 +40,42 @@ class AlertManagementIT {
         });
     }
     @Test void everyBuiltinSeverityAndAuthorizedOverrideUsesTheCatalogInBothDeployments(){
-        var expected=Map.of("pipeline.failed","MAJOR","pipeline.observation-stale","WARNING","source.connection-failed","MAJOR",
-                "cluster.node-unavailable","MAJOR","cluster.storage-unavailable","CRITICAL");
-        for(boolean cloud:List.of(false,true))AlertEvaluationHostIT.withFixture(false,cloud,f->{
-            var service=service(f);var types=(List<?>)call(service,"catalog",Map.of()).get("types");
-            assertThat(types).hasSize(5);
-            for(Object value:types){var type=object(value);String id=text(type,"id");
-                assertThat(type).containsEntry("severity",expected.get(id));
-                var form=map("name",id,"typeId",id,"resourceKinds",type.get("resourceKinds"),"allResources",true,"resources",List.of(),"parameters",Map.of(),"enabled",true);
+        var expected = Map.of(
+                "pipeline.failed", "MAJOR",
+                "pipeline.observation-stale", "WARNING",
+                "source.connection-failed", "MAJOR",
+                "cluster.storage-unavailable", "CRITICAL",
+                "cluster.cache-rtt-high", "WARNING",
+                "cluster.config-structure-drift", "MAJOR",
+                "cluster.cache-structure-drift", "MAJOR",
+                "cluster.engine-unavailable", "MAJOR",
+                "validation.failed", "MAJOR",
+                "validation.succeeded", "INDETERMINATE");
+        for (boolean cloud : List.of(false, true)) AlertEvaluationHostIT.withFixture(false, cloud, f -> {
+            var service = service(f);
+            var catalog = call(service, "catalog", Map.of());
+            assertThat(catalog).containsEntry("deployment", cloud ? "CLOUD_MANAGED" : "ON_PREM");
+            var types = ((List<?>) catalog.get("types")).stream().map(AlertHttpModel::object).toList();
+            assertThat(types.stream().map(type -> text(type, "id")))
+                    .containsExactlyInAnyOrderElementsOf(expected.keySet());
+            for (var type : types) {
+                String id = text(type, "id");
+                assertThat(type).containsEntry("severity", expected.get(id));
+                var form = map("name", id, "typeId", id, "resourceKinds", type.get("resourceKinds"),
+                        "allResources", true, "resources", List.of(), "parameters", Map.of(), "enabled", true);
+                if ("validation.succeeded".equals(id)) {
+                    assertThat(type).containsEntry("kind", "EVENT").containsEntry("enabledByDefault", false)
+                            .containsEntry("resourceKinds", List.of("validation-task"))
+                            .containsEntry("parameters", List.of()).containsEntry("recovery", null);
+                    form.put("severity", "MINOR");
+                    assertThatThrownBy(() -> call(service, "rule-preview", map("form", form, "sample", "BAD")))
+                            .isInstanceOf(TapstateException.class);
+                    assertThatThrownBy(() -> call(service, "configuration.save",
+                            map("kind", "RULE", "id", "severity-" + id, "etag", "0", "form", form)))
+                            .isInstanceOf(TapstateException.class);
+                    continue;
+                }
+                assertThat(type).containsEntry("kind", "STATEFUL").containsEntry("enabledByDefault", true);
                 assertThat(call(service,"rule-preview",map("form",form,"sample","BAD"))).containsEntry("severity",expected.get(id));
                 form.put("severity","MINOR");
                 assertThat(call(service,"rule-preview",map("form",form,"sample","BAD"))).containsEntry("severity","MINOR");
@@ -59,6 +87,29 @@ class AlertManagementIT {
                 form.put("severity","DEFAULT");
                 assertThat(call(service,"rule-preview",map("form",form,"sample","BAD"))).containsEntry("severity",expected.get(id));
             }
+        });
+    }
+    @Test void catalogAndOriginalEpisodeDescriptionsUseTheRequestLanguageWithoutRewritingEvidence() {
+        for(boolean cloud:List.of(false,true))AlertEvaluationHostIT.withFixture(false,cloud,f->{
+            bad(f);var management=service(f);var reader=caller(Scope.READ,ACTIVE);
+            var row=object(((List<?>)management.dispatch("alert.center",reader,Map.of()).get("rows")).getFirst());
+            var input=map("key",row.get("key"),"episode",row.get("episode"));
+            var original=management.dispatch("alert.detail",reader,input);
+            var texts=new HashSet<Object>();
+            var descriptions=io.tapstate.adapters.alerting.AlarmTypeText.english();
+            var type=BuiltinAlarmTypes.catalog().types().stream().filter(t->t.id().equals(original.get("typeId"))).findFirst().orElseThrow();
+            for(var locale:List.of(Locale.ENGLISH,Locale.SIMPLIFIED_CHINESE,Locale.TRADITIONAL_CHINESE)){
+                var detail=management.dispatch("alert.detail",reader,input,locale);
+                var expected=descriptions.describe(type,locale);
+                assertThat(detail).containsEntry("condition",expected.condition()).containsEntry("recovery",expected.recovery()).containsEntry("guidance",expected.guidance())
+                        .containsEntry("diagnostics",original.get("diagnostics")).containsEntry("episode",original.get("episode")).containsEntry("status",original.get("status"));
+                var catalog=management.dispatch("alert.catalog",reader,Map.of(),locale);
+                var descriptor=((List<?>)catalog.get("types")).stream().map(AlertHttpModel::object).filter(t->t.get("id").equals(type.id())).findFirst().orElseThrow();
+                assertThat(descriptor).containsEntry("condition",expected.condition()).containsEntry("recovery",expected.recovery()).containsEntry("guidance",expected.guidance());
+                texts.add(detail.get("condition"));
+            }
+            assertThat(texts).hasSize(3);
+            assertThat(management.dispatch("alert.detail",reader,input)).isEqualTo(original);
         });
     }
     @Test void readerGetsReadOnlyActiveCenterAndCannotMutateConfiguration(){

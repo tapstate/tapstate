@@ -48,18 +48,48 @@ def check(workflows, contexts, inputs):
     plan = ci.get('shard-plan', '')
     assert 'ci-receipt.sh event-inputs' in plan and '${{ runner.temp }}/ci-event-inputs.json' in plan, \
         'the original event and actual checkout must be retained with the shard plan'
-    assert 'matrix: ${{ steps.plan.outputs.matrix }}' in plan and 'id: plan' in plan, \
+    assert 'matrix: ${{ steps.scope.outputs.matrix || steps.plan.outputs.matrix }}' in plan and 'id: plan' in plan, \
         'the planner must publish its exact matrix output'
     assert 'ci-shard.sh matrix --root . --plan "$RUNNER_TEMP/shards.json"' in plan, \
         'matrix IDs must come from the actual emitted plan'
     build = ci.get('build', '')
     assert build, 'required check build must exist'
-    versions = [re.findall(r"java-version:\s*['\"]([^'\"]+)['\"]", ci.get(role, '')) for role in ('test-shards', 'build', 'image-smoke')]
+    versions = [re.findall(r"java-version:\s*['\"]([^'\"]+)['\"]", ci.get(role, '')) for role in ('shard-plan', 'snapshot-lock', 'test-shards', 'build', 'image-smoke')]
     assert all(len(value) == 1 for value in versions) and len({value[0] for value in versions}) == 1, \
-        'test, build and image jobs must use the same Java version'
-    for role in ('test-shards', 'build'):
+        'contract, test, build and image jobs must use the same Java version'
+    maven_setup = 'run: bash .github/scripts/setup-ci-maven.sh'
+    first_maven_steps = {
+        'snapshot-lock': 'name: Resolve the reactor',
+        'test-shards': 'name: Build the reactor without running tests',
+        'build': 'name: Prepare local artifacts for report generation',
+        'image-smoke': 'bash deploy/docker/image-smoke.sh --build',
+    }
+    for role, first_step in first_maven_steps.items():
+        text = ci[role]
+        assert text.count(maven_setup) == 1, f'{role} must use the same pinned Maven setup'
+        assert 0 <= text.find('Verify exact Java build') < text.index(maven_setup) < text.find(first_step), \
+            f'{role} must set up pinned Maven before running Maven'
+    for role in ('snapshot-lock', 'test-shards', 'build'):
         assert 'Verify exact Java build' in ci[role] and 'java.runtime.version' in ci[role], \
             'each receipt producer must verify the resolved Java build'
+    assert 'mvn -B -T 2 -Dmaven.repo.local="$RUNNER_TEMP/snapshot-m2" -DskipTests install' in ci['snapshot-lock'], \
+        'snapshot inputs must come from a complete reactor preparation'
+    lock = ci['snapshot-lock']
+    assert 'ci-maven-cache.sh seed-stable' in lock and 'ci-snapshot-lock.py capture' in lock, \
+        'one fresh dependency resolution must be captured before the workers'
+    assert 'needs: [shard-plan, snapshot-lock]' in ci['test-shards'], \
+        'workers must wait for the frozen snapshots'
+    for role in ('test-shards', 'build'):
+        block = ci[role]
+        assert 'name: ci-snapshot-lock' in block and 'ci-snapshot-lock.py restore' in block, \
+            'every producer must restore the same snapshot artifact'
+        assert "echo 'MAVEN_ARGS=-nsu'" in block, 'snapshot updates must be suppressed after restore'
+        assert 0 <= block.find('ci-snapshot-lock.py restore') < block.find('ci-build-observation.sh'), \
+            'the lock must be restored before each producer builds'
+    assert 'export MAVEN_ARGS="$MAVEN_ARGS -nsu"' in ci['test-shards'], \
+        'the test step must retain the snapshot lock when it sets test arguments'
+    assert 'python3 .github/scripts/ci-snapshot-lock-smoke.py' in ci['catalog-scripts'], \
+        'snapshot lock controls must run in CI'
     assert not re.search(r'^\s+matrix:', build, re.M), 'build must not be a matrix'
     assert not re.search(r'^    name:', build, re.M), 'build must retain its check name'
     assert re.search(r'^    needs:.*test-shards', build, re.M), 'build must wait for all shards'
@@ -129,14 +159,16 @@ def check(workflows, contexts, inputs):
     assert 'prepare-test-inputs.py --output "$RUNNER_TEMP/cloud-test-release"' in shards
     assert 'TAPSTATE_TEST_CLOUD_RELEASE_DIR=$RUNNER_TEMP/cloud-test-release' in shards
     assert 'if [[ "$SHARD" == app-* ]]; then' in execute[1], 'App PDK inputs must stay in their selected Maven verify step'
-    assert 'for connector in mongodb mysql postgres; do' in execute[1], 'all direct-validation connector inputs are required'
+    assert 'for connector in mongodb mongodb-atlas mysql postgres; do' in execute[1], 'all direct-validation connector inputs are required'
     assert 'test -f "$connector_jar"' in execute[1], 'missing real connector inputs must fail before tests'
     assert '-Dtapstate.pdk.it.$connector-jar=$connector_jar' in execute[1], 'real PDK paths must reach the original Maven forks'
     namespace = {'m': 'http://maven.apache.org/POM/4.0.0'}
     reactor = ET.fromstring(inputs['pom.xml'])
     version = reactor.findtext('m:properties/m:cloud.sdk.version', namespaces=namespace)
-    # Accept the publisher's base snapshot or an exact timestamped revision of that snapshot.
-    assert version and re.fullmatch(r'[0-9]+\.[0-9]+(?:\.[0-9]+)?-[0-9a-f]{8}-(?:SNAPSHOT|[0-9]{8}\.[0-9]{6}-[1-9][0-9]*)', version), \
+    # Accept both publisher revision formats, with a base or timestamped snapshot suffix.
+    assert version and re.fullmatch(
+        r'[0-9]+\.[0-9]+(?:\.[0-9]+)?-(?:[0-9a-f]{8}|[0-9]+-g[0-9a-f]{7,40})'
+        r'-(?:SNAPSHOT|[0-9]{8}\.[0-9]{6}-[1-9][0-9]*)', version), \
         'the reactor must declare a publisher-format Cloud SDK snapshot revision'
     app = ET.fromstring(inputs['app/pom.xml'])
     sdk = [dependency for dependency in app.findall('m:dependencies/m:dependency', namespace)
@@ -163,14 +195,31 @@ def check(workflows, contexts, inputs):
         assert re.search(r'(?:run: | -- )mvn -B -T 2 -Dmaven\.repo\.local="\$RUNNER_TEMP/m2" -DskipTests install',
                          ci[job]), f'{job} must resolve published dependencies in its isolated Maven build'
     assert 'bash deploy/docker/image-smoke.sh --build' in ci['image-smoke'] \
-        and 'mvn -q -pl app -am -DskipTests package' in inputs['deploy/docker/image-smoke.sh'], \
+        and 'run_image_maven mvn -pl app -am -DskipTests package' in inputs['deploy/docker/image-smoke.sh'], \
         'image-smoke must build the actual application through Maven dependency resolution'
+    image_smoke = ci['image-smoke']
+    restore = image_smoke.split('uses: actions/cache/restore@v4', 1)
+    save = image_smoke.split('uses: actions/cache/save@v4', 1)
+    assert len(restore) == len(save) == 2, 'image smoke must restore and save its dependency cache'
+    smoke = 'bash deploy/docker/image-smoke.sh --build'
+    assert smoke in restore[1] and smoke in save[0], 'save only after the image checks have passed'
+    path = 'path: ${{ runner.temp }}/image-smoke-m2'
+    assert path in restore[1].split(smoke, 1)[0] and path in save[1], 'restore and save must use the same repository'
+    assert 'key: image-smoke-maven-v1-' in restore[1].split(smoke, 1)[0]
+    assert 'key: ${{ steps.image-maven-cache.outputs.cache-primary-key }}' in save[1]
+    assert 'TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY="$RUNNER_TEMP/image-smoke-m2"' in image_smoke
+    assert '-Dmaven.repo.local="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:?' in inputs['deploy/docker/image-smoke.sh']
     cloud_context_test = 'io.tapstate.app.CloudClusterContextCarriesTheCurrentEgressAddressIT'
     assert cloud_context_test in shards, 'the Cloud context e2e shard must prepare its release inputs'
     cloud_context_source = inputs['app/src/test/java/io/tapstate/app/CloudClusterContextCarriesTheCurrentEgressAddressIT.java']
     assert 'package io.tapstate.app;' in cloud_context_source \
         and re.search(r'\bclass\s+CloudClusterContextCarriesTheCurrentEgressAddressIT\b', cloud_context_source), \
         'the Cloud context test class named by CI must still exist at its declared package'
+    temporary = jobs(workflows['build-cluster-image.yml'])['image']
+    assert 'bash workflow-tools/deploy/cloud/ghcr-publish.sh publish-temporary ' in temporary, \
+        'branch-pair builds must use the workflow publisher in temporary mode'
+    assert 'notify-cloud-dev.mjs' not in temporary and 'ghcr-publish.sh publish-dev ' not in temporary, \
+        'branch-pair builds must leave the shared dev tag and catalog alone'
     cloud_dev = jobs(workflows['cloud-cluster-dev.yml']).get('image', '')
     assert cloud_dev, 'the Cloud dev image job must exist'
     assert '  workflow_call:' in workflows['cloud-cluster-dev.yml'], \
@@ -189,6 +238,12 @@ def check(workflows, contexts, inputs):
         and "github.ref_type == 'branch'" in cloud_dev, 'Cloud dev image dispatch must exclude tag refs'
     assert '.github/scripts/next-version.sh "$BUMP" origin/main' in cloud_dev, \
         'Cloud dev version calculation must use the tagged main history'
+    cloud_staging = next(step for step in re.split(r'(?m)(?=^      - )', cloud_dev)
+                         if '- name: stage the locked connector and license bytes' in step)
+    staging_env = re.search(r'(?ms)^        env:\n(.*?)(?=^ {0,8}\S|\Z)', cloud_staging)
+    assert staging_env and all(re.search(rf'^          {key}: "1"$', staging_env[1], re.M)
+                               for key in ('TAPSTATE_OP_DOWNLOAD_RETRY', 'TAPSTATE_OP_DOWNLOAD_DIAGNOSTICS')), \
+        'Cloud dev connector staging must retry transient downloads and log transfer timing'
     assert '--dev-source-sha' not in cloud_dev, \
         'all branches must publish the canonical dev tag without a source suffix'
     assert 'bash deploy/cloud/ghcr-publish.sh publish-dev' in cloud_dev, \
@@ -229,8 +284,18 @@ assert contexts, 'required context list is empty'
 check(workflows, contexts, inputs)
 mutations = 0
 for original, replacement in [
+    ('ci-maven-cache.sh seed-stable', 'ci-maven-cache.sh seed'),
+    ('ci-snapshot-lock.py capture', 'echo capture-removed'),
+    ('needs: [shard-plan, snapshot-lock]', 'needs: [shard-plan]'),
+    ('ci-snapshot-lock.py restore', 'echo restore-removed'),
+    ("echo 'MAVEN_ARGS=-nsu'", 'echo updates-not-suppressed'),
+    ('export MAVEN_ARGS="$MAVEN_ARGS -nsu"', 'echo test-updates-not-suppressed'),
+    ('python3 .github/scripts/ci-snapshot-lock-smoke.py', 'echo snapshot-smoke-removed'),
     ("java-version: '21.0.13+9.0.LTS'", "java-version: '21.0.12+8.0.LTS'"),
+    ("java-version: '21.0.13+9.0.LTS'\n          cache: maven",
+     "java-version: '21.0.12+8.0.LTS'\n          cache: maven"),
     ('Verify exact Java build', 'Missing exact Java build'),
+    ('bash .github/scripts/setup-ci-maven.sh', 'echo missing-maven-setup'),
     (MAVEN_ARGS, ''),
     (MAVEN_ARGS, MAVEN_ARGS.replace('1.44', '1.32')),
     (MAVEN_ARGS, '    env:\n' + '\n'.join('      ' + line[10:] for line in MAVEN_ARGS.splitlines())),
@@ -238,13 +303,13 @@ for original, replacement in [
     (MAVEN_ARGS, MAVEN_ARGS.replace('${{ runner.temp }}/test-tmp', '/tmp')),
     ('mkdir -p "$RUNNER_TEMP/test-tmp"', 'echo missing-test-tmp'),
     ('if [[ "$SHARD" == app-* ]]; then', 'if false; then'),
-    ('for connector in mongodb mysql postgres; do', 'for connector in mongodb mysql; do'),
+    ('for connector in mongodb mongodb-atlas mysql postgres; do', 'for connector in mongodb mysql postgres; do'),
     ('test -f "$connector_jar"', 'true'),
     ('-Dtapstate.pdk.it.$connector-jar=$connector_jar', '-Dtapstate.pdk.it.unrelated-jar=$connector_jar'),
     ('permissions:\n', 'env:\n  MAVEN_ARGS: "-Dapi.version=1.44"\npermissions:\n'),
     ('ci-receipt.sh event-inputs', 'echo event-capture-removed'),
     ('${{ runner.temp }}/ci-event-inputs.json', '${{ runner.temp }}/missing-event.json'),
-    ('matrix: ${{ steps.plan.outputs.matrix }}', 'matrix: wrong-output'),
+    ('matrix: ${{ steps.scope.outputs.matrix || steps.plan.outputs.matrix }}', 'matrix: wrong-output'),
     ('ci-shard.sh matrix --root . --plan "$RUNNER_TEMP/shards.json"', 'echo unrelated-matrix'),
     ('matrix: ${{ fromJSON(needs.shard-plan.outputs.matrix) }}', 'matrix: {shard: [rest]}'),
     ('name: test-shards (${{ matrix.shard }})', 'name: unrelated-worker'),
@@ -299,19 +364,24 @@ patch_sdk_version = '0.1.1-' + sdk_version.split('-', 1)[1]
 accepted_patch_version = {**inputs, 'pom.xml': inputs['pom.xml'].replace(sdk_version, patch_sdk_version, 1)}
 check(workflows, contexts, accepted_patch_version)
 for accepted in ('0.2-5ad2cb0d-SNAPSHOT', '0.1.1-1813f345-SNAPSHOT',
-                 '0.1.1-1813f345-20261026.093742-1'):
+                 '0.1.1-1813f345-20261026.093742-1',
+                 '0.5-7-g32ec88d-SNAPSHOT', '0.5-7-g32ec88d-20261125.033410-1'):
     check(workflows, contexts, {**inputs, 'pom.xml': inputs['pom.xml'].replace(sdk_version, accepted, 1)})
 for name, original, replacement in [
     ('pom.xml', sdk_version, 'LATEST'),
     ('pom.xml', sdk_version, '0.1.1-1813f345-20261026.09374-1'),
     ('pom.xml', sdk_version, '0.1.1-1813f34-20261026.093742-1'),
+    ('pom.xml', sdk_version, '0.5-7-g32ec88-SNAPSHOT'),
+    ('pom.xml', sdk_version, '0.5-7-32ec88d-SNAPSHOT'),
     ('pom.xml', sdk_version, '0.1.1-1813f345-20261026.093742-LATEST'),
     ('pom.xml', sdk_version, sdk_version.replace('-', '.1.2-', 1)),
     ('app/pom.xml', '<artifactId>cloud-control-plane-sdk</artifactId>',
      '<artifactId>missing-cloud-sdk</artifactId>'),
     ('app/pom.xml', '${cloud.sdk.version}', 'LATEST'),
     ('pom.xml', 'https://nexus.tapdata.net/repository/maven-snapshots/', 'https://invalid.example.test/'),
-    ('deploy/docker/image-smoke.sh', 'mvn -q -pl app -am -DskipTests package',
+    ('deploy/docker/image-smoke.sh', '-Dmaven.repo.local="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:?',
+     '-Dmaven.repo.local="${UNRELATED_MAVEN_REPOSITORY:?'),
+    ('deploy/docker/image-smoke.sh', 'run_image_maven mvn -pl app -am -DskipTests package',
      'echo Maven-resolution-removed'),
 ]:
     assert original in inputs[name], f'SDK mutation target absent: {original}'
@@ -344,6 +414,11 @@ for original, replacement in [
     ('- name: register the checked image in the dev Cloud version catalog',
      "- name: register the checked image in the dev Cloud version catalog\n        if: github.ref == 'refs/heads/main'"),
     ('.github/scripts/next-version.sh "$BUMP" origin/main', '.github/scripts/next-version.sh "$BUMP" HEAD'),
+    ('TAPSTATE_OP_DOWNLOAD_RETRY: "1"', 'TAPSTATE_OP_DOWNLOAD_RETRY: "0"'),
+    ('TAPSTATE_OP_DOWNLOAD_DIAGNOSTICS: "1"', 'TAPSTATE_OP_DOWNLOAD_DIAGNOSTICS: "0"'),
+    ('TAPSTATE_OP_DOWNLOAD_RETRY: "1"', '# TAPSTATE_OP_DOWNLOAD_RETRY: "1"'),
+    ('          TAPSTATE_OP_DOWNLOAD_DIAGNOSTICS: "1"\n        run: |',
+     '        run: |\n          echo \'TAPSTATE_OP_DOWNLOAD_DIAGNOSTICS: "1"\''),
     ('bash deploy/cloud/ghcr-publish.sh publish-dev', 'bash deploy/cloud/ghcr-publish.sh publish'),
     ('--version "$VERSION" --expected-digest "$DIGEST"',
      '--version "$VERSION" --expected-digest "$DIGEST" --dev-source-sha "${{ steps.source.outputs.sha }}"'),

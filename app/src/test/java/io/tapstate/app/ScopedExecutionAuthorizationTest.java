@@ -5,6 +5,11 @@ import io.tapstate.runtime.engine.EngineError;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.SrsConsumerContext;
+import io.tapstate.spi.store.SrsConsumerKey;
+import io.tapstate.spi.store.SrsConsumerMembership;
+import io.tapstate.spi.store.SrsConsumerRun;
+import io.tapstate.spi.store.SrsConsumerStore;
 import io.tapstate.spi.store.WorkloadClaim;
 import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.WorkloadClaimKey;
@@ -87,6 +92,38 @@ class ScopedExecutionAuthorizationTest {
         }
     }
 
+    @Test void aQueuedWriterAcknowledgesTheOriginalRunOnACacheMiss() {
+        var claim = run();
+        var original = WorkloadClaimFence.from(claim);
+        var fence = new ExecutionFence(FIRST, original);
+        var run = SrsConsumerRun.of(FIRST, new SrsConsumerMembership(
+                new SrsConsumerContext(new SrsConsumerKey("chain", "orders", "source"), 1),
+                1, false, Set.of("orders"), original));
+        var writes = mock(SrsConsumerStore.class);
+        try (var guard = guard()) {
+            var bound = new ScopedSrsConsumerAccess.Bound(run, writes, null, () -> {},
+                    new SrsConsumerProgressReads(), writes, guard, fence, new ThreadLocal<>());
+            var used = new AtomicBoolean();
+            assertThat(reads.get()).isZero();
+            bound.withWriterStore(original, store -> used.set(true));
+            assertThat(used).isTrue();
+            assertThat(reads.get()).isPositive();
+            int afterColdRead = reads.get();
+            bound.withWriterStore(original, store -> assertThat(store).isSameAs(writes));
+            assertThat(reads.get()).isEqualTo(afterColdRead);
+        }
+
+        raw.advanceExecution(claim, 7, Set.of("node-a")).orElseThrow();
+        try (var guard = ExecutionAuthorization.scoped(BUSINESS, store, WINDOW, nanos::get, nodeActive::get)) {
+            var bound = new ScopedSrsConsumerAccess.Bound(run, writes, null, () -> {},
+                    new SrsConsumerProgressReads(), writes, guard, fence, new ThreadLocal<>());
+            assertThatThrownBy(() -> bound.withWriterStore(original, store -> {
+                throw new AssertionError("the old writer entered its store");
+            })).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(EngineError.EXECUTION_NOT_AUTHORIZED));
+        }
+    }
+
     @Test void aWriterCanWaitOutsideItsTransactionUntilTheSameProofReturns() throws Exception {
         var original = WorkloadClaimFence.from(run());
         var fence = new ExecutionFence(FIRST, original);
@@ -106,6 +143,28 @@ class ScopedExecutionAuthorizationTest {
             unavailable.set(false);
             recovery.get(5, java.util.concurrent.TimeUnit.SECONDS);
             check.run();
+        }
+    }
+
+    @Test void aCommittedLocalRenewalCanBridgeAStaleReaderForTheOriginalWriter() {
+        var original = WorkloadClaimFence.from(run());
+        var fence = new ExecutionFence(FIRST, original);
+        try (var guard = guard(Duration.ofSeconds(1))) {
+            assertThat(guard.require(fence)).isEqualTo(original);
+            var writer = guard.localProofGuard(fence);
+            when(store.readPipeline(FIRST)).thenThrow(new TapstateException(IoError.STORE_UNAVAILABLE,
+                    Map.of("detail", "MongoOperationTimeoutException"), null));
+            var local = new AtomicBoolean(true);
+            guard.useLocalWriterLease(current -> fence.equals(current) && local.get());
+            nanos.set(TTL.plusMillis(1).toNanos());
+            writer.run();
+            local.set(false);
+            assertThatThrownBy(writer::run).isInstanceOfSatisfying(TapstateException.class,
+                    refusal -> assertThat(refusal.code()).isEqualTo(EngineError.EXECUTION_NOT_AUTHORIZED));
+            local.set(true);
+            nodeActive.set(false);
+            assertThatThrownBy(writer::run).isInstanceOfSatisfying(TapstateException.class,
+                    refusal -> assertThat(refusal.code()).isEqualTo(EngineError.EXECUTION_NOT_AUTHORIZED));
         }
     }
 
@@ -279,13 +338,21 @@ class ScopedExecutionAuthorizationTest {
     @Test void aReplyAfterTheOriginalLeaseBoundDoesNotAuthorize() {
         WorkloadClaim run = raw.advanceExecution(raw.acquire(KEY, OWNER, 7, Duration.ofMillis(100)).claim(),
                 7, Set.of("node-a")).orElseThrow();
+        var attempts = new AtomicInteger();
         try (var guard = guard()) {
             when(store.readPipeline(FIRST)).thenAnswer(call -> {
-                WorkloadClaimReading captured = raw.read(KEY).orElseThrow();
+                var captured = raw.read(KEY);
+                attempts.incrementAndGet();
+                raw.elapse(Duration.ofMillis(200));
                 nanos.addAndGet(Duration.ofMillis(200).toNanos());
-                return java.util.Optional.of(captured);
+                return captured;
             });
             assertThat(guard.authorized(new ExecutionFence(FIRST, WorkloadClaimFence.from(run)))).isFalse();
+            assertThat(attempts).hasValue(2);
+            assertThat(raw.read(KEY)).hasValueSatisfying(current -> {
+                assertThat(current.leased()).isFalse();
+                assertThat(current.claim().leaseUntil()).isEqualTo(run.leaseUntil());
+            });
         }
     }
 

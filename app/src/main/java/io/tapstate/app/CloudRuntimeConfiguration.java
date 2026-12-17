@@ -31,10 +31,15 @@ import java.util.UUID;
 
 /** Binds and validates the managed Cloud runtime's external startup contract. */
 @Configuration
-@EnableConfigurationProperties({CloudProperties.class, MongoProperties.class})
+@EnableConfigurationProperties({CloudProperties.class, MongoProperties.class, ControlAuthProperties.class})
 class CloudRuntimeConfiguration {
 
     private static final Logger LOG = LoggerFactory.getLogger(CloudRuntimeConfiguration.class);
+
+    @Bean(destroyMethod = "close")
+    CloudProductOutcomes cloudProductOutcomes(CloudRuntimeSettings settings) {
+        return settings.cloud() ? new CloudProductOutcomes(settings) : null;
+    }
 
     @Bean
     CloudRuntimeSettings cloudRuntimeSettings(
@@ -68,10 +73,15 @@ class CloudRuntimeConfiguration {
     CloudAuthenticationService cloudAuthenticationService(
             CloudRuntimeSettings settings, ObjectProvider<CloudSdkBridge> bridges,
             ObjectProvider<CloudSessionStore> stores, ObjectProvider<TokenSecrets> secrets,
-            ObjectProvider<Clock> clocks) {
+            ObjectProvider<Clock> clocks, ObjectProvider<ControlAuthProperties> authProperties,
+            ObjectProvider<io.tapstate.control.core.CloudAnalyticsConfigProvider> analyticsConfigs) {
         if (!settings.cloud()) {
             return null;
         }
+        ControlAuthProperties properties = authProperties.getIfAvailable();
+        var lifetimes = properties == null
+                ? ControlAuthProperties.CloudSessionLifetimes.DEFAULT
+                : properties.resolveCloudSessionLifetimes();
         CloudSdkBridge bridge = bridges.getIfAvailable();
         CloudSessionStore store = stores.getIfAvailable();
         TokenSecrets tokenSecrets = secrets.getIfAvailable();
@@ -83,8 +93,11 @@ class CloudRuntimeConfiguration {
                 settings.baseUrl().toString(), CloudSdkBridge.DEPLOYMENT_ORGANIZATION, settings.clusterId());
         var observer = authenticationObserver();
         return new CloudAuthenticationService(
-                bridge, bridge, new CloudSessionService(store, identity, tokenSecrets, clock, observer), observer,
-                new CachedCloudClusterEgressAddressProvider(bridge, clock));
+                bridge, bridge,
+                new CloudSessionService(store, identity, tokenSecrets, clock, observer,
+                        lifetimes.idleTtl(), lifetimes.absoluteTtl()),
+                observer, new CachedCloudClusterEgressAddressProvider(bridge, clock),
+                analyticsConfigs.getIfAvailable(() -> new CachedCloudAnalyticsConfigProvider(settings, clock)));
     }
 
     static CloudAuthenticationObserver authenticationObserver() {

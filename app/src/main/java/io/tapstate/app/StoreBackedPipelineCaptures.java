@@ -87,7 +87,7 @@ final class StoreBackedPipelineCaptures implements PipelineCaptures {
             // streams a capture reads, so the whole source's tables would name a claim nobody took.
             Optional<SourceCaptureResolution> selected;
             try {
-                selected = SourceCaptureResolution.forPipeline(pipeline, resolved, reads.discovery(resolved));
+                selected = SourceCaptureResolution.forPipeline(pipeline, ref, resolved, reads.discovery(resolved));
             } catch (TapstateException unresolvable) {
                 // The start is refused with this same code, so no capture of it exists; and this face
                 // answers for every pipeline at once, which one that cannot resolve must not take down.
@@ -97,8 +97,20 @@ final class StoreBackedPipelineCaptures implements PipelineCaptures {
                 // It reads none of this source's tables, and its start opens no capture on it.
                 continue;
             }
+            var sourceResolution = selected.orElseThrow();
+            if (storePort instanceof ThreeLayerStorePort nativeStore && nativeStore.sharedStartSource(pipeline, ref)) {
+                try {
+                    var isolated = sourceResolution.forNativeScope(pipeline);
+                    var retained = nativeStore.sharedCaptureForTopology(pipeline, resolved, isolated);
+                    ids.add(retained.orElseGet(() -> io.tapstate.core.model.canonical.SourceCaptureIdentity
+                            .sharedCapture(isolated.chainId().value())));
+                    continue;
+                } catch (TapstateException unresolvable) {
+                    continue;
+                }
+            }
             CaptureRunSpec runSpec = StoreBackedPipelineCaptureCoordinator.deriveSpec(
-                    pipelineId, pipeline.settings(), resolved, selected.orElseThrow(), spec.srs());
+                    pipelineId, pipeline.settings(), ref, resolved, sourceResolution, spec.srs());
             ids.add(CaptureId.of(runSpec).value());
         }
         return List.copyOf(ids);

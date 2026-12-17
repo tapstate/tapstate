@@ -22,6 +22,7 @@ class NativeSrsRetentionTest {
         var pending=new IllegalStateException("original source is still ending");
         var source=new io.tapstate.spi.capture.Subscription(){public void close(){closes.incrementAndGet();if(!allowClose.get())throw pending;}};
         var port=mock(io.tapstate.spi.capture.CapturePort.class);
+        when(port.cdc(any(),any(),any(),any())).thenCallRealMethod();
         when(port.cdc(any(),any(),any())).thenAnswer(call -> {if(loseGuard)active.set(false);return source;});
         var runtime=new NativeSrsCaptureRunUnit(scope,stores,mock(HazelcastInstance.class));
         Runnable guard=() -> {if(!active.get())throw new io.tapstate.core.common.TapstateException(IoError.WORKLOAD_CLAIM_FENCED,Map.of(),null);};
@@ -35,6 +36,8 @@ class NativeSrsRetentionTest {
     @Test void aConsumerDetachedAfterTheTopologyReadDoesNotFailOtherReaders() {
         var scope=new CacheBusinessScope("cluster",1,"cache");var chains=mock(SrsChainStore.class);
         var models=mock(SrsModelStore.class);var log=mock(SrsLogStore.class);var consumers=mock(SrsConsumerStore.class);
+        when(consumers.retentionSnapshot(anyString(),any(SrsChainStore.class))).thenCallRealMethod();
+        when(consumers.retentionFloors(anyString(),any(SrsChainStore.class))).thenCallRealMethod();
         when(chains.guardedBy(any())).thenReturn(chains);when(models.guardedBy(any())).thenReturn(models);when(consumers.guardedBy(any())).thenReturn(consumers);
         var owner=new WorkloadOwner("node","boot");
         var capture=new WorkloadClaimFence(new WorkloadClaimKey("cluster",WorkloadClaimType.CAPTURE,"capture"),owner,1,1,1);
@@ -52,5 +55,6 @@ class NativeSrsRetentionTest {
             assertThatCode(() -> runtime.retain(scope,"chain",capture,() -> {})).doesNotThrowAnyException();
         }
         verify(log,never()).trim(anyString(),anyLong(),any());verify(models,never()).reclaim(anyString(),any());
+        verify(consumers).progress(members.getFirst().context());
     }
 }

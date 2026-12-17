@@ -38,6 +38,59 @@ class HttpControlClientTest {
     }
 
     @Test
+    void postNdjsonSendsNdjsonAcceptParsesEventLinesAndDecodesCodedErrors() throws Exception {
+        AtomicReference<String> accept = new AtomicReference<>();
+        AtomicReference<Integer> mode = new AtomicReference<>(0);
+        HttpServer server = server(exchange -> {
+            accept.set(exchange.getRequestHeaders().getFirst("Accept"));
+            int current = mode.get();
+            if (current == 0) {
+                byte[] bytes = ("{\"kind\":\"run.accepted\",\"seq\":0}\n\n"
+                        + "{\"kind\":\"run.completed\",\"seq\":1,\"payload\":{\"rowCount\":2}}\n")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/x-ndjson");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
+            } else if (current == 1) {
+                answer(exchange, 400, "{\"code\":\"TS0210001\",\"message\":\"Bad preview\"}");
+            } else {
+                byte[] bytes = "{\"kind\":\"run.accepted\"}\nnot-json\n".getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/x-ndjson");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
+            }
+        });
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(1), Duration.ofSeconds(2))) {
+            ControlResponse ok = client.postNdjson(
+                    baseOf(server), "secret", "/api/artifacts:preview", Map.of("pipelineId", "orders"),
+                    RequestBudget.CONNECTION);
+            assertThat(accept.get()).isEqualTo("application/x-ndjson, application/json");
+            assertThat(ok).isInstanceOfSatisfying(ControlResponse.Success.class, success -> {
+                assertThat(success.status()).isEqualTo(200);
+                assertThat(success.body()).isEqualTo(List.of(
+                        Map.of("kind", "run.accepted", "seq", 0L),
+                        Map.of("kind", "run.completed", "seq", 1L, "payload", Map.of("rowCount", 2L))));
+            });
+
+            mode.set(1);
+            ControlResponse rejected = client.postNdjson(
+                    baseOf(server), "secret", "/api/artifacts:preview", Map.of("pipelineId", "orders"),
+                    RequestBudget.CONNECTION);
+            assertThat(rejected).isEqualTo(new ControlResponse.Rejected(400, "TS0210001", "Bad preview", Map.of()));
+
+            mode.set(2);
+            ControlResponse malformed = client.postNdjson(
+                    baseOf(server), "secret", "/api/artifacts:preview", Map.of("pipelineId", "orders"),
+                    RequestBudget.CONNECTION);
+            assertThat(malformed).isInstanceOf(ControlResponse.Unreachable.class);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void postSendsBearerAndJsonAndReturnsTheDecodedTree() throws Exception {
         AtomicReference<String> authorization = new AtomicReference<>();
         AtomicReference<Object> body = new AtomicReference<>();
@@ -95,6 +148,45 @@ class HttpControlClientTest {
     }
 
     @Test
+    void deleteWithExtraHeadersForwardsConditionalDraftHeaderCleanly() throws Exception {
+        AtomicReference<String> ifMatch = new AtomicReference<>();
+        AtomicReference<String> ifDraftMatch = new AtomicReference<>();
+        HttpServer server = server(exchange -> {
+            ifMatch.set(exchange.getRequestHeaders().getFirst("If-Match"));
+            ifDraftMatch.set(exchange.getRequestHeaders().getFirst("If-Draft-Match"));
+            answer(exchange, 204, "");
+        });
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(1), Duration.ofSeconds(2))) {
+            String hash = "b".repeat(64);
+            ControlResponse response = client.delete(
+                    baseOf(server), "secret", "/api/pipelines/orders", hash,
+                    Map.of("If-Draft-Match", "\"none\""));
+            assertThat(response).isInstanceOfSatisfying(ControlResponse.Success.class, success -> {
+                assertThat(success.status()).isEqualTo(204);
+                assertThat(success.body()).isNull();
+            });
+            assertThat(ifMatch.get()).isEqualTo("\"" + hash + "\"");
+            assertThat(ifDraftMatch.get()).isEqualTo("\"none\"");
+
+            Map<String, String> withNullEntry = new java.util.LinkedHashMap<>();
+            withNullEntry.put("If-Draft-Match", "\"3\"");
+            withNullEntry.put("X-Ignored", null);
+            withNullEntry.put(null, "ignored");
+            ControlResponse withRevision = client.delete(
+                    baseOf(server), "secret", "/api/pipelines/orders", hash, withNullEntry);
+            assertThat(withRevision).isInstanceOf(ControlResponse.Success.class);
+            assertThat(ifDraftMatch.get()).isEqualTo("\"3\"");
+
+            ControlResponse nullHeaders = client.delete(
+                    baseOf(server), "secret", "/api/pipelines/orders", hash, null);
+            assertThat(nullHeaders).isInstanceOf(ControlResponse.Success.class);
+            assertThat(ifDraftMatch.get()).isNull();
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void deleteWithoutAPreconditionSendsNoIfMatchRatherThanAnEmptyOne() throws Exception {
         // An empty or literal-null If-Match is a malformed precondition, which the server refuses as a
         // different thing than none at all. Omitting the header is what "the caller supplied nothing" means.
@@ -144,16 +236,17 @@ class HttpControlClientTest {
         }
     }
 
-    @Test
-    void aRefusalKeepsWhatItCarriedBesidesItsCodeMessageAndParams() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"TS0280006", "lifecycle.start-needs-confirmation"})
+    void aRefusalKeepsWhatItCarriedBesidesItsCodeMessageAndParams(String code) throws Exception {
         HttpServer server = server(exchange -> answer(exchange, 409,
-                "{\"code\":\"lifecycle.start-needs-confirmation\",\"message\":\"Answer first.\","
+                "{\"code\":\"" + code + "\",\"message\":\"Answer first.\","
                         + "\"params\":{\"pipeline\":\"orders\"},\"startChecks\":{\"outcome\":\"NEEDS_CONFIRMATION\"}}"));
         try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(1), Duration.ofSeconds(2))) {
             ControlResponse response = client.post(baseOf(server), "token", "/api/pipelines/orders:start", null,
                     RequestBudget.HEAVY);
 
-            assertThat(response).isEqualTo(new ControlResponse.Rejected(409, "lifecycle.start-needs-confirmation",
+            assertThat(response).isEqualTo(new ControlResponse.Rejected(409, code,
                     "Answer first.", Map.of("pipeline", "orders"),
                     Map.of("startChecks", Map.of("outcome", "NEEDS_CONFIRMATION"))));
         } finally {
@@ -352,6 +445,36 @@ class HttpControlClientTest {
             assertThat(interrupted.get(5, TimeUnit.SECONDS)).isTrue();
         } finally {
             release.countDown();
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void putCarriesJsonBodyAndQuotedIfMatchHeader() throws Exception {
+        AtomicReference<String> method = new AtomicReference<>();
+        AtomicReference<String> ifMatch = new AtomicReference<>();
+        AtomicReference<String> contentType = new AtomicReference<>();
+        AtomicReference<String> body = new AtomicReference<>();
+        HttpServer server = server(exchange -> {
+            method.set(exchange.getRequestMethod());
+            ifMatch.set(exchange.getRequestHeaders().getFirst("If-Match"));
+            contentType.set(exchange.getRequestHeaders().getFirst("Content-Type"));
+            body.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            answer(exchange, 200, "{\"id\":\"orders\",\"contentHash\":\"next-hash\"}");
+        });
+        try (HttpControlClient client = new HttpControlClient(Duration.ofSeconds(1), Duration.ofSeconds(2))) {
+            ControlResponse response = client.put(
+                    baseOf(server), "token", "/api/sources/orders",
+                    Map.of("id", "orders", "connector", "mysql", "config", Map.of("host", "db")),
+                    RequestBudget.HEAVY, "prev-hash");
+
+            assertThat(response).isEqualTo(new ControlResponse.Success(
+                    200, Map.of("id", "orders", "contentHash", "next-hash")));
+            assertThat(method.get()).isEqualTo("PUT");
+            assertThat(ifMatch.get()).isEqualTo("\"prev-hash\"");
+            assertThat(contentType.get()).isEqualTo("application/json");
+            assertThat(body.get()).contains("\"connector\":\"mysql\"");
+        } finally {
             server.stop(0);
         }
     }

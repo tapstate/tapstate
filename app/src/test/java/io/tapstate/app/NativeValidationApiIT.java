@@ -1,12 +1,12 @@
 package io.tapstate.app;
 
 import com.mongodb.client.MongoClients;
-import io.tapstate.adapters.pdk.ConnectorArtifactRegistrar;
 import io.tapstate.control.core.Scope;
 import io.tapstate.control.core.TokenService;
 import io.tapstate.core.model.*;
 import io.tapstate.spi.store.*;
 import io.tapstate.testsupport.RequiresDocker;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.*;
@@ -37,11 +37,14 @@ class NativeValidationApiIT {
 
     private void verify(boolean countOnly) throws Exception {
         var storage=NativeAppStorage.createOnPremWithAdmin(MONGO,"validation_http","admin","validation-password");
+        var configuration = new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
         try(var schema=io.tapstate.adapters.mongostore.MongoConfigurationDomain.prepareValidationSchema(
-                new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(),null,Duration.ofSeconds(5)),storage.clusterId(),UUID.randomUUID());
+                configuration,storage.clusterId(),UUID.randomUUID());
                 var cache=io.tapstate.adapters.mongostore.MongoCacheDomain.connect(new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,storage.cacheUri(),storage.cacheDatabase(),null),Duration.ofSeconds(5),"validation-http-fixture")){
             schema.prepareCache(cache);while(!schema.advance(20).ready()){}
         }
+        assertThat(io.tapstate.adapters.mongostore.MongoConfigurationDomain.prepareValidationAlerts(configuration,
+                storage.clusterId(), "fixture-installation", StorageBinding.Mode.OP, UUID.randomUUID()).ready()).isTrue();
         var sourceDb="http_source_"+UUID.randomUUID().toString().replace("-","");var targetDb="http_target_"+UUID.randomUUID().toString().replace("-","");
         try(var observer=MongoClients.create(storage.configurationUri())){
             try(var app=new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated()).run(
@@ -54,8 +57,12 @@ class NativeValidationApiIT {
                 var artifact=Path.of(Objects.requireNonNull(countOnly
                         ? System.getProperty("tapstate.pdk.it.validation-count-jar", defaultArtifact)
                         : defaultArtifact));
-                var registered=child.getBean(ConnectorArtifactRegistrar.class).register(artifact,RegistrationSource.REGISTER);
-                var connector=registered.registration().connectorId();
+                String connector;
+                try (var bytes = Files.newInputStream(artifact)) {
+                    var registered = child.getBean(LocalConnectorRuntime.class).artifacts()
+                            .install(bytes, ConnectorArtifactMetadata.Origin.UPLOAD, null, null);
+                    connector = registered.registration().connectorId();
+                }
                 var stableRow=new Document("id",1L).append("payload","same");
                 observer.getDatabase(sourceDb).getCollection("orders").insertOne(stableRow);
                 observer.getDatabase(targetDb).getCollection("checked_orders").insertOne(new Document(stableRow));

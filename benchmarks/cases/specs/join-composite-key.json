@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "graph": [
+    {
+      "id": "join-facts",
+      "operator": "join"
+    }
+  ],
+  "inputs": {
+    "facts": {
+      "rows": {
+        "snapshot": "profile snapshot target",
+        "incremental": "initial mutable-key target"
+      },
+      "primary_key": "id",
+      "receives_changes": true,
+      "key_space": "consecutive integers",
+      "trial_rows": 10000,
+      "join_key": "dimension_id",
+      "required_fields": {
+        "payload": "string",
+        "tenant_id": "integer"
+      }
+    },
+    "dimensions": {
+      "primary_key": "id",
+      "trial_rows": 1000,
+      "receives_changes": false,
+      "required_fields": {
+        "score": "integer",
+        "tenant_id": "integer",
+        "customer_id": "integer"
+      }
+    }
+  },
+  "parameters": {
+    "engine": "builtin",
+    "match_percent": 100,
+    "dimension_distribution": "uniform",
+    "output_key": "fact id",
+    "dimension_keys": "unique tenant_id and customer_id pairs with customer IDs reused across tenants",
+    "initial_state": "Load tenant-scoped dimensions and matched facts before inserting the measured fact backlog.",
+    "join_variant": "compound",
+    "operations": [
+      "insert"
+    ]
+  },
+  "expected": {
+    "readback": [
+      "Compute the Join independently by both tenant_id and customer_id; compare every target key, tenant and projected value.",
+      "Reuse customer IDs in different tenants and verify that no fact receives another tenant's dimension value."
+    ]
+  },
+  "completion": {
+    "target_unit": "joined target row or write",
+    "evidence": "Actual acknowledgement for every expected target unit. A separate readback checks expected keys and values."
+  }
+}

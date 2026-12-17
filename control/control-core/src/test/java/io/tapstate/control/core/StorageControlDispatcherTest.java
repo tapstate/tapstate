@@ -33,6 +33,12 @@ class StorageControlDispatcherTest {
                 StorageSetupService.Layer.CACHE, StorageControlDispatcher.Health.AVAILABLE, StorageSetupService.Layer.MASTER, StorageControlDispatcher.Health.AVAILABLE), List.of("storage.recovery.plan"), false);
         final StorageRecoveryService recovery = new StorageRecoveryService(recoveries, new StorageRecoveryService.Inspector() {
             @Override public StorageRecoveryCommands.Manifest inspect(CacheAuthScope scope, StorageRecoveryCommands.Selection selection) {
+                if (selection.extent() == StorageRecoveryCommands.Extent.CLUSTER_HISTORY_RESET) {
+                    var inventory = new ClusterHistoryResetInventory(Map.of("private-cache-name", List.of("cache_identity")),
+                            Set.of("cluster_recovery_queue"), "b".repeat(64));
+                    return new StorageRecoveryCommands.Manifest(selection, Set.of("pipeline"), Map.of("pipeline", "a".repeat(64)),
+                            inventory.fingerprint(), 5, null, inventory);
+                }
                 if(selection.extent()==StorageRecoveryCommands.Extent.SHARED_SRS) {
                     var business=new CacheBusinessScope(scope.clusterId(),scope.bindingVersion(),scope.cacheIncarnation());var owner=new WorkloadOwner("node","boot");
                     var previous=new CapturePreparation(business,CapturePreparation.Mode.SHARED_SRS,selection.physicalChain(),"capture","mc-"+"a".repeat(64),UUID.randomUUID().toString(),selection.canonicalChain(),UUID.randomUUID().toString());
@@ -63,6 +69,82 @@ class StorageControlDispatcherTest {
         out.put("configuration", connection(value.configuration())); out.put("cache",connection(value.cache())); out.put("master",connection(value.master())); return out;
     }
     private static Map<String,Object> connection(StorageBinding.Connection value) { return Map.of("kind",value.kind().name(),"uri",value.uri(),"database",value.database()); }
+
+    @Test void preflightNegotiatesSlowResultsAndRequiresAcknowledgementBeforeSubmitting() {
+        for (var latencies : List.of(List.of(8_000_000L, 1_000_000L), List.of(1_000_000L, 55_000_000L))) {
+            var f = new Fixture();
+            var checks = new AtomicInteger();
+            f.setup.probe = profiling(new StorageConnectionProbe.CacheProfile(
+                    new StorageConnectionProbe.Ping(5, 5, 3, latencies.getFirst()),
+                    new StorageConnectionProbe.Write(latencies.getLast(), 1024), null), checks);
+            var dispatcher = f.dispatcher();
+            var request = new LinkedHashMap<>(cacheRequest());
+            assertThatThrownBy(() -> dispatcher.dispatch("storage.test", f.owner(), request))
+                    .isInstanceOfSatisfying(TapstateException.class, error ->
+                            assertThat(error.code()).isEqualTo(ControlError.STORAGE_CACHE_PROFILE_REFRESH_REQUIRED));
+            request.put("acceptCacheProfile", true);
+            var measured = dispatcher.dispatch("storage.test", f.owner(), request);
+            assertThat(JsonWriter.write(measured.get("cacheProfile"))).contains("\"status\":\"SLOW\"", "\"bsonBytes\":1024");
+            var commit = new LinkedHashMap<>(request);
+            commit.remove("layer");
+            commit.remove("acceptCacheProfile");
+            commit.put("testStamps", Map.of("CACHE", measured.get("testStamp")));
+            assertThatThrownBy(() -> dispatcher.dispatch("storage.setup.commit", f.owner(), commit))
+                    .isInstanceOfSatisfying(TapstateException.class, error ->
+                            assertThat(error.code()).isEqualTo(ControlError.STORAGE_CACHE_PROFILE_CONFIRM_REQUIRED));
+            commit.put("confirmSlowCache", true);
+            assertThat(dispatcher.dispatch("storage.setup.commit", f.owner(), commit)).containsEntry("bindingVersion", 1L);
+            assertThat(checks).hasValue(1);
+        }
+    }
+
+    @Test void healthyLegacyResponseKeepsItsFieldsAndIncompletePreflightHasNoProof() {
+        var f = new Fixture();
+        var measurement = new java.util.concurrent.atomic.AtomicReference<>(new StorageConnectionProbe.CacheProfile(
+                new StorageConnectionProbe.Ping(3, 5, 3, 4_000_000L),
+                new StorageConnectionProbe.Write(10_000_000L, 1024), null));
+        f.setup.probe = new StorageConnectionProbe() {
+            @Override public StorageBinding.Connection normalize(StorageBinding.Connection connection) { return connection; }
+            @Override public void test(StorageBinding.Connection connection) {}
+            @Override public CacheTestResult profileCache(StorageBinding.Connection connection) {
+                return new CacheTestResult(true, null, measurement.get());
+            }
+        };
+        var dispatcher = f.dispatcher();
+        assertThat(dispatcher.dispatch("storage.test", f.owner(), cacheRequest()))
+                .containsOnlyKeys("layer", "testStamp", "expiresAt", "checks");
+        var request = new LinkedHashMap<>(cacheRequest());
+        request.put("acceptCacheProfile", true);
+        for (var profile : List.of(
+                new StorageConnectionProbe.CacheProfile(new StorageConnectionProbe.Ping(2, 5, 3, null),
+                        new StorageConnectionProbe.Write(10_000_000L, 1024), null),
+                new StorageConnectionProbe.CacheProfile(null, null,
+                        new StorageConnectionProbe.UnconfirmedRollback("cache", "probe", 2, "session", 1L)))) {
+            measurement.set(profile);
+            var result = dispatcher.dispatch("storage.test", f.owner(), request);
+            assertThat(result).containsOnlyKeys("layer", "checks", "cacheProfile");
+            assertThat(JsonWriter.write(result)).contains(profile.rollback() == null ? "INSUFFICIENT_PING" : "ROLLBACK_UNCONFIRMED");
+        }
+    }
+
+    private static Map<String,Object> cacheRequest() {
+        return Map.of("operationId", SCOPE.operationId(), "generation", SCOPE.generation(),
+                "candidate", candidate(), "layer", "CACHE");
+    }
+
+    private static StorageConnectionProbe profiling(StorageConnectionProbe.CacheProfile profile, AtomicInteger permissionChecks) {
+        return new StorageConnectionProbe() {
+            @Override public StorageBinding.Connection normalize(StorageBinding.Connection connection) { return connection; }
+            @Override public void test(StorageBinding.Connection connection) {}
+            @Override public CacheTestResult testCache(StorageBinding.Connection connection) {
+                permissionChecks.incrementAndGet();
+                return CacheTestResult.emptyDatabase();
+            }
+            @Override public CacheTestResult profileCache(StorageBinding.Connection connection) {
+                return new CacheTestResult(true, null, profile);
+            }
+        };
+    }
     @Test void defaultSourceIdIsAbsentUntilTheOriginalBindingExists() {
         var f = new Fixture(); var old = f.snapshot;
         f.snapshot = new StorageControlDispatcher.Snapshot(old.mode(), old.clusterId(), old.operationId(), old.setupGeneration(),
@@ -134,6 +216,24 @@ class StorageControlDispatcherTest {
         assertThat(f.recoveries.plan.manifest().selection()).isEqualTo(new StorageRecoveryCommands.Selection(StorageRecoveryCommands.Extent.SHARED_SRS,Set.of(),"canonical","old-physical"));
         var query=dispatcher.dispatch("storage.recovery.status",f.admin(),Map.of("operationId",result.get("operationId")));
         assertThat(query).containsEntry("physicalChain","old-physical");assertThat(JsonWriter.write(query)).doesNotContain("captureFence","sourceIdentityHash");
+    }
+
+    @Test void historyResetNeedsExplicitIsolationAndDoesNotDisclosePhysicalCacheNames() {
+        var f = new Fixture();
+        var dispatcher = f.dispatcher();
+        var planned = dispatcher.dispatch("storage.recovery.plan", f.admin(),
+                Map.of("scope", "CLUSTER_HISTORY_RESET", "pipelineIds", List.of()));
+        assertThat(planned).containsEntry("missingResources", List.of("cluster_recovery_queue"))
+                .containsEntry("cacheDatabaseCount", 1).containsEntry("affectedPipelineIds", List.of("pipeline"));
+        assertThat(JsonWriter.write(planned)).doesNotContain("private-cache-name", "cache_identity");
+        var confirmation = new LinkedHashMap<>(Map.<String, Object>of("operationId", planned.get("operationId"),
+                "planHash", planned.get("planHash"), "controlRevision", planned.get("controlRevision"), "confirmed", true));
+        assertThatThrownBy(() -> dispatcher.dispatch("storage.recovery.confirm", f.admin(), confirmation))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_SCOPE_CONFLICT));
+        assertThat(f.recoveries.confirms).isZero();
+        confirmation.put("oldWritersIsolated", true);
+        assertThat(dispatcher.dispatch("storage.recovery.confirm", f.admin(), confirmation)).containsEntry("phase", "CONFIRMED");
+        assertThat(f.recoveries.confirms).isEqualTo(1);
     }
     @Test void malformedSharedCoordinatesAndInventedAffectedPipelinesNeverReachPlanning() {
         var f=new Fixture();var dispatcher=f.dispatcher();
@@ -241,6 +341,53 @@ class StorageControlDispatcherTest {
         assertThatThrownBy(() -> f.dispatcher().dispatch("storage.status",caller,Map.of())).isInstanceOfSatisfying(TapstateException.class,error -> {
             assertThat(error.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE); assertThat(error.args()).isEmpty(); assertThat(error.getCause()).isNull();
         });
+    }
+    @Test void migratedStoreDefinitionsPreserveTheStorageSafetyBoundary() {
+        var allowed = Set.of(io.tapstate.core.common.StoreErrorDefinitions.STORAGE_CONNECTION_UNSUPPORTED,
+                io.tapstate.core.common.StoreErrorDefinitions.INVALID_URI,
+                io.tapstate.core.common.StoreErrorDefinitions.TLS_TRUST_INVALID,
+                io.tapstate.core.common.StoreErrorDefinitions.INITIALIZATION_REFUSED);
+        for (var definition : io.tapstate.core.common.StoreErrorDefinitions.registered()) {
+            var code = new io.tapstate.core.common.TapstateErrorCode() {
+                public String code() { return definition.code(); }
+                public io.tapstate.core.common.Severity severity() { return definition.severity(); }
+                public Set<String> placeholders() { return definition.parameters(); }
+            };
+            var f = new Fixture();
+            var caller = StorageControlAccess.ordinary(StorageBinding.Mode.OP,SCOPE,
+                    new CacheAuthScope(SCOPE.clusterId(),1,StorageBinding.Mode.OP,"incarnation",1),
+                    TapstatePrincipal.humanJwt(new VerifiedToken("admin",Scope.ADMIN)),null,
+                    () -> { throw new TapstateException(code, allowed.contains(definition) ? Map.of()
+                            : Map.of("driverSecret", "mongodb://user:sentinel-password@host/config"),
+                            new IllegalArgumentException("sentinel-cause")); });
+            assertThatThrownBy(() -> f.dispatcher().dispatch("storage.status",caller,Map.of()))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isSameAs(allowed.contains(definition) ? code : ControlError.STORAGE_UNAVAILABLE);
+                        assertThat(error.args()).isEmpty();
+                        assertThat(error.getCause()).isNull();
+                    });
+        }
+    }
+    @Test void unregisteredAndOtherModuleCodesDoNotAcquireStoreClassification() {
+        for (String identity : List.of("TS0479999", "TS0489999", "TS0440008")) {
+            var code = new io.tapstate.core.common.TapstateErrorCode() {
+                public String code() { return identity; }
+                public io.tapstate.core.common.Severity severity() { return io.tapstate.core.common.Severity.ERROR; }
+                public Set<String> placeholders() { return Set.of("reason"); }
+            };
+            var f = new Fixture();
+            var caller = StorageControlAccess.ordinary(StorageBinding.Mode.OP,SCOPE,
+                    new CacheAuthScope(SCOPE.clusterId(),1,StorageBinding.Mode.OP,"incarnation",1),
+                    TapstatePrincipal.humanJwt(new VerifiedToken("admin",Scope.ADMIN)),null,
+                    () -> { throw new TapstateException(code, Map.of("reason", "safe-owner-message"),
+                            new IllegalArgumentException("sentinel-cause")); });
+            assertThatThrownBy(() -> f.dispatcher().dispatch("storage.status",caller,Map.of()))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isSameAs(code);
+                        assertThat(error.args()).containsExactly(Map.entry("reason", "safe-owner-message"));
+                        assertThat(error.getCause()).isNull();
+                    });
+        }
     }
     @Test void statusCannotCrossItsVerifiedClusterOrAuthenticationGeneration() {
         var f = new Fixture(); var dispatcher = f.dispatcher(); var active = new AtomicInteger();

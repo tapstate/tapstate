@@ -8,6 +8,7 @@ import io.tapstate.spi.store.StorePort;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import io.tapstate.core.model.Resource;
 
@@ -28,6 +29,18 @@ final class StoreBackedPipelineOutputNames implements PipelineOutputNames {
     @Override
     public Result resolve(PipelineResource pipeline) {
         return source.outputNameResult(pipeline);
+    }
+
+    @Override public Function<PipelineResource, Result> forArtifactPage(Function<String, Optional<Resource>> lookup) {
+        var page = source.catalogOutputNames(null, lookup);
+        return pipeline -> page.apply(pipeline).names();
+    }
+
+    @Override public Function<PipelineResource, Result> forArtifactPage(
+            Function<String, Optional<Resource>> lookup,
+            Set<String> referencedSourceIds) {
+        var page = source.catalogOutputNames(null, lookup, referencedSourceIds);
+        return pipeline -> page.apply(pipeline).names();
     }
 
     @Override

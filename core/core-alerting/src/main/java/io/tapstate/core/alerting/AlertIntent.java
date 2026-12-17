@@ -12,6 +12,8 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
 
 /** Typed durable facts only. Planning, permission, result and cleanup candidates still require one protected host transaction. */
 public final class AlertIntent {
@@ -19,6 +21,7 @@ public final class AlertIntent {
     public static final int MAX_BYTES = 512 * 1024;
     public static final int MAX_ATTEMPT_BYTES = 4 * 1024;
     public static final int MAX_DIAGNOSTIC_BYTES = 2 * 1024;
+    private static final String ACCEPTED_RECEIPT_FIELD = "acceptedReceipt";
     private AlertIntent() { }
 
     public sealed interface Identity permits Business, Test {
@@ -157,8 +160,53 @@ public final class AlertIntent {
         }
         public FrozenGroupPolicy.Member episodeMember() { return new FrozenGroupPolicy.Member(evaluation.key(), episode); }
     }
+    /** Closed public business fields for the three validation and engine notification types. */
+    public record BusinessFields(String typeId, Map<String,String> values) {
+        public BusinessFields {
+            values = Map.copyOf(values);
+            var keys=values.keySet();
+            boolean valid=switch(typeId) {
+                case BuiltinAlarmTypes.VALIDATION_FAILED -> keys.equals(Set.of("pipelineId","taskId","errorCode"))
+                        || keys.equals(Set.of("pipelineId","taskId","errorCode","runId"));
+                case BuiltinAlarmTypes.VALIDATION_SUCCEEDED -> keys.equals(Set.of("pipelineId","taskId","runId"));
+                case BuiltinAlarmTypes.ENGINE_UNAVAILABLE -> keys.equals(Set.of("nodeId","reason"))
+                        && Set.of("out-of-memory","node-session-lost","unexpected-stop").contains(values.get("reason"));
+                default -> false;
+            };
+            AlertValidation.require(valid,"businessFields","unsupported-type-or-field");
+            values.forEach((field,value)->AlertValidation.text(value,field,field.equals("errorCode")?128:512));
+        }
+    }
+
+    /** Original independent FULL completion carried by an EVENT intent with no alarm episode. */
+    public record ValidationSuccess(String originalKey,Instant completedAt,BusinessFields fields,UUID taskGeneration) {
+        public ValidationSuccess {
+            Objects.requireNonNull(completedAt);Objects.requireNonNull(fields);Objects.requireNonNull(taskGeneration);
+            AlertValidation.require(originalKey.matches("[0-9a-f]{64}") && BuiltinAlarmTypes.VALIDATION_SUCCEEDED.equals(fields.typeId()),
+                    "validationSuccess","invalid-original");
+        }
+        public AlarmKey.Resource resource() {
+            return new AlarmKey.Resource(ValidationFaultEvidence.RESOURCE_KIND,
+                    ValidationFaultEvidence.digest(List.of(fields.values().get("pipelineId"),fields.values().get("taskId"))),
+                    taskGeneration.toString());
+        }
+        public boolean silencedBy(AlarmKey.Scope scope, AlertConfiguration.Silence silence, Instant now) {
+            return silence.matches(new AlarmKey(scope, resource(), fields.typeId(), originalKey), now);
+        }
+        public boolean matches(AlertConfiguration.Subscription route) {
+            var match=route.match();
+            return route.header().active()&&route.enabled()&&match.typeIds().contains(BuiltinAlarmTypes.VALIDATION_SUCCEEDED)
+                    &&match.severities().isEmpty()&&match.resources().matches(resource());
+        }
+    }
+
     public record Frozen(Identity identity, AlertChannelPolicy.Capability channel, Route route, Target target,
-            Content content, List<Member> members, ChannelRetryPolicy retry, Policy retention, Instant createdAt, Instant deadline, AlertTestAuthority testAuthority) {
+            Content content, List<Member> members, ChannelRetryPolicy retry, Policy retention, Instant createdAt, Instant deadline, AlertTestAuthority testAuthority, ValidationSuccess validationSuccess) {
+        public Frozen(Identity identity, AlertChannelPolicy.Capability channel, Route route, Target target, Content content,
+                List<Member> members, ChannelRetryPolicy retry, Policy retention, Instant createdAt, Instant deadline,
+                AlertTestAuthority testAuthority) {
+            this(identity,channel,route,target,content,members,retry,retention,createdAt,deadline,testAuthority,null);
+        }
         public Frozen(Identity identity, AlertChannelPolicy.Capability channel, Route route, Target target, Content content, List<Member> members, ChannelRetryPolicy retry, Policy retention, Instant createdAt, Instant deadline) {
             this(identity,channel,route,target,content,members,retry,retention,createdAt,deadline,null);
         }
@@ -178,13 +226,20 @@ public final class AlertIntent {
             if (identity instanceof Business business) {
                 AlertValidation.require(route != null && route.id().equals(business.key().notification().routeId())
                         && route.incarnation().equals(business.key().notification().routeIncarnation()), "route", "foreign-frozen-route");
-                AlertValidation.require(!members.isEmpty() && members.size() <= FrozenGroupPolicy.MAX_MEMBERS
+                if (validationSuccess!=null) {
+                    var event=business.key().notification();
+                    AlertValidation.require(members.isEmpty()&&event.kind()==DeliveryKey.Kind.EVENT&&event.round()==1
+                            && event.subjectId().equals(validationSuccess.originalKey())&&event.subjectIncarnation().equals("validation-success-v1")
+                            && (retention.deployment()!=Deployment.CLOUD_MANAGED||channel.equals(AlertChannelPolicy.CLOUD_EVENTS)),
+                            "validationSuccess","foreign-event-or-target");
+                } else AlertValidation.require(!members.isEmpty() && members.size() <= FrozenGroupPolicy.MAX_MEMBERS
                         && members.stream().map(value -> value.evaluation().key()).distinct().count() == members.size()
                         && members.stream().allMatch(value -> value.evaluation().key().scope().equals(identity.scope())
                                 && (business.key().notification().kind() == DeliveryKey.Kind.EVENT ? value.episode() == 0 : value.episode() > 0)),
                         "members", "invalid-frozen-members");
             } else {
                 var test = ((Test) identity).command();
+                AlertValidation.require(validationSuccess==null,"validationSuccess","not-a-business-delivery");
                 AlertValidation.require(retention.deployment() == Deployment.ON_PREM && target instanceof CandidateTarget && members.isEmpty()
                         && createdAt.equals(test.acceptedAt()) && deadline.equals(test.deadline())
                         && Objects.equals(content.payloadSha256(), test.parameters().payloadSha256())
@@ -194,9 +249,7 @@ public final class AlertIntent {
                 AlertValidation.require(configured.identity().scope().equals(identity.scope()), "route", "foreign-scope");
             }
             if (retention.deployment() == Deployment.CLOUD_MANAGED) {
-                AlertValidation.require(identity instanceof Business && route instanceof SystemRoute && target instanceof SdkTarget
-                        && identity.channelType().equals("cloud-sdk") && retry.maximumTotalAttempts() == 1,
-                        "cloudIntent", "not-a-single-sdk-event");
+                validateCloudIntent(identity, route, target, retry);
             } else {
                 AlertValidation.require(!(route instanceof SystemRoute)
                         && (identity instanceof Business ? target instanceof ReceiverTarget && route instanceof ConfiguredRoute
@@ -222,6 +275,26 @@ public final class AlertIntent {
             }
         }
     }
+    private static String expectedReceiptSource(Identity identity) {
+        return AlertChannelPolicy.CLOUD_EVENTS.typeId().equals(identity.channelType())
+                ? "sdk-event-center" : "channel-protocol";
+    }
+
+    private static boolean matchesReceiptSource(Receipt receipt, String expectedSource) {
+        return receipt == null || receipt.source().equals(expectedSource);
+    }
+
+    private static void validateCloudIntent(Identity identity, Route route, Target target, ChannelRetryPolicy retry) {
+        AlertValidation.require(identity instanceof Business && route instanceof SystemRoute && target instanceof SdkTarget
+                && managedChannel(identity.channelType()) && retry.maximumTotalAttempts() == 1,
+                "cloudIntent", "not-a-single-sdk-delivery");
+    }
+
+    private static boolean managedChannel(String channelType) {
+        return AlertChannelPolicy.CLOUD_EVENTS.typeId().equals(channelType)
+                || AlertChannelPolicy.CLOUD_EMAIL.typeId().equals(channelType);
+    }
+
     public enum StopReason { ACCEPTED, RENDER_FAILED, REVOKED, DISABLED, EXPIRED, EXHAUSTED, AGE_LIMIT, NON_RETRYABLE, CANCELLED }
     public enum Action { STOP, RETRY, PAUSE }
     public enum Phase { LOCAL, CONNECT, TLS, AUTHENTICATION, ENVELOPE, BODY, FINAL_RESPONSE, DEADLINE, CAPACITY }
@@ -350,6 +423,7 @@ public final class AlertIntent {
                             "permitsStoppedAt", "must-retain-final-budget-consumption-time");
                 }
             }
+            String receiptSource = expectedReceiptSource(frozen.identity());
             int pending = 0;
             for (int index = 0; index < state.attempts().size(); index++) {
                 Attempt attempt = state.attempts().get(index); var permit = attempt.permit();
@@ -368,16 +442,15 @@ public final class AlertIntent {
                     AlertValidation.require(attempt.acceptedRecordedAt().isBefore(retained.resultUntil()), "acceptedAt", "outside-original-result-window");
                 }
                 if (attempt.receipt() != null) {
-                    AlertValidation.require(attempt.receipt().source().equals(frozen.retention().deployment() == Deployment.CLOUD_MANAGED
-                            ? "sdk-event-center" : "channel-protocol"), "receiptSource", "foreign-evidence-source");
+                    AlertValidation.require(attempt.receipt().source().equals(receiptSource),
+                            "receiptSource", "foreign-evidence-source");
                 }
                 if (attempt.endedAt() == null) { pending++; }
                 AlertValidation.require(retained.stoppedAt() == null || attempt.endedAt() != null
                         && !retained.stoppedAt().isBefore(attempt.endedAt()), "stoppedAt", "before-original-attempt-settlement");
                 AlertValidation.require(!permit.deadline().isAfter(retained.resultUntil()), "resultWindow", "lost-permit-protection");
                 if (attempt.outcome() == Outcome.ACCEPTED && frozen.retention().deployment() == Deployment.CLOUD_MANAGED) {
-                    AlertValidation.require(attempt.receipt() != null && attempt.receipt().source().equals("sdk-event-center"),
-                            "sdkReceipt", "missing-event-acceptance-evidence");
+                    AlertValidation.require(attempt.receipt() != null, "sdkReceipt", "missing-sdk-acceptance-evidence");
                 }
             }
             AlertValidation.require(state.attempts().stream().map(value -> value.permit().attemptId()).distinct().count() == state.attempts().size(),
@@ -400,19 +473,18 @@ public final class AlertIntent {
             AlertValidation.require((state.summary() == Outcome.ACCEPTED) == (retained.acceptedAt() != null),
                     "acceptedAt", "does-not-match-accepted-evidence");
             AlertValidation.require(state.acceptedReceipt() == null || state.summary() == Outcome.ACCEPTED && state.acceptedReceipt().requestId() == null,
-                    "acceptedReceipt", "invalid-retained-receipt");
-            AlertValidation.require(state.acceptedReceipt() == null || state.acceptedReceipt().source().equals(
-                    frozen.retention().deployment() == Deployment.CLOUD_MANAGED ? "sdk-event-center" : "channel-protocol"),
-                    "acceptedReceipt", "foreign-retained-receipt-source");
+                    ACCEPTED_RECEIPT_FIELD, "invalid-retained-receipt");
+            AlertValidation.require(matchesReceiptSource(state.acceptedReceipt(), receiptSource),
+                    ACCEPTED_RECEIPT_FIELD, "foreign-retained-receipt-source");
             if (frozen.retention().deployment() == Deployment.CLOUD_MANAGED && state.summary() == Outcome.ACCEPTED) {
-                AlertValidation.require(state.acceptedReceipt() != null && state.acceptedReceipt().source().equals("sdk-event-center"),
-                        "acceptedReceipt", "missing-retained-sdk-event");
+                AlertValidation.require(state.acceptedReceipt() != null,
+                        ACCEPTED_RECEIPT_FIELD, "missing-retained-sdk-evidence");
             }
             if (state.acceptedReceipt() != null && state.detailsPrunedAt() == null) {
                 AlertValidation.require(state.attempts().stream().anyMatch(attempt -> attempt.receipt() != null
                         && Objects.equals(attempt.acceptedRecordedAt(), retained.acceptedAt())
                         && attempt.receipt().source().equals(state.acceptedReceipt().source())
-                        && attempt.receipt().remoteId().equals(state.acceptedReceipt().remoteId())), "acceptedReceipt", "not-from-first-durable-accepted");
+                        && attempt.receipt().remoteId().equals(state.acceptedReceipt().remoteId())), ACCEPTED_RECEIPT_FIELD, "not-from-first-durable-accepted");
             }
             AlertValidation.require(state.summary() != Outcome.ACCEPTED || state.permitsStopped(),
                     "permitsStopped", "accepted-cannot-grant-again");

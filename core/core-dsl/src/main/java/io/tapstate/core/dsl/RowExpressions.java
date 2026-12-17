@@ -10,6 +10,7 @@ import dev.cel.common.CelValidationException;
 import dev.cel.common.CelValidationResult;
 import dev.cel.common.ast.CelExpr;
 import dev.cel.common.navigation.CelNavigableAst;
+import dev.cel.common.navigation.CelNavigableExpr;
 import dev.cel.common.types.CelType;
 import dev.cel.common.types.CelTypeProvider;
 import dev.cel.common.types.ListType;
@@ -25,8 +26,10 @@ import dev.cel.parser.CelStandardMacro;
 import dev.cel.parser.Operator;
 import io.tapstate.core.common.TapstateType;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -44,7 +47,8 @@ import java.util.Set;
  * <p>Expressions bind the event envelope as their root: {@code op} / {@code ts} / {@code src} are
  * scalars, {@code before} / {@code after} / {@code schema} are maps. The function environment is the
  * CEL standard library (with the standard macros {@code has} / {@code exists} / {@code all} /
- * {@code map} / {@code filter}) plus the one builtin the grammar commits ({@code now()}). Two shapes:
+ * {@code map} / {@code filter}) plus the clock functions ({@code now()}, {@code today(zone)}, and the
+ * calendar arithmetic {@link RowClock} describes). Two shapes:
  * a predicate must compile to {@code bool}; a computed value may compile to any type.
  *
  * <p>The row's columns are typed in one of two ways, and the difference is the whole point of the
@@ -60,9 +64,13 @@ import java.util.Set;
  *
  * <p>A tapstate type becomes a CEL type only where CEL represents it exactly. Everything else — an
  * exact fixed-point number, the temporal shapes, a value that is only known to be JSON — becomes a
- * named opaque type instead, which carries the value through unchanged but matches no operator
- * overload, so computing on it is refused and the diagnostic names the type. Guessing an
- * approximation here is exactly the silent conversion the typed check exists to prevent.
+ * named opaque type instead, which carries the value through unchanged without guessing an
+ * approximation. For exact fixed-point numbers ({@link TapstateType#DECIMAL}), safe exact
+ * comparisons (ordering and equality across decimals, integers, unsigned integers, and floating-point
+ * values) are declared, while arithmetic and computed decimal results without declared bounds remain
+ * refused. Other opaque types (temporal shapes, JSON, and unknown) match no operator overloads, so
+ * computing on them is refused and the diagnostic names the type. The one exception among those is
+ * ordering two values of the same temporal type, which is exact without a zone.
  *
  * <p>A column the source model does not carry stays {@code dyn} and compiles. For a source whose
  * model comes from sampling, a column missing from the model is a normal state rather than an error,
@@ -73,9 +81,46 @@ public final class RowExpressions {
     private RowExpressions() {
     }
 
-    /** {@code now()} — current event time; the one builtin beyond the CEL standard library. */
+    /** {@code now()}: the moment the row is processed, as a timestamp. */
     private static final CelFunctionDecl NOW = CelFunctionDecl.newFunctionDeclaration(
-            "now", CelOverloadDecl.newGlobalOverload("now_timestamp", SimpleType.TIMESTAMP));
+            "now", CelOverloadDecl.newGlobalOverload(RowClock.NOW_OVERLOAD, SimpleType.TIMESTAMP));
+
+    /**
+     * The calendar functions beside {@code now()}: {@code today(zone)}, date arithmetic and the day a date and
+     * time falls on. Each returns a tapstate date, so its result orders against a DATE column like another
+     * DATE does. {@link RowClock} says what each computes.
+     */
+    private static List<CelFunctionDecl> calendarFunctions() {
+        CelType date = opaqueTypeOf(TapstateType.DATE);
+        CelType datetime = opaqueTypeOf(TapstateType.DATETIME);
+        return List.of(
+                CelFunctionDecl.newFunctionDeclaration(RowClock.TODAY,
+                        CelOverloadDecl.newGlobalOverload(RowClock.TODAY_OVERLOAD, date, SimpleType.STRING)),
+                CelFunctionDecl.newFunctionDeclaration(RowClock.ADD_DAYS,
+                        CelOverloadDecl.newMemberOverload(RowClock.ADD_DAYS_OVERLOAD, date, date, SimpleType.INT)),
+                CelFunctionDecl.newFunctionDeclaration(RowClock.ADD_MONTHS,
+                        CelOverloadDecl.newMemberOverload(RowClock.ADD_MONTHS_OVERLOAD, date, date,
+                                SimpleType.INT)),
+                CelFunctionDecl.newFunctionDeclaration(RowClock.ADD_YEARS,
+                        CelOverloadDecl.newMemberOverload(RowClock.ADD_YEARS_OVERLOAD, date, date,
+                                SimpleType.INT)),
+                CelFunctionDecl.newFunctionDeclaration(RowClock.TO_DATE,
+                        CelOverloadDecl.newMemberOverload(RowClock.TO_DATE_OVERLOAD, date, datetime,
+                                SimpleType.STRING)));
+    }
+
+    /**
+     * The temporal types two values of which may be ordered against each other. Comparing two values
+     * of one of these types needs no zone - both sides are read on the same clock - so it is exact,
+     * unlike converting either to an instant. Mixing two of them, or one with a string or a number,
+     * still matches no overload and stays refused.
+     */
+    private static final List<TapstateType> ORDERED_OPAQUE = List.of(
+            TapstateType.DATE, TapstateType.TIME, TapstateType.DATETIME);
+
+    /** The ordering operators declared for {@link #ORDERED_OPAQUE}, by CEL function name. */
+    private static final List<Operator> ORDERING = List.of(
+            Operator.LESS, Operator.LESS_EQUALS, Operator.GREATER, Operator.GREATER_EQUALS);
 
     /** The name the typed row carries in the compiler's type namespace. */
     private static final String ROW_TYPE = "tapstate.Row";
@@ -101,7 +146,45 @@ public final class RowExpressions {
                 .addVar("ts", SimpleType.INT)
                 .addVar("src", SimpleType.STRING)
                 .addVar("schema", MapType.create(SimpleType.STRING, SimpleType.DYN))
-                .addFunctionDeclarations(NOW);
+                .addFunctionDeclarations(NOW)
+                .addFunctionDeclarations(calendarFunctions())
+                .addFunctionDeclarations(sameTypeComparisons())
+                .addFunctionDeclarations(DecimalComparisonFunctions.orderingDeclarations());
+    }
+
+    /**
+     * One declared same-type comparison: the CEL operator function, the overload id it is bound under
+     * at runtime, and the column type both operands carry.
+     */
+    public record SameTypeComparison(String function, String overloadId, TapstateType type) {
+    }
+
+    /** Every same-type comparison the typed environment declares, for the runtime to bind. */
+    public static List<SameTypeComparison> sameTypeComparisonOverloads() {
+        List<SameTypeComparison> all = new ArrayList<>();
+        for (Operator operator : ORDERING) {
+            for (TapstateType type : ORDERED_OPAQUE) {
+                all.add(new SameTypeComparison(operator.getFunction(),
+                        "tapstate_" + operator.name().toLowerCase(Locale.ROOT) + "_"
+                                + type.name().toLowerCase(Locale.ROOT),
+                        type));
+            }
+        }
+        return List.copyOf(all);
+    }
+
+    private static List<CelFunctionDecl> sameTypeComparisons() {
+        Map<String, List<CelOverloadDecl>> byFunction = new LinkedHashMap<>();
+        for (SameTypeComparison comparison : sameTypeComparisonOverloads()) {
+            CelType operand = opaqueTypeOf(comparison.type());
+            byFunction.computeIfAbsent(comparison.function(), f -> new ArrayList<>())
+                    .add(CelOverloadDecl.newGlobalOverload(
+                            comparison.overloadId(), SimpleType.BOOL, operand, operand));
+        }
+        List<CelFunctionDecl> declarations = new ArrayList<>();
+        byFunction.forEach((function, overloads) ->
+                declarations.add(CelFunctionDecl.newFunctionDeclaration(function, overloads)));
+        return declarations;
     }
 
     /** A compiler over the envelope root with an untyped row, and no result-type constraint. */
@@ -131,31 +214,356 @@ public final class RowExpressions {
 
     /**
      * The row columns {@code expr} reads through {@code after} / {@code before}, in the order it
-     * reads them. Empty means the expression reads no row data at all — it works off the envelope
-     * scalars, the schema metadata or builtins alone — and therefore needs no source model to be
-     * judged. A presence test counts: {@code has(after.region)} reads the column as much as a value
-     * access does.
+     * reads them. An expression using envelope scalars or the whole row can have no named columns
+     * to type-check. A presence test such as {@code has(after.region)} counts as a named read.
      *
      * <p>{@code expr} is expected to have already passed the untyped check, so a compile failure
      * here is a programmer error (an unchecked expression reaching this point), not a diagnosable
      * user condition — it bare-throws. That check is also what makes this set complete: it refuses an
-     * indexed read of the row, leaving a named access the only way an expression reaches a column.
+     * indexed read of the row. Whole-image uses have no named column to add.
      */
     public static Set<String> rowColumns(String expr) {
+        return rowInputs(expr).columns();
+    }
+
+    /** Named row fields and the evidence needed to evaluate a previous output. */
+    public record RowInputs(Set<String> columns, boolean requiresOriginalEvent, boolean supportsImageReplay,
+            boolean supportsFilterReplay) {
+        public RowInputs(Set<String> columns, boolean requiresOriginalEvent, boolean supportsImageReplay) {
+            this(columns, requiresOriginalEvent, supportsImageReplay, !requiresOriginalEvent && supportsImageReplay);
+        }
+
+        public boolean requiresOriginalContext() {
+            return requiresOriginalEvent || !supportsImageReplay;
+        }
+    }
+
+    public static RowInputs rowInputs(String expr) {
         Set<String> columns = new LinkedHashSet<>();
-        CelNavigableAst.fromAst(ast(VALUE, expr)).getRoot().allNodes()
-                .filter(node -> node.getKind() == CelExpr.ExprKind.Kind.SELECT)
-                .forEach(node -> {
-                    CelExpr.CelSelect select = node.expr().select();
-                    CelExpr operand = select.operand();
-                    if (operand.getKind() == CelExpr.ExprKind.Kind.IDENT) {
-                        String root = operand.ident().name();
-                        if (root.equals(AFTER) || root.equals(BEFORE)) {
-                            columns.add(select.field());
-                        }
+        boolean requiresOriginalEvent = false;
+        boolean supportsImageReplay = true;
+        CelAbstractSyntaxTree compiled = ast(VALUE, expr);
+        for (var node : CelNavigableAst.fromAst(compiled).getRoot().allNodes().toList()) {
+            if (node.getKind() == CelExpr.ExprKind.Kind.IDENT) {
+                String name = node.expr().ident().name();
+                boolean eventInput = switch (name) {
+                    case BEFORE, "op", "ts", "schema" -> true;
+                    default -> false;
+                };
+                boolean rowInput = name.equals(BEFORE) || name.equals(AFTER);
+                if ((eventInput || rowInput) && !isComprehensionVariable(node, name)) {
+                    requiresOriginalEvent |= eventInput;
+                    if (rowInput && node.parent().filter(parent -> parent.getKind() == CelExpr.ExprKind.Kind.SELECT)
+                            .isEmpty()) {
+                        supportsImageReplay = false;
                     }
-                });
-        return columns;
+                }
+            } else if (node.getKind() == CelExpr.ExprKind.Kind.SELECT) {
+                CelExpr.CelSelect select = node.expr().select();
+                CelExpr operand = select.operand();
+                if (operand.getKind() == CelExpr.ExprKind.Kind.IDENT) {
+                    String root = operand.ident().name();
+                    if ((root.equals(AFTER) || root.equals(BEFORE)) && !isComprehensionVariable(node, root)) {
+                        columns.add(select.field());
+                    }
+                }
+            } else if (node.getKind() == CelExpr.ExprKind.Kind.CALL) {
+                String function = node.expr().call().function();
+                if (function.equals("now") || function.equals(RowClock.TODAY)) supportsImageReplay = false;
+            }
+        }
+        boolean supportsFilterReplay = supportsImageReplay
+                && (!requiresOriginalEvent || supportsDeleteDispatchedFilterReplay(compiled.getExpr()));
+        return new RowInputs(columns, requiresOriginalEvent, supportsImageReplay, supportsFilterReplay);
+    }
+
+    /** A string column compared directly to a literal can enter or leave the predicate. */
+    public static String directStringComparisonColumn(String expr) {
+        var root = ast(VALUE, expr).getExpr();
+        if (root.getKind() != CelExpr.ExprKind.Kind.CALL) return null;
+        var call = root.call();
+        if (call.target().isPresent() || call.args().size() != 2
+                || !(Operator.EQUALS.getFunction().equals(call.function())
+                        || Operator.NOT_EQUALS.getFunction().equals(call.function()))) return null;
+        var first = call.args().getFirst();
+        var second = call.args().getLast();
+        if (stringLiteral(first)) return directAfterColumn(second);
+        if (stringLiteral(second)) return directAfterColumn(first);
+        return null;
+    }
+
+    private static boolean stringLiteral(CelExpr expr) {
+        return expr.getKind() == CelExpr.ExprKind.Kind.CONSTANT
+                && expr.constant().getKind() == dev.cel.common.ast.CelConstant.Kind.STRING_VALUE;
+    }
+
+    private static String directAfterColumn(CelExpr expr) {
+        var field = movedColumn(expr);
+        return field != null && expr.select().operand().ident().name().equals(AFTER) ? field : null;
+    }
+
+    private static boolean supportsDeleteDispatchedFilterReplay(CelExpr root) {
+        if (root.getKind() != CelExpr.ExprKind.Kind.CALL) return false;
+        CelExpr.CelCall call = root.call();
+        if (call.target().isPresent() || !Operator.CONDITIONAL.getFunction().equals(call.function())
+                || call.args().size() != 3) {
+            return false;
+        }
+        CelExpr condition = call.args().get(0);
+        CelExpr deleteBranch;
+        CelExpr liveBranch;
+        if (isDeleteOpCheck(condition, Operator.EQUALS.getFunction())) {
+            deleteBranch = call.args().get(1);
+            liveBranch = call.args().get(2);
+        } else if (isDeleteOpCheck(condition, Operator.NOT_EQUALS.getFunction())) {
+            liveBranch = call.args().get(1);
+            deleteBranch = call.args().get(2);
+        } else {
+            return false;
+        }
+        return isPureImageExpr(liveBranch, AFTER, Set.of())
+                && isPureImageExpr(deleteBranch, BEFORE, Set.of())
+                && isSafeDeleteBranch(deleteBranch, liveBranch);
+    }
+
+    private static boolean isDeleteOpCheck(CelExpr expr, String operator) {
+        if (expr.getKind() != CelExpr.ExprKind.Kind.CALL) return false;
+        CelExpr.CelCall call = expr.call();
+        if (call.target().isPresent() || !operator.equals(call.function()) || call.args().size() != 2) return false;
+        return (isOpIdent(call.args().get(0)) && isStringLiteral(call.args().get(1), "d"))
+                || (isOpIdent(call.args().get(1)) && isStringLiteral(call.args().get(0), "d"));
+    }
+
+    private static boolean isOpIdent(CelExpr expr) {
+        return expr.getKind() == CelExpr.ExprKind.Kind.IDENT && "op".equals(expr.ident().name());
+    }
+
+    private static boolean isStringLiteral(CelExpr expr, String expected) {
+        return expr.getKind() == CelExpr.ExprKind.Kind.CONSTANT
+                && expr.constant().getKind() == dev.cel.common.ast.CelConstant.Kind.STRING_VALUE
+                && expected.equals(expr.constant().stringValue());
+    }
+
+    private static boolean isPureImageExpr(CelExpr expr, String allowedRow, Set<String> boundVars) {
+        return switch (expr.getKind()) {
+            case CONSTANT -> true;
+            case IDENT -> {
+                String name = expr.ident().name();
+                if (boundVars.contains(name)) yield true;
+                yield !name.equals(BEFORE) && !name.equals(AFTER)
+                        && !name.equals("op") && !name.equals("ts") && !name.equals("schema");
+            }
+            case SELECT -> {
+                CelExpr operand = expr.select().operand();
+                if (operand.getKind() == CelExpr.ExprKind.Kind.IDENT
+                        && allowedRow.equals(operand.ident().name()) && !boundVars.contains(allowedRow)) {
+                    yield true;
+                }
+                yield isPureImageExpr(operand, allowedRow, boundVars);
+            }
+            case CALL -> {
+                CelExpr.CelCall call = expr.call();
+                CelExpr target = call.target().orElse(null);
+                if (target == null
+                        && (call.function().equals("now") || call.function().equals(RowClock.TODAY))) {
+                    yield false;
+                }
+                if (target != null && !isPureImageExpr(target, allowedRow, boundVars)) {
+                    yield false;
+                }
+                for (CelExpr arg : call.args()) {
+                    if (!isPureImageExpr(arg, allowedRow, boundVars)) yield false;
+                }
+                yield true;
+            }
+            case LIST -> {
+                for (CelExpr element : expr.list().elements()) {
+                    if (!isPureImageExpr(element, allowedRow, boundVars)) yield false;
+                }
+                yield true;
+            }
+            case STRUCT -> {
+                for (var entry : expr.struct().entries()) {
+                    if (!isPureImageExpr(entry.value(), allowedRow, boundVars)) yield false;
+                }
+                yield true;
+            }
+            case MAP -> {
+                for (var entry : expr.map().entries()) {
+                    if (!isPureImageExpr(entry.key(), allowedRow, boundVars)
+                            || !isPureImageExpr(entry.value(), allowedRow, boundVars)) {
+                        yield false;
+                    }
+                }
+                yield true;
+            }
+            case COMPREHENSION -> {
+                var comp = expr.comprehension();
+                if (!isPureImageExpr(comp.iterRange(), allowedRow, boundVars)
+                        || !isPureImageExpr(comp.accuInit(), allowedRow, boundVars)) {
+                    yield false;
+                }
+                Set<String> loopVars = withVars(boundVars, comp.iterVar(), comp.accuVar());
+                Set<String> resultVars = withVars(boundVars, comp.accuVar());
+                yield isPureImageExpr(comp.loopCondition(), allowedRow, loopVars)
+                        && isPureImageExpr(comp.loopStep(), allowedRow, loopVars)
+                        && isPureImageExpr(comp.result(), allowedRow, resultVars);
+            }
+            default -> false;
+        };
+    }
+
+    private static boolean isSafeDeleteBranch(CelExpr deleteBranch, CelExpr liveBranch) {
+        if (deleteBranch.getKind() == CelExpr.ExprKind.Kind.CONSTANT
+                && deleteBranch.constant().getKind() == dev.cel.common.ast.CelConstant.Kind.BOOLEAN_VALUE
+                && deleteBranch.constant().booleanValue()) {
+            return true;
+        }
+        if (sameImageExpr(deleteBranch, liveBranch, Set.of())) {
+            return true;
+        }
+        if (deleteBranch.getKind() == CelExpr.ExprKind.Kind.CALL) {
+            CelExpr.CelCall call = deleteBranch.call();
+            if (call.target().isEmpty() && Operator.LOGICAL_OR.getFunction().equals(call.function())
+                    && call.args().size() == 2) {
+                CelExpr left = call.args().get(0);
+                CelExpr right = call.args().get(1);
+                return (isMissingBeforeFieldGuard(left) && isSafeDeleteBranch(right, liveBranch))
+                        || (isMissingBeforeFieldGuard(right) && isSafeDeleteBranch(left, liveBranch));
+            }
+        }
+        return false;
+    }
+
+    private static boolean isMissingBeforeFieldGuard(CelExpr expr) {
+        if (expr.getKind() != CelExpr.ExprKind.Kind.CALL) return false;
+        CelExpr.CelCall call = expr.call();
+        if (call.target().isPresent() || !Operator.LOGICAL_NOT.getFunction().equals(call.function())
+                || call.args().size() != 1) {
+            return false;
+        }
+        CelExpr inner = call.args().get(0);
+        return inner.getKind() == CelExpr.ExprKind.Kind.SELECT
+                && inner.select().testOnly()
+                && inner.select().operand().getKind() == CelExpr.ExprKind.Kind.IDENT
+                && BEFORE.equals(inner.select().operand().ident().name());
+    }
+
+    private static boolean sameImageExpr(CelExpr delExpr, CelExpr liveExpr, Set<String> boundVars) {
+        if (delExpr.getKind() != liveExpr.getKind()) return false;
+        return switch (delExpr.getKind()) {
+            case CONSTANT -> delExpr.constant().equals(liveExpr.constant());
+            case IDENT -> {
+                String del = delExpr.ident().name();
+                String live = liveExpr.ident().name();
+                if (boundVars.contains(del) || boundVars.contains(live)) yield del.equals(live);
+                yield (BEFORE.equals(del) && AFTER.equals(live)) || del.equals(live);
+            }
+            case SELECT -> delExpr.select().testOnly() == liveExpr.select().testOnly()
+                    && delExpr.select().field().equals(liveExpr.select().field())
+                    && sameImageExpr(delExpr.select().operand(), liveExpr.select().operand(), boundVars);
+            case CALL -> {
+                CelExpr.CelCall del = delExpr.call();
+                CelExpr.CelCall live = liveExpr.call();
+                CelExpr delTarget = del.target().orElse(null);
+                CelExpr liveTarget = live.target().orElse(null);
+                if (!del.function().equals(live.function()) || del.args().size() != live.args().size()
+                        || (delTarget == null) != (liveTarget == null)) {
+                    yield false;
+                }
+                if (delTarget != null && !sameImageExpr(delTarget, liveTarget, boundVars)) {
+                    yield false;
+                }
+                for (int i = 0; i < del.args().size(); i++) {
+                    if (!sameImageExpr(del.args().get(i), live.args().get(i), boundVars)) yield false;
+                }
+                yield true;
+            }
+            case LIST -> {
+                var del = delExpr.list();
+                var live = liveExpr.list();
+                if (del.elements().size() != live.elements().size()
+                        || !del.optionalIndices().equals(live.optionalIndices())) {
+                    yield false;
+                }
+                for (int i = 0; i < del.elements().size(); i++) {
+                    if (!sameImageExpr(del.elements().get(i), live.elements().get(i), boundVars)) yield false;
+                }
+                yield true;
+            }
+            case STRUCT -> {
+                var del = delExpr.struct();
+                var live = liveExpr.struct();
+                if (!del.messageName().equals(live.messageName())
+                        || del.entries().size() != live.entries().size()) {
+                    yield false;
+                }
+                for (int i = 0; i < del.entries().size(); i++) {
+                    var de = del.entries().get(i);
+                    var le = live.entries().get(i);
+                    if (!de.fieldKey().equals(le.fieldKey()) || de.optionalEntry() != le.optionalEntry()
+                            || !sameImageExpr(de.value(), le.value(), boundVars)) {
+                        yield false;
+                    }
+                }
+                yield true;
+            }
+            case MAP -> {
+                var del = delExpr.map();
+                var live = liveExpr.map();
+                if (del.entries().size() != live.entries().size()) yield false;
+                for (int i = 0; i < del.entries().size(); i++) {
+                    var de = del.entries().get(i);
+                    var le = live.entries().get(i);
+                    if (de.optionalEntry() != le.optionalEntry()
+                            || !sameImageExpr(de.key(), le.key(), boundVars)
+                            || !sameImageExpr(de.value(), le.value(), boundVars)) {
+                        yield false;
+                    }
+                }
+                yield true;
+            }
+            case COMPREHENSION -> {
+                var del = delExpr.comprehension();
+                var live = liveExpr.comprehension();
+                if (!del.iterVar().equals(live.iterVar()) || !del.accuVar().equals(live.accuVar())) yield false;
+                Set<String> loopVars = withVars(boundVars, del.iterVar(), del.accuVar());
+                Set<String> resultVars = withVars(boundVars, del.accuVar());
+                yield sameImageExpr(del.iterRange(), live.iterRange(), boundVars)
+                        && sameImageExpr(del.accuInit(), live.accuInit(), boundVars)
+                        && sameImageExpr(del.loopCondition(), live.loopCondition(), loopVars)
+                        && sameImageExpr(del.loopStep(), live.loopStep(), loopVars)
+                        && sameImageExpr(del.result(), live.result(), resultVars);
+            }
+            default -> false;
+        };
+    }
+
+    private static Set<String> withVars(Set<String> base, String... added) {
+        Set<String> next = new LinkedHashSet<>(base);
+        for (String name : added) {
+            if (name != null && !name.isEmpty()) next.add(name);
+        }
+        return next;
+    }
+
+    private static boolean isComprehensionVariable(CelNavigableExpr node, String name) {
+        for (var parent = node.parent().orElse(null); parent != null; parent = node.parent().orElse(null)) {
+            if (parent.getKind() == CelExpr.ExprKind.Kind.COMPREHENSION) {
+                var comprehension = parent.expr().comprehension();
+                long child = node.expr().id();
+                boolean inLoop = child == comprehension.loopCondition().id() || child == comprehension.loopStep().id();
+                if (inLoop && comprehension.iterVar().equals(name)) return true;
+                if ((inLoop || child == comprehension.result().id()) && comprehension.accuVar().equals(name)) return true;
+            }
+            node = parent;
+        }
+        return false;
+    }
+
+    /** Whether replay can evaluate the expression with the same named row fields and event metadata. */
+    public static boolean supportsImageReplay(String expr) {
+        return rowInputs(expr).supportsImageReplay();
     }
 
     /**
@@ -174,6 +582,17 @@ public final class RowExpressions {
             return null;
         }
         return movedColumn(checked(result).getExpr());
+    }
+
+    /** A pure read of the current image, suitable for tracking row identity. */
+    public static String movedAfterColumn(String expr) {
+        CelValidationResult result = VALUE.compile(expr);
+        if (result.hasError()) {
+            return null;
+        }
+        CelExpr root = checked(result).getExpr();
+        String column = movedColumn(root);
+        return column != null && root.select().operand().ident().name().equals(AFTER) ? column : null;
     }
 
     private static String movedColumn(CelExpr root) {
@@ -207,7 +626,7 @@ public final class RowExpressions {
             return result.getErrorString();
         }
         CelAbstractSyntaxTree ast = checked(result);
-        String diagnostic = indexedRow(ast);
+        String diagnostic = checkedExpressionError(ast);
         if (diagnostic == null && ast.getResultType().equals(celTypeOf(TapstateType.DECIMAL))
                 && movedColumn(ast.getExpr()) == null) {
             return "a computed tapstate.decimal result has no declared precision, scale or bounds; "
@@ -262,7 +681,14 @@ public final class RowExpressions {
         }
         StructType row = StructType.create(ROW_TYPE, ImmutableSet.copyOf(fields.keySet()),
                 name -> Optional.ofNullable(fields.get(name)));
-        return envelope(row);
+        // Cross-type equality declarations (==, != between decimal and int/uint/double) are added only
+        // to this validate-time typed environment, never to base(). In base(), ordering declarations
+        // are included so the runtime AST resolves ordering overloads, but cross-type equality is
+        // dispatched at runtime via the catch-all equals(Object, Object) binding (objectEquals).
+        // Adding cross-type equality declarations to base() would cause the untyped compiler to emit
+        // both equals and concrete equals_decimal_* overload candidates, throwing "Ambiguous overloads
+        // for function '_=='" at runtime.
+        return envelope(row).addFunctionDeclarations(DecimalComparisonFunctions.crossTypeEqualityDeclarations());
     }
 
     /**
@@ -280,6 +706,11 @@ public final class RowExpressions {
      */
     private static final Map<CelType, TapstateType> FROM_CEL_TYPE = fromCelType();
 
+    /** The tapstate type a CEL result type came from, or {@code UNKNOWN} when no column type maps to it. */
+    static TapstateType tapstateTypeOf(CelType type) {
+        return FROM_CEL_TYPE.getOrDefault(type, TapstateType.UNKNOWN);
+    }
+
     private static Map<CelType, TapstateType> fromCelType() {
         Map<CelType, TapstateType> byCelType = new LinkedHashMap<>();
         for (TapstateType type : TapstateType.values()) {
@@ -289,7 +720,7 @@ public final class RowExpressions {
     }
 
     /** A tapstate type as CEL sees it, or a named opaque type where CEL has no exact counterpart. */
-    private static CelType celTypeOf(TapstateType type) {
+    static CelType celTypeOf(TapstateType type) {
         return switch (type) {
             case STRING -> SimpleType.STRING;
             case INT64 -> SimpleType.INT;
@@ -301,19 +732,19 @@ public final class RowExpressions {
             // No exact counterpart: an exact fixed-point number loses its scale in any binary
             // floating point type, a temporal value without a zone cannot become an instant without
             // assuming one, and a JSON value is not known to be any single shape. Each stays a named
-            // opaque type that carries through but matches no overload.
+            // opaque type that carries through and matches only the overloads declared for it: exact
+            // comparisons for a decimal, and the same-type ordering for the temporal ones.
             case DECIMAL, DATE, TIME, DATETIME, YEAR, JSON, UNKNOWN -> opaqueTypeOf(type);
         };
     }
 
+    /** These types have no exact CEL counterpart. DECIMAL adds exact comparison overloads. */
     private static CelType opaqueTypeOf(TapstateType type) {
         return OpaqueType.create("tapstate." + type.name().toLowerCase(Locale.ROOT));
     }
 
     /**
-     * Whether CEL has no exact counterpart for {@code type}, so a column holding it can be carried
-     * through an expression but not computed on. Derived from the mapping itself rather than restated,
-     * so the two can never disagree about which types those are.
+     * Whether a column of {@code type} is represented by a named opaque CEL type.
      */
     static boolean withoutExactCelType(TapstateType type) {
         return celTypeOf(type) instanceof OpaqueType;
@@ -338,7 +769,33 @@ public final class RowExpressions {
         if (result.hasError()) {
             return result.getErrorString();
         }
-        return indexedRow(checked(result));
+        return checkedExpressionError(checked(result));
+    }
+
+    private static String checkedExpressionError(CelAbstractSyntaxTree ast) {
+        String diagnostic = indexedRow(ast);
+        if (diagnostic == null) {
+            diagnostic = zoneError(ast);
+        }
+        return diagnostic == null ? DecimalComparisonFunctions.validationError(ast) : diagnostic;
+    }
+
+    /**
+     * The diagnostic for a time zone written as a literal that is not one, or null when every literal zone
+     * given to a calendar function is a real one. A zone computed from the row is judged when it is read.
+     */
+    static String zoneError(CelAbstractSyntaxTree ast) {
+        return CelNavigableAst.fromAst(ast).getRoot().allNodes()
+                .filter(node -> node.getKind() == CelExpr.ExprKind.Kind.CALL)
+                .map(node -> node.expr().call())
+                .filter(call -> call.function().equals(RowClock.TODAY) || call.function().equals(RowClock.TO_DATE))
+                .flatMap(call -> call.args().stream())
+                .filter(arg -> arg.getKind() == CelExpr.ExprKind.Kind.CONSTANT
+                        && arg.constant().getKind() == dev.cel.common.ast.CelConstant.Kind.STRING_VALUE)
+                .map(arg -> RowClock.zoneError(arg.constant().stringValue()))
+                .filter(java.util.Objects::nonNull)
+                .findFirst()
+                .orElse(null);
     }
 
     /**
@@ -351,7 +808,7 @@ public final class RowExpressions {
      * <p>Only the row root is refused. Indexing envelope metadata reaches no source column, and
      * indexing a value read out of the row leaves the column itself named.
      */
-    private static String indexedRow(CelAbstractSyntaxTree ast) {
+    static String indexedRow(CelAbstractSyntaxTree ast) {
         return CelNavigableAst.fromAst(ast).getRoot().allNodes()
                 .filter(node -> node.getKind() == CelExpr.ExprKind.Kind.CALL)
                 .map(node -> node.expr().call())

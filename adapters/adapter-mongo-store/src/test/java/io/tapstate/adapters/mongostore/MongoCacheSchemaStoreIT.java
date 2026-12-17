@@ -9,6 +9,9 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.Collation;
+import com.mongodb.client.model.CollationStrength;
+import com.mongodb.client.model.CreateCollectionOptions;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import com.mongodb.event.CommandSucceededEvent;
@@ -78,11 +81,80 @@ class MongoCacheSchemaStoreIT {
         });
     }
 
+    @Test void oldNativeReadersSeeCanonicalTablesAndNewReadersJoinOnlyTheirPublishedEvidence() {
+        withFixture(f -> {
+            var key = List.of("tenant", "number");
+            var table = new SourceTable("orders",
+                    key.stream().map(name -> new SourceField(name, "bigint", TapstateType.INT64)).toList(),
+                    List.of(), List.of(new SourceIndex("uq_order", key, true)), 3L, List.of(key));
+            var peer = new SourceTable("returns", table.fields(), List.of(), table.indexes());
+            var source = new DiscoveredSourceModel("src", "mysql", 1L, new SourceModel(List.of(table, peer)));
+            var store = f.store();
+            store.save(source);
+            assertThat(store.get("src")).contains(source);
+            assertThat(f.domain().admittedStartSchemas(SCOPE, ACTIVE).get("src")).contains(source);
+            var header = f.envelope("src");
+            var generation = header.getString(MongoSchemaStore.GENERATION);
+            var oldRows = f.rows().find(new Document("_id", MongoCacheSchemaStore.ownedKeys("src"))
+                    .append(MongoSchemaStore.GENERATION, generation)).sort(new Document("order", 1)).into(new ArrayList<>());
+            assertThat(oldRows).hasSize(2).allSatisfy(row -> assertThat(row).doesNotContainKey("requiredUniqueKeys"));
+            var legacyTable = new SourceTable("orders", table.fields(), List.of(), table.indexes(), 3L);
+            var legacy = new SourceModel(List.of(legacyTable, peer));
+            assertThat(MongoSchemaStore.toDiscovered(header, oldRows).model()).isEqualTo(legacy);
+            var evidence = new Document("_id", "." + oldRows.getFirst().getString("_id"));
+            f.rows().updateOne(evidence, new Document("$set", new Document("name", "returns")));
+            assertUnreadable(() -> store.get("src"));
+            store.save(new DiscoveredSourceModel("src", "mysql", 2L, legacy));
+            assertThat(store.get("src").orElseThrow().model()).isEqualTo(legacy);
+            assertThat(f.rows().countDocuments()).isEqualTo(3);
+        });
+    }
+
+    @Test void discoveryFeedOnlyEmitsPublishedEnvelopesForTheCurrentCacheOwner() {
+        withFixture(f -> {
+            var store = f.store();
+            try (var publications = store.watchPublications()) {
+                store.save(discovery("ours", "initial", 1));
+                assertThat(publications.poll()).containsExactly("ours");
+                var foreign = new Document(f.envelope("ours")).append("_id", "foreign");
+                foreign.get("cacheScope", Document.class).put("cacheIncarnation", "another-owner");
+                f.rows().insertOne(new Document("_id", "foreign"));
+                f.rows().replaceOne(new Document("_id", "foreign"), foreign);
+                store.save(discovery("other-source", "current", 2));
+                assertThat(publications.poll()).containsExactly("other-source");
+            }
+        });
+    }
+
     @Test void anEmptyCompleteDiscoveryIsDistinctFromAnUnpublishedPendingEnvelope() {
         withFixture(f -> {
             var empty = new DiscoveredSourceModel("source-a", "example", 1L, new SourceModel(List.of()));
             f.store().save(empty); assertThat(f.store().get("source-a")).contains(empty);
             assertThat(f.envelope("source-a")).containsEntry("tableCount", 0); assertThat(f.rows().countDocuments()).isEqualTo(1);
+        });
+    }
+
+    @Test void startPlanningReadsOneGenerationWithOneModelCommand() {
+        withFixture(f -> {
+            var original = discovery("source-a", "original", 123L);
+            f.store().save(original);
+            f.store().save(discovery("source-b", "unrelated", 124L));
+            var commands = new ArrayList<String>();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    if (event.getDatabaseName().equals(f.database().getName()) || event.getCommandName().equals("commitTransaction"))
+                        commands.add(event.getCommandName());
+                }
+            };
+            try (var observed = client(listener)) {
+                var access = new MongoCacheMetadataAccess(observed, observed.getDatabase(f.database().getName()),
+                        SCOPE, SystemCollections.CACHE_SOURCE_SCHEMAS, ACTIVE);
+                var start = new MongoCacheSchemaStore(access, true);
+                assertThat(start.get("source-a")).contains(original);
+                assertThat(commands).containsExactly("aggregate", "aggregate", "commitTransaction");
+                f.rows().updateOne(new Document("_id", "source-a"), new Document("$inc", new Document("tableCount", 1)));
+                assertUnreadable(() -> start.get("source-a"));
+            }
         });
     }
 
@@ -100,6 +172,7 @@ class MongoCacheSchemaStoreIT {
             try (var observed = client(listener)) { f.store(observed, ACTIVE).save(large); }
             assertThat(inserted.get()).isGreaterThanOrEqualTo(1); assertThat(published).hasValue(1);
             assertThat(f.store().get("large-source")).contains(large); assertThat(f.rows().countDocuments()).isEqualTo(4);
+            assertThat(f.domain().admittedStartSchemas(SCOPE, ACTIVE).get("large-source")).contains(large);
         });
     }
 
@@ -310,7 +383,7 @@ class MongoCacheSchemaStoreIT {
         withFixture(f -> {
             var store = f.store(); store.save(discovery("source-a", "old", 1L)); f.domain.advanceAuthGeneration(AUTH, 2, "auth-reset", ACTIVE);
             assertThat(store.get("source-a")).contains(discovery("source-a", "old", 1L));
-            f.rows().drop(); assertCode(() -> f.domain.schemas(SCOPE, ACTIVE), IoError.DOCUMENT_UNREADABLE);
+            f.rows().drop(); assertThat(f.domain.schemas(SCOPE, ACTIVE).get("source-a")).isEmpty();
             assertThat(f.database.listCollectionNames().into(new ArrayList<>())).doesNotContain("source_schemas");
             f.domain.close(); assertCode(() -> store.get("source-a"), IoError.CACHE_BUSINESS_FENCED);
         });
@@ -323,6 +396,109 @@ class MongoCacheSchemaStoreIT {
             var before = f.envelope("source-a"); long admissions = f.admissions();
             assertUnreadable(() -> f.store().save(discovery("source-a", "new", 2L)));
             assertThat(f.envelope("source-a")).isEqualTo(before); assertThat(f.admissions()).isEqualTo(admissions);
+        });
+    }
+
+    @Test void batchGetAllReadsDistinctSourcesInOneTransactionAndPreservesEvidenceAndCorruptionChecks() {
+        withFixture(f -> {
+            var first = discovery("source-a", "first", 10L);
+            var key = List.of("tenant", "order_no");
+            var evidencedTable = new SourceTable("orders",
+                    key.stream().map(name -> new SourceField(name, "bigint", TapstateType.INT64)).toList(),
+                    List.of(), List.of(new SourceIndex("uq_order", key, true)), 3L, List.of(key));
+            var second = new DiscoveredSourceModel("source-b", "mysql", 20L, new SourceModel(List.of(evidencedTable)));
+            var third = discovery("source-c", "third", 30L);
+            f.store().save(first);
+            f.store().save(second);
+            f.store().save(third);
+
+            var schemaFinds = new AtomicInteger();
+            var commits = new AtomicInteger();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent e) {
+                    String cmd = e.getCommandName();
+                    if (("find".equals(cmd) || "aggregate".equals(cmd))
+                            && "source_schemas".equals(e.getCommand().getString(cmd).getValue())) {
+                        schemaFinds.incrementAndGet();
+                    } else if ("commitTransaction".equals(cmd)) {
+                        commits.incrementAndGet();
+                    }
+                }
+            };
+            try (var observed = client(listener)) {
+                var batchStore = f.store(observed, ACTIVE);
+                assertThat(batchStore.getAll(java.util.Set.of())).isEmpty();
+                assertThat(schemaFinds).hasValue(0);
+
+                var loaded = batchStore.getAll(java.util.Set.of("source-a", "source-b", "source-c", "missing-src"));
+                assertThat(loaded).containsOnlyKeys("source-a", "source-b", "source-c")
+                        .containsEntry("source-a", first)
+                        .containsEntry("source-b", second)
+                        .containsEntry("source-c", third);
+                assertThat(batchStore.getAll(java.util.Set.of("source-a"))).containsOnly(Map.entry("source-a", first));
+                assertThat(commits).as("all distinct sources share one CACHE read transaction").hasValue(2);
+                assertThat(schemaFinds).as("one envelope $in find plus one table $or find, plus single-id get").hasValue(4);
+            }
+
+            String evidencedGeneration = f.envelope("source-b").getString(MongoSchemaStore.GENERATION);
+            for (String prefix : List.of("", ".")) {
+                var originalKey = prefix + "source-b." + evidencedGeneration + ".0";
+                var damagedKey = prefix + "source-b." + java.util.UUID.randomUUID() + ".0";
+                var unexpected = new Document(f.rows().find(new Document("_id", originalKey)).first());
+                unexpected.put("_id", damagedKey);
+                f.rows().insertOne(unexpected);
+                assertUnreadable(() -> f.store().get("source-b"));
+                assertUnreadable(() -> f.store().getAll(java.util.Set.of("source-a", "source-b")));
+                f.rows().deleteOne(new Document("_id", damagedKey));
+                assertThat(f.store().getAll(java.util.Set.of("source-a", "source-b")))
+                        .containsEntry("source-a", first).containsEntry("source-b", second);
+            }
+
+            String gen = f.envelope("source-a").getString(MongoSchemaStore.GENERATION);
+            f.rows().updateOne(new Document("_id", "source-a." + gen + ".0"),
+                    new Document("$set", new Document("name", 12345)));
+            assertUnreadable(() -> f.store().getAll(java.util.Set.of("source-a", "source-b")));
+        });
+        // Retained CACHE source_schemas with case-insensitive collation must preserve point-read
+        // DOCUMENT_UNREADABLE diagnostics on collation-matched envelopes alongside exact matches.
+        withFixture(f -> {
+            f.rows().drop();
+            f.database().createCollection(SystemCollections.CACHE_SOURCE_SCHEMAS.collectionName(),
+                    new CreateCollectionOptions().collation(Collation.builder()
+                            .locale("en").collationStrength(CollationStrength.SECONDARY).build()));
+            var upper = discovery("ORDERS", "orders_tbl", 40L);
+            var exact = discovery("other", "other_tbl", 41L);
+            f.store().save(upper);
+            f.store().save(exact);
+
+            assertThat(f.store().get("other")).contains(exact);
+            assertThat(f.store().get("ORDERS")).contains(upper);
+            assertUnreadable(() -> f.store().get("orders"));
+            assertUnreadable(() -> f.store().getAll(java.util.Set.of("orders", "other")));
+            assertUnreadable(() -> f.store().getAll(java.util.Set.of("orders", "ORDERS")));
+
+            // An out-of-scope collation-matched envelope stays absent just like the point reader.
+            f.rows().updateOne(new Document("_id", "ORDERS"),
+                    new Document("$set", new Document("cacheScope.cacheIncarnation", "another-owner")));
+            assertThat(f.store().get("orders")).isEmpty();
+            assertThat(f.store().getAll(java.util.Set.of("orders", "other"))).containsOnly(Map.entry("other", exact));
+
+            // Exact envelopes with an extra in-scope collation-matched table row (uppercased owner
+            // and generation) must still be rejected as DOCUMENT_UNREADABLE in batch reads.
+            f.rows().deleteOne(new Document("_id", "ORDERS"));
+            var exactOrders = discovery("orders", "orders_tbl", 42L);
+            f.store().save(exactOrders);
+            String ordersGen = f.envelope("orders").getString(MongoSchemaStore.GENERATION);
+            int nextOrder = f.envelope("orders").getInteger("tableCount");
+            String upperGen = ordersGen.toUpperCase(java.util.Locale.ROOT);
+            var extraRow = new Document(f.rows().find(new Document("_id", "orders." + ordersGen + ".0")).first());
+            extraRow.put("_id", "ORDERS." + upperGen + "." + nextOrder);
+            extraRow.put(MongoSchemaStore.GENERATION, upperGen);
+            extraRow.put("order", nextOrder);
+            f.rows().insertOne(extraRow);
+            assertUnreadable(() -> f.store().get("orders"));
+            assertUnreadable(() -> f.store().getAll(java.util.Set.of("orders", "other")));
+            assertThat(f.store().get("other")).contains(exact);
         });
     }
 

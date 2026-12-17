@@ -22,17 +22,22 @@ import com.mongodb.client.cursor.TimeoutMode;
 final class MongoCacheMetadataStructure {
     private static final List<SystemCollections> TABLES = List.of(SystemCollections.CACHE_SOURCE_SCHEMAS,
             SystemCollections.CACHE_CONNECTOR_CATALOG, SystemCollections.CACHE_CONNECTOR_SPECS,
-            SystemCollections.CACHE_CONNECTION_TEST_RESULTS, SystemCollections.CACHE_CONNECTOR_ARTIFACTS,
+            SystemCollections.CACHE_CONNECTION_TEST_RESULTS,
             SystemCollections.CACHE_DERIVED_SCHEMAS, SystemCollections.CACHE_PIPELINE_RATE_HISTORY);
-    private static final List<SystemCollections> BUSINESS_TABLES = java.util.stream.Stream.concat(TABLES.stream(), java.util.stream.Stream.of(
+    static final List<SystemCollections> BUSINESS_TABLES = java.util.stream.Stream.concat(TABLES.stream(), java.util.stream.Stream.of(
             SystemCollections.CACHE_WORKLOAD_CLAIMS, SystemCollections.CACHE_PIPELINE_STATE, SystemCollections.CACHE_PIPELINE_OBSERVATION,
             SystemCollections.SRS_EVENTS, SystemCollections.SRS_LOG_BOUNDS, SystemCollections.SRS_CHAINS, SystemCollections.SRS_MODELS,
             SystemCollections.SRS_MODEL_CONTEXTS, SystemCollections.SRS_CONSUMERS, SystemCollections.CACHE_SRS_CONSUMER_OFFSETS,
             SystemCollections.DIRECT_CHANNEL_OFFSETS, SystemCollections.DIRECT_BATCHES,
             SystemCollections.CACHE_CLUSTER_MEMBERSHIP, SystemCollections.CACHE_NEST_STATE, SystemCollections.CACHE_JOIN_FACTS,
             SystemCollections.CACHE_JOIN_DIMENSIONS, SystemCollections.CACHE_JOIN_INDEXES, SystemCollections.CACHE_JOIN_WRITERS,
-            SystemCollections.CACHE_NEST_SHAPES, SystemCollections.CACHE_OPERATOR_CLEANUP,SystemCollections.CACHE_SINK_PREPARATIONS,
-            SystemCollections.CACHE_SNAPSHOT_ORDERS,SystemCollections.CACHE_SNAPSHOT_COUNTS)).toList();
+            SystemCollections.CACHE_AGGREGATE_STATE, SystemCollections.CACHE_NEST_SHAPES, SystemCollections.CACHE_OPERATOR_CLEANUP,SystemCollections.CACHE_SINK_PREPARATIONS,
+            SystemCollections.CACHE_SNAPSHOT_ORDERS,SystemCollections.CACHE_SNAPSHOT_COUNTS,
+            SystemCollections.CACHE_NEST_WRITE_FENCES)).toList();
+    private static final List<SystemCollections> NODE_METRICS_TABLES = List.of(
+            SystemCollections.CACHE_PIPELINE_NODE_MINUTES, SystemCollections.CACHE_PIPELINE_EXECUTION_GRAPHS);
+    private static final List<SystemCollections> RETAINED_OPERATOR_TABLES = List.of(
+            SystemCollections.CACHE_AGGREGATE_STATE, SystemCollections.CACHE_NEST_WRITE_FENCES);
     private static final SystemCollections.IndexSpec FILE_NAMES = new SystemCollections.IndexSpec(
             List.of("filename", "uploadDate"), false, "filename_1_uploadDate_1");
     private static final SystemCollections.IndexSpec CHUNK_ORDER = new SystemCollections.IndexSpec(
@@ -56,11 +61,103 @@ final class MongoCacheMetadataStructure {
      * structures are only verified; a partial set is unknown and is never repaired by this helper.
      */
     void prepareInTransaction(ClientSession session, Runnable requireActive) {
-        prepareInTransaction(session, requireActive, TABLES);
+        prepareInTransaction(session, requireActive, java.util.stream.Stream.concat(TABLES.stream(),
+                java.util.stream.Stream.of(SystemCollections.CACHE_CONNECTOR_ARTIFACTS)).toList());
     }
 
     void prepareBusinessInTransaction(ClientSession session, Runnable requireActive) {
-        prepareInTransaction(session, requireActive, BUSINESS_TABLES);
+        var tables = new java.util.ArrayList<>(BUSINESS_TABLES);
+        tables.add(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS);
+        tables.add(SystemCollections.SRS_CDC_CAPABILITIES);
+        prepareInTransaction(session, requireActive, tables);
+    }
+
+    void prepareSrsCapabilityStorage(com.mongodb.client.MongoClient client,
+            io.tapstate.spi.store.CacheBusinessScope scope, Runnable active) {
+        var table = SystemCollections.SRS_CDC_CAPABILITIES;
+        var namespaces = MongoStructureInspection.namespaces(List.of(table), List.of(table), retention);
+        var budget = new MongoReadBudget(Duration.ofSeconds(20));
+        var observed = StoreIo.call(() -> MongoCollectionMetadata.matching(
+                budget.database(database), List.of(table.collectionName()), true));
+        var differences = MongoStructureInspection.inspect(database, namespaces, budget, observed);
+        if (differences.isEmpty()) return;
+        var difference = differences.getFirst();
+        boolean create = difference.problem() == MongoStructureInspection.Problem.COLLECTION_MISSING;
+        if (differences.size() != 1 || !(create || missingSrsRangeIndex(difference))) throw unreadable(table.collectionName());
+        StoreIo.run(() -> {
+            try (var session = client.startSession()) {
+                session.withTransaction(() -> {
+                    active.run();
+                    new MongoCacheBusinessIdentity(database, scope).admitMetadataWrite(session);
+                    if (create) {
+                        table.prepareCollectionOn(database, session);
+                        IndexEnsure.createInTransaction(session, table.indexTargetOn(database), table.indexes().getFirst());
+                    }
+                    active.run();
+                    return null;
+                }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.LOCAL)
+                        .writeConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true)).build());
+                if (!create) {
+                    active.run();
+                    restoreSrsRangeIndex(session, table, observed.getFirst());
+                }
+            }
+        });
+    }
+
+    static boolean missingSrsRangeIndex(MongoStructureInspection.Difference difference) {
+        var table = SystemCollections.SRS_CDC_CAPABILITIES;
+        return table.collectionName().equals(difference.collection())
+                && difference.problem() == MongoStructureInspection.Problem.INDEX_MISSING
+                && table.indexes().getFirst().indexName().equals(difference.index()) && !difference.requiresSupport();
+    }
+
+    private void restoreSrsRangeIndex(ClientSession session, SystemCollections table, Document observed) {
+        // MongoDB builds indexes on retained collections outside transactions. Pin this command to
+        // the inspected collection so a concurrent drop or replacement cannot redirect the DDL.
+        var info = observed.toBsonDocument(Document.class, database.getCodecRegistry()).getDocument("info");
+        var uuid = info.getBinary("uuid", null);
+        if (uuid == null) throw unreadable(table.collectionName());
+        var index = table.indexes().getFirst();
+        var command = new Document("createIndexes", table.collectionName()).append("collectionUUID", uuid)
+                .append("indexes", List.of(new Document("key", index.keyDocument()).append("name", index.indexName())))
+                .append("writeConcern", com.mongodb.WriteConcern.MAJORITY.withJournal(true).asDocument());
+        if (database.runCommand(session, command).containsKey("writeConcernError"))
+            throw new com.mongodb.MongoException(64, "evidence index build was not acknowledged by a majority");
+    }
+
+    void prepareClusterHistoryInTransaction(ClientSession session, Runnable requireActive) {
+        if (!collections(names(MongoCacheClusterHistory.TABLES)).isEmpty()) throw unreadable("cluster-history");
+        prepareInTransaction(session, requireActive, MongoCacheClusterHistory.TABLES);
+    }
+
+    void verifyClusterHistory() { verify(MongoCacheClusterHistory.TABLES); }
+
+    boolean hasPipelineRunProgress() {
+        return !collections(Set.of(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS.collectionName())).isEmpty();
+    }
+
+    void preparePipelineRunProgressInTransaction(ClientSession session, Runnable requireActive) {
+        prepareInTransaction(session, requireActive, List.of(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS));
+    }
+
+    boolean hasNodeMetrics() {
+        return !collections(names(NODE_METRICS_TABLES)).isEmpty();
+    }
+
+    void prepareNodeMetricsInTransaction(ClientSession session, Runnable requireActive) {
+        prepareInTransaction(session, requireActive, NODE_METRICS_TABLES);
+    }
+
+    void verifyNodeMetrics(LongSupplier remainingMillis) {
+        verify(NODE_METRICS_TABLES, remainingMillis);
+    }
+
+    /** The reset inventory already established which of the four history namespaces survived. */
+    void prepareMissingHistoryInTransaction(ClientSession session, Set<String> retained, Runnable active) {
+        var missing = MongoCacheClusterHistory.TABLES.stream()
+                .filter(table -> !retained.contains(table.collectionName())).toList();
+        prepareInTransaction(session, active, missing);
     }
 
     private void prepareInTransaction(ClientSession session, Runnable requireActive, List<SystemCollections> tables) {
@@ -81,10 +178,43 @@ final class MongoCacheMetadataStructure {
         requireActive.run();
     }
 
+    boolean hasRetainedOperatorStructures() {
+        var names = names(RETAINED_OPERATOR_TABLES);
+        return collections(names).keySet().equals(names);
+    }
+
+    void prepareRetainedOperatorStructuresInTransaction(ClientSession session,
+            io.tapstate.spi.store.CacheBusinessScope scope, Runnable requireActive) {
+        var existing = collections(names(RETAINED_OPERATOR_TABLES));
+        var missing = RETAINED_OPERATOR_TABLES.stream()
+                .filter(table -> !existing.containsKey(table.collectionName())).toList();
+        if (missing.isEmpty()) return;
+        verify(BUSINESS_TABLES.stream().filter(table -> !missing.contains(table)).toList());
+        if (missing.contains(SystemCollections.CACHE_AGGREGATE_STATE)) {
+            var referenced = new Document("_id.clusterId", scope.clusterId()).append("_id.bindingVersion", scope.bindingVersion())
+                    .append("_id.cacheIncarnation", scope.cacheIncarnation())
+                    .append("placements.resource", io.tapstate.spi.store.OperatorPlacement.Resource.AGGREGATE_STATE.name());
+            if (SystemCollections.CACHE_OPERATOR_CLEANUP.on(database).find(session, referenced)
+                    .projection(new Document("_id", 1)).first() != null) throw unreadable("collections");
+        }
+        prepareInTransaction(session, requireActive, missing);
+    }
+
+    void prepareLegacyConnectorArtifactsInTransaction(ClientSession session, Runnable requireActive) {
+        prepareInTransaction(session, requireActive, List.of(SystemCollections.CACHE_CONNECTOR_ARTIFACTS));
+    }
+
     /** Load-only validation: neither missing collections nor missing or changed indexes cause DDL. */
     void verify() { verify(TABLES); }
 
     void verifyBusiness() { verify(BUSINESS_TABLES); }
+
+    void verifyLegacyBusiness() {
+        var nestFences = SystemCollections.CACHE_NEST_WRITE_FENCES;
+        if (collections(Set.of(nestFences.collectionName())).isEmpty())
+            verify(BUSINESS_TABLES.stream().filter(table -> table != nestFences).toList());
+        else verifyBusiness();
+    }
 
     void verifyFacet(SystemCollections table) { verifyFacet(table, null); }
 
@@ -93,17 +223,45 @@ final class MongoCacheMetadataStructure {
         verify(List.of(table), remainingMillis);
     }
 
-    private static final List<SystemCollections> SRS_TABLES = List.of(
+    static final List<SystemCollections> SRS_TABLES = List.of(
             SystemCollections.CACHE_WORKLOAD_CLAIMS, SystemCollections.SRS_CHAINS,
             SystemCollections.SRS_MODELS, SystemCollections.SRS_MODEL_CONTEXTS, SystemCollections.SRS_EVENTS,
             SystemCollections.SRS_LOG_BOUNDS, SystemCollections.SRS_CONSUMERS, SystemCollections.CACHE_SRS_CONSUMER_OFFSETS);
 
+    static final List<SystemCollections> DIRECT_TABLES = List.of(
+            SystemCollections.CACHE_WORKLOAD_CLAIMS, SystemCollections.DIRECT_CHANNEL_OFFSETS,
+            SystemCollections.DIRECT_BATCHES);
+
     void verifySrs() { verify(SRS_TABLES); }
 
-    void verifySrsRuntime() {
-        var tables = new java.util.ArrayList<>(SRS_TABLES);
-        tables.add(SystemCollections.CACHE_PIPELINE_STATE);
-        verify(tables);
+    /** Verifies each distinct CACHE collection once outside any open transaction. */
+    void verifyAll(java.util.Collection<SystemCollections> tables) {
+        verify(List.copyOf(new LinkedHashSet<>(tables)));
+    }
+
+    private static void requireNamespaces(Set<String> required, Map<String, Document> existing) {
+        if (!existing.keySet().equals(required)) throw unreadable("collections");
+        for (var description : existing.values()) {
+            if (!"collection".equals(description.get("type"))) throw unreadable("collection-type");
+            Document options = description.get("options", Document.class);
+            if (options != null && (Boolean.TRUE.equals(options.get("capped")) || options.containsKey("timeseries")))
+                throw unreadable("collection-options");
+        }
+    }
+
+    static boolean simpleCollations(MongoDatabase database, List<SystemCollections> tables) {
+        var names = tables.stream().map(SystemCollections::collectionName).toList();
+        var found = MongoCollectionMetadata.matching(database, names);
+        // An absent optional collection has no collation and contributes no rows.
+        return found.stream().allMatch(row -> {
+            var options = row.get("options", Document.class);
+            return options == null || !options.containsKey("collation")
+                    || "simple".equals(options.get("collation", Document.class).get("locale"));
+        });
+    }
+
+    void verifyObservation() {
+        verify(List.of(SystemCollections.CACHE_SNAPSHOT_COUNTS, SystemCollections.CACHE_PIPELINE_OBSERVATION, SystemCollections.CACHE_SOURCE_SCHEMAS));
     }
 
     void verifyDirect() {
@@ -116,20 +274,16 @@ final class MongoCacheMetadataStructure {
         StoreIo.run(() -> {
             var required = names(tables);
             var existing = collections(required, remainingMillis);
-            if (!existing.keySet().equals(required)) throw unreadable("collections");
+            requireNamespaces(required, existing);
             for (var table : tables) {
-                for (String name : table.physicalNames()) {
-                    Document description = existing.get(name);
-                    if (!"collection".equals(description.get("type"))) throw unreadable("collection-type");
-                    Document options = description.get("options", Document.class);
-                    if (options != null && (Boolean.TRUE.equals(options.get("capped")) || options.containsKey("timeseries"))) throw unreadable("collection-options");
-                }
                 var rows = readIndexes(table.indexTargetOn(metadataDatabase(remainingMillis)), remainingMillis != null);
                 verifyId(rows);
-                if (table != SystemCollections.CACHE_PIPELINE_RATE_HISTORY && rows.stream().anyMatch(row -> row.containsKey("expireAfterSeconds"))) throw unreadable("ttl-index");
-                for (var index : indexes(table)) verifyIndex(rows, index);
-                if (table == SystemCollections.CACHE_PIPELINE_RATE_HISTORY && rows.stream().anyMatch(row -> row.containsKey("expireAfterSeconds")
-                        && !indexes(table).getFirst().indexName().equals(row.get("name")))) throw unreadable("ttl-index");
+                var declaredIndexes = indexes(table);
+                for (var index : declaredIndexes) verifyIndex(rows, index);
+                var declaredTtl = declaredIndexes.stream().filter(index -> index.expireAfterSeconds() != null)
+                        .map(SystemCollections.IndexSpec::indexName).toList();
+                if (rows.stream().anyMatch(row -> row.containsKey("expireAfterSeconds")
+                        && !declaredTtl.contains(row.get("name")))) throw unreadable("ttl-index");
                 if (table == SystemCollections.CACHE_CONNECTOR_ARTIFACTS) {
                     verifyIndex(rows, FILE_NAMES);
                     var chunks = readIndexes(table.chunksOn(metadataDatabase(remainingMillis)), remainingMillis != null);

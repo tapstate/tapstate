@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
@@ -53,6 +54,190 @@ class DataBrowserServiceTest {
             "views", null, "mongodb",
             Map.of("uri", "mongodb://db.local", "database", "shop"),
             null, null, null, null);
+
+    @Test
+    void targetProbeTreatsOnlyTheTypedMissingCollectionAsEmpty() {
+        var browser = service(store(VIEWS), config -> List.of());
+        var probe = new DataBrowserTargetProbe(browser);
+        assertThatThrownBy(() -> browser.find("views", "absent", null, null, 1))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isSameAs(DataBrowserError.UNKNOWN_COLLECTION);
+                    assertThat(failure.code().code()).isEqualTo("TS0390001");
+                });
+        assertThat(probe.rows("views", "absent")).isEqualTo(TargetProbe.TargetRows.EMPTY);
+        assertThat(probe.rows(VIEWS, "absent")).isEqualTo(TargetProbe.TargetRows.EMPTY);
+        assertThatThrownBy(() -> probe.rows("missing-source", "absent"))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isSameAs(SourceError.NOT_FOUND));
+        var defect = new IllegalStateException("listing invariant");
+        var broken = new DataBrowserTargetProbe(service(store(VIEWS), config -> { throw defect; }));
+        assertThatThrownBy(() -> broken.rows("views", "absent")).isSameAs(defect);
+    }
+
+    @Test
+    void probeFailuresRedactConfiguredSourceSecretsAndUriCredentials() {
+        String uriSecret = "uri-secret-456";
+        String cfgSecret = "cfg-secret-789";
+        String bearerSecret = "bearer-secret-111";
+        SourceResource secured = new SourceResource(
+                "secured_target", null, "mongodb",
+                Map.of(
+                        "uri", "mongodb://admin:" + uriSecret + "@db.internal:27017/shop",
+                        "password", cfgSecret),
+                null, null, null, null);
+        String rawDetail = "connect failed for mongodb://admin:" + uriSecret + "@db.internal:27017/shop "
+                + "password=" + cfgSecret + " Authorization: Bearer " + bearerSecret;
+        TapstateException rawFailure = new TapstateException(
+                ControlError.MALFORMED_REQUEST,
+                Map.of("reason", rawDetail),
+                new RuntimeException(rawDetail));
+
+        DataBrowserService failingCollections = new DataBrowserService(
+                store(secured),
+                new EmptySchemaStore(),
+                config -> {
+                    throw rawFailure;
+                },
+                (config, collection) -> {
+                    throw rawFailure;
+                },
+                (config, query) -> {
+                    throw rawFailure;
+                },
+                NO_FOLLOWS);
+
+        assertThatThrownBy(() -> failingCollections.collections("secured_target"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.getCause()).isNull();
+                    assertThat(String.valueOf(failure.args())).doesNotContain(uriSecret, cfgSecret, bearerSecret);
+                });
+
+        DataBrowserService failingFindAndStats = new DataBrowserService(
+                store(secured),
+                new EmptySchemaStore(),
+                config -> List.of("orders"),
+                (config, collection) -> {
+                    throw rawFailure;
+                },
+                (config, query) -> {
+                    throw rawFailure;
+                },
+                NO_FOLLOWS);
+
+        assertThatThrownBy(() -> failingFindAndStats.find("secured_target", "orders", null, null, 1))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.getCause()).isNull();
+                    assertThat(String.valueOf(failure.args())).doesNotContain(uriSecret, cfgSecret, bearerSecret);
+                });
+        assertThatThrownBy(() -> failingFindAndStats.stats("secured_target", "orders"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.getCause()).isNull();
+                    assertThat(String.valueOf(failure.args())).doesNotContain(uriSecret, cfgSecret, bearerSecret);
+                });
+
+        DataBrowserTargetProbe targetProbe = new DataBrowserTargetProbe(failingFindAndStats);
+        assertThatThrownBy(() -> targetProbe.rows(secured, "orders"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.getCause()).isNull();
+                    assertThat(String.valueOf(failure.args())).doesNotContain(uriSecret, cfgSecret, bearerSecret);
+                });
+
+        // Also verify StartCheckEvaluator redacts URI/Bearer credentials from any non-browser coded check failure.
+        StartChecksBench bench = new StartChecksBench();
+        try {
+            bench.artifacts.put(StartChecksBench.pipeline(null));
+            bench.checks.add(new StartCheck() {
+                @Override
+                public String id() {
+                    return "leaking-probe";
+                }
+
+                @Override
+                public List<StartFinding> evaluate(StartCheckContext context) {
+                    throw rawFailure;
+                }
+            });
+            PipelineResource parsedPipeline = (PipelineResource) new DslParser().parse(StartChecksBench.pipeline(null));
+            StartCheckEvaluator evaluator = bench.evaluator();
+            StartEvaluation evaluation = evaluator.evaluate(
+                    "pl", parsedPipeline, "a".repeat(64), Optional.empty(), StartIntent.START);
+            StartCheckReport report = evaluator.report(evaluation, Set.of());
+            StartCheckReport.Finding finding = report.findings().stream()
+                    .filter(item -> "leaking-probe".equals(item.check()))
+                    .findFirst()
+                    .orElseThrow();
+            assertThat(String.valueOf(finding.params().get("reason")))
+                    .doesNotContain(uriSecret, bearerSecret);
+            assertThat(finding.message()).doesNotContain(uriSecret, bearerSecret);
+        } finally {
+            bench.executor.close();
+        }
+    }
+
+    @Test
+    void probeFailuresRedactCustomRegisteredConnectorSecretsFromInjectedCatalog() {
+        String customSecret = "registered-auth-token-999";
+        var bundled = io.tapstate.core.catalog.TapstateCatalog.load();
+        var overriddenMongo = io.tapstate.core.catalog.CatalogEntryReader.read("""
+                {
+                  "id": "mongodb", "name": "MongoDB", "displayName": "MongoDB", "icon": "icons/mongodb.png",
+                  "group": "database", "modes": ["snapshot", "cdc"], "discovery": "catalog",
+                  "sink": {"capable": true, "writeSemantics": ["upsert", "append"]}, "pushOut": false,
+                  "config": [
+                    {"name": "authToken", "type": "string", "label": {"en": "Auth Token"},
+                     "required": false, "default": null, "secret": true, "options": [], "visibleWhen": null}
+                  ],
+                  "provenance": {"specPath": "spec.json", "specContentHash": "h",
+                    "pdkApiVersion": "1.0.0", "requiredLevel": null,
+                    "modeSource": {"snapshot": "derived", "cdc": "derived"}}
+                }
+                """);
+        var merged = io.tapstate.core.catalog.TapstateCatalog.merged(bundled, List.of(overriddenMongo));
+        SourceResource secured = new SourceResource(
+                "custom_mongo", null, "mongodb",
+                Map.of("uri", "mongodb://db.internal:27017/shop", "authToken", customSecret),
+                null, null, null, null);
+        ArtifactStore artifacts = store(secured);
+        java.util.concurrent.atomic.AtomicInteger catalogReads = new java.util.concurrent.atomic.AtomicInteger();
+        SourceConnectionResolver resolver = new SourceConnectionResolver(artifacts, () -> {
+            catalogReads.incrementAndGet();
+            return merged;
+        });
+        TapstateException rawFailure = new TapstateException(
+                ControlError.MALFORMED_REQUEST,
+                Map.of("reason", "probe rejected authToken=" + customSecret),
+                new RuntimeException("authToken=" + customSecret));
+
+        DataBrowserService service = new DataBrowserService(
+                artifacts,
+                new EmptySchemaStore(),
+                config -> List.of("orders"),
+                (config, collection) -> {
+                    throw rawFailure;
+                },
+                (config, query) -> {
+                    throw rawFailure;
+                },
+                NO_FOLLOWS,
+                resolver);
+
+        assertThatThrownBy(() -> service.find("custom_mongo", "orders", null, null, 1))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.getCause()).isNull();
+                    assertThat(String.valueOf(failure.args())).doesNotContain(customSecret);
+                });
+        assertThatThrownBy(() -> service.stats("custom_mongo", "orders"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.getCause()).isNull();
+                    assertThat(String.valueOf(failure.args())).doesNotContain(customSecret);
+                });
+        assertThatThrownBy(() -> new DataBrowserTargetProbe(service).rows(secured, "orders"))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.getCause()).isNull();
+                    assertThat(String.valueOf(failure.args())).doesNotContain(customSecret);
+                });
+        assertThat(catalogReads).hasValue(3);
+    }
 
     @Test
     void listsThroughTheProbeOnTheSourcesOwnConnection() {
@@ -152,7 +337,7 @@ class DataBrowserServiceTest {
                 new DataBrowserSortOrder("price\\usd", DataBrowserSortOrder.Direction.ASC), 10))
                 .isInstanceOf(TapstateException.class)
                 .extracting(failure -> ((TapstateException) failure).code().code())
-                .isEqualTo("control.malformed-request");
+                .isEqualTo("TS0210001");
     }
 
     @Test
@@ -162,7 +347,7 @@ class DataBrowserServiceTest {
         assertThatThrownBy(() -> service.collections("absent"))
                 .isInstanceOf(TapstateException.class)
                 .extracting(failure -> ((TapstateException) failure).code().code())
-                .isEqualTo("source.not-found");
+                .isEqualTo("TS0220001");
     }
 
     @Test
@@ -176,7 +361,7 @@ class DataBrowserServiceTest {
         assertThatThrownBy(() -> service.collections("orders"))
                 .isInstanceOf(TapstateException.class)
                 .extracting(failure -> ((TapstateException) failure).code().code())
-                .isEqualTo("source.not-found");
+                .isEqualTo("TS0220001");
     }
 
     @Test
@@ -187,7 +372,7 @@ class DataBrowserServiceTest {
                 .isInstanceOf(TapstateException.class)
                 .satisfies(failure -> {
                     TapstateException coded = (TapstateException) failure;
-                    assertThat(coded.code().code()).isEqualTo("data-browser.unknown-collection");
+                    assertThat(coded.code().code()).isEqualTo("TS0390001");
                     assertThat(coded.args())
                             .containsEntry("source", "views")
                             .containsEntry("collection", "absent");
@@ -393,7 +578,7 @@ class DataBrowserServiceTest {
                 .isInstanceOf(TapstateException.class)
                 .satisfies(thrown -> {
                     TapstateException coded = (TapstateException) thrown;
-                    assertThat(coded.code().code()).isEqualTo("data-browser.unorderable-field");
+                    assertThat(coded.code().code()).isEqualTo("TS0390003");
                     assertThat(coded.args())
                             .as("named as the reader wrote it -- told about `price.usd` they would go "
                                     + "looking for a different column")
@@ -479,7 +664,7 @@ class DataBrowserServiceTest {
                 .isInstanceOf(TapstateException.class)
                 .satisfies(failure -> {
                     TapstateException coded = (TapstateException) failure;
-                    assertThat(coded.code().code()).isEqualTo("data-browser.invalid-limit");
+                    assertThat(coded.code().code()).isEqualTo("TS0390002");
                     assertThat(coded.args()).containsEntry("limit", "201").containsEntry("max", "200");
                 });
         assertThat(driven.get()).isNull();
@@ -507,7 +692,7 @@ class DataBrowserServiceTest {
             assertThatThrownBy(() -> service.find("views", "order_state", null, null, unreadable))
                     .isInstanceOf(TapstateException.class)
                     .extracting(failure -> ((TapstateException) failure).code().code())
-                    .isEqualTo("data-browser.invalid-limit");
+                    .isEqualTo("TS0390002");
         }
     }
 
@@ -557,7 +742,7 @@ class DataBrowserServiceTest {
                 .isInstanceOf(TapstateException.class)
                 .satisfies(failure -> {
                     TapstateException coded = (TapstateException) failure;
-                    assertThat(coded.code().code()).isEqualTo("data-browser.connector-not-browsable");
+                    assertThat(coded.code().code()).isEqualTo("TS0390004");
                     // Both parameters carry their weight: one says which source cannot be read, the
                     // other says what can, which is the only thing a reader can act on.
                     assertThat(coded.args())
@@ -579,7 +764,7 @@ class DataBrowserServiceTest {
         assertThatThrownBy(() -> service.tail("rows_in_sql", "orders", null, change -> { }))
                 .isInstanceOf(TapstateException.class)
                 .extracting(failure -> ((TapstateException) failure).code().code())
-                .isEqualTo("data-browser.connector-not-browsable");
+                .isEqualTo("TS0390004");
     }
 
     @Test

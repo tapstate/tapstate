@@ -4,6 +4,7 @@ import com.hazelcast.config.InMemoryFormat;
 import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.CdcEventCapability;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
@@ -21,12 +22,25 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /** One original native capture session: actual models precede its events and complete checkpoints. */
 public final class SrsCaptureWriter implements AutoCloseable {
     private final CacheBusinessScope scope;
-    private final SrsChainState opened;
+    private final String chainId;
+    private final String startupResumeToken;
+    // The writer monitor guards the first preflight's transition to the committed epoch.
+    private SrsChainState opened;
+    private Supplier<SrsChainState> publishFirstEpoch;
+    private final Set<String> streams;
     private final WorkloadClaimFence fence;
     private final SrsChainStore chains;
     private final SrsModelStore models;
@@ -40,6 +54,10 @@ public final class SrsCaptureWriter implements AutoCloseable {
     private final Map<String, SrsModel> published = new LinkedHashMap<>();
     private final Map<String, SrsTableCheckpoint> frontiers = new LinkedHashMap<>();
     private final Map<String, SrsWriteGate> gates = new LinkedHashMap<>();
+    private final AtomicReference<FutureTask<Map<String, Map<Op, CdcEventCapability>>>> capabilityProbe = new AtomicReference<>();
+    private Map<String, Map<Op, CdcEventCapability>> capabilities = Map.of();
+    private boolean capabilitiesDeclared;
+    private boolean capabilitiesReady;
     private boolean streamPrepared;
     private long revision;
     private long batchOrder;
@@ -60,17 +78,29 @@ public final class SrsCaptureWriter implements AutoCloseable {
     SrsCaptureWriter(CacheBusinessScope scope, SrsChainState opened, WorkloadClaimFence originalCapture,
             SrsStores stores, HazelcastInstance member, Runnable requireActive, boolean priorCacheHistory,
             boolean batchCheckpoints) {
+        this(scope, opened, originalCapture, stores, member, requireActive, priorCacheHistory,
+                batchCheckpoints, opened.servingTables(), null);
+    }
+
+    SrsCaptureWriter(CacheBusinessScope scope, SrsChainState opened, WorkloadClaimFence originalCapture,
+            SrsStores stores, HazelcastInstance member, Runnable requireActive, boolean priorCacheHistory,
+            boolean batchCheckpoints, Set<String> streams, Supplier<SrsChainState> publishFirstEpoch) {
         this.batchCheckpoints = batchCheckpoints;
         this.scope = Objects.requireNonNull(scope, "scope");
         this.opened = Objects.requireNonNull(opened, "opened");
+        this.chainId = opened.miningChainId();
+        this.startupResumeToken = opened.resumeToken();
+        this.streams = Set.copyOf(streams);
+        this.publishFirstEpoch = publishFirstEpoch;
         this.fence = Objects.requireNonNull(originalCapture, "originalCapture");
         this.member = Objects.requireNonNull(member, "member");
         this.guard = Objects.requireNonNull(requireActive, "requireActive");
         this.positionEditsRestricted = priorCacheHistory || opened.pendingFreshFull() != null
                 || opened.checkpoint() != null && opened.checkpoint().positionEditsRestricted();
         Objects.requireNonNull(stores, "stores");
-        if (opened.epoch() < 1 || opened.servingTables().isEmpty()
-                || !opened.servingTables().containsAll(opened.requestedTables())
+        if (streams.isEmpty() || !streams.containsAll(opened.requestedTables())
+                || (publishFirstEpoch == null ? opened.epoch() < 1
+                        : opened.epoch() != 0 || opened.resumeToken() != null || !opened.servingTables().isEmpty())
                 || fence.key().type() != WorkloadClaimType.CAPTURE
                 || !scope.clusterId().equals(fence.key().clusterId())
                 || !opened.captureId().equals(fence.key().resourceId())) throw unproven();
@@ -89,7 +119,23 @@ public final class SrsCaptureWriter implements AutoCloseable {
     }
 
     public synchronized void prepare(Map<String, SourceTable> actualTables, SourceModelComparison comparison) {
+        if (opened.epoch() == 0) {
+            requireActive();
+            if (!actualTables.keySet().equals(streams)) throw unproven();
+            var committed = publishFirstEpoch.get();
+            if (committed.epoch() != 1 || committed.resumeToken() != null
+                    || !committed.miningChainId().equals(opened.miningChainId())
+                    || !committed.captureId().equals(opened.captureId())
+                    || !committed.servingTables().equals(streams)) throw unproven();
+            opened = committed;
+            publishFirstEpoch = null;
+        }
         prepareTables(actualTables, true, Objects.requireNonNull(comparison, "comparison"));
+    }
+
+    synchronized SrsChainState opened() {
+        if (opened.epoch() == 0) throw unproven();
+        return opened;
     }
 
     /** Publishes only tables this snapshot session actually reads; it grants no CDC preparation receipt. */
@@ -116,23 +162,48 @@ public final class SrsCaptureWriter implements AutoCloseable {
                 throw new SrsBaselineModelMismatch(opened.miningChainId(), mismatch);
             throw unavailable(mismatch);
         }
+        var observations = new LinkedHashMap<SrsModelKey, SrsModelStore.InitialObservation>();
         for (var entry : actual.entrySet()) {
-            if (!published.containsKey(entry.getKey()))
-                publishPreparedTable(entry.getKey(), entry.getValue(), comparison);
+            if (!published.containsKey(entry.getKey())) {
+                var key = new SrsModelKey(opened.miningChainId(), entry.getKey(), scope.cacheIncarnation(), opened.epoch(), 0);
+                observations.put(key, new SrsModelStore.InitialObservation(
+                        SrsRingbuffer.ringName(opened.miningChainId(), entry.getKey()), entry.getValue()));
+            }
+        }
+        if (!observations.isEmpty()) {
+            var saved = models.publishObservedInitials(observations, fence, comparison);
+            requireActive();
+            for (var entry : observations.entrySet()) {
+                var model = saved.get(entry.getKey());
+                if (model == null || !model.key().equals(entry.getKey())
+                        || !model.ringName().equals(entry.getValue().ring())
+                        || !comparison.acceptsObservation(model.table(), entry.getValue().table()))
+                    throw unavailable(entry.getKey().table());
+            }
+            for (var entry : observations.entrySet()) recordPreparedModel(entry.getKey().table(), saved.get(entry.getKey()));
         }
         requireActive();
-        if (completeSelection && started.get()) streamPrepared = true;
+        if (completeSelection && started.get()) {
+            streamPrepared = true;
+            declareCapabilities();
+        }
     }
 
     private String validatePreparedTables(
             Map<String, SourceTable> actual, SourceModelComparison comparison) {
+        var keys = new java.util.HashSet<SrsModelKey>();
+        for (String table : actual.keySet()) {
+            var baseline = baselineModel(table);
+            if (baseline != null) keys.add(baseline);
+        }
+        var baselines = models.requireAll(keys);
         String mismatch = null;
         for (var entry : actual.entrySet()) {
             String table = entry.getKey();
             var baseline = baselineModel(table);
             if (baseline != null
                     && !comparison.acceptsObservation(
-                            models.require(baseline).table(), entry.getValue())) mismatch = table;
+                            baselines.get(baseline).table(), entry.getValue())) mismatch = table;
             SrsModel held = published.get(table);
             if (held != null && !comparison.acceptsObservation(held.table(), entry.getValue()))
                 throw unavailable(table);
@@ -163,22 +234,8 @@ public final class SrsCaptureWriter implements AutoCloseable {
         }
     }
 
-    private void publishPreparedTable(
-            String table, SourceTable actual, SourceModelComparison comparison) {
-        String ring = SrsRingbuffer.ringName(opened.miningChainId(), table);
-        var key =
-                new SrsModelKey(
-                        opened.miningChainId(), table, scope.cacheIncarnation(), opened.epoch(), 0);
-        // Publication, rather than a historical lookup of an unpublished key, owns context
-        // creation/reuse.
-        SrsModel saved =
-                comparison == SourceModelComparison.DECLARED_STRUCTURE
-                        ? models.publishInitial(key, ring, actual, fence)
-                        : models.publishObservedInitial(key, ring, actual, fence, comparison);
-        if (!saved.key().equals(key)
-                || !saved.ringName().equals(ring)
-                || !comparison.acceptsObservation(saved.table(), actual)) throw unavailable(table);
-        requireActive();
+    private void recordPreparedModel(String table, SrsModel saved) {
+        var key = saved.key();
         published.put(table, saved);
         SrsTableCheckpoint prior =
                 opened.checkpoint() == null ? null : opened.checkpoint().tables().get(table);
@@ -201,9 +258,9 @@ public final class SrsCaptureWriter implements AutoCloseable {
         Objects.requireNonNull(port, "port"); Objects.requireNonNull(config, "config");
         Objects.requireNonNull(start, "start"); Objects.requireNonNull(health, "health");
         requireActive();
-        if (!java.util.Set.copyOf(config.streams()).equals(opened.servingTables())) throw unproven();
-        if (opened.resumeToken() != null && (!(start instanceof CaptureStart.Resume resume)
-                || !opened.resumeToken().equals(resume.position().token()))) throw unproven();
+        if (!Set.copyOf(config.streams()).equals(streams)) throw unproven();
+        if (startupResumeToken != null && (!(start instanceof CaptureStart.Resume resume)
+                || !startupResumeToken.equals(resume.position().token()))) throw unproven();
         if (!started.compareAndSet(false, true)) throw unproven();
         try {
             Subscription source = observation.start(health.recording(new CaptureStartedListener() {
@@ -213,7 +270,7 @@ public final class SrsCaptureWriter implements AutoCloseable {
                 @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> position) {
                     try { append(events, position); } catch (RuntimeException | Error failure) { close(); throw failure; }
                 }
-            }), listener -> port.cdc(config, start, listener));
+            }), listener -> port.cdc(config, start, listener, this::beforeRead));
             sourceHandles.add(source);
             try { requireActive(); }
             catch (RuntimeException | Error failure) {
@@ -225,6 +282,56 @@ public final class SrsCaptureWriter implements AutoCloseable {
                 @Override public void close() { SrsCaptureWriter.this.close(); stopSource(source); }
             };
         } catch (RuntimeException | Error failure) { close(); throw failure; }
+    }
+
+    private void beforeRead(Supplier<Map<String, Map<Op, CdcEventCapability>>> probe) {
+        var result = probeCapabilities(probe);
+        synchronized (this) {
+            requireActive();
+            capabilities = result;
+            capabilitiesReady = true;
+            declareCapabilities();
+        }
+    }
+
+    private void declareCapabilities() {
+        if (!streamPrepared || !capabilitiesReady || capabilitiesDeclared) return;
+        for (String table : streams) {
+            requireActive();
+            log.declareCdcCapabilities(SrsRingbuffer.ringName(chainId, table), opened.epoch(), fence,
+                    capabilities.getOrDefault(table, Map.of()));
+        }
+        capabilitiesDeclared = true;
+    }
+
+    private Map<String, Map<Op, CdcEventCapability>> probeCapabilities(
+            Supplier<Map<String, Map<Op, CdcEventCapability>>> input) {
+        var probe = new FutureTask<>(input::get);
+        capabilityProbe.set(probe);
+        if (closed.get()) probe.cancel(true);
+        Thread.ofVirtual().name("srs-cdc-capability-probe").start(probe);
+        try {
+            var result = probe.get(1800, TimeUnit.MILLISECONDS);
+            var selected = new LinkedHashMap<String, Map<Op, CdcEventCapability>>();
+            for (String table : streams) {
+                var evidence = result.get(table);
+                if (evidence != null) selected.put(table, Map.copyOf(evidence));
+            }
+            return Map.copyOf(selected);
+        } catch (TimeoutException unavailable) {
+            return Map.of();
+        } catch (InterruptedException cancelled) {
+            Thread.currentThread().interrupt();
+            throw new CancellationException("CDC capability probing was interrupted");
+        } catch (ExecutionException failed) {
+            if (failed.getCause() instanceof TapstateException) return Map.of();
+            if (failed.getCause() instanceof RuntimeException runtime) throw runtime;
+            if (failed.getCause() instanceof Error error) throw error;
+            throw new IllegalStateException("unexpected CDC capability probe failure", failed.getCause());
+        } finally {
+            capabilityProbe.compareAndSet(probe, null);
+            probe.cancel(true);
+        }
     }
 
     /** Cleanup never needs business activation; a failed start retains the original source until it closes. */
@@ -313,11 +420,15 @@ public final class SrsCaptureWriter implements AutoCloseable {
         guard.run();
     }
     private TapstateException unproven() {
-        return new TapstateException(IoError.SRS_CHECKPOINT_UNPROVEN, Map.of("chain", opened.miningChainId()), null);
+        return new TapstateException(IoError.SRS_CHECKPOINT_UNPROVEN, Map.of("chain", chainId), null);
     }
     private TapstateException unavailable(String table) {
         return new TapstateException(IoError.SRS_MODEL_UNAVAILABLE,
                 Map.of("chain", opened.miningChainId(), "table", table, "version", "0"), null);
     }
-    @Override public void close() { closed.set(true); }
+    @Override public void close() {
+        closed.set(true);
+        var probe = capabilityProbe.getAndSet(null);
+        if (probe != null) probe.cancel(true);
+    }
 }

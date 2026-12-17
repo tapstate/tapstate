@@ -1,6 +1,11 @@
 package io.tapstate.runtime.engine.nest;
 
 import io.tapstate.core.common.JsonWriter;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.temporal.TemporalAccessor;
 import java.util.List;
 
 /**
@@ -58,15 +63,26 @@ final class NestStateKeys {
             String address = nameOf(at.pathId(), at.elementKey());
             return at.piece() == 0 ? address : address + PIECE + at.piece();
         }
-        StringBuilder types = new StringBuilder();
+        var types = new StringBuilder();
+        Object jsonKey = key;
         if (key instanceof List<?> values) {
+            boolean containsTemporal = false;
             for (Object value : values) {
-                types.append(letterOf(value));
+                char type = requireLetter(value);
+                types.append(type);
+                // Uppercase tags identify temporal keys. Reuse the existing tuple for ordinary keys.
+                containsTemporal |= type >= 'A' && type <= 'Z';
             }
+            if (containsTemporal) jsonKey = values.stream().map(NestStateKeys::jsonValue).toList();
         } else {
-            types.append(letterOf(key));
+            types.append(requireLetter(key));
+            jsonKey = jsonValue(key);
         }
-        return JsonWriter.write(key) + TYPES + types;
+        return JsonWriter.write(jsonKey) + TYPES + types;
+    }
+
+    private static Object jsonValue(Object value) {
+        return value instanceof TemporalAccessor ? value.toString() : value;
     }
 
     /**
@@ -91,6 +107,18 @@ final class NestStateKeys {
      * The letter naming what kind of value this is. Kinds that render alike must not share one: whole
      * numbers and decimals both render as digits, and a decimal keeps its own letter for that reason.
      */
+    static boolean supportsValue(Object value) {
+        return letterOf(value) != 0;
+    }
+
+    private static char requireLetter(Object value) {
+        char letter = letterOf(value);
+        if (letter == 0) throw new IllegalArgumentException(
+                "a nest vertex is partitioned by a value of type " + value.getClass().getName()
+                        + ", which has no name in the state layer");
+        return letter;
+    }
+
     private static char letterOf(Object value) {
         return switch (value) {
             case null -> 'n';
@@ -104,9 +132,11 @@ final class NestStateKeys {
             case Float ignored -> 'f';
             case java.math.BigDecimal ignored -> 'm';
             case java.math.BigInteger ignored -> 'g';
-            default -> throw new IllegalArgumentException(
-                    "a nest vertex is partitioned by a value of type " + value.getClass().getName()
-                            + ", which has no name in the state layer");
+            case LocalDate ignored -> 'D';
+            case LocalTime ignored -> 'T';
+            case LocalDateTime ignored -> 'L';
+            case Instant ignored -> 'I';
+            default -> 0;
         };
     }
 }

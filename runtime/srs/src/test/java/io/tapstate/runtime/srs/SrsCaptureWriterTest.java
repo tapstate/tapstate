@@ -8,9 +8,17 @@ import io.tapstate.core.event.*;
 import io.tapstate.spi.capture.*;
 import io.tapstate.spi.store.*;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.*;
@@ -36,6 +44,142 @@ class SrsCaptureWriterTest {
     @AfterAll static void stopMember() { if (member != null) member.shutdown(); }
     private static SourceTable table(String name) { return new SourceTable(name, List.of(new SourceField("id", "int")), List.of("id"), List.of(), 99L); }
     private static void code(Throwable error, IoError code) { assertThat(error).isInstanceOfSatisfying(TapstateException.class, e -> assertThat(e.code()).isEqualTo(code)); }
+
+    @Test void incompleteFirstMetadataCannotPublishTheEpochOrItsModels() {
+        var f = new Fixture();
+        var attempted = new AtomicBoolean();
+        try (var writer = f.firstWriter(() -> {
+            attempted.set(true);
+            return f.firstEpoch(1, f.chain, "capture", f.actual.keySet(), null);
+        })) {
+            assertThatThrownBy(() -> writer.prepare(Map.of("orders", f.actual.get("orders"))))
+                    .satisfies(error -> code(error, IoError.SRS_CHECKPOINT_UNPROVEN));
+            assertThat(attempted).isFalse();
+            assertThatThrownBy(writer::opened).satisfies(error -> code(error, IoError.SRS_CHECKPOINT_UNPROVEN));
+            assertThat(f.published).isEmpty();
+            assertThat(f.saved).isEmpty();
+        }
+    }
+
+    @Test void completeFirstMetadataUsesOneCommittedEpochForAllModels() {
+        var f = new Fixture();
+        var receipt = f.firstEpoch(1, f.chain, "capture", f.actual.keySet(), null);
+        var attempted = new AtomicBoolean();
+        try (var writer = f.firstWriter(() -> {
+            assertThat(attempted.getAndSet(true)).isFalse();
+            return receipt;
+        })) {
+            writer.prepare(f.actual);
+            writer.prepare(f.actual);
+            assertThat(attempted).isTrue();
+            assertThat(writer.opened()).isEqualTo(receipt);
+            assertThat(f.published.keySet()).hasSize(f.actual.size())
+                    .allSatisfy(key -> assertThat(key.captureEpoch()).isOne());
+            assertThat(f.saved).isEmpty();
+        }
+    }
+
+    private enum UnprovenFirstEpoch { EPOCH, CHAIN, CAPTURE, SELECTION, RESUME_TOKEN }
+
+    @ParameterizedTest @EnumSource(UnprovenFirstEpoch.class)
+    void firstMetadataCannotUseAnUnprovenEpochReceipt(UnprovenFirstEpoch mismatch) {
+        var f = new Fixture();
+        var selection = f.actual.keySet();
+        var receipt = switch (mismatch) {
+            case EPOCH -> f.firstEpoch(2, f.chain, "capture", selection, null);
+            case CHAIN -> f.firstEpoch(1, "another-chain", "capture", selection, null);
+            case CAPTURE -> f.firstEpoch(1, f.chain, "another-capture", selection, null);
+            case SELECTION -> f.firstEpoch(1, f.chain, "capture", Set.of("orders"), null);
+            case RESUME_TOKEN -> f.firstEpoch(1, f.chain, "capture", selection,
+                    new SourceResumeOverride("cut", 0, Instant.EPOCH));
+        };
+        try (var writer = f.firstWriter(() -> receipt)) {
+            assertThatThrownBy(() -> writer.prepare(f.actual))
+                    .satisfies(error -> code(error, IoError.SRS_CHECKPOINT_UNPROVEN));
+            assertThatThrownBy(writer::opened).satisfies(error -> code(error, IoError.SRS_CHECKPOINT_UNPROVEN));
+            assertThat(f.published).isEmpty();
+            assertThat(f.saved).isEmpty();
+        }
+    }
+
+    @Test void aCapabilityDeclarationUsesTheWholeWriterSelectionAndPrecedesSourcePublication() {
+        var f = new Fixture();
+        var writer = f.writer();
+        var probes = new java.util.concurrent.atomic.AtomicInteger();
+        var full = new CdcEventCapability(CdcEventCapability.Emission.SUPPORTED, CdcEventCapability.BeforeImage.FULL);
+        var expected = Map.of(Op.UPDATE, full);
+        f.capabilityProbe = (config, start) -> {
+            assertThat(config.streams()).containsExactlyInAnyOrder("orders", "quiet");
+            assertThat(start).isEqualTo(CaptureStart.earliest());
+            assertThat(f.published).isEmpty();
+            probes.incrementAndGet();
+            return Map.of("orders", expected, "unselected", expected);
+        };
+        f.beforeSourceStart = () -> {
+            assertThat(f.log.declarations).containsExactlyInAnyOrder(
+                    new CapabilityDeclaration(f.ring("orders"), 2, FENCE, expected),
+                    new CapabilityDeclaration(f.ring("quiet"), 2, FENCE, Map.of()));
+            assertThat(f.saved).isEmpty();
+        };
+        try (var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(),
+                CaptureStart.earliest(), new CaptureHealth())) {
+            writer.prepare(f.actual);
+            assertThat(probes).hasValue(1);
+            assertThat(f.log.declarations).hasSize(2);
+        }
+    }
+
+    @Test void firstWriterDeclarationsWaitForTheCommittedEpochAndCompleteModels() {
+        var f = new Fixture();
+        f.actual.keySet().forEach(table -> SHARED_LOG.stores.put(f.ring(table), f.log));
+        var receipt = f.firstEpoch(1, f.chain, "capture", f.actual.keySet(), null);
+        var committed = new AtomicBoolean();
+        var writer = f.firstWriter(() -> {
+            assertThat(f.log.declarations).isEmpty();
+            committed.set(true);
+            return receipt;
+        });
+        f.capabilityProbe = (config, start) -> {
+            assertThat(committed).isFalse();
+            return Map.of();
+        };
+        f.beforeSourceStart = () -> {
+            assertThat(committed).isTrue();
+            assertThat(f.published).hasSize(2);
+            assertThat(f.log.declarations).hasSize(2).allSatisfy(declaration -> {
+                assertThat(declaration.epoch()).isOne();
+                assertThat(declaration.fence()).isEqualTo(FENCE);
+                assertThat(declaration.evidence()).isEmpty();
+            });
+        };
+        try (var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(),
+                CaptureStart.present(), new CaptureHealth())) {
+            assertThat(writer.opened()).isEqualTo(receipt);
+        }
+    }
+
+    @Test void aTimedOutProbeCannotPublishItsLaterResultIntoTheRunningWriter() throws Exception {
+        var f = new Fixture();
+        var writer = f.writer();
+        var ended = new CountDownLatch(1);
+        f.capabilityProbe = (config, start) -> {
+            try {
+                new CountDownLatch(1).await();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } finally {
+                ended.countDown();
+            }
+            var full = new CdcEventCapability(CdcEventCapability.Emission.SUPPORTED, CdcEventCapability.BeforeImage.FULL);
+            return Map.of("orders", Map.of(Op.UPDATE, full));
+        };
+        try (var source = writer.start(f.port(writer, new AtomicReference<>(), true), f.config(),
+                CaptureStart.present(), new CaptureHealth())) {
+            assertThat(ended.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(f.log.declarations).hasSize(2)
+                    .allSatisfy(declaration -> assertThat(declaration.evidence()).isEmpty());
+        }
+    }
 
     @Test void actualModelsPrecedeEventsAndCheckpointIncludesQuietTablesAndActualPerTableSequences() {
         var f = new Fixture(); var writer = f.writer(); var callback = new AtomicReference<CaptureListener>();
@@ -338,6 +482,118 @@ class SrsCaptureWriterTest {
         }
     }
 
+    @Test void aFailedTailCloseLeavesAnIndependentNativeOpeningFree() throws Exception {
+        var f = new Fixture();
+        var closeEntered = new java.util.concurrent.CountDownLatch(1);
+        var allowClose = new java.util.concurrent.CountDownLatch(1);
+        var firstFailure = new IllegalStateException("original startup refused");
+        var secondFailure = new IllegalStateException("independent startup reached its own source");
+        class Opening implements CapturePort, AutoCloseable {
+            @Override public Subscription cdc(CaptureConfig config, CaptureStart start, CaptureListener listener) {
+                throw firstFailure;
+            }
+            @Override public CaptureBatch snapshot(CaptureConfig config) { throw secondFailure; }
+            @Override public ConnectionReport testConnection(CaptureConfig config) { throw new AssertionError(); }
+            @Override public DiscoveredSchema discoverSchema(CaptureConfig config) { throw new AssertionError(); }
+            @Override public void close() {
+                closeEntered.countDown();
+                try { assertThat(allowClose.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue(); }
+                catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+            }
+        }
+        try (var unit = new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(f.chains, f.models, SHARED_LOG, unusedConsumers), member);
+                var callers = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var blocked = callers.submit(() -> unit.startTail(SCOPE, f.opened, FENCE, f.config(),
+                    CaptureStart.present(), writer -> new Opening(), () -> {}));
+            try {
+                assertThat(closeEntered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                var independent = callers.submit(() -> unit.beginSnapshotOnly(
+                        f.config().at(new io.tapstate.core.model.PipelineNode("independent", "input")), 1,
+                        new CapturePort() {
+                            @Override public Subscription cdc(CaptureConfig config, CaptureStart start, CaptureListener listener) { throw new AssertionError(); }
+                            @Override public CaptureBatch snapshot(CaptureConfig config) { throw secondFailure; }
+                            @Override public ConnectionReport testConnection(CaptureConfig config) { throw new AssertionError(); }
+                            @Override public DiscoveredSchema discoverSchema(CaptureConfig config) { throw new AssertionError(); }
+                        }, new CaptureHandoff() {
+                            @Override public void accept(Envelope row) { }
+                            @Override public void loaded(String table) { }
+                        }, () -> {}));
+                assertThatThrownBy(() -> independent.get(1, java.util.concurrent.TimeUnit.SECONDS))
+                        .isInstanceOf(java.util.concurrent.ExecutionException.class).hasCause(secondFailure);
+                assertThat(blocked).isNotDone();
+            } finally { allowClose.countDown(); }
+            assertThatThrownBy(() -> blocked.get(5, java.util.concurrent.TimeUnit.SECONDS)).hasCause(firstFailure);
+        }
+    }
+
+    @Test void aTailClosedBeforeStartupPublicationCannotLeaveAScheduledCheckpoint() throws Exception {
+        var f = new Fixture();
+        f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));
+        var startupCaller = new AtomicReference<Thread>();
+        var acknowledged = new AtomicBoolean();
+        var sourceClosed = new AtomicBoolean();
+        var finalGuardEntered = new CountDownLatch(1);
+        var allowPublication = new CountDownLatch(1);
+        Runnable owner = () -> {
+            if (Thread.currentThread() != startupCaller.get() || !acknowledged.compareAndSet(true, false)) return;
+            finalGuardEntered.countDown();
+            try { assertThat(allowPublication.await(5, TimeUnit.SECONDS)).isTrue(); }
+            catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(interrupted);
+            }
+        };
+        try (var unit = new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(f.chains, f.models, SHARED_LOG, unusedConsumers), member);
+                var callers = Executors.newFixedThreadPool(2)) {
+            var starting = callers.submit(() -> {
+                startupCaller.set(Thread.currentThread());
+                return unit.startTail(SCOPE, f.opened, FENCE, f.config(), CaptureStart.present(), writer -> new CapturePort() {
+                    @Override public Subscription cdc(CaptureConfig config, CaptureStart start, CaptureListener listener) {
+                        writer.prepare(f.actual);
+                        ((CaptureStartedListener) listener).onStart(new SourcePosition("seam"));
+                        return new Subscription() {
+                            @Override public void acknowledge(SourcePosition position) { acknowledged.set(true); }
+                            @Override public void close() { sourceClosed.set(true); }
+                        };
+                    }
+                    @Override public CaptureBatch snapshot(CaptureConfig config) { throw new AssertionError(); }
+                    @Override public ConnectionReport testConnection(CaptureConfig config) { throw new AssertionError(); }
+                    @Override public DiscoveredSchema discoverSchema(CaptureConfig config) { throw new AssertionError(); }
+                }, owner);
+            });
+            try {
+                assertThat(finalGuardEntered.await(5, TimeUnit.SECONDS)).isTrue();
+                var stopping = callers.submit(() -> unit.stopOpenings(owner));
+                boolean closedBeforePublication;
+                try {
+                    stopping.get(500, TimeUnit.MILLISECONDS);
+                    closedBeforePublication = sourceClosed.get();
+                } catch (TimeoutException serializedWithStartup) {
+                    closedBeforePublication = false;
+                }
+                allowPublication.countDown();
+                boolean returnedTail = true;
+                try { starting.get(5, TimeUnit.SECONDS); }
+                catch (ExecutionException failed) {
+                    assertThat(failed.getCause()).isInstanceOf(TapstateException.class);
+                    returnedTail = false;
+                }
+                stopping.get(5, TimeUnit.SECONDS);
+                assertThat(sourceClosed).isTrue();
+                unit.stopOpenings(owner);
+                var scheduler = NativeSrsCaptureRunUnit.class.getDeclaredField("checkpoints");
+                scheduler.setAccessible(true);
+                assertThat(((ScheduledThreadPoolExecutor) scheduler.get(unit)).getQueue())
+                        .as("original source closed before publication: %s; startup returned a tail: %s",
+                                closedBeforePublication, returnedTail).isEmpty();
+                if (closedBeforePublication) assertThat(returnedTail).isFalse();
+            } finally { allowPublication.countDown(); }
+        }
+    }
+
     @Test void sampledRecoveryKeepsOriginalBodiesAndPublishesActualNewEpochObservations() {
         var f = new Fixture(); var refs = new TreeMap<String, SrsTableCheckpoint>();
         for (String name : f.actual.keySet()) {
@@ -389,6 +645,9 @@ class SrsCaptureWriterTest {
         final Map<String, SourceTable> actual = Map.of("orders", table("orders"), "quiet", table("quiet"));
         final Map<SrsModelKey, SrsModel> published = new LinkedHashMap<>(); final List<SrsCaptureCheckpoint> saved = new ArrayList<>();
         final Log log = new Log(); boolean conflict; int loadCalls; SrsChainState opened = state(0, null);
+        java.util.function.BiFunction<CaptureConfig, CaptureStart, Map<String, Map<Op, CdcEventCapability>>> capabilityProbe =
+                (config, start) -> Map.of();
+        Runnable beforeSourceStart = () -> {};
         SrsChainState state(long revision, SrsCaptureCheckpoint checkpoint) { return new SrsChainState(chain, "capture", null, 2, actual.keySet(), actual.keySet(), revision, checkpoint, checkpoint == null ? null : Instant.EPOCH, 0, 0); }
         CaptureConfig config() { return new CaptureConfig("connector", Map.of(), List.copyOf(actual.keySet())); }
         String ring(String table) { return SrsRingbuffer.ringName(chain, table); }
@@ -399,11 +658,25 @@ class SrsCaptureWriterTest {
                 if (!active.get()) throw new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
             }, false, batchCheckpoints);
         }
+        SrsChainState firstEpoch(long epoch, String chainId, String captureId, Set<String> serving,
+                SourceResumeOverride override) {
+            return new SrsChainState(chainId, captureId, null, epoch, actual.keySet(), serving,
+                    0, null, null, 0, 0, override);
+        }
+        SrsCaptureWriter firstWriter(java.util.function.Supplier<SrsChainState> publish) {
+            var unopened = firstEpoch(0, chain, "capture", Set.of(), null);
+            return new SrsCaptureWriter(SCOPE, unopened, FENCE, new SrsStores(chains, models, SHARED_LOG, unusedConsumers),
+                    member, () -> {}, false, true, actual.keySet(), publish);
+        }
         CapturePort port(SrsCaptureWriter writer, AtomicReference<CaptureListener> callback, boolean prepare) {
             return new CapturePort() {
                 @Override public CaptureBatch snapshot(CaptureConfig config) { throw new AssertionError(); }
+                @Override public Map<String, Map<Op, CdcEventCapability>> cdcCapabilities(CaptureConfig config, CaptureStart start) {
+                    return capabilityProbe.apply(config, start);
+                }
                 @Override public Subscription cdc(CaptureConfig config, CaptureStart start, CaptureListener listener) {
                     if (prepare) writer.prepare(actual); callback.set(listener);
+                    beforeSourceStart.run();
                     ((CaptureStartedListener)listener).onStart(start instanceof CaptureStart.Resume resume ? resume.position() : new SourcePosition("seam"));
                     return () -> {};
                 }
@@ -441,9 +714,17 @@ class SrsCaptureWriterTest {
             @Override public boolean publishServingTables(String c, long e, Set<String> t, WorkloadClaimFence f) { throw new AssertionError(); }
         };
     }
+    private record CapabilityDeclaration(String ring, long epoch, WorkloadClaimFence fence,
+                                         Map<Op, CdcEventCapability> evidence) {}
+
     private static final class Log implements SrsLogStore {
         final Map<String, Long> high = new ConcurrentHashMap<>(); final Map<String, Map<Long, SrsLogRecord>> rows = new ConcurrentHashMap<>();
         Runnable afterBatch = () -> {};
+        final List<CapabilityDeclaration> declarations = new ArrayList<>();
+        @Override public void declareCdcCapabilities(String ring, long epoch, WorkloadClaimFence fence,
+                Map<Op, CdcEventCapability> evidence) {
+            declarations.add(new CapabilityDeclaration(ring, epoch, fence, evidence));
+        }
         @Override public void store(String ring, long seq, SrsLogRecord record) { rows.computeIfAbsent(ring, ignored -> new ConcurrentHashMap<>()).put(seq, record); high.merge(ring, seq, Math::max); }
         @Override public void storeAll(String ring, long first, List<SrsLogRecord> values) { for (int i = 0; i < values.size(); i++) store(ring, first + i, values.get(i)); afterBatch.run(); }
         @Override public Optional<SrsLogRecord> load(String ring, long seq) { return Optional.ofNullable(rows.getOrDefault(ring, Map.of()).get(seq)); }
@@ -452,6 +733,11 @@ class SrsCaptureWriterTest {
     }
     private static final class DispatchLog implements SrsLogStore {
         final Map<String, Log> stores = new ConcurrentHashMap<>();
+        @Override public void declareCdcCapabilities(String ring, long epoch, WorkloadClaimFence fence,
+                Map<Op, CdcEventCapability> evidence) {
+            var target = stores.get(ring);
+            if (target != null) target.declareCdcCapabilities(ring, epoch, fence, evidence);
+        }
         @Override public void store(String r, long s, SrsLogRecord v) { stores.get(r).store(r, s, v); }
         @Override public void storeAll(String r, long s, List<SrsLogRecord> v) { stores.get(r).storeAll(r, s, v); }
         @Override public Optional<SrsLogRecord> load(String r, long s) { return stores.get(r).load(r, s); }

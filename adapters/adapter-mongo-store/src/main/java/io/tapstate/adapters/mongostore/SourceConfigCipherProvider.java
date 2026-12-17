@@ -3,6 +3,11 @@ package io.tapstate.adapters.mongostore;
 /** Supplies the cached keyring for reads and a freshly verified keyring for each Source write. */
 interface SourceConfigCipherProvider {
 
+    /** Can verify the original key row from the same CONFIG snapshot as an encrypted Source. */
+    interface Snapshot extends SourceConfigCipherProvider {
+        SourceConfigCipher requireCurrent(org.bson.Document row);
+    }
+
     SourceConfigCipher current();
 
     SourceConfigCipher refresh();
@@ -23,6 +28,11 @@ interface SourceConfigCipherProvider {
 
     default boolean fenceWrite(SourceConfigWriteScope scope, String keyId) {
         return true;
+    }
+
+    /** Verifies the active keyring in an active transaction without taking a write lock on cluster_keys. */
+    default boolean verifyKeyInTransaction(SourceConfigWriteScope scope, String keyId) {
+        return fenceWrite(scope, keyId);
     }
 
     static SourceConfigCipherProvider fixed(SourceConfigCipher cipher) {

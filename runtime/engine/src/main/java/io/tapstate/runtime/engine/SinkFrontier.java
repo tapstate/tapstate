@@ -49,12 +49,12 @@ interface SinkFrontier {
     void bound(Watermark bound, SinkAck ack);
 
     /**
-     * How far each chain's bound runs ahead of the position this frontier reached, keyed by chain; empty
-     * where there is no such distance to report.
+     * How far each chain's bound runs ahead of the position this frontier reached, keyed by chain.
+     * A chain is omitted when its distance is unmeasured.
      *
      * <p>This is what tells apart the two ways a frontier stalls, which are acted on from opposite ends. A
      * chain held back by changes still pending upstream has a bound that stops climbing, so the frontier
-     * sits right on it and reports no distance however long the stall lasts — the work is upstream, on
+     * sits right on it and reports a measured zero however long the stall lasts — the work is upstream, on
      * whatever is holding those changes. A chain whose bound keeps climbing over positions it was never
      * given reports a distance that grows, and nothing upstream is stuck at all — it is short of positions
      * to advance to, and only supplying them shortens it. Without the number the two are one symptom.
@@ -67,8 +67,8 @@ interface SinkFrontier {
      *
      * <p>This says a frontier has stopped, which {@link #gaps()} cannot: a chain held back by pending
      * changes upstream reports a distance of zero, and so does one keeping up perfectly. Read together
-     * they are a diagnosis — this one says something is pinned and for how long, the distance says which
-     * of the two pins it is. Neither alone is actionable, and the duration is the one that decides
+     * they are a diagnosis — this one says something is pinned and for how long, and a measured distance
+     * identifies the cause. Neither alone is actionable, and the duration is the one that decides
      * urgency: what a pinned durable position is racing is the source's retention window, which is kept
      * in time and not in positions.
      */

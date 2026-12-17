@@ -82,12 +82,9 @@ import java.util.stream.Stream;
  *
  * <h2>What its tail can and cannot see</h2>
  *
- * <p>No read position is ever handed to a connector - the product passes a null offset to both reads -
- * so this tail has nowhere to resume from and replays the table from the beginning on its first poll.
- * The rows the snapshot already carried are therefore delivered twice. That is not a defect to paper
- * over here: it is the same overlap the product's own snapshot-to-cdc seam leaves, and an idempotent
- * upsert on the discovered key is what absorbs it. A specification that counts rows after both phases
- * is asserting exactly that absorption.
+ * <p>By default the tail replays the table from the beginning. The snapshot and tail overlap, and an
+ * idempotent upsert on the discovered key absorbs the repeated rows. A scenario that needs snapshot
+ * output followed by an idle tail can opt in to starting at the file's current high-water mark.
  *
  * <p>The tail sees rows appear; it does not see rows change or vanish. Detecting those in a flat file
  * would mean diffing every row on every poll, and no specification needs it yet.
@@ -168,6 +165,8 @@ public class CsvConnector implements TapConnector {
      * read of nothing, and counting polls would make the ledger a measure of how long the case ran.
      */
     private static final String READ_WITNESS = "read_witness";
+    private static final String RESUME_OFFSETS = "resume_offsets";
+    private static final String POSITIONED_START_HEARTBEAT = "positioned_start_heartbeat";
     /**
      * A test affordance naming a directory through which a case holds a schema discovery part way through
      * reading a resource of this connector's own jar: the discovery reads the resource's first bytes,
@@ -207,6 +206,9 @@ public class CsvConnector implements TapConnector {
      * waits outside the table's lock, so the table's other writers are not held with it.
      */
     private static final String HOLD = "hold";
+
+    /** Lets a static source fixture start its live tail after the snapshot's existing rows. */
+    private static final String START_AFTER_EXISTING_ROWS = "start_after_existing_rows";
 
     /** The column every table a case seeds is named by. */
     private static final String ID_COLUMN = "id";
@@ -303,14 +305,20 @@ public class CsvConnector implements TapConnector {
                 })
                 .supportStreamRead((context, tables, offset, size, consumer) -> {
                     mintTheIdentityOnce(context);
-                    tail(context, tables, consumer);
+                    tail(context, tables, offset, consumer);
                 })
                 // A streaming source states where its stream stands, and this one does the same. A snapshot
                 // samples it before reading its first row and hands it on as the seam the tail joins at; a
                 // source that names no position leaves that join to guesswork, which a snapshot followed by
                 // a tail refuses rather than papers over. Every stream-capable connector the ecosystem ships
                 // declares this -- the only ones that do not are its own benchmark fixtures.
-                .supportTimestampToStreamOffset((context, startTime) -> highWaterMarks(context))
+                .supportTimestampToStreamOffset((context, startTime) -> {
+                    Path holds = configuredDirectory(context, HOLD);
+                    if (holds != null) {
+                        waitWhileHeld(holds.resolve("offset"), holds.resolve("held-offset-" + ProcessHandle.current().pid()));
+                    }
+                    return highWaterMarks(context, tableNames(context));
+                })
                 .supportWriteRecord((context, events, table, consumer) ->
                         consumer.accept(write(context, events, table)))
                 .supportClearTable((context, event) -> clear(context, event.getTableId()))
@@ -450,8 +458,23 @@ public class CsvConnector implements TapConnector {
      * Cancellation arrives as an interrupt, a {@code stop}, or both; either ends the loop, because a
      * tail that outlived its cancel would hold the connector's loader open behind it.
      */
-    private void tail(TapConnectionContext context, List<String> tables, StreamReadConsumer consumer) {
+    private void tail(TapConnectionContext context, List<String> tables, Object offset, StreamReadConsumer consumer) {
         Map<String, Long> delivered = new LinkedHashMap<>();
+        var connection = context.getConnectionConfig();
+        boolean resumeOffsets = connection != null && Boolean.parseBoolean(String.valueOf(connection.getObject(RESUME_OFFSETS)));
+        if (resumeOffsets) {
+            if (!(offset instanceof Map<?, ?> positions)) throw new IllegalArgumentException("expected saved table offsets");
+            var ends = highWaterMarks(context, tables);
+            for (String table : tables) {
+                if (!(positions.get(table) instanceof Number saved) || saved.longValue() < 0 || saved.longValue() > ends.get(table))
+                    throw new IllegalArgumentException("table offset is unavailable: " + table);
+                rejectExpiredOffset(context, table, saved.longValue());
+                delivered.put(table, saved.longValue());
+                noteRead(context, "offsets", table, saved.longValue());
+            }
+        } else if (connection != null && Boolean.parseBoolean(String.valueOf(connection.getObject(START_AFTER_EXISTING_ROWS)))) {
+            delivered.putAll(highWaterMarks(context, tables));
+        }
         consumer.streamReadStarted();
         if (cdcRejected(context)) {
             // The stream started, then dies - the read-side mirror of a rejected write. The product wraps
@@ -463,6 +486,11 @@ public class CsvConnector implements TapConnector {
             TapLogger.error("CsvConnector", CDC_STREAM_DIED_ALOUD);
             throw new IllegalStateException(
                     "the '" + FAIL_CDC + "' setting makes this source's cdc stream fail");
+        }
+        if (resumeOffsets && Boolean.parseBoolean(String.valueOf(connection.getObject(POSITIONED_START_HEARTBEAT)))
+                && !stopped && !Thread.currentThread().isInterrupted()) {
+            // The supplied position was accepted for every table. Report it even when there are no changes.
+            consumer.accept(List.of(), new LinkedHashMap<>(delivered));
         }
         while (!stopped && !Thread.currentThread().isInterrupted()) {
             for (String table : tables) {
@@ -476,7 +504,7 @@ public class CsvConnector implements TapConnector {
                 }
                 if (!fresh.isEmpty()) {
                     noteRead(context, "tail", table, fresh.size());
-                    consumer.accept(fresh, null);
+                    consumer.accept(fresh, resumeOffsets ? new LinkedHashMap<>(delivered) : null);
                 }
             }
             if (!pausedBetweenPolls(POLL_MILLIS)) {
@@ -486,18 +514,33 @@ public class CsvConnector implements TapConnector {
         consumer.streamReadEnded();
     }
 
+    private static void rejectExpiredOffset(TapConnectionContext context, String table, long offset) {
+        Path holds = configuredDirectory(context, HOLD);
+        if (holds == null) return;
+        Path retentionFloor = holds.resolve("retained-from-" + table);
+        if (!Files.exists(retentionFloor)) return;
+        try {
+            long earliest = Long.parseLong(Files.readString(retentionFloor).strip());
+            if (offset < earliest) {
+                noteRead(context, "expired-offset", table, offset);
+                throw new IllegalArgumentException("saved offset " + offset + " for " + table
+                        + " predates retained offset " + earliest + "; explicitly run a full load to rebuild the target");
+            }
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+    }
+
     /**
      * Where each table's tail stands right now: the highest ordering column value the file currently
      * holds, and zero for a table with no rows yet. Serializable on purpose -- a recorded position is
      * written down and read back by a later run, so it outlives the process that sampled it.
      *
-     * <p>This connector does not yet resume from one: its tail re-reads from the beginning and the sink
-     * absorbs the overlap, so the value is honest about where the stream stood without being acted on.
-     * Making the tail start here is what a resume witness needs, and it belongs with that witness.
+     * <p>The default tail replays the table. Fixtures can opt in to starting at this position.
      */
-    private static LinkedHashMap<String, Long> highWaterMarks(TapConnectionContext context) {
+    private static LinkedHashMap<String, Long> highWaterMarks(TapConnectionContext context, List<String> tables) {
         LinkedHashMap<String, Long> marks = new LinkedHashMap<>();
-        for (String table : tableNames(context)) {
+        for (String table : tables) {
             long high = 0;
             for (Map<String, Object> row : rows(file(context, table))) {
                 high = Math.max(high, idOf(row));
@@ -1227,7 +1270,7 @@ public class CsvConnector implements TapConnector {
      * A connection that named no witness directory notes nothing, so every other specification driving
      * this connector is untouched.
      */
-    private static void noteRead(TapConnectionContext context, String phase, String table, int rows) {
+    private static void noteRead(TapConnectionContext context, String phase, String table, long value) {
         Object configured = context.getConnectionConfig() == null
                 ? null
                 : context.getConnectionConfig().getObject(READ_WITNESS);
@@ -1235,8 +1278,9 @@ public class CsvConnector implements TapConnector {
             return;
         }
         long pid = ProcessHandle.current().pid();
-        Path ledger = Path.of(String.valueOf(configured)).resolve("reads-" + pid + ".tsv");
-        String line = pid + "\t" + phase + "\t" + table + "\t" + rows + System.lineSeparator();
+        String ledgerType = phase.equals("offsets") ? "offsets" : "reads";
+        Path ledger = Path.of(String.valueOf(configured)).resolve(ledgerType + "-" + pid + ".tsv");
+        String line = pid + "\t" + phase + "\t" + table + "\t" + value + System.lineSeparator();
         try {
             Files.createDirectories(ledger.getParent());
             try (FileOutputStream out = new FileOutputStream(ledger.toFile(), true)) {

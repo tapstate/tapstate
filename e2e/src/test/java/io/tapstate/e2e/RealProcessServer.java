@@ -1,5 +1,8 @@
 package io.tapstate.e2e;
 
+import com.sun.jdi.Bootstrap;
+import com.sun.jdi.VirtualMachine;
+
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetAddress;
@@ -10,6 +13,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.regex.Pattern;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -47,6 +51,13 @@ final class RealProcessServer implements ServerHandle {
     // Keep closed reservations too: a delayed launch or cleanup must never refer to a port handed
     // to a later launch in this JVM. Open reservations protect members not yet launched from reuse.
     private static final Map<Integer, Socket> PORT_RESERVATIONS = new LinkedHashMap<>();
+    private static final int FIRST_FIXTURE_PORT = 10_000;
+    private static final int FIXTURE_PORT_LIMIT = 20_000;
+    private static final int PORTS_PER_BLOCK = 100;
+    private static final Map<Integer, java.nio.channels.FileLock> PORT_BLOCKS = new LinkedHashMap<>();
+    private static java.nio.channels.FileChannel portBlockFile;
+    private static int nextFixturePort = java.util.concurrent.ThreadLocalRandom.current()
+            .nextInt(FIRST_FIXTURE_PORT, FIXTURE_PORT_LIMIT);
 
     private final Process process;
     private Runnable beforeClose = () -> { };
@@ -57,6 +68,8 @@ final class RealProcessServer implements ServerHandle {
     // witness's to keep or clear.
     private final boolean ownsStagingDirectory;
     private boolean closeRequested;
+    private boolean forcedDuringClose;
+    private boolean exitedBeforeCloseRequest;
     private long closeRequestedAt;
     private ClusterLifecycleProbe.Facts lifecycle;
 
@@ -131,7 +144,22 @@ final class RealProcessServer implements ServerHandle {
 
     static RealProcessServer startPrepared(String configurationUri, String listenAddress, Path stagingDirectory,
             IntFunction<List<String>> extraArguments) {
-        RealProcessServer server = launchingPrepared(configurationUri, listenAddress, stagingDirectory, extraArguments);
+        return awaitPrepared(launchingPrepared(configurationUri, listenAddress, stagingDirectory, extraArguments));
+    }
+
+    static RealProcessServer startPrepared(String configurationUri, Path jar, Path stagingDirectory,
+            IntFunction<List<String>> extraArguments) {
+        return awaitPrepared(launching(configurationUri, null, jar, LOOPBACK,
+                ClusterMemberJvm.DEFAULT.arguments(), stagingDirectory, extraArguments));
+    }
+
+    static RealProcessServer startObserved(String uri, IntFunction<List<String>> arguments) {
+        try (var launch = preparePrepared(uri, LOOPBACK, null, arguments, ProcessKeyAttempts.LIVE)) {
+            return awaitPrepared(launch.launch());
+        }
+    }
+
+    private static RealProcessServer awaitPrepared(RealProcessServer server) {
         try {
             server.awaitReady();
             return server;
@@ -151,13 +179,18 @@ final class RealProcessServer implements ServerHandle {
     static RealProcessServer launchingPrepared(String configurationUri, String listenAddress, Path stagingDirectory,
             IntFunction<List<String>> extraArguments) {
         return launching(configurationUri, null, bootJar(), listenAddress,
-                List.of("-Xmx768m", "-XX:ActiveProcessorCount=2"), stagingDirectory, extraArguments);
+                ClusterMemberJvm.DEFAULT.arguments(), stagingDirectory, extraArguments);
     }
 
     /** Real Cloud Bootstrap in a separate JVM; only its external SDK boundary is a fixture. */
     static RealProcessServer startCloudFixture(String configurationUri,String cluster,Path seeds) {
+        return startCloudFixture(configurationUri, cluster, seeds, null);
+    }
+
+    /** Keeps a Cloud installation's local connector artifacts across its process replacements. */
+    static RealProcessServer startCloudFixture(String configurationUri, String cluster, Path seeds, Path stagingDirectory) {
         var server=launching(configurationUri,null,bootJar(),LOOPBACK,
-                List.of("-Xmx768m","-XX:ActiveProcessorCount=2"),null,port -> List.of(
+                List.of("-Xmx768m","-XX:ActiveProcessorCount=2"),stagingDirectory,port -> List.of(
                         "--tapstate.cloud.cluster-id="+cluster,"--tapstate.cluster.node-id=restart-node",
                         "--tapstate.hz.member-port=0","--tapstate.hz.jet.cooperative-thread-count=2",
                         "--tapstate.connectors.seed-dir="+seeds,"--logging.level.root=ERROR",
@@ -301,12 +334,22 @@ final class RealProcessServer implements ServerHandle {
     /** Retains native storage admission while the scenario selects the child JVM's original runtime shape. */
     static RealProcessServer startPreparedInJvm(String configurationUri, List<String> jvmOptions,
             IntFunction<List<String>> extraArguments) {
-        return healthy(launchingPreparedInJvm(configurationUri, jvmOptions, extraArguments));
+        return startPreparedInJvm(configurationUri, jvmOptions, null, extraArguments);
+    }
+
+    static RealProcessServer startPreparedInJvm(String configurationUri, List<String> jvmOptions, Path stagingDirectory,
+            IntFunction<List<String>> extraArguments) {
+        return healthy(launchingPreparedInJvm(configurationUri, jvmOptions, stagingDirectory, extraArguments));
     }
 
     static RealProcessServer launchingPreparedInJvm(String configurationUri, List<String> jvmOptions,
             IntFunction<List<String>> extraArguments) {
-        return launching(configurationUri, null, bootJar(), LOOPBACK, jvmOptions, null, extraArguments);
+        return launchingPreparedInJvm(configurationUri, jvmOptions, null, extraArguments);
+    }
+
+    static RealProcessServer launchingPreparedInJvm(String configurationUri, List<String> jvmOptions, Path stagingDirectory,
+            IntFunction<List<String>> extraArguments) {
+        return launching(configurationUri, null, bootJar(), LOOPBACK, jvmOptions, stagingDirectory, extraArguments);
     }
 
     /**
@@ -357,8 +400,31 @@ final class RealProcessServer implements ServerHandle {
 
     static PreparedLaunch preparePrepared(String configurationUri, String listenAddress, Path stagingDirectory,
             IntFunction<List<String>> extraArguments) {
-        return prepare(configurationUri, null, bootJar(), listenAddress,
-                List.of("-Xmx768m", "-XX:ActiveProcessorCount=2"), stagingDirectory, extraArguments, null);
+        return preparePrepared(configurationUri, listenAddress, stagingDirectory, extraArguments, List.of());
+    }
+
+    static PreparedLaunch preparePrepared(String configurationUri, String listenAddress, Path stagingDirectory,
+            IntFunction<List<String>> extraArguments, List<String> extraJvmOptions) {
+        return preparePrepared(configurationUri, listenAddress, stagingDirectory, extraArguments, extraJvmOptions, bootJar());
+    }
+
+    static PreparedLaunch preparePrepared(String configurationUri, String listenAddress, Path stagingDirectory,
+            IntFunction<List<String>> extraArguments, List<String> extraJvmOptions, Path jar) {
+        return preparePrepared(configurationUri, listenAddress, stagingDirectory, extraArguments,
+                ClusterMemberJvm.DEFAULT, extraJvmOptions, jar);
+    }
+
+    static PreparedLaunch preparePrepared(String configurationUri, String listenAddress, Path stagingDirectory,
+            IntFunction<List<String>> extraArguments, ClusterMemberJvm memberJvm, List<String> extraJvmOptions) {
+        return preparePrepared(configurationUri, listenAddress, stagingDirectory, extraArguments,
+                memberJvm, extraJvmOptions, bootJar());
+    }
+
+    private static PreparedLaunch preparePrepared(String configurationUri, String listenAddress, Path stagingDirectory,
+            IntFunction<List<String>> extraArguments, ClusterMemberJvm memberJvm, List<String> extraJvmOptions, Path jar) {
+        var jvmOptions = new ArrayList<>(memberJvm.arguments());
+        jvmOptions.addAll(extraJvmOptions);
+        return prepare(configurationUri, null, jar, listenAddress, jvmOptions, stagingDirectory, extraArguments, null);
     }
 
     private static PreparedLaunch prepare(String storeUri, String operatorStateDatabase, Path jar,
@@ -579,6 +645,25 @@ final class RealProcessServer implements ServerHandle {
      * two members did a piece of one-time work, and how often - and the store records how far that work
      * got rather than who did it, so the account the server gave of itself is the only place to look.
      */
+    VirtualMachine attachDebugger() throws Exception {
+        return attachDebugger(output());
+    }
+
+    static VirtualMachine attachDebugger(Path log) throws Exception {
+        var port = Pattern.compile("Listening for transport dt_socket at address: (\\d+)").matcher(Files.readString(log));
+        // After disconnecting, JDWP can listen on a new ephemeral port.
+        String latestPort = null;
+        while (port.find()) latestPort = port.group(1);
+        if (latestPort == null) throw new AssertionError("No owned JDWP startup in " + log);
+        var connector = Bootstrap.virtualMachineManager().attachingConnectors().stream()
+                .filter(c -> c.name().equals("com.sun.jdi.SocketAttach")).findFirst().orElseThrow();
+        var args = connector.defaultArguments();
+        args.get("hostname").setValue("127.0.0.1");
+        args.get("port").setValue(latestPort);
+        args.get("timeout").setValue("5000");
+        return connector.attach(args);
+    }
+
     Path output() {
         return output;
     }
@@ -603,6 +688,10 @@ final class RealProcessServer implements ServerHandle {
     /** Whether it is still running, so a witness waiting on it can tell waiting from waiting forever. */
     boolean isAlive() {
         return process.isAlive();
+    }
+
+    boolean exitsWithin(Duration window) throws InterruptedException {
+        return process.waitFor(window.toNanos(), TimeUnit.NANOSECONDS);
     }
 
     /** Waits for all startup runners, not merely the earlier Tomcat health response. */
@@ -663,11 +752,20 @@ final class RealProcessServer implements ServerHandle {
     /** Requests this owned process's polite exit without waiting for another member. */
     synchronized void requestClose() {
         if (closeRequested) return;
+        exitedBeforeCloseRequest = !process.isAlive();
         closeRequestedAt = System.nanoTime();
         closeRequested = true;
         process.destroy();
         observe(ClusterLifecycleProbe.Phase.QUIT_REQUESTED);
         ClusterFixtureTiming.phase(process, ClusterFixtureTiming.Phase.QUIT_RETURNED);
+    }
+
+    synchronized boolean exitedBeforeCloseRequest() {
+        return exitedBeforeCloseRequest;
+    }
+
+    boolean forcedDuringClose() {
+        return forcedDuringClose;
     }
 
     /** Confirms exit under the original grace and forced-exit budgets before discarding staging. */
@@ -693,6 +791,7 @@ final class RealProcessServer implements ServerHandle {
             }
             ClusterFixtureTiming.phase(process, ClusterFixtureTiming.Phase.GRACE_RETURNED);
             if (!exited) {
+                forcedDuringClose = true;
                 process.destroyForcibly();
                 observe(ClusterLifecycleProbe.Phase.FORCE_REQUESTED);
                 ClusterFixtureTiming.phase(process, ClusterFixtureTiming.Phase.FORCE_RETURNED);
@@ -773,11 +872,12 @@ final class RealProcessServer implements ServerHandle {
         try {
             ClusterFixtureTiming.spawnBegin(port);
             releaseLaunchPorts(port, extraArguments);
-            return new ProcessBuilder(command)
+            var builder = new ProcessBuilder(command)
                     .directory(workingDirectory.toFile())
                     .redirectErrorStream(true)
-                    .redirectOutput(output.toFile())
-                    .start();
+                    .redirectOutput(output.toFile());
+            ClusterMemberJvm.isolateLaunchOptions(builder, jvmOptions);
+            return builder.start();
         } catch (IOException e) {
             throw new UncheckedIOException("could not launch " + jar, e);
         }
@@ -811,7 +911,7 @@ final class RealProcessServer implements ServerHandle {
         }
     }
 
-    private static Path bootJar() {
+    static Path bootJar() {
         String configured = System.getProperty(BOOT_JAR_PROPERTY);
         if (configured == null || configured.isBlank()) {
             throw new AssertionError(
@@ -844,28 +944,47 @@ final class RealProcessServer implements ServerHandle {
 
     private static synchronized int freePort() {
         try {
-            while (true) {
+            for (int tried = 0; tried < FIXTURE_PORT_LIMIT - FIRST_FIXTURE_PORT; tried++) {
+                int port = nextFixturePort++;
+                if (nextFixturePort == FIXTURE_PORT_LIMIT) nextFixturePort = FIRST_FIXTURE_PORT;
+                if (PORT_RESERVATIONS.containsKey(port) || !claimPortBlock(port)) continue;
                 Socket socket = new Socket();
                 try {
-                    // Members bind a routable address, links bind loopback, and HTTP can bind both.
-                    // Disallow address reuse so the reservation owns the port on every local address.
-                    // A bound client socket reserves without listening to a member's discovery dials.
+                    // Keep listener handoff ports outside OS client-ephemeral ranges and the
+                    // fixture's 20000-29999 member-outbound range. Startup may take several seconds
+                    // after release, during which bind(0) client connections could steal the port.
                     socket.setReuseAddress(false);
-                    socket.bind(new InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0));
-                    int port = socket.getLocalPort();
-                    if (!PORT_RESERVATIONS.containsKey(port)) {
-                        PORT_RESERVATIONS.put(port, socket);
-                        return port;
-                    }
+                    socket.bind(new InetSocketAddress(InetAddress.getByName("0.0.0.0"), port));
+                    PORT_RESERVATIONS.put(port, socket);
+                    return port;
+                } catch (java.net.BindException occupied) {
+                    socket.close();
                 } catch (IOException failure) {
                     socket.close();
                     throw failure;
                 }
-                socket.close();
             }
+            throw new IOException("all fixture listener ports are reserved or occupied");
         } catch (IOException e) {
             throw new UncheckedIOException("could not reserve a port for the server", e);
         }
+    }
+
+    /** One file channel retains disjoint port blocks for this fixture JVM's entire lifetime. */
+    private static boolean claimPortBlock(int port) throws IOException {
+        int block = (port - FIRST_FIXTURE_PORT) / PORTS_PER_BLOCK;
+        if (PORT_BLOCKS.containsKey(block)) return true;
+        if (portBlockFile == null) {
+            Path file = Path.of(System.getProperty("java.io.tmpdir"),
+                    "tapstate-e2e-listener-port-blocks-" + System.getProperty("user.name"));
+            portBlockFile = java.nio.channels.FileChannel.open(file,
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.READ,
+                    java.nio.file.StandardOpenOption.WRITE);
+        }
+        var lock = portBlockFile.tryLock(block, 1, false);
+        if (lock == null) return false;
+        PORT_BLOCKS.put(block, lock);
+        return true;
     }
 
     /** Releases only a reservation made here, immediately before its listener takes the port. */

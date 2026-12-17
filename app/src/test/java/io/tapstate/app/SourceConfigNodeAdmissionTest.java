@@ -43,7 +43,8 @@ class SourceConfigNodeAdmissionTest {
         cluster.setBootstrapMinMembers(2);
         ControlEndpointProperties control = new ControlEndpointProperties();
         control.setAdvertiseUrl("http://10.20.0.11:8080");
-        BeforeMemberProperties properties = new BeforeMemberProperties(order);
+        HazelcastProperties properties = new HazelcastProperties();
+        AssertionError beforeConstruction = new AssertionError("member construction boundary reached");
         properties.setBindAddress("10.20.0.11");
         properties.getDiscovery().setMode(HazelcastProperties.DiscoveryMode.TCP_IP);
         properties.getDiscovery().getTcpIp().setSeeds(List.of("10.20.0.12:5701"));
@@ -54,10 +55,10 @@ class SourceConfigNodeAdmissionTest {
         RejectingKeyring keyring = new RejectingKeyring(claims, order, other);
         var membersBefore = new HashSet<>(Hazelcast.getAllHazelcastInstances());
 
-        assertThatThrownBy(() -> attemptMember(properties, cluster, control, claims, keyring))
-                .isSameAs(properties.beforeConstruction);
+        assertThatThrownBy(() -> attemptMember(properties, cluster, control, claims, keyring, order, beforeConstruction))
+                .isSameAs(beforeConstruction);
 
-        assertThat(order).containsExactly("reserve-identity", "member-configuration");
+        assertThat(order).containsExactly("reserve-identity", "member-construction");
         assertThat(keyring.candidate).isNull(); assertThat(keyring.ackTtl).isNull();
         var released = claims.read(new WorkloadClaimKey(cluster.getId(), WorkloadClaimType.NODE_SESSION, cluster.getNodeId())).orElseThrow();
         assertThat(released.leased()).isFalse();
@@ -73,15 +74,16 @@ class SourceConfigNodeAdmissionTest {
     void aSingleProfileReservesItsOriginalNodeAndNeverAcknowledgesTheConfigurationKey() {
         InMemoryWorkloadClaimStore claims = new InMemoryWorkloadClaimStore();
         List<String> order = new ArrayList<>();
-        BeforeMemberProperties properties = new BeforeMemberProperties(order);
+        HazelcastProperties properties = new HazelcastProperties();
+        AssertionError beforeConstruction = new AssertionError("member construction boundary reached");
         ClusterProperties cluster = new ClusterProperties();
         RejectingKeyring keyring = new RejectingKeyring(claims, order);
         var membersBefore = new HashSet<>(Hazelcast.getAllHazelcastInstances());
 
-        assertThatThrownBy(() -> attemptMember(properties, cluster, new ControlEndpointProperties(), claims, keyring))
-                .isSameAs(properties.beforeConstruction);
+        assertThatThrownBy(() -> attemptMember(properties, cluster, new ControlEndpointProperties(), claims, keyring, order,
+                beforeConstruction)).isSameAs(beforeConstruction);
 
-        assertThat(order).containsExactly("read-existing-identity", "read-existing-identity", "member-configuration");
+        assertThat(order).containsExactly("read-existing-identity", "read-existing-identity", "member-construction");
         var released = claims.read(new WorkloadClaimKey("single-existing-cluster", WorkloadClaimType.NODE_SESSION, "single-existing-cluster")).orElseThrow();
         assertThat(released.leased()).isFalse(); assertThat(released.claim().owner().bootId()).isNotBlank();
         assertThat(keyring.candidate).isNull();
@@ -90,18 +92,19 @@ class SourceConfigNodeAdmissionTest {
     }
 
     private static void attemptMember(HazelcastProperties properties, ClusterProperties cluster,
-            ControlEndpointProperties control, WorkloadClaimStore claims, SourceConfigKeyringSession keyring) {
+            ControlEndpointProperties control, WorkloadClaimStore claims, SourceConfigKeyringSession keyring,
+            List<String> order, AssertionError beforeConstruction) {
         DefaultListableBeanFactory beans = new DefaultListableBeanFactory();
         ClusterIdentityStore identities = new ClusterIdentityStore() {
             private ClusterIdentity identity = cluster.getProfile() == ClusterProperties.Profile.SINGLE ? new ClusterIdentity("single-existing-cluster") : null;
 
             @Override public Optional<ClusterIdentity> find() {
-                if (cluster.getProfile() == ClusterProperties.Profile.SINGLE) ((BeforeMemberProperties) properties).order.add("read-existing-identity");
+                if (cluster.getProfile() == ClusterProperties.Profile.SINGLE) order.add("read-existing-identity");
                 return Optional.ofNullable(identity);
             }
 
             @Override public ClusterIdentity createIfAbsent(ClusterIdentity proposed) {
-                ((BeforeMemberProperties) properties).order.add("reserve-identity");
+                order.add("reserve-identity");
                 if (identity == null) identity = proposed;
                 return identity;
             }
@@ -117,26 +120,14 @@ class SourceConfigNodeAdmissionTest {
             member = new HazelcastConfiguration().hazelcastMember(properties, cluster, control,
                     null, null, null, null, NestSettings.defaults(), null, null, null,
                     beans.getBeanProvider(ClusterIdentityStore.class), beans.getBeanProvider(WorkloadClaimStore.class),
-                    new ClusterMembershipGate(cluster), BootId.fresh(), beans.getBeanProvider(StorePort.class), beans.getBeanProvider(ClusterMembershipStore.class));
+                    new ClusterMembershipGate(cluster), BootId.fresh(), beans.getBeanProvider(StorePort.class),
+                    beans.getBeanProvider(ClusterMembershipStore.class), config -> {
+                        order.add("member-construction");
+                        throw beforeConstruction;
+                    });
             throw new AssertionError("The admission test must stop before constructing a member");
         } finally {
             if (member != null) member.shutdown();
-        }
-    }
-
-    private static final class BeforeMemberProperties extends HazelcastProperties {
-        private final List<String> order;
-        private final AssertionError beforeConstruction = new AssertionError("member construction boundary reached");
-
-        BeforeMemberProperties(List<String> order) {
-            this.order = order;
-        }
-
-        @Override String getClusterName() {
-            // Preflight never reads this property; memberConfig does so before invoking the real factory.
-            // A failure here must clean the reserved node claim without binding any sockets.
-            order.add("member-configuration");
-            throw beforeConstruction;
         }
     }
 

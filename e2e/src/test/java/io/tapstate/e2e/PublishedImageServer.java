@@ -1,5 +1,8 @@
 package io.tapstate.e2e;
 
+import com.github.dockerjava.api.model.Bind;
+import com.github.dockerjava.api.model.Volume;
+import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.BindMode;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
@@ -7,14 +10,20 @@ import org.testcontainers.containers.startupcheck.OneShotStartupCheckStrategy;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.utility.DockerImageName;
 import org.testcontainers.utility.MountableFile;
+import org.bson.Document;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.stream.Stream;
 
 /**
@@ -95,6 +104,67 @@ final class PublishedImageServer implements ServerHandle {
         return new PublishedImageServer(container, workspace);
     }
 
+    static PublishedImageServer startNative(String imageRef, Network network, String volume,
+            Path workspace, Path candidateJar) {
+        GenericContainer<?> container = new GenericContainer<>(DockerImageName.parse(imageRef))
+                .withNetwork(network)
+                .withExposedPorts(SERVER_PORT)
+                .withEnv("JAVA_TOOL_OPTIONS", "-Xmx768m -XX:ActiveProcessorCount=2")
+                .withEnv("TAPSTATE_CONNECTORS_ALSO_ACCEPT_IDS", E2eConnectorJar.CONNECTOR_ID)
+                .withCommand("--role=all", "--tapstate.hz.jet.cooperative-thread-count=2",
+                        "--tapstate.installation.directory=" + NativeUpgradeInstallation.INSTALLATION)
+                .waitingFor(Wait.forHttp("/healthz").forPort(SERVER_PORT).forStatusCode(200)
+                        .withStartupTimeout(STARTUP_BUDGET));
+        if (workspace != null) {
+            openToTheImagesUser(workspace);
+            container.withFileSystemBind(workspace.toString(), workspace.toString(), BindMode.READ_WRITE);
+        }
+        if (candidateJar != null) {
+            container.withFileSystemBind(candidateJar.toString(), NativeUpgradeInstallation.IMAGE_JAR,
+                    BindMode.READ_ONLY);
+        }
+        container.withCreateContainerCmdModifier(command -> {
+            var host = command.getHostConfig();
+            var binds = new ArrayList<Bind>();
+            if (host.getBinds() != null) binds.addAll(List.of(host.getBinds()));
+            binds.add(new Bind(volume,
+                    new Volume(NativeUpgradeInstallation.STATE)));
+            host.withBinds(binds.toArray(Bind[]::new));
+        });
+        container.start();
+        return new PublishedImageServer(container, workspace);
+    }
+
+    String containerId() {
+        return container.getContainerId();
+    }
+
+    void awaitStorageEntry(String expected) {
+        try (var http = HttpClient.newHttpClient()) {
+            var request = HttpRequest.newBuilder(baseUrl().resolve("/auth/storage-entry"))
+                    .timeout(Duration.ofSeconds(5)).GET().build();
+            Await.until("the released installation entry " + expected, BOOTSTRAP_BUDGET, () -> {
+                try {
+                    var response = http.send(request, HttpResponse.BodyHandlers.ofString());
+                    return response.statusCode() == 200
+                            && expected.equals(Document.parse(response.body()).getString("entry"));
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("interrupted while reading the storage entry", failure);
+                }
+            }, this::logs);
+        }
+    }
+
+    void stopGracefully() {
+        var docker = DockerClientFactory.instance().client();
+        docker.stopContainerCmd(containerId()).withTimeout(30).exec();
+        long exit = docker.inspectContainerCmd(containerId()).exec().getState().getExitCodeLong();
+        if (exit != 0) throw new AssertionError("server did not shut down cleanly: exit " + exit + "\n" + logs());
+    }
+
     /**
      * Widens the workspace so the image's own user can use it, before it is mounted.
      *
@@ -111,7 +181,11 @@ final class PublishedImageServer implements ServerHandle {
      */
     private static void openToTheImagesUser(Path workspace) {
         try (Stream<Path> tree = Files.walk(workspace)) {
+            var hostOwner = Files.getOwner(workspace);
             for (Path path : tree.toList()) {
+                // A prior native server owns its output files on Linux. The handover container
+                // already made those accessible; the host cannot change their mode again.
+                if (Files.isSymbolicLink(path) || !hostOwner.equals(Files.getOwner(path))) continue;
                 Files.setPosixFilePermissions(path, PosixFilePermissions.fromString(
                         Files.isDirectory(path) ? "rwxrwxrwx" : "rw-rw-rw-"));
             }
@@ -173,8 +247,19 @@ final class PublishedImageServer implements ServerHandle {
 
     @Override
     public void close() {
-        container.stop();
-        handBackTheWorkspace();
+        try {
+            Path scenes = Path.of(System.getProperty("tapstate.e2e.build-directory", "target"), "failure-scenes");
+            Files.createDirectories(scenes);
+            Files.writeString(scenes.resolve("published-image-" + containerId() + ".log"), logs());
+        } catch (IOException failure) {
+            throw new UncheckedIOException("could not retain the published image server log", failure);
+        } finally {
+            try {
+                container.stop();
+            } finally {
+                if (workspace != null) handBackTheWorkspace();
+            }
+        }
     }
 
     /**

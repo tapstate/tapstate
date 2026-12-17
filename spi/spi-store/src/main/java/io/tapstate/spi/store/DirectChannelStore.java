@@ -1,6 +1,7 @@
 package io.tapstate.spi.store;
 
 import io.tapstate.core.event.ChainPosition;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
@@ -20,10 +21,32 @@ public interface DirectChannelStore {
     List<DirectBatch> pending(DirectChannelContext context,long epoch);
     OptionalLong beginCapture(DirectChannelContext context,long expectedRevision,long expectedEpoch,
                              WorkloadClaimFence originalCapture,WorkloadClaimFence originalPipeline);
-    boolean confirmAnchor(DirectChannelContext context,long epoch,String sourcePosition,
+    /** Publish all successor windows and their original resume anchors in one transaction. */
+    default void beginRetainedCaptures(Map<String, DirectChannelProgress> stopped,
+            Map<String, WorkloadClaimFence> captures, WorkloadClaimFence pipeline, SinkPreparationStore.MatchFieldChange change) {
+        throw new io.tapstate.core.common.TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+    }
+    default boolean confirmAnchor(DirectChannelContext context,long epoch,String sourcePosition,
+                          WorkloadClaimFence originalCapture,WorkloadClaimFence originalPipeline) {
+        return confirmAnchor(context,epoch,sourcePosition,null,originalCapture,originalPipeline);
+    }
+    boolean confirmAnchor(DirectChannelContext context,long epoch,String sourcePosition,Instant initialStartAt,
                           WorkloadClaimFence originalCapture,WorkloadClaimFence originalPipeline);
     boolean pinSnapshot(DirectChannelContext context,long expectedRevision,long snapshotEpoch,String sourcePosition,WorkloadClaimFence originalPipeline);
     boolean beginWriterRun(DirectChannelContext context,long epoch,String runId,Map<String,List<String>> expected,WorkloadClaimFence originalPipeline);
     boolean recordBatch(DirectBatch original,long expectedRecordedThrough,WorkloadClaimFence originalCapture,WorkloadClaimFence originalPipeline);
     boolean advanceWriter(DirectChannelContext context,long epoch,String runId,String table,String writer,WriterProgress report,WorkloadClaimFence originalPipeline);
+
+    /** Returns one ordered outcome per original report after its owning store has committed. */
+    default List<WriterProgressOutcome> advanceWriters(DirectChannelContext context, long epoch, String runId,
+            List<WriterProgressUpdate> reports, WorkloadClaimFence originalPipeline) {
+        var outcomes = new java.util.ArrayList<WriterProgressOutcome>(reports.size());
+        boolean stopped = false;
+        for (var report : reports) {
+            boolean committed = !stopped && advanceWriter(context, epoch, runId, report.table(), report.writerId(), report.progress(), originalPipeline);
+            outcomes.add(new WriterProgressOutcome(committed, null));
+            if (!committed) stopped = true;
+        }
+        return List.copyOf(outcomes);
+    }
 }

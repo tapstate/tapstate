@@ -57,6 +57,7 @@ final class WriterRunStart implements ProcessorMetaSupplier {
 
     @Override
     public void init(Context context) throws Exception {
+        JetLiveExecution.recordPlannedExecution(context);
         acks.beginRun(context.hazelcastInstance(), new SinkAckFactory.ExecutionWriters(context.jobId(), context.executionId(), roster));
         delegate.init(context);
     }

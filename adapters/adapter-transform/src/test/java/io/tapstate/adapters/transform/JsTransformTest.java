@@ -24,6 +24,17 @@ import org.junit.jupiter.api.Test;
  */
 class JsTransformTest {
 
+    @Test
+    void boundedScriptsCountBothEmittedAndReturnedRows() {
+        var row = Envelope.insert(1L, "orders", Map.of("id", 1), null);
+        try (var allowed = new JsPort("function process(r, ctx) { ctx.emit(r); return r; }", 2);
+                var refused = new JsPort("function process(r, ctx) { ctx.emit(r); ctx.emit(r); return r; }", 2)) {
+            assertThat(allowed.transform(row)).hasSize(2);
+            assertThatThrownBy(() -> refused.transform(row)).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(TransformError.ROW_EXPANSION_LIMIT));
+        }
+    }
+
     private static TransformPort js(String script) {
         return StatelessTransforms.js(script);
     }
@@ -310,7 +321,7 @@ class JsTransformTest {
         assertThatThrownBy(() -> js("function filter(r) { return true; }"))
                 .isInstanceOf(TapstateException.class)
                 .satisfies(thrown -> assertThat(((TapstateException) thrown).code().code())
-                        .isEqualTo("transform.script-no-process"));
+                        .isEqualTo("TS0450004"));
     }
 
     @Test
@@ -319,7 +330,7 @@ class JsTransformTest {
         assertThatThrownBy(() -> js("function process(r, ctx) { return "))
                 .isInstanceOf(TapstateException.class)
                 .satisfies(thrown -> assertThat(((TapstateException) thrown).code().code())
-                        .isEqualTo("transform.script-compile-failed"));
+                        .isEqualTo("TS0450002"));
     }
 
     @Test
@@ -332,7 +343,7 @@ class JsTransformTest {
                 .isInstanceOf(TapstateException.class)
                 .satisfies(thrown -> {
                     TapstateException e = (TapstateException) thrown;
-                    assertThat(e.code().code()).isEqualTo("transform.script-failed");
+                    assertThat(e.code().code()).isEqualTo("TS0450005");
                     assertThat(String.valueOf(e.args().get("detail"))).contains("boom");
                 });
     }
@@ -346,7 +357,7 @@ class JsTransformTest {
         assertThatThrownBy(() -> js.transform(row))
                 .isInstanceOf(TapstateException.class)
                 .satisfies(thrown -> assertThat(((TapstateException) thrown).code().code())
-                        .isEqualTo("transform.script-output-invalid"));
+                        .isEqualTo("TS0450006"));
     }
 
     @Test
@@ -360,7 +371,7 @@ class JsTransformTest {
         assertThatThrownBy(() -> js.transform(row))
                 .isInstanceOf(TapstateException.class)
                 .satisfies(thrown -> assertThat(((TapstateException) thrown).code().code())
-                        .isEqualTo("transform.script-output-invalid"));
+                        .isEqualTo("TS0450006"));
     }
 
     @Test
@@ -372,7 +383,7 @@ class JsTransformTest {
         assertThatThrownBy(() -> js.transform(row))
                 .isInstanceOf(TapstateException.class)
                 .satisfies(thrown -> assertThat(((TapstateException) thrown).code().code())
-                        .isEqualTo("transform.script-output-invalid"));
+                        .isEqualTo("TS0450006"));
     }
 
     @Test

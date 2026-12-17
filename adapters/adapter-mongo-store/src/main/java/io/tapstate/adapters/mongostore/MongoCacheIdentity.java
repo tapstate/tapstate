@@ -49,7 +49,7 @@ final class MongoCacheIdentity {
         transaction(session -> {
             requireReady(session); new MongoCacheBusinessIdentity(database, business).requireValidationPreparation(session, operation);
             var row = schemas.find(session, new Document("_id", "business")).first();
-            if (Integer.valueOf(2).equals(row.get("installedVersion"))) {
+            if (row.containsKey("validation")) {
                 var marker = requireValidationOperation(row, business, operation);
                 if (configurationComplete && READY.equals(marker.get("phase"))) return null;
             } else {
@@ -70,8 +70,18 @@ final class MongoCacheIdentity {
         });
     }
 
-    private void requireStoppedClaims(ClientSession session, io.tapstate.spi.store.CacheBusinessScope business) {
+    void verifyStoppedBusiness(io.tapstate.spi.store.CacheBusinessScope business) {
+        transaction(session -> {
+            requireReady(session);
+            new MongoCacheBusinessIdentity(database, business).requireReady(session);
+            requireStoppedClaims(session, business);
+            return null;
+        });
+    }
+
+    void requireStoppedClaims(ClientSession session, io.tapstate.spi.store.CacheBusinessScope business) {
         var unsafe = new Document("_id.clusterId", business.clusterId()).append("$or", java.util.List.of(
+                new Document("leaseUntil", java.util.Date.from(io.tapstate.spi.store.ProcessNodeSession.PROCESS_OWNED)),
                 new Document("leaseUntil", new Document("$not", new Document("$type", "date"))),
                 new Document("$expr", new Document("$gt", java.util.List.of("$leaseUntil", "$$NOW")))));
         if (SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).find(session, unsafe)
@@ -88,10 +98,11 @@ final class MongoCacheIdentity {
                     var row = schemas.find(session, new Document("_id", "business")).first();
                     var marker = requireValidationOperation(row, business, operation);
                     if (READY.equals(marker.get("phase"))) return null;
+                    requireStoppedClaims(session, business);
                     fence(session);
                     MongoValidationSchema.requireAbsent(database, MongoValidationSchema.CACHE);
                     MongoValidationSchema.create(session, database, MongoValidationSchema.CACHE);
-                    if (schemas.updateOne(session, new Document("_id", "business").append("installedVersion", 2).append("validation", marker),
+                    if (schemas.updateOne(session, new Document("_id", "business").append("installedVersion", row.get("installedVersion")).append("validation", marker),
                             new Document("$set", new Document("validation", MongoValidationSchema.marker(operation, READY, 0, business)))).getMatchedCount() != 1)
                         throw refused();
                     active.run(); return null;
@@ -99,6 +110,7 @@ final class MongoCacheIdentity {
             }
         });
         MongoValidationSchema.requireReady(database, false);
+        MongoValidationSchema.verify(database, MongoValidationSchema.CACHE);
     }
 
     /** The retained first transaction is also the continuation boundary after an interrupted upgrade. */
@@ -108,14 +120,16 @@ final class MongoCacheIdentity {
         transaction(session -> {
             active.run(); requireReady(session);
             var row = schemas.find(session, new Document("_id", "business")).first();
-            if (row != null && Integer.valueOf(1).equals(row.get("installedVersion")) && !row.containsKey("validation")) {
+            if (row != null && (Integer.valueOf(1).equals(row.get("installedVersion"))
+                    || MongoCacheClusterRecoveryPreparation.published(row)) && !row.containsKey("validation")) {
                 new MongoCacheBusinessIdentity(database, business).requireAdmissionState(session);
                 fence(session);
                 requireStoppedClaims(session, business);
                 MongoValidationSchema.requireAbsent(database, MongoValidationSchema.CACHE);
                 if (SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).find(session, new Document("_id.clusterId", business.clusterId())
                         .append("_id.resourceType", io.tapstate.spi.store.WorkloadClaimType.VALIDATION.name())).limit(1).first() != null) throw refused();
-                if (schemas.updateOne(session, row, new Document("$set", new Document("installedVersion", 2)
+                int version = MongoCacheClusterRecoveryPreparation.published(row) ? MongoCacheClusterRecoveryPreparation.VERSION : 2;
+                if (schemas.updateOne(session, row, new Document("$set", new Document("installedVersion", version)
                         .append("validation", MongoValidationSchema.marker(operation, PREPARING, 0, business)))).getMatchedCount() != 1) throw refused();
             } else requireValidationOperation(row, business, operation);
             active.run(); return null;
@@ -123,15 +137,13 @@ final class MongoCacheIdentity {
     }
 
     private static Document requireValidationOperation(Document row, io.tapstate.spi.store.CacheBusinessScope scope, String operation) {
-        if (row == null || !Integer.valueOf(2).equals(row.get("installedVersion")) || !(row.get("validation") instanceof Document value))
-            throw MongoValidationSchema.unreadable("version");
-        var marker = MongoValidationSchema.validateMarker(value);
+        var marker = MongoValidationSchema.cacheMarker(row);
         if (!operation.equals(marker.get("operationId")) || !scope.equals(MongoValidationSchema.scope(marker)) || marker.getLong("initializedPipelines") != 0)
             throw refused();
         return marker;
     }
     <T> T transaction(Function<ClientSession, T> operation) {
-        return StoreIo.call(() -> rawTransaction(operation));
+        return MongoStructureFailureScope.call(client, null, () -> StoreIo.call(() -> rawTransaction(operation)));
     }
 
     <T> T transaction(MongoReadBudget budget, Function<ClientSession, T> operation) {
@@ -140,7 +152,10 @@ final class MongoCacheIdentity {
 
     private <T> T rawTransaction(Function<ClientSession, T> operation) {
         try (var session = client.startSession()) {
-            return session.withTransaction(() -> operation.apply(session), TRANSACTION);
+            return session.withTransaction(() -> {
+                MongoStructureFailureScope.beginCallback();
+                return operation.apply(session);
+            }, TRANSACTION);
         }
     }
 
@@ -148,6 +163,43 @@ final class MongoCacheIdentity {
         Document row = requireIdentity(session);
         if (!READY.equals(row.get("authPhase"))) throw fenced();
         requireSchema(session, READY, AUTH_VERSION, row.getString("authPreparationId"));
+    }
+
+    void requireRequestReady(MongoReadBudget budget) {
+        if (MongoValidationClaimObservation.lacksSnapshotRead(client)) {
+            transaction(budget, session -> { requireReady(session); return null; });
+            return;
+        }
+        StoreIo.run(() -> {
+            budget.requireRemaining();
+            var selected = budget.database(database).withReadConcern(ReadConcern.SNAPSHOT);
+            var row = SystemCollections.CACHE_IDENTITY.on(selected).aggregate(java.util.List.of(
+                    new Document("$match", new Document("_id", "cluster")),
+                    new Document("$project", new Document("identity", "$$ROOT")),
+                    new Document("$lookup", new Document("from", schemas.getNamespace().getCollectionName())
+                            .append("pipeline", java.util.List.of(new Document("$match", new Document("_id", "auth")),
+                                    new Document("$limit", 2)))
+                            .append("as", "schema")))).first();
+            if (row != null) {
+                var records = row.getList("schema", Document.class);
+                if (!"cluster".equals(row.get("identity", Document.class).get("_id"))
+                        || records.size() > 1 || (!records.isEmpty() && !"auth".equals(records.getFirst().get("_id")))) {
+                    transaction(budget, session -> { requireReady(session); return null; });
+                    return;
+                }
+            }
+            var markers = row == null ? java.util.List.<Document>of() : row.getList("schema", Document.class);
+            requireRequestReady(row == null ? null : row.get("identity", Document.class),
+                    markers.isEmpty() ? null : markers.getFirst());
+            budget.requireRemaining();
+        });
+    }
+
+    /** Validates pre-loaded identity and auth schema documents inside a read-only request snapshot. */
+    void requireRequestReady(Document identityRow, Document schemaRow) {
+        Document admitted = checkedIdentity(identityRow);
+        if (!READY.equals(admitted.get("authPhase"))) throw fenced();
+        requireSchema(schemaRow, READY, AUTH_VERSION, admitted.getString("authPreparationId"));
     }
 
     /** Every security-changing request competes with generation publication on this same cache document. */
@@ -160,20 +212,6 @@ final class MongoCacheIdentity {
                 new Document("$inc", new Document("authWriteFence", 1L))).getMatchedCount() != 1) {
             throw new IllegalStateException("cache authentication identity changed within its transaction snapshot");
         }
-    }
-
-    /** Request admission takes the existing publication fence and returns its pre-update identity in one command. */
-    Document admitRequest(ClientSession session) {
-        var filter = scopeFilter(expected).append("authPhase", READY).append("authWriteFence",
-                new Document("$type", "long").append("$gte", 0L).append("$lt", Long.MAX_VALUE));
-        Document row = identity.findOneAndUpdate(session, filter, new Document("$inc", new Document("authWriteFence", 1L)),
-                new com.mongodb.client.model.FindOneAndUpdateOptions().returnDocument(com.mongodb.client.model.ReturnDocument.BEFORE));
-        if (row == null) throw fenced();
-        return checkedIdentity(row);
-    }
-
-    void requireRequestSchema(Document row, Document admitted) {
-        requireSchema(row, READY, AUTH_VERSION, admitted.getString("authPreparationId"));
     }
 
     /** Only an explicitly authorized first preparation may create missing facts; ordinary loads never call this. */

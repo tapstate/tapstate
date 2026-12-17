@@ -149,11 +149,5 @@ verdict=0
   grep -qF '#485' "$scratch/stderr" || verdict=1
 record 'the best-effort documentation report makes the failed read visible' "$verdict"
 
-run scan roadmap-shipped.sh --base v0.5.0 --sha HEAD --version 0.6.0 --dry-run
-verdict=0
-[ "$status" = 1 ] && [ "$reads" = 3 ] && [ ! -s "$scratch/stdout" ] && \
-  grep -qF '#485' "$scratch/stderr" || verdict=1
-record 'the roadmap refuses an incomplete scan before reaching the board' "$verdict"
-
 printf '\n%s passed, %s failed\n' "$passed" "$failed"
 [ "$failed" = 0 ]

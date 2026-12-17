@@ -37,7 +37,9 @@ import java.util.Optional;
  * swap on an unseeded pipeline are caller ordering errors — surfaced bare (an {@code
  * IllegalStateException}), not laundered into an io code that would hide the defect.
  */
-public final class MongoStateStore implements StateStore {
+public final class MongoStateStore implements StateStore, StateStore.UnscopedStopAdmissions {
+
+    private static final String STOP_ADMISSION = "unscopedStopAdmission";
 
     private static final FindOneAndUpdateOptions RETURN_AFTER =
             new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER);
@@ -59,9 +61,32 @@ public final class MongoStateStore implements StateStore {
 
     @Override
     public Optional<CheckpointDoc> read(String pipelineId) {
+        return readRow(pipelineId).map(MongoStateStore::toCheckpoint);
+    }
+
+    @Override
+    public Optional<Reading> readForStopAdmission(String pipelineId) {
+        return readRow(pipelineId).map(document -> {
+            var checkpoint = toCheckpoint(document);
+            return new Reading(checkpoint, firstStopAdmissionEpoch(document, checkpoint));
+        });
+    }
+
+    private Optional<Document> readRow(String pipelineId) {
         Objects.requireNonNull(pipelineId, "pipelineId");
-        Document document = StoreIo.call(() -> collection.find(new Document("_id", pipelineId)).first());
-        return document == null ? Optional.empty() : Optional.of(toCheckpoint(document));
+        return Optional.ofNullable(StoreIo.call(() -> collection.find(new Document("_id", pipelineId)).first()));
+    }
+
+    private static Long firstStopAdmissionEpoch(Document document, CheckpointDoc checkpoint) {
+        if (!document.containsKey(STOP_ADMISSION)) return null;
+        if (!(document.get(STOP_ADMISSION) instanceof Document admission)
+                || !(admission.get("firstEpoch") instanceof Long first)
+                || !(admission.get("checkpointEpoch") instanceof Long at)
+                || first < 0 || first >= at || at > checkpoint.epoch()) {
+            throw new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                    Map.of("id", checkpoint.pipelineId(), "field", STOP_ADMISSION), null);
+        }
+        return at == checkpoint.epoch() ? first : null;
     }
 
     @Override
@@ -94,12 +119,26 @@ public final class MongoStateStore implements StateStore {
         Objects.requireNonNull(pipelineId, "pipelineId");
         Objects.requireNonNull(nextStateJson, "nextStateJson");
         Objects.requireNonNull(touchTime, "touchTime");
-        // The atomic fence: swap the state and bump the epoch only where the stored epoch still equals
-        // the writer's expectation. This is the sole legal transition write.
-        Document filter = new Document("_id", pipelineId).append("epoch", expectedEpoch);
-        Document update = new Document("$set",
-                new Document("stateJson", nextStateJson).append("touchMillis", touchTime.toEpochMilli()))
+        var update = new Document("$set", new Document("stateJson", nextStateJson)
+                .append("touchMillis", touchTime.toEpochMilli()))
+                .append("$unset", new Document(STOP_ADMISSION, ""))
                 .append("$inc", new Document("epoch", 1L));
+        return swap(pipelineId, expectedEpoch, update);
+    }
+
+    @Override
+    public CasOutcome admitStop(Reading original, Instant at) {
+        var checkpoint = original.checkpoint();
+        long first = original.firstAdmissionEpoch() == null ? checkpoint.epoch() : original.firstAdmissionEpoch();
+        var admission = new Document("firstEpoch", first)
+                .append("checkpointEpoch", Math.addExact(checkpoint.epoch(), 1));
+        var update = new Document("$set", new Document("touchMillis", at.toEpochMilli()).append(STOP_ADMISSION, admission))
+                .append("$inc", new Document("epoch", 1L));
+        return swap(checkpoint.pipelineId(), checkpoint.epoch(), update);
+    }
+
+    private CasOutcome swap(String pipelineId, long expectedEpoch, Document update) {
+        Document filter = new Document("_id", pipelineId).append("epoch", expectedEpoch);
         Document applied = StoreIo.call(() -> collection.findOneAndUpdate(filter, update, RETURN_AFTER));
         if (applied != null) {
             return new CasOutcome.Applied(toCheckpoint(applied));

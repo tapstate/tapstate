@@ -23,21 +23,80 @@ public interface DesiredStore {
     /** Upserts the desired intent for its pipeline id (last write wins). */
     void save(DesiredState desired);
 
+    /** Writes an intent when no captured preparation is available, retaining whether the user chose Start. */
+    default void saveExplicitStart(DesiredState desired) {
+        save(desired);
+    }
+
+    default void saveExplicitStart(DesiredState desired, String analyticsActorId) {
+        saveExplicitStart(desired);
+    }
+
     /** Returns the current desired intent for a pipeline, or empty if none is set. */
     Optional<DesiredState> read(String pipelineId);
 
     record StartIntent(Optional<DesiredState> desired, Optional<PipelineIntentScope> scope, long revision) {}
-    record StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs) {}
+    record ClearingStopIntent(StartIntent original, boolean prepared) {}
+    record StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs, PipelineRunAttempt.Dimensions dimensions,
+            String analyticsActorId) {
+        public StartPreparation {
+            analyticsActorId = PipelineRunAttempt.sanitizeActorId(analyticsActorId);
+        }
+
+        public StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs) {
+            this(scope, inputs, PipelineRunAttempt.Dimensions.EMPTY, null);
+        }
+
+        public StartPreparation(PipelineIntentScope scope, PipelinePreparationInputs inputs, PipelineRunAttempt.Dimensions dimensions) {
+            this(scope, inputs, dimensions, null);
+        }
+
+        public StartPreparation withAnalyticsActorId(String actorId) {
+            return new StartPreparation(scope, inputs, dimensions, actorId);
+        }
+    }
 
     record StartEntry(io.tapstate.core.model.PipelineResource pipeline, StartIntent intent, Optional<CheckpointDoc> checkpoint) {}
 
     default Optional<StartEntry> startEntry(String pipelineId) { return Optional.empty(); }
+
+    /** Attempts a retained Start with definition validation and the intent fence in the same transaction. */
+    default boolean commitRetainedStart(DesiredState desired, StartIntent original, StartPreparation preparation) {
+        return false;
+    }
 
     /** A deferred native start validates this captured definition before background preparation. */
     default boolean defersStart(DesiredState desired, StartIntent original, Optional<StartPreparation> preparation) { return false; }
 
     default StartIntent readForStart(String pipelineId) {
         return new StartIntent(read(pipelineId), Optional.empty(), 0);
+    }
+
+    /** Reads the current intent and the coordinates a retained transition must still match. */
+    default StartIntent readForRetainedTransition(String pipelineId) {
+        return readForStart(pipelineId);
+    }
+
+    /** Writes against the observed intent, or returns false if the store only supports a plain upsert. */
+    default boolean commitRetainedTransition(DesiredState desired, StartIntent original) {
+        return false;
+    }
+
+    default boolean commitRetainedTransition(DesiredState desired, StartIntent original, boolean stoppedAfterFailure) {
+        return commitRetainedTransition(desired, original);
+    }
+
+    default ClearingStopIntent readForClearingStop(String pipelineId) {
+        return new ClearingStopIntent(readForStart(pipelineId), false);
+    }
+
+    /** Writes against the observed clearing intent, or returns false if the store only supports a plain upsert. */
+    default boolean commitClearingStop(DesiredState desired, ClearingStopIntent original) {
+        return false;
+    }
+
+    default boolean commitClearingStop(DesiredState desired, ClearingStopIntent original, boolean stoppedAfterFailure) {
+        return commitClearingStop(desired, original);
     }
 
     default void saveStart(DesiredState desired, StartIntent original) {
@@ -48,12 +107,22 @@ public interface DesiredStore {
         saveStart(desired, original);
     }
 
+    default void saveStart(DesiredState desired, StartIntent original, Optional<StartPreparation> preparation,
+            String analyticsActorId) {
+        saveStart(desired, original, preparation);
+    }
+
     /**
      * Lists the id of every pipeline that has a stored desired intent — the set the converge side
      * reconciles. It returns ids only, not reconstructed intents, so enumerating the set never fails on
      * a single corrupt document; a corrupt intent surfaces per pipeline when its {@link #read} is taken.
      */
     List<String> pipelineIds();
+
+    /** Coordinates of the same non-deleted intents as the ID listing, for observational joins. */
+    default List<PipelineIntentStore.ScanCandidate> topologyIntents() {
+        return pipelineIds().stream().map(id -> new PipelineIntentStore.ScanCandidate(id, 0)).toList();
+    }
 
     /**
      * Removes a pipeline's desired intent, so {@link #pipelineIds} no longer offers it to the converge

@@ -1,0 +1,125 @@
+name: Fill published connector cache
+run-name: Connector cache | ${{ inputs.parent-run }}/${{ inputs.parent-attempt }}/${{ inputs.profile }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      parent-run:
+        description: Trusted image run that retained the selected connector coordinates
+        type: string
+        required: true
+      parent-attempt:
+        description: Attempt that produced the selection artifact
+        type: string
+        required: true
+      profile:
+        type: choice
+        options: [onprem, cloud]
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the original selection and its producer
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PARENT_RUN: ${{ inputs.parent-run }}
+          PARENT_ATTEMPT: ${{ inputs.parent-attempt }}
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          python3 -B deploy/cloud/stage-published-connectors-cache.py plan \
+            --parent-run "$PARENT_RUN" --parent-attempt "$PARENT_ATTEMPT" \
+            --profile "$PROFILE" --output "$RUNNER_TEMP/selection"
+
+  fill:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    concurrency:
+      group: published-connector-fill-v2-${{ github.ref }}-${{ matrix.sha256 }}
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore after acquiring the per-digest queue
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/published-jar
+          key: published-connector-jar-v2-${{ matrix.sha256 }}-
+      - name: Inspect the restored digest before requesting old bundle bytes
+        id: probe
+        env:
+          CONNECTOR_ENTRY: ${{ matrix.entry }}
+        run: |
+          python3 -B deploy/cloud/stage-published-connectors-cache.py probe \
+            --cache-dir "$RUNNER_TEMP/published-jar"
+      - name: Reuse unchanged JARs while migrating the prior bundle cache
+        if: steps.probe.outputs.valid != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/release-connector-jars
+          key: ${{ matrix.bundle_key }}
+          restore-keys: published-connector-jars-v1-
+      - name: Verify or fill this immutable JAR
+        id: fill
+        env:
+          CONNECTOR_ENTRY: ${{ matrix.entry }}
+          TAPSTATE_OP_DOWNLOAD_TIMEOUT_SECONDS: "600"
+          TAPSTATE_OP_DOWNLOAD_DIAGNOSTICS: "1"
+          TAPSTATE_OP_DOWNLOAD_RETRY: "1"
+        run: |
+          python3 -B deploy/cloud/stage-published-connectors-cache.py fill \
+            --cache-dir "$RUNNER_TEMP/published-jar" --seed-dir "$RUNNER_TEMP/release-connector-jars"
+      - name: Publish a verified generation before releasing the queue
+        if: steps.fill.outputs.changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/published-jar
+          key: published-connector-jar-v2-${{ matrix.sha256 }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Remove local bytes before verifying remote publication
+        if: steps.fill.outputs.changed == 'true'
+        run: mv "$RUNNER_TEMP/published-jar" "$RUNNER_TEMP/unconfirmed-published-jar"
+      - name: Read back the exact published generation
+        if: steps.fill.outputs.changed == 'true'
+        id: readback
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/published-jar
+          key: published-connector-jar-v2-${{ matrix.sha256 }}-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - name: Verify the independently restored bytes
+        if: steps.fill.outputs.changed == 'true'
+        env:
+          CONNECTOR_ENTRY: ${{ matrix.entry }}
+          CACHE_HIT: ${{ steps.readback.outputs.cache-hit }}
+        run: |
+          test "$CACHE_HIT" = true
+          python3 -B deploy/cloud/stage-published-connectors-cache.py verify \
+            --cache-dir "$RUNNER_TEMP/published-jar"
+      - name: Retain the verified bytes for the image producer
+        uses: actions/upload-artifact@v4
+        with:
+          name: published-connector-jar-${{ matrix.sha256 }}
+          path: |
+            ${{ runner.temp }}/published-jar/${{ matrix.sha256 }}.jar
+            ${{ runner.temp }}/published-jar/entry.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

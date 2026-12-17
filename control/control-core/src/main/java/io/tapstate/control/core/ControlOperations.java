@@ -33,7 +33,10 @@ public final class ControlOperations {
 
     public static final Operation AI_PROVIDER_GET = new Operation("ai-provider.get", Scope.READ, false, null, "Read the current caller provider metadata without a credential.", CLI_AND_REST);
     public static final Operation AI_PROVIDER_REPLACE = new Operation("ai-provider.replace", Scope.WRITE, true, null, "Replace the current caller encrypted provider credential.", CLI_AND_REST);
+    public static final Operation AI_PROVIDER_SELECT = new Operation("ai-provider.select", Scope.WRITE, true, null,
+            "Select the existing workspace provider or Tapstate-managed AI.", REST_ONLY);
     public static final Operation AI_PROVIDER_DELETE = new Operation("ai-provider.delete", Scope.WRITE, true, null, "Delete the current caller provider credential.", CLI_AND_REST);
+    public static final Operation AI_PROVIDER_MODELS = new Operation("ai-provider.models", Scope.WRITE, false, null, "Discover provider model identifiers without persisting credentials.", CLI_AND_REST);
     public static final Operation AI_PROVIDER_CHECK = new Operation("ai-provider.check", Scope.WRITE, false, null, "Test an ephemeral provider credential without persisting it.", CLI_AND_REST);
     public static final Operation PIPELINE_DRAFT_ASSISTANT = new Operation("pipeline-draft.assistant", Scope.WRITE, false, null, "Stream a validated Pipeline Builder proposal without saving it.", CLI_AND_REST);
     public static final Operation PIPELINE_DRAFT_ASSISTANT_VALIDATE = new Operation("pipeline-draft.assistant-validate", Scope.READ, false, null, "Validate a Pipeline Builder proposal against the current draft revision.", CLI_AND_REST);
@@ -64,6 +67,9 @@ public final class ControlOperations {
             "Preview five future full validation occurrences in the selected time zone.", REST_ONLY);
 
     // system domain
+    public static final Operation SYSTEM_PDK_VERSION = new Operation(
+            "system.pdk-version", Scope.READ, false, null, "Read the packaged host PDK versions and checksums.", REST_ONLY);
+
     public static final Operation SYSTEM_VERSION = new Operation(
             "system.version", Scope.READ, false, ControlApiSchema.ref("system.version"),
             "Report which version of Tapstate this server is, plus the authoring grammar versions it "
@@ -75,10 +81,14 @@ public final class ControlOperations {
     // artifact domain
     public static final Operation ARTIFACT_APPLY = mcp(
             "artifact.apply", Scope.WRITE, true,
-            "Apply a complete tapstate/v1 workspace after validation and return per-resource change results.");
+            "Apply tapstate/v1 YAML and return per-resource change results. When a Pipeline uses already saved "
+                    + "Sources, set resolveStored to true in both artifact_validate and artifact_apply and submit only "
+                    + "the drafts to write. By default, include all referenced resources in this call's drafts.");
     public static final Operation ARTIFACT_VALIDATE = mcp(
             "artifact.validate", Scope.READ, false,
-            "Validate a complete tapstate/v1 workspace without writing artifacts or audit records.");
+            "Validate tapstate/v1 YAML without writing artifacts or audit records. When a Pipeline uses already "
+                    + "saved Sources, set resolveStored to true and submit the Pipeline draft. Use the same option "
+                    + "when applying. By default, include all referenced resources in this call's drafts.");
     // The read every precondition-bearing write depends on. It is exposed alongside artifact.delete
     // rather than on the CLI alone because the removal demands a content hash a remote caller cannot
     // compute for itself; without this read on the same face, that verb is callable and unusable.
@@ -100,15 +110,20 @@ public final class ControlOperations {
                     + "version has moved on, if another resource still references the id, or if the id is a "
                     + "pipeline that is not stopped.");
 
-    // Source mutations and single-resource reads remain off MCP; source.list and source.draft are the
-    // read-only Source operations exposed to model-facing clients.
+    // Source authoring and reads use the structured Web-form connection contract; responses always
+    // redact secret fields and return configuredSecrets field names only.
     public static final Operation SOURCE_CREATE = new Operation(
             "source.create", Scope.WRITE, true, ControlApiSchema.ref("source.create"),
-            "Create and persist one Source through the Server control API.", CLI_ONLY);
+            "Create and persist one Source using the same connection parameters as the Web form "
+                    + "(connector, config including user-supplied credentials, optional mode, metadata, "
+                    + "tables, srs, and execution). Returns a secret-redacted Source view with "
+                    + "configuredSecrets field names and contentHash; raw secrets are never returned.",
+            CLI_AND_MCP);
     public static final Operation SOURCE_DRAFT = mcp(
             "source.draft", Scope.READ, false,
             "Render canonical YAML for a Source with a known connector through the live connector contract."
-                    + " This does not create an artifact or audit record.");
+                    + " This does not create an artifact or audit record. For a Pipeline input, provide a supported "
+                    + "mode and the tables to read where applicable. For PostgreSQL CDC, pass mode cdc and the selected tables.");
     public static final Operation SOURCE_LIST = new Operation(
             "source.list", Scope.READ, false, ControlApiSchema.ref("source.list"),
             "List a bounded page of Sources by id, connector, and display metadata. Configuration is "
@@ -116,20 +131,34 @@ public final class ControlOperations {
                     + "and offset to page.", CLI_AND_MCP);
     public static final Operation SOURCE_GET = new Operation(
             "source.get", Scope.READ, false, ControlApiSchema.ref("source.get"),
-            "Get one Source with secret-redacted config and configured-secret field names.", CLI_ONLY);
+            "Get one Source with secret-redacted config, configured-secret field names, and contentHash.",
+            CLI_AND_MCP);
     public static final Operation SOURCE_REVEAL_CONFIG = new Operation(
             "source.reveal-config", Scope.ADMIN, true, ControlApiSchema.ref("source.reveal-config"),
             "Reserved single-Source plaintext config flow. This release has no successful production "
                     + "authorizer and exposes it on no CLI, MCP, or Web face.", Map.of());
     public static final Operation SOURCE_SCHEMA = new Operation(
-            "source.schema", Scope.READ, false, null,
-            "Read a Source's latest discovered schema, limited to the tables that Source declares.", CLI_ONLY);
+            "source.schema", Scope.READ, false, ControlApiSchema.ref("source.schema"),
+            "Read a Source's latest discovered schema, limited to the tables that Source declares.",
+            CLI_AND_MCP);
+    public static final Operation SOURCE_DISCOVER_SCHEMA = new Operation(
+            "source.discover-schema", Scope.WRITE, true, ControlApiSchema.ref("source.discover-schema"),
+            "Discover schema for an applied Source using its server-stored configuration and persist the latest result.",
+            Map.of(Frontend.REST, Maturity.CURRENT, Frontend.MCP, Maturity.CURRENT));
     public static final Operation SOURCE_UPDATE = new Operation(
-            "source.update", Scope.WRITE, true, null,
-            "Replace one Source through the Server control API.", CLI_ONLY);
+            "source.update", Scope.WRITE, true, ControlApiSchema.ref("source.update"),
+            "Update an existing Source using expectedContentHash optimistic concurrency control and the "
+                    + "same connection parameters as the Web form. Omitted fields keep their current "
+                    + "values, omitted secrets stay preserved when the connector is unchanged unless "
+                    + "listed in clearSecrets, changing connector requires supplying config, and raw "
+                    + "secrets are never returned.",
+            CLI_AND_MCP);
     public static final Operation SOURCE_DELETE = new Operation(
-            "source.delete", Scope.WRITE, true, null,
-            "Delete one Source through the Server control API.", CLI_ONLY);
+            "source.delete", Scope.WRITE, true, ControlApiSchema.ref("source.delete"),
+            "Permanently delete one Source by id using its expectedContentHash precondition. Refused if "
+                    + "the stored version has moved on, if a Pipeline still references the Source, or if "
+                    + "it is a managed default store.",
+            CLI_AND_MCP);
     public static final Operation SAMPLE_SOURCE_LIST = new Operation(
             "sample-source.list", Scope.READ, false, null,
             "List sample databases configured by this deployment without disclosing credentials.", CLI_AND_REST);
@@ -139,6 +168,10 @@ public final class ControlOperations {
     public static final Operation STATE_STORE_CONNECT = new Operation(
             "state-store.connect", Scope.WRITE, true, null,
             "Configure the one Cloud MongoDB Atlas destination for materialized views.", CLI_AND_REST);
+
+    public static final Operation STATE_STORE_CONNECTION_URI = new Operation(
+            "state-store.connection-uri", Scope.WRITE, true, null,
+            "Retrieve the bound application data store URI for an authorized human session.", REST_ONLY);
 
     public static final Operation STORAGE_STATUS = storage("storage.status", Scope.READ, false);
     public static final Operation STORAGE_TEST = storage("storage.test", Scope.WRITE, false);
@@ -194,6 +227,32 @@ public final class ControlOperations {
             "connector.icon", Scope.READ, false, null,
             "Read the registered connector icon asset.", CLI_ONLY);
 
+    public static final Operation CONNECTOR_CENTER_LIST = new Operation(
+            "connector-center.list", Scope.READ, false, null,
+            "Read supported connectors and their download and local installation availability.", REST_ONLY);
+    public static final Operation CONNECTOR_CENTER_REFRESH = new Operation(
+            "connector-center.refresh", Scope.ADMIN, true, null,
+            "Refresh the official connector support and Maven download catalog.", REST_ONLY);
+    public static final Operation CONNECTOR_CENTER_DOWNLOAD = new Operation(
+            "connector-center.download", Scope.ADMIN, true, null,
+            "Install the selected compatible connector release and report its progress.", REST_ONLY);
+    public static final Operation CONNECTOR_CENTER_OPERATION = new Operation(
+            "connector-center.operation", Scope.READ, false, null,
+            "Read the transfer and installation progress of one connector operation.", REST_ONLY);
+    public static final Operation CONNECTOR_CENTER_UPLOAD = new Operation(
+            "connector-center.upload", Scope.ADMIN, true, null,
+            "Upload an on-prem connector JAR for verified local installation.", REST_ONLY);
+
+    /** Cloud sessions use the workload write capability to fetch and install official releases. */
+    public static Scope requiredScope(Operation operation, CredentialType credential) {
+        if (credential == CredentialType.CLOUD_SESSION
+                && (operation.id().equals(CONNECTOR_CENTER_REFRESH.id())
+                    || operation.id().equals(CONNECTOR_CENTER_DOWNLOAD.id()))) {
+            return Scope.WRITE;
+        }
+        return operation.scope();
+    }
+
     // data-browser domain: the read face over a declared source's own database — list its collections,
     // read one collection's rows, report one collection's size. All three read through to the connector
     // and persist nothing, not even the result, so they are read-scoped and unaudited. That is what
@@ -247,9 +306,13 @@ public final class ControlOperations {
             "List a bounded page of Pipelines from the unified artifact-and-draft catalog, including lifecycle status.",
             CLI_AND_REST);
     public static final Operation PIPELINE_DELETE = new Operation(
-            "pipeline.delete", Scope.WRITE, true, null,
-            "Remove one applied Pipeline and the authoring draft revision the caller read, preserving the existing lifecycle, reference, and version guards.",
-            Map.of(Frontend.REST, Maturity.CURRENT));
+            "pipeline.delete", Scope.WRITE, true, ControlApiSchema.ref("pipeline.delete"),
+            "Permanently delete one applied Pipeline (and its companion authoring draft when "
+                    + "expectedDraftRevision is supplied) using expectedContentHash and optional "
+                    + "expectedDraftRevision preconditions. Omit expectedDraftRevision (or pass null) only "
+                    + "when no authoring draft exists. Refused if the Pipeline is not stopped, is still "
+                    + "referenced, or if the stored artifact hash or draft revision has moved on.",
+            Map.of(Frontend.REST, Maturity.CURRENT, Frontend.MCP, Maturity.CURRENT));
     public static final Operation VIEW_LIST = new Operation(
             "view.list", Scope.READ, false, null,
             "List materialized views and replicas with their location, maintaining pipeline, and freshness.",
@@ -263,6 +326,9 @@ public final class ControlOperations {
     public static final Operation PIPELINE_LAYOUT_UPDATE = new Operation(
             "pipeline.layout.update", Scope.WRITE, false, null,
             "Replace editor-only node positions and viewport state for one Pipeline.", CLI_ONLY);
+    public static final Operation PIPELINE_ID_AVAILABILITY = new Operation(
+            "pipeline.id-availability", Scope.WRITE, false, null,
+            "Check whether a new Pipeline ID is unoccupied, without reserving it.", REST_ONLY);
     public static final Operation PIPELINE_CREATE = new Operation(
             "pipeline.create", Scope.WRITE, true, null,
             "Create one Pipeline definition after its referenced Sources and composition have been validated.",
@@ -287,15 +353,23 @@ public final class ControlOperations {
             "pipeline-draft.replace", Scope.WRITE, true, null,
             "Replace one Pipeline draft using its current revision.", CLI_AND_REST);
     public static final Operation PIPELINE_DRAFT_DELETE = new Operation(
-            "pipeline-draft.delete", Scope.WRITE, true, null,
-            "Discard one Pipeline draft using its current revision.", CLI_AND_REST);
+            "pipeline-draft.delete", Scope.WRITE, true, ControlApiSchema.ref("pipeline-draft.delete"),
+            "Permanently discard one editable Pipeline authoring draft using its expectedRevision "
+                    + "precondition. Does not remove an already-published Pipeline artifact. Refused if the "
+                    + "draft revision has moved on.",
+            Map.of(Frontend.CLI, Maturity.CURRENT, Frontend.REST, Maturity.CURRENT, Frontend.MCP, Maturity.CURRENT));
+    public static final Operation PIPELINE_DRAFT_NODE_MODELS = new Operation(
+            "pipeline-draft.node-models", Scope.READ, false, null,
+            "Read model fields and refresh progress for selected draft nodes and streams.", CLI_AND_REST);
     public static final Operation PIPELINE_DRAFT_PREVIEW = new Operation(
             "pipeline-draft.preview", Scope.READ, false, null,
             "Compile one Pipeline draft without publishing or changing the applied artifact.", CLI_AND_REST);
     public static final Operation PIPELINE_PREVIEW = new Operation(
-            "pipeline.preview", Scope.READ, false, null,
-            "Run a bounded preview of an uncommitted Pipeline candidate without writing a target or artifact.",
-            CLI_AND_REST);
+            "pipeline.preview", Scope.READ, false, ControlApiSchema.ref("pipeline.preview"),
+            "Run a bounded, read-only data preview of a Pipeline (applied or uncommitted drafts) without "
+                    + "writing to any target or mutating artifacts. Omit drafts to preview an applied "
+                    + "Pipeline by pipelineId, or pass drafts to preview unsaved tapstate/v1 YAML.",
+            Map.of(Frontend.CLI, Maturity.CURRENT, Frontend.REST, Maturity.CURRENT, Frontend.MCP, Maturity.CURRENT));
     public static final Operation PIPELINE_DRAFT_PUBLISH = new Operation(
             "pipeline-draft.publish", Scope.WRITE, true, null,
             "Compile and atomically publish one Pipeline draft after its revision and artifact checks.", CLI_AND_REST);
@@ -351,6 +425,9 @@ public final class ControlOperations {
     public static final Operation PIPELINE_STATUS = mcp(
             "pipeline.status", Scope.READ, false,
             "Read a Pipeline's current lifecycle status.");
+    public static final Operation PIPELINE_RUN_PROGRESS = new Operation(
+            "pipeline.run-progress", Scope.READ, false, ControlApiSchema.ref("pipeline.run-progress"),
+            "Read the current or latest Pipeline run's observed milestones for Builder and Monitoring.", REST_ONLY);
     public static final Operation PIPELINE_METRICS = mcp(
             "pipeline.metrics", Scope.READ, false,
             "Read the bounded metrics snapshot most recently published for a Pipeline.");
@@ -360,6 +437,9 @@ public final class ControlOperations {
     public static final Operation PIPELINE_LOGS = mcp(
             "pipeline.logs", Scope.READ, false,
             "Read the bounded, secret-redacted log tail for a Pipeline.");
+    public static final Operation PIPELINE_LOG_LEVEL = new Operation(
+            "pipeline.log-level", Scope.WRITE, true, null,
+            "Set the minimum severity retained for one Pipeline's future node-local log lines.", CLI_ONLY);
     public static final Operation PIPELINE_METRICS_HISTORY = mcp(
             "pipeline.metrics.history", Scope.READ, false,
             "Read a bounded, reset-aware page of target-acknowledged output rates and selected table lag "
@@ -397,6 +477,16 @@ public final class ControlOperations {
     public static final Operation PIPELINE_ACCEPT_DERIVED_SCHEMA = new Operation(
             "pipeline.accept-derived-schema", Scope.WRITE, true, null, CLI_ONLY);
 
+    // A running aggregate step compared with its own rows, and written again from them. The check reads
+    // only; the repair rewrites stored totals and sends rows to the target, so it is write-scoped and
+    // audited. Both stay off the model-facing surface: what a check proves is narrow -- the totals match
+    // the rows the step holds, not the source -- and a repair is a decision about a finding, taken by the
+    // person looking at it.
+    public static final Operation PIPELINE_AGGREGATE_CHECK = new Operation(
+            "pipeline.aggregate-check", Scope.READ, false, null, CLI_ONLY);
+    public static final Operation PIPELINE_AGGREGATE_REPAIR = new Operation(
+            "pipeline.aggregate-repair", Scope.WRITE, true, null, CLI_ONLY);
+
     // The HTTP face projects the CLI-staged inventory; the current user read stays off MCP.
     public static final Operation AUTH_CURRENT_USER = new Operation(
             "auth.current-user", Scope.READ, false, null,
@@ -426,16 +516,24 @@ public final class ControlOperations {
     public static final Operation ALERT_TEST_RESULT = new Operation("alert.test-result", Scope.ADMIN, false, null, "Read scoped alert state using the original verified identity.", Map.of(Frontend.REST, Maturity.CURRENT));
     public static final Operation ALERT_RETRY = new Operation("alert.retry", Scope.ADMIN, true, null, "Manage scoped alert state using the original verified identity.", Map.of(Frontend.REST, Maturity.CURRENT));
 
+    public static final Operation RETRY_SETTINGS_GET = new Operation("retry-settings.get", Scope.ADMIN, false, null,
+            "Read the cluster retry settings and revision.", REST_ONLY);
+    public static final Operation RETRY_SETTINGS_REPLACE = new Operation("retry-settings.replace", Scope.ADMIN, true, null,
+            "Replace the cluster retry settings at the supplied revision.", REST_ONLY);
+
     private static final List<Operation> ALL = List.of(
+            RETRY_SETTINGS_GET, RETRY_SETTINGS_REPLACE,
             VALIDATION_EVALUATE, VALIDATION_SAVE, VALIDATION_GET, VALIDATION_SCHEDULE_PREVIEW, VALIDATION_START, VALIDATION_PROGRESS, VALIDATION_STOP, VALIDATION_HISTORY, VALIDATION_REPORT, VALIDATION_ROOTS, VALIDATION_ROOT, VALIDATION_SCHEDULE_DISABLE,
             ALERT_RULE_PREVIEW, ALERT_ROUTE_PREVIEW, ALERT_RESOURCES, ALERT_CATALOG, ALERT_CENTER, ALERT_DETAIL, ALERT_DELIVERIES, ALERT_HEALTH, ALERT_CONFIGURATION_LIST, ALERT_CONFIGURATION_SAVE, ALERT_CONFIGURATION_RETIRE, ALERT_PREVIEW, ALERT_TEST, ALERT_TEST_RESULT, ALERT_RETRY,
             AI_PROVIDER_GET,
             AI_PROVIDER_REPLACE,
+            AI_PROVIDER_SELECT,
             AI_PROVIDER_DELETE,
             AI_PROVIDER_CHECK,
+            AI_PROVIDER_MODELS,
             PIPELINE_DRAFT_ASSISTANT,
             PIPELINE_DRAFT_ASSISTANT_VALIDATE,
-            SYSTEM_VERSION,
+            SYSTEM_VERSION, SYSTEM_PDK_VERSION,
             ARTIFACT_APPLY,
             ARTIFACT_VALIDATE,
             ARTIFACT_GET,
@@ -447,11 +545,12 @@ public final class ControlOperations {
             SOURCE_GET,
             SOURCE_REVEAL_CONFIG,
             SOURCE_SCHEMA,
+            SOURCE_DISCOVER_SCHEMA,
             SOURCE_UPDATE,
             SOURCE_DELETE,
             SAMPLE_SOURCE_LIST,
             SAMPLE_SOURCE_INSTALL,
-            STATE_STORE_CONNECT,
+            STATE_STORE_CONNECT, STATE_STORE_CONNECTION_URI,
             STORAGE_STATUS, STORAGE_TEST, STORAGE_SETUP_COMMIT, STORAGE_SETUP_STATUS, STORAGE_SETUP_ACTIVATE,
             STORAGE_RECOVERY_PLAN, STORAGE_RECOVERY_CONFIRM, STORAGE_RECOVERY_STATUS,
             CONFIGURATION_EXPORT, CONFIGURATION_IMPORT_PREFLIGHT, CONFIGURATION_IMPORT_COMMIT, CONFIGURATION_IMPORT_STATUS,
@@ -463,6 +562,8 @@ public final class ControlOperations {
             CONNECTOR_LIST,
             CONNECTOR_GET,
             CONNECTOR_ICON,
+            CONNECTOR_CENTER_LIST, CONNECTOR_CENTER_REFRESH, CONNECTOR_CENTER_DOWNLOAD,
+            CONNECTOR_CENTER_OPERATION, CONNECTOR_CENTER_UPLOAD,
             DATA_BROWSER_COLLECTIONS,
             DATA_BROWSER_FIND,
             DATA_BROWSER_STATS,
@@ -475,6 +576,7 @@ public final class ControlOperations {
             PIPELINE_GET,
             PIPELINE_LAYOUT_GET,
             PIPELINE_LAYOUT_UPDATE,
+            PIPELINE_ID_AVAILABILITY,
             PIPELINE_CREATE,
             PIPELINE_UPDATE,
             PIPELINE_DRAFT_LIST,
@@ -483,6 +585,7 @@ public final class ControlOperations {
             PIPELINE_DRAFT_REPLACE,
             PIPELINE_DRAFT_DELETE,
             PIPELINE_DRAFT_PREVIEW,
+            PIPELINE_DRAFT_NODE_MODELS,
             PIPELINE_PREVIEW,
             PIPELINE_DRAFT_PUBLISH,
             PIPELINE_DRAFT_REBASE,
@@ -492,15 +595,19 @@ public final class ControlOperations {
             PIPELINE_PAUSE,
             PIPELINE_RESUME,
             PIPELINE_STATUS,
+            PIPELINE_RUN_PROGRESS,
             PIPELINE_METRICS,
             PIPELINE_SNAPSHOT,
             PIPELINE_LOGS,
+            PIPELINE_LOG_LEVEL,
             PIPELINE_METRICS_HISTORY,
             PIPELINE_EXPLAIN,
             PIPELINE_POSITION,
             PIPELINE_SET_POSITION,
             PIPELINE_DERIVED_SCHEMA,
             PIPELINE_ACCEPT_DERIVED_SCHEMA,
+            PIPELINE_AGGREGATE_CHECK,
+            PIPELINE_AGGREGATE_REPAIR,
             AUTH_CURRENT_USER,
             USER_CREATE,
             USER_PASSWD,

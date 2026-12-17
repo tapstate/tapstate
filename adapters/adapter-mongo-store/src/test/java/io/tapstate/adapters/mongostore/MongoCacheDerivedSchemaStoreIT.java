@@ -14,6 +14,11 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.DerivedSchemaStore;
+import io.tapstate.spi.store.DraftModelStore;
+import io.tapstate.spi.store.DraftModelStore.Output;
+import io.tapstate.spi.store.DraftModelStore.Phase;
+import io.tapstate.spi.store.DraftModelStore.Progress;
+import io.tapstate.spi.store.DraftModelStore.Refresh;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.StorageBinding;
@@ -30,6 +35,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.utility.DockerImageName;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.LinkedHashMap;
@@ -48,7 +54,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Per-step models use the original prepared Pipeline state and an actual live claim write. */
 @RequiresDocker
 class MongoCacheDerivedSchemaStoreIT {
-    @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"));
+    @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
+            .withCommand("--replSet", "docker-rs", "--setParameter", "enableTestCommands=1");
     private static final PipelineIntentScope SCOPE = new PipelineIntentScope("cluster-a", 1, "cache-a", "orders", 1);
     private static final CacheBusinessScope BUSINESS = new CacheBusinessScope("cluster-a", 1, "cache-a");
     private static final WorkloadClaimKey KEY = new WorkloadClaimKey("cluster-a", WorkloadClaimType.PIPELINE_ACTUATION, "orders");
@@ -58,6 +65,385 @@ class MongoCacheDerivedSchemaStoreIT {
         var out = new LinkedHashMap<String, String>(); out.put("order.id", "bigint"); out.put("note", type); return out;
     }
     private static void record(DerivedSchemaStore store, String type) { store.record("orders", "source.orders", columns(type), "statement", "sources", "derivation"); }
+
+    @Test void editModelsAreImmutableAndOutsideRuntimeHistoryAndCleanup() {
+        withFixture(f -> {
+            var edits = f.domain.draftModels(BUSINESS, ACTIVE);
+            var first = new DraftModelStore.Snapshot("1".repeat(64), "target", "orders", "archive",
+                    "a".repeat(64), 1, "{\"field\":\"id\"}");
+            var second = new DraftModelStore.Snapshot("2".repeat(64), "target", "returns", "archive",
+                    "b".repeat(64), 1, "{\"field\":\"refund_id\"}");
+            edits.put("orders", first);
+            edits.put("orders", first);
+            edits.put("orders", second);
+            var keys = new java.util.LinkedHashSet<String>();
+            keys.add(first.modelId());
+            for (int i = 0; i < 129; i++) keys.add("%064x".formatted(i));
+            keys.add(second.modelId());
+            assertThat(edits.get("other", keys)).isEmpty();
+            assertThat(f.writer().latest("orders", "target")).isEmpty();
+            record(f.writer(), "text");
+            f.writer().delete("orders");
+            assertThat(edits.get("orders", keys)).containsExactlyInAnyOrderEntriesOf(
+                    Map.of(first.modelId(), first, second.modelId(), second));
+            var changed = new DraftModelStore.Snapshot(first.modelId(), "target", "orders", "archive",
+                    first.inputFingerprint(), 1, "{}");
+            assertCode(() -> edits.put("orders", changed), IoError.DOCUMENT_UNREADABLE);
+            assertThat(edits.get("orders", keys)).containsEntry(first.modelId(), first);
+        });
+    }
+
+    @Test void targetProgressFencesSupersededWorkersAndOnlyPublishesMatchingStoredModels() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var pipeline = "sales";
+            var first = new Refresh(1, UUID.randomUUID(), "a".repeat(64));
+            var second = new Refresh(2, UUID.randomUUID(), "b".repeat(64));
+            var orders = new Output("warehouse", "archive", "orders");
+            var returns = new Output("warehouse", "archive", "returns");
+            var input = "a".repeat(64);
+            var model = new DraftModelStore.Snapshot("1".repeat(64), orders.node(), orders.stream(), orders.table(), input, 1, "{}");
+            var queued = new Progress(orders, input, UUID.randomUUID(), Phase.QUEUED, null, null, null);
+            var other = new Progress(returns, input, UUID.randomUUID(), Phase.BLOCKED, null, "discovery missing", null);
+            var working = new Progress(orders, input, UUID.randomUUID(), Phase.DERIVING, null, null, Instant.ofEpochMilli(1000));
+            var retry = new Progress(orders, input, UUID.randomUUID(), Phase.DERIVING, null, null, Instant.ofEpochMilli(2000));
+            var done = new Progress(orders, input, UUID.randomUUID(), Phase.READY, model.modelId(), null, null);
+            var failed = new Progress(orders, input, UUID.randomUUID(), Phase.FAILED, null, "late failure", null);
+
+            assertThat(store.begin(pipeline, null, first)).isTrue();
+            assertThat(store.begin(pipeline, null, second)).isFalse();
+            assertThat(store.recordProgress(pipeline, first, null, queued)).isTrue();
+            assertThat(store.recordProgress(pipeline, first, null, other)).isTrue();
+            assertThat(store.recordProgress(pipeline, first, queued.version(), working)).isTrue();
+            assertThat(store.recordProgress(pipeline, first, working.version(), retry)).isTrue();
+            assertThat(store.recordProgress(pipeline, first, working.version(), failed)).isFalse();
+            assertCode(() -> store.recordProgress(pipeline, first, retry.version(), done), IoError.DOCUMENT_UNREADABLE);
+            store.put(pipeline, model);
+            var wrongStream = new Progress(returns, input, UUID.randomUUID(), Phase.READY, model.modelId(), null, null);
+            assertCode(() -> store.recordProgress(pipeline, first, other.version(), wrongStream), IoError.DOCUMENT_UNREADABLE);
+            assertThat(store.recordProgress(pipeline, first, working.version(), done)).isFalse();
+            assertThat(store.recordProgress(pipeline, first, retry.version(), done)).isTrue();
+            assertThat(store.progress(pipeline, first, Set.of())).containsExactlyInAnyOrder(done, other);
+            assertThat(store.progress(pipeline, first, Set.of(returns))).containsExactly(other);
+            assertThat(store.readNodes(pipeline, first.revision(), Set.of(orders.node())).orElseThrow().progress()).containsExactlyInAnyOrder(done, other);
+            assertThat(store.readNodes(pipeline, first.revision(), Set.of("missing")).orElseThrow().progress()).isEmpty();
+            assertThat(store.current("other-pipeline")).isEmpty();
+
+            assertThat(store.begin(pipeline, first, second)).isTrue();
+            assertThat(store.begin(pipeline, second, first)).isFalse();
+            assertThat(store.recordProgress(pipeline, first, done.version(), failed)).isFalse();
+            assertThat(store.progress(pipeline, first, Set.of())).isEmpty();
+            assertThat(store.current(pipeline)).contains(second);
+            assertThat(store.progress(pipeline, second, Set.of())).isEmpty();
+            assertThat(store.recordProgress(pipeline, second, null, done)).isTrue();
+            assertThat(store.progress(pipeline, second, Set.of())).containsExactly(done);
+        });
+    }
+
+    @Test void deletionFencesSameRevisionWorkersAndPrunesOnlySupersededProgressInBoundedPages() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var first = new Refresh(1, UUID.randomUUID(), "a".repeat(64));
+            var next = new Refresh(2, UUID.randomUUID(), "b".repeat(64));
+            var slot = new Output("target", "archive", "orders");
+            var queued = new Progress(slot, "e".repeat(64), UUID.randomUUID(), Phase.QUEUED, null, null, null);
+            assertThat(store.begin("orders", null, first)).isTrue();
+            assertThat(store.recordProgress("orders", first, null, queued)).isTrue();
+            assertThat(store.begin("other", null, first)).isTrue();
+            assertThat(store.recordProgress("other", first, null, queued)).isTrue();
+            record(f.writer(), "formal");
+            f.writer().pin("orders", "source.orders", 0);
+
+            var old = new Document("_id.kind", "editProgress").append("_id.pipeline", "orders")
+                    .append("_id.generation", first.generation().toString());
+            var original = f.rows().find(old).first();
+            var copies = new java.util.ArrayList<Document>();
+            for (int i = 1; i <= 128; i++) {
+                var key = new Document(original.get("_id", Document.class));
+                key.put("slot", new Document(key.get("slot", Document.class)).append("stream", "orders" + i));
+                copies.add(new Document(original).append("_id", key));
+            }
+            f.rows().insertMany(copies);
+            assertThat(store.retire("orders", 1)).isTrue();
+            var fence = store.current("orders").orElseThrow();
+            assertThat(fence.retired()).isTrue();
+            assertThat(store.begin("orders", fence, first)).isFalse();
+            assertThat(store.recordProgress("orders", first, null, queued)).isFalse();
+            assertThat(store.readNodes("orders", 1, Set.of("target"))).isEmpty();
+            assertThat(store.pruneProgress("orders")).isTrue();
+            assertThat(f.rows().countDocuments(old)).isOne();
+
+            assertThat(store.begin("orders", fence, next)).isTrue();
+            assertThat(store.recordProgress("orders", next, null, queued)).isTrue();
+            assertThat(store.retire("orders", 1)).isTrue();
+            assertThat(store.pruneProgress("orders")).isFalse();
+            assertThat(f.rows().countDocuments(old)).isZero();
+            assertThat(store.current("orders")).contains(next);
+            assertThat(store.progress("orders", next, Set.of())).containsExactly(queued);
+            assertThat(store.progress("other", first, Set.of())).containsExactly(queued);
+            assertThat(f.writer().pinned("orders", "source.orders").orElseThrow().version()).isZero();
+        });
+    }
+
+    @Test void expiryKeepsTheCurrentOrPendingModelAndGivesOlderUndatedSnapshotsAFullPeriod() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var head = new Refresh(1, UUID.randomUUID(), "a".repeat(64));
+            var next = new Refresh(2, UUID.randomUUID(), "b".repeat(64));
+            var slot = new Output("target", "archive", "orders");
+            var kept = new DraftModelStore.Snapshot("1".repeat(64), "target", "orders", "archive", "a".repeat(64), 1, "{}");
+            var old = new DraftModelStore.Snapshot("2".repeat(64), "target", "orders", "archive", "b".repeat(64), 1, "{}");
+            var undated = new DraftModelStore.Snapshot("3".repeat(64), "target", "orders", "archive", "c".repeat(64), 1, "{}");
+            var ids = Set.of(kept.modelId(), old.modelId(), undated.modelId());
+            assertThat(store.begin("orders", null, head)).isTrue();
+            store.put("orders", kept); store.put("orders", old); store.put("orders", undated);
+            var ready = new Progress(slot, kept.inputFingerprint(), UUID.randomUUID(), Phase.READY, kept.modelId(), null, null);
+            assertThat(store.recordProgress("orders", head, null, ready)).isTrue();
+            assertThat(store.sealManifest("orders", head)).isTrue();
+            f.rows().updateMany(new Document("_id.id", new Document("$in", List.of(kept.modelId(), old.modelId()))),
+                    new Document("$set", new Document("completedAt", Date.from(Instant.EPOCH))));
+            f.rows().updateOne(new Document("_id.id", undated.modelId()), new Document("$unset", new Document("completedAt", "")));
+            record(f.writer(), "formal"); f.writer().pin("orders", "source.orders", 0);
+            assertThat(store.sweepExpired(null)).isNull();
+            assertThat(store.existing("orders", ids)).containsExactlyInAnyOrder(kept.modelId(), undated.modelId());
+            assertThat(f.rows().find(new Document("_id.id", undated.modelId())).first().getDate("completedAt")).isAfter(Date.from(Instant.EPOCH));
+
+            assertThat(store.begin("orders", head, next)).isTrue();
+            store.pruneProgress("orders");
+            store.sweepExpired(null);
+            assertThat(store.existing("orders", ids)).contains(kept.modelId());
+            var queued = new Progress(slot, kept.inputFingerprint(), UUID.randomUUID(), Phase.QUEUED, null, null, null);
+            assertThat(store.recordProgress("orders", next, null, queued)).isTrue();
+            assertThat(store.sealManifest("orders", next)).isTrue();
+            store.sweepExpired(null);
+            assertThat(store.existing("orders", ids)).contains(kept.modelId());
+            assertThat(store.recordProgress("orders", next, queued.version(), ready)).isTrue();
+            assertThat(store.readNodes("orders", 2, Set.of("target")).orElseThrow().models()).containsOnlyKeys(kept.modelId());
+            assertThat(f.writer().pinned("orders", "source.orders").orElseThrow().version()).isZero();
+        });
+    }
+
+    @Test void expiryResumesAfterTheLastInspectedIdentityAndSkipsAnotherCacheOwner() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var ids = new java.util.LinkedHashSet<String>();
+            var exemplar = new DraftModelStore.Snapshot("0".repeat(64), "target", "orders", "archive", "f".repeat(64), 1, "{}");
+            store.put("orders", exemplar);
+            var original = f.rows().find(new Document("_id.id", exemplar.modelId())).first();
+            var older = Date.from(Instant.EPOCH);
+            f.rows().updateOne(new Document("_id", original.get("_id")), new Document("$set", new Document("completedAt", older)));
+            var copies = new java.util.ArrayList<Document>();
+            for (int i = 1; i < 130; i++) {
+                String id = "%064x".formatted(i);
+                ids.add(id);
+                copies.add(new Document(original).append("_id", new Document(original.get("_id", Document.class)).append("id", id))
+                        .append("completedAt", older));
+            }
+            var otherOwner = new Document(original.get("cacheScope", Document.class)).append("cacheIncarnation", "other-cache");
+            var foreign = new Document(original.get("_id", Document.class)).append("owner", otherOwner);
+            copies.add(new Document(original).append("_id", foreign).append("cacheScope", otherOwner).append("completedAt", older));
+            f.rows().insertMany(copies);
+            var next = store.sweepExpired(null);
+            assertThat(next).isNotNull();
+            assertThat(store.existing("orders", ids)).hasSize(2);
+            assertThat(store.sweepExpired(next)).isNull();
+            assertThat(store.existing("orders", ids)).isEmpty();
+            assertThat(f.rows().countDocuments(new Document("_id", foreign))).isOne();
+        });
+    }
+
+    @Test void expiryRechecksAHeadReplacedWhileReadingItsOldSlots() {
+        withFixture(f -> {
+            var store = new MongoDraftModelStore(f.client, f.rows());
+            var head = new Refresh(1, UUID.randomUUID(), "a".repeat(64));
+            var next = new Refresh(2, UUID.randomUUID(), "b".repeat(64));
+            var old = new DraftModelStore.Snapshot("2".repeat(64), "target", "orders", "archive", "b".repeat(64), 1, "{}");
+            assertThat(store.begin("orders", null, head)).isTrue();
+            store.put("orders", old);
+            assertThat(store.sealManifest("orders", head)).isTrue();
+            f.rows().updateOne(new Document("_id.id", old.modelId()),
+                    new Document("$set", new Document("completedAt", Date.from(Instant.EPOCH))));
+            var reads = new java.util.concurrent.atomic.AtomicInteger();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    if (event.getCommandName().equals("find") && event.getCommand().toString().contains("editProgress")
+                            && reads.incrementAndGet() == 2) store.begin("orders", head, next);
+                }
+            };
+            try (var observed = client(listener)) {
+                var rows = observed.getDatabase(f.database.getName()).getCollection(f.rows().getNamespace().getCollectionName());
+                new MongoDraftModelStore(observed, rows).sweepExpired(null);
+            }
+            assertThat(store.current("orders")).contains(next);
+            assertThat(store.get("orders", Set.of(old.modelId()))).containsEntry(old.modelId(), old);
+        });
+    }
+
+    @Test void completionReservesRoomForPublicationBeforeMakingTheModelReusable() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var head = new Refresh(1, UUID.randomUUID(), "a".repeat(64));
+            assertThat(store.begin("orders", null, head)).isTrue();
+            var sample = new DraftModelStore.Snapshot("1".repeat(64), "target", "orders", "archive", "b".repeat(64), 1, "{}");
+            var attempt = UUID.randomUUID();
+            assertThat(store.claim("orders", 1, sample.modelId(), attempt, Duration.ofMinutes(1))).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(store.complete("orders", sample, attempt)).isTrue();
+            var row = f.rows().find(new Document("_id.id", sample.modelId())).first();
+            int space = 16 * 1024 * 1024 - MongoConnectionDiagnostic.bsonSize(row);
+            var huge = new DraftModelStore.Snapshot("2".repeat(64), "target", "orders", "archive",
+                    sample.inputFingerprint(), 1, "\"" + "a".repeat(space - 1) + "\"");
+            assertThat(store.claim("orders", 1, huge.modelId(), attempt, Duration.ofMinutes(1))).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertCode(() -> store.complete("orders", huge, attempt), IoError.DOCUMENT_TOO_LARGE);
+            assertThat(store.release("orders", huge.modelId(), attempt)).isTrue();
+            assertThat(store.existing("orders", Set.of(huge.modelId()))).isEmpty();
+            var fits = new DraftModelStore.Snapshot("3".repeat(64), "target", "orders", "archive",
+                    sample.inputFingerprint(), 1, huge.modelJson().substring(0, space - 256) + "\"");
+            assertThat(store.claim("orders", 1, fits.modelId(), attempt, Duration.ofMinutes(1))).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(store.complete("orders", fits, attempt, "optional")).isTrue();
+            var ready = new Progress(new Output("target", "archive", "orders"), fits.inputFingerprint(),
+                    UUID.randomUUID(), Phase.READY, fits.modelId(), null, null);
+            assertThat(store.recordProgress("orders", head, null, ready)).isTrue();
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void legacyClaimCannotInsertBehindRetirement(boolean hasHead) {
+        withFixture(f -> {
+            var store = new MongoDraftModelStore(f.client, f.rows());
+            if (hasHead) assertThat(store.begin("orders", null, new Refresh(1, UUID.randomUUID(), "a".repeat(64)))).isTrue();
+            var retired = new java.util.concurrent.atomic.AtomicBoolean();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    if (event.getCommandName().equalsIgnoreCase("findAndModify") && retired.compareAndSet(false, true)) {
+                        store.retire("orders", 1);
+                        store.pruneProgress("orders");
+                    }
+                }
+            };
+            try (var observed = client(listener)) {
+                var rows = observed.getDatabase(f.database.getName()).getCollection(f.rows().getNamespace().getCollectionName());
+                var candidate = new MongoDraftModelStore(observed, rows);
+                var result = candidate.claim("orders", 1, "2".repeat(64), UUID.randomUUID(), Duration.ofMinutes(1));
+                assertThat(retired).isTrue();
+                assertThat(store.current("orders")).contains(Refresh.retired(1));
+                assertThat(result).isEqualTo(DraftModelStore.Claim.SUPERSEDED);
+                assertThat(f.rows().countDocuments(new Document("_id.kind", "editModel"))).isZero();
+                assertThat(candidate.claim("orders", 2, "2".repeat(64), UUID.randomUUID(), Duration.ofMinutes(1)))
+                        .isEqualTo(DraftModelStore.Claim.ACQUIRED);
+                assertThat(store.current("orders")).contains(Refresh.retired(1));
+            }
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void legacyProgressCannotArriveAfterReplacementOrRetirement(boolean retire) {
+        withFixture(f -> {
+            var store = new MongoDraftModelStore(f.client, f.rows());
+            var first = new Refresh(1, UUID.randomUUID(), "a".repeat(64));
+            var next = new Refresh(2, UUID.randomUUID(), "b".repeat(64));
+            var queued = new Progress(new Output("target", "archive", "orders"), "e".repeat(64),
+                    UUID.randomUUID(), Phase.QUEUED, null, null, null);
+            assertThat(store.begin("orders", null, first)).isTrue();
+            var changed = new java.util.concurrent.atomic.AtomicBoolean();
+            var listener = new CommandListener() {
+                @Override public void commandStarted(CommandStartedEvent event) {
+                    // Interleave the edit immediately before the worker's first write.
+                    if ((event.getCommandName().equals("update") || event.getCommandName().equalsIgnoreCase("findAndModify"))
+                            && changed.compareAndSet(false, true)) {
+                        if (retire) store.retire("orders", 1);
+                        else store.begin("orders", first, next);
+                        store.pruneProgress("orders");
+                    }
+                }
+            };
+            try (var observed = client(listener)) {
+                var rows = observed.getDatabase(f.database.getName()).getCollection(f.rows().getNamespace().getCollectionName());
+                var worker = new MongoDraftModelStore(observed, rows);
+                boolean written = worker.recordProgress("orders", first, null, queued);
+                assertThat(changed).isTrue();
+                assertThat(store.current("orders")).contains(retire ? Refresh.retired(1) : next);
+                assertThat(written).isFalse();
+                assertThat(f.rows().countDocuments(new Document("_id.kind", "editProgress"))).isZero();
+                if (retire) assertThat(store.begin("orders", Refresh.retired(1), next)).isTrue();
+                assertThat(worker.recordProgress("orders", next, null, queued)).isTrue();
+                assertThat(store.progress("orders", next, Set.of())).containsExactly(queued);
+            }
+        });
+    }
+
+    @Test void reusedReadyClaimSurvivesCleanupOfItsOriginalRevision() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            var reuse = new DraftModelStore.Snapshot("8".repeat(64), "target", "orders", "archive", "b".repeat(64), 1, "{}");
+            var attempt = UUID.randomUUID();
+            var lease = Duration.ofMinutes(1);
+            assertThat(store.claim("orders", 1, reuse.modelId(), attempt, lease)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(store.complete("orders", reuse, attempt)).isTrue();
+            assertThat(store.retire("orders", 1)).isTrue();
+            assertThat(store.claim("orders", 2, reuse.modelId(), UUID.randomUUID(), lease)).isEqualTo(DraftModelStore.Claim.READY);
+            store.pruneProgress("orders");
+            assertThat(store.get("orders", Set.of(reuse.modelId()))).containsEntry(reuse.modelId(), reuse);
+        });
+    }
+
+    @Test void retiredPayloadCleanupRejectsAnOldClaimAndPreservesAnAlreadyArrivedNewCandidate() {
+        withFixture(f -> {
+            var store = f.domain.draftModels(BUSINESS, ACTIVE);
+            String old = "5".repeat(64), upcoming = "6".repeat(64);
+            var attempt = UUID.randomUUID();
+            var newerAttempt = UUID.randomUUID();
+            var duration = Duration.ofMinutes(1);
+            var payload = new DraftModelStore.Snapshot(upcoming, "target", "orders", "archive", "e".repeat(64), 1, "{}");
+            assertThat(store.claim("orders", 1, old, attempt, duration)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(store.retire("orders", 1)).isTrue();
+            assertThat(store.claim("orders", 1, old, UUID.randomUUID(), duration)).isEqualTo(DraftModelStore.Claim.SUPERSEDED);
+            assertThat(store.claim("orders", 2, upcoming, newerAttempt, duration)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(store.complete("orders", payload, newerAttempt)).isTrue();
+            store.pruneProgress("orders");
+            assertThat(f.rows().countDocuments(new Document("_id.id", old))).isZero();
+            assertThat(store.get("orders", Set.of(upcoming))).containsEntry(upcoming, payload);
+            assertThat(store.complete("orders", new DraftModelStore.Snapshot(old, "target", "orders", "archive",
+                    "a".repeat(64), 1, "{}"), attempt)).isFalse();
+        });
+    }
+
+    @Test void sharedDraftCalculationsAdmitOneWorkerAndFenceExpiredAttempts() {
+        withFixture(f -> {
+            var one = f.domain.draftModels(BUSINESS, ACTIVE);
+            var two = f.domain.draftModels(BUSINESS, ACTIVE);
+            var snapshot = new DraftModelStore.Snapshot("4".repeat(64), "target", "orders", "directory", "a".repeat(64), 1, "{}");
+            String id = snapshot.modelId();
+            UUID first = UUID.randomUUID(), second = UUID.randomUUID();
+            var lease = Duration.ofMinutes(2);
+            assertThat(one.claim("p", 1, id, first, lease)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(two.claim("p", 1, id, second, lease)).isEqualTo(DraftModelStore.Claim.BUSY);
+            assertThat(two.get("p", Set.of(id))).isEmpty();
+            assertThat(two.existing("p", Set.of(id))).isEmpty();
+            assertThat(two.complete("p", snapshot, second)).isFalse();
+            // A crashed worker cannot release its slot. Move only its existing expiry into the past.
+            assertThat(f.rows().updateOne(new Document("calculation.attempt", first.toString()),
+                    new Document("$set", new Document("calculation.until", Date.from(Instant.EPOCH)))).getMatchedCount()).isOne();
+            assertThat(two.claim("p", 1, id, second, lease)).isEqualTo(DraftModelStore.Claim.ACQUIRED);
+            assertThat(one.renew("p", id, first, lease)).isFalse();
+            var holder = new Document("calculation.attempt", second.toString());
+            var deadline = f.rows().find(holder).first().get("calculation", Document.class).getDate("until");
+            assertThat(two.renew("p", id, second, Duration.ofSeconds(1))).isTrue();
+            assertThat(f.rows().find(holder).first().get("calculation", Document.class).getDate("until"))
+                    .isEqualTo(deadline);
+            assertThat(two.renew("p", id, second, lease.multipliedBy(2))).isTrue();
+            assertThat(f.rows().find(holder).first().get("calculation", Document.class).getDate("until"))
+                    .isAfter(deadline);
+            assertThat(one.complete("p", snapshot, first)).isFalse();
+            assertThat(one.release("p", id, first)).isFalse();
+            assertThat(two.complete("p", snapshot, second)).isTrue();
+            assertThat(one.claim("p", 1, id, first, lease)).isEqualTo(DraftModelStore.Claim.READY);
+            assertThat(two.renew("p", id, second, lease)).isFalse();
+            assertThat(two.release("p", id, second)).isFalse();
+            assertThat(one.get("p", Set.of(id))).containsEntry(id, snapshot);
+        });
+    }
 
     @Test void aStartupBatchPinsTheVersionsItRecords() {
         withFixture(f -> {
@@ -245,11 +631,14 @@ class MongoCacheDerivedSchemaStoreIT {
             var writer = f.writer();
             record(writer, "text");
             writer.pin("orders", "source.orders", 0);
+            var catalogCommands = new java.util.concurrent.atomic.AtomicInteger();
             var historyReads = new java.util.concurrent.atomic.AtomicInteger();
             var historyWrites = new java.util.concurrent.atomic.AtomicInteger();
             var listener = new CommandListener() {
                 @Override public void commandStarted(CommandStartedEvent event) {
                     if (!event.getDatabaseName().equals(f.database.getName())) return;
+                    if (event.getCommandName().equals("listCollections") || event.getCommandName().equals("listIndexes"))
+                        catalogCommands.incrementAndGet();
                     var table = event.getCommand().get(event.getCommandName());
                     if (table == null || !table.isString()
                             || !table.asString().getValue().equals(SystemCollections.CACHE_DERIVED_SCHEMAS.collectionName())) return;
@@ -269,12 +658,243 @@ class MongoCacheDerivedSchemaStoreIT {
                         new DerivedSchemaStore.Change("source.customers", new io.tapstate.spi.store.DerivedSchema(
                                 0, columns("text"), "new", "source", "v1"))));
             }
+            assertThat(catalogCommands).hasValue(0);
             assertThat(historyReads).hasValue(1);
             assertThat(historyWrites).hasValue(1);
             assertThat(writer.pinned("orders", "source.orders").orElseThrow().derivedBy()).isEqualTo("v2");
             assertThat(writer.latest("orders", "source.orders").orElseThrow().version()).isEqualTo(1);
             assertThat(writer.latest("orders", "source.customers").orElseThrow().version()).isZero();
         });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"first-checkout", "after-claim-write", "before-commit", "twice", "ordinary-record"})
+    void poolClearanceRecoveryIsBoundedToTheOriginalUncommittedPublication(String stage) {
+        withFixture(f -> {
+            record(f.writer(), "old");
+            f.writer().pin("orders", "source.orders", 0);
+            var commands = new java.util.concurrent.CopyOnWriteArrayList<String>();
+            var resume = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+            var pause = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+            var cleared = new java.util.concurrent.atomic.AtomicBoolean();
+            var failures = new java.util.concurrent.atomic.AtomicInteger();
+            var claimWrite = new java.util.concurrent.atomic.AtomicInteger();
+            var modelWrite = new java.util.concurrent.atomic.AtomicInteger();
+            var secondClear = new java.util.concurrent.atomic.AtomicBoolean();
+            long beforeClaimWrites = f.claimWrites();
+            var settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString(MONGO.getReplicaSetUrl()))
+                    .applyToConnectionPoolSettings(pool -> pool.addConnectionPoolListener(new com.mongodb.event.ConnectionPoolListener() {
+                        @Override public void connectionCheckOutFailed(com.mongodb.event.ConnectionCheckOutFailedEvent event) {
+                            failures.incrementAndGet();
+                            var restore = resume.get();
+                            if (restore != null) restore.run();
+                        }
+                    })).addCommandListener(new CommandListener() {
+                        @Override public void commandStarted(CommandStartedEvent event) {
+                            commands.add(event.getCommandName());
+                            if (updates(event, "workload_claims")) claimWrite.set(event.getRequestId());
+                            if (updates(event, "derived_schemas")) modelWrite.set(event.getRequestId());
+                        }
+                        @Override public void commandSucceeded(com.mongodb.event.CommandSucceededEvent event) {
+                            if ((stage.equals("after-claim-write") && event.getRequestId() == claimWrite.get()
+                                    || stage.equals("before-commit") && event.getRequestId() == modelWrite.get())
+                                    && cleared.compareAndSet(false, true)) pause.get().run();
+                            if (stage.equals("twice") && failures.get() == 1 && event.getCommandName().equals("aggregate")
+                                    && secondClear.compareAndSet(false, true)) pause.get().run();
+                        }
+                    }).build();
+            try (var client = MongoClients.create(settings)) {
+                client.getDatabase("admin").runCommand(new Document("ping", 1));
+                var pool = publicationPool(client);
+                pause.set(() -> poolMethod(pool, "invalidate", new Class<?>[]{Throwable.class}, new Object[]{null}));
+                resume.set(() -> poolMethod(pool, "ready", new Class<?>[0], new Object[0]));
+                var writer = f.writer(client, ACTIVE);
+                commands.clear();
+                if (stage.equals("first-checkout") || stage.equals("twice") || stage.equals("ordinary-record")) {
+                    cleared.set(true); pause.get().run();
+                }
+                var changes = List.of(new DerivedSchemaStore.Change("source.orders", new io.tapstate.spi.store.DerivedSchema(
+                        0, columns("wide"), "first", "source", "v1")),
+                        new DerivedSchemaStore.Change("source.orders", new io.tapstate.spi.store.DerivedSchema(
+                                0, columns("newest"), "second", "source", "v2")));
+                var failure = org.assertj.core.api.Assertions.catchThrowable(() -> {
+                    if (stage.equals("ordinary-record")) record(writer, "ordinary");
+                    else writer.recordAndPinMany("orders", changes);
+                });
+                assertThat(failures).hasValue(stage.equals("twice") ? 2 : 1);
+                var publicationCommands = List.copyOf(commands);
+                client.getDatabase("admin").runCommand(new Document("ping", 1));
+                System.out.printf("DERIVED_POOL stage=%s failure=%s wire=%s connectivity=restored%n", stage,
+                        failure instanceof TapstateException coded ? coded.getMessage() : failure, publicationCommands);
+                if (stage.equals("twice") || stage.equals("ordinary-record")) {
+                    assertThat(failure).isInstanceOfSatisfying(TapstateException.class, coded -> {
+                        assertThat(coded.code()).isEqualTo(IoError.STORE_UNAVAILABLE);
+                        assertThat(coded.args()).containsEntry("detail", "MongoConnectionPoolClearedException");
+                    });
+                    assertThat(f.claimWrites()).isEqualTo(beforeClaimWrites);
+                    assertThat(writer.pinned("orders", "source.orders").orElseThrow().version()).isZero();
+                    return;
+                }
+                assertThat(failure).isNull();
+                assertThat(f.claimWrites()).isEqualTo(beforeClaimWrites + 1);
+                if (stage.equals("before-commit")) assertThat(publicationCommands.stream().filter("aggregate"::equals).count()).isEqualTo(1);
+                assertThat(writer.latest("orders", "source.orders").orElseThrow().schema()).isEqualTo(columns("newest"));
+                assertThat(writer.pinned("orders", "source.orders").orElseThrow().version()).isEqualTo(2);
+                var stored = f.rows().find(new Document("_id", "orders.source.orders")).first();
+                assertThat(stored.getList("versions", Document.class)).hasSize(3);
+            }
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"owner", "retirement", "guard"})
+    void publicationCheckoutRecoveryRechecksTheOriginalAuthority(String lost) {
+        withFixture(f -> {
+            record(f.writer(), "old"); f.writer().pin("orders", "source.orders", 0);
+            var live = new AtomicBoolean(true);
+            var resume = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+            var failures = new java.util.concurrent.atomic.AtomicInteger();
+            var settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString(MONGO.getReplicaSetUrl()))
+                    .applyToConnectionPoolSettings(pool -> pool.addConnectionPoolListener(new com.mongodb.event.ConnectionPoolListener() {
+                        @Override public void connectionCheckOutFailed(com.mongodb.event.ConnectionCheckOutFailedEvent event) {
+                            resume.get().run();
+                            if (failures.incrementAndGet() != 1) return;
+                            switch (lost) {
+                                case "owner" -> {
+                                    var claims = f.domain.workloadClaims(BUSINESS);
+                                    assertThat(claims.release(f.claim)).isTrue();
+                                    assertThat(claims.acquirePipeline(SCOPE, new WorkloadOwner("node-b", "boot-b"), 1, Duration.ofSeconds(30)).acquired()).isTrue();
+                                }
+                                case "retirement" -> f.domain.retireBusiness(BUSINESS, "retire-after-checkout", ACTIVE);
+                                case "guard" -> live.set(false);
+                                default -> throw new AssertionError(lost);
+                            }
+                        }
+                    })).build();
+            try (var client = MongoClients.create(settings)) {
+                client.getDatabase("admin").runCommand(new Document("ping", 1));
+                var pool = publicationPool(client);
+                resume.set(() -> poolMethod(pool, "ready", new Class<?>[0], new Object[0]));
+                poolMethod(pool, "invalidate", new Class<?>[]{Throwable.class}, new Object[]{null});
+                var writer = f.writer(client, () -> { if (!live.get()) throw MongoCacheBusinessIdentity.businessFenced(); });
+                assertCode(() -> writer.recordAndPinMany("orders", publicationChanges()),
+                        lost.equals("owner") ? IoError.WORKLOAD_CLAIM_FENCED : IoError.CACHE_BUSINESS_FENCED);
+                assertThat(failures).hasValue(1);
+                assertThat(f.rows().find().first().getList("versions", Document.class)).hasSize(1);
+                System.out.printf("DERIVED_FENCE lost=%s retry=rejected original_history=true%n", lost);
+            }
+        });
+    }
+
+    @Test void publicationCheckoutRecoveryRetainsTheSameClientTimeoutWindow() {
+        withFixture(f -> {
+            var resume = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+            var failures = new java.util.concurrent.atomic.AtomicInteger();
+            var delayed = new AtomicBoolean();
+            var settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString(MONGO.getReplicaSetUrl()))
+                    .timeout(1000, TimeUnit.MILLISECONDS)
+                    .applyToConnectionPoolSettings(pool -> pool.addConnectionPoolListener(new com.mongodb.event.ConnectionPoolListener() {
+                        @Override public void connectionCheckOutFailed(com.mongodb.event.ConnectionCheckOutFailedEvent event) {
+                            failures.incrementAndGet(); resume.get().run();
+                            java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(600));
+                        }
+                    })).addCommandListener(new CommandListener() {
+                        @Override public void commandSucceeded(com.mongodb.event.CommandSucceededEvent event) {
+                            if (event.getCommandName().equals("aggregate") && delayed.compareAndSet(false, true))
+                                java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(500));
+                        }
+                    }).build();
+            try (var client = MongoClients.create(settings)) {
+                client.getDatabase("admin").runCommand(new Document("ping", 1));
+                var pool = publicationPool(client);
+                resume.set(() -> poolMethod(pool, "ready", new Class<?>[0], new Object[0]));
+                poolMethod(pool, "invalidate", new Class<?>[]{Throwable.class}, new Object[]{null});
+                long began = System.nanoTime();
+                assertThatThrownBy(() -> f.writer(client, ACTIVE).recordAndPinMany("orders", publicationChanges()))
+                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(IoError.STORE_UNAVAILABLE);
+                            assertThat(failure.args().get("detail").toString()).startsWith("MongoOperationTimeoutException");
+                        });
+                long millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began);
+                assertThat(millis).isLessThan(1800);
+                assertThat(failures).hasValue(1);
+                assertThat(f.rows().countDocuments()).isZero();
+                System.out.printf("DERIVED_DEADLINE original_ms=1000 elapsed_ms=%d rolled_back=true%n", millis);
+            }
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void anUnknownPublicationCommitNeverReplaysTheHistoryCallback(boolean exhaustDeadline) {
+        withFixture(f -> {
+            record(f.writer(), "old"); f.writer().pin("orders", "source.orders", 0);
+            String app = "derived-commit-" + UUID.randomUUID();
+            var modelWrites = new java.util.concurrent.atomic.AtomicInteger();
+            var commits = new java.util.concurrent.atomic.AtomicInteger();
+            var settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString(MONGO.getReplicaSetUrl()))
+                    .applicationName(app).addCommandListener(new CommandListener() {
+                        @Override public void commandStarted(CommandStartedEvent event) {
+                            if (updates(event, "derived_schemas")) modelWrites.incrementAndGet();
+                            if (event.getCommandName().equals("commitTransaction")) commits.incrementAndGet();
+                        }
+                    });
+            if (exhaustDeadline) settings.timeout(750, TimeUnit.MILLISECONDS);
+            try (var client = MongoClients.create(settings.build())) {
+                client.getDatabase("admin").runCommand(new Document("ping", 1));
+                var data = new Document("failCommands", List.of("commitTransaction")).append("appName", app)
+                        .append("writeConcernError", new Document("code", 64).append("errmsg", "test commit reply lost"));
+                if (exhaustDeadline) data.append("blockConnection", true).append("blockTimeMS", 100);
+                f.client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand")
+                        .append("mode", exhaustDeadline ? "alwaysOn" : new Document("times", 1)).append("data", data));
+                Throwable failure;
+                try {
+                    failure = org.assertj.core.api.Assertions.catchThrowable(() -> f.writer(client, ACTIVE)
+                            .recordAndPinMany("orders", publicationChanges()));
+                } finally {
+                    f.client.getDatabase("admin").runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
+                }
+                if (exhaustDeadline) assertThat(failure).isInstanceOfSatisfying(TapstateException.class,
+                        coded -> assertThat(coded.code()).isEqualTo(IoError.STORE_UNAVAILABLE));
+                else assertThat(failure).isNull();
+                assertThat(modelWrites).hasValue(1);
+                assertThat(commits.get()).isGreaterThan(1);
+                var row = f.rows().find(new Document("_id", "orders.source.orders")).first();
+                assertThat(row.getList("versions", Document.class)).hasSize(3);
+                assertThat(row.getLong("pin")).isEqualTo(2);
+                System.out.printf("DERIVED_UNKNOWN_COMMIT exhausted=%s failure_reported=%s callbacks=1 commits=%d versions=3 pin=2%n",
+                        exhaustDeadline, failure != null, commits.get());
+            }
+        });
+    }
+
+    private static List<DerivedSchemaStore.Change> publicationChanges() {
+        return List.of(new DerivedSchemaStore.Change("source.orders", new io.tapstate.spi.store.DerivedSchema(
+                        0, columns("wide"), "first", "source", "v1")),
+                new DerivedSchemaStore.Change("source.orders", new io.tapstate.spi.store.DerivedSchema(
+                        0, columns("newest"), "second", "source", "v2")));
+    }
+
+    /** Pauses the actual pinned driver's pool while the real replica set stays available. */
+    private static Object publicationPool(MongoClient client) {
+        try {
+            var delegate = driverField(client, "delegate");
+            var cluster = driverField(delegate, "cluster");
+            var server = ((java.util.concurrent.atomic.AtomicReference<?>) driverField(cluster, "server")).get();
+            return driverField(server, "connectionPool");
+        } catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
+    }
+    private static Object driverField(Object owner, String field) throws ReflectiveOperationException {
+        var value = owner.getClass().getDeclaredField(field);
+        value.setAccessible(true);
+        return value.get(owner);
+    }
+    private static void poolMethod(Object pool, String method, Class<?>[] types, Object[] args) {
+        try {
+            var call = pool.getClass().getMethod(method, types);
+            call.setAccessible(true);
+            call.invoke(pool, args);
+        } catch (ReflectiveOperationException failure) { throw new AssertionError(failure); }
     }
 
     @Test void readOnlyViewsAndUnknownPinsCannotMutateEitherTheClaimStateOrModels() {
@@ -439,7 +1059,7 @@ class MongoCacheDerivedSchemaStoreIT {
             other.get("scope", Document.class).put("stateGeneration", 2L); f.rows().insertOne(other);
             f.writer().delete("orders"); assertThat(f.rows().countDocuments()).isEqualTo(1);
             assertThat(f.rows().find().first().getString("_id")).isEqualTo("orders.other");
-            f.rows().drop(); assertCode(() -> f.writer().latest("orders", "source.orders"), IoError.DOCUMENT_UNREADABLE);
+            f.rows().drop(); assertThat(f.writer().latest("orders", "source.orders")).isEmpty();
             assertThat(f.database.listCollectionNames().into(new ArrayList<>())).doesNotContain("derived_schemas");
         });
     }

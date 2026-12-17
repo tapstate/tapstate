@@ -21,6 +21,7 @@ final class AiDslGuidance {
                         + new String(stream.readAllBytes(), StandardCharsets.UTF_8)
                         + "\nThe propose_pipeline tool schema is the authority for the supported Builder shape. "
                         + "Translate DSL semantics into that shape; do not return DSL fields where Builder fields are required. "
+                        + "For match-field settings in the propose_pipeline Builder shape, the YAML rule that removes keys and forbids empty lists/maps does not apply directly: omitting destinationMatchFields or destinationMatchFieldsByTable preserves the existing setting, whereas clearing back to the inferred key translates to destinationMatchFields: [] (default) and destinationMatchFieldsByTable: {} (table overrides) so the server removes the YAML keys on wire. "
                         + "Do not propose transform types absent from the tool schema. "
                         + "Filter expressions bind op, ts, src, before, after and schema; use after.field for row fields, never an implicit row or bare column name. "
                         + "Guard optional fields with has(after.field) when appropriate. "

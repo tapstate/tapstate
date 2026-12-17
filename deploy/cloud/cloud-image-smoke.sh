@@ -87,13 +87,14 @@ for profile in cloud onprem; do
   new_container "export-$profile"
   docker create --name "$CURRENT" "${LABELS[@]}" "$image" >/dev/null
   docker cp "$CURRENT:/opt/tapstate/tapstate.jar" "$WORK/$profile.jar"
+  docker cp "$CURRENT:/opt/tapstate/release/connectors.lock.json" "$WORK/$profile-connectors.lock.json"
   docker image inspect "$image" >"$WORK/$profile-image.json"
 done
 PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/deploy/cloud/image-runtime-metadata.py" \
   --cloud-jar "$WORK/cloud.jar" --onprem-jar "$WORK/onprem.jar" \
   --cloud-image "$WORK/cloud-image.json" --onprem-image "$WORK/onprem-image.json" \
-  --lock "$ROOT/deploy/cloud/connectors.lock.json" \
-  --onprem-lock "$ROOT/deploy/docker/connectors.lock.json" --output "$WORK"
+  --lock "$WORK/cloud-connectors.lock.json" \
+  --onprem-lock "$WORK/onprem-connectors.lock.json" --output "$WORK"
 VERSION="$(node -e 'process.stdout.write(JSON.parse(require("node:fs").readFileSync(process.argv[1])).version)' "$WORK/cloud.json")"
 
 docker network create "${LABELS[@]}" "$NETWORK" >/dev/null
@@ -146,8 +147,8 @@ export TAPSTATE_RUNTIME_SMOKE_CANDIDATE="$WORK/cloud-candidate.json"
 python3 - "$WORK/tls/ca.pem" "$TAPSTATE_RUNTIME_SMOKE_CANDIDATE" <<'PY_CANDIDATE'
 import json, pathlib, sys
 ca = pathlib.Path(sys.argv[1]).read_text()
-candidate = {layer: {"kind": "ATLAS", "database": "image_" + layer,
-    "uri": "mongodb://fixture:fixture-mongo-password@mongo:27017/image_" + layer + "?replicaSet=rs0&authSource=admin", "caPem": ca}
+candidate = {layer: {"kind": "MONGODB", "database": "image_" + layer,
+    "uri": "mongodb://fixture:fixture-mongo-password@mongo:27017/image_" + layer + "?replicaSet=rs0&authSource=admin&tls=true", "caPem": ca}
     for layer in ("cache", "master")}
 pathlib.Path(sys.argv[2]).write_text(json.dumps(candidate))
 PY_CANDIDATE
@@ -270,9 +271,9 @@ refuses() {
   esac
   echo "PASS: real image refuses $scenario before Ready"
 }
-refuses cloud-without-config "$CLOUD" boot.web-profile-mode-mismatch || FAILED=1
-refuses cloud-partial-config "$CLOUD" boot.cloud-config-incomplete "${CLOUD_ENV[@]}" || FAILED=1
-refuses onprem-with-cloud-config "$ONPREM" boot.web-profile-mode-mismatch "${CLOUD_ENV[@]}" \
+refuses cloud-without-config "$CLOUD" TS0310006 || FAILED=1
+refuses cloud-partial-config "$CLOUD" TS0310002 "${CLOUD_ENV[@]}" || FAILED=1
+refuses onprem-with-cloud-config "$ONPREM" TS0310006 "${CLOUD_ENV[@]}" \
   -e 'TAPSTATE_CLOUD_ATLAS_URI=mongodb://mongo:27017/image_crossed?replicaSet=rs0' || FAILED=1
 mkdir "$WORK/missing" "$WORK/damaged"
 docker cp "$SERVER:/opt/tapstate/connectors/." "$WORK/damaged/"
@@ -292,7 +293,7 @@ seed_refuses() {
     "$CLOUD" "${BASE_ARGS[@]}" >/dev/null || return 1
   ready "$CURRENT" || return 1
   logs "$CURRENT" "cloud-$scenario-seed" || return 1
-  grep -qF 'boot.cloud-connectors-invalid' "$WORK/cloud-$scenario-seed.log" || return 1
+  grep -qF 'TS0310013' "$WORK/cloud-$scenario-seed.log" || return 1
   python3 - "$WORK/cloud-$scenario-seed.log" <<'PY_MEMBER' || return 1
 import pathlib, sys
 text = pathlib.Path(sys.argv[1]).read_text()

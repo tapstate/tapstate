@@ -30,18 +30,65 @@ class MongoConfigurationAiProviderSettingsIT {
     @Test void encryptedConfigurationSurvivesReopenAndExplicitDeletionWithoutAnyCache() {
         fixture((uri, config, raw) -> {
             var store = config.aiProviderSettings();
-            assertThat(store.get(OWNER)).isEmpty(); store.put(OWNER, setting());
+            assertThat(store.get(OWNER)).isEmpty();
+            assertThat(store.selectManaged(OWNER, true)).isFalse();
+            store.put(OWNER, setting());
             var saved = SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(raw).find().first();
             assertThat(saved.toJson()).doesNotContain(SECRET);
             assertThat(saved.getString("secret")).startsWith("tsai:1:");
             assertThat(raw.listCollectionNames().into(new java.util.ArrayList<>())).doesNotContain("system_meta", "cache_identity");
             try (var reopened = MongoConfigurationDomain.open(new MongoConnectionSettings(uri, null, Duration.ofSeconds(5)), CLUSTER)) {
-                assertThat(reopened.aiProviderSettings().get(OWNER)).contains(setting());
-                reopened.aiProviderSettings().delete(OWNER);
+                var persisted = reopened.aiProviderSettings();
+                assertThat(persisted.get(OWNER)).contains(setting());
+                assertThat(persisted.selectManaged(OWNER, true)).isTrue();
+                assertThat(store.get(OWNER)).hasValueSatisfying(value -> {
+                    assertThat(value.managedSelected()).isTrue();
+                    assertThat(value.apiKey()).isEqualTo(SECRET);
+                });
+                var parked = SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(raw).find().first();
+                assertThat(parked.getString("secret")).isEqualTo(saved.getString("secret"));
+                assertThat(persisted.selectManaged(OWNER, false)).isTrue();
+                assertThat(store.get(OWNER)).contains(setting());
+                persisted.delete(OWNER);
             }
             try (var reopened = MongoConfigurationDomain.open(new MongoConnectionSettings(uri, null, Duration.ofSeconds(5)), CLUSTER)) {
                 assertThat(reopened.aiProviderSettings().get(OWNER)).isEmpty();
             }
+        });
+    }
+    @Test void onPremProviderIsEncryptedAndSurvivesReopen() {
+        fixture((uri, config, raw) -> {
+            var owner = JsonWriter.write(List.of("on-prem"));
+            config.aiProviderSettings().put(owner, setting());
+            assertThat(SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(raw).find().first().toJson()).doesNotContain(SECRET);
+            try (var reopened = MongoConfigurationDomain.open(new MongoConnectionSettings(uri, null, Duration.ofSeconds(5)), CLUSTER)) {
+                assertThat(reopened.aiProviderSettings().get(owner)).contains(setting());
+                reopened.aiProviderSettings().delete(owner);
+                assertThat(reopened.aiProviderSettings().get(owner)).isEmpty();
+            }
+        });
+    }
+    @Test void responsesUsesTheExistingEncryptedRowAndReopensWithoutChangingLegacySettings() {
+        fixture((uri, config, raw) -> {
+            var store = config.aiProviderSettings();
+            store.put(OWNER, setting());
+            assertThat(store.get(OWNER)).contains(setting());
+            var responses = new AiProviderSettingsStore.Settings("openai-responses", setting().baseUrl(), "gpt-6.1-sol", SECRET);
+            store.put(OWNER, responses);
+            var rows = SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(raw);
+            assertThat(rows.countDocuments()).isEqualTo(1);
+            var saved = rows.find().first();
+            assertThat(saved.getInteger("formatVersion")).isEqualTo(1);
+            assertThat(saved.toJson()).doesNotContain(SECRET);
+            try (var reopened = MongoConfigurationDomain.open(new MongoConnectionSettings(uri, null, Duration.ofSeconds(5)), CLUSTER)) {
+                assertThat(reopened.aiProviderSettings().get(OWNER)).contains(responses);
+            }
+            var tampered = new Document(saved).append("providerId", "openai-compatible");
+            rows.replaceOne(new Document(), tampered);
+            assertThatThrownBy(() -> store.get(OWNER)).isInstanceOf(TapstateException.class);
+            rows.replaceOne(new Document(), saved);
+            store.put(OWNER, setting());
+            assertThat(store.get(OWNER)).contains(setting());
         });
     }
     @Test void corruptedOrForeignRowsCannotBeReadOverwrittenOrDeleted() {
@@ -62,20 +109,138 @@ class MongoConfigurationAiProviderSettingsIT {
             assertThat(rows.find().first()).isEqualTo(saved);
         });
     }
-    @Test void missingStructureAndUnexpectedTtlNeverTriggerLazyCreation() {
+    @Test void ordinarySettingsOperationsLeaveCatalogDamageToInspection() {
         fixture((uri, config, raw) -> {
-            var store = config.aiProviderSettings(); var rows = SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(raw);
-            rows.createIndex(new Document("model", 1), new com.mongodb.client.model.IndexOptions().expireAfter(1L, java.util.concurrent.TimeUnit.SECONDS));
-            assertThatThrownBy(() -> store.get(OWNER)).isInstanceOf(TapstateException.class);
+            var store = config.aiProviderSettings();
+            var rows = SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(raw);
+            rows.createIndex(new Document("model", 1), new com.mongodb.client.model.IndexOptions()
+                    .name("extra_expiry").expireAfter(1L, java.util.concurrent.TimeUnit.SECONDS));
+            store.put(OWNER, setting());
+            assertThat(store.get(OWNER)).contains(setting());
+            assertThat(config.inspectStructure(new MongoReadBudget(Duration.ofSeconds(5))))
+                    .anySatisfy(issue -> {
+                        assertThat(issue.index()).isEqualTo("extra_expiry");
+                        assertThat(issue.problem()).isEqualTo(MongoStructureInspection.Problem.UNEXPECTED_CONSTRAINT);
+                    });
             rows.drop();
-            assertThatThrownBy(() -> store.get(OWNER)).isInstanceOf(TapstateException.class);
-            assertThatThrownBy(() -> store.put(OWNER, setting())).isInstanceOf(TapstateException.class);
-            assertThat(raw.listCollectionNames().into(new java.util.ArrayList<>())).doesNotContain("ai_provider_settings");
+            assertThat(store.get(OWNER)).isEmpty();
+            assertThat(config.inspectStructure(new MongoReadBudget(Duration.ofSeconds(5))))
+                    .anySatisfy(issue -> {
+                        assertThat(issue.collection()).isEqualTo(rows.getNamespace().getCollectionName());
+                        assertThat(issue.problem()).isEqualTo(MongoStructureInspection.Problem.COLLECTION_MISSING);
+                    });
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                store.put(OWNER, setting());
+                assertThat(store.get(OWNER)).contains(setting());
+                assertThat((List<?>) diagnostics.snapshot().get("mongo_groups")).noneSatisfy(group ->
+                        assertThat(((java.util.Map<?, ?>) group).get("command")).isIn("listCollections", "listIndexes"));
+            }
         });
     }
+    @Test void legacyVersionTwoBackfillsOnceAndReopensWithoutCatalogQueries() {
+        fixture((uri, config, raw) -> {
+            config.aiProviderSettings().put(OWNER, setting());
+            var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(raw);
+            var key = new Document("_id", "config");
+            schemas.updateOne(key, new Document("$unset", new Document("aiOnly", "")));
+            var legacy = schemas.find(key).first();
+            var revision = SystemCollections.CONFIGURATION_VERSION.on(raw).find().first();
+            var settings = new MongoConnectionSettings(uri, null, Duration.ofSeconds(5));
+
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThatThrownBy(() -> MongoConfigurationDomain.open(settings, CLUSTER))
+                        .isInstanceOfSatisfying(TapstateException.class, error ->
+                            assertThat(error.code()).isEqualTo(StoreError.CONFIG_COMPONENT_IDENTITY_REQUIRED));
+                assertThat(catalogCommands(diagnostics)).isEmpty();
+            }
+            assertThat(schemas.find(key).first()).isEqualTo(legacy);
+
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThat(MongoConfigurationDomain.prepareConfigComponentIdentity(settings, CLUSTER)).isTrue();
+                assertThat(catalogCommands(diagnostics)).containsExactly("listCollections");
+            }
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThat(MongoConfigurationDomain.prepareConfigComponentIdentity(settings, CLUSTER)).isFalse();
+                assertThat(catalogCommands(diagnostics)).isEmpty();
+            }
+            assertThat(schemas.find(key).first()).isEqualTo(new Document(legacy).append("aiOnly", true));
+            assertThat(SystemCollections.CONFIGURATION_VERSION.on(raw).find().first()).isEqualTo(revision);
+            try (var diagnostics = MongoHttpDiagnosticsScope.open();
+                 var reopened = MongoConfigurationDomain.open(settings, CLUSTER)) {
+                assertThat(catalogCommands(diagnostics)).isEmpty();
+                var mongo = (Map<?, ?>) diagnostics.snapshot().get("mongo");
+                System.out.println("CONFIG_COMPONENT_OPEN mongoCommands=" + mongo.get("started") + " catalogCommands=0");
+                assertThat(reopened.aiProviderSettings().get(OWNER)).contains(setting());
+                assertThat(catalogCommands(diagnostics)).isEmpty();
+            }
+
+            SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(raw).drop();
+            try (var diagnostics = MongoHttpDiagnosticsScope.open();
+                 var reopened = MongoConfigurationDomain.openExisting(settings)) {
+                assertThat(catalogCommands(diagnostics)).isEmpty();
+                var mongo = (Map<?, ?>) diagnostics.snapshot().get("mongo");
+                System.out.println("CONFIG_COMPONENT_OPEN_EXISTING mongoCommands=" + mongo.get("started") + " catalogCommands=0");
+                assertThat(reopened.aiProviderSettings().get(OWNER)).isEmpty();
+                assertThat(catalogCommands(diagnostics)).isEmpty();
+            }
+        });
+    }
+
+    private static List<String> catalogCommands(MongoHttpDiagnosticsScope diagnostics) {
+        var snapshot = diagnostics.snapshot();
+        assertThat(snapshot).containsEntry("complete", true);
+        return ((List<?>) snapshot.get("mongo_groups")).stream()
+                .map(group -> (String) ((Map<?, ?>) group).get("command"))
+                .filter(name -> name.equals("listCollections") || name.equals("listIndexes") || name.equals("getMore"))
+                .toList();
+    }
+
+    @Test void markerChangedDuringCatalogReadRefusesBackfill() {
+        fixture((uri, config, raw) -> {
+            var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(raw);
+            var key = new Document("_id", "config");
+            schemas.updateOne(key, new Document("$unset", new Document("aiOnly", "")));
+            var legacy = schemas.find(key).first();
+            var changed = new java.util.concurrent.atomic.AtomicBoolean();
+            MongoCommandObservation.COLLECTIONS.set((command, collection) -> {
+                if (command.equals("listCollections") && changed.compareAndSet(false, true)) {
+                    schemas.updateOne(key, new Document("$set", new Document("fixtureConcurrentChange", true)));
+                }
+            });
+            try {
+                var settings = new MongoConnectionSettings(uri, null, Duration.ofSeconds(5));
+                assertThatThrownBy(() -> MongoConfigurationDomain.prepareConfigComponentIdentity(settings, CLUSTER))
+                        .isInstanceOfSatisfying(TapstateException.class, error ->
+                            assertThat(error.code()).isEqualTo(StoreError.CONFIG_COMPONENT_IDENTITY_UNVERIFIED));
+            } finally {
+                MongoCommandObservation.COLLECTIONS.remove();
+            }
+            assertThat(changed).isTrue();
+            assertThat(schemas.find(key).first()).isEqualTo(new Document(legacy).append("fixtureConcurrentChange", true));
+        });
+    }
+
+    @Test void absentLegacyAiNamespaceRequiresManualReviewWithoutPublishingIdentity() {
+        fixture((uri, config, raw) -> {
+            var schemas = SystemCollections.SCHEMA_MIGRATIONS.on(raw);
+            var key = new Document("_id", "config");
+            schemas.updateOne(key, new Document("$unset", new Document("aiOnly", "")));
+            var legacy = schemas.find(key).first();
+            SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(raw).drop();
+            var settings = new MongoConnectionSettings(uri, null, Duration.ofSeconds(5));
+            assertThatThrownBy(() -> MongoConfigurationDomain.prepareConfigComponentIdentity(settings, CLUSTER))
+                    .isInstanceOfSatisfying(TapstateException.class, error ->
+                        assertThat(error.code()).isEqualTo(StoreError.CONFIG_COMPONENT_IDENTITY_UNVERIFIED));
+            assertThat(schemas.find(key).first()).isEqualTo(legacy);
+            assertThat(raw.listCollectionNames()).doesNotContain("ai_provider_settings");
+        });
+    }
+
     @Test void oldSchemaKeepsSourceConfigurationButRefusesProviderAccess() {
         fixture((uri, config, raw) -> {
-            SystemCollections.SCHEMA_MIGRATIONS.on(raw).updateOne(new Document("_id", "config"), new Document("$set", new Document("installedVersion", 1)));
+            SystemCollections.SCHEMA_MIGRATIONS.on(raw).updateOne(new Document("_id", "config"),
+                    new Document("$set", new Document("installedVersion", 1))
+                            .append("$unset", new Document("firstClearingStop", "").append("componentVersion", "")));
             SystemCollections.CONFIG_AI_PROVIDER_SETTINGS.on(raw).drop();
             try (var old = MongoConfigurationDomain.open(new MongoConnectionSettings(uri, null, Duration.ofSeconds(5)), CLUSTER)) {
                 old.artifacts().save(new io.tapstate.core.model.SourceResource("source", null, "mongodb", Map.of("uri", "mongodb://localhost/data"), null, null, null, null));

@@ -9,14 +9,15 @@ import java.util.Map;
 
 /** The existing snapshot read plus optional current-run display facts. */
 @JsonInclude(JsonInclude.Include.NON_NULL)
-record PipelineSnapshotResponse(String pipelineId, Map<String, TableSnapshot> snapshot, Load initialLoad) {
+record PipelineSnapshotResponse(String pipelineId, Map<String, TableSnapshot> snapshot, Load initialLoad,
+        String snapshotView) {
     record Load(String runKey, Instant observedAt, String readMode, InitialLoad.Phase phase,
             long landedTables, int totalTables, Map<String, InitialLoad.Table> tables) { }
 
-    static PipelineSnapshotResponse of(PipelineSnapshot snapshot) {
+    static PipelineSnapshotResponse of(PipelineSnapshot snapshot, boolean current) {
         InitialLoad load = snapshot.initialLoad();
         return new PipelineSnapshotResponse(snapshot.pipelineId(), snapshot.snapshot(), load == null ? null
                 : new Load(load.runKey(), load.observedAt(), load.readMode(), snapshot.phase(),
-                        load.landedTables(), load.tables().size(), load.tables()));
+                        load.landedTables(), load.tables().size(), load.tables()), current ? "current" : null);
     }
 }

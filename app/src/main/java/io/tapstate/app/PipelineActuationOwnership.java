@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope.Phase;
 import io.tapstate.spi.store.ClusterMembership;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
@@ -25,6 +26,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.LongSupplier;
@@ -49,10 +52,10 @@ import org.springframework.context.event.EventListener;
  * shorter than the lease, so the window closes before the lease it was cut from could expire. The
  * interval is measured on the monotonic clock, so moving the node's wall clock cannot widen it.
  *
- * <p>Two threads use the claims. The convergence pass acquires them, advances them for each run and judges
- * the runs under them; {@link #renewDue()}, on a renewer of its own, keeps every held claim's lease running.
- * The pass is one thread over every pipeline this member drives, and a single start can hold it for longer
- * than a lease: renewed only from the pass, every claim the member held ran out behind one slow start and
+ * <p>Convergence workers acquire claims, advance them for each run and judge the runs under them;
+ * {@link #renewDue()}, on a renewer of its own, keeps every held claim's lease running. Each pipeline has
+ * one pass at a time while independent pipelines may progress concurrently. A single start can outlast
+ * a lease: renewed only from the pass, every claim the member held ran out behind one slow start and
  * was taken over from a member that was still there. Everything here synchronizes on this object, so a
  * renewal always carries the claim the pass last moved -- the store matches a renewal on the claim's exact
  * generations, and one sent with a claim the pass has just advanced past would read as the claim lost. The
@@ -86,7 +89,26 @@ final class PipelineActuationOwnership {
     private final LongSupplier nanoTime;
     private final boolean fenced;
     private final Map<String, Held> held = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Set<WorkloadClaimKey> dispatchedRenewals = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final Map<String, Control> controls = new HashMap<>();
+    private final Map<String, ScopedAcquisition> acquisitions = new HashMap<>();
+    private final Map<String, PendingRelease> pendingReleases = new HashMap<>();
+    enum StopReleaseStatus { PENDING, CONFIRMED, UNPROVEN }
+    static final class StopRelease {
+        private volatile StopReleaseStatus status = StopReleaseStatus.PENDING;
+        StopReleaseStatus status() { return status; }
+    }
+    private static final class PendingRelease {
+        private final PipelineIntentScope scope;
+        private final WorkloadClaim claim;
+        private final StopRelease terminal;
+        private java.time.Instant deadlineBeforeRelease;
+        private boolean inFlight;
+        private PendingRelease(PipelineIntentScope scope, WorkloadClaim claim, boolean stopped) {
+            this.scope = scope; this.claim = claim; this.terminal = stopped ? new StopRelease() : null;
+        }
+    }
+    private record ScopedAcquisition(Held previous, Held candidate, WorkloadClaim original) {}
     /** Local scheduling order only; neither a lease deadline nor an authority token. */
     private long leaseProofSequence;
 
@@ -97,6 +119,21 @@ final class PipelineActuationOwnership {
         private boolean tenureEnded;
         private Control(PipelineIntentScope scope, WorkloadClaimFence claim) { this.scope = scope; this.claim = claim; }
         WorkloadClaimFence claim() { return claim; }
+        /** A stopped job can leave writer leases valid until the claim that ran it ends. */
+        boolean ownsLastExecution() {
+            synchronized (PipelineActuationOwnership.this) {
+                requireHeld();
+                var local = held.get(scope.pipelineId());
+                if (local == null || !scope.equals(local.scope) || local.claim == null
+                        || !WorkloadClaimFence.from(local.claim).equals(claim)) throw ThreeLayerStorePort.refused();
+                var saved = local.claim;
+                if (saved.executionGeneration() == 0 || saved.contextExecutionGeneration() != saved.executionGeneration()
+                        || saved.executionClaimGeneration() <= 0 || saved.executionClaimGeneration() > saved.claimGeneration()) {
+                    throw ThreeLayerStorePort.refused();
+                }
+                return saved.executionClaimGeneration() == saved.claimGeneration();
+            }
+        }
         void requireHeld() {
             synchronized (PipelineActuationOwnership.this) {
                 if (closing || controls.get(scope.pipelineId()) != this || !membership.businessEligible()) throw ThreeLayerStorePort.refused();
@@ -121,6 +158,18 @@ final class PipelineActuationOwnership {
         void endTenure() {
             admittedCall(()->{endTenureOwned();return null;},()->{throw ThreeLayerStorePort.refused();});
         }
+        /** Keep local reconciliation out between retiring the writer and acquiring the inspection claim. */
+        Control replaceWriterTenure() {
+            return admittedCall(() -> {
+                synchronized (PipelineActuationOwnership.this) {
+                    if (tenureEnded || !ownsLastExecution()) throw ThreeLayerStorePort.refused();
+                    endTenureOwned();
+                    controls.remove(scope.pipelineId(), this);
+                    return controlOwned(scope);
+                }
+            }, () -> { throw ThreeLayerStorePort.refused(); });
+        }
+
         private void endTenureOwned() {
             synchronized (PipelineActuationOwnership.this) {
                 requireHeld();
@@ -149,6 +198,36 @@ final class PipelineActuationOwnership {
         private final String pipeline;
         private final Thread thread = Thread.currentThread();
         private Pass(String pipeline) { this.pipeline = pipeline; }
+
+        /** Ends only the settled original tenure. Ambiguous release stays registered for readback. */
+        StopRelease relinquishStopped(PipelineIntentScope scope, WorkloadClaimFence expected) {
+            return relinquishSettled(scope, expected, true);
+        }
+
+        private StopRelease relinquishSettled(PipelineIntentScope scope, WorkloadClaimFence expected, boolean singleMember) {
+            if (Thread.currentThread() != thread || !pipeline.equals(scope.pipelineId()) || !admission.enter()) return null;
+            try {
+                PendingRelease release;
+                synchronized (PipelineActuationOwnership.this) {
+                    var state = held.get(pipeline);
+                    if (closing || !fenced || !accepts(scope) || !membership.businessEligible()
+                            || passes.get(pipeline) != this || controls.containsKey(pipeline) || waitingControls.contains(pipeline)
+                            || acquisitions.containsKey(pipeline) || pendingReleases.containsKey(pipeline) || state == null
+                            || state.executionAdvancing || !scope.equals(state.scope) || state.claim == null
+                            || singleMember && state.runMembers != null && !state.runMembers.equals(Set.of(owner.nodeId()))
+                            || !owner.equals(expected.owner()) || !expected.equals(WorkloadClaimFence.from(state.claim))) return null;
+                    // A dispatched worker takes this lease by CAS. Never race an in-flight renewal.
+                    var lease = state.scopedLease.get();
+                    if (lease != null && (lease.inFlight() || lease.lost() || !state.scopedLease.compareAndSet(lease, null))) return null;
+                    release = new PendingRelease(scope, state.claim, true);
+                    pendingReleases.put(pipeline, release);
+                    held.remove(pipeline, state);
+                }
+                releasePending(release);
+                return release.terminal;
+            } finally { admission.leave(); }
+        }
+
         @Override public void close() {
             synchronized (PipelineActuationOwnership.this) {
                 passes.remove(pipeline, this);
@@ -156,15 +235,24 @@ final class PipelineActuationOwnership {
             }
         }
     }
+
+    /** The scoped actuator has already stopped the exact Job and its capture. */
+    boolean relinquishResumeOrigin(PipelineIntentScope scope, WorkloadClaimFence expected) {
+        Pass pass;
+        synchronized (this) { pass = passes.get(scope.pipelineId()); }
+        return pass != null && pass.relinquishSettled(scope, expected, false) != null;
+    }
+
     synchronized Pass enterPass(PipelineIntentScope scope) {
         if (closing || !accepts(scope) || controls.containsKey(scope.pipelineId()) || passes.containsKey(scope.pipelineId())
+                || advancing(scope.pipelineId())
                 || waitingControls.contains(scope.pipelineId())) throw ThreeLayerStorePort.refused();
         var pass = new Pass(scope.pipelineId()); passes.put(scope.pipelineId(), pass); return pass;
     }
     Control control(PipelineIntentScope scope) {return admittedCall(()->controlOwned(scope),()->{throw ThreeLayerStorePort.refused();});}
     private synchronized Control controlOwned(PipelineIntentScope scope) {
         if (passes.containsKey(scope.pipelineId())) throw ThreeLayerStorePort.refused();
-        var admitted = permit(scope);
+        var admitted = admittedPermit(scope);
         if (!admitted.granted() || admitted.claim() == null) throw ThreeLayerStorePort.refused();
         var command = new Control(scope, WorkloadClaimFence.from(admitted.claim()));
         controls.put(scope.pipelineId(), command); return command;
@@ -233,6 +321,9 @@ final class PipelineActuationOwnership {
         else if(original==null)reason="missing-original-claim";
         else if(!membership.businessEligible())reason="membership-ineligible";
         else if(controls.containsKey(scope.pipelineId()))reason="control-busy";
+        else if(acquisitions.containsKey(scope.pipelineId()))reason="acquisition-in-flight";
+        else if(advancing(scope.pipelineId()))reason="execution-advancing";
+        else if(pendingReleases.containsKey(scope.pipelineId()))reason="claim-release-pending";
         else if(passes.containsKey(scope.pipelineId()))reason="pass-active";
         else if(original.key().type()!=WorkloadClaimType.PIPELINE_ACTUATION)reason="claim-kind";
         else if(!scope.clusterId().equals(original.key().clusterId()))reason="claim-cluster";
@@ -242,12 +333,23 @@ final class PipelineActuationOwnership {
         throw ThreeLayerStorePort.refused();
     }
     synchronized Control unpreparedControl(PipelineIntentScope scope) {
-        if (closing || !accepts(scope) || controls.containsKey(scope.pipelineId()) || passes.containsKey(scope.pipelineId()) || !membership.businessEligible()) throw ThreeLayerStorePort.refused();
+        if (closing || !accepts(scope) || controls.containsKey(scope.pipelineId()) || acquisitions.containsKey(scope.pipelineId())
+                || pendingReleases.containsKey(scope.pipelineId()) || passes.containsKey(scope.pipelineId())
+                || advancing(scope.pipelineId()) || !membership.businessEligible()) throw ThreeLayerStorePort.refused();
         var command = new Control(scope, null); controls.put(scope.pipelineId(), command); return command;
     }
     private volatile boolean closing;
     private final AdmissionDrain admission = new AdmissionDrain();
     private final java.util.concurrent.locks.ReentrantLock ioAdmission = new java.util.concurrent.locks.ReentrantLock(true);
+
+    /** Fresh proof reads share the shutdown deadline, but never serialize unrelated store reads. */
+    private <T>T admittedRead(java.util.function.Supplier<T> action,java.util.function.Supplier<T> refused) {
+        if(!admission.enter())return refused.get();
+        try {
+            if(Thread.currentThread().isInterrupted() || !admission.current())return refused.get();
+            return action.get();
+        }finally {admission.leave();}
+    }
 
     private <T>T admittedCall(java.util.function.Supplier<T> action,java.util.function.Supplier<T> refused) {
         if(!admission.enter())return refused.get();
@@ -255,7 +357,9 @@ final class PipelineActuationOwnership {
         try {
             long remaining=admission.remainingNanos();
             if(remaining<=0)return refused.get();
-            try {locked=ioAdmission.tryLock(remaining,java.util.concurrent.TimeUnit.NANOSECONDS);}
+            try (var wait = PipelineDiagnostics.phase(Phase.PIPELINE_OWNERSHIP_WAIT)) {
+                locked=ioAdmission.tryLock(remaining,java.util.concurrent.TimeUnit.NANOSECONDS);
+            }
             catch(InterruptedException interrupted){Thread.currentThread().interrupt();return refused.get();}
             if(!locked || !admission.current())return refused.get();
             return action.get();
@@ -281,6 +385,7 @@ final class PipelineActuationOwnership {
         // Claims and renewal failures carry immutable snapshots across the ownership and renewal paths.
         @SuppressWarnings("java:S3077")
         private volatile WorkloadClaim claim;
+        private volatile boolean executionAdvancing;
         // The renewer never needs the ownership monitor or ordinary IO admission to read or publish this proof.
         private final java.util.concurrent.atomic.AtomicReference<ScopedLease> scopedLease =
                 new java.util.concurrent.atomic.AtomicReference<>();
@@ -422,12 +527,175 @@ final class PipelineActuationOwnership {
     }
 
     /** A new physical scope must be admitted by the store before it can replace the local holder. */
-    Permit permit(PipelineIntentScope scope) {
-        return admittedCall(()->{synchronized(this){return admittedPermit(scope);}},Permit::denied);
+    Permit permit(PipelineIntentScope scope) { return permit(scope, false); }
+
+    Permit permit(PipelineIntentScope scope, boolean initialStart) {
+        Objects.requireNonNull(scope, "scope");
+        if (!admission.enter()) return Permit.denied();
+        ScopedAcquisition acquisition = null;
+        try {
+            Held state;
+            synchronized (this) {
+                if (closing || !admission.current() || !accepts(scope)
+                        || controls.containsKey(scope.pipelineId()) || acquisitions.containsKey(scope.pipelineId())
+                        || pendingReleases.containsKey(scope.pipelineId()) || advancing(scope.pipelineId())) {
+                    return Permit.denied();
+                }
+                state = held.get(scope.pipelineId());
+            }
+            synchronized (this) {
+                if (closing || !admission.current() || !accepts(scope)
+                        || controls.containsKey(scope.pipelineId()) || acquisitions.containsKey(scope.pipelineId())
+                        || pendingReleases.containsKey(scope.pipelineId()) || advancing(scope.pipelineId())) {
+                    return Permit.denied();
+                }
+                state = held.computeIfAbsent(scope.pipelineId(), ignored -> new Held(scope));
+                long now = nanoTime.getAsLong();
+                if (scope.equals(state.scope) && state.claim != null) return permit(scope.pipelineId(), state, false);
+                acquisition = reserveAcquisition(scope, state, now);
+                if (acquisition == null) return Permit.denied();
+            }
+            long started = nanoTime.getAsLong();
+            var planned = membership.committed();
+            if (planned == null) return Permit.denied();
+            var grant = requestClaim(scope.pipelineId(), scope, planned.revision(), initialStart);
+            if (grant.isEmpty()) return Permit.denied();
+            var claim = grant.orElseThrow();
+            PendingRelease pending;
+            synchronized (this) {
+                if (canAdopt(claim, planned)
+                        && acquisitions.get(scope.pipelineId()) == acquisition
+                        && held.get(scope.pipelineId()) == acquisition.previous()
+                        && acquisition.previous().claim == acquisition.original()
+                        && !controls.containsKey(scope.pipelineId())) {
+                    adoptAcquisition(acquisition.candidate(), claim, started);
+                    held.put(scope.pipelineId(), acquisition.candidate());
+                    return new Permit(true, claim);
+                }
+                pending = registerUnadoptedGrant(scope, claim);
+            }
+            if (pending != null) releasePending(pending);
+            return Permit.denied();
+        } finally {
+            if (acquisition != null) {
+                synchronized (this) { acquisitions.remove(scope.pipelineId(), acquisition); }
+            }
+            admission.leave();
+        }
+    }
+
+    /** Caller holds the monitor. A placeholder or a holder of another fence cannot account for this grant. */
+    private PendingRelease registerUnadoptedGrant(PipelineIntentScope scope, WorkloadClaim claim) {
+        if (closing) return null;
+        var local = held.get(scope.pipelineId());
+        if (local != null && scope.equals(local.scope) && local.claim != null
+                && WorkloadClaimFence.from(local.claim).equals(WorkloadClaimFence.from(claim))) return null;
+        var pending = new PendingRelease(scope, claim, false);
+        pendingReleases.put(scope.pipelineId(), pending);
+        return pending;
+    }
+
+    /** Retries an ambiguous release on this pipeline's worker, never on a peer's startup path. */
+    boolean finishStoppedRelease(String pipeline) {
+        PendingRelease pending;
+        synchronized (this) { pending = pendingReleases.get(pipeline); }
+        if (pending == null || pending.terminal == null) return true;
+        if (!admission.enter()) return false;
+        try {
+            releasePending(pending);
+            synchronized (this) { return !pendingReleases.containsKey(pipeline); }
+        } finally { admission.leave(); }
+    }
+
+    private void releasePending(PendingRelease pending) {
+        synchronized (this) {
+            if (closing || !admission.current() || !membership.businessEligible() || pending.inFlight
+                    || pendingReleases.get(pending.scope.pipelineId()) != pending) return;
+            pending.inFlight = true;
+        }
+        boolean released = false;
+        boolean confirmedStop = false;
+        try {
+            var expected = WorkloadClaimFence.from(pending.claim);
+            var stored = claims.readPipelineForRelease(pending.scope);
+            if (closing || !admission.current() || !membership.businessEligible()) return;
+            boolean same = stored.isPresent() && expected.equals(WorkloadClaimFence.from(stored.orElseThrow().claim()));
+            released = !same || !stored.orElseThrow().leased();
+            if (released && same && pending.terminal != null && pending.deadlineBeforeRelease != null) {
+                // A naturally expired lease keeps its original server deadline.
+                confirmedStop = stored.orElseThrow().claim().leaseUntil().isBefore(pending.deadlineBeforeRelease);
+            }
+            if (!released) {
+                if (pending.terminal != null) pending.deadlineBeforeRelease = stored.orElseThrow().claim().leaseUntil();
+                if (claims.release(pending.claim)) {
+                    if (pending.terminal == null) released = true;
+                    else {
+                        var after = claims.readPipelineForRelease(pending.scope);
+                        boolean original = after.isPresent() && expected.equals(WorkloadClaimFence.from(after.orElseThrow().claim()));
+                        released = !original || !after.orElseThrow().leased();
+                        confirmedStop = original && released;
+                    }
+                }
+            }
+            if (closing || !admission.current() || !membership.businessEligible()) released = false;
+        } catch (TapstateException refused) {
+            // A definitive refusal of this physical scope cannot authorize a write to its successor.
+            released = !closing && admission.current() && membership.businessEligible()
+                    && refused.code() == IoError.WORKLOAD_CLAIM_FENCED && refused.getCause() == null;
+        } catch (RuntimeException unavailable) {
+            // Retain the original tuple for a later retention pass after a transient store failure.
+        } finally {
+            synchronized (this) {
+                pending.inFlight = false;
+                if (released) {
+                    if (pending.terminal != null) {
+                        pending.terminal.status = confirmedStop ? StopReleaseStatus.CONFIRMED : StopReleaseStatus.UNPROVEN;
+                        if (confirmedStop) LOG.log(System.Logger.Level.DEBUG,
+                                "Confirmed stopped Pipeline lease release {0}, claim={1}, execution={2}",
+                                pending.scope.pipelineId(), pending.claim.claimGeneration(), pending.claim.executionGeneration());
+                    }
+                    pendingReleases.remove(pending.scope.pipelineId(), pending);
+                }
+            }
+        }
+    }
+
+    /** Mirrors the existing retry deadline for this physical scope. A negative answer never grants a claim. */
+    synchronized boolean awaitingNextAcquisition(PipelineIntentScope scope) {
+        var state = held.get(scope.pipelineId());
+        return processOwnsClaims() && state != null && scope.equals(state.scope) && state.claim == null
+                && state.contacted && nanoTime.getAsLong() - state.nextContactNanos < 0;
+    }
+
+    private ScopedAcquisition reserveAcquisition(PipelineIntentScope scope, Held state, long now) {
+        if (scope.equals(state.scope)) {
+            if (state.contacted && now - state.nextContactNanos < 0) return null;
+            state.contacted = true;
+            state.nextContactNanos = now + renewIntervalNanos;
+        } else {
+            if (scope.stateGeneration() < state.scope.stateGeneration()
+                    || state.probedScope != null && scope.stateGeneration() <= state.probedScope.stateGeneration()
+                        && now - state.nextScopeProbeNanos < 0) return null;
+            state.probedScope = scope;
+            state.nextScopeProbeNanos = now + renewIntervalNanos;
+        }
+        var candidate = new Held(scope);
+        if (scope.equals(state.scope)) {
+            candidate.runMembers = state.runMembers;
+            candidate.runExecutionGeneration = state.runExecutionGeneration;
+            candidate.startRefusedAtGeneration = state.startRefusedAtGeneration;
+            candidate.lostAMemberAtNanos = state.lostAMemberAtNanos;
+            candidate.renewalFailure = state.renewalFailure;
+        }
+        var acquisition = new ScopedAcquisition(state, candidate, state.claim);
+        acquisitions.put(scope.pipelineId(), acquisition);
+        return acquisition;
     }
     private Permit admittedPermit(PipelineIntentScope scope) {
         Objects.requireNonNull(scope, "scope");
-        if (closing || !accepts(scope) || controls.containsKey(scope.pipelineId())) return Permit.denied();
+        if (closing || !admission.current() || !accepts(scope) || controls.containsKey(scope.pipelineId())
+                || acquisitions.containsKey(scope.pipelineId()) || pendingReleases.containsKey(scope.pipelineId())
+                || advancing(scope.pipelineId())) return Permit.denied();
         String pipelineId = scope.pipelineId();
         Held state = held.get(pipelineId);
         if (state == null) {
@@ -457,6 +725,10 @@ final class PipelineActuationOwnership {
     }
 
     private Permit permit(String pipelineId, Held state) {
+        return permit(pipelineId, state, true);
+    }
+
+    private Permit permit(String pipelineId, Held state, boolean renew) {
         // Every pass, not every round trip: this reads a local reference the membership reconciler
         // publishes into, so it costs nothing, and the shorter the interval between looks the shorter
         // the absence that can pass unseen between two of them.
@@ -466,8 +738,6 @@ final class PipelineActuationOwnership {
             if (nodeSession != null) return membership.businessEligible() || membership.singleControlEligible(state.claim)
                     ? new Permit(true, state.claim) : Permit.denied();
             var lease = state.scopedLease.get();
-            if (lease != null && !lease.retry() && now - lease.due() >= 0) renewScoped(state, now);
-            lease = state.scopedLease.get();
             if (lease == null || lease.lost() || now - lease.deadline() >= 0 && !lease.inFlight()) {
                 if (lease != null) state.renewalFailure = new RenewalFailure(lease.expected(),
                         lease.lost() ? lease.loss() : RenewalOutcome.UNCONFIRMED);
@@ -562,7 +832,7 @@ final class PipelineActuationOwnership {
     synchronized void startRefusedBeforeItsRun(PipelineIntentScope scope, WorkloadClaimFence expected) {
         Objects.requireNonNull(scope, "scope"); Objects.requireNonNull(expected, "expected");
         Held state = held.get(scope.pipelineId());
-        if (accepts(scope) && state != null && scope.equals(state.scope) && state.claim != null
+        if (accepts(scope) && state != null && !state.executionAdvancing && scope.equals(state.scope) && state.claim != null
                 && expected.equals(WorkloadClaimFence.from(state.claim))) {
             state.startRefusedAtGeneration = state.claim.executionGeneration();
         }
@@ -588,67 +858,156 @@ final class PipelineActuationOwnership {
     }
     private synchronized Execution beginExecutionOwned(String pipelineId, WorkloadClaimFence expected) {
         Objects.requireNonNull(pipelineId, "pipelineId"); Objects.requireNonNull(expected, "expected");
-        return businessScope == null ? beginExecution(pipelineId, null, expected) : Execution.refused();
+        return businessScope == null ? beginLegacyExecution(pipelineId, expected) : Execution.refused();
     }
 
     Execution beginExecution(PipelineIntentScope scope, WorkloadClaimFence expected) {
-        return admittedCall(()->beginExecutionOwned(scope,expected),Execution::refused);
-    }
-    private synchronized Execution beginExecutionOwned(PipelineIntentScope scope, WorkloadClaimFence expected) {
-        Objects.requireNonNull(scope, "scope"); Objects.requireNonNull(expected, "expected");
-        return accepts(scope) ? beginExecution(scope.pipelineId(), scope, expected) : Execution.refused();
+        return beginExecution(scope, expected, 0L);
     }
 
-    private Execution beginExecution(String pipelineId, PipelineIntentScope scope, WorkloadClaimFence expected) {
-        if (closing || !fenced || controls.containsKey(pipelineId)) return Execution.refused();
-        Held state = held.get(pipelineId);
-        if (state == null || !Objects.equals(scope, state.scope) || state.claim == null
-                || !expected.equals(WorkloadClaimFence.from(state.claim))) return Execution.refused();
-        if (scope != null && nodeSession == null) {
-            var lease = state.scopedLease.get();
-            if (lease == null || lease.retry() || lease.lost() || nanoTime.getAsLong() - lease.deadline() >= 0)
-                return Execution.refused();
-        }
-        ClusterMembership planned = membership.committed();
-        Set<String> runMembers = planned == null ? Set.of() : plannedOver(planned);
-        Optional<WorkloadClaim> advanced;
+    Execution beginExecution(PipelineIntentScope scope, WorkloadClaimFence expected, long resumeRevision) {
+        Objects.requireNonNull(scope, "scope");
+        Objects.requireNonNull(expected, "expected");
+        if (!admission.enter()) return Execution.refused();
         try {
-            if (scope != null) {
-                if (planned == null || !membership.businessEligible()
-                        || planned.revision() < state.claim.topologyRevision()) return Execution.refused();
-                if (state.claim.topologyRevision() != planned.revision()) {
-                    if (nodeSession != null) return Execution.refused();
-                    var original = state.claim;
-                    long leaseStarted = nanoTime.getAsLong();
-                    var rebased = claims.acquirePipeline(scope, owner, planned.revision(), ttl);
-                    if (closing || held.get(pipelineId)!=state || state.claim!=original || rebased.isEmpty() || !rebased.orElseThrow().acquired()) return Execution.refused();
-                    var actual = rebased.orElseThrow().claim();
-                    if (!actual.key().equals(original.key()) || !actual.owner().equals(original.owner())
-                            || actual.claimGeneration() != original.claimGeneration()
-                            || actual.executionGeneration() != original.executionGeneration()
-                            || actual.topologyRevision() != planned.revision()) {
-                        state.claim = null; return Execution.refused();
-                    }
-                    recordLeaseProof(state, actual, leaseStarted);
-                }
-                if (!planned.equals(membership.committed()) || !membership.businessEligible()) {
-                    state.claim = null; return Execution.refused();
+            var reserved = reserveAdvance(scope, expected);
+            if (reserved == null) return Execution.refused();
+            try {
+                return advanceScopedExecution(scope, reserved, resumeRevision);
+            } finally {
+                synchronized (this) {
+                    reserved.state().executionAdvancing = false;
                 }
             }
-            // Scoped running claims retain their original topology until the caller has stopped the old run.
-            advanced = claims.advanceExecution(state.claim, state.claim.topologyRevision(), runMembers);
-        } catch (RuntimeException unreachable) {
-            advanced = Optional.empty();
+        } finally {
+            admission.leave();
         }
-        if (closing || held.get(pipelineId)!=state || advanced.isEmpty()) {
+    }
+
+    Optional<WorkloadClaimFence> alignStartClaim(PipelineIntentScope scope, WorkloadClaimFence expected) {
+        var topology = membership.committed();
+        if (topology != null && topology.revision() == expected.topologyRevision()) return Optional.of(expected);
+        if (!admission.enter()) return Optional.empty();
+        try {
+            var reserved = reserveAdvance(scope, expected);
+            if (reserved == null) return Optional.empty();
+            try {
+                var current = reserved.original();
+                if (current.topologyRevision() != reserved.planned().revision()) current = rebaseForAdvance(scope, reserved);
+                return Optional.ofNullable(current).map(WorkloadClaimFence::from);
+            } finally {
+                synchronized (this) { reserved.state().executionAdvancing = false; }
+            }
+        } finally {
+            admission.leave();
+        }
+    }
+
+    private record ScopedAdvance(Held state, WorkloadClaim original, ClusterMembership planned, Set<String> runMembers) {}
+
+    private synchronized ScopedAdvance reserveAdvance(PipelineIntentScope scope, WorkloadClaimFence expected) {
+        String id = scope.pipelineId();
+        if (closing || !fenced || !accepts(scope) || controls.containsKey(id)
+                || acquisitions.containsKey(id) || pendingReleases.containsKey(id)) return null;
+        var state = held.get(id);
+        if (state == null || !scope.equals(state.scope) || state.executionAdvancing || state.claim == null
+                || !expected.equals(WorkloadClaimFence.from(state.claim))) return null;
+        if (nodeSession == null) {
+            var lease = state.scopedLease.get();
+            if (lease == null || lease.retry() || lease.lost() || nanoTime.getAsLong() - lease.deadline() >= 0)
+                return null;
+        }
+        var planned = membership.committed();
+        if (!admission.current() || planned == null || !membership.businessEligible()
+                || planned.revision() < expected.topologyRevision()
+                || nodeSession != null && planned.revision() != expected.topologyRevision()) return null;
+        var runMembers = plannedOver(planned);
+        state.executionAdvancing = true;
+        return new ScopedAdvance(state, state.claim, planned, runMembers);
+    }
+
+    private Execution advanceScopedExecution(PipelineIntentScope scope, ScopedAdvance reserved, long resumeRevision) {
+        var original = reserved.original();
+        if (original.topologyRevision() != reserved.planned().revision()) {
+            original = rebaseForAdvance(scope, reserved);
+            if (original == null) return Execution.refused();
+        }
+        // The durable CAS still uses the exact claim and original topology of this submission.
+        var next = advanceClaim(original, reserved.runMembers(), resumeRevision);
+        synchronized (this) {
+            var state = reserved.state();
+            if (!holdsAdvance(scope, state, original)) return Execution.refused();
+            if (next.isEmpty() || !admission.current() || !reserved.planned().equals(membership.committed())
+                    || !membership.businessEligible()) {
+                state.claim = null;
+                next.ifPresent(claim -> registerUnadoptedGrant(scope, claim));
+                return Execution.refused();
+            }
+            state.claim = next.orElseThrow();
+            advanceScopedProof(state, state.claim);
+            return submittedExecution(scope.pipelineId(), scope, state, reserved.planned(), reserved.runMembers());
+        }
+    }
+
+    private WorkloadClaim rebaseForAdvance(PipelineIntentScope scope, ScopedAdvance reserved) {
+        var original = reserved.original();
+        long started = nanoTime.getAsLong();
+        var grant = requestClaim(scope.pipelineId(), scope, reserved.planned().revision());
+        synchronized (this) {
+            var state = reserved.state();
+            if (grant.isEmpty()) return null;
+            var claim = grant.orElseThrow();
+            if (!holdsAdvance(scope, state, original) || !canAdopt(claim, reserved.planned())
+                    || !sameClaim(WorkloadClaimFence.from(claim), WorkloadClaimFence.from(original), false)) {
+                if (holdsAdvance(scope, state, original)) state.claim = null;
+                registerUnadoptedGrant(scope, claim);
+                return null;
+            }
+            recordLeaseProof(state, claim, started);
+            return claim;
+        }
+    }
+
+    private boolean holdsAdvance(PipelineIntentScope scope, Held state, WorkloadClaim original) {
+        return !closing && state.executionAdvancing && held.get(scope.pipelineId()) == state && state.claim == original;
+    }
+
+    private boolean advancing(String pipelineId) {
+        var state = held.get(pipelineId);
+        return state != null && state.executionAdvancing;
+    }
+
+    private Execution beginLegacyExecution(String pipelineId, WorkloadClaimFence expected) {
+        if (closing || !fenced || controls.containsKey(pipelineId)) return Execution.refused();
+        var state = held.get(pipelineId);
+        if (state == null || state.claim == null || !expected.equals(WorkloadClaimFence.from(state.claim)))
+            return Execution.refused();
+        var planned = membership.committed();
+        var runMembers = planned == null ? Set.<String>of() : plannedOver(planned);
+        var advanced = advanceClaim(state.claim, runMembers);
+        if (closing || advanced.isEmpty()) {
             state.claim = null;
             return Execution.refused();
         }
-        state.claim = advanced.get();
-        if (scope != null) advanceScopedProof(state, state.claim);
-        if (scope != null && (!planned.equals(membership.committed()) || !membership.businessEligible())) {
-            state.claim = null; return Execution.refused();
+        state.claim = advanced.orElseThrow();
+        return submittedExecution(pipelineId, null, state, planned, runMembers);
+    }
+
+    private Optional<WorkloadClaim> advanceClaim(WorkloadClaim original, Set<String> runMembers) {
+        return advanceClaim(original, runMembers, 0L);
+    }
+
+    private Optional<WorkloadClaim> advanceClaim(WorkloadClaim original, Set<String> runMembers, long resumeRevision) {
+        try {
+            if (resumeRevision > 0) return claims.advanceResumeExecution(original, runMembers, resumeRevision);
+            return claims.advanceExecution(original, original.topologyRevision(), runMembers);
+        } catch (RuntimeException unreachable) {
+            return Optional.empty();
         }
+    }
+
+    private Execution submittedExecution(String pipelineId, PipelineIntentScope scope, Held state,
+            ClusterMembership planned, Set<String> runMembers) {
         state.failureObservedAtNanos = NEVER;
         state.visibilityRevisionAtDetectionWindow = NEVER;
         // What this run is planned over. Null rather than empty when nothing is committed -- which the
@@ -792,17 +1151,37 @@ final class PipelineActuationOwnership {
      * A definitive refusal drops the claim. A timed-out scoped renewal can retry the same fence before
      * the last confirmed lease deadline.
      */
-    void renewDue() {
+    void renewDue() { renewDueWith(null, 0); }
+
+    void dispatchDueRenewals(Executor dispatcher) { renewDueWith(Objects.requireNonNull(dispatcher), 0); }
+
+    void dispatchDueRenewals(Executor dispatcher, int capacity) {
+        if (capacity <= 0) throw new IllegalArgumentException("renewal dispatcher capacity must be positive");
+        renewDueWith(Objects.requireNonNull(dispatcher), capacity);
+    }
+
+    private void renewDueWith(Executor dispatcher, int capacity) {
         if (nodeSession != null) return;
         if (businessScope != null) {
             long now = nanoTime.getAsLong();
-            held.values().stream().filter(state -> {
+            var due = held.values().stream().filter(state -> {
                 var lease = state.scopedLease.get();
                 return lease != null && !lease.lost() && now - lease.due() >= 0;
             }).sorted(Comparator.comparingLong(state -> {
                 var lease = state.scopedLease.get();
                 return lease == null ? Long.MAX_VALUE : lease.deadline();
-            })).toList().forEach(state -> renewScoped(state, nanoTime.getAsLong()));
+            })).toList();
+            for (Held state : due) {
+                long dispatch = nanoTime.getAsLong();
+                var lease = state.scopedLease.get();
+                if (lease == null || lease.inFlight() || dispatchedRenewals.contains(lease.expected().key())) continue;
+                var recoveries = lease.retry() ? java.util.Set.<WorkloadClaimKey>of() : earlierRecoveryKeys(lease, dispatch);
+                if (capacity == 0 && !recoveries.isEmpty()) return;
+                var reserved = new java.util.HashSet<>(dispatchedRenewals);
+                reserved.addAll(recoveries);
+                if (!lease.retry() && !recoveries.isEmpty() && reserved.size() >= capacity) return;
+                if (dispatcher == null ? !renewScoped(state, dispatch, recoveries) : !dispatchRenewal(dispatcher, state, lease, recoveries)) return;
+            }
             return;
         }
         // A finite pass lets previously renewed claims compete again even under continuous arrivals.
@@ -814,18 +1193,52 @@ final class PipelineActuationOwnership {
         }
     }
 
-    private void renewScoped(Held state, long now) {
+    private boolean dispatchRenewal(Executor dispatcher, Held state, ScopedLease lease, java.util.Set<WorkloadClaimKey> recoveries) {
+        var key = lease.expected().key();
+        if (!dispatchedRenewals.add(key)) return true;
+        try {
+            dispatcher.execute(() -> {
+                try { renewScoped(state, nanoTime.getAsLong(), recoveries); }
+                finally { dispatchedRenewals.remove(key); }
+            });
+            return true;
+        } catch (RejectedExecutionException full) {
+            dispatchedRenewals.remove(key);
+            return false;
+        }
+    }
+
+    /** A retry with an earlier cutoff may become due while this batch is executing. */
+    private java.util.Set<WorkloadClaimKey> earlierRecoveryKeys(ScopedLease ordinary, long now) {
+        var keys = new java.util.HashSet<WorkloadClaimKey>();
+        for (Held other : held.values()) {
+            var recovery = other.scopedLease.get();
+            if (recovery != null && recovery.retry() && !recovery.inFlight() && !recovery.lost()
+                    && !dispatchedRenewals.contains(recovery.expected().key()) && recovery.deadline() - now > 0 && recovery.deadline() - ordinary.deadline() < 0
+                    && recovery.due() - now <= RENEW_RETRY_NANOS && stillHeld(other, recovery)) keys.add(recovery.expected().key());
+        }
+        return java.util.Set.copyOf(keys);
+    }
+
+    private long retryDue(ScopedLease lease, long now) {
+        return Math.min(lease.deadline(), now + Math.min(renewIntervalNanos, RENEW_RETRY_NANOS));
+    }
+
+    /** Returns whether this scan can dispatch another renewal. */
+    private boolean renewScoped(Held state, long now) { return renewScoped(state, now, java.util.Set.of()); }
+
+    private boolean renewScoped(Held state, long now, java.util.Set<WorkloadClaimKey> recoveries) {
         var lease = state.scopedLease.get();
         if (lease == null || lease.lost() || lease.inFlight() || now - lease.due() < 0
-                || !stillHeld(state, lease) || !admission.enter()) return;
+                || !stillHeld(state, lease) || !admission.enter()) return true;
         try {
             if (now - lease.deadline() >= 0) {
                 state.scopedLease.compareAndSet(lease, new ScopedLease(lease.expected(), lease.deadline(),
                         lease.due(), lease.retries(), false, false, RenewalOutcome.UNCONFIRMED));
-                return;
+                return true;
             }
             var pending = lease.inFlightCopy();
-            if (!state.scopedLease.compareAndSet(lease, pending)) return;
+            if (!state.scopedLease.compareAndSet(lease, pending)) return true;
             Optional<WorkloadClaim> renewed = Optional.empty();
             long renewedDeadline = now + ttl.toNanos();
             long renewedDue = now + renewIntervalNanos;
@@ -839,7 +1252,6 @@ final class PipelineActuationOwnership {
                         lease.expected().key().resourceId(), lease.expected().claimGeneration(),
                         lease.expected().executionGeneration(), TimeUnit.NANOSECONDS.toMillis(lease.deadline() - now),
                         lease.expected().leaseUntil(), lease.retries() + 1);
-                long attemptDeadline = now + budget;
                 if (confirm) {
                     var readback = claims.confirmPipelineRenewal(state.scope, lease.expected(), budget);
                     var exact = WorkloadClaimFence.from(lease.expected());
@@ -855,14 +1267,19 @@ final class PipelineActuationOwnership {
                             renewedDue = now + Math.min(renewIntervalNanos, remaining / 2);
                             LOG.log(System.Logger.Level.DEBUG, "Confirmed earlier Pipeline renewal for {0}", exact.key().resourceId());
                         } else {
-                            long started = nanoTime.getAsLong();
-                            renewed = renewOriginal(lease, attemptDeadline - started);
-                            renewedDeadline = started + ttl.toNanos();
-                            renewedDue = started + renewIntervalNanos;
+                            // A confirmed unchanged lease gets a separate renewal attempt before its original deadline.
+                            retry = true;
                         }
                     }
-                } else renewed = renewOriginal(lease, budget);
+                } else renewed = renewOriginal(lease, budget, recoveries);
             } catch (RuntimeException failure) {
+                if (failure instanceof WorkloadClaimRenewalException renewal
+                        && renewal.reason() == WorkloadClaimRenewalException.Reason.NOT_STARTED) {
+                    long after = nanoTime.getAsLong();
+                    state.scopedLease.compareAndSet(pending, new ScopedLease(lease.expected(), lease.deadline(),
+                            retryDue(lease, after), lease.retries(), false, lease.confirm(), null));
+                    return false;
+                }
                 failed = true;
                 retry = retryableRenewal(failure);
                 confirm = confirm || claimIoTimedOut(failure) || failure instanceof WorkloadClaimRenewalException renewal
@@ -898,7 +1315,7 @@ final class PipelineActuationOwnership {
                         "Pipeline renewal reached its last confirmed deadline {0}, claim={1}, execution={2}, attempts={3}, leaseUntil={4}",
                         lease.expected().key().resourceId(), lease.expected().claimGeneration(),
                         lease.expected().executionGeneration(), lease.retries() + 1, lease.expected().leaseUntil());
-                long due = retryable ? Math.min(lease.deadline(), after + Math.min(renewIntervalNanos, RENEW_RETRY_NANOS)) : after;
+                long due = retryable ? retryDue(lease, after) : after;
                 var outcome = !eligible ? RenewalOutcome.MEMBERSHIP_CHANGED
                         : !failed && renewed.isEmpty() ? RenewalOutcome.REFUSED : RenewalOutcome.UNCONFIRMED;
                 state.scopedLease.compareAndSet(pending, new ScopedLease(lease.expected(), lease.deadline(),
@@ -907,12 +1324,13 @@ final class PipelineActuationOwnership {
         } finally {
             admission.leave();
         }
+        return true;
     }
 
-    private Optional<WorkloadClaim> renewOriginal(ScopedLease lease, long budget) {
+    private Optional<WorkloadClaim> renewOriginal(ScopedLease lease, long budget, java.util.Set<WorkloadClaimKey> recoveries) {
         if (budget <= 0) throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), new TimeoutException());
-        return membership.businessEligible() ? claims.renewScopedActuation(lease.expected(), ttl, budget)
-                : claims.renewActuationControl(lease.expected(), ttl, budget);
+        return membership.businessEligible() ? claims.renewScopedActuation(lease.expected(), ttl, budget, recoveries)
+                : claims.renewActuationControl(lease.expected(), ttl, budget, recoveries);
     }
 
     private enum RenewalOutcome { REFUSED, UNCONFIRMED, MEMBERSHIP_CHANGED }
@@ -1008,14 +1426,43 @@ final class PipelineActuationOwnership {
         return proveClaim(scope, expected, true);
     }
 
+    /** Reports against the original claim without holding the serialized actuation IO lock. */
+    boolean proveObservationClaim(PipelineIntentScope scope, WorkloadClaimFence expected) {
+        if (!admission.enter()) {
+            return false;
+        }
+        try {
+            return admission.current() && proveClaimOwned(scope, expected, true, false);
+        } finally {
+            admission.leave();
+        }
+    }
+
     /** Retries only the start's proof read, under the same admission deadline. */
     boolean proveStartClaim(PipelineIntentScope scope, WorkloadClaimFence expected) {
-        return admittedCall(() -> proveClaimOwned(scope, expected, true, true), () -> false);
+        return PipelineDiagnostics.measure(scope == null ? null : scope.pipelineId(), Phase.PIPELINE_CLAIM_PROOF,
+                () -> admittedRead(() -> !processOwnsClaims()
+                        ? proveClaimOwned(scope, expected, true, true)
+                        : ownsSingleStart(scope, expected), () -> false));
+    }
+
+    boolean processOwnsClaims() {
+        return nodeSession != null && io.tapstate.spi.store.ProcessNodeSession.owns(nodeSession);
+    }
+
+    /** The single OP already adopted this exact fence. Submission and store mutations keep their own fences. */
+    private synchronized boolean ownsSingleStart(PipelineIntentScope scope, WorkloadClaimFence expected) {
+        if (closing || scope == null || !accepts(scope) || !processOwnsClaims()
+                || !membership.businessEligible()) return false;
+        var local = held.get(scope.pipelineId());
+        return local != null && scope.equals(local.scope) && !local.executionAdvancing && local.claim != null
+                && expected.equals(WorkloadClaimFence.from(local.claim)) && membership.singleControlEligible(local.claim);
     }
 
     /** Captures a conservative original lease outside CONFIG; the returned guard performs no IO. */
     Optional<Runnable> evaluationProof(PipelineIntentScope scope, WorkloadClaimFence expected) {
-        return admittedCall(()->evaluationProofOwned(scope,expected),Optional::empty);
+        return PipelineDiagnostics.measure(scope == null ? null : scope.pipelineId(), Phase.PIPELINE_EVALUATION_PROOF,
+                () -> admittedRead(()->evaluationProofOwned(scope,expected),Optional::empty));
     }
     private Optional<Runnable> evaluationProofOwned(PipelineIntentScope scope, WorkloadClaimFence expected) {
         Objects.requireNonNull(scope);Objects.requireNonNull(expected);
@@ -1023,25 +1470,27 @@ final class PipelineActuationOwnership {
                 ||expected.key().type()!=WorkloadClaimType.PIPELINE_ACTUATION||!scope.pipelineId().equals(expected.key().resourceId()))return Optional.empty();
         WorkloadClaim original;
         synchronized(this){var local=held.get(scope.pipelineId());
-            if(local==null||!scope.equals(local.scope)||local.claim==null||!WorkloadClaimFence.from(local.claim).equals(expected))return Optional.empty();
+            if(local==null||local.executionAdvancing||!scope.equals(local.scope)||local.claim==null
+                    ||!WorkloadClaimFence.from(local.claim).equals(expected))return Optional.empty();
             original=local.claim;
         }
         long askedAt=nanoTime.getAsLong();
         var reading=membership.businessEligible()?claims.readPipeline(scope):claims.readActuationControl(scope,original);
         if(reading.isEmpty()||!WorkloadClaimFence.from(reading.orElseThrow().claim()).equals(expected))return Optional.empty();
-        long budget=Math.min(reading.orElseThrow().leaseRemaining().toNanos(),ttl.toNanos());
+        long budget=Math.min(Math.min(reading.orElseThrow().leaseRemaining().toNanos(),ttl.toNanos()),TimeUnit.SECONDS.toNanos(10));
         Runnable guard=()->{
             synchronized(this){var current=held.get(scope.pipelineId());long elapsed=nanoTime.getAsLong()-askedAt;
                 if(closing||elapsed<0||elapsed>=budget||!accepts(scope)
                         ||!(membership.businessEligible()||membership.singleControlEligible(reading.orElseThrow().claim()))
-                        ||current==null||!scope.equals(current.scope)||current.claim==null
+                        ||current==null||current.executionAdvancing||!scope.equals(current.scope)||current.claim==null
                         ||!WorkloadClaimFence.from(current.claim).equals(expected))throw ThreeLayerStorePort.refused();}
         };
         try{guard.run();return Optional.of(guard);}catch(io.tapstate.core.common.TapstateException expired){return Optional.empty();}
     }
 
     private boolean proveClaim(PipelineIntentScope scope, WorkloadClaimFence expected, boolean compareTopology) {
-        return admittedCall(()->proveClaimOwned(scope,expected,compareTopology,false),()->false);
+        return PipelineDiagnostics.measure(expected.key().resourceId(), Phase.PIPELINE_CLAIM_PROOF,
+                () -> admittedRead(()->proveClaimOwned(scope,expected,compareTopology,false),()->false));
     }
     private boolean proveClaimOwned(PipelineIntentScope scope, WorkloadClaimFence expected, boolean compareTopology,
             boolean retryTimeout) {
@@ -1069,18 +1518,20 @@ final class PipelineActuationOwnership {
             }
         }
         if (reading.isEmpty()) return false;
-        synchronized (this) {
-            if (closing || !membership.businessEligible()) return false;
-            Duration remaining = reading.get().leaseRemaining();
-            long bound = remaining.compareTo(ttl) < 0 ? remaining.toNanos() : ttl.toNanos();
-            long checkedAt = nanoTime.getAsLong();
-            Held state = held.get(expected.key().resourceId());
-            WorkloadClaim claim = reading.get().claim();
-            return !closing && bound > 0 && checkedAt - askedAt < bound
-                    && state != null && Objects.equals(state.scope, scope) && state.claim != null
-                    && sameClaim(WorkloadClaimFence.from(state.claim), expected, compareTopology)
-                    && sameClaim(WorkloadClaimFence.from(claim), expected, compareTopology);
-        }
+        if (closing || !membership.businessEligible()) return false;
+        Duration remaining = reading.get().leaseRemaining();
+        long bound = remaining.compareTo(ttl) < 0 ? remaining.toNanos() : ttl.toNanos();
+        long checkedAt = nanoTime.getAsLong();
+        Held state = held.get(expected.key().resourceId());
+        WorkloadClaim local = state == null ? null : state.claim;
+        WorkloadClaim claim = reading.get().claim();
+        if (closing || bound <= 0 || checkedAt - askedAt >= bound || state == null
+                || !Objects.equals(state.scope, scope) || local == null || state.executionAdvancing) return false;
+        // Recheck the mutable ownership facts after comparing the store and local claims.
+        return sameClaim(WorkloadClaimFence.from(local), expected, compareTopology)
+                && sameClaim(WorkloadClaimFence.from(claim), expected, compareTopology)
+                && held.get(expected.key().resourceId()) == state && state.claim == local && !state.executionAdvancing
+                && !closing && membership.businessEligible();
     }
 
     private static boolean sameClaim(WorkloadClaimFence actual, WorkloadClaimFence expected, boolean compareTopology) {
@@ -1156,7 +1607,7 @@ final class PipelineActuationOwnership {
                 long elapsed = nanoTime.getAsLong() - askedAt;
                 Held state = held.get(scope.pipelineId());
                 return !closing && accepts(scope) && elapsed >= 0 && elapsed < remainingNanos
-                        && membership.singleControlEligible(expected) && state != null && scope.equals(state.scope)
+                        && membership.singleControlEligible(expected) && state != null && !state.executionAdvancing && scope.equals(state.scope)
                         && state.claim != null && WorkloadClaimFence.from(state.claim).equals(WorkloadClaimFence.from(expected))
                         && state.runExecutionGeneration == expected.executionGeneration()
                         && Set.of(owner.nodeId()).equals(state.runMembers);
@@ -1165,13 +1616,14 @@ final class PipelineActuationOwnership {
     }
 
     Optional<ReportingExecution> reportingExecution(PipelineIntentScope scope) {
-        return admittedCall(()->reportingExecutionOwned(scope),Optional::empty);
+        return PipelineDiagnostics.measure(scope == null ? null : scope.pipelineId(), Phase.PIPELINE_REPORTING_PROOF,
+                () -> admittedRead(()->reportingExecutionOwned(scope),Optional::empty));
     }
     private Optional<ReportingExecution> reportingExecutionOwned(PipelineIntentScope scope) {
         WorkloadClaim expected;
         synchronized (this) {
             Held state = held.get(scope.pipelineId());
-            if (!fenced || businessScope == null || closing || !accepts(scope) || state == null
+            if (!fenced || businessScope == null || closing || !accepts(scope) || state == null || state.executionAdvancing
                     || !scope.equals(state.scope) || state.claim == null || state.claim.executionGeneration() < 1
                     || state.runExecutionGeneration != state.claim.executionGeneration()
                     || !Set.of(owner.nodeId()).equals(state.runMembers)) return Optional.empty();
@@ -1190,6 +1642,25 @@ final class PipelineActuationOwnership {
     synchronized long heldExecutionGeneration(String pipelineId) {
         Held state = fenced ? held.get(pipelineId) : null;
         return state == null || state.claim == null ? 0 : state.claim.executionGeneration();
+    }
+
+    /** The exact committed Pipeline lease already held on this member. This guard performs no store I/O. */
+    boolean hasLocalWriterLease(ExecutionFence fence) {
+        var scope = fence.scope();
+        if (scope == null || !accepts(scope) || closing || !membership.businessEligible()) return false;
+        var state = held.get(scope.pipelineId());
+        if (state == null || !scope.equals(state.scope)) return false;
+        var lease = state.scopedLease.get();
+        if (lease == null || lease.lost() || nanoTime.getAsLong() - lease.deadline() >= 0) return false;
+        var claim = lease.expected();
+        var current = state.claim;
+        return current != null && WorkloadClaimFence.from(current).equals(WorkloadClaimFence.from(claim))
+                && claim.claimGeneration() == fence.claimGeneration()
+                && claim.executionGeneration() == fence.executionGeneration()
+                && claim.topologyRevision() == fence.topologyRevision()
+                && claim.owner().nodeId().equals(fence.ownerNodeId())
+                && claim.owner().bootId().equals(fence.ownerBootId())
+                && !closing && held.get(scope.pipelineId()) == state && state.scopedLease.get() == lease;
     }
 
     /** A store-side proof for the named run, never substituting a replacement's generations. */
@@ -1219,7 +1690,7 @@ final class PipelineActuationOwnership {
             long settlingNanos, long detectionWindowNanos) {
         Objects.requireNonNull(scope, "scope"); Objects.requireNonNull(expected, "expected");
         Held state = held.get(scope.pipelineId());
-        if (accepts(scope) && state != null && scope.equals(state.scope) && state.claim != null
+        if (accepts(scope) && state != null && !state.executionAdvancing && scope.equals(state.scope) && state.claim != null
                 && expected.equals(WorkloadClaimFence.from(state.claim))) {
             recordHeldFailure(scope.pipelineId(), settlingNanos, detectionWindowNanos);
         }
@@ -1355,7 +1826,32 @@ final class PipelineActuationOwnership {
      * this member named as its driver until the lease runs out. Releasing expires the lease and leaves the
      * generation where it is, so the next holder still moves forward from it.
      */
-    void retain(Collection<String> pipelineIds) {admittedCall(()->{retainOwned(pipelineIds);return null;},()->null);}
+    void retain(Collection<String> pipelineIds) {
+        if (businessScope == null) {
+            admittedCall(() -> { retainOwned(pipelineIds); return null; }, () -> null);
+            return;
+        }
+        // A later tick retries cleanup while a lifecycle command owns the ordinary I/O gate.
+        if (!admission.enter()) return;
+        try {
+            if (!ioAdmission.tryLock()) return;
+            try {
+                if (admission.current()) {
+                    List<PendingRelease> pending;
+                    synchronized (this) {
+                        pending = pendingReleases.values().stream()
+                                .filter(item -> item.terminal == null || !pipelineIds.contains(item.scope.pipelineId())).toList();
+                    }
+                    pending.forEach(this::releasePending);
+                    retainOwned(pipelineIds);
+                }
+            } finally {
+                ioAdmission.unlock();
+            }
+        } finally {
+            admission.leave();
+        }
+    }
     private synchronized void retainOwned(Collection<String> pipelineIds) {
         if (!fenced) {
             return;
@@ -1363,7 +1859,8 @@ final class PipelineActuationOwnership {
         Iterator<Map.Entry<String, Held>> entries = held.entrySet().iterator();
         while (entries.hasNext()) {
             Map.Entry<String, Held> entry = entries.next();
-            if (pipelineIds.contains(entry.getKey()) || controls.containsKey(entry.getKey())) {
+            if (pipelineIds.contains(entry.getKey()) || controls.containsKey(entry.getKey())
+                    || entry.getValue().executionAdvancing) {
                 continue;
             }
             WorkloadClaim claim = entry.getValue().claim;
@@ -1412,7 +1909,7 @@ final class PipelineActuationOwnership {
         };
     }
 
-    private void recordLeaseProof(Held state, WorkloadClaim claim, long startedAt) {
+    private synchronized void recordLeaseProof(Held state, WorkloadClaim claim, long startedAt) {
         state.claim = claim;
         // Mongo computes the TTL after this call starts. Starting the local window earlier is conservative.
         state.leaseDeadlineNanos = startedAt + TimeUnit.MILLISECONDS.toNanos(ttl.toMillis());
@@ -1424,36 +1921,54 @@ final class PipelineActuationOwnership {
     private Permit acquire(String pipelineId, Held state, long now) {
         state.contacted = true;
         state.nextContactNanos = now + renewIntervalNanos;
-        ClusterMembership current = membership.committed();
-        if (current == null) {
+        var planned = membership.committed();
+        if (planned == null) return Permit.denied();
+        var grant = requestClaim(pipelineId, state.scope, planned.revision());
+        if (grant.isEmpty()) return Permit.denied();
+        var claim = grant.orElseThrow();
+        if (!canAdopt(claim, planned)) {
+            if (state.scope != null) registerUnadoptedGrant(state.scope, claim);
             return Permit.denied();
         }
-        WorkloadClaimKey key =
-                new WorkloadClaimKey(clusterId, WorkloadClaimType.PIPELINE_ACTUATION, pipelineId);
+        adoptAcquisition(state, claim, now);
+        return new Permit(true, claim);
+    }
+
+    private Optional<WorkloadClaim> requestClaim(String pipelineId, PipelineIntentScope scope, long revision) {
+        return requestClaim(pipelineId, scope, revision, false);
+    }
+
+    private Optional<WorkloadClaim> requestClaim(String pipelineId, PipelineIntentScope scope, long revision, boolean initialStart) {
+        var key = new WorkloadClaimKey(clusterId, WorkloadClaimType.PIPELINE_ACTUATION, pipelineId);
         Optional<WorkloadClaimAttempt> attempt;
         try {
-            if (state.scope == null) attempt = claims.acquire(key, owner, current.revision(), ttl);
-            else if (nodeSession != null) attempt = claims.acquireNodeBackedPipeline(state.scope, nodeSession, current.revision());
-            else attempt = claims.acquirePipeline(state.scope, owner, current.revision(), ttl);
+            if (scope == null) attempt = claims.acquire(key, owner, revision, ttl);
+            else if (nodeSession != null) attempt = claims.acquireNodeBackedPipeline(scope, nodeSession, revision, initialStart);
+            else attempt = claims.acquirePipeline(scope, owner, revision, ttl, initialStart);
         } catch (RuntimeException unreachable) {
-            return Permit.denied();
+            return Optional.empty();
         }
-        if (attempt.isEmpty() || !attempt.get().acquired() || !attempt.get().claim().owner().equals(owner)
-                || !attempt.get().claim().key().equals(key)) {
-            return Permit.denied();
-        }
-        if(closing || !admission.current() || !current.equals(membership.committed()) || !membership.businessEligible()
-                || state.scope!=null&&!accepts(state.scope))return Permit.denied();
-        recordLeaseProof(state, attempt.get().claim(), now);
+        return attempt.filter(WorkloadClaimAttempt::acquired).map(WorkloadClaimAttempt::claim)
+                .filter(claim -> claim.key().equals(key) && claim.owner().equals(owner));
+    }
+
+    private boolean canAdopt(WorkloadClaim claim, ClusterMembership planned) {
+        return !closing && admission.current() && claim.topologyRevision() == planned.revision()
+                && planned.equals(membership.committed()) && membership.businessEligible();
+    }
+
+    private void adoptAcquisition(Held state, WorkloadClaim claim, long now) {
+        state.contacted = true;
+        state.nextContactNanos = now + renewIntervalNanos;
+        recordLeaseProof(state, claim, now);
         state.failureObservedAtNanos = NEVER;
         state.visibilityRevisionAtDetectionWindow = NEVER;
-        if (state.claim.executionGeneration() != state.runExecutionGeneration) {
+        if (claim.executionGeneration() != state.runExecutionGeneration) {
             // The run this claim carries is not the one this member last submitted: somebody else drove the
             // pipeline while this member did not hold it, and replaced that run. What this member planned its
             // own run over says nothing about the run it holds now -- a member that was not in sight when it
             // planned would never be missed from it. Without it, this is the inherited run it is.
             state.runMembers = null;
         }
-        return new Permit(true, state.claim);
     }
 }

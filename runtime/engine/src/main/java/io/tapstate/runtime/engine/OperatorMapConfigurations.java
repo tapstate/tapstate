@@ -24,7 +24,9 @@ public final class OperatorMapConfigurations {
     public static void install(HazelcastInstance member,OperatorRunManifest original,Collection<OperatorMapCapacity> capacities) {
         Objects.requireNonNull(member,"member"); Objects.requireNonNull(original,"original");
         List<OperatorMapCapacity> captured = List.copyOf(capacities);
-        var wantedPositions = new HashSet<>(original.bindings().stream().map(OperatorMapBinding::placement).toList());
+        // State that is not kept in a map has a binding and no map configuration to hold it to.
+        var wantedPositions = new HashSet<>(original.bindings().stream().map(OperatorMapBinding::placement)
+                .filter(placement -> placement.resource().keptInAMap()).toList());
         var actualPositions = new HashSet<io.tapstate.spi.store.OperatorPlacement>();
         for (var capacity : captured) if (!actualPositions.add(capacity.placement())) throw fenced();
         if (!wantedPositions.equals(actualPositions)) throw fenced();
@@ -43,7 +45,7 @@ public final class OperatorMapConfigurations {
     private static List<MapConfig> verify(HazelcastInstance member,OperatorMapBindings registry,OperatorRunManifest original,
             List<OperatorMapCapacity> capacities,String protection,boolean requireInstalled) {
         // Regenerate rather than compare against objects handed to the mutable substrate configuration.
-        var configs = capacities.stream().map(capacity -> capacity.configuration(protection)).toList();
+        var configs = capacities.stream().map(capacity -> capacity.configuration(protection, registry.batchesRootState())).toList();
         var context = member.getUserContext(); var configuration = member.getConfig();
         Set<String> live = new HashSet<>();
         for (DistributedObject object : member.getDistributedObjects()) if (object instanceof IMap<?,?>) live.add(object.getName());

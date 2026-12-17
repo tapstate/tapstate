@@ -140,8 +140,13 @@ public final class AlertConfiguration {
             AlarmTypeCatalog.Type type = requireType(catalog);
             AlertValidation.require(type.resourceKinds().containsAll(resources.kinds()), "resourceKinds", "unsupported-by-type");
             AlertValidation.require((metric != null) == type.evaluatorId().equals("threshold"), "metric", "evaluator-contract-mismatch");
+            var resolved = type.validatedParameters(parameters);
+            if (CacheRtt.TYPE.equals(typeId)) {
+                AlertValidation.require(resolved.get(CacheRtt.MAJOR).compareTo(resolved.get(CacheRtt.WARNING)) >= 0,
+                        CacheRtt.MAJOR, "below-warning-threshold");
+            }
             return new Rule(header, name, typeId, typeVersion, resources,
-                    type.validatedParameters(parameters), severityOverride, enabled, metric, bindingRevision);
+                    resolved, severityOverride, enabled, metric, bindingRevision);
         }
         /** Legacy records keep their original authoring revision until an explicit management CAS enrolls them. */
         public long evaluationRevision(){return bindingRevision==0?header.revision():bindingRevision;}

@@ -77,7 +77,7 @@ class PipelineLifecycleServiceTest {
         assertThat(next.rebuiltAtStateEpoch()).isEqualTo(8L);
         TapstateException duplicate = catchThrowableOfType(TapstateException.class,
                 () -> service.start("alice", "pl1"));
-        assertThat(duplicate.code().code()).isEqualTo("lifecycle.illegal-transition");
+        assertThat(duplicate.code().code()).isEqualTo("TS0280001");
 
         checkpoint = Optional.of(new CheckpointDoc("pl1", "COMPLETED", 10L, FIXED));
         assertThat(service.start("alice", "pl1").rebuiltAtStateEpoch()).isEqualTo(10L);
@@ -93,7 +93,7 @@ class PipelineLifecycleServiceTest {
 
         TapstateException refused = catchThrowableOfType(TapstateException.class,
                 () -> service.start("alice", "pl1"));
-        assertThat(refused.code().code()).isEqualTo("lifecycle.illegal-transition");
+        assertThat(refused.code().code()).isEqualTo("TS0280001");
         assertThat(desired.read("pl1")).contains(pending);
     }
 
@@ -140,7 +140,7 @@ class PipelineLifecycleServiceTest {
         assertThat(clearing.purgeState()).isTrue();
         TapstateException refused = catchThrowableOfType(TapstateException.class,
                 () -> service.stop("alice", "pl1", false));
-        assertThat(refused.code().code()).isEqualTo("lifecycle.illegal-transition");
+        assertThat(refused.code().code()).isEqualTo("TS0280001");
         assertThat(desired.read("pl1")).contains(clearing);
         assertThat(service.start("alice", "pl1").purgeState()).isTrue();
     }
@@ -157,7 +157,7 @@ class PipelineLifecycleServiceTest {
                 () -> service.start("alice", "pl1"));
 
         assertThat(refused).isNotNull();
-        assertThat(refused.code().code()).isEqualTo("lifecycle.illegal-transition");
+        assertThat(refused.code().code()).isEqualTo("TS0280001");
         assertThat(desired.read("pl1")).contains(pending);
     }
 
@@ -169,7 +169,7 @@ class PipelineLifecycleServiceTest {
         TapstateException thrown = catchThrowableOfType(TapstateException.class, () -> service.pause("alice", "pl1"));
 
         assertThat(thrown).isNotNull();
-        assertThat(thrown.code().code()).isEqualTo("lifecycle.illegal-transition");
+        assertThat(thrown.code().code()).isEqualTo("TS0280001");
         assertThat(thrown.args()).containsEntry("from", PipelineState.NEW).containsEntry("verb", "pause");
         assertThat(desired.read("pl1")).as("a refused verb writes no desired state").isEmpty();
         assertThat(audit.records).as("a refused verb leaves no audit record").isEmpty();
@@ -181,7 +181,7 @@ class PipelineLifecycleServiceTest {
         TapstateException thrown = catchThrowableOfType(TapstateException.class, () -> service.start("alice", "ghost"));
 
         assertThat(thrown).isNotNull();
-        assertThat(thrown.code().code()).isEqualTo("lifecycle.unknown-pipeline");
+        assertThat(thrown.code().code()).isEqualTo("TS0280005");
         assertThat(thrown.args()).containsEntry("pipeline", "ghost");
         assertThat(desired.read("ghost")).isEmpty();
         assertThat(audit.records).isEmpty();
@@ -200,7 +200,7 @@ class PipelineLifecycleServiceTest {
                 TapstateException.class, () -> service.start("alice", "blank"));
 
         assertThat(thrown).isNotNull();
-        assertThat(thrown.code().code()).isEqualTo("lifecycle.pipeline-not-runnable");
+        assertThat(thrown.code().code()).isEqualTo("TS0280004");
         assertThat(thrown.args()).containsEntry("pipeline", "blank");
         assertThat(desired.read("blank")).isEmpty();
         assertThat(audit.records).isEmpty();
@@ -217,7 +217,7 @@ class PipelineLifecycleServiceTest {
         TapstateException thrown = catchThrowableOfType(TapstateException.class, () -> service.resume("alice", "pl1"));
 
         assertThat(thrown).isNotNull();
-        assertThat(thrown.code().code()).isEqualTo("lifecycle.incompatible-revision");
+        assertThat(thrown.code().code()).isEqualTo("TS0280002");
         assertThat(thrown.args())
                 .containsEntry("requested", revisionOf(PIPELINE_V1))
                 .containsEntry("latest", revisionOf(PIPELINE_V2));
@@ -252,7 +252,7 @@ class PipelineLifecycleServiceTest {
         assertThat(thrown).isNotNull();
         assertThat(thrown.code().code())
                 .as("no audit, no execute: a failed audit write refuses the desired-state write")
-                .isEqualTo("control.audit-blocked");
+                .isEqualTo("TS0210015");
         assertThat(desired.read("pl1")).as("the desired state is not written when its audit record could not be").isEmpty();
     }
 
@@ -306,6 +306,52 @@ class PipelineLifecycleServiceTest {
         // normal stop until the next run either continues or reads its whole source again.
         assertThat(written).isEqualTo(
                 new DesiredState("pl1", PipelineState.STOPPED, rev, true, assemblyOf(PIPELINE_V1), false));
+        assertThat(desired.read("pl1")).contains(written);
+    }
+
+    @Test
+    void clearingStopAfterFailureUsesTheNewlyAppliedDefinition() {
+        artifacts.save(PIPELINE_V1);
+        service.start("alice", "pl1");
+        checkpoint = Optional.of(new CheckpointDoc("pl1", "FAILED", 8L, FIXED));
+        artifacts.save(PIPELINE_V2);
+
+        DesiredState written = service.stop("alice", "pl1", true);
+
+        assertThat(written).isEqualTo(new DesiredState("pl1", PipelineState.STOPPED,
+                revisionOf(PIPELINE_V2), true, assemblyOf(PIPELINE_V2), false));
+        assertThat(desired.read("pl1")).contains(written);
+    }
+
+    @Test
+    void retryingAPreparedClearingStopKeepsTheAcceptedDefinition() {
+        artifacts.save(PIPELINE_V1);
+        service.start("alice", "pl1");
+        desired.prepared = true;
+        DesiredState accepted = service.stop("alice", "pl1", true);
+        assertThat(accepted).isEqualTo(new DesiredState("pl1", PipelineState.STOPPED,
+                revisionOf(PIPELINE_V1), true, assemblyOf(PIPELINE_V1), false));
+
+        artifacts.save(PIPELINE_V2);
+        var retrying = new PipelineLifecycleService(
+                new ArtifactQueryService(artifacts), desired, new AuditGate(audit, FIXED_CLOCK),
+                pipelineId -> { throw new AssertionError("the retired checkpoint must not be read on retry"); });
+
+        assertThat(retrying.stop("alice", "pl1", true)).isEqualTo(accepted);
+        assertThat(desired.read("pl1")).contains(accepted);
+    }
+
+    @Test
+    void keepingStopAfterFailureRetainsTheOriginalRunRevision() {
+        artifacts.save(PIPELINE_V1);
+        service.start("alice", "pl1");
+        checkpoint = Optional.of(new CheckpointDoc("pl1", "FAILED", 8L, FIXED));
+        artifacts.save(PIPELINE_V2);
+
+        DesiredState written = service.stop("alice", "pl1", false);
+
+        assertThat(written).isEqualTo(new DesiredState("pl1", PipelineState.STOPPED,
+                revisionOf(PIPELINE_V1), false, assemblyOf(PIPELINE_V1), false));
         assertThat(desired.read("pl1")).contains(written);
     }
 
@@ -420,7 +466,7 @@ class PipelineLifecycleServiceTest {
         TapstateException thrown = catchThrowableOfType(TapstateException.class, () -> service.resume("alice", "pl1"));
 
         assertThat(thrown).isNotNull();
-        assertThat(thrown.code().code()).isEqualTo("lifecycle.incompatible-revision");
+        assertThat(thrown.code().code()).isEqualTo("TS0280002");
     }
 
     /**
@@ -437,7 +483,7 @@ class PipelineLifecycleServiceTest {
         TapstateException thrown = catchThrowableOfType(TapstateException.class, () -> service.resume("alice", "pl1"));
 
         assertThat(thrown).isNotNull();
-        assertThat(thrown.code().code()).isEqualTo("lifecycle.incompatible-revision");
+        assertThat(thrown.code().code()).isEqualTo("TS0280002");
     }
 
     /** An ordinary resume, nothing edited: it carries on, and asks for no re-assembly. */
@@ -467,7 +513,7 @@ class PipelineLifecycleServiceTest {
         TapstateException thrown = catchThrowableOfType(TapstateException.class, () -> service.resume("alice", "pl1"));
 
         assertThat(thrown).isNotNull();
-        assertThat(thrown.code().code()).isEqualTo("lifecycle.incompatible-revision");
+        assertThat(thrown.code().code()).isEqualTo("TS0280002");
     }
 
     /**
@@ -494,7 +540,7 @@ class PipelineLifecycleServiceTest {
 
         TapstateException thrown = catchThrowableOfType(TapstateException.class, () -> service.resume("alice", "pl1"));
         assertThat(thrown).as("and the resume after it is still refused").isNotNull();
-        assertThat(thrown.code().code()).isEqualTo("lifecycle.incompatible-revision");
+        assertThat(thrown.code().code()).isEqualTo("TS0280002");
     }
 
     /** What an artifact's run is assembled from: the same canonical text, with whitelisted fields erased. */
@@ -598,6 +644,12 @@ class PipelineLifecycleServiceTest {
     /** An in-memory desired store, last write wins per pipeline id. */
     private static final class FakeDesiredStore implements DesiredStore {
         private final Map<String, DesiredState> byId = new HashMap<>();
+        private boolean prepared;
+
+        @Override
+        public ClearingStopIntent readForClearingStop(String pipelineId) {
+            return new ClearingStopIntent(readForStart(pipelineId), prepared);
+        }
 
         @Override
         public void save(DesiredState desired) {

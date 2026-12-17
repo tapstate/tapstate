@@ -5,6 +5,8 @@ import com.hazelcast.jet.core.DAG;
 import com.hazelcast.jet.core.Edge;
 import com.hazelcast.jet.core.Processor;
 import com.hazelcast.jet.core.ProcessorSupplier;
+import com.hazelcast.jet.core.ProcessorMetaSupplier;
+import com.hazelcast.jet.datamodel.Tuple2;
 import com.hazelcast.jet.core.Vertex;
 import com.hazelcast.jet.core.metrics.Metric;
 import com.hazelcast.jet.core.metrics.Metrics;
@@ -81,8 +83,13 @@ public final class JoinDag {
         String factSource = plan.factSource().name();
         keyColumns.put(factSource, factKeyColumns);
         sourceByOrdinal.put(0, factSource);
+        // A source the front end added for one alternative of an OR condition reads the rows of the source
+        // it stands in for, so it is fed by that source's producers - on an edge of its own, keyed by its
+        // own columns, into state of its own.
+        Map<String, String> declared = new LinkedHashMap<>();
         int ordinal = 1;
         for (JoinTree.Source source : plan.from().sources()) {
+            declared.put(source.name(), source.declared());
             if (source.name().equals(factSource)) {
                 continue;
             }
@@ -92,19 +99,38 @@ public final class JoinDag {
 
         Map<Integer, List<String>> chainsByOrdinal = new LinkedHashMap<>();
         if (axes != null) {
-            sourceByOrdinal.forEach((edge, source) -> chainsByOrdinal.put(edge, chainsOfSource.apply(source)));
+            sourceByOrdinal.forEach((edge, source) -> chainsByOrdinal.put(edge, chainsOfSource.apply(declared.get(source))));
         }
         Vertex vertex = width.sized(dag.newVertex(nodeId, width.metaSupplier(nodeId, new JoinVertexSupplier(
                 plan, pipelineId, nodeId, factKeyColumns, dimensionRowKeyColumns,
                 Map.copyOf(sourceByOrdinal), stores, displaced, false, axes, chainsByOrdinal),
                 axes, chainsByOrdinal)));
+        width.measured();
+        long dimensions = sourceByOrdinal.size() - 1L;
+        // One recompute reads a bounded page window. During an input batch the driver keeps the
+        // input, primed mirror data and the old/new fact changelog for that batch only.
+        width.buffer(vertex, new io.tapstate.runtime.engine.VertexBufferBound(
+                (dimensions == 0 ? 0 : JoinDriver.DEFAULT_KEYS_PER_READ + ReverseIndex.DEFAULT_PAGE_SIZE) + dimensions + 1,
+                3 + Math.max(2, dimensions + 1), true));
         sourceByOrdinal.forEach((edge, source) -> {
-            List<Vertex> producers = sourceUpstream.apply(source);
+            List<Vertex> producers = sourceUpstream.apply(declared.get(source));
             if (producers == null || producers.isEmpty()) {
                 throw new IllegalStateException("join source '" + source + "' resolved to no vertex");
             }
             Vertex producer = producers.size() == 1 ? producers.get(0)
                     : merged(dag, vertex, source, producers, nextOutbound);
+            if (width.isNative()) {
+                // Preserve each producer FIFO through expansion, including preferred widths capped by Jet.
+                List<String> columns = keyColumns.get(source);
+                boolean fact = source.equals(factSource);
+                String ownerStage = fact ? ":fact-owners:" : ":dimension-owners:";
+                Vertex owners = dag.newVertex(nodeId + ownerStage + edge,
+                        ProcessorMetaSupplier.of(producer.getMetaSupplier().preferredLocalParallelism(),
+                                () -> new JoinInputOwners(columns, fact)))
+                        .localParallelism(producer.getLocalParallelism());
+                dag.edge(Edge.from(producer, nextOutbound.applyAsInt(producer)).to(owners).isolated());
+                producer = owners;
+            }
             dag.edge(width.into(Edge.from(producer, nextOutbound.applyAsInt(producer)).to(vertex, edge),
                     nodeId, keyOf(keyColumns.get(source))));
         });
@@ -112,6 +138,8 @@ public final class JoinDag {
         Vertex projection = width.sized(dag.newVertex(projecting, width.metaSupplier(projecting,
                 new JoinVertexSupplier(plan, pipelineId, nodeId, factKeyColumns, Map.of(), Map.of(), stores,
                         displaced, true, null, Map.of()))));
+        // Arrival list, mirror results, projected rows and the pending output copy.
+        width.buffer(projection, new io.tapstate.runtime.engine.VertexBufferBound(dimensions, 4, true));
         dag.edge(width.into(Edge.from(vertex, nextOutbound.applyAsInt(vertex)).to(projection), projecting,
                 (FunctionEx<Object, Object>) item -> item instanceof SettledPositions
                         ? SETTLED_POSITIONS_LANE : ((JoinUpdate) item).factKey()));
@@ -174,6 +202,9 @@ public final class JoinDag {
         return item -> {
             if (item instanceof SettledPositions) {
                 return SETTLED_POSITIONS_LANE;
+            }
+            if (item instanceof Tuple2<?, ?> change) {
+                return change.f0();
             }
             Envelope event = (Envelope) item;
             Map<String, Object> row = event.after() != null ? event.after() : event.before();

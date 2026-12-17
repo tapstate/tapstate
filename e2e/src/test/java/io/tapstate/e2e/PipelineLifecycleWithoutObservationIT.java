@@ -59,6 +59,7 @@ class PipelineLifecycleWithoutObservationIT {
                             && data.getDatabase(storage.masterDatabase()).getCollection("order_views").countDocuments() == 1,
                     () -> String.valueOf(control.pipelineStatus(ID)));
             assertThat(server.stopPublishingObservations()).isPositive();
+            server.awaitObservationWorkersIdle();
             var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(cache.getDatabase(storage.cacheDatabase()));
             assertThat(observations.deleteMany(new Document("pipelineId", ID)).getDeletedCount()).isPositive();
 
@@ -68,7 +69,7 @@ class PipelineLifecycleWithoutObservationIT {
                         && !status.containsKey("observedState") && !status.containsKey("observedAt");
             }, () -> String.valueOf(control.pipelineStatus(ID)));
             var metrics = control.sourceRequest("GET", "/api/pipelines/" + ID + "/metrics", null, null, 404);
-            assertThat(metrics.body()).contains("monitor.no-observation");
+            assertThat(metrics.body()).contains("TS0400001");
             var catalog = (Map<?, ?>) JsonReader.parse(control.sourceRequest("GET", "/api/pipelines", null, null, 200).body());
             var item = (Map<?, ?>) ((List<?>) catalog.get("items")).getFirst();
             assertThat(item.get("id")).isEqualTo(ID);

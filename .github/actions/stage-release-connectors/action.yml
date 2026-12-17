@@ -1,0 +1,79 @@
+name: Stage published release connectors
+description: Resolve the current compatible JARs and restore verified bytes by SHA-256
+inputs:
+  profile:
+    description: The onprem or cloud image profile
+    required: true
+  onprem-key:
+    description: Exact On-Prem cache key from the current run, used by Cloud
+    required: false
+outputs:
+  cache-key:
+    description: Cache key for the selected On-Prem bundle
+    value: ${{ steps.select.outputs.cache-key }}
+runs:
+  using: composite
+  steps:
+    - id: select
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+        ONPREM_KEY: ${{ inputs.onprem-key }}
+      run: |
+        set -euo pipefail
+        selection="$RUNNER_TEMP/release-connector-selection.json"
+        python3 -B deploy/cloud/stage-published-connectors.py \
+          --boot-jar app/target/app-*-boot.jar --profile "$PROFILE" --selection-output "$selection"
+        key="$ONPREM_KEY"
+        if [[ "$PROFILE" == "onprem" ]]; then
+          digest="$(jq -r '.[].sha256' "$selection" | LC_ALL=C sort -u | sha256sum | cut -d ' ' -f 1)"
+          key="published-connector-jars-v1-$digest"
+        fi
+        echo "cache-key=$key" >> "$GITHUB_OUTPUT"
+    - name: Retain the exact selection for a coordinated fill
+      if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      uses: actions/upload-artifact@v4
+      with:
+        name: published-connector-selection-${{ inputs.profile }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/release-connector-selection.json
+        if-no-files-found: error
+        retention-days: 7
+    - name: Receive verified JARs from per-digest fill jobs
+      if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PROFILE: ${{ inputs.profile }}
+      run: |
+        export TAPSTATE_CACHE_SOURCE_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+        python3 -B deploy/cloud/stage-published-connectors-cache.py hydrate \
+          --parent-run "$GITHUB_RUN_ID" --parent-attempt "$GITHUB_RUN_ATTEMPT" \
+          --profile "$PROFILE" --selection "$RUNNER_TEMP/release-connector-selection.json" \
+          --cache-dir "$RUNNER_TEMP/release-connector-jars"
+    - name: Restore published connector JARs
+      id: restore
+      if: github.ref != format('refs/heads/{0}', github.event.repository.default_branch) && steps.select.outputs.cache-key != ''
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/release-connector-jars
+        key: ${{ steps.select.outputs.cache-key }}
+        restore-keys: published-connector-jars-v1-
+    - name: Verify and stage the selected JARs
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+        TAPSTATE_OP_DOWNLOAD_TIMEOUT_SECONDS: "600"
+        TAPSTATE_OP_DOWNLOAD_DIAGNOSTICS: "1"
+        TAPSTATE_OP_DOWNLOAD_RETRY: "1"
+      run: |
+        set -euo pipefail
+        python3 -B deploy/cloud/stage-published-connectors.py \
+          --boot-jar app/target/app-*-boot.jar --profile "$PROFILE" \
+          --selection-file "$RUNNER_TEMP/release-connector-selection.json" \
+          --cache-dir "$RUNNER_TEMP/release-connector-jars" --stage-dir "$RUNNER_TEMP/$PROFILE-stage"
+    - name: Save verified On-Prem JARs for Cloud and future runs
+      if: github.ref != format('refs/heads/{0}', github.event.repository.default_branch) && inputs.profile == 'onprem' && steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/release-connector-jars
+        key: ${{ steps.select.outputs.cache-key }}

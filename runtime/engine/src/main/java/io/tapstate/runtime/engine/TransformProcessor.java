@@ -1,7 +1,10 @@
 package io.tapstate.runtime.engine;
 
-import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.function.SupplierEx;
+import com.hazelcast.internal.metrics.DynamicMetricsProvider;
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
+import com.hazelcast.jet.Traverser;
 import com.hazelcast.jet.Traversers;
 import com.hazelcast.jet.core.AbstractProcessor;
 import com.hazelcast.jet.core.Processor;
@@ -35,7 +38,7 @@ import java.util.Objects;
  * <p>The vertex runs at total parallelism one: a sink downstream acks an ordered position stream, and
  * a parallelism-greater-than-one transform would re-lane events and break that order.
  */
-public final class TransformProcessor extends AbstractProcessor implements Staged {
+public final class TransformProcessor extends AbstractProcessor implements Staged, DynamicMetricsProvider {
 
     @Override
     public Stage stage() {
@@ -43,8 +46,12 @@ public final class TransformProcessor extends AbstractProcessor implements Stage
     }
 
     private final FlatMapper<Envelope, Object> flatMapper;
+    private FlatMapper<PreparedTransformRows, Object> preparedMapper;
     private final TransformPort port;
     private final LevelBounds bounds;
+    private final String logicalNode;
+    private final java.util.concurrent.atomic.AtomicReference<NodeMinuteTimer> minuteTiming =
+            new java.util.concurrent.atomic.AtomicReference<>();
     // Times each row through the port, which is this stage's unit of work. Counts for nobody until init
     // says whether there is a job to report into.
     private StageTimer timer = StageTimer.none(Stage.TRANSFORM);
@@ -64,6 +71,11 @@ public final class TransformProcessor extends AbstractProcessor implements Stage
      * still rather than one that runs ahead.
      */
     public TransformProcessor(TransformPort port, LevelBounds bounds) {
+        this(port, bounds, null);
+    }
+
+    private TransformProcessor(TransformPort port, LevelBounds bounds, String logicalNode) {
+        this.logicalNode = logicalNode;
         this.port = Objects.requireNonNull(port, "port");
         this.bounds = bounds;
         // A port is a pure function over rows and knows nothing about where its input sat, so what the
@@ -75,17 +87,19 @@ public final class TransformProcessor extends AbstractProcessor implements Stage
             // the outbox's pace, which is the substrate's time and not this stage's.
             long started = timer.begin();
             try {
-                List<Envelope> outputs = port.transform(event);
-                if (outputs.isEmpty() && !event.positions().isEmpty()) {
-                    // No record will carry this position to the sink, so settle it on the same ordered edge.
-                    return Traversers.singleton(new SettledPositions(event.positions()));
-                }
-                return Traversers.traverseIterable(outputs)
-                        .map(out -> out.withPositions(event.positions()));
+                return outputs(NodeMinuteTimer.transform(minuteTiming.get(), port, event), event);
             } finally {
                 timer.end(started);
             }
         });
+    }
+
+    /** Applies the same position and filtered-row contract to normal and admitted transform output. */
+    static Traverser<Object> outputs(List<Envelope> outputs, Envelope event) {
+        if (outputs.isEmpty() && !event.positions().isEmpty()) {
+            return Traversers.singleton(new SettledPositions(event.positions()));
+        }
+        return Traversers.traverseIterable(outputs).map(out -> out.withPositions(event.positions()));
     }
 
     /** A meta-supplier for a vertex that propagates no frontier, for a job built without one. */
@@ -98,13 +112,25 @@ public final class TransformProcessor extends AbstractProcessor implements Stage
     @Override
     protected void init(Processor.Context context) {
         this.timer = StageTimer.of(stage(), context);
+        SelectedFilterBranches.initializeMetrics(port, context);
+        if (logicalNode != null) {
+            java.util.Optional.ofNullable(context.hazelcastInstance()).ifPresent(member ->
+                    minuteTiming.set(new NodeMinuteTimer(System::currentTimeMillis, System::nanoTime)));
+        }
         this.pipelineId = context.jobConfig().getName();
-        HazelcastInstance instance = context.hazelcastInstance();
-        this.failureRegistry = instance != null ? JobFailureRegistry.of(instance).forJob(context.jobId(), context.jobConfig()) : null;
+        this.failureRegistry = JobFailureRegistry.forProcessor(context.hazelcastInstance(), context);
+    }
+
+    @Override
+    public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
+        NodeMinuteTimer measured = minuteTiming.get();
+        if (measured != null) measured.collect(logicalNode, descriptor, context);
+        SelectedFilterBranches.collectMetrics(port, descriptor, context);
     }
 
     @Override
     public void close() {
+        if (minuteTiming.get() != null) minuteTiming.get().stop();
         port.close();
     }
 
@@ -128,14 +154,19 @@ public final class TransformProcessor extends AbstractProcessor implements Stage
     public static ProcessorMetaSupplier metaSupplier(String vertexName,
             SupplierEx<? extends TransformPort> portFactory,
             ChainAxes axes, Map<Integer, List<String>> chainsByOrdinal) {
+        return metaSupplier(vertexName, portFactory, axes, chainsByOrdinal, vertexName);
+    }
+
+    static ProcessorMetaSupplier metaSupplier(String vertexName, SupplierEx<? extends TransformPort> portFactory,
+            ChainAxes axes, Map<Integer, List<String>> chainsByOrdinal, String logicalNode) {
         Objects.requireNonNull(vertexName, "vertexName");
         Objects.requireNonNull(portFactory, "portFactory");
         SupplierEx<Processor> supplier = axes == null
-                ? () -> new TransformProcessor(portFactory.get())
+                ? () -> new TransformProcessor(portFactory.get(), null, logicalNode)
                 // Holding nothing back is the whole of this level's own contribution: what it may promise
                 // is exactly the lowest of what its edges promised.
                 : () -> new TransformProcessor(portFactory.get(),
-                        new LevelBounds(chainsByOrdinal, axes, LevelBounds.HOLDS_NOTHING));
+                        new LevelBounds(chainsByOrdinal, axes, LevelBounds.HOLDS_NOTHING), logicalNode);
         // Its stand-ins on the other members pass its bounds on as it does; see TotalOne.
         return TotalOne.passingBounds(ProcessorSupplier.of(supplier), vertexName, axes, chainsByOrdinal);
     }
@@ -156,9 +187,9 @@ public final class TransformProcessor extends AbstractProcessor implements Stage
         Objects.requireNonNull(vertexName, "vertexName");
         Objects.requireNonNull(portFactory, "portFactory");
         SupplierEx<Processor> supplier = axes == null
-                ? () -> new TransformProcessor(portFactory.get())
+                ? () -> new TransformProcessor(portFactory.get(), null, vertexName)
                 : () -> new TransformProcessor(portFactory.get(),
-                        new LevelBounds(chainsByOrdinal, axes, LevelBounds.HOLDS_NOTHING));
+                        new LevelBounds(chainsByOrdinal, axes, LevelBounds.HOLDS_NOTHING), vertexName);
         return PlannedMembersGuard.of(ProcessorMetaSupplier.of(ProcessorSupplier.of(supplier)), plannedMembers);
     }
 
@@ -177,6 +208,12 @@ public final class TransformProcessor extends AbstractProcessor implements Stage
             return tryEmit(item);
         }
         try {
+            if (item instanceof PreparedTransformRows rows) {
+                if (preparedMapper == null) {
+                    preparedMapper = flatMapper(prepared -> Traversers.traverseIterable(prepared.rows()));
+                }
+                return preparedMapper.tryProcess(rows);
+            }
             return flatMapper.tryProcess((Envelope) item);
         } catch (RuntimeException | Error failure) {
             // Recorded here, synchronously, before this rethrow ever reaches Jet's own tasklet

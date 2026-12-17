@@ -3,6 +3,8 @@ package io.tapstate.adapters.pdk;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.tapdata.entity.schema.TapField;
+import io.tapdata.entity.schema.TapTable;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.spi.store.ConnectionConfig;
@@ -17,6 +19,8 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
@@ -56,13 +60,12 @@ class PdkSchemaDiscovererTest {
     }
 
     @Test
-    void boundedStringSurvivesDiscoveryAndTargetReconstruction() throws Exception {
+    void boundedStringSurvivesDiscoveryAndTargetReconstruction() {
         var declared = new io.tapdata.entity.schema.type.TapString().bytes(36L).fixed(false)
                 .doubleBytes(true).defaultValue(1L).byteRatio(2);
-        var field = PdkSchemaDiscoverer.class.getDeclaredMethod("field", String.class, String.class,
-                io.tapdata.entity.schema.type.TapType.class);
-        field.setAccessible(true);
-        SourceField normalized = (SourceField) field.invoke(null, "id", "varchar(36)", declared);
+        var reported = new TapTable("orders").add(new TapField("id", "varchar(36)").tapType(declared));
+        var normalized = PdkSchemaDiscoverer.structuralModel(List.of(reported))
+                .tables().getFirst().fields().getFirst();
         var table = TargetTapTable.build(new io.tapstate.spi.sink.TargetTable("orders", List.of(
                 new io.tapstate.spi.sink.TargetField(normalized.name(), normalized.dataType(), true,
                         normalized.type(), normalized.numericType(), normalized.stringType()))));
@@ -78,14 +81,13 @@ class PdkSchemaDiscovererTest {
     }
 
     @Test
-    void normalizationRetainsAllDeclaredNumericAttributes() throws Exception {
+    void normalizationRetainsAllDeclaredNumericAttributes() {
         var declared = new io.tapdata.entity.schema.type.TapNumber().bit(128).fixed(true).unsigned(false).zerofill(true)
                 .precision(18).scale(4).minValue(new java.math.BigDecimal("-99999999999999.9999"))
                 .maxValue(new java.math.BigDecimal("99999999999999.9999"));
-        var field = PdkSchemaDiscoverer.class.getDeclaredMethod("field", String.class, String.class,
-                io.tapdata.entity.schema.type.TapType.class);
-        field.setAccessible(true);
-        SourceField normalized = (SourceField) field.invoke(null, "amount", "DECIMAL(18,4)", declared);
+        var reported = new TapTable("orders").add(new TapField("amount", "DECIMAL(18,4)").tapType(declared));
+        var normalized = PdkSchemaDiscoverer.structuralModel(List.of(reported))
+                .tables().getFirst().fields().getFirst();
         assertThat(normalized.numericType()).isEqualTo(PdkTypeMapping.numericType(declared));
         declared.scale(0).maxValue(java.math.BigDecimal.ONE);
         assertThat(normalized.numericType().scale()).isEqualTo(4);
@@ -329,6 +331,42 @@ class PdkSchemaDiscovererTest {
         // whose every table is uncounted and nothing anywhere saying why.
         assertThatThrownBy(() -> new PdkSchemaDiscoverer(connectorId -> null, Duration.ZERO))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"28P01", "28000"})
+    void typedDatabaseAuthenticationRefusalsHaveTheirOwnDiscoveryCode(String sqlState, @TempDir Path dir) {
+        SchemaDiscoverer discoverer = discoverer(Synthetic.authenticationRejectedDiscoverSource(dir, sqlState),
+                "synthetic.AuthenticationDiscover");
+        assertThatThrownBy(() -> discoverer.discover(config())).isInstanceOf(TapstateException.class)
+                .satisfies(error -> {
+                    var failure = (TapstateException) error;
+                    assertThat(failure.code()).isEqualTo(ConnectorError.DISCOVERY_AUTHENTICATION_REJECTED);
+                    assertThat(failure.args()).containsExactlyEntriesOf(Map.of("connector", "demo"));
+                    assertThat(failure.getCause()).hasCauseInstanceOf(java.sql.SQLException.class);
+                });
+    }
+
+    @Test
+    void aDeclaredPdkAuthenticationRefusalDoesNotDependOnADatabaseSpecificSqlState(@TempDir Path dir) {
+        var discoverer = discoverer(Synthetic.declaredAuthenticationRejectedDiscoverSource(dir),
+                "synthetic.DeclaredAuthenticationDiscover");
+        assertThatThrownBy(() -> discoverer.discover(config())).isInstanceOf(TapstateException.class)
+                .satisfies(error -> assertThat(((TapstateException) error).code())
+                        .isEqualTo(ConnectorError.DISCOVERY_AUTHENTICATION_REJECTED));
+    }
+
+    @Test
+    void passwordWordsWithoutAnAuthenticationSqlStateRemainAnUnclassifiedDiscoveryFailure(@TempDir Path dir) {
+        SchemaDiscoverer discoverer = discoverer(Synthetic.authenticationRejectedDiscoverSource(dir, "XX000"),
+                "synthetic.AuthenticationDiscover");
+        assertThatThrownBy(() -> discoverer.discover(config())).isInstanceOf(TapstateException.class)
+                .satisfies(error -> {
+                    var failure = (TapstateException) error;
+                    assertThat(failure.code()).isEqualTo(ConnectorError.DISCOVER_FAILED);
+                    assertThat(failure.args()).containsEntry("connector", "demo")
+                            .containsEntry("detail", "RuntimeException: java.sql.SQLException: password rejected marker <- SQLException: password rejected marker");
+                });
     }
 
     @Test

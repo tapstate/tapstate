@@ -23,6 +23,10 @@ final class JsPort implements TransformPort {
         this.script = new RowScript(source, previewExecutionId);
     }
 
+    JsPort(String source, int maximumOutputs) {
+        this.script = new RowScript(source, null, maximumOutputs);
+    }
+
     @Override
     public List<Envelope> transform(Envelope event) {
         return script.run(event);

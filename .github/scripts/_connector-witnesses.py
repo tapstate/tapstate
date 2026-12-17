@@ -147,6 +147,32 @@ def ledger_check(root, path):
         subprocess.run([str(HERE / 'witness-gate.sh')], cwd=stage, check=True)
 
 
+def feature_balance(root, plan):
+    # Published examples require a single, reused JVM with parallel execution disabled.
+    # Keep the existing default-fork witness isolated. Source admission owns new witnesses.
+    config = shards.read(root / '.github/connector-feature-test-durations.json')
+    declared = config['durations_seconds']
+    tests = plan['expected']
+    missing = sorted({shards.hint_key(test) for test in tests} - declared.keys())
+    shards.require(not missing, 'Feature witness duration and fork profile must be reviewed: ' + ', '.join(missing))
+    # A reviewed witness awaiting timing uses the provisional budget.
+    hints = {identity: shards.seconds(value) for identity, value in declared.items() if value is not None}
+    isolated = set(config['default_fork_classes'])
+    default = [test for test in tests if test['class'] in isolated and 'example' not in test]
+    shards.require({test['class'] for test in default} == isolated, 'unknown Feature default-fork witness')
+    shared = [test for test in tests if test['class'] not in isolated]
+    count = len(plan['shards'])
+    fallback = 180
+    groups = [shards.balance([test], 1, hints, fallback)[0] for test in default]
+    groups += shards.balance(shared, count - len(default), hints, fallback,
+                             seed=lambda test: 'example' in test)
+    for worker, (tests, total) in zip(plan['shards'], groups):
+        worker.update(tests=tests, estimated_seconds=round(total, 3), required_exec=shards.execs(tests))
+    # Includes preparation and report steps. Kept separate from the selection and deadline.
+    plan['job_budget'] = dict(target_seconds=45 * 60, limit_seconds=60 * 60,
+                              estimated_overhead_seconds=210, new_witness_seconds=180)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -155,6 +181,7 @@ def main():
         cmd.add_argument('--root', default='.', type=Path)
         cmd.add_argument('--input-mode', choices=['upstream', 'release'], default='upstream')
         cmd.add_argument('--inputs', type=Path)
+        cmd.add_argument('--nightly', choices=['basic', 'feature'])
         if name == 'plan':
             cmd.add_argument('--durations')
         else:
@@ -171,19 +198,29 @@ def main():
     args = parser.parse_args()
     args.root = args.root.resolve()
     tests, deferrals, requires_atlas = active_inventory(args.root)
+    classification = None
+    if args.nightly:
+        tests, classification = shards.nightly_tests(args.root, tests, args.nightly)
+        requires_atlas = any(external_atlas_input((args.root / 'e2e/src/test/java' /
+                             (test['class'].replace('.', '/') + '.java')).read_text()) for test in tests)
+        shards.require(tests, 'nightly connector selection is empty')
     if args.command == 'plan':
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / 'inventory.json'
             shards.write(source, tests)
             extra = ['--durations', args.durations] if args.durations else []
-            engine('plan', args, '--inventory', source, '--count', '10', '--output', args.output, *extra)
+            engine('plan', args, '--inventory', source, '--count', str(min(10, len(tests))), '--output', args.output, *extra)
         plan = shards.read(args.output)
-        plan.update(connector_deferrals=deferrals, requires_atlas_fixtures=requires_atlas, connector_input_mode=args.input_mode)
+        if args.nightly == 'feature':
+            feature_balance(args.root, plan)
+        plan.update(connector_deferrals=deferrals, requires_atlas_fixtures=requires_atlas, connector_input_mode=args.input_mode, nightly_lane=args.nightly, classification=classification)
         shards.write(args.output, plan)
         for name in deferrals['classes']:
             print('Deferred external Atlas witness: ' + name + ' (' + deferrals['issue'] + ')')
         return
     plan = shards.load_plan(args, args.root)
+    shards.require(plan.get('nightly_lane') == args.nightly and plan.get('classification') == classification,
+                   'nightly connector classification differs from plan')
     shards.require(plan.get('connector_input_mode', 'upstream') == args.input_mode, 'connector input mode differs from plan')
     shards.require(args.inputs is not None or args.input_mode == 'upstream', 'Release witnesses require an input identity')
     input_identity = None
@@ -198,7 +235,7 @@ def main():
                    'connector deferral policy differs from plan')
     shards.require(plan['selection'] == 'inventory' and plan['cohort_hash'] == shards.cohort(tests),
                    'connector witness cohort differs from plan')
-    shards.require(len(plan['shards']) == 10, 'connector lane requires ten shards')
+    shards.require(len(plan['shards']) == min(10, len(tests)), 'connector shard count differs from selection')
     if args.command == 'run':
         # The shard runner preflights all owned paths before resetting any evidence.
         engine('run', args, '--plan', args.plan, '--shard', args.shard, '--repo-local', args.repo_local)
@@ -248,7 +285,10 @@ def main():
         with tempfile.TemporaryDirectory() as tmp:
             ledger = Path(tmp) / 'witness-ledger.txt'
             ledger.write_text(''.join(line + '\n' for line in sorted(legacy)))
-            ledger_check(args.root, ledger)
+            if not args.nightly:
+                ledger_check(args.root, ledger)
+            else:
+                subprocess.run([str(HERE / 'witness-gate.sh'), '--manifest-only'], cwd=args.root, check=True)
             engine('verify', args, '--plan', args.plan, '--artifacts', args.artifacts, '--restore', args.restore)
             (args.restore / LEDGER).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ledger, args.restore / LEDGER)

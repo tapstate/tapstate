@@ -9,6 +9,7 @@ import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.KeyedStateStore;
 import io.tapstate.spi.store.NestReleaseStore;
 import io.tapstate.spi.store.OperatorPlacement;
+import io.tapstate.spi.store.OrderedStateStore;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -39,32 +40,42 @@ public final class OperatorMapBindings implements AutoCloseable {
         final OperatorMapBinding binding;
         final AtomicBoolean active = new AtomicBoolean(true);
         KeyedStateStore store;
+        OrderedStateStore ordered;
         Bound(OperatorMapBinding binding) { this.binding = binding; }
-        void initialize() { store = forMap(this, Objects.requireNonNull(provider.open(binding, this::requireActive), "operator state handle")); }
+        void initialize() {
+            KeyedStateStore cold = Objects.requireNonNull(provider.open(binding, this::requireActive), "operator state handle");
+            store = forMap(this, cold);
+            ordered = !binding.placement().resource().keptInAMap() && cold instanceof OrderedStateStore direct ? forStage(this, direct) : null;
+        }
         void requireActive() { if (closed || !active.get()) throw fenced(); }
-        void retire() { active.set(false); store = null; }
+        void retire() { active.set(false); store = null; ordered = null; }
     }
     private HazelcastInstance member;
     private final Provider provider;
+    private final boolean single;
     private final Map<String, Bound> slots = new HashMap<>();
     private final Map<String, Bound> hotMaps = new HashMap<>();
     private final Map<String, PendingStore> initializingMaps = new HashMap<>();
     private volatile boolean closed;
 
-    private OperatorMapBindings(HazelcastInstance member, Provider provider) {
-        this.member = member; this.provider = Objects.requireNonNull(provider, "provider");
+    private OperatorMapBindings(HazelcastInstance member, Provider provider, boolean single) {
+        this.member = member; this.provider = Objects.requireNonNull(provider, "provider"); this.single = single;
     }
 
     /** A member has one immutable CACHE owner; another assembly cannot replace it. */
     public static OperatorMapBindings bindTo(HazelcastInstance member, Provider provider) {
-        var created = new OperatorMapBindings(Objects.requireNonNull(member, "member"), provider);
+        var created = new OperatorMapBindings(Objects.requireNonNull(member, "member"), provider, false);
         if (member.getUserContext().putIfAbsent(USER_CONTEXT_KEY, created) != null) throw fenced();
         return created;
     }
 
     /** A joining member can initialize migrated maps before its application assembly returns. */
     public static OperatorMapBindings prepare(Config config, Provider provider) {
-        var created = new OperatorMapBindings(null, provider);
+        return prepare(config, provider, false);
+    }
+
+    public static OperatorMapBindings prepare(Config config, Provider provider, boolean single) {
+        var created = new OperatorMapBindings(null, provider, single);
         if (Objects.requireNonNull(config, "config").getUserContext().putIfAbsent(USER_CONTEXT_KEY, created) != null) throw fenced();
         return created;
     }
@@ -164,20 +175,34 @@ public final class OperatorMapBindings implements AutoCloseable {
     }
     /** Classifies the published coordinate without changing map configuration or authorizing backend I/O. */
     public synchronized boolean isRootNestState(String namespace) {
-        OperatorPlacement placement = require(namespace).binding.placement();
+        return isRootNestState(require(namespace).binding.placement());
+    }
+    static boolean isRootNestState(OperatorPlacement placement) {
         return placement.resource() == OperatorPlacement.Resource.NEST_STATE
                 && placement.pathId().equals(OperatorMapCoordinates.path(List.of()))
                 && placement.namespace().equals(OperatorMapCoordinates.nestNamespace(
                         OperatorMapCoordinates.NestMap.STATE, null));
     }
+    boolean batchesRootState() { return single; }
     public synchronized KeyedStateStore join(String namespace) {
         Bound original = require(namespace);
         boolean join = switch (original.binding.placement().resource()) {
             case JOIN_FACTS, JOIN_DIMENSIONS, JOIN_INDEXES, JOIN_WRITERS -> true;
-            case NEST_STATE -> false;
+            case NEST_STATE, AGGREGATE_STATE -> false;
         };
         if (!join) throw fenced();
         return original.store;
+    }
+
+    /**
+     * The store an aggregate stage reads and commits through. There is no map in between: the stage holds
+     * what it read only for the commit it is forming, and every operation asks again whether this
+     * execution's binding is still the installed one.
+     */
+    public synchronized OrderedStateStore aggregate(String name) {
+        Bound original = require(name);
+        if (original.binding.placement().resource() != OperatorPlacement.Resource.AGGREGATE_STATE || original.ordered == null) throw fenced();
+        return original.ordered;
     }
 
     public synchronized KeyedStateStore initializingNest(String namespace, String configuredDatabase) {
@@ -187,6 +212,13 @@ public final class OperatorMapBindings implements AutoCloseable {
     public synchronized Set<String> awaitingMapNames() {
         requireOpen(); return initializingMaps.entrySet().stream().filter(entry -> entry.getValue().bound == null)
                 .map(Map.Entry::getKey).collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+    /** Unknown initializers cannot prove absence; known descriptors cover every state generation. */
+    public synchronized boolean hasPipelineWork(String pipeline) {
+        requireOpen();
+        return initializingMaps.values().stream().anyMatch(pending -> pending.bound == null)
+                || slots.values().stream().anyMatch(held -> held.active.get()
+                        && held.binding.placement().scope().pipelineId().equals(pipeline));
     }
     /** Returns fixed descriptors only; retirement never reconstructs an address from a map name. */
     public synchronized List<OperatorMapBinding> originals(io.tapstate.spi.store.PipelineIntentScope scope) {
@@ -229,6 +261,12 @@ public final class OperatorMapBindings implements AutoCloseable {
         }
         @Override public void saveWithRelease(String namespace, String key, byte[] state, byte[] routingKey) {
             releases(namespace).saveWithRelease(namespace, key, state, routingKey);
+        }
+        @Override public boolean supportsReleaseBatches() {
+            return releases(name).supportsReleaseBatches();
+        }
+        @Override public void saveAllWithRelease(String namespace, Map<String, ReleaseWrite> writes) {
+            releases(namespace).saveAllWithRelease(namespace, writes);
         }
         @Override public List<PendingKey> pendingReleases(String namespace, String afterKey) {
             return releases(namespace).pendingReleases(namespace, afterKey);
@@ -277,6 +315,14 @@ public final class OperatorMapBindings implements AutoCloseable {
                 else if (routingKey == null) cold.save(coldName, key, state);
                 else throw fenced();
             }
+            @Override public boolean supportsReleaseBatches() {
+                return cold instanceof NestReleaseStore releases && releases.supportsReleaseBatches();
+            }
+            @Override public void saveAllWithRelease(String namespace, Map<String, ReleaseWrite> writes) {
+                check(namespace);
+                if (!(cold instanceof NestReleaseStore releases)) throw fenced();
+                releases.saveAllWithRelease(coldName, writes);
+            }
             @Override public List<PendingKey> pendingReleases(String namespace, String afterKey) {
                 check(namespace);
                 if (!(cold instanceof NestReleaseStore releases)) throw fenced();
@@ -290,6 +336,15 @@ public final class OperatorMapBindings implements AutoCloseable {
             @Override public void delete(String namespace, String key) { check(namespace); cold.delete(coldName, key); }
             @Override public void dropNamespace(String namespace) { check(namespace); cold.dropNamespace(coldName); }
             @Override public long count(String namespace) { check(namespace); return cold.count(coldName); }
+        };
+    }
+    private OrderedStateStore forStage(Bound original, OrderedStateStore cold) {
+        return new OrderedStateStore() {
+            @Override public List<byte[]> loadAll(List<byte[]> keys) { original.requireActive(); return cold.loadAll(keys); }
+            @Override public void commit(List<Entry> saves, List<byte[]> deletes) { original.requireActive(); cold.commit(saves, deletes); }
+            @Override public Limit commitLimit() { return cold.commitLimit(); }
+            @Override public Optional<Entry> first(byte[] from, byte[] to, End end) { original.requireActive(); return cold.first(from, to, end); }
+            @Override public List<Entry> scan(byte[] from, byte[] to, byte[] after, int limit) { original.requireActive(); return cold.scan(from, to, after, limit); }
         };
     }
     private Bound require(String name) { requireOpen(); Bound held = hotMaps.get(name); if (held == null) throw fenced(); held.requireActive(); return held; }

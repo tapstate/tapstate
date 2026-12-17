@@ -28,6 +28,15 @@ import org.junit.jupiter.api.Test;
  */
 class UnwindPortTest {
 
+    @Test
+    void aBoundedExpansionRefusesAnOversizedInputArray() {
+        var bounded = new UnwindPort(UnwindSpec.from(unwind("ordinal", null, null), PARENT_KEY), coded -> {}, 2);
+        assertThat(bounded.transform(Envelope.insert(1L, "orders", row(List.of(1, 2)), null))).hasSize(2);
+        var failure = catchThrowableOfType(TapstateException.class,
+                () -> bounded.transform(Envelope.insert(1L, "orders", row(List.of(1, 2, 3)), null)));
+        assertThat(failure.code()).isEqualTo(TransformError.ROW_EXPANSION_LIMIT);
+    }
+
     /** The rows arriving here are keyed on the parent's own key; the expansion adds to it. */
     private static final List<String> PARENT_KEY = List.of("o_id");
 

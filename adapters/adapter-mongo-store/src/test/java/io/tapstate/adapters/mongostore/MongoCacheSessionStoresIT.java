@@ -78,15 +78,18 @@ class MongoCacheSessionStoresIT {
         });
     }
 
-    @Test void requestAdmissionUsesFourCacheCommandsAndRetainsCredentialsRevocationAndGeneration() {
+    @Test void requestAdmissionUsesThreeCacheCommandsWithoutWritingCacheIdentity() {
         withCache(StorageBinding.Mode.CLOUD, (root, database, binding, scope) -> {
             var management = root.cloudSessions(scope); management.create(cloud("request"));
+            long beforeFence = SystemCollections.CACHE_IDENTITY.on(database).find(new Document("_id", "cluster")).first().getLong("authWriteFence");
             try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
                 assertThat(root.cloudSessions(scope, new MongoReadBudget(Duration.ofSeconds(5)))
                         .authenticate(CLOUD, "request", HASH, CREATED, CREATED.plusSeconds(60))).isPresent();
-                assertThat(((Number)((Map<?,?>)diagnostics.snapshot().get("mongo")).get("started")).intValue()).isEqualTo(4);
+                assertThat(((Number)((Map<?,?>)diagnostics.snapshot().get("mongo")).get("started")).intValue()).isEqualTo(3);
                 assertThat(diagnostics.snapshot().get("complete")).isEqualTo(true);
             }
+            long afterFence = SystemCollections.CACHE_IDENTITY.on(database).find(new Document("_id", "cluster")).first().getLong("authWriteFence");
+            assertThat(afterFence).isEqualTo(beforeFence);
             assertThat(root.cloudSessions(scope, new MongoReadBudget(Duration.ofSeconds(5)))
                     .authenticate(CLOUD, "request", "wrong-secret", CREATED, CREATED.plusSeconds(60))).isEmpty();
             management.invalidate(CLOUD, "request", CREATED);
@@ -258,6 +261,58 @@ class MongoCacheSessionStoresIT {
     }
 
     @Test
+    void cloudRequestAdmissionEnforcesAbsoluteCreationFloorInThreeCommands() {
+        withCache(StorageBinding.Mode.CLOUD, (root, database, binding, scope) -> {
+            var management = root.cloudSessions(scope);
+            assertThat(management.create(cloud("bounded-request"))).isTrue();
+            assertThat(management.create(new CloudSessionRecord(CLOUD, "clamped-request", HASH, "user-a", "WRITE",
+                    false, CREATED, CREATED, CREATED.plusSeconds(120)))).isTrue();
+            assertThat(management.create(cloud("bounded-direct"))).isTrue();
+            Duration absolute = Duration.ofSeconds(45);
+
+            Instant t1 = CREATED.plusSeconds(20);
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThat(root.cloudSessions(scope, new MongoReadBudget(Duration.ofSeconds(5)))
+                        .authenticate(CLOUD, "bounded-request", HASH, t1, t1.plusSeconds(30), t1.minus(absolute)))
+                        .get().satisfies(record -> {
+                            assertThat(record.lastUsedAt()).isEqualTo(t1);
+                            assertThat(record.idleExpiresAt()).isEqualTo(CREATED.plus(absolute));
+                        });
+                assertThat(((Number) ((Map<?, ?>) diagnostics.snapshot().get("mongo")).get("started")).intValue())
+                        .isEqualTo(3);
+            }
+            try (var diagnostics = MongoHttpDiagnosticsScope.open()) {
+                assertThat(root.cloudSessions(scope, new MongoReadBudget(Duration.ofSeconds(5)))
+                        .authenticate(CLOUD, "clamped-request", HASH, t1, t1.plusSeconds(30), t1.minus(absolute)))
+                        .get().satisfies(record -> {
+                            assertThat(record.lastUsedAt()).isEqualTo(t1);
+                            assertThat(record.idleExpiresAt()).isEqualTo(CREATED.plus(absolute));
+                        });
+                assertThat(((Number) ((Map<?, ?>) diagnostics.snapshot().get("mongo")).get("started")).intValue())
+                        .isEqualTo(3);
+            }
+            assertThat(management.find(CLOUD, "clamped-request")).get().satisfies(record ->
+                    assertThat(record.idleExpiresAt()).isEqualTo(CREATED.plus(absolute)));
+            Instant atAbsolute = CREATED.plus(absolute);
+            assertThat(root.cloudSessions(scope, new MongoReadBudget(Duration.ofSeconds(5)))
+                    .authenticate(CLOUD, "bounded-request", HASH, atAbsolute, atAbsolute.plusSeconds(30),
+                            atAbsolute.minus(absolute))).isEmpty();
+
+            assertThat(management.authenticate(CLOUD, "bounded-direct", HASH, t1, t1.plusSeconds(30),
+                    t1.minus(absolute)))
+                    .get().satisfies(record -> {
+                        assertThat(record.lastUsedAt()).isEqualTo(t1);
+                        assertThat(record.idleExpiresAt()).isEqualTo(CREATED.plus(absolute));
+                    });
+            assertThat(management.authenticate(CLOUD, "bounded-direct", HASH, atAbsolute, atAbsolute.plusSeconds(30),
+                    atAbsolute.minus(absolute))).isEmpty();
+            Document raw = SystemCollections.CLOUD_SESSIONS.on(database).find().first();
+            assertThat(raw).isNotNull();
+            assertThat(raw.toJson()).doesNotContain("absoluteExpiresAt");
+        });
+    }
+
+    @Test
     void revokeFirstCreatesOnlyADenialAndCannotBeReplacedByALateLogin() {
         withCache(StorageBinding.Mode.CLOUD, (root, database, binding, scope) -> {
             var sessions = root.cloudSessions(scope);
@@ -343,18 +398,30 @@ class MongoCacheSessionStoresIT {
     }
 
     @Test
-    void missingAuthNamespaceIsRefusedBeforeNormalOperationsCanRecreateIt() {
+    void missingAuthNamespacesFollowOrdinaryMongoReadsAndWrites() {
         withCache(StorageBinding.Mode.OP, (root, database, binding, scope) -> {
-            var sessions = root.sessions(scope); SystemCollections.OP_SESSIONS.on(database).drop();
-            assertThatThrownBy(() -> sessions.save(op("late"))).satisfies(MongoCacheSessionStoresIT::unreadable);
-            assertThat(database.listCollectionNames().into(new ArrayList<>())).doesNotContain("op_sessions");
+            var sessions = root.sessions(scope);
+            SystemCollections.OP_SESSIONS.on(database).drop();
+            assertThat(sessions.find("late")).isEmpty();
+            sessions.save(op("late"));
+            assertThat(sessions.find("late")).contains(op("late"));
+            assertThat(SystemCollections.OP_SESSIONS.on(database).listIndexes().into(new ArrayList<>()))
+                    .extracting(index -> index.getString("name")).containsExactly("_id_");
         });
         withCache(StorageBinding.Mode.CLOUD, (root, database, binding, scope) -> {
-            var sessions = root.cloudSessions(scope); SystemCollections.CLOUD_REVOCATIONS.on(database).drop();
-            assertThatThrownBy(() -> sessions.create(cloud("late"))).satisfies(MongoCacheSessionStoresIT::unreadable);
-            assertThatThrownBy(() -> sessions.invalidate(CLOUD, "late", CREATED)).satisfies(MongoCacheSessionStoresIT::unreadable);
-            assertThat(database.listCollectionNames().into(new ArrayList<>())).doesNotContain("cloud_revocations");
-            assertThat(SystemCollections.CLOUD_SESSIONS.on(database).countDocuments()).isZero();
+            var sessions = root.cloudSessions(scope);
+            sessions.invalidate(CLOUD, "late", CREATED);
+            assertThat(sessions.create(cloud("late"))).isFalse();
+            SystemCollections.CLOUD_REVOCATIONS.on(database).drop();
+            assertThat(sessions.create(cloud("late"))).isTrue();
+            assertThat(sessions.authenticate(CLOUD, "late", HASH, CREATED, CREATED.plusSeconds(60))).isPresent();
+            assertThat(root.inspectStructure(scope, new MongoReadBudget(java.time.Duration.ofSeconds(5))))
+                    .anySatisfy(difference -> {
+                        assertThat(difference.collection()).isEqualTo("cloud_revocations");
+                        assertThat(difference.problem()).isEqualTo(MongoStructureInspection.Problem.COLLECTION_MISSING);
+                    });
+            sessions.invalidate(CLOUD, "late", CREATED);
+            assertThat(sessions.authenticate(CLOUD, "late", HASH, CREATED, CREATED.plusSeconds(60))).isEmpty();
         });
     }
 

@@ -109,15 +109,22 @@ public final class PdkValidationReads {
     }
 
     public enum ModelScope {
-        LEGACY, STRUCTURAL;
+        LEGACY, STRUCTURAL, SAVED_FULL, SAVED_STRUCTURAL;
 
         public static ModelScope forSavedVersion(String version) {
-            return version.startsWith(PdkValidationModelVersion.STRUCTURAL_SCOPE_PROFILE + ":") ? STRUCTURAL : LEGACY;
+            if (version.startsWith(PdkValidationModelVersion.STRUCTURAL_SCOPE_PROFILE + ":")) return SAVED_STRUCTURAL;
+            if (version.startsWith(PdkValidationModelVersion.PROFILE + ":")) return SAVED_FULL;
+            return LEGACY;
         }
 
-        private String version(TapTable model, ConnectorRef artifact) {
-            return this == STRUCTURAL ? PdkValidationModelVersion.structuralScopeVersion(model, artifact)
-                    : PdkValidationModelVersion.scopeVersion(model, artifact);
+        String version(TapTable model, ConnectorRef artifact) {
+            // Recheck saved bindings under the profile recorded when their tasks were compiled.
+            return switch (this) {
+                case SAVED_FULL -> PdkValidationModelVersion.of(model);
+                case SAVED_STRUCTURAL -> PdkValidationModelVersion.declaredStructuralVersion(model);
+                case STRUCTURAL -> PdkValidationModelVersion.structuralScopeVersion(model, artifact);
+                case LEGACY -> PdkValidationModelVersion.scopeVersion(model, artifact);
+            };
         }
     }
 
@@ -139,7 +146,7 @@ public final class PdkValidationReads {
         var result=new AtomicReference<Metadata>();
         var reader=deferred(table,query,decode,submit->PdkValidationSession.inspect(connection.connectorId(),artifact,connection.settings(),table,projection,model->{
             String version=scope.version(model,artifact);
-            var structural=PdkSchemaDiscoverer.structuralModel(List.of(model)).tables().getFirst();
+            var structural=PdkSchemaDiscoverer.validationModel(List.of(model),artifact.className()).tables().getFirst();
             if(!table.equals(structural.name()))throw invalid("metadata.tableScope");
             var described=new Metadata(structural,new Binding(version,
                     PdkValidationModelVersion.codecBinding(artifact,configurationHash,version)));
@@ -163,18 +170,41 @@ public final class PdkValidationReads {
             String table, Binding expected, List<ValidationKeyBinding.Component> keys, boolean fullColumns,
             Runnable requireCurrent, ExecutorService query, ExecutorService decode, int capacity,
             ValidationValues.Limits rowLimits,int nativeFieldLimit) {
-        return scan(connection, artifact, configurationHash, table, expected, keys, fullColumns,
-                requireCurrent, query, decode, capacity, rowLimits, nativeFieldLimit, true);
+        return scan(connection, artifact, configurationHash, table, expected, keys,
+                fullColumns ? Columns.ALL : Columns.KEYS, requireCurrent, query, decode, capacity, rowLimits, nativeFieldLimit, true);
     }
 
+    /** Include the native document identity without treating it as a homogeneous business key or sort column. */
+    public static List<String> targetIdentityFields(ConnectorRef artifact, List<String> keys) {
+        if (!supportsNativeObjectIds(artifact) || keys.contains("_id")) return List.copyOf(keys);
+        var projection = new ArrayList<>(keys);
+        projection.add("_id");
+        return List.copyOf(projection);
+    }
+
+    public static ValidationReadHandle scanTargetIdentity(ConnectionConfig connection, ConnectorRef artifact,
+            String configurationHash, String table, Binding expected, List<ValidationKeyBinding.Component> keys,
+            Runnable requireCurrent, ExecutorService query, ExecutorService decode, int capacity,
+            ValidationValues.Limits rowLimits) {
+        return scan(connection, artifact, configurationHash, table, expected, keys, Columns.TARGET_IDENTITY,
+                requireCurrent, query, decode, capacity, rowLimits, POSTGRES_NATIVE_FIELDS, true);
+    }
+
+    private enum Columns { ALL, KEYS, TARGET_IDENTITY }
+
     private static ValidationReadHandle scan(ConnectionConfig connection, ConnectorRef artifact, String configurationHash,
-            String table, Binding expected, List<ValidationKeyBinding.Component> keys, boolean fullColumns,
+            String table, Binding expected, List<ValidationKeyBinding.Component> keys, Columns columns,
             Runnable requireCurrent, ExecutorService query, ExecutorService decode, int capacity,
             ValidationValues.Limits rowLimits, int nativeFieldLimit, boolean requireTextModel) {
         if(nativeFieldLimit<1||nativeFieldLimit>POSTGRES_NATIVE_FIELDS)throw new IllegalArgumentException("invalid native field bound");
         inputs(connection,artifact,configurationHash); var confirmed=List.copyOf(keys); var fields=fields(confirmed);
+        List<String> projection = switch (columns) {
+            case ALL -> List.of();
+            case KEYS -> fields;
+            case TARGET_IDENTITY -> targetIdentityFields(artifact, fields);
+        };
         return deferred(table,query,decode,submit->PdkValidationSession.scan(connection.connectorId(),artifact,connection.settings(),expected.codecBinding(),
-                new PdkValidationSession.Scan(table,fields,fullColumns?List.of():fields,Math.min(capacity,64)),
+                new PdkValidationSession.Scan(table,fields,projection,Math.min(capacity,64)),
                 (model,codecs)->decoder(model,codecs,artifact,configurationHash,expected,confirmed,rowLimits,requireTextModel),
                 requireCurrent,submit,decode,capacity,rowLimits,nativeFieldLimit));
     }
@@ -195,7 +225,7 @@ public final class PdkValidationReads {
         for(int index=0;index<confirmed.size();index++)
             if(confirmed.get(index).domain()!=logicalKey.parts().get(index).kind())throw invalid("lookupKeyDomain");
         // The confirmed logical key is checked after the connector's conversion.
-        var reader=scan(connection,artifact,configurationHash,table,expected,confirmed,fullColumns,
+        var reader=scan(connection,artifact,configurationHash,table,expected,confirmed,fullColumns ? Columns.ALL : Columns.KEYS,
                 requireCurrent,query,decode,capacity,rowLimits,POSTGRES_NATIVE_FIELDS,false);
         return new ManagedRead(){
             private final ValidationFailureLatch failure=new ValidationFailureLatch();
@@ -251,6 +281,10 @@ public final class PdkValidationReads {
 
     public static long decodingWorkBytes(ValidationValues.Limits rowLimits){return PdkValidationRows.workReservationBytes(rowLimits);}
 
+    public static boolean supportsNativeObjectIds(ConnectorRef artifact) {
+        return PdkBsonDecimal.usesBsonModel(artifact.className());
+    }
+
     private static PdkValidationCursor.Decoder decoder(TapTable model, PdkValidationCodecs codecs,
             ConnectorRef artifact, String configurationHash, Binding expected,
             List<ValidationKeyBinding.Component> keys, ValidationValues.Limits rowLimits, boolean requireTextModel) {
@@ -266,7 +300,7 @@ public final class PdkValidationReads {
                 portableTextFields.add(field);
                 continue;
             }
-            boolean nativeId=artifact.className().equals("io.tapdata.mongodb.MongodbConnector")&&actual.getDataType()!=null
+            boolean nativeId=supportsNativeObjectIds(artifact)&&actual.getDataType()!=null
                     &&actual.getDataType().replace("_","").equalsIgnoreCase("OBJECTID");
             boolean idDomain=component.domain()==ValidationKey.Kind.TEXT&&component.logicalTypes().equals(Set.of("object-id"));
             if(nativeId!=idDomain)
@@ -274,7 +308,7 @@ public final class PdkValidationReads {
         }
         var decoder=new PdkValidationRows(model,codecs,path->path.size()==1&&portableTextFields.contains(path.getFirst())
                 ?PdkValidationRows.Rule.PORTABLE_TEXT:PdkValidationRows.Rule.AUTO,rowLimits,
-                artifact.className().equals("io.tapdata.mongodb.MongodbConnector"));
+                PdkBsonDecimal.usesBsonModel(artifact.className()));
         String currentModel=PdkValidationModelVersion.of(model,artifact);
         return raw->{
             requireCurrentModel(model,artifact,currentModel,"beforeRow");

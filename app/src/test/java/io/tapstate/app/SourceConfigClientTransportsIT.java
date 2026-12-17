@@ -53,6 +53,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -131,7 +132,7 @@ class SourceConfigClientTransportsIT {
             Document edited = fixture.document(id);
             CliReply stale = cli(fixture, flavor, token, "apply", file(partial).toString(),
                     "--if-match", displayed.contentHash());
-            refusal(stale, "artifact.version-conflict");
+            refusal(stale, "TS0240003");
             assertThat(fixture.document(id)).isEqualTo(edited);
 
             Map<String, Object> replacement = Map.of("uri", uri(REPLACEMENT));
@@ -169,7 +170,7 @@ class SourceConfigClientTransportsIT {
             assertChange(mcp.success("artifact_apply", drafts(partial, hash)), id, "UPDATED");
             encrypted(fixture, id, original);
             Document edited = fixture.document(id);
-            mcp.refused("artifact_apply", drafts(partial, hash), "artifact.version-conflict");
+            mcp.refused("artifact_apply", drafts(partial, hash), "TS0240003");
             assertThat(fixture.document(id)).isEqualTo(edited);
 
             List<Document> beforeRejectedBatch = fixture.snapshot();
@@ -177,10 +178,10 @@ class SourceConfigClientTransportsIT {
             Map<String, Object> validNew = Map.of("content", source(
                     "rejected_batch_source", "mongodb-atlas", config("mongodb-atlas", REPLACEMENT)));
             Map<String, Object> staleEdit = Map.of("content", partial, "expectedContentHash", hash);
-            mcp.refused("artifact_apply", Map.of("drafts", List.of(validNew, staleEdit)), "artifact.version-conflict");
-            mcp.refused("artifact_apply", drafts(envelope(id, "mysql"), null), "control.malformed-request");
+            mcp.refused("artifact_apply", Map.of("drafts", List.of(validNew, staleEdit)), "TS0240003");
+            mcp.refused("artifact_apply", drafts(envelope(id, "mysql"), null), "TS0210001");
             mcp.refused("artifact_apply", drafts(source(id, "mongodb-atlas", Map.of("uri", "<redacted>")), null),
-                    "control.malformed-request");
+                    "TS0210001");
             assertThat(fixture.snapshot()).isEqualTo(beforeRejectedBatch);
             assertThat(fixture.audit()).isEqualTo(auditBeforeRejectedBatch);
 
@@ -226,7 +227,7 @@ class SourceConfigClientTransportsIT {
             fixture.artifacts.updateOne(new Document("_id", "inventory_unknown"),
                     new Document("$set", new Document("body.config", "tscfg:77:bad:" + SECRET)));
             List<Document> snapshot = fixture.snapshot();
-            mcp.refused("artifact_get", Map.of("id", "inventory_unknown"), "io.document-unreadable");
+            mcp.refused("artifact_get", Map.of("id", "inventory_unknown"), "TS0480004");
             Map<?, ?> afterCorruption = mcp.success("source_list", Map.of("limit", 200));
             safe(JSON.writeValueAsString(afterCorruption));
             assertThat(((List<?>) afterCorruption.get("items")).stream()
@@ -243,12 +244,30 @@ class SourceConfigClientTransportsIT {
                 McpSession mcp = mcp(fixture, fixture.mint("read"), false)) {
             String id = "draft_source";
             fixture.store.save(PARSER.parse(source(id, "mysql", config("mysql", SECRET))));
+            String mongoId = "draft_mongo_source";
+            fixture.store.save(PARSER.parse(source(mongoId, "mongodb-atlas", config("mongodb-atlas", SECRET))));
             List<Document> artifacts = fixture.snapshot();
             List<Document> audit = fixture.audit();
             List<?> tools = (List<?>) mcp.request("tools/list", Map.of()).get("tools");
             assertThat(tools.stream().map(tool -> String.valueOf(((Map<?, ?>) tool).get("name"))).toList())
-                    .contains("source_draft", "artifact_get", "source_list", "artifact_validate")
-                    .doesNotContain("artifact_apply", "source_create", "source_get", "source_reveal_config");
+                    .contains("source_draft", "artifact_get", "source_list", "source_get", "artifact_validate")
+                    .doesNotContain("artifact_apply", "source_create", "source_reveal_config");
+            Map<?, ?> mysql = mcp.success("source_get", Map.of("id", id),
+                    SourceConfigClientTransportsIT::assertNoSecretValues);
+            assertThat(mysql.get("id")).isEqualTo(id);
+            assertThat(mysql.get("connector")).isEqualTo("mysql");
+            var mysqlConfig = (Map<?, ?>) mysql.get("config");
+            assertThat(mysqlConfig.get("host")).isEqualTo("transport-db.example");
+            assertThat(mysqlConfig.get("username")).isEqualTo("transport-user");
+            assertThat(mysqlConfig.containsKey("password")).isFalse();
+            assertThat(mysql.get("configuredSecrets")).isEqualTo(List.of("password"));
+
+            Map<?, ?> mongo = mcp.success("source_get", Map.of("id", mongoId));
+            assertThat(mongo.get("id")).isEqualTo(mongoId);
+            assertThat(mongo.get("connector")).isEqualTo("mongodb-atlas");
+            assertThat(((Map<?, ?>) mongo.get("config")).get("uri"))
+                    .isEqualTo("mongodb://<redacted>@transport-db.example/rows");
+
             Map<String, Object> draftConfig = config("mysql", CALLER);
             draftConfig.put("username", "caller-owned-user");
             Map<?, ?> draft = mcp.success("source_draft", Map.of(
@@ -274,11 +293,12 @@ class SourceConfigClientTransportsIT {
             // --allow-write exposes write tools but does not upgrade this actual read-scoped credential.
             try (McpSession exposed = mcp(fixture, mcp.token, true)) {
                 exposed.refused("artifact_apply", drafts(source(id, "mysql", config("mysql", REPLACEMENT)), null),
-                        "control.forbidden");
+                        "TS0210004");
             }
             assertThat(fixture.snapshot()).isEqualTo(artifacts);
             assertThat(fixture.audit()).isEqualTo(audit);
             encrypted(fixture, id, config("mysql", SECRET));
+            encrypted(fixture, mongoId, config("mongodb-atlas", SECRET));
             safe(logs.text());
         }
     }
@@ -350,17 +370,17 @@ class SourceConfigClientTransportsIT {
             List<Document> audit = cloud.audit();
             for (String credential : List.of(localToken, "controlled-outbound-token", cloud.credential)) {
                 for (CliFlavor flavor : cliFlavors()) {
-                    refusal(cli(cloud, flavor, credential, "get", id), "control.unauthenticated");
+                    refusal(cli(cloud, flavor, credential, "get", id), "TS0210003");
                     refusal(cli(cloud, flavor, credential, "apply", file(source(
                             "cloud_rejected_source", "mongodb-atlas", config("mongodb-atlas", REPLACEMENT))).toString()),
-                            "control.unauthenticated");
+                            "TS0210003");
                 }
                 try (McpSession mcp = mcp(cloud, credential, true)) {
-                    mcp.refused("artifact_get", Map.of("id", id), "control.unauthenticated");
-                    mcp.refused("source_list", Map.of(), "control.unauthenticated");
+                    mcp.refused("artifact_get", Map.of("id", id), "TS0210003");
+                    mcp.refused("source_list", Map.of(), "TS0210003");
                     mcp.refused("artifact_apply", drafts(source(
                             "cloud_rejected_source", "mongodb-atlas", config("mongodb-atlas", REPLACEMENT)), null),
-                            "control.unauthenticated");
+                            "TS0210003");
                 }
             }
             assertThat(cloud.snapshot()).isEqualTo(before);
@@ -423,7 +443,12 @@ class SourceConfigClientTransportsIT {
     }
 
     private static void safe(String text) {
-        assertThat(text).doesNotContain(SECRET, REPLACEMENT, CALLER, ENV_SECRET, "transport-user");
+        assertNoSecretValues(text);
+        assertThat(text).doesNotContain("transport-user");
+    }
+
+    private static void assertNoSecretValues(String text) {
+        assertThat(text).doesNotContain(SECRET, REPLACEMENT, CALLER, ENV_SECRET);
     }
 
     private static void sameConfig(Map<String, Object> actual, Map<String, Object> expected) {
@@ -701,21 +726,27 @@ class SourceConfigClientTransportsIT {
             }
         }
 
-        Map<?, ?> call(String tool, Map<String, Object> arguments) throws Exception {
+        private Map<?, ?> call(String tool, Map<String, Object> arguments, Consumer<String> assertSafe)
+                throws Exception {
             Map<?, ?> response = request("tools/call", Map.of("name", tool, "arguments", arguments));
-            safe(JSON.writeValueAsString(response));
-            assertThat(JSON.writeValueAsString(response)).doesNotContain(token);
+            String wire = JSON.writeValueAsString(response);
+            assertSafe.accept(wire);
+            assertThat(wire).doesNotContain(token);
             return response;
         }
 
         Map<?, ?> success(String tool, Map<String, Object> arguments) throws Exception {
-            Map<?, ?> response = call(tool, arguments);
+            return success(tool, arguments, SourceConfigClientTransportsIT::safe);
+        }
+
+        Map<?, ?> success(String tool, Map<String, Object> arguments, Consumer<String> assertSafe) throws Exception {
+            Map<?, ?> response = call(tool, arguments, assertSafe);
             assertThat(response.get("isError")).as("MCP tool %s: %s", tool, response).isEqualTo(false);
             return (Map<?, ?>) response.get("structuredContent");
         }
 
         void refused(String tool, Map<String, Object> arguments, String code) throws Exception {
-            Map<?, ?> response = call(tool, arguments);
+            Map<?, ?> response = call(tool, arguments, SourceConfigClientTransportsIT::safe);
             assertThat(response.get("isError")).isEqualTo(true);
             assertThat(((Map<?, ?>) response.get("structuredContent")).get("code")).isEqualTo(code);
         }

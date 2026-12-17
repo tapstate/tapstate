@@ -20,10 +20,19 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Delays only the native full operation's CONFIG publication; no stored value is committed. */
 final class ClearStateCompletionInterleaving implements AutoCloseable {
     static MongoDBContainer startMongo() {
+        return startMongo(new String[0]);
+    }
+
+    static MongoDBContainer startMongo(String... additionalArguments) {
         var mongo = new MongoDBContainer(DockerImageName.parse(System.getProperty("tapstate.e2e.mongo-image", "mongo:7.0")));
         String owner = System.getProperty("tapstate.e2e.resource-owner");
         if (owner != null && !owner.isBlank()) mongo.withLabel(System.getProperty("tapstate.e2e.resource-owner-label",
                 "io.tapstate.e2e.resource-owner"), owner);
+        if (additionalArguments.length != 0) {
+            var command = new java.util.ArrayList<>(Arrays.asList(mongo.getCommandParts()));
+            command.addAll(Arrays.asList(additionalArguments));
+            mongo.withCommand(command.toArray(String[]::new));
+        }
         if (Boolean.getBoolean("tapstate.e2e.mongo-tmpfs")) {
             mongo.withTmpFs(java.util.Map.of("/data/db", "rw,size=1g", "/data/configdb", "rw,size=16m"));
             var command = new java.util.ArrayList<>(Arrays.asList(mongo.getCommandParts()));

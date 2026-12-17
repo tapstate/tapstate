@@ -9,9 +9,17 @@ on:
       release-version:
         required: true
         type: string
+      max-parallel:
+        description: Maximum concurrent native build runner jobs
+        type: number
+        default: 4
+      skip-smoke:
+        type: boolean
+        default: false
   pull_request:
     branches: [main]
     paths:
+      - cli/native-smoke.sh
       - .github/liberica-nik.lock.json
       - .github/scripts/install-liberica-nik.sh
       - .github/workflows/cli-native.yml
@@ -24,6 +32,7 @@ jobs:
   cli-native:
     strategy:
       fail-fast: false
+      max-parallel: ${{ inputs.max-parallel || 4 }}
       # Platform differences come from the runner + toolchain, never a Maven profile; os/arch are fixed
       # labels here so the published asset names are a stable contract, not uname output. Only the
       # newest two macOS versions are hosted, so a runner label ages out of existence rather than
@@ -75,8 +84,10 @@ jobs:
       - name: build the native CLI, MCP Boot JAR, and bundle assembly
         run: mvn -B -Pnative -pl cli,control/mcp-server,distribution/cli-bundle -am -DskipTests package
       - name: native smoke (black-box against the produced binary, offline + online)
+        if: ${{ !inputs.skip-smoke }}
         run: bash cli/native-smoke.sh cli/target/tapstate
       - name: MCP stdio smoke (Boot JAR sidecar)
+        if: ${{ !inputs.skip-smoke }}
         shell: bash
         run: |
           jar="$(find control/mcp-server/target -maxdepth 1 -name 'mcp-server-*-boot.jar' -print -quit)"

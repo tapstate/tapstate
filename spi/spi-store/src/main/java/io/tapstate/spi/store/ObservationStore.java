@@ -1,5 +1,7 @@
 package io.tapstate.spi.store;
 
+import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.core.lifecycle.LastIncrementalEvent;
 import io.tapstate.core.lifecycle.Observation;
 import java.util.Optional;
 
@@ -26,6 +28,14 @@ public interface ObservationStore {
     /** Publishes a sample measured against the given checkpoint, without adopting a newer epoch. */
     default void save(Observation observation, long checkpointEpoch) { save(observation); }
 
+    /** Conditionally saves a resumed result and its native windows. A refused sample must not be exported. */
+    default boolean saveResumed(Observation observation, long epoch, ResumeMetrics.Publication publication) {
+        throw new UnsupportedOperationException("scoped resume windows require a conditional observation store");
+    }
+
+    /** Runs side effects after the save that precedes them has committed. */
+    default void afterSave(Runnable committed) { committed.run(); }
+
     /** Final data measured immediately before the bounded execution completed. */
     default Optional<Observation> beforeCompletion(String pipelineId, long checkpointEpoch) {
         return read(pipelineId);
@@ -33,6 +43,25 @@ public interface ObservationStore {
 
     /** Returns the current observation for a pipeline, or empty if none has been published. */
     Optional<Observation> read(String pipelineId);
+
+    /** Returns the newest persisted incremental event watermark for this pipeline scope, if any. */
+    default Optional<LastIncrementalEvent> latestIncrementalEvent(String pipelineId) {
+        return read(pipelineId).map(Observation::lastIncrementalEvent);
+    }
+
+    /**
+     * Refreshes only the lifecycle time of an exact measured terminal projection. A scoped store
+     * verifies its current checkpoint and original execution in one coherent operation. Empty means
+     * unsupported or no longer matching; the caller must take an ordinary fresh measurement.
+     */
+    default Optional<Observation> refreshTerminal(Observation expected, long checkpointEpoch, java.time.Instant at) {
+        return Optional.empty();
+    }
+
+    /** Reissues a settled stop for the same scoped checkpoint and execution under the current claim. */
+    default Optional<Observation> republishStopped(CheckpointDoc checkpoint) {
+        return Optional.empty();
+    }
 
     /** Reads a page of observations, omitting unpublished rows. */
     default java.util.Map<String, Observation> readAll(java.util.List<String> ids) {

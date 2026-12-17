@@ -1,5 +1,6 @@
 package io.tapstate.runtime.engine;
 
+import io.tapstate.core.lifecycle.CdcDeliveryTotals;
 import io.tapstate.core.lifecycle.HistogramValue;
 
 import java.util.Map;
@@ -50,6 +51,13 @@ interface DeliveryGauge {
     void reached(Map<String, Long> newestEventTimeByTable);
 
     /**
+     * For each source binding, the newest settled incremental event time (epoch milliseconds).
+     * Bindings with no settled incremental event are absent.
+     */
+    default void incrementalReached(Map<String, Long> lastIncrementalEventBySource) {
+    }
+
+    /**
      * Takes the reading of how long settled rows took, per table: from the moment the source stamped a
      * row to the moment its write was confirmed, bucketed over the registered bounds, accumulated since
      * the run began. Taken at the same moment as the counts and off the same rows, so a row is in this
@@ -64,6 +72,10 @@ interface DeliveryGauge {
      * correctly through a lull in which nothing settles at all.
      */
     void took(Map<String, HistogramValue> durationByTable);
+
+    /** Cumulative CDC-only durations, reported with confirmed writes. */
+    default void cdcDelivered(CdcDeliveryTotals totals) {
+    }
 
     /**
      * Takes the reading the two above are only readable against: the moment this sink began counting, as
@@ -96,6 +108,10 @@ interface DeliveryGauge {
      * has fallen behind is behind on.
      */
     default void waiting(Map<String, Long> queuedByStream, Map<String, Long> inFlightByTable) {
+    }
+
+    /** The oldest timestamp of a CDC row observed waiting at this sink, or zero if none was observed. */
+    default void oldestPendingCdc(long eventMillis) {
     }
 
     /**

@@ -64,7 +64,7 @@ class NestTrackingRefusesASourceWithoutBeforeImagesIT {
     private static final String PIPELINE_ID = "blind_tracking";
 
     /** The connector's own diagnosis, which is the part worth carrying all the way to the read faces. */
-    private static final String EXPECTED_CODE = "connector.capture-failed";
+    private static final String EXPECTED_CODE = "TS0060024";
 
     /**
      * This invocation's pipeline id, which carries the tier so the two tiers do not share a nest's state,
@@ -128,13 +128,12 @@ class NestTrackingRefusesASourceWithoutBeforeImagesIT {
                         .as("the failure is counted, not only entered")
                         .contains(1L);
 
-                await(() -> control.failureCode(pipelineId).isPresent());
-                assertThat(control.failureCode(pipelineId))
-                        .as("the diagnosis, read from the status face. The connector names the exact server "
-                                + "setting to change; a run reporting the generic engine failure has "
-                                + "dropped that on the way and leaves the operator with logs to read.%n"
-                                + "  logs: %s", control.logs(pipelineId))
-                        .contains(EXPECTED_CODE);
+                await(() -> control.failure(pipelineId).isPresent());
+                var failure = control.failure(pipelineId).orElseThrow();
+                assertThat(failure.code()).isEqualTo(EXPECTED_CODE);
+                assertThat(failure.params().get("detail"))
+                        .asString()
+                        .contains("FULL binlog_row_image");
             }
         }
     }

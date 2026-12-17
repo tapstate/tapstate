@@ -43,6 +43,7 @@ import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
@@ -266,10 +267,70 @@ class ConnectorApiTest {
 
     @Test
     void anonymousImageRouteDoesNotExposeAnUnregisteredIcon() {
-        HttpStatusCode status = client().get().uri("/connector-icons/mysql")
-                .exchange((request, response) -> response.getStatusCode());
+        String cacheControl = client().get().uri("/connector-icons/mysql")
+                .exchange((request, response) -> {
+                    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+                    return response.getHeaders().getCacheControl();
+                });
 
-        assertThat(status).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(cacheControlDirectives(cacheControl)).contains("no-store");
+    }
+
+    @Test
+    void anonymousImageRouteCachesRegisteredIconWithContentEtagAndRevalidatesTo304() {
+        context.getBean(SeedableConnectorCatalogStore.class).upsert(CatalogEntryReader.read(ORDERS_ROW));
+        SeedableConnectorRegistry registry = context.getBean(SeedableConnectorRegistry.class);
+        registry.register("orders", "artifact-icon-cached-v1");
+        registry.withArtifact("artifact-icon-cached-v1", jarWith("icons/orders.png", new byte[] {7, 8, 9}));
+
+        ResponseEntity<byte[]> first = client().get().uri("/connector-icons/orders")
+                .retrieve().toEntity(byte[].class);
+        assertThat(first.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertPublicImageCacheHeaders(first.getHeaders());
+        String etag = first.getHeaders().getETag();
+        assertThat(etag).isNotBlank().startsWith("\"").endsWith("\"");
+
+        HttpHeaders revalidated = client().get().uri("/connector-icons/orders")
+                .header(HttpHeaders.IF_NONE_MATCH, etag)
+                .exchange((request, response) -> {
+                    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+                    return HttpHeaders.copyOf(response.getHeaders());
+                });
+        assertPublicImageCacheHeaders(revalidated);
+        assertThat(revalidated.get(HttpHeaders.ETAG)).containsExactly(etag);
+
+        HttpHeaders head = client().head().uri("/connector-icons/orders")
+                .exchange((request, response) -> {
+                    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+                    return HttpHeaders.copyOf(response.getHeaders());
+                });
+        assertPublicImageCacheHeaders(head);
+        assertThat(head.getETag()).isEqualTo(etag);
+
+        registry.clear();
+        registry.register("orders", "artifact-icon-cached-v2");
+        registry.withArtifact("artifact-icon-cached-v2", jarWith("icons/orders.png", new byte[] {1, 2, 3, 4}));
+
+        ResponseEntity<byte[]> updated = client().get().uri("/connector-icons/orders")
+                .header(HttpHeaders.IF_NONE_MATCH, etag)
+                .retrieve().toEntity(byte[].class);
+        assertThat(updated.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(updated.getBody()).containsExactly(1, 2, 3, 4);
+        assertThat(updated.getHeaders().getETag()).isNotBlank().isNotEqualTo(etag);
+    }
+
+    private static void assertPublicImageCacheHeaders(HttpHeaders headers) {
+        assertThat(cacheControlDirectives(headers.getCacheControl()))
+                .containsExactlyInAnyOrder("public", "max-age=3600", "stale-while-revalidate=86400");
+        assertThat(headers.getPragma()).isNull();
+        assertThat(headers.getFirst(HttpHeaders.EXPIRES)).isNull();
+    }
+
+    private static List<String> cacheControlDirectives(String header) {
+        assertThat(header).isNotBlank();
+        return java.util.Arrays.stream(header.split(","))
+                .map(String::trim)
+                .toList();
     }
 
     @Test
@@ -461,15 +522,17 @@ class ConnectorApiTest {
 
     @Test
     void gettingAnUnknownConnectorReturnsACodedNotFound() {
-        ApiError body = client().get().uri("/api/connectors/missing")
+        ApiError body = client().get().uri("/api/connectors/example-missing-connector")
                 .header("Authorization", "Bearer " + token(Scope.READ))
+                .header("Accept-Language", "en")
                 .exchange((request, response) -> {
                     assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
                     return response.bodyTo(ApiError.class);
                 });
 
-        assertThat(body.code()).isEqualTo("connector.not-found");
-        assertThat(body.params()).containsEntry("connector", "missing");
+        assertThat(body.code()).isEqualTo("TS0380001");
+        assertThat(body.params()).containsEntry("connector", "example-missing-connector");
+        assertThat(body.solution()).contains("`tapstate connectors`");
     }
 
     // ---- the verb is a write, guarded like every other ----
@@ -485,7 +548,7 @@ class ConnectorApiTest {
                     return response.bodyTo(ApiError.class);
                 });
 
-        assertThat(body.code()).isEqualTo("control.forbidden");
+        assertThat(body.code()).isEqualTo("TS0210004");
         assertThat(body.params()).containsEntry("op", "connector.register").containsEntry("required", "write");
         // A refused write must not reach the registrar at all.
         assertThat(context.getBean(FakeConnectorRegistrar.class).received()).isNull();
@@ -514,7 +577,7 @@ class ConnectorApiTest {
                     return response.bodyTo(ApiError.class);
                 });
 
-        assertThat(body.code()).isEqualTo("control.malformed-request");
+        assertThat(body.code()).isEqualTo("TS0210001");
         assertThat(body.params()).containsKey("reason");
         assertThat(context.getBean(FakeConnectorRegistrar.class).received()).isNull();
     }
@@ -530,7 +593,7 @@ class ConnectorApiTest {
                     return response.bodyTo(ApiError.class);
                 });
 
-        assertThat(body.code()).isEqualTo("control.malformed-request");
+        assertThat(body.code()).isEqualTo("TS0210001");
         assertThat(body.params()).containsKey("reason");
         assertThat(context.getBean(FakeConnectorRegistrar.class).received()).isNull();
     }
@@ -540,7 +603,7 @@ class ConnectorApiTest {
     @Test
     void aCodedConnectorFailureFromRegisterIsABadRequestCarryingTheConnectorCode() {
         context.getBean(FakeConnectorRegistrar.class).fails(new TapstateException(
-                new ConnectorCode("connector.spec-invalid", Set.of("artifact", "spec", "detail")),
+                new ConnectorCode("TS0060017", Set.of("artifact", "spec", "detail")),
                 Map.of("artifact", "bad.jar", "spec", "spec.json", "detail", "the spec is not valid JSON"),
                 null));
 
@@ -553,7 +616,7 @@ class ConnectorApiTest {
                     return response.bodyTo(ApiError.class);
                 });
 
-        assertThat(body.code()).isEqualTo("connector.spec-invalid");
+        assertThat(body.code()).isEqualTo("TS0060017");
         assertThat(body.params()).containsEntry("artifact", "bad.jar");
     }
 

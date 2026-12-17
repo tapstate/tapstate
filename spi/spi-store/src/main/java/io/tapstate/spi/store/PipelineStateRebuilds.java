@@ -25,6 +25,11 @@ public interface PipelineStateRebuilds {
     /** Verify the exact existing pending operation and original current definitions; never creates facts. */
     void requirePending(PipelineRebuildPreparation original);
 
+    /** Identifies the still-current Start emitted by a completed clearing operation, for diagnostics only. */
+    default boolean isUnstartedClearSuccessor(PipelineIntentSnapshot start) {
+        return false;
+    }
+
     /** Reads only an existing completed full and its current exact authoring closure. */
     default java.util.Optional<CompletedPipelineFull> completedFull(PipelineIntentScope target,
             PipelinePreparationInputs inputs, java.util.Map<String,String> dependencies) {

@@ -7,6 +7,7 @@ import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CachePreparation;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.StorageBinding;
+import io.tapstate.spi.store.StorageRecoveryCommands;
 import org.bson.Document;
 
 import java.util.Map;
@@ -49,6 +50,7 @@ final class MongoStorageRecoveryStore {
     static Authentication reserve(ClientSession session, MongoDatabase database, StorageBinding binding, CachePreparation expected,
             String operation, String incarnation) {
         var current = read(session, database, binding);
+        MongoClusterHistoryResetControl.requireOrdinaryMutation(current.row());
         var held = current.preparation(); var scope = held.authScope();
         if (!scope.clusterId().equals(expected.authScope().clusterId()) || scope.bindingVersion() != expected.authScope().bindingVersion()
                 || scope.mode() != expected.authScope().mode()) throw fenced();
@@ -61,11 +63,16 @@ final class MongoStorageRecoveryStore {
         var values = new Document("recoveryId", operation).append(PHASE, AUTH_PREPARING)
                 .append("revision", current.row().getLong("revision") + 1).append("authGeneration", next.authScope().authGeneration())
                 .append("cacheIncarnation", incarnation);
-        if (SystemCollections.STORAGE_RECOVERY.on(database).updateOne(session, filter(current.row()), new Document("$set", values)).getMatchedCount() != 1) throw fenced();
+        var update = new Document("$set", values);
+        if (MongoClusterHistoryResetControl.read(current.row())
+                .filter(state -> state.step() == MongoClusterHistoryResetControl.Step.PLANNED).isPresent())
+            update.append("$unset", new Document(MongoClusterHistoryResetControl.FIELD, ""));
+        if (SystemCollections.STORAGE_RECOVERY.on(database).updateOne(session, filter(current.row()), update).getMatchedCount() != 1) throw fenced();
         return new Authentication(next, true);
     }
     static CachePreparation publish(ClientSession session, MongoDatabase database, StorageBinding binding, CachePreparation expected) {
         var current = read(session, database, binding);
+        MongoClusterHistoryResetControl.requireOrdinaryMutation(current.row());
         if (!current.preparation().equals(expected)) throw fenced();
         if (AUTH_READY.equals(current.row().get(PHASE))) return expected;
         if (!AUTH_PREPARING.equals(current.row().get(PHASE)) || current.row().getLong("revision") >= Long.MAX_VALUE - 1) throw fenced();
@@ -106,9 +113,33 @@ final class MongoStorageRecoveryStore {
 
     static Stored read(Document row, io.tapstate.spi.store.StorageSetupScope owner, StorageBinding.Mode mode,
             long bindingVersion, java.util.function.Supplier<Document> setup) {
+        var preparation = readRecord(row, owner.clusterId(), owner.operationId(), mode, bindingVersion,
+                () -> requireRecoverySetup(setup.get(), mode));
+        return new Stored(row, preparation);
+    }
+
+    /** Recognizes a no-work record without granting authority to act on the plan. */
+    static boolean idleCompletionRecord(Document row, CachePreparation expected) {
+        if (AUTH_PREPARING.equals(row.get(PHASE))) return false;
+        if (row.containsKey("pendingRecovery")
+                && (!(row.get("pendingRecovery") instanceof Document plan)
+                        || !StorageRecoveryCommands.Phase.COMPLETE.name().equals(plan.get("phase")))) return false;
+        var scope = expected.authScope();
+        try {
+            // The installation is already admitted. A work-bearing result repeats the full setup and binding audit.
+            return MongoClusterHistoryResetControl.read(row).filter(state -> state.step() != MongoClusterHistoryResetControl.Step.COMPLETE).isEmpty()
+                    && expected.equals(readRecord(row, scope.clusterId(), expected.operationId(), scope.mode(),
+                            scope.bindingVersion(), () -> {}));
+        } catch (TapstateException invalid) {
+            return false;
+        }
+    }
+
+    private static CachePreparation readRecord(Document row, String clusterId, String initialOperation,
+            StorageBinding.Mode mode, long bindingVersion, Runnable requireSetup) {
         if (!SINGLETON_ID.equals(row.get("_id")) || !Integer.valueOf(1).equals(row.get("formatVersion"))
                 || !MongoConfigurationDomain.LAYOUT.equals(row.get("layoutId"))
-                || !owner.clusterId().equals(row.get("clusterId"))
+                || !clusterId.equals(row.get("clusterId"))
                 || !Long.valueOf(bindingVersion).equals(row.get("bindingVersion"))
                 || !(row.get("revision") instanceof Long revision) || revision < 0 || revision == Long.MAX_VALUE
                 || !(row.get("authGeneration") instanceof Long generation) || generation < 1 || generation == Long.MAX_VALUE
@@ -116,33 +147,42 @@ final class MongoStorageRecoveryStore {
                 || !(row.get("cacheIncarnation") instanceof String incarnation)) throw unreadable();
         try {
             if (!UUID.fromString(incarnation).toString().equals(incarnation)) throw unreadable();
-            requireRecoveryPhase(row, owner, mode, setup, operation, revision, generation);
-            var scope = new CacheAuthScope(owner.clusterId(), bindingVersion, mode, incarnation, generation);
-            requirePendingScope(row, scope);
-            return new Stored(row, new CachePreparation(operation, scope));
+            var history = MongoClusterHistoryResetControl.read(row);
+            requireRecoveryPhase(row, initialOperation, operation, revision, generation, requireSetup, history.isPresent());
+            var scope = new CacheAuthScope(clusterId, bindingVersion, mode, incarnation, generation);
+            requirePendingScope(row, scope, history.filter(state -> state.step().confirmed()).isPresent());
+            var current = new CachePreparation(operation, scope);
+            if (history.isPresent()) MongoClusterHistoryResetControl.requireScope(row, history.orElseThrow(), current);
+            return current;
         } catch (IllegalArgumentException | NullPointerException | ClassCastException invalid) {
             throw unreadable();
         }
     }
 
-    private static void requireRecoveryPhase(Document row, io.tapstate.spi.store.StorageSetupScope owner, StorageBinding.Mode mode,
-            java.util.function.Supplier<Document> setup, String operation, long revision, long generation) {
+    private static void requireRecoveryPhase(Document row, String initialOperation, String operation,
+            long revision, long generation, Runnable requireSetup, boolean hasHistoryReset) {
         if (INITIAL.equals(row.get(PHASE))) {
-            if (!owner.operationId().equals(operation) || revision != 0 || generation != 1) throw unreadable();
+            if (!initialOperation.equals(operation) || generation != 1 || (hasHistoryReset ? revision == 0 : revision != 0))
+                throw unreadable();
+            if (hasHistoryReset) requireSetup.run();
         } else {
             if (!java.util.Set.of(AUTH_PREPARING, AUTH_READY).contains(row.get(PHASE)) || generation < 2 || revision < 1
                     || !UUID.fromString(operation).toString().equals(operation)) throw unreadable();
-            Document stage = setup.get();
-            if (stage == null || !("COMPLETE".equals(stage.get(PHASE))
-                    || mode == StorageBinding.Mode.CLOUD && "STORAGE_BOUND".equals(stage.get(PHASE)))) throw unreadable();
+            requireSetup.run();
         }
     }
 
-    private static void requirePendingScope(Document row, CacheAuthScope scope) {
+    private static void requireRecoverySetup(Document stage, StorageBinding.Mode mode) {
+        if (stage == null || !("COMPLETE".equals(stage.get(PHASE))
+                || mode == StorageBinding.Mode.CLOUD && "STORAGE_BOUND".equals(stage.get(PHASE)))) throw unreadable();
+    }
+
+    private static void requirePendingScope(Document row, CacheAuthScope scope, boolean confirmedHistoryReset) {
         var pending = MongoStorageRecoveryCommands.pending(row);
         if (pending.isPresent()) {
             var original = pending.orElseThrow().originalScope();
-            if (original.mode() != scope.mode() || original.authGeneration() > scope.authGeneration()
+            if (confirmedHistoryReset && pending.orElseThrow().phase() != StorageRecoveryCommands.Phase.COMPLETE
+                    || original.mode() != scope.mode() || original.authGeneration() > scope.authGeneration()
                     || original.authGeneration() == scope.authGeneration() && !original.equals(scope)
                     || original.authGeneration() < scope.authGeneration()
                         && original.cacheIncarnation().equals(scope.cacheIncarnation())) throw unreadable();

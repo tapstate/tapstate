@@ -4,6 +4,7 @@
 import json
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import tempfile
 import unittest
@@ -18,6 +19,32 @@ EXTERNAL_ATLAS = {
 
 
 class ConnectorWitnessCoverageTest(unittest.TestCase):
+    def test_selected_dummy_witness_receives_the_published_jar(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan_path = Path(directory) / 'plan.json'
+            subprocess.run(
+                [str(ROOT / '.github/scripts/connector-witnesses.sh'), 'plan',
+                 '--root', str(ROOT), '--input-mode', 'upstream', '--output', str(plan_path)],
+                check=True, capture_output=True, text=True,
+            )
+            plan = json.loads(plan_path.read_text())
+        self.assertIn('io.tapstate.e2e.RealDummyPipelineIT',
+                      {test['class'] for test in plan['expected']})
+
+        workflow = (ROOT / '.github/workflows/real-connectors.yml').read_text()
+        job = re.search(r'^  connector-witnesses:\n(.*?)(?=^  [\w-]+:|\Z)',
+                        workflow, re.M | re.S).group(1)
+        steps = re.split(r'^      - ', job, flags=re.M)[1:]
+        execution = next(step for step in steps
+                         if re.search(r'^        id: selected-tests$', step, re.M))
+        self.assertRegex(execution, r'connector-witnesses\.sh run\b')
+        arguments = re.search(r'^          MAVEN_ARGS: (.+)$', execution, re.M).group(1)
+        self.assertRegex(
+            arguments, r'(?:^|\s)-Dtapstate\.dummy\.jar=\S+',
+            'RealDummyPipelineIT is selected, but no -Dtapstate.dummy.jar: '
+            'the published Dummy bytes were not supplied; all seven invocations will skip',
+        )
+
     def assert_coverage(self, gated, planned, deferred):
         self.assertLessEqual(deferred, EXTERNAL_ATLAS, 'Only the four external Atlas witnesses may be deferred')
         self.assertLessEqual(deferred, gated, 'Deferred witnesses must still exist in the source inventory')
@@ -43,6 +70,35 @@ class ConnectorWitnessCoverageTest(unittest.TestCase):
                  if GATE_CALL.search(source.read_text())}
         self.assertTrue(gated, 'No real-connector witnesses were discovered')
         self.assert_coverage(gated, planned, deferred)
+
+    def test_feature_plan_requires_review_of_the_entire_current_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(
+                [str(ROOT / '.github/scripts/connector-witnesses.sh'), 'plan', '--nightly', 'feature',
+                 '--root', str(ROOT), '--output', str(Path(directory) / 'plan.json')],
+                check=True, capture_output=True, text=True,
+            )
+
+    def test_unregistered_feature_witness_is_rejected_and_explicit_provisional_one_is_budgeted(self):
+        feature_balance = runpy.run_path(str(ROOT / '.github/scripts/_connector-witnesses.py'))['feature_balance']
+        example = dict(module='e2e', kind='it', **{'class': 'example.PublishedExamplesIT'},
+                       example='examples/fixture/case.e2e.yml')
+        new_test = dict(module='e2e', kind='it', **{'class': 'example.NewFixtureIT'})
+        plan = dict(expected=[example, new_test], shards=[{'id': 'shard-1'}])
+        config = dict(default_fork_classes=[], durations_seconds={
+            'example.PublishedExamplesIT#examples/fixture/case.e2e.yml': 20})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_path = root / '.github/connector-feature-test-durations.json'
+            config_path.parent.mkdir()
+            config_path.write_text(json.dumps(config))
+            with self.assertRaisesRegex(ValueError, 'must be reviewed: example.NewFixtureIT'):
+                feature_balance(root, plan)
+            config['durations_seconds']['example.NewFixtureIT'] = None
+            config_path.write_text(json.dumps(config))
+            feature_balance(root, plan)
+        self.assertEqual(plan['shards'][0]['estimated_seconds'], 200)
+        self.assertCountEqual(plan['shards'][0]['tests'], [example, new_test])
 
     def test_a_new_gated_witness_cannot_disappear_or_claim_the_atlas_exception(self):
         gated = EXTERNAL_ATLAS | {'NewRecoveryIT'}

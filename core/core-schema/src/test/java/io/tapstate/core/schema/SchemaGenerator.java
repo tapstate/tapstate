@@ -2,7 +2,11 @@ package io.tapstate.core.schema;
 
 import io.tapstate.core.model.Doc;
 import io.tapstate.core.model.Embed;
+import io.tapstate.core.model.FromClause;
 import io.tapstate.core.model.Resource;
+import io.tapstate.core.model.ServeBlock;
+import io.tapstate.core.model.SyncElement;
+import io.tapstate.core.model.TransformBody;
 import io.tapstate.core.model.YamlFlatten;
 import io.tapstate.core.model.YamlForm;
 import io.tapstate.core.model.YamlScalarOrList;
@@ -175,7 +179,14 @@ final class SchemaGenerator {
             if (component.isAnnotationPresent(YamlFlatten.class)) {
                 continue; // merged in via allOf below, not a nested property
             }
-            props.add(new Json.Entry(yamlKey(component), propertySchema(component)));
+            String key = yamlKey(component);
+            Json property = propertySchema(component);
+            if (record == SyncElement.class && key.equals("match_fields")) {
+                property = syncMatchFieldsSchema(false, component.getAnnotation(Doc.class));
+            } else if (record == SyncElement.class && key.equals("match_fields_by_table")) {
+                property = syncMatchFieldsSchema(true, component.getAnnotation(Doc.class));
+            }
+            props.add(new Json.Entry(key, property));
             Doc doc = component.getAnnotation(Doc.class);
             if (doc != null && doc.required()) {
                 required.add(new Json.Str(yamlKey(component)));
@@ -194,6 +205,12 @@ final class SchemaGenerator {
         if (record == Embed.class) {
             entries.add(new Json.Entry("allOf", new Json.Arr(List.of(flatEmbedShape()))));
         }
+        if (record == TransformBody.MapProjection.class) {
+            entries.add(new Json.Entry("anyOf", mapPayloadShape()));
+        }
+        if (record == SyncElement.class) {
+            entries.add(new Json.Entry("allOf", new Json.Arr(List.of(matchFieldsRequireUpsert()))));
+        }
         if (flattened != null) {
             // The discriminated union's variant fields merge into this object: allOf brings them
             // in, and unevaluatedProperties (not additionalProperties) closes the merged whole —
@@ -210,28 +227,99 @@ final class SchemaGenerator {
         return new Json.Obj(entries);
     }
 
+    private static Json.Obj syncMatchFieldsSchema(boolean byTable, Doc doc) {
+        List<Json.Entry> entries = new ArrayList<>();
+        entries.add(new Json.Entry("description", new Json.Str(docValue(doc))));
+        if (byTable) {
+            entries.add(new Json.Entry("type", new Json.Str("object")));
+            entries.add(new Json.Entry("minProperties", new Json.Num("1")));
+            entries.add(new Json.Entry("propertyNames", nonblankStringSchema()));
+            entries.add(new Json.Entry("additionalProperties", nonblankStringListSchema()));
+        } else {
+            entries.addAll(nonblankStringListSchema().entries());
+        }
+        return new Json.Obj(entries);
+    }
+
+    private static Json.Obj nonblankStringListSchema() {
+        return new Json.Obj(List.of(
+                new Json.Entry("type", new Json.Str("array")),
+                new Json.Entry("minItems", new Json.Num("1")),
+                new Json.Entry("uniqueItems", new Json.Bool(true)),
+                new Json.Entry("items", nonblankStringSchema())));
+    }
+
+    private static Json.Obj nonblankStringSchema() {
+        return new Json.Obj(List.of(
+                new Json.Entry("type", new Json.Str("string")),
+                new Json.Entry("minLength", new Json.Num("1")),
+                new Json.Entry("pattern", new Json.Str("\\S"))));
+    }
+
+    private static Json.Obj matchFieldsRequireUpsert() {
+        Json.Obj properties = new Json.Obj(List.of(
+                new Json.Entry("write_mode", new Json.Obj(List.of(
+                        new Json.Entry("const", new Json.Str("upsert")))))));
+        Json.Obj createsIndex = new Json.Obj(List.of(
+                new Json.Entry("properties", new Json.Obj(List.of(
+                        new Json.Entry("create_match_index", new Json.Obj(List.of(
+                                new Json.Entry("const", new Json.Bool(true)))))))),
+                new Json.Entry("required", new Json.Arr(List.of(new Json.Str("create_match_index"))))));
+        Json.Obj hasExplicitFields = new Json.Obj(List.of(new Json.Entry("anyOf", new Json.Arr(List.of(
+                required("match_fields"), required("match_fields_by_table"), createsIndex)))));
+        Json.Obj then = new Json.Obj(List.of(new Json.Entry("properties", properties)));
+        return new Json.Obj(List.of(
+                new Json.Entry("if", hasExplicitFields),
+                new Json.Entry("then", then)));
+    }
+
     /**
-     * A flat embed merges into its parent and therefore has no target path or array identity. The other
-     * two shapes still require a path. This conditional belongs beside the generated record rather than
+     * A flat embed merges into its parent and therefore has no target path or array identity. A rollup embed
+     * renders no array, so it has no path either, and exists only for the rollup fields it must declare. The
+     * other two shapes still require a path. This conditional belongs beside the generated record rather than
      * in the checked-in artifact, so the schema remains reproducible from the model contract.
      */
     private static Json flatEmbedShape() {
-        Json flat = new Json.Obj(List.of(
+        Json noPath = not(required("path"));
+        Json noArrayKey = not(required("arrayKey"));
+        Json noRollup = not(required("rollup"));
+        Json rollupShape = new Json.Obj(List.of(
+                new Json.Entry("if", shapeIs("rollup")),
+                new Json.Entry("then", new Json.Obj(List.of(new Json.Entry("allOf",
+                        new Json.Arr(List.of(noPath, required("rollup"))))))),
+                new Json.Entry("else", required("path"))));
+        return new Json.Obj(List.of(
+                new Json.Entry("if", shapeIs("flat")),
+                new Json.Entry("then", new Json.Obj(List.of(new Json.Entry("allOf",
+                        new Json.Arr(List.of(noPath, noArrayKey, noRollup)))))),
+                new Json.Entry("else", rollupShape)));
+    }
+
+    private static Json shapeIs(String as) {
+        return new Json.Obj(List.of(
                 new Json.Entry("properties", new Json.Obj(List.of(
                         new Json.Entry("as", new Json.Obj(List.of(
-                                new Json.Entry("const", new Json.Str("flat")))))))),
+                                new Json.Entry("const", new Json.Str(as)))))))),
                 new Json.Entry("required", new Json.Arr(List.of(new Json.Str("as"))))));
-        Json noPath = new Json.Obj(List.of(new Json.Entry("not", new Json.Obj(List.of(
-                new Json.Entry("required", new Json.Arr(List.of(new Json.Str("path")))))))));
-        Json noArrayKey = new Json.Obj(List.of(new Json.Entry("not", new Json.Obj(List.of(
-                new Json.Entry("required", new Json.Arr(List.of(new Json.Str("arrayKey")))))))));
-        Json thenShape = new Json.Obj(List.of(new Json.Entry("allOf", new Json.Arr(List.of(noPath, noArrayKey)))));
-        Json elseShape = new Json.Obj(List.of(new Json.Entry("required",
-                new Json.Arr(List.of(new Json.Str("path"))))));
-        return new Json.Obj(List.of(
-                new Json.Entry("if", flat),
-                new Json.Entry("then", thenShape),
-                new Json.Entry("else", elseShape)));
+    }
+
+    private static Json required(String field) {
+        return new Json.Obj(List.of(new Json.Entry("required", new Json.Arr(List.of(new Json.Str(field))))));
+    }
+
+    private static Json not(Json schema) {
+        return new Json.Obj(List.of(new Json.Entry("not", schema)));
+    }
+
+    /**
+     * A map needs something to do: its fields, its soft-delete column, or both. Neither is required on
+     * its own, so the record carries no required payload key and the either-or is stated here.
+     */
+    private static Json mapPayloadShape() {
+        return new Json.Arr(List.of(
+                new Json.Obj(List.of(new Json.Entry("required", new Json.Arr(List.of(new Json.Str("fields")))))),
+                new Json.Obj(List.of(new Json.Entry("required",
+                        new Json.Arr(List.of(new Json.Str("soft_delete"))))))));
     }
 
     private static RecordComponent flattenedComponent(Class<?> record) {
@@ -326,6 +414,12 @@ final class SchemaGenerator {
 
     /** A list component whose single-element YAML form is a bare scalar renders as a oneOf. */
     private Json.Obj componentTypeSchema(RecordComponent component) {
+        // A serve block uses flow wiring. CanonicalWriter emits one reference as a
+        // scalar and several as a list. Alias maps belong to Nest and Join steps.
+        if (ServeBlock.class.isAssignableFrom(component.getDeclaringRecord())
+                && component.getType() == FromClause.class) {
+            return valueSchemaFor(FromClause.Flow.class);
+        }
         if (component.isAnnotationPresent(YamlScalarOrList.class)) {
             Type itemType = ((ParameterizedType) component.getGenericType()).getActualTypeArguments()[0];
             Json.Obj item = typeSchema(itemType);
@@ -402,7 +496,7 @@ final class SchemaGenerator {
     private Json.Obj formSchema(Class<?> type, YamlForm.Form form) {
         return switch (form) {
             // The record wraps a single value; the YAML form is that value's own schema.
-            case UNWRAP -> typeSchema(type.getRecordComponents()[0].getGenericType());
+            case UNWRAP -> componentTypeSchema(type.getRecordComponents()[0]);
             case FALSE -> new Json.Obj(List.of(new Json.Entry("const", new Json.Bool(false))));
         };
     }

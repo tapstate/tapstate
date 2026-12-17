@@ -10,6 +10,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.CasOutcome;
 import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.EpochCas;
+import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
@@ -20,7 +21,9 @@ import org.testcontainers.utility.DockerImageName;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -82,6 +85,33 @@ class MongoConnectionReplicaSetIT {
             }
             assertThat(rows.find().first().getInteger("value")).isEqualTo(2);
             connection.database().drop();
+        }
+    }
+
+    @Test
+    void profilesAnEmptyCacheAndAbortsThePermissionTransaction() {
+        String database = "profile_" + UUID.randomUUID().toString().replace("-", "");
+        String uri = REPLICA_SET.getReplicaSetUrl(database);
+        var binding = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, uri, database, null);
+        var probe = new MongoStorageConnectionProbe(Duration.ofSeconds(5));
+        var commands = new ArrayList<String>();
+        try (var observer = MongoClients.create(uri)) {
+            MongoCommandObservation.CURRENT.set(commands::add);
+            try {
+                var result = probe.profileCache(binding);
+                assertThat(result.empty()).isTrue();
+                var profile = result.profile();
+                assertThat(profile.rollback()).isNull();
+                assertThat(profile.ping().samples()).isEqualTo(5);
+                assertThat(profile.ping().medianNanos()).isPositive();
+                assertThat(profile.write().bsonBytes()).isEqualTo(1024);
+                assertThat(profile.write().elapsedNanos()).isPositive();
+            } finally {
+                MongoCommandObservation.CURRENT.remove();
+            }
+            assertThat(commands).containsSubsequence("createIndexes", "insert", "find", "update", "delete", "abortTransaction")
+                    .doesNotContain("commitTransaction", "drop", "dropDatabase");
+            assertThat(observer.getDatabase(database).listCollectionNames()).isEmpty();
         }
     }
 

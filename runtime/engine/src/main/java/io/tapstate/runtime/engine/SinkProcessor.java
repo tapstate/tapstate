@@ -2,15 +2,23 @@ package io.tapstate.runtime.engine;
 
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.function.SupplierEx;
+import com.hazelcast.internal.metrics.DynamicMetricsProvider;
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
 import com.hazelcast.jet.core.AbstractProcessor;
 import com.hazelcast.jet.core.Inbox;
 import com.hazelcast.jet.core.Processor;
 import com.hazelcast.jet.core.ProcessorMetaSupplier;
 import com.hazelcast.jet.core.ProcessorSupplier;
 import com.hazelcast.jet.core.Watermark;
+import io.tapstate.core.common.FailureFact;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
 import io.tapstate.core.event.PayloadBytes;
+import io.tapstate.core.event.SourceOrder;
+import io.tapstate.core.lifecycle.CdcDeliveryTotals;
 import io.tapstate.core.lifecycle.HistogramBounds;
 import io.tapstate.core.lifecycle.HistogramValue;
 import io.tapstate.core.lifecycle.Stage;
@@ -27,8 +35,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Drives a {@link SinkWriter} from a Jet vertex: it batches inbound events, keeps a bounded number of
@@ -70,7 +81,16 @@ import java.util.concurrent.CompletionException;
  * durable offset is the source's, not Jet's, so a restart replays from the source rather than
  * resuming a sink snapshot.
  */
-public final class SinkProcessor extends AbstractProcessor implements Staged {
+public final class SinkProcessor extends AbstractProcessor implements Staged, DynamicMetricsProvider {
+
+    @Override
+    public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
+        if (supplied instanceof JetDeliveryGauge jobGauge) {
+            jobGauge.collectCdcDelivery(descriptor, context);
+        }
+        NodeMinuteTimer measured = acknowledgementTiming.get();
+        if (measured != null) measured.collect(writerOf, descriptor, context, nodeObservedWrites.get() == 0);
+    }
 
     @Override
     public Stage stage() {
@@ -78,18 +98,16 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
     }
 
     /**
-     * Not cooperative where there is an ack to report to. A write that settles hands the positions it earned
-     * to the ack there and then, and the ack a pipeline is built with writes them to the durable store and
-     * waits for the store to answer - for as long as the store takes, which is as long as it goes on holding
-     * a document for a writer that stopped halfway through writing it. A cooperative processor shares its
-     * thread with every other cooperative vertex on the member, of every run, so a report waiting there stops
-     * all of them with it, and nothing fails or says why. A sink with no ack only hands rows to its writer,
-     * which writes them off this thread, so it keeps its place in the cooperative pool.
+     * A sink with an ack may wait for its checkpoint at load and job completion. Those waits need their
+     * own thread. A sink with no ack only hands rows to its writer, which writes them off this thread.
      */
     @Override
     public boolean isCooperative() {
         return sinkAck == null;
     }
+
+    private final AtomicReference<NodeMinuteTimer> acknowledgementTiming = new AtomicReference<>();
+    private final AtomicInteger nodeObservedWrites = new AtomicInteger();
 
     // One write in flight by default: a batch is applied to completion before the next is issued, so a
     // key's events can never be applied out of their arrival order. Raising this pipelines writes and
@@ -107,6 +125,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
     // The ack this processor reports through: the one supplied, bound to this processor as a writer once
     // init knows its index. See init.
     private SinkAck ack;
+    // Frontiers only advance positions. Bounds, flushes and writer registration still use the bound ack directly.
+    private final SinkAck frontierAck = this::advanceAfterSnapshot;
     private final SinkFrontier frontier;
     private final FrontierGauge suppliedGauge;
     // Which of the two the frontier readings go to, settled at init for the reason the delivery readings'
@@ -123,15 +143,21 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
     // derived from them: a count says how much arrived and this says how current it is, and a table that
     // is being written steadily with hours-old events reads healthy on the first and not on the second.
     private final Map<String, Long> newestSettledEventTime = new LinkedHashMap<>();
+    // Newest target-confirmed incremental event timestamp per SourceRef.binding(), epoch milliseconds.
+    private final Map<String, Long> lastIncrementalBySource = new LinkedHashMap<>();
+    private Map<String, String> sourceByChain = Map.of();
     // Payload bytes settled per table, kept beside the counts for the reason the event times are: how
     // many rows arrived and how much data they were are different questions, and a table whose rows
     // doubled in width answers the first identically.
     private final Map<String, Long> settledBytes = new LinkedHashMap<>();
+    private long settledRowTotal;
+    private long settledByteTotal;
     // How long each settled row took, from the source's stamp to the confirmed write, bucketed per table
     // over the registered bounds and accumulated since this processor started. A distribution and not an
     // average: the slow rows are the ones anybody reading a delivery time came for, and an average is
     // where they disappear.
     private final Map<String, DurationTotals> settledDurations = new LinkedHashMap<>();
+    private CdcDeliveryTotals cdcDelivery = CdcDeliveryTotals.ZERO;
     // The clock a row's delivery is measured against, at the moment its write is confirmed. A seam so a
     // duration can be witnessed at a known instant rather than by waiting for real time to pass.
     private final LongSupplier clock;
@@ -153,6 +179,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
     // first on an axis, each waiting for its own rows only: a newer bound that replaced an older one would
     // make it wait for the newer one's rows too, and on a chain whose rows never stop coming that is for good.
     private final Map<Byte, ArrayDeque<Held<Watermark>>> heldBounds = new LinkedHashMap<>();
+    private final Map<String, List<String>> pendingAssembledSnapshots = new LinkedHashMap<>();
+    private final Map<String, Long> deliveredSnapshots = new LinkedHashMap<>();
     // Words that chains got past positions with nothing to deliver, each waiting, as a bound does, for every
     // row taken in before it to land; the highest position per chain among words waiting for the same rows.
     private final ArrayDeque<Held<Map<String, ChainPosition>>> heldWords = new ArrayDeque<>();
@@ -161,7 +189,17 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
     private final Map<String, ArrayDeque<Queued>> queued = new LinkedHashMap<>();
     // When each queued stream's oldest row was taken in, by the clock the wait is measured against.
     private final Map<String, Long> waitingSince = new LinkedHashMap<>();
+    private final Map<String, Long> oldestQueuedCdcByStream = new LinkedHashMap<>();
     private int queuedRows;
+    private Predicate<Envelope> keyMove = row -> false;
+    private Map<String, SinkTarget> nativeTargets = Map.of();
+    private QueuedMove queuedMove;
+    private boolean laneCoordination;
+    private java.util.function.Consumer<List<SinkLaneAcks.Ticket>> laneAcknowledgments;
+    private Held<List<SinkLaneAcks.Ticket>> queuedFence;
+
+    private record QueuedMove(long order, List<Envelope> rows, List<SinkLaneAcks.Ticket> replies, QueueWait waiting) {}
+
     // The number the next row taken in gets. A word or a bound taken in waits for every row numbered below it.
     private long nextOrder;
     // How long a stream's oldest queued row waits for more before its rows go, and the clock it is measured
@@ -184,6 +222,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
     // with its totals back at zero, and a start that did not move with them would describe a stream that
     // no longer exists.
     private long countingSince;
+    private StopWaitLog.Site closeSite;
 
     /** No sink-ack watermark: the order-independent or append-only path (any in-flight bound is allowed). */
     public SinkProcessor(SinkWriter writer, int maxInFlight, int maxBatchSize) {
@@ -303,11 +342,25 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
      */
     static ProcessorMetaSupplier metaSupplier(String vertexName, SupplierEx<? extends SinkWriter> writerFactory,
             int maxRecords, long maxWaitMillis) {
+        return metaSupplier(vertexName, writerFactory, maxRecords, maxWaitMillis, Map.of());
+    }
+
+    static ProcessorMetaSupplier metaSupplier(String vertexName, SupplierEx<? extends SinkWriter> writerFactory,
+            int maxRecords, long maxWaitMillis, Map<String, SinkTarget> selectedTargets) {
+        return metaSupplier(vertexName, writerFactory, maxRecords, maxWaitMillis, selectedTargets, Map.of());
+    }
+
+    static ProcessorMetaSupplier metaSupplier(String vertexName, SupplierEx<? extends SinkWriter> writerFactory,
+            int maxRecords, long maxWaitMillis, Map<String, SinkTarget> selectedTargets,
+            Map<String, String> sourceByChain) {
         Objects.requireNonNull(vertexName, "vertexName");
         Objects.requireNonNull(writerFactory, "writerFactory");
+        Map<String, String> bindings = sourceByChain == null ? Map.of() : Map.copyOf(sourceByChain);
         SupplierEx<Processor> supplier = () -> new SinkProcessor(openWriter(writerFactory,0,0), null, null,
                 DEFAULT_MAX_IN_FLIGHT, maxRecords, FrontierGauge.none(), new JetDeliveryGauge(),
-                System::currentTimeMillis, null, true, null, maxWaitMillis, System::nanoTime);
+                System::currentTimeMillis, null, true, null, maxWaitMillis, System::nanoTime)
+                .withSerialMatchFields(vertexName, selectedTargets)
+                .withSourceByChain(bindings);
         return ProcessorMetaSupplier.forceTotalParallelismOne(ProcessorSupplier.of(supplier), vertexName);
     }
 
@@ -347,13 +400,39 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
             SupplierEx<? extends SinkWriter> writerFactory,
             SinkAckFactory sinkAckFactory, SupplierEx<SinkFrontier> frontierFactory,
             SupplierEx<LevelBounds> edgesFactory, int maxRecords, long maxWaitMillis) {
+        return metaSupplier(vertexName, writerFactory, sinkAckFactory, frontierFactory, edgesFactory, maxRecords,
+                maxWaitMillis, Map.of());
+    }
+
+    static ProcessorMetaSupplier metaSupplier(String vertexName,
+            SupplierEx<? extends SinkWriter> writerFactory,
+            SinkAckFactory sinkAckFactory, SupplierEx<SinkFrontier> frontierFactory,
+            SupplierEx<LevelBounds> edgesFactory, int maxRecords, long maxWaitMillis,
+            Map<String, List<String>> assembledOutputs) {
+        return metaSupplier(vertexName, writerFactory, sinkAckFactory, frontierFactory, edgesFactory,
+                maxRecords, maxWaitMillis, assembledOutputs, Map.of());
+    }
+
+    static ProcessorMetaSupplier metaSupplier(String vertexName, SupplierEx<? extends SinkWriter> writerFactory,
+            SinkAckFactory sinkAckFactory, SupplierEx<SinkFrontier> frontierFactory,
+            SupplierEx<LevelBounds> edgesFactory, int maxRecords, long maxWaitMillis,
+            Map<String, List<String>> assembledOutputs, Map<String, SinkTarget> selectedTargets) {
+        return metaSupplier(vertexName, writerFactory, sinkAckFactory, frontierFactory, edgesFactory,
+                maxRecords, maxWaitMillis, assembledOutputs, selectedTargets, Map.of());
+    }
+
+    static ProcessorMetaSupplier metaSupplier(String vertexName, SupplierEx<? extends SinkWriter> writerFactory,
+            SinkAckFactory sinkAckFactory, SupplierEx<SinkFrontier> frontierFactory,
+            SupplierEx<LevelBounds> edgesFactory, int maxRecords, long maxWaitMillis,
+            Map<String, List<String>> assembledOutputs, Map<String, SinkTarget> selectedTargets,
+            Map<String, String> sourceByChain) {
         Objects.requireNonNull(vertexName, "vertexName");
         Objects.requireNonNull(writerFactory, "writerFactory");
         Objects.requireNonNull(sinkAckFactory, "sinkAckFactory");
         Objects.requireNonNull(frontierFactory, "frontierFactory");
         return ProcessorMetaSupplier.forceTotalParallelismOne(
                 new AckSinkSupplier(writerFactory, sinkAckFactory, frontierFactory, edgesFactory, vertexName, true,
-                        maxRecords, maxWaitMillis),
+                        maxRecords, maxWaitMillis, assembledOutputs, selectedTargets, false, sourceByChain),
                 vertexName);
     }
 
@@ -372,12 +451,32 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
     static ProcessorMetaSupplier nativeMetaSupplier(String vertexName,
             SupplierEx<? extends SinkWriter> writerFactory, SinkAckFactory sinkAckFactory,
             SupplierEx<SinkFrontier> frontierFactory, SupplierEx<LevelBounds> edgesFactory, int plannedMembers,
-            int maxRecords, long maxWaitMillis) {
+            int maxRecords, long maxWaitMillis, Map<String, List<String>> assembledOutputs,
+            Map<String, SinkTarget> nativeTargets) {
+        return nativeMetaSupplier(vertexName, writerFactory, sinkAckFactory, frontierFactory, edgesFactory,
+                plannedMembers, maxRecords, maxWaitMillis, assembledOutputs, nativeTargets, false);
+    }
+
+    static ProcessorMetaSupplier nativeMetaSupplier(String vertexName,
+            SupplierEx<? extends SinkWriter> writerFactory, SinkAckFactory sinkAckFactory,
+            SupplierEx<SinkFrontier> frontierFactory, SupplierEx<LevelBounds> edgesFactory, int plannedMembers,
+            int maxRecords, long maxWaitMillis, Map<String, List<String>> assembledOutputs,
+            Map<String, SinkTarget> nativeTargets, boolean laneCoordination) {
+        return nativeMetaSupplier(vertexName, writerFactory, sinkAckFactory, frontierFactory, edgesFactory,
+                plannedMembers, maxRecords, maxWaitMillis, assembledOutputs, nativeTargets, laneCoordination, Map.of());
+    }
+
+    static ProcessorMetaSupplier nativeMetaSupplier(String vertexName,
+            SupplierEx<? extends SinkWriter> writerFactory, SinkAckFactory sinkAckFactory,
+            SupplierEx<SinkFrontier> frontierFactory, SupplierEx<LevelBounds> edgesFactory, int plannedMembers,
+            int maxRecords, long maxWaitMillis, Map<String, List<String>> assembledOutputs,
+            Map<String, SinkTarget> nativeTargets, boolean laneCoordination, Map<String, String> sourceByChain) {
         Objects.requireNonNull(vertexName, "vertexName");
         Objects.requireNonNull(writerFactory, "writerFactory");
         ProcessorSupplier supplier = new AckSinkSupplier(writerFactory,sinkAckFactory,
                 sinkAckFactory==null?()->null:Objects.requireNonNull(frontierFactory,"frontierFactory"),
-                edgesFactory,vertexName,false,maxRecords,maxWaitMillis);
+                edgesFactory, vertexName, false, maxRecords, maxWaitMillis, assembledOutputs, nativeTargets,
+                laneCoordination, sourceByChain);
         return PlannedMembersGuard.of(ProcessorMetaSupplier.of(supplier), plannedMembers);
     }
 
@@ -396,19 +495,46 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
             ack = sinkAck.forWriter(writerId(writerOf, totalOne ? 0 : context.globalProcessorIndex()));
         }
         HazelcastInstance instance = context.hazelcastInstance();
-        this.failureRegistry = instance != null ? JobFailureRegistry.of(instance).forJob(context.jobId(), context.jobConfig()) : null;
+        // A hand-driven processor can lack the member or cluster normally supplied by Jet.
+        var memberContext = java.util.Optional.ofNullable(instance);
+        memberContext.ifPresent(member -> {
+            if (writerOf != null) initializeNodeTiming();
+        });
+        memberContext.map(HazelcastInstance::getCluster).ifPresent(cluster -> {
+            String member = cluster.getLocalMember().getUuid().toString();
+            closeSite = new StopWaitLog.Site(pipelineId, context.jobId() + "/" + context.executionId(), member, "SinkProcessor.close");
+        });
+        if (laneCoordination && laneAcknowledgments == null) {
+            laneAcknowledgments = tickets -> SinkLaneAcks.acknowledge(instance, tickets);
+        }
+        this.failureRegistry = JobFailureRegistry.forProcessor(instance, context);
+        configureJobGauges(instance);
+        if (ack != null) ack.started(context.jobId(), context.executionId(), countingSince);
+        notifyReadyAssembledSnapshots();
+    }
+
+    private void configureJobGauges(HazelcastInstance member) {
         // A gauge that writes into a job's statistics can only do so from that job's own threads, and a
         // sink is also driven by hand - which is how its behaviour is pinned at all. Outside a job there
         // is nothing to write into and asking for a handle fails outright, taking the sink down with it,
-        // so the readings go nowhere instead. The same absence already decides the failure registry
-        // above, and for the same reason: neither exists until there is a job to hold it.
-        if (instance == null && supplied.readableOnlyOnAJobThread()) {
+        // so the readings go nowhere instead.
+        if (member != null) {
+            if (delivery instanceof JetDeliveryGauge jobGauge) {
+                jobGauge.countingSince(countingSince);
+            }
+            return;
+        }
+        if (supplied.readableOnlyOnAJobThread()) {
             this.delivery = DeliveryGauge.none();
         }
-        if (instance == null && suppliedGauge.readableOnlyOnAJobThread()) {
+        if (suppliedGauge.readableOnlyOnAJobThread()) {
             this.gauge = FrontierGauge.none();
         }
-        if (ack != null) ack.started(context.jobId(), context.executionId());
+    }
+
+    /** Bind the writer's node timer before its first batch is dispatched. */
+    void initializeNodeTiming() {
+        acknowledgementTiming.set(new NodeMinuteTimer(clock, nanoClock, NodeMetricReads.Mode.ACK));
     }
 
     /** What this stage has timed so far, for a witness driving it by hand. */
@@ -454,28 +580,127 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
      * writer. It waits for every row taken in before it to land, and is handed over then.
      */
     private void takeIn(Inbox inbox) {
-        while (!inbox.isEmpty() && queuedRows < maxBatchSize) {
+        while (queuedMove == null && queuedFence == null && !inbox.isEmpty() && queuedRows < maxBatchSize) {
             Object item = inbox.poll();
-            if (item instanceof SettledPositions settled) {
+            if (item instanceof SinkLaneCommand command) {
+                enqueueCommand(command, inbox);
+            } else if (item instanceof SettledPositions settled) {
                 if (frontier != null) {
                     holdWord(settled.positions());
                 }
-                continue;
+            } else {
+                enqueue((Envelope) item);
             }
-            Envelope row = (Envelope) item;
-            ArrayDeque<Queued> queue = queued.get(row.src());
-            if (queue == null) {
-                queue = new ArrayDeque<>();
-                queued.put(row.src(), queue);
-                waitingSince.put(row.src(), nanoClock.getAsLong());
-            }
-            queue.add(new Queued(nextOrder++, row));
-            queuedRows++;
         }
         if (frontier != null) {
             // A word taken in behind rows that have all landed already has nothing to wait for.
             releaseHeld();
         }
+    }
+
+    private void enqueueCommand(SinkLaneCommand command, Inbox inbox) {
+        if (!laneCoordination) throw new IllegalStateException("lane command reached an uncoordinated writer");
+        if (command instanceof SinkLaneCommand.Fence fence) {
+            // Adjacent fences wait for exactly the same prefix of this writer's rows.
+            var replies = new ArrayList<SinkLaneAcks.Ticket>();
+            replies.add(fence.reply());
+            while (replies.size() < maxBatchSize && inbox.peek() instanceof SinkLaneCommand.Fence next
+                    && fence.reply().sameOwner(next.reply())) {
+                inbox.poll();
+                replies.add(next.reply());
+            }
+            queuedFence = new Held<>(nextOrder, replies);
+            return;
+        }
+        var move = (SinkLaneCommand.Move) command;
+        var row = move.row();
+        var wait = newQueueWait();
+        if (wait != null) wait.add(row, nanoClock.getAsLong());
+        var target = nativeTargets.get(row.src());
+        // The router only releases disjoint reservations together. Take adjacent inserts or
+        // deletes already here, stopping at every fence, bound, stream change or actual move.
+        if (target == null || !target.explicitMatchFields() || (row.op() != Op.INSERT && row.op() != Op.DELETE)
+                || !(inbox.peek() instanceof SinkLaneCommand.Move)) {
+            queuedMove = new QueuedMove(nextOrder++, List.of(row), List.of(move.reply()), wait);
+            return;
+        }
+        var rows = new ArrayList<Envelope>();
+        var replies = new ArrayList<SinkLaneAcks.Ticket>();
+        rows.add(row);
+        replies.add(move.reply());
+        while (queuedRows + rows.size() < maxBatchSize && inbox.peek() instanceof SinkLaneCommand.Move next
+                && next.row().op() == row.op() && next.row().src().equals(row.src())
+                && move.reply().sameOwner(next.reply())) {
+            inbox.poll();
+            if (wait != null) wait.add(next.row(), nanoClock.getAsLong());
+            rows.add(next.row());
+            replies.add(next.reply());
+        }
+        queuedMove = new QueuedMove(nextOrder, rows, replies, wait);
+        nextOrder += rows.size();
+    }
+
+    SinkProcessor withLaneCoordination() {
+        laneCoordination = true;
+        return this;
+    }
+
+    SinkProcessor withLaneAcknowledgments(java.util.function.Consumer<List<SinkLaneAcks.Ticket>> acknowledgments) {
+        laneAcknowledgments = Objects.requireNonNull(acknowledgments);
+        return this;
+    }
+
+    private void enqueue(Envelope row) {
+        boolean measured = measuresQueue() && row.op() != Op.DDL;
+        long queuedAt = measured ? nanoClock.getAsLong() : 0;
+        if (keyMove.test(row)) {
+            // A bulk writer may reorder its input. Submit the native update by itself and
+            // require its acceptance before an old-key replacement can enter the target.
+            var wait = newQueueWait();
+            if (wait != null) wait.add(row, queuedAt);
+            queuedMove = new QueuedMove(nextOrder++, List.of(row), List.of(), wait);
+            return;
+        }
+        ArrayDeque<Queued> queue = queued.get(row.src());
+        if (queue == null) {
+            queue = new ArrayDeque<>();
+            queued.put(row.src(), queue);
+            waitingSince.put(row.src(), measured ? queuedAt : nanoClock.getAsLong());
+        }
+        queue.add(new Queued(nextOrder++, row, queuedAt));
+        if (DeliveredRows.hasCdcTimestamp(row)) {
+            oldestQueuedCdcByStream.merge(row.src(), row.ts(), Math::min);
+        }
+        queuedRows++;
+    }
+
+    SinkProcessor withNativeTargets(Map<String, SinkTarget> targets) {
+        nativeTargets = targets;
+        keyMove = row -> {
+            var target = targets.get(row.src());
+            if (target == null || target.nonUniqueMatchFields()) return false;
+            if (target.explicitMatchFields()) return RoutingKeys.selectedKeyChanges(writerOf, target, row);
+            return row.op() == io.tapstate.core.event.Op.UPDATE && RoutingKeys.changesKey(row, target.keyColumns());
+        };
+        return this;
+    }
+
+    SinkProcessor withSourceByChain(Map<String, String> sourceByChain) {
+        this.sourceByChain = sourceByChain == null ? Map.of() : Map.copyOf(sourceByChain);
+        return this;
+    }
+
+    SinkProcessor withSerialMatchFields(String node, Map<String, SinkTarget> targets) {
+        if (!targets.isEmpty()) {
+            keyMove = row -> {
+                var target = targets.get(row.src());
+                if (target == null) return false;
+                if (target.explicitMatchFields()) return RoutingKeys.selectedKeyChanges(node, target, row);
+                return target.uncoordinatedUniqueMatchFields()
+                        && row.op() == Op.UPDATE && RoutingKeys.changesKey(row, target.keyColumns());
+            };
+        }
+        return this;
     }
 
     /** Holds {@code positions} until every row taken in before them has landed. */
@@ -498,29 +723,63 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
     private boolean writeWhatIsDue() {
         long now = nanoClock.getAsLong();
         boolean wrote = false;
+        if (queuedFence != null && firstUnlanded() >= queuedFence.before()) {
+            laneAcknowledgments.accept(queuedFence.value());
+            queuedFence = null;
+            wrote = true;
+        }
         while (inFlight.size() < maxInFlight) {
+            if (queuedMove != null && canDispatchMove()) {
+                if (!inFlight.isEmpty()) return wrote;
+                var batch = queuedMove.rows();
+                inFlight.add(dispatch(batch, positionsOf(batch), DeliveredRows.of(batch, sourceByChain), queuedMove.order(),
+                        queuedMove.replies(), EngineError.KEY_MOVE_WRITE_UNCONFIRMED, queuedMove.waiting()));
+                queuedMove = null;
+                return true;
+            }
             String stream = nextDue(now);
             if (stream == null) {
                 return wrote;
             }
             wrote = true;
-            ArrayDeque<Queued> queue = queued.remove(stream);
-            waitingSince.remove(stream);
-            List<Envelope> batch = new ArrayList<>(queue.size());
-            long firstOrder = queue.peek().order();
-            for (Queued row : queue) {
-                batch.add(row.row());
-            }
-            queuedRows -= batch.size();
-            // Tallied while the rows are still here and counted only once the write settles. Holding the
-            // envelopes themselves until then would keep a batch's worth of rows alive for the length of a
-            // write; this keeps one number per table and operation in it instead.
-            inFlight.add(new InFlightBatch(settlementOf(batch), positionsOf(batch), DeliveredRows.of(batch),
-                    firstOrder));
+            inFlight.add(dispatchQueuedStream(stream));
         }
         // A saturated in-flight set leaves the queues as they are, and once they are full the inbox too; Jet
         // backpressures upstream until reapSettled frees a slot on a later call.
         return wrote;
+    }
+
+    private InFlightBatch dispatchQueuedStream(String stream) {
+        ArrayDeque<Queued> queue = queued.remove(stream);
+        waitingSince.remove(stream);
+        oldestQueuedCdcByStream.remove(stream);
+        List<Envelope> batch = new ArrayList<>(queue.size());
+        long firstOrder = queue.peek().order();
+        var wait = newQueueWait();
+        for (Queued row : queue) {
+            batch.add(row.row());
+            if (wait != null) wait.add(row.row(), row.queuedAtNanos());
+        }
+        queuedRows -= batch.size();
+        // Tallied while the rows are still here and counted only once the write settles. Holding the
+        // envelopes themselves until then would keep a batch's worth of rows alive for the length of a
+        // write; this keeps one number per table and operation in it instead.
+        var positions = positionsOf(batch);
+        var delivered = DeliveredRows.of(batch, sourceByChain);
+        return dispatch(batch, positions, delivered, firstOrder, List.of(),
+                laneCoordination ? EngineError.KEY_MOVE_WRITE_UNCONFIRMED : EngineError.SINK_WRITE_UNCONFIRMED, wait);
+    }
+
+    private boolean canDispatchMove() {
+        if (queued.isEmpty()) return true;
+        if (queuedMove.replies().isEmpty()) return false;
+        // The router has fenced all conflicting CDC writes. Snapshot and DDL rows still follow writer order.
+        for (var buffer : queued.values()) {
+            for (var entry : buffer) {
+                if (entry.row().op() == Op.READ || entry.row().op() == Op.DDL) return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -528,7 +787,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
      * as a batch waits - no time at all, by default - or no room left to take in more, or the input over.
      */
     private String nextDue(long now) {
-        boolean full = queuedRows >= maxBatchSize;
+        boolean full = queuedRows >= maxBatchSize || queuedMove != null || queuedFence != null;
         for (Map.Entry<String, ArrayDeque<Queued>> stream : queued.entrySet()) {
             if (full || draining || maxWaitNanos == 0
                     || now - waitingSince.get(stream.getKey()) >= maxWaitNanos) {
@@ -549,8 +808,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
             reapSettled();
         } while (writeWhatIsDue());
         reportWaiting();
-        boolean done = inFlight.isEmpty() && queued.isEmpty();
-        if (ack != null && done) ack.flush(true);
+        boolean done = inFlight.isEmpty() && queued.isEmpty() && queuedMove == null && queuedFence == null;
+        if (done) flushCheckpoint(true);
         return done;
     }
 
@@ -580,11 +839,25 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
         Map<String, Long> queuedByStream = new LinkedHashMap<>();
         queued.forEach((stream, rows) -> queuedByStream.put(stream, (long) rows.size()));
         Map<String, Long> inFlightByTable = new LinkedHashMap<>();
+        long oldestCdc = Long.MAX_VALUE;
+        for (long eventMillis : oldestQueuedCdcByStream.values()) {
+            oldestCdc = Math.min(oldestCdc, eventMillis);
+        }
         for (InFlightBatch batch : inFlight) {
+            if (!batch.future().isDone()) {
+                oldestCdc = Math.min(oldestCdc, batch.delivered().oldestCdcTimestamp());
+            }
             batch.delivered().rows().forEach((table, byOp) -> inFlightByTable.merge(
                     table, byOp.values().stream().mapToLong(Long::longValue).sum(), Long::sum));
         }
+        if (queuedMove != null) {
+            for (Envelope move : queuedMove.rows()) {
+                queuedByStream.merge(move.src(), 1L, Long::sum);
+                if (DeliveredRows.hasCdcTimestamp(move)) oldestCdc = Math.min(oldestCdc, move.ts());
+            }
+        }
         delivery.waiting(queuedByStream, inFlightByTable);
+        delivery.oldestPendingCdc(oldestCdc == Long.MAX_VALUE ? 0 : oldestCdc);
     }
 
     /**
@@ -614,7 +887,9 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
         ArrayDeque<Held<Watermark>> held = heldBounds.computeIfAbsent(bound.key(), axis -> new ArrayDeque<>());
         // The newer bound on an axis subsumes an older one waiting for the same rows. One waiting for fewer
         // rows is kept: it goes as soon as those have landed, rather than waiting on rows taken in after it.
-        if (!held.isEmpty() && held.peekLast().before() == nextOrder) {
+        // Snapshot delivery is a separate milestone even when a later bound covers the same rows.
+        if (!held.isEmpty() && held.peekLast().before() == nextOrder
+                && !isSnapshotBound(held.peekLast().value())) {
             held.pollLast();
         }
         held.add(new Held<>(nextOrder, bound));
@@ -627,39 +902,94 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
      * after the events beneath it, and a word travels behind the records it must not overtake, so each covers
      * exactly the rows taken in before it; once every one of those has landed, so has everything it speaks for.
      *
-     * <p>Words go before bounds. For bounds, every axis with one due, and the newest due on each: they are
-     * bounds on different chains, and a chain whose bound was dropped here has no second one coming while it
-     * stays quiet.
+     * <p>Words go before bounds. Each axis advances through its newest due bound. Earlier snapshot bounds
+     * also reach the acknowledgement so observers can record initial landing before the CDC boundary.
      */
     private void releaseHeld() {
         long landedBelow = firstUnlanded();
         while (!heldWords.isEmpty() && heldWords.peek().before() <= landedBelow) {
             List<ChainEntry> entries = new ArrayList<>();
             heldWords.poll().value().forEach((chain, position) -> entries.add(new ChainEntry(chain, position)));
-            frontier.settled(entries, ack);
+            frontier.settled(entries, frontierAck);
         }
         for (ArrayDeque<Held<Watermark>> held : heldBounds.values()) {
-            Watermark due = null;
             while (!held.isEmpty() && held.peek().before() <= landedBelow) {
-                due = held.poll().value();
-            }
-            if (due == null) {
-                continue;
-            }
-            frontier.bound(due, ack);
-            // Every change this writer was given at or below the bound has landed, whatever the frontier made
-            // of it: a writer given none of a chain's rows says so here and holds no chain back by having
-            // nothing to write for it.
-            String chain = frontier.chainOf(due);
-            if (chain != null) {
-                ack.bounded(chain, FrontierOrders.unpack(due.timestamp()));
+                Watermark due = held.poll().value();
+                if (isSnapshotBound(due) || held.isEmpty() || held.peek().before() > landedBelow) {
+                    releaseBound(due);
+                }
             }
         }
     }
 
+    private void releaseBound(Watermark bound) {
+        String chain = frontier.chainOf(bound);
+        SourceOrder through = chain == null ? null : FrontierOrders.unpack(bound.timestamp());
+        boolean snapshot = through != null && through.seq() == SourceOrder.SNAPSHOT_SEQ;
+        if (snapshot) {
+            notifySnapshotDelivered(chain, through);
+        }
+        frontier.bound(bound, frontierAck);
+        // A writer can acknowledge coverage through a bound even when it received none of the chain's rows.
+        if (snapshot) {
+            ack.snapshotBounded(chain, through, new SinkAck.Output(clock.getAsLong(), settledRowTotal,
+                    settledByteTotal, cdcDelivery.count(), cdcDelivery.totalMillis()));
+        } else if (chain != null) {
+            ack.bounded(chain, through);
+        }
+    }
+
+    private void advanceAfterSnapshot(String chain, ChainPosition position) {
+        SourceOrder order = position.order();
+        if (order != null && order.seq() == SourceOrder.SNAPSHOT_SEQ) {
+            notifySnapshotDelivered(chain, order);
+        }
+        ack.advance(chain, position);
+    }
+
+    private void notifySnapshotDelivered(String chain, SourceOrder order) {
+        if (deliveredSnapshots.getOrDefault(chain, Long.MIN_VALUE) < order.epoch()) {
+            notifyWriterSnapshotDelivered(chain);
+            deliveredSnapshots.put(chain, order.epoch());
+        }
+        notifyReadyAssembledSnapshots();
+    }
+
+    private void notifyReadyAssembledSnapshots() {
+        pendingAssembledSnapshots.entrySet().removeIf(output -> {
+            if (!deliveredSnapshots.keySet().containsAll(output.getValue())) return false;
+            notifyWriterSnapshotDelivered(output.getKey());
+            return true;
+        });
+    }
+
+    private void notifyWriterSnapshotDelivered(String stream) {
+        try {
+            writer.snapshotDelivered(stream);
+        } catch (RuntimeException | Error failure) {
+            recordWriterFailure(failure);
+            throw failure;
+        }
+    }
+
+    private boolean isSnapshotBound(Watermark bound) {
+        return frontier.chainOf(bound) != null && FrontierOrders.unpack(bound.timestamp()).seq() == SourceOrder.SNAPSHOT_SEQ;
+    }
+
+    SinkProcessor withAssembledOutputs(Map<String, List<String>> assembledOutputs) {
+        pendingAssembledSnapshots.putAll(assembledOutputs);
+        return this;
+    }
+
+    SinkProcessor withCompletedSnapshotInputs(Set<String> completedInputs) {
+        // Recovered inputs already satisfy the fan-in. A later bound can still carry a new epoch.
+        completedInputs.forEach(stream -> deliveredSnapshots.putIfAbsent(stream, Long.MIN_VALUE));
+        return this;
+    }
+
     /** The number of the oldest row not yet landed - queued or being written - or the next number if none is. */
     private long firstUnlanded() {
-        long first = nextOrder;
+        long first = queuedMove == null ? nextOrder : queuedMove.order();
         for (ArrayDeque<Queued> queue : queued.values()) {
             first = Math.min(first, queue.peek().order());
         }
@@ -692,11 +1022,18 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
             return;
         }
         closed = true;
+        NodeMinuteTimer measured = acknowledgementTiming.get();
+        if (measured != null) measured.stop();
+        delivery.oldestPendingCdc(0);
         try {
-            if (ack != null) ack.flushOnClose();
+            if (ack != null) closeStep("SinkAck.flushOnClose", ack::flushOnClose);
         } finally {
-            writer.close();
+            closeStep("SinkWriter.close", writer::close);
         }
+    }
+
+    private void closeStep(String operation, Runnable close) {
+        StopWaitLog.around(closeSite == null ? null : closeSite.at(operation), close);
     }
 
     /** Removes every settled write, surfacing the cause of a failed one so it fails the job. */
@@ -705,38 +1042,71 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
             if (!batch.future().isDone()) {
                 return false;
             }
+            SettledWrite settled;
+            boolean confirmed = false;
             try {
-                settle(batch.future()); // throws on a failed write, before any position advances
+                settled = settle(batch.future());
+                batch.requireConfirmation(settled.result());
+                confirmed = true;
+                observeWrite(batch.stamp(), batch.delivered().rowCount(), true);
+                if (!batch.replies().isEmpty()) laneAcknowledgments.accept(batch.replies());
             } catch (RuntimeException | Error failure) {
+                if (!confirmed) observeWrite(batch.stamp(), batch.delivered().rowCount(), false);
                 // Recorded here, synchronously, before this rethrow ever reaches Jet's own tasklet
                 // machinery: once the job's terminal result is durable Jet can no longer hand back this
                 // exact cause (see JobFailureRegistry), so the last point this processor still holds the
                 // real, unwrapped cause is the only reliable place to keep it.
-                if (failureRegistry != null) {
-                    failureRegistry.record(failure);
-                }
+                recordWriterFailure(failure);
                 throw failure;
             }
             if (frontier != null) {
-                frontier.settled(batch.positions(), ack);
+                frontier.settled(batch.positions(), frontierAck);
             }
             // Counted here and nowhere earlier: this is the first line after the write is known to have
             // succeeded, which is the boundary the count is defined at. A row counted on hand-off would be
             // counted again when a failed write was retried, and would already have been counted for a
             // write that never succeeded at all.
-            batch.delivered().foldInto(deliveredByTableAndOp, settledBytes, newestSettledEventTime);
+            batch.delivered().foldInto(deliveredByTableAndOp, settledBytes, newestSettledEventTime, lastIncrementalBySource);
+            settledRowTotal += batch.delivered().outputRows();
+            settledByteTotal += batch.delivered().outputBytes();
             // Measured against the clock at this line and no earlier one: a row's delivery is how long it
             // was from the source's stamp until its write was known to have succeeded, and the wait in
             // this processor's queue and in flight at the target is part of that, not noise around it.
-            batch.delivered().foldDurationsInto(settledDurations, clock.getAsLong());
+            long settledAt = clock.getAsLong();
+            batch.delivered().foldDurationsInto(settledDurations, settledAt);
+            cdcDelivery = batch.delivered().addCdcDurations(cdcDelivery, settled.acknowledgedAtMillis());
             reportDelivered(batch.delivered().tables());
             return true;
         });
         if (frontier != null) {
             releaseHeld();
-        if (ack != null) ack.flush(false);
+            flushCheckpoint(false);
             reportTrailing();
         }
+    }
+
+    private void flushCheckpoint(boolean complete) {
+        if (ack == null) return;
+        try {
+            ack.flush(complete);
+        } catch (RuntimeException | Error failure) {
+            if (failureRegistry != null) failureRegistry.record(new FailureFact(failure));
+            throw failure;
+        }
+    }
+
+    private void recordWriterFailure(Throwable failure) {
+        if (failureRegistry == null) {
+            return;
+        }
+        io.tapstate.core.common.FailureFact fact;
+        try {
+            fact = writer.failureFact(failure);
+            if (fact.cause() != failure) throw new IllegalArgumentException("failure owner changed the cause");
+        } catch (RuntimeException | LinkageError unavailable) {
+            fact = io.tapstate.core.common.FailureFact.unavailable(failure);
+        }
+        failureRegistry.record(fact);
     }
 
     /**
@@ -766,6 +1136,9 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
         delivery.delivered(deliveredByTableAndOp);
         delivery.carried(settledBytes);
         delivery.reached(newestSettledEventTime);
+        if (!lastIncrementalBySource.isEmpty()) {
+            delivery.incrementalReached(lastIncrementalBySource);
+        }
         Map<String, HistogramValue> durations = new LinkedHashMap<>();
         for (String table : touched) {
             DurationTotals totals = settledDurations.get(table);
@@ -774,8 +1147,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
             }
         }
         delivery.took(durations);
-        // Published with them and never alone: a total is readable only against what it accumulates from,
-        // and the two arriving by different routes is how they come to disagree.
+        delivery.cdcDelivered(cdcDelivery);
+        // Keep the starting point alongside every delivery report.
         delivery.countingSince(countingSince);
     }
 
@@ -788,8 +1161,86 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
      * The write that settles this batch. A batch always holds a row: words about chains wait apart from the
      * rows rather than riding in a batch, so an external target is never handed an empty call for one.
      */
-    private CompletableFuture<WriteResult> settlementOf(List<Envelope> batch) {
-        return writer.write(batch).toCompletableFuture();
+    private InFlightBatch dispatch(List<Envelope> batch, List<ChainEntry> positions, DeliveredRows delivered,
+            long firstOrder, List<SinkLaneAcks.Ticket> replies, EngineError receiptError, QueueWait wait) {
+        NodeMinuteTimer measured = acknowledgementTiming.get();
+        long dispatchedMillis = wait == null || wait.count == 0 ? 0 : clock.getAsLong();
+        long dispatchedNanos = measured == null ? 0 : nanoClock.getAsLong();
+        var stamp = measured == null || delivered.rowCount() == 0 ? null : new WriteStamp(dispatchedNanos, measured);
+        CompletableFuture<SettledWrite> settlement;
+        if (stamp != null) nodeObservedWrites.incrementAndGet();
+        boolean submitted = false;
+        try {
+            var response = writer.write(batch).toCompletableFuture();
+            settlement = stamp == null ? response.thenApply(result -> new SettledWrite(result, clock.getAsLong()))
+                    : response.whenComplete((result, failure) -> markCompletion(stamp))
+                            .thenApply(result -> new SettledWrite(result, stamp.completedMillis));
+            submitted = true;
+        } finally {
+            if (!submitted && stamp != null) {
+                markCompletion(stamp);
+                observeWrite(stamp, delivered.rowCount(), false);
+            }
+            if (measured != null && wait != null && wait.count > 0) {
+                measured.recordQueue(dispatchedMillis, wait.count, wait.sumAt(dispatchedNanos));
+            }
+        }
+        return new InFlightBatch(settlement, positions, delivered, firstOrder, replies, receiptError, stamp);
+    }
+
+    private void markCompletion(WriteStamp stamp) {
+        stamp.completedNanos = nanoClock.getAsLong();
+        stamp.completedMillis = clock.getAsLong();
+    }
+
+    private void observeWrite(WriteStamp stamp, int rows, boolean acknowledged) {
+        if (stamp != null && !stamp.observed) {
+            stamp.observed = true;
+            stamp.timer.finishAt(stamp.startedNanos, stamp.completedNanos, stamp.completedMillis,
+                    acknowledged, rows, acknowledged ? rows : 0);
+            nodeObservedWrites.decrementAndGet();
+        }
+    }
+
+    private boolean measuresQueue() {
+        return acknowledgementTiming.get() != null && NodeMetricReads.Mode.ACK.measuresWait();
+    }
+
+    private QueueWait newQueueWait() {
+        return measuresQueue() ? new QueueWait() : null;
+    }
+
+    /** Preserves each queue entry's contribution without retaining the rows after dispatch. */
+    private static final class QueueWait {
+        private long firstNanos;
+        private long offsets;
+        private int count;
+
+        private void add(Envelope row, long queuedAtNanos) {
+            if (row.op() == Op.DDL) return;
+            if (count == 0) firstNanos = queuedAtNanos;
+            count++;
+            offsets += queuedAtNanos - firstNanos;
+        }
+
+        private long sumAt(long dispatchNanos) {
+            return Math.max(0, count * (dispatchNanos - firstNanos) - offsets);
+        }
+    }
+
+    /** The callback fills the clock readings before the dependent future can settle. */
+    private static final class WriteStamp {
+        private final long startedNanos;
+        private final NodeMinuteTimer timer;
+        private long completedNanos;
+        private long completedMillis;
+        // Only the processor validates and records a settled receipt, even if a failed one is read again.
+        private boolean observed;
+
+        private WriteStamp(long startedNanos, NodeMinuteTimer timer) {
+            this.startedNanos = startedNanos;
+            this.timer = timer;
+        }
     }
 
     /**
@@ -797,9 +1248,9 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
      * already raised (coded, for a real connector); the cause is rethrown as-is so it fails the job
      * unwrapped rather than buried in a {@link CompletionException}.
      */
-    private static void settle(CompletableFuture<WriteResult> future) {
+    private static SettledWrite settle(CompletableFuture<SettledWrite> future) {
         try {
-            future.join();
+            return future.join();
         } catch (CompletionException wrapper) {
             Throwable cause = wrapper.getCause();
             if (cause instanceof RuntimeException runtime) {
@@ -812,16 +1263,27 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
         }
     }
 
+    private record SettledWrite(WriteResult result, long acknowledgedAtMillis) {
+    }
+
     /**
      * One outstanding write, what its batch contributes to the frontier, what it delivers, and the number of its
      * first row - the lowest in it, since a stream's rows go in the order they were taken in.
      */
-    private record InFlightBatch(CompletableFuture<WriteResult> future, List<ChainEntry> positions,
-            DeliveredRows delivered, long firstOrder) {
+    private record InFlightBatch(CompletableFuture<SettledWrite> future, List<ChainEntry> positions,
+            DeliveredRows delivered, long firstOrder, List<SinkLaneAcks.Ticket> replies, EngineError receiptError,
+            WriteStamp stamp) {
+        void requireConfirmation(WriteResult receipt) {
+            int expected = delivered.rowCount();
+            long accepted = receipt == null ? 0L : receipt.acknowledgedRows();
+            if (expected > 0 && accepted != expected) {
+                throw new TapstateException(receiptError, Map.of("expected", expected, "accepted", accepted), null);
+            }
+        }
     }
 
     /** A row taken in and not yet handed to the writer, with the number it was taken in under. */
-    private record Queued(long order, Envelope row) {
+    private record Queued(long order, Envelope row, long queuedAtNanos) {
     }
 
     /** A word or a bound held until every row numbered below {@code before} has landed. */
@@ -834,41 +1296,104 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
      * and applied when the write succeeds, so nothing here depends on the envelopes still being reachable.
      */
     private record DeliveredRows(Map<String, Map<String, Long>> rows, Map<String, Long> bytes,
-            Map<String, Long> newestEventTime, Map<String, List<Long>> eventTimes) {
+            Map<String, Long> newestEventTime, Map<String, List<Long>> eventTimes, List<Long> cdcTimes,
+            int rowCount, long oldestCdcTimestamp, int outputRows, long outputBytes,
+            Map<String, Long> lastIncrementalBySource) {
 
         /** The tables this batch settled rows of, which are the ones whose readings have moved. */
         Set<String> tables() {
             return rows.keySet();
         }
 
-        static DeliveredRows of(List<Envelope> batch) {
+        static DeliveredRows of(List<Envelope> batch, Map<String, String> sourceByChain) {
             Map<String, Map<String, Long>> rows = new LinkedHashMap<>();
             Map<String, Long> bytes = new LinkedHashMap<>();
             Map<String, Long> newest = new LinkedHashMap<>();
             Map<String, List<Long>> stamps = new LinkedHashMap<>();
+            Map<String, Long> lastIncremental = new LinkedHashMap<>();
+            List<Long> cdcTimes = new ArrayList<>();
+            int rowCount = 0;
+            long oldestCdcTimestamp = Long.MAX_VALUE;
+            long outputBytes = 0;
             for (Envelope event : batch) {
+                if (event.op() != Op.DDL) {
+                    rowCount++;
+                }
                 rows.computeIfAbsent(event.src(), table -> new LinkedHashMap<>())
                         .merge(event.op().symbol(), 1L, Long::sum);
                 // Weighed while the batch still holds the envelopes, alongside the count, so that what
                 // settles later adds a figure taken from the rows themselves rather than from whatever
                 // is still reachable by then.
-                bytes.merge(event.src(), PayloadBytes.of(event), Long::sum);
+                long size = PayloadBytes.of(event);
+                bytes.merge(event.src(), size, Long::sum);
+                outputBytes += size;
                 newest.merge(event.src(), event.ts(), Math::max);
                 // Every row's stamp, not only the newest: a delivery time is measured per row when the
                 // write settles, and a batch that kept only its newest stamp would report the whole batch
                 // as fast as its freshest row.
                 stamps.computeIfAbsent(event.src(), table -> new ArrayList<>()).add(event.ts());
+                if (hasCdcTimestamp(event)) {
+                    cdcTimes.add(event.ts());
+                    oldestCdcTimestamp = Math.min(oldestCdcTimestamp, event.ts());
+                }
+                recordIncrementalEventTime(event, sourceByChain, lastIncremental);
             }
-            return new DeliveredRows(rows, bytes, newest, stamps);
+            return new DeliveredRows(rows, bytes, newest, stamps, cdcTimes, rowCount, oldestCdcTimestamp,
+                    batch.size(), outputBytes, lastIncremental);
+        }
+
+        private static void recordIncrementalEventTime(Envelope event, Map<String, String> sourceByChain,
+                Map<String, Long> lastIncremental) {
+            if (sourceByChain.isEmpty() || event.ts() <= 0 || event.op() == Op.READ || event.op() == Op.DDL) {
+                return;
+            }
+            if (!event.positions().isEmpty()) {
+                for (Map.Entry<String, ChainPosition> entry : event.positions().entrySet()) {
+                    ChainPosition position = entry.getValue();
+                    if (position != null && position.order() != null && position.order().seq() >= 0) {
+                        String binding = sourceByChain.get(entry.getKey());
+                        if (binding != null) {
+                            lastIncremental.merge(binding, event.ts(), Math::max);
+                        }
+                    }
+                }
+                return;
+            }
+            String binding = sourceByChain.get(event.src());
+            if (binding != null) {
+                lastIncremental.merge(binding, event.ts(), Math::max);
+            }
+        }
+
+        private static boolean hasCdcTimestamp(Envelope event) {
+            if (event.ts() <= 0 || event.op() == Op.READ || event.op() == Op.DDL || event.positions().size() != 1) {
+                return false;
+            }
+            // A transform can change the operation. The single input position keeps its source order.
+            SourceOrder order = event.positions().values().iterator().next().order();
+            return order != null && order.seq() >= 0;
         }
 
         void foldInto(Map<String, Map<String, Long>> totals, Map<String, Long> bytesByTable,
-                Map<String, Long> newestByTable) {
+                Map<String, Long> newestByTable, Map<String, Long> incrementalBySource) {
             rows.forEach((table, byOp) -> byOp.forEach((op, count) ->
                     totals.computeIfAbsent(table, ignored -> new LinkedHashMap<>())
                             .merge(op, count, Long::sum)));
             bytes.forEach((table, size) -> bytesByTable.merge(table, size, Long::sum));
             newestEventTime.forEach((table, ts) -> newestByTable.merge(table, ts, Math::max));
+            lastIncrementalBySource.forEach((binding, ts) -> incrementalBySource.merge(binding, ts, Math::max));
+        }
+
+        CdcDeliveryTotals addCdcDurations(CdcDeliveryTotals previous, long settledAtMillis) {
+            long count = previous.count();
+            long total = previous.totalMillis();
+            for (long stamp : cdcTimes) {
+                if (stamp <= settledAtMillis) {
+                    count++;
+                    total += settledAtMillis - stamp;
+                }
+            }
+            return new CdcDeliveryTotals(count, total);
         }
 
         /** Buckets every row's age at {@code settledAtMillis} into its table's running distribution. */
@@ -943,13 +1468,31 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
         private final boolean totalOne;
         private final int maxRecords;
         private final long maxWaitMillis;
+        private final Map<String, List<String>> assembledOutputs;
+        private final Map<String, SinkTarget> writeTargets;
+        private final boolean laneCoordination;
+        private final Map<String, String> sourceByChain;
         private transient SinkAck sinkAck;
         private transient int memberIndex;
+        private transient Set<String> completedSnapshotInputs;
 
         AckSinkSupplier(SupplierEx<? extends SinkWriter> writerFactory,
                 SinkAckFactory sinkAckFactory, SupplierEx<SinkFrontier> frontierFactory,
                 SupplierEx<LevelBounds> edgesFactory, String vertexName, boolean totalOne,
-                int maxRecords, long maxWaitMillis) {
+                int maxRecords, long maxWaitMillis, Map<String, List<String>> assembledOutputs,
+                Map<String, SinkTarget> writeTargets) {
+            this(writerFactory, sinkAckFactory, frontierFactory, edgesFactory, vertexName, totalOne,
+                    maxRecords, maxWaitMillis, assembledOutputs, writeTargets, false, Map.of());
+        }
+
+        AckSinkSupplier(SupplierEx<? extends SinkWriter> writerFactory,
+                SinkAckFactory sinkAckFactory, SupplierEx<SinkFrontier> frontierFactory,
+                SupplierEx<LevelBounds> edgesFactory, String vertexName, boolean totalOne,
+                int maxRecords, long maxWaitMillis, Map<String, List<String>> assembledOutputs,
+                Map<String, SinkTarget> writeTargets, boolean laneCoordination, Map<String, String> sourceByChain) {
+            this.writeTargets = Map.copyOf(writeTargets);
+            this.laneCoordination = laneCoordination;
+            this.sourceByChain = sourceByChain == null ? Map.of() : Map.copyOf(sourceByChain);
             this.writerFactory = writerFactory;
             this.sinkAckFactory = sinkAckFactory;
             this.frontierFactory = frontierFactory;
@@ -958,25 +1501,41 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
             this.totalOne = totalOne;
             this.maxRecords = maxRecords;
             this.maxWaitMillis = maxWaitMillis;
+            this.assembledOutputs = assembledOutputs;
         }
 
         @Override
         public void init(Context context) {
             memberIndex=context.memberIndex();
-            sinkAck = sinkAckFactory==null?null:sinkAckFactory.resolve(context.hazelcastInstance());
+            HazelcastInstance member = context.hazelcastInstance();
+            sinkAck = sinkAckFactory==null?null:sinkAckFactory.resolve(member);
+            completedSnapshotInputs = Set.of();
+            if (sinkAckFactory != null && !assembledOutputs.isEmpty()) {
+                var streams = new java.util.LinkedHashSet<String>();
+                assembledOutputs.values().forEach(streams::addAll);
+                completedSnapshotInputs = sinkAckFactory.completedSnapshotInputs(member, streams);
+            }
         }
 
         @Override
         public Collection<? extends Processor> get(int count) {
             // A gauge per processor, not one shared: the handles it keeps belong to the sink that took the
             // reading, and a shared one would have each sink's readings land under the other's.
-            var next=new java.util.concurrent.atomic.AtomicInteger();
             IndexedSinkWriterFactory.Opening opening = writerFactory instanceof IndexedSinkWriterFactory indexed
                     ? indexed.opening() : (member, local) -> writerFactory.get();
-            return openedTogether(count, () -> new SinkProcessor(opening.open(totalOne?0:memberIndex,next.getAndIncrement()), sinkAck, frontierFactory.get(),
+            return openedTogether(count, opening, totalOne ? 0 : memberIndex,
+                    writer -> {
+                var processor = new SinkProcessor(writer, sinkAck, frontierFactory.get(),
                     DEFAULT_MAX_IN_FLIGHT, maxRecords, new JetFrontierGauge(),
                     new JetDeliveryGauge(), System::currentTimeMillis, vertexName, totalOne,
-                    edgesFactory == null ? null : edgesFactory.get(), maxWaitMillis, System::nanoTime));
+                    edgesFactory == null ? null : edgesFactory.get(), maxWaitMillis, System::nanoTime)
+                    .withAssembledOutputs(assembledOutputs)
+                    .withCompletedSnapshotInputs(completedSnapshotInputs)
+                    .withSourceByChain(sourceByChain);
+                if (totalOne) processor.withSerialMatchFields(vertexName, writeTargets);
+                else processor.withNativeTargets(writeTargets);
+                return laneCoordination ? processor.withLaneCoordination() : processor;
+            });
         }
     }
 
@@ -991,22 +1550,38 @@ public final class SinkProcessor extends AbstractProcessor implements Staged {
         return factory instanceof IndexedSinkWriterFactory indexed?indexed.forWriter(memberIndex,localIndex):factory.get();
     }
 
-    private static List<Processor> openedTogether(int count, SupplierEx<SinkProcessor> processor) {
+    private static List<Processor> openedTogether(int count, IndexedSinkWriterFactory.Opening opening, int member,
+            java.util.function.Function<SinkWriter, SinkProcessor> processor) {
         List<Processor> processors = new ArrayList<>(count);
+        var remaining = new ArrayDeque<SinkWriter>();
         try {
-            for (int i = 0; i < count; i++) {
-                processors.add(processor.get());
+            if (count == 0) return processors;
+            processors.add(processor(opening.open(member, 0), processor));
+            if (count == 1) return processors;
+            int parallelism = Math.min(2, Math.max(1, opening.maximumConcurrentRemainingOpens()));
+            if (parallelism == 1) {
+                for (int i = 1; i < count; i++) processors.add(processor(opening.open(member, i), processor));
+            } else {
+                remaining.addAll(ParallelSinkOpenings.open(1, count - 1, Math.min(parallelism, count - 1),
+                        index -> opening.open(member, index)));
+                while (!remaining.isEmpty()) processors.add(processor(remaining.removeFirst(), processor));
             }
         } catch (Throwable failure) {
             for (Processor opened : processors) {
-                try {
-                    opened.close();
-                } catch (Exception closing) {
-                    failure.addSuppressed(closing);
-                }
+                try { opened.close(); } catch (Throwable closing) { if (closing != failure) failure.addSuppressed(closing); }
             }
-            throw failure;
+            for (var writer : remaining) ParallelSinkOpenings.close(writer, failure);
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            if (failure instanceof Exception exception) throw com.hazelcast.internal.util.ExceptionUtil.sneakyThrow(exception);
+            if (failure instanceof Error error) throw error;
+            throw new IllegalStateException("unexpected processor construction failure", failure);
         }
         return processors;
+    }
+
+    private static SinkProcessor processor(SinkWriter writer,
+            java.util.function.Function<SinkWriter, SinkProcessor> factory) {
+        try { return factory.apply(writer); }
+        catch (Throwable failure) { ParallelSinkOpenings.close(writer, failure); throw failure; }
     }
 }

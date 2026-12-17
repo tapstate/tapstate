@@ -10,5 +10,8 @@ import java.util.List;
  * trusts a client-parsed model. A wrapper object rather than a bare array so the request can grow
  * fields (dry-run, options) without changing the wire shape.
  */
-public record ApplyRequest(List<ArtifactDraft> drafts) {
+public record ApplyRequest(List<ArtifactDraft> drafts, Boolean resolveStored) {
+    boolean usesStoredReferences() {
+        return Boolean.TRUE.equals(resolveStored);
+    }
 }

@@ -62,7 +62,7 @@ class PipelinePreviewServiceTest {
         assertThatThrownBy(() -> PipelinePreviewService.requireDrafts(drafts))
                 .isInstanceOf(TapstateException.class)
                 .extracting(failure -> ((TapstateException) failure).code().code())
-                .isEqualTo("control.malformed-request");
+                .isEqualTo("TS0210001");
     }
 
     @Test
@@ -73,7 +73,7 @@ class PipelinePreviewServiceTest {
         assertThatThrownBy(() -> PipelinePreviewService.requireDrafts(List.of(oversized)))
                 .isInstanceOf(TapstateException.class)
                 .extracting(failure -> ((TapstateException) failure).code().code())
-                .isEqualTo("control.malformed-request");
+                .isEqualTo("TS0210001");
     }
 
     @Test
@@ -115,9 +115,9 @@ class PipelinePreviewServiceTest {
         assertThat(contexts).anySatisfy(value -> {
             Map<?, ?> context = (Map<?, ?>) value;
             if ("transform:map".equals(context.get("id"))) {
-                assertThat((List<?>) context.get("effects")).hasSize(4);
+                assertThat((List<?>) context.get("effects")).hasSize(5);
                 assertThat(((List<?>) context.get("pointerPatterns")).stream().map(String.class::cast).toList())
-                        .contains("/renamed~1field", "/total", "/constant", "/secret");
+                        .contains("/renamed~1field", "/total", "/constant", "/secret", "/is_deleted");
             }
         }).anySatisfy(value -> {
             Map<?, ?> context = (Map<?, ?>) value;
@@ -125,6 +125,7 @@ class PipelinePreviewServiceTest {
             assertThat(context.get("parentPointerPattern")).isEqualTo("/items");
             assertThat(context.get("pointerPatterns")).isEqualTo(List.of("/items/labels"));
         });
+        assertTheSoftDeleteMarkerIsComputed(contexts);
         session.cancel();
         assertThat(cancellations).hasValue(1);
         assertThat(previews).hasValue(1);
@@ -222,6 +223,55 @@ class PipelinePreviewServiceTest {
                 .hasMessageContaining("without a terminal event");
     }
 
+    @Test
+    void buildsAggregateStepContextsForGroupedAndGlobalAggregates() throws Exception {
+        SourceResource source = new SourceResource("source", null, "test", Map.of(), SourceMode.CDC,
+                null, null, null);
+        SourceResource target = new SourceResource("target", null, "test", Map.of(), SourceMode.CDC,
+                null, null, null);
+        Map<String, io.tapstate.core.model.RollupField> fields = new LinkedHashMap<>();
+        fields.put("order_count", io.tapstate.core.model.RollupField.of(
+                io.tapstate.core.model.RollupFunction.COUNT, Boolean.TRUE, null, null, null));
+        fields.put("revenue", io.tapstate.core.model.RollupField.of(
+                io.tapstate.core.model.RollupFunction.SUM, "$amount", null, null, 0));
+        Step grouped = Step.inline("by_region", FromClause.list(FromRef.literal("source.orders")),
+                new TransformBody.Aggregate(List.of("id"), null, Map.of("region", "$region"), fields), null);
+        Step global = Step.inline("totals", FromClause.list(FromRef.literal("source.orders")),
+                new TransformBody.Aggregate(List.of("id"), null, Map.of(), fields), null);
+        ServeBlock.Inline serve = new ServeBlock.Inline("serve", FromRef.literal("by_region"),
+                List.of(new SyncElement("sync_out", "target", WriteMode.UPSERT, null, null,
+                        io.tapstate.core.model.OnFullLoad.CLEAR)), null, null);
+        PipelineResource pipeline = new PipelineResource("pipeline", null,
+                List.of(SourceRef.spec("source", true)), List.of(grouped, global),
+                null, serve, null, null);
+        PipelinePreviewService service = new PipelinePreviewService(
+                candidateCompiler(List.of(source, target, pipeline)),
+                request -> stream(new AtomicInteger()), FIXED_CLOCK);
+
+        PipelinePreviewSession session = service.open("author", new PipelinePreviewCommand(
+                "pipeline", "sync_out", 5, null, List.of(new ArtifactDraft("candidate", "content"))));
+        session.next();
+        PipelinePreviewEvent compiled = session.next();
+        List<?> contexts = (List<?>) compiled.payload().get("contexts");
+
+        assertThat(contexts).anySatisfy(value -> {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> context = (Map<String, Object>) value;
+            assertThat(context)
+                    .containsEntry("id", "transform:by_region")
+                    .containsEntry("countEffect", "aggregate")
+                    .containsEntry("pointerPatterns", List.of("/region", "/order_count", "/revenue"));
+        }).anySatisfy(value -> {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> context = (Map<String, Object>) value;
+            assertThat(context)
+                    .containsEntry("id", "transform:totals")
+                    .containsEntry("countEffect", "aggregate")
+                    .containsEntry("pointerPatterns", List.of("/aggregate", "/order_count", "/revenue"));
+        });
+        session.cancel();
+    }
+
     private static Fixture fixture() {
         SourceResource source = new SourceResource("source", null, "test", Map.of(), SourceMode.CDC,
                 null, null, null);
@@ -237,7 +287,7 @@ class PipelinePreviewServiceTest {
         fields.put("constant", FieldRule.literal("value"));
         fields.put("secret", FieldRule.drop());
         Step map = Step.inline("map", FromClause.list(FromRef.literal("source.orders")),
-                new TransformBody.MapProjection(fields), null);
+                new TransformBody.MapProjection(fields, "is_deleted"), null);
         Step filter = Step.inline("filter", FromClause.list(FromRef.literal("map")),
                 new TransformBody.Filter("true"), null);
         Step unwind = Step.inline("unwind", FromClause.list(FromRef.literal("filter")),
@@ -311,5 +361,19 @@ class PipelinePreviewServiceTest {
         public List<Resource> list() {
             return List.of();
         }
+    }
+
+    /**
+     * The soft-delete marker is written per row - true on the update a delete becomes - so it is not
+     * reported as a constant. Read off the map's own context, so no other context can answer.
+     */
+    @SuppressWarnings("unchecked")
+    private static void assertTheSoftDeleteMarkerIsComputed(List<?> contexts) {
+        Map<?, ?> mapContext = contexts.stream().map(Map.class::cast)
+                .filter(context -> "transform:map".equals(context.get("id"))).findFirst().orElseThrow();
+        assertThat((List<?>) mapContext.get("effects")).anySatisfy(effect ->
+                assertThat((Map<String, Object>) effect)
+                        .containsEntry("pointer", "/is_deleted")
+                        .containsEntry("kind", "computed"));
     }
 }

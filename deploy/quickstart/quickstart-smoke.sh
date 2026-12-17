@@ -2,7 +2,7 @@
 #
 # Test harness for deploy/quickstart/quickstart.sh. Black-box, against local file:// stubs, with no
 # network and no Docker. It covers the platform gate (reused from install.sh), the prepare phase (fetch
-# the compose file, the CLI, and the connector jars; generate .env and the demo work/), the demo
+# the compose file and the CLI; generate .env and the demo work/), the demo
 # workspace itself, and idempotency. The live run phase (docker compose up + the online verbs) is out of
 # scope here -- the live end-to-end test covers it -- so the script runs with TAPSTATE_QUICKSTART_PREPARE_ONLY=1,
 # which stops before Docker. A fake `uname` (and, for the musl case, a fake `ldd`) placed first on PATH
@@ -34,7 +34,20 @@ CLI_STUB="$(mktemp -d)"
 make_cli() {   # $1 = platform; the fake binary just echoes, so a run phase (if ever reached) won't hang
   d="$CLI_STUB/download/v$VERSION"; mkdir -p "$d"; stage="$(mktemp -d)"
   mkdir -p "$stage/tapstate-cli-$VERSION/bin" "$stage/tapstate-cli-$VERSION/libexec"
-  printf '#!/bin/sh\necho "tapstate %s %s"\n' "$VERSION" "$1" > "$stage/tapstate-cli-$VERSION/bin/tapstate"
+  {
+    printf '#!/bin/sh\n'
+    cat <<'CLI'
+case " $* " in
+  *" -w "*" connectors -o json "*)
+    printf '%s\n' 'The CLI refuses -w before a one-shot command' >&2
+    exit 2 ;;
+  *" connectors -o json "*)
+    printf '%s\n' '{"connectors":[{"id":"mongodb","origin":"registered"},{"id":"mysql","origin":"registered"},{"id":"postgres","origin":"registered"}]}'
+    exit 0 ;;
+esac
+CLI
+    printf 'echo "tapstate %s %s"\n' "$VERSION" "$1"
+  } > "$stage/tapstate-cli-$VERSION/bin/tapstate"
   chmod +x "$stage/tapstate-cli-$VERSION/bin/tapstate"
   printf '#!/bin/sh\necho mcp\n' > "$stage/tapstate-cli-$VERSION/libexec/tapstate-mcp"
   chmod +x "$stage/tapstate-cli-$VERSION/libexec/tapstate-mcp"
@@ -44,19 +57,16 @@ make_cli() {   # $1 = platform; the fake binary just echoes, so a run phase (if 
 }
 for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do make_cli "$p"; done
 
-# --- quickstart asset stub: the REAL repo files (install.sh, compose, mysql-init) + fake conn jars ---
+# --- quickstart asset stub: the REAL repo files (install.sh, compose, mysql-init) ---
 # Serving the real files means the smoke also proves the script fetches assets that actually exist at the
 # paths it expects, and that the generated demo matches the real seed schema.
 QS_STUB="$(mktemp -d)"
 mkdir -p "$QS_STUB/install" "$QS_STUB/deploy/quickstart/mysql-init" \
-         "$QS_STUB/deploy/quickstart/postgres-init" "$QS_STUB/connectors-preview"
+         "$QS_STUB/deploy/quickstart/postgres-init"
 cp "$REPO/install/install.sh"                              "$QS_STUB/install/install.sh"
 cp "$REPO/deploy/quickstart/docker-compose.yml"           "$QS_STUB/deploy/quickstart/docker-compose.yml"
 cp "$REPO/deploy/quickstart/mysql-init/01-orders.sql"     "$QS_STUB/deploy/quickstart/mysql-init/01-orders.sql"
 cp "$REPO/deploy/quickstart/postgres-init/01-shipments.sql" "$QS_STUB/deploy/quickstart/postgres-init/01-shipments.sql"
-printf 'fake-mysql-connector-jar\n'   > "$QS_STUB/connectors-preview/mysql-connector.jar"
-printf 'fake-mongodb-connector-jar\n' > "$QS_STUB/connectors-preview/mongodb-connector.jar"
-printf 'fake-postgres-connector-jar\n' > "$QS_STUB/connectors-preview/postgres-connector.jar"
 
 trap 'rm -rf "$CLI_STUB" "$QS_STUB"' EXIT
 
@@ -94,7 +104,6 @@ EOF
     TAPSTATE_VERSION="${PIN_VERSION-$VERSION}" \
     TAPSTATE_BASE_URL="file://$CLI_STUB" \
     TAPSTATE_QUICKSTART_BASE_URL="file://$QS_STUB" \
-    TAPSTATE_CONNECTORS_URL="file://$QS_STUB/connectors-preview" \
     TAPSTATE_QUICKSTART_PREPARE_ONLY=1 \
     sh "$DEMO/quickstart.sh" 2>&1)"
   RC=$?
@@ -132,12 +141,11 @@ have mysql-init/01-orders.sql         "fetches the demo seed SQL"
 # it creates an empty directory and starts a database with no demo data, which surfaces much later as
 # a pipeline that reads nothing.
 have postgres-init/01-shipments.sql   "fetches the second engine's seed SQL"
-have mysql-connector.jar              "fetches the mysql connector jar"
-have mongodb-connector.jar            "fetches the mongodb connector jar"
-if cmp -s "$PREP/mongodb-connector.jar" "$PREP/connectors/mongodb-connector.jar"; then
-  ok "stages the MongoDB connector for storage setup"
+if [ ! -e "$PREP/connectors" ] && [ -z "$(find "$PREP" -name '*-connector.jar' -print)" ] \
+   && ! grep -q TAPSTATE_CONNECTORS_SEED_DIR "$PREP/docker-compose.yml"; then
+  ok "uses the image's connector seeds without downloading JARs or overriding the seed directory"
 else
-  bad "MongoDB connector is missing from the installation seed directory"
+  bad "quickstart prepared a legacy connector seed or override"
 fi
 
 # --- the pinned CLI version: it must resolve with TAPSTATE_VERSION unset, and match the build ---------
@@ -320,7 +328,8 @@ fi
 # the server healthy so the wait ends. curl stays real, so the gate's install.sh fetch still works.
 run_phase_fakes() {
   run_prepare Linux x86_64 glibc "${RUN_REUSE:-}"   # prepare a dir (installs the stub CLI); RUN_REUSE re-runs one
-  RUN="$DEMO"
+  # The installer writes paths using PWD, which collapses repeated separators from mktemp.
+  RUN="$(cd "$DEMO" && pwd)" || return
   RUN_PW="quickstart-smoke-password"
   cat > "$RUN/tapstate" <<'CLI'
 #!/bin/sh
@@ -335,6 +344,25 @@ case " $* " in
       && printf '{\n  "tokenId" : "tok-1",\n  "scope" : "WRITE",\n  "token" : "%s"\n}\n' "$FAKE_AGENT_TOKEN"
     exit 0 ;;
   *" ls ") [ "${FAKE_TOKEN_ACCEPTED:-no}" = yes ]; exit $? ;;
+  *" -w "*" connectors -o json "*)
+    printf '%s\n' 'The CLI refuses -w before a one-shot command' >&2
+    exit 2 ;;
+  *" connectors -o json "*)
+    printf 'connectors -o json\n' >> .cli-stdin
+    case "${FAKE_GATEWAY:-}" in
+      detached|stalled)
+        if [ ! -e .gateway-ready ]; then
+          printf '%s\n' 'error: TS0330018' >&2
+          exit 1
+        fi ;;
+    esac
+    if [ "${FAKE_CATALOG_UNAVAILABLE:-no}" = yes ] ||
+       { [ "${FAKE_BUSINESS_READINESS:-}" = delayed ] && [ ! -e .business-ready ]; }; then
+      printf '%s\n' 'error: control.storage-unavailable' >&2
+      exit 1
+    fi
+    printf '%s\n' '{"connectors":[{"id":"mongodb","origin":"registered"},{"id":"mysql","origin":"registered"},{"id":"postgres","origin":"registered"}]}'
+    exit 0 ;;
 esac
 printf '%s\n' "${TAPSTATE_PASSWORD:-}" >> .login-env
 cat >> .cli-stdin
@@ -360,11 +388,54 @@ JAVA
   cat > "$shim/docker" <<'DOCK'
 #!/bin/sh
 case "$*" in
+  'compose ps -q browser-gateway')
+    [ -z "${FAKE_GATEWAY:-}" ] || echo gateway-id
+    exit 0 ;;
+  'compose ps -q server') echo server-id; exit 0 ;;
+  'inspect --format {{.HostConfig.NetworkMode}} gateway-id')
+    if [ "${FAKE_GATEWAY:-}" = independent ]; then
+      echo demo_default
+    else
+      echo container:server-id
+    fi
+    exit 0 ;;
+  'exec server-id readlink /proc/1/ns/net') echo 'net:[100]'; exit 0 ;;
+  'exec gateway-id readlink /proc/1/ns/net')
+    case "${FAKE_GATEWAY:-}" in
+      detached|stalled|independent) echo 'net:[200]' ;;
+      *) echo 'net:[100]' ;;
+    esac
+    exit 0 ;;
+  'compose restart --no-deps browser-gateway')
+    printf '%s\n' restart >> .gateway-calls
+    [ "${FAKE_BUSINESS_READINESS:-}" != delayed ] || [ -e .business-ready ]
+    exit $? ;;
+  *"http://127.0.0.1:18080/healthz"*)
+    printf '%s\n' health >> .gateway-calls
+    if [ "${FAKE_GATEWAY:-}" = detached ] && [ "$(cat .gateway-calls)" = "$(printf 'restart\nhealth\nhealth')" ]; then
+      touch .gateway-ready
+      exit 0
+    fi
+    exit 1 ;;
   *"/auth/storage-entry"*)
     entry="${FAKE_INITIAL_ENTRY:-SETUP_REQUIRED}"
     [ ! -f .storage-committed ] || entry=FIRST_ADMIN_REQUIRED
     [ ! -f .first-admin-created ] || entry=LOGIN
-    printf '{"entry":"%s"}\n' "$entry"
+    business_ready=false
+    if [ "$entry" = LOGIN ]; then
+      business_ready=true
+      case "${FAKE_BUSINESS_READINESS:-}" in
+        delayed)
+          if [ -e .business-probed ]; then
+            touch .business-ready
+          else
+            touch .business-probed
+            business_ready=false
+          fi ;;
+        stalled) business_ready=false ;;
+      esac
+    fi
+    printf '{"entry":"%s","businessReady":%s}\n' "$entry" "$business_ready"
     exit 0 ;;
   *'stage.json'*)
     printf '%s\n' '{"managementUrl":"http://127.0.0.1:31917"}'
@@ -375,7 +446,19 @@ case "$*" in
     exit 0 ;;
   *"/api/storage/test"*)
     cat > .storage-test
-    printf '%s\n200' '{"testStamp":"storage-test-proof"}'
+    case "${FAKE_CACHE_PROFILE:-PASSED}" in
+      OLD)
+        if jq -e '.acceptCacheProfile == true' .storage-test >/dev/null; then
+          touch .storage-profile-requested
+          printf '%s\n400' '{"code":"TS0210001"}'
+        else
+          printf '%s\n200' '{"testStamp":"storage-test-proof"}'
+        fi ;;
+      SLOW)
+        printf '%s\n200' '{"testStamp":"storage-test-proof","cacheProfile":{"status":"SLOW","ping":{"p50Ms":1,"samples":5,"target":5},"write":{"elapsedMs":55}}}' ;;
+      *)
+        printf '%s\n200' '{"testStamp":"storage-test-proof","cacheProfile":{"status":"PASSED"}}' ;;
+    esac
     exit 0 ;;
   *"/api/storage/setup/commit"*)
     cat > .storage-commit
@@ -385,7 +468,7 @@ case "$*" in
   *"/installation/first-admin"*)
     cat > .first-admin-request
     if [ "${FAKE_ADMIN_FAILURE:-no}" = yes ]; then
-        printf '%s\n403' '{"code":"control.bootstrap-forbidden"}'
+        printf '%s\n403' '{"code":"TS0210017"}'
     else
         touch .first-admin-created
         printf '%s\n200' '{"phase":"COMPLETE"}'
@@ -409,32 +492,118 @@ done
 exit 0
 DOCK
   chmod +x "$shim/uname" "$shim/docker" "$shim/java"
+  local launcher=(sh)
+  if [ "${FAKE_CACHE_PROFILE:-}" = SLOW ]; then
+    launcher=(python3 -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], start_new_session=True).returncode)' sh)
+  fi
   RUN_OUT="$(cd "${RUN_CWD:-$RUN}" && PATH="$shim:$PATH" \
     TAPSTATE_VERSION="$VERSION" TAPSTATE_BASE_URL="file://$CLI_STUB" \
-    TAPSTATE_QUICKSTART_BASE_URL="file://$QS_STUB" TAPSTATE_CONNECTORS_URL="file://$QS_STUB/connectors-preview" \
+    TAPSTATE_QUICKSTART_BASE_URL="file://$QS_STUB" \
     FAKE_TARGET_ROWS="${1:-5}" FAKE_SHIPMENT_ROWS="${2:-6}" \
     TAPSTATE_ADMIN_USER=smoke-owner TAPSTATE_ADMIN_PASSWORD="$RUN_PW" \
     FAKE_INITIAL_ENTRY="${FAKE_INITIAL_ENTRY:-}" FAKE_ADMIN_FAILURE="${FAKE_ADMIN_FAILURE:-}" \
+    FAKE_CACHE_PROFILE="${FAKE_CACHE_PROFILE:-}" \
     FAKE_CLI_OUT="${FAKE_CLI_OUT:-}" \
     FAKE_CLI_STATUS="${FAKE_CLI_STATUS:-0}" \
+    FAKE_BUSINESS_READINESS="${FAKE_BUSINESS_READINESS:-}" FAKE_CATALOG_UNAVAILABLE="${FAKE_CATALOG_UNAVAILABLE:-no}" \
+    FAKE_GATEWAY="${FAKE_GATEWAY:-}" \
     FAKE_AGENT_TOKEN="${FAKE_AGENT_TOKEN-tsk_fake_agent_token}" FAKE_TOKEN_ACCEPTED="${FAKE_TOKEN_ACCEPTED:-no}" \
     FAKE_JAVA_MAJOR="${FAKE_JAVA_MAJOR:-17}" JAVA_HOME='' \
     TAPSTATE_QUICKSTART_POLL_SECONDS=0 \
-    sh "$RUN/quickstart.sh" 2>&1)"; RUN_RC=$?
+    "${launcher[@]}" "$RUN/quickstart.sh" 2>&1)"; RUN_RC=$?
   rm -rf "$shim"
 }
 
 running_rerun_case() {
-  # START on RUNNING is the session's only refusal, and the real REPL exits 1.
-  FAKE_CLI_STATUS=1 FAKE_CLI_OUT="error: lifecycle.illegal-transition
-  Cannot start a pipeline in state RUNNING." run_phase_fakes
-  unset FAKE_CLI_OUT FAKE_CLI_STATUS
-  if [ "$RUN_RC" -eq 0 ] && printf '%s' "$RUN_OUT" | grep -Fq 'quickstart: pipeline started. The stack is running.'; then
-    ok "an already-running pipeline permits a quickstart re-run"
+  # START on RUNNING is the session's only refusal, and the real REPL exits 1. Both renderings of
+  # that refusal are covered: the stable code the CLI prints now, written the way 0.9.0 prints it
+  # (code, message, solution), and the legacy identity it printed before the code migration. Faking
+  # only the legacy one is how this case stayed green while every real re-run failed.
+  for code in TS0280001 lifecycle.illegal-transition; do
+    FAKE_CLI_STATUS=1 FAKE_CLI_OUT="error: $code
+  Cannot start a pipeline in state RUNNING.
+  Only certain actions are valid from each state; check the pipeline's current state first." run_phase_fakes
+    unset FAKE_CLI_OUT FAKE_CLI_STATUS
+    if [ "$RUN_RC" -eq 0 ] && printf '%s' "$RUN_OUT" | grep -Fq 'quickstart: pipeline started. The stack is running.'; then
+      ok "an already-running pipeline permits a quickstart re-run ($code)"
+    else
+      bad "an already-running pipeline rejected the re-run ($code, rc=$RUN_RC): $RUN_OUT"
+    fi
+  done
+}
+
+business_readiness_cases() {
+  FAKE_INITIAL_ENTRY=LOGIN FAKE_BUSINESS_READINESS=delayed run_phase_fakes
+  if [ "$RUN_RC" -eq 0 ] && [ -f "$RUN/.business-ready" ] \
+     && [ "$(grep -c '^connectors -o json$' "$RUN/.cli-stdin")" -eq 1 ] \
+     && grep -Fq 'apply source/orders_db.tap.yml' "$RUN/.cli-stdin" \
+     && printf '%s' "$RUN_OUT" | grep -Fq 'waiting for the business services to start'; then
+    ok "waits for the business signal before making one catalog query"
   else
-    bad "an already-running pipeline rejected the re-run (rc=$RUN_RC): $RUN_OUT"
+    bad "the configured stack ran before business readiness (rc=$RUN_RC): $RUN_OUT"
+  fi
+
+  FAKE_INITIAL_ENTRY=LOGIN FAKE_BUSINESS_READINESS=stalled run_phase_fakes
+  if [ "$RUN_RC" -ne 0 ] && [ ! -e "$RUN/.cli-stdin" ] \
+     && printf '%s' "$RUN_OUT" | grep -Fq 'the business services did not finish starting' \
+     && printf '%s' "$RUN_OUT" | grep -Fq 'docker compose logs --tail=80 server' \
+     && printf '%s' "$RUN_OUT" | grep -Fq 'rerun Quickstart from this directory'; then
+    ok "names the stalled business startup and gives log and recovery commands"
+  else
+    bad "stalled startup ran commands or omitted recovery guidance (rc=$RUN_RC): $RUN_OUT"
+  fi
+
+  FAKE_INITIAL_ENTRY=LOGIN FAKE_CATALOG_UNAVAILABLE=yes run_phase_fakes
+  if [ "$RUN_RC" -ne 0 ] && [ "$(grep -c '^connectors -o json$' "$RUN/.cli-stdin")" -eq 1 ] \
+     && printf '%s' "$RUN_OUT" | grep -Fq 'control.storage-unavailable' \
+     && ! grep -Fq 'apply source/orders_db.tap.yml' "$RUN/.cli-stdin"; then
+    ok "reports a catalog refusal after readiness without retrying or applying"
+  else
+    bad "catalog refusal was retried, hidden, or ignored (rc=$RUN_RC): $RUN_OUT"
   fi
 }
+
+browser_gateway_cases() {
+  FAKE_INITIAL_ENTRY=LOGIN FAKE_BUSINESS_READINESS=delayed FAKE_GATEWAY=detached run_phase_fakes
+  if [ "$RUN_RC" -eq 0 ] && [ -f "$RUN/.gateway-calls" ] \
+     && [ "$(cat "$RUN/.gateway-calls")" = "$(printf 'restart\nhealth\nhealth')" ] \
+     && [ "$(grep -c '^connectors -o json$' "$RUN/.cli-stdin")" -eq 1 ]; then
+    ok "restarts the detached browser gateway once and waits for the proxy before querying the catalog"
+  else
+    bad "the detached browser gateway did not recover before the catalog query (rc=$RUN_RC): $RUN_OUT"
+  fi
+
+  for gateway in '' healthy independent; do
+    FAKE_INITIAL_ENTRY=LOGIN FAKE_GATEWAY="$gateway" run_phase_fakes
+    if [ "$RUN_RC" -eq 0 ] && [ ! -e "$RUN/.gateway-calls" ]; then
+      ok "skips gateway recovery on a re-run in the ${gateway:-missing} gateway case"
+    else
+      bad "unexpected recovery for the ${gateway:-missing} gateway configuration (rc=$RUN_RC): $RUN_OUT"
+    fi
+  done
+
+  FAKE_INITIAL_ENTRY=LOGIN FAKE_GATEWAY=stalled run_phase_fakes
+  if [ "$RUN_RC" -ne 0 ] && [ -f "$RUN/.gateway-calls" ] \
+     && [ "$(cat "$RUN/.gateway-calls")" = "$(printf 'restart\nhealth\nhealth\nhealth\nhealth\nhealth')" ] \
+     && [ "$(grep -c '^connectors -o json$' "$RUN/.cli-stdin")" -eq 1 ] \
+     && printf '%s\n' "$RUN_OUT" | grep -Fxq 'error: TS0330018'; then
+    ok "bounds the gateway health wait and lets the CLI report a remaining connection failure"
+  else
+    bad "the gateway health wait did not preserve the CLI failure (rc=$RUN_RC): $RUN_OUT"
+  fi
+}
+
+if [ "${1:-}" = --business-readiness ]; then
+  business_readiness_cases
+  [ "$FAIL" -eq 0 ]
+  exit $?
+fi
+
+if [ "${1:-}" = --browser-gateway ]; then
+  browser_gateway_cases
+  [ "$FAIL" -eq 0 ]
+  exit $?
+fi
 
 # Run only this regression, sharing the suite's local assets and run-phase fakes.
 if [ "${1:-}" = --running-rerun ]; then
@@ -461,15 +630,15 @@ fi
 
 redacted_stdin() { cat "$RUN/.cli-stdin"; }
 
-if grep -q 'register \.\./postgres-connector.jar' "$RUN/.cli-stdin" 2>/dev/null \
+if grep -q '^connectors -o json$' "$RUN/.cli-stdin" 2>/dev/null \
    && grep -q 'discover-schema fulfillment_db' "$RUN/.cli-stdin" 2>/dev/null \
    && grep -q 'apply source/fulfillment_db.tap.yml' "$RUN/.cli-stdin" 2>/dev/null; then
   ok "drives the second engine's connector, source and discovery too"
 else
   bad "the second engine is not driven: $(redacted_stdin)"
 fi
-if grep -q 'register \.\./mysql-connector.jar' "$RUN/.cli-stdin" 2>/dev/null && grep -q '^apply' "$RUN/.cli-stdin" 2>/dev/null && grep -q 'start order_pipeline' "$RUN/.cli-stdin" 2>/dev/null; then
-  ok "drives register / apply / start through the REPL"
+if ! grep -q '^register ' "$RUN/.cli-stdin" && grep -q '^apply' "$RUN/.cli-stdin" 2>/dev/null && grep -q 'start order_pipeline' "$RUN/.cli-stdin" 2>/dev/null; then
+  ok "applies and starts using the preinstalled connectors"
 else
   bad "online verbs not driven: $(redacted_stdin)"
 fi
@@ -644,12 +813,30 @@ fi
 
 # The three-layer storage setup must finish before first-admin and login.
 run_phase_fakes
-if [ "$RUN_RC" -eq 0 ] && jq -e '.layer == "CACHE" and .candidate.configuration.database == "tapstate_config" and .candidate.cache.database == "tapstate_cache" and .candidate.master.database == "views"' "$RUN/.storage-test" >/dev/null \
-   && jq -e '.testStamps.CACHE == "storage-test-proof"' "$RUN/.storage-commit" >/dev/null \
+if [ "$RUN_RC" -eq 0 ] && jq -e '.layer == "CACHE" and .acceptCacheProfile == true and .candidate.configuration.database == "tapstate_config" and .candidate.cache.database == "tapstate_cache" and .candidate.master.database == "views"' "$RUN/.storage-test" >/dev/null \
+   && jq -e '.testStamps.CACHE == "storage-test-proof" and (has("confirmSlowCache") | not)' "$RUN/.storage-commit" >/dev/null \
    && jq -e --arg pw "$RUN_PW" '.username == "smoke-owner" and .password == $pw' "$RUN/.first-admin-request" >/dev/null; then
   ok "tests the bundled MongoDB, commits storage and creates the requested administrator"
 else
   bad "native setup did not complete as expected (rc=$RUN_RC): $RUN_OUT"
+fi
+
+FAKE_CACHE_PROFILE=OLD run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && [ -f "$RUN/.storage-profile-requested" ] \
+   && jq -e '(has("acceptCacheProfile") | not)' "$RUN/.storage-test" >/dev/null \
+   && jq -e '.testStamps.CACHE == "storage-test-proof" and (has("confirmSlowCache") | not)' "$RUN/.storage-commit" >/dev/null; then
+  ok "retries an older server's unsupported profile field with the original request"
+else
+  bad "legacy CACHE setup did not fall back correctly (rc=$RUN_RC): $RUN_OUT"
+fi
+
+FAKE_CACHE_PROFILE=SLOW run_phase_fakes
+if [ "$RUN_RC" -ne 0 ] && [ ! -e "$RUN/.storage-commit" ] \
+   && printf '%s' "$RUN_OUT" | grep -Fq 'CACHE test write: 55 ms' \
+   && printf '%s' "$RUN_OUT" | grep -Fq 'Rerun Quickstart in a terminal'; then
+  ok "reports slow CACHE measurements and requires consent before committing without a terminal"
+else
+  bad "headless slow CACHE setup omitted measurements or proceeded (rc=$RUN_RC): $RUN_OUT"
 fi
 
 FAKE_INITIAL_ENTRY=UNAVAILABLE run_phase_fakes
@@ -661,7 +848,7 @@ fi
 
 FAKE_ADMIN_FAILURE=yes run_phase_fakes
 if [ "$RUN_RC" -ne 0 ] && [ ! -e "$RUN/.cli-stdin" ] \
-   && printf '%s' "$RUN_OUT" | grep -q 'HTTP 403, control.bootstrap-forbidden'; then
+   && printf '%s' "$RUN_OUT" | grep -q 'HTTP 403, TS0210017'; then
   ok "reports the administrator setup refusal before driving the CLI"
 else
   bad "the administrator setup refusal was lost (rc=$RUN_RC): $RUN_OUT"
@@ -671,14 +858,18 @@ fi
 # fails 30 seconds later on "did not reach the target (0 of 5 rows)", which sends the reader to the server
 # log to investigate a pipeline that was never started. The discriminating part is that the run below
 # delivers its rows: a check that merely required a non-zero exit would pass on the row count alone.
-FAKE_CLI_OUT='error: control.auth-failed' run_phase_fakes
-unset FAKE_CLI_OUT
-if [ "$RUN_RC" -ne 0 ] && printf '%s' "$RUN_OUT" | grep -q 'could not log in' \
-   && ! printf '%s' "$RUN_OUT" | grep -q 'did not reach the target'; then
-  ok "an auth failure is diagnosed as an auth failure, not as an empty target"
-else
-  bad "auth failure not named at the point it happened (rc=$RUN_RC): $RUN_OUT"
-fi
+for auth_code in control.auth-failed TS0210002 cli.not-authenticated TS0330021; do
+  for auth_status in 0 1; do
+    FAKE_CLI_OUT="error: $auth_code" FAKE_CLI_STATUS="$auth_status" run_phase_fakes
+    unset FAKE_CLI_OUT FAKE_CLI_STATUS
+    if [ "$RUN_RC" -ne 0 ] && printf '%s' "$RUN_OUT" | grep -q 'could not log in' \
+       && ! printf '%s' "$RUN_OUT" | grep -q 'did not reach the target'; then
+      ok "auth failure $auth_code with exit $auth_status retains credential recovery guidance"
+    else
+      bad "auth failure $auth_code with exit $auth_status not named at the point it happened (rc=$RUN_RC): $RUN_OUT"
+    fi
+  done
+done
 
 FAKE_INITIAL_ENTRY=LOGIN run_phase_fakes
 if [ "$RUN_RC" -eq 0 ] && [ -f "$RUN/.cli-stdin" ] && [ ! -e "$RUN/.first-admin-request" ] \
@@ -735,12 +926,14 @@ fi
 # A re-run reaches the same START refusal as the real lifecycle machine. Only that
 # exact diagnostic is benign; another failed verb in the session must still stop it.
 running_rerun_case
+business_readiness_cases
+browser_gateway_cases
 for refusal in 'error: connector.not-registered' \
-               'error: lifecycle.illegal-transition
+               'error: TS0280001
   Cannot start a pipeline in state FAILED.' \
                'request failed: 127.0.0.1:8080 is unreachable'; do
   for cli_status in 0 1; do
-    FAKE_CLI_STATUS="$cli_status" FAKE_CLI_OUT="error: lifecycle.illegal-transition
+    FAKE_CLI_STATUS="$cli_status" FAKE_CLI_OUT="error: TS0280001
   Cannot start a pipeline in state RUNNING.
 $refusal" run_phase_fakes
     unset FAKE_CLI_OUT FAKE_CLI_STATUS
@@ -758,7 +951,7 @@ done
 for cli_status in 1 2 137; do
   cli_output=""
   if [ "$cli_status" -ne 1 ]; then
-    cli_output="error: lifecycle.illegal-transition
+    cli_output="error: TS0280001
   Cannot start a pipeline in state RUNNING."
   fi
   FAKE_CLI_STATUS="$cli_status" FAKE_CLI_OUT="$cli_output" run_phase_fakes
@@ -845,6 +1038,40 @@ if [ "$kept" = 1 ] && grep -q '"TAPSTATE_TOKEN": "tsk_second"' "$config"; then
   ok "a re-run keeps an accepted agent token and replaces a rejected one"
 else
   bad "agent token re-run handling (kept=$kept): $(sed 's/"TAPSTATE_TOKEN": "[^"]*"/<token>/' "$config" 2>/dev/null)"
+fi
+
+# A re-run keeps the session signing key: a new one would sign every browser out.
+key_before="$(cat "$RUN/.env" 2>/dev/null)"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && [ -n "$key_before" ] && [ "$(cat "$RUN/.env")" = "$key_before" ]; then
+  ok "a re-run keeps the session signing key"
+else
+  bad "a re-run changed or lost the session signing key (rc=$RUN_RC)"
+fi
+
+# An .env the user edited: world-readable, the key left blank, and a last line with no newline. The
+# blank key is replaced (the server would otherwise sign with a new key each start), the other setting
+# keeps its value instead of swallowing the key, and the file ends owner-only.
+chmod 644 "$RUN/.env"
+printf 'TAPSTATE_JWT_SECRET=\nCOMPOSE_PROJECT_NAME=demo' > "$RUN/.env"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && grep -qx 'COMPOSE_PROJECT_NAME=demo' "$RUN/.env" \
+   && [ "$(grep -c '^TAPSTATE_JWT_SECRET=' "$RUN/.env")" = 1 ] \
+   && grep -Eqx 'TAPSTATE_JWT_SECRET=[0-9a-f]{64}' "$RUN/.env" \
+   && [ -n "$(find "$RUN/.env" -perm 600)" ]; then
+  ok "a blank signing key is replaced, the line before it kept, and .env made owner-only"
+else
+  bad "an edited .env was not repaired (rc=$RUN_RC): $(sed 's/=[0-9a-f]\{64\}$/=<key>/' "$RUN/.env" 2>/dev/null)"
+fi
+
+# A key that is already there is kept even when the file was world-readable; only the mode changes.
+chmod 644 "$RUN/.env"
+key_before="$(cat "$RUN/.env")"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && [ "$(cat "$RUN/.env")" = "$key_before" ] && [ -n "$(find "$RUN/.env" -perm 600)" ]; then
+  ok "an existing signing key is kept and its world-readable .env made owner-only"
+else
+  bad "an existing world-readable .env was not tightened or lost its key (rc=$RUN_RC)"
 fi
 
 # The agent path is extra. A server that issues no token still ends in the demo's success, with the
@@ -1020,16 +1247,7 @@ else
 fi
 
 # --- a dropped transfer leaves no stump, and the run survives one -----------------------------------
-# Reported from a from-scratch install of a published release: the postgres jar transfer dropped
-# mid-flight three runs in a row, at three different offsets. Two things then went wrong, and the
-# second is the expensive one. The transfer wrote in place, so the partial bytes landed at the real
-# path; the guard below is `[ -f ... ] ||`, existence only, so every later run read the stump as
-# "already have it" and never re-fetched it. The stack came up with a corrupt connector and the
-# failure surfaced three steps downstream, naming a remedy that was the step that had just failed.
-#
-# The fake curl reproduces the drop rather than describing it: it writes a few bytes to wherever -o
-# points and exits 18 (partial file), the code the real one gave, for the first $FAIL_TIMES attempts
-# at that URL. Every other transfer is passed through to the real curl untouched.
+# Drop the PostgreSQL seed SQL transfer to check partial-file recovery for an asset the demo fetches.
 REAL_CURL="$(command -v curl 2>/dev/null || true)"
 DROP_DIR="$(mktemp -d)"
 cat > "$DROP_DIR/curl" <<EOF
@@ -1041,11 +1259,11 @@ for a in "\$@"; do
   prev="\$a"
 done
 case "\$url" in
-  *postgres-connector.jar)
+  *01-shipments.sql)
     n=0; [ -f "$DROP_DIR/n" ] && n="\$(cat "$DROP_DIR/n")"
     if [ "\$n" -lt "\$(cat "$DROP_DIR/fail_times")" ]; then
       echo "\$((n + 1))" > "$DROP_DIR/n"
-      [ -n "\$out" ] && printf 'fake-pos' > "\$out"
+      [ -n "\$out" ] && head -c 8 "$QS_STUB/deploy/quickstart/postgres-init/01-shipments.sql" > "\$out"
       echo "curl: (18) Transferred a partial file" >&2
       exit 18
     fi ;;
@@ -1053,7 +1271,7 @@ esac
 exec "$REAL_CURL" "\$@"
 EOF
 chmod +x "$DROP_DIR/curl"
-JAR_BYTES="$(wc -c < "$QS_STUB/connectors-preview/postgres-connector.jar" | tr -d ' ')"
+SEED_BYTES="$(wc -c < "$QS_STUB/deploy/quickstart/postgres-init/01-shipments.sql" | tr -d ' ')"
 
 if [ -z "$REAL_CURL" ]; then
   bad "no curl on PATH, so the dropped-transfer cases never ran"
@@ -1063,10 +1281,10 @@ else
   CURL_SHIM="$DROP_DIR/curl"; echo 1 > "$DROP_DIR/fail_times"; rm -f "$DROP_DIR/n"
   run_prepare Linux x86_64 glibc
   DROP1="$DEMO"
-  if [ "$RC" -eq 0 ] && cmp -s "$DROP1/postgres-connector.jar" "$QS_STUB/connectors-preview/postgres-connector.jar"; then
+  if [ "$RC" -eq 0 ] && cmp -s "$DROP1/postgres-init/01-shipments.sql" "$QS_STUB/deploy/quickstart/postgres-init/01-shipments.sql"; then
     ok "a transfer that drops once is retried, and the run completes on its own"
   else
-    bad "one dropped transfer ended the run (rc=$RC, jar=$(wc -c < "$DROP1/postgres-connector.jar" 2>/dev/null | tr -d ' ') of $JAR_BYTES bytes)"
+    bad "one dropped transfer ended the run (rc=$RC, seed=$(wc -c < "$DROP1/postgres-init/01-shipments.sql" 2>/dev/null | tr -d ' ') of $SEED_BYTES bytes)"
   fi
 
   # A link that never recovers. The run must fail -- but it must not leave a partial file at the real
@@ -1074,20 +1292,20 @@ else
   CURL_SHIM="$DROP_DIR/curl"; echo 99 > "$DROP_DIR/fail_times"; rm -f "$DROP_DIR/n"
   run_prepare Linux x86_64 glibc
   DROP2="$DEMO"
-  if [ "$RC" -ne 0 ] && [ ! -f "$DROP2/postgres-connector.jar" ]; then
+  if [ "$RC" -ne 0 ] && [ ! -f "$DROP2/postgres-init/01-shipments.sql" ]; then
     ok "a transfer that never completes leaves nothing at the final path"
   else
-    bad "a stump survived a failed transfer (rc=$RC, $(wc -c < "$DROP2/postgres-connector.jar" 2>/dev/null | tr -d ' ') of $JAR_BYTES bytes at the real path)"
+    bad "a stump survived a failed transfer (rc=$RC, $(wc -c < "$DROP2/postgres-init/01-shipments.sql" 2>/dev/null | tr -d ' ') of $SEED_BYTES bytes at the real path)"
   fi
 
   # And the run after it recovers, which is the half the user actually hits: same directory, working
   # link, no manual deletion. Under the old guard the stump was read as "already have it" forever.
   CURL_SHIM=""
   run_prepare Linux x86_64 glibc "$DROP2"
-  if [ "$RC" -eq 0 ] && cmp -s "$DROP2/postgres-connector.jar" "$QS_STUB/connectors-preview/postgres-connector.jar"; then
-    ok "re-running after a failed transfer re-fetches the jar instead of accepting the stump"
+  if [ "$RC" -eq 0 ] && cmp -s "$DROP2/postgres-init/01-shipments.sql" "$QS_STUB/deploy/quickstart/postgres-init/01-shipments.sql"; then
+    ok "re-running after a failed transfer re-fetches the seed instead of accepting the stump"
   else
-    bad "the re-run did not recover the jar (rc=$RC, $(wc -c < "$DROP2/postgres-connector.jar" 2>/dev/null | tr -d ' ') of $JAR_BYTES bytes): $OUT"
+    bad "the re-run did not recover the seed (rc=$RC, $(wc -c < "$DROP2/postgres-init/01-shipments.sql" 2>/dev/null | tr -d ' ') of $SEED_BYTES bytes): $OUT"
   fi
   CURL_SHIM=""
 fi
@@ -1130,8 +1348,7 @@ else
       TAPSTATE_VERSION="$VERSION" \
       TAPSTATE_BASE_URL="file://$CLI_STUB" \
       TAPSTATE_QUICKSTART_BASE_URL="file://$QS_STUB" \
-      TAPSTATE_CONNECTORS_URL="file://$QS_STUB/connectors-preview" \
-      TAPSTATE_QUICKSTART_PREPARE_ONLY=1 \
+        TAPSTATE_QUICKSTART_PREPARE_ONLY=1 \
       TAPSTATE_TELEMETRY_URL="$SINK_URL" \
       sh "$DEMO/quickstart.sh" >"$outf" 2>"$errf" )
     rm -rf "$shim"

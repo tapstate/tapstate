@@ -30,8 +30,8 @@ import java.io.Serializable;
 public interface SinkAck extends Serializable {
 
     /**
-     * Advances {@code chain}'s durable watermark to {@code position}. The caller only ever advances, never
-     * lowers, so the store persists what it is given.
+     * Reports that the target has confirmed progress through {@code position}. An implementation may buffer
+     * the report, and a caller that requires durability uses {@link #flush(boolean)} with {@code true}.
      */
     void advance(String chain, ChainPosition position);
 
@@ -59,7 +59,7 @@ public interface SinkAck extends Serializable {
         bounded(chain, through);
     }
 
-    /** Saves any due progress, or the final confirmed prefix when the input has ended. */
+    /** Offers any due progress and checks prior failures, or waits for the final confirmed prefix to commit. */
     default void flush(boolean complete) { }
 
     /** Saves pending progress on shutdown while the original writer is still authorized. */
@@ -76,4 +76,16 @@ public interface SinkAck extends Serializable {
     /** Local metadata receipt after this actual writer's initialization; not a commit or source ACK. */
     default void started(long jobId, long executionId) {}
     default void started(long jobId, long executionId, WorkloadClaimFence fence) { started(jobId, executionId); }
+
+    /** The writer was initialized with empty delivery counters at this time. */
+    default void started(long jobId, long executionId, long countingSinceMillis) { started(jobId, executionId); }
+
+    record Output(long atMillis, long rows, long bytes, long cdcCount, long cdcMillis) implements Serializable {}
+
+    /** The existing confirmed snapshot bound, with the writer's cumulative output at that boundary. */
+    default void snapshotBounded(String chain, SourceOrder through, Output output) { bounded(chain, through); }
+
+    default void snapshotBounded(String chain, SourceOrder through, Output output, WorkloadClaimFence fence) {
+        bounded(chain, through, fence);
+    }
 }

@@ -236,6 +236,28 @@ class StorageSetupServiceTest {
         assertThat(f.binding.inserts).isZero();
     }
 
+    @Test void failedRetestRevokesThePreviousProofForTheSameCandidate() {
+        var fixture = new Fixture();
+        var refusing = new java.util.concurrent.atomic.AtomicBoolean();
+        fixture.probe = new StorageConnectionProbe() {
+            @Override public StorageBinding.Connection normalize(StorageBinding.Connection input) { return input; }
+            @Override public void test(StorageBinding.Connection input) {}
+            @Override public CacheTestResult testCache(StorageBinding.Connection input) {
+                return refusing.get() ? CacheTestResult.occupied(null) : CacheTestResult.emptyDatabase();
+            }
+        };
+        var service = fixture.service();
+        var original = fixture.tested(service, CANDIDATE);
+        refusing.set(true);
+        assertThatThrownBy(() -> service.test(SCOPE, () -> {}, CANDIDATE, StorageSetupService.Layer.CACHE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_CACHE_DATABASE_OCCUPIED));
+        refusing.set(false);
+        assertThatThrownBy(() -> service.commit("owner", SCOPE, () -> {}, CANDIDATE, original))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_TEST_REQUIRED));
+    }
+
     @Test void aCacheProofDoesNotDependOnTheUncontactedMasterCandidate() {
         var f = new Fixture(); var service = f.service();
         var stamp = service.test(SCOPE, () -> {}, CANDIDATE, StorageSetupService.Layer.CACHE).testStamp();
@@ -248,9 +270,35 @@ class StorageSetupServiceTest {
     @Test void cloudConfigurationIsServerOwnedAndNeverRequiredFromTheBrowser() {
         var f = new Fixture(); f.mode = StorageBinding.Mode.CLOUD;
         var service = f.service();
-        var cache = new StorageBinding.Connection(StorageBinding.Connection.Kind.ATLAS, "mongodb://user:secret@customer/cache?tls=true", "cache", null);
-        var master = new StorageBinding.Connection(StorageBinding.Connection.Kind.ATLAS, "mongodb://user:secret@customer/master?tls=true", "master", null);
+        var cache = new StorageBinding.Connection(StorageBinding.Connection.Kind.ATLAS, "mongodb+srv://user:secret@customer/cache?tls=true", "cache", null);
+        var master = new StorageBinding.Connection(StorageBinding.Connection.Kind.ATLAS, "mongodb+srv://user:secret@customer/master?tls=true", "master", null);
         assertThatCode(() -> service.test(SCOPE, () -> {}, new StorageSetupService.Candidate(null, cache, master), StorageSetupService.Layer.CACHE))
+                .doesNotThrowAnyException();
+    }
+
+    @Test void aCloudCandidateCanBindAPlainMongodbConnection() {
+        var f = new Fixture(); f.mode = StorageBinding.Mode.CLOUD;
+        var cache = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, "mongodb://user:secret@customer/cache", "cache", null);
+        var master = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB, "mongodb://user:secret@customer/master", "master", null);
+        var candidate = new StorageSetupService.Candidate(null, cache, master);
+        var service = f.service();
+        var stamps = f.tested(service, candidate);
+        assertThat(service.commit("owner", SCOPE, () -> {}, candidate, stamps).bindingVersion()).isEqualTo(1);
+        assertThat(f.binding.inserts).isEqualTo(1);
+    }
+
+    @Test void aCloudCandidateKeepsTheDeclaredKindRegardlessOfItsUriScheme() {
+        var f = new Fixture(); f.mode = StorageBinding.Mode.CLOUD;
+        var service = f.service();
+        var srvAsMongodb = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
+                "mongodb+srv://user:secret@customer/cache", "cache", null);
+        assertThatCode(() -> service.test(SCOPE, () -> {},
+                new StorageSetupService.Candidate(null, srvAsMongodb, connection("master")), StorageSetupService.Layer.CACHE))
+                .doesNotThrowAnyException();
+        var plainAsAtlas = new StorageBinding.Connection(StorageBinding.Connection.Kind.ATLAS,
+                "mongodb://user:secret@customer/cache", "cache", null);
+        assertThatCode(() -> service.test(SCOPE, () -> {},
+                new StorageSetupService.Candidate(null, plainAsAtlas, connection("master")), StorageSetupService.Layer.CACHE))
                 .doesNotThrowAnyException();
     }
 
@@ -419,4 +467,57 @@ class StorageSetupServiceTest {
                     assertThat(refused.args().toString()).doesNotContain("sentinel-secret"); assertThat(refused.getCause()).isNull();
                 });
     }
+    @Test void aLegacyProbeFailureCannotInjectItsOperationIdentityOrMessageIntoLogs() {
+        var f = new Fixture();
+        var unsafe = new StorageSetupScope("cluster", "installation", "unsafe\noperation-secret", 2);
+        f.states.state = new StorageSetupStateStore.Status(unsafe, StorageSetupStateStore.Phase.CONFIG_PREPARED, 0);
+        f.probe = new StorageConnectionProbe() {
+            @Override public StorageBinding.Connection normalize(StorageBinding.Connection input) { return input; }
+            @Override public void test(StorageBinding.Connection input) { throw new TapstateException(IoError.STORE_UNAUTHORIZED, Map.of("secret", "credential-sentinel"), null); }
+            @Override public CacheTestResult testCache(StorageBinding.Connection input) { test(input); return CacheTestResult.emptyDatabase(); }
+        };
+        var logger = java.util.logging.Logger.getLogger(StorageSetupService.class.getName());
+        var records = new ArrayList<java.util.logging.LogRecord>();
+        var handler = new java.util.logging.Handler() {
+            @Override public void publish(java.util.logging.LogRecord record) { records.add(record); }
+            @Override public void flush() {}
+            @Override public void close() {}
+        };
+        logger.addHandler(handler);
+        try {
+            assertThatThrownBy(() -> f.service().test(unsafe, () -> {}, CANDIDATE, StorageSetupService.Layer.CACHE))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.args())
+                            .containsEntry("layer", "CACHE").containsEntry("causeCode", IoError.STORE_UNAUTHORIZED.code()));
+            assertThat(records).singleElement().satisfies(record -> assertThat(record.getMessage())
+                    .contains("operationId=unavailable", "generation=2", "layer=CACHE", "step=UNAVAILABLE")
+                    .doesNotContain("operation-secret", "credential-sentinel"));
+        } finally { logger.removeHandler(handler); }
+    }
+
+    @Test void aTypedProbeFailureLogsItsEvidenceBesideTheVerifiedOperation() {
+        var f = new Fixture();
+        f.probe = new StorageConnectionProbe() {
+            @Override public StorageBinding.Connection normalize(StorageBinding.Connection input) { return input; }
+            @Override public void test(StorageBinding.Connection input) {
+                throw new StorageProbeFailure(IoError.STORE_UNAUTHORIZED, Map.of(), StorageProbeFailure.Step.CONNECT,
+                        StorageProbeFailure.DriverType.SECURITY, -4, StorageProbeFailure.DriverType.COMMAND, 18);
+            }
+            @Override public CacheTestResult testCache(StorageBinding.Connection input) { test(input); return CacheTestResult.emptyDatabase(); }
+        };
+        var logger = java.util.logging.Logger.getLogger(StorageSetupService.class.getName());
+        var records = new ArrayList<java.util.logging.LogRecord>();
+        var handler = new java.util.logging.Handler() {
+            @Override public void publish(java.util.logging.LogRecord record) { records.add(record); }
+            @Override public void flush() {}
+            @Override public void close() {}
+        };
+        logger.addHandler(handler);
+        try {
+            assertThatThrownBy(() -> f.service().test(SCOPE, () -> {}, CANDIDATE, StorageSetupService.Layer.CACHE))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(records).singleElement().satisfies(record -> assertThat(record.getMessage())
+                    .contains("operationId=operation", "generation=1", "layer=CACHE", "step=CONNECT", "cause_code=18"));
+        } finally { logger.removeHandler(handler); }
+    }
+
 }

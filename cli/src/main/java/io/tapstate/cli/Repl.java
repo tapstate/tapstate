@@ -1,5 +1,26 @@
 package io.tapstate.cli;
 
+import io.tapstate.core.catalog.TapstateCatalog;
+import io.tapstate.core.catalog.ConfigField;
+import io.tapstate.core.model.FromRef;
+import io.tapstate.core.model.ViewBlock;
+import io.tapstate.core.model.canonical.CanonicalWriter;
+import org.jline.builtins.InteractiveCommandGroup;
+import org.jline.builtins.PosixCommandGroup;
+import org.jline.shell.Command;
+import org.jline.shell.Shell;
+import org.jline.shell.ShellBuilder;
+import org.jline.shell.impl.DefaultCommandDispatcher;
+import org.jline.shell.impl.SimpleCommandGroup;
+import org.jline.utils.AttributedStringBuilder;
+import org.jline.utils.AttributedStyle;
+import java.net.URISyntaxException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.LinkedHashSet;
+import java.util.HexFormat;
+
 import io.tapstate.core.dsl.DslException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.dsl.Interpolator;
@@ -8,6 +29,7 @@ import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.lifecycle.LegacyPositionEncoding;
 import io.tapstate.core.lifecycle.PipelineStateInventory;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.core.schema.SchemaNavigator;
@@ -26,15 +48,11 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.UncheckedIOException;
 import java.net.URI;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -161,12 +179,19 @@ final class Repl {
      * The refusal a resume gets when the pipeline's definition was edited while it ran. Matched by code
      * rather than by message: the message is prose for a person, and this is a branch.
      */
-    private static final String INCOMPATIBLE_REVISION = "lifecycle.incompatible-revision";
+    private static final String INCOMPATIBLE_REVISION =
+            io.tapstate.core.common.LifecycleErrorDefinitions.INCOMPATIBLE_REVISION.code();
+    private static final String LEGACY_INCOMPATIBLE_REVISION = "lifecycle.incompatible-revision";
 
     private static final Set<String> BUSY_CODES =
-            Set.of("connector.instances-busy", "connector.instance-limit-reached");
+            Set.of("connector.instances-busy", "connector.instance-limit-reached",
+                    io.tapstate.core.common.ConnectorErrorDefinitions.INSTANCES_BUSY.code(),
+                    io.tapstate.core.common.ConnectorErrorDefinitions.INSTANCE_LIMIT_REACHED.code());
 
     /** The word that keeps everything, and the words that only say "do not ask me". */
+    private static final String WORKBENCH_REMOTE_REJECTED_CODE = "workbench.remote-rejected";
+    private static final String WORKBENCH_REMOTE_REJECTED_MESSAGE = "Request rejected";
+
     private static final String KEEP_STATE = "--keep-state";
     private static final Set<String> STOP_OPTIONS = Set.of(KEEP_STATE, "-y", "--non-interactive");
     private static final Set<String> RESTART_OPTIONS = Set.of("--rerun", "-y", "--yes", "--non-interactive");
@@ -182,7 +207,7 @@ final class Repl {
     private static final List<String> ONLINE_VERBS = List.of(
             "apply", "get", "delete", "ls", "start", "stop", "pause", "resume", "restart", "status", "metrics",
             "snapshot", "logs", "position", "test", "test-result", "discover-schema", "schema", "register",
-            "connectors", "cluster", "token", "derived-schema", "explain", "storage", "configuration");
+            "connectors", "cluster", "token", "derived-schema", "aggregate", "explain", "storage", "configuration");
 
     private final CommandLine commandLine;
 
@@ -326,7 +351,8 @@ final class Repl {
     /** Whether this verb can be routed to the control plane when a context resolves. */
     static boolean isOnlineVerb(String verb) {
         return ONLINE_VERBS.contains(verb) || Cli.LIVE_VIEW_VERBS.contains(verb)
-                || Cli.COMPOSITE_VERBS.contains(verb) || verb.equals("auth") || verb.equals("context");
+                || Cli.COMPOSITE_VERBS.contains(verb) || verb.equals(Cli.DATA_BROWSER_VERB)
+                || verb.equals("auth") || verb.equals("context");
     }
 
     /** The live-view verb this line opens with, or null when it opens with something else. */
@@ -375,6 +401,860 @@ final class Repl {
     /** The current session workspace. */
     Path workdir() {
         return workdir;
+    }
+
+    /** Registers one connector jar or the direct jar children of a connector directory for the workbench. */
+    private synchronized WorkbenchActionGateway.ConnectorRegisterResult registerConnectorFromWorkbench(Path input) {
+        if (!session.isConnected() || !session.isAuthenticated()) {
+            return new WorkbenchActionGateway.ConnectorRegisterResult.Unavailable();
+        }
+        Path artifactPath = (input.isAbsolute() ? input : workdir.resolve(input)).normalize();
+        if (!Files.exists(artifactPath)) {
+            return new WorkbenchActionGateway.ConnectorRegisterResult.Rejected(
+                    "Connector path does not exist: " + input);
+        }
+        List<Path> artifacts;
+        if (Files.isDirectory(artifactPath)) {
+            try (Stream<Path> entries = Files.list(artifactPath)) {
+                artifacts = entries.filter(Files::isRegularFile)
+                        .filter(path -> path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".jar"))
+                        .sorted()
+                        .toList();
+            } catch (IOException unavailable) {
+                return new WorkbenchActionGateway.ConnectorRegisterResult.Rejected(
+                        "Cannot read connector directory: " + unavailable.getMessage());
+            }
+            if (artifacts.isEmpty()) {
+                return new WorkbenchActionGateway.ConnectorRegisterResult.Rejected(
+                        "No connector jars found in " + input);
+            }
+        } else {
+            artifacts = List.of(artifactPath);
+        }
+
+        int registered = 0;
+        int alreadyRegistered = 0;
+        List<String> failures = new ArrayList<>();
+        for (Path artifactPathEntry : artifacts) {
+            byte[] artifact;
+            try {
+                artifact = Files.readAllBytes(artifactPathEntry);
+            } catch (IOException unreadable) {
+                failures.add(artifactPathEntry.getFileName() + ": " + unreadable.getMessage());
+                continue;
+            }
+            byte[] upload = artifact;
+            ConnectorRegisterOutcome outcome = withFailover(
+                    () -> controlPlane.register(session.landingNode(), session.credential(), upload),
+                    candidate -> candidate instanceof ConnectorRegisterOutcome.Unreachable);
+            switch (outcome) {
+                case ConnectorRegisterOutcome.Registered result -> {
+                    if (result.connector().newlyRegistered()) {
+                        registered++;
+                    } else {
+                        alreadyRegistered++;
+                    }
+                }
+                case ConnectorRegisterOutcome.Rejected result ->
+                        failures.add(artifactPathEntry.getFileName() + ": " + result.message());
+                case ConnectorRegisterOutcome.TimedOut ignored ->
+                        failures.add(artifactPathEntry.getFileName() + ": request timed out");
+                case ConnectorRegisterOutcome.Unreachable ignored -> {
+                    return new WorkbenchActionGateway.ConnectorRegisterResult.Unreachable();
+                }
+            }
+        }
+        return new WorkbenchActionGateway.ConnectorRegisterResult.Registered(
+                registered, alreadyRegistered, failures);
+    }
+
+    /** The structured, silent read boundary used by the full-screen workbench. */
+    WorkbenchDataSource workbenchDataSource() {
+        return this::loadWorkbenchSnapshot;
+    }
+
+    /** The typed context and authentication boundary used by the full-screen workbench. */
+    WorkbenchActionGateway workbenchActionGateway() {
+        return new WorkbenchActionGateway() {
+            @Override
+            public List<ContextOption> contexts() {
+                return workbenchContextOptions();
+            }
+
+            @Override
+            public ContextResult selectContext(String name) {
+                return selectWorkbenchContext(name);
+            }
+
+            @Override
+            public ContextResult createContext(String name, URI server, boolean verifyTls) {
+                return createWorkbenchContext(name, server, verifyTls);
+            }
+
+            @Override
+            public ContextDeleteResult deleteContext(String name) {
+                return deleteWorkbenchContext(name);
+            }
+
+            @Override
+            public LoginResult login(LoginRequest request, SecretBuffer password) {
+                return loginFromWorkbench(request, password);
+            }
+
+            @Override
+            public FileReadResult readWorkspaceFile(Path relativePath) {
+                try {
+                    Path file = resolveWorkbenchFile(relativePath);
+                    return new FileReadResult.Loaded(relativePath.normalize(), Files.readString(file));
+                } catch (IOException | RuntimeException unavailable) {
+                    return new FileReadResult.Unavailable();
+                }
+            }
+
+            @Override
+            public FileWriteResult writeWorkspaceFile(Path relativePath, String content) {
+                try {
+                    Path file = resolveWorkbenchFile(relativePath);
+                    Files.writeString(file, content);
+                    return new FileWriteResult.Saved();
+                } catch (IOException | RuntimeException unavailable) {
+                    return new FileWriteResult.Unavailable();
+                }
+            }
+
+            @Override
+            public SourceCatalogResult sourceCatalog() {
+                try {
+                    TapstateCatalog catalog = TapstateCatalog.load();
+                    List<SourceConnector> connectors = catalog.ids().stream()
+                            .map(id -> new SourceConnector(id, SourceScaffold.modes(catalog.byId(id)),
+                                    catalog.byId(id).config().stream().map(Repl::sourceConfigField).toList()))
+                            .toList();
+                    return new SourceCatalogResult.Ready(new SourceCatalog(connectors));
+                } catch (RuntimeException unavailable) {
+                    return new SourceCatalogResult.Unavailable();
+                }
+            }
+
+            @Override
+            public ConnectorRegisterResult registerConnector(Path path) {
+                return registerConnectorFromWorkbench(path);
+            }
+
+            @Override
+            public SourcePreviewResult previewSource(SourceDraft draft) {
+                try {
+                    return new SourcePreviewResult.Ready(canonicalSource(draft));
+                } catch (RuntimeException rejected) {
+                    return new SourcePreviewResult.Rejected("Source draft is not valid");
+                }
+            }
+
+            @Override
+            public SourceCreateResult createSource(SourceCreateRequest request) {
+                try {
+                    Path relativePath = Path.of("source", request.id() + ".tap.yml");
+                    Path target = resolveWorkbenchNewFile(relativePath);
+                    try {
+                        Files.writeString(target, request.canonicalYaml(), java.nio.file.StandardOpenOption.CREATE_NEW);
+                    } catch (java.nio.file.FileAlreadyExistsException exists) {
+                        return new SourceCreateResult.Exists(relativePath);
+                    }
+                    return new SourceCreateResult.Created(relativePath, request.canonicalYaml());
+                } catch (IllegalArgumentException rejected) {
+                    return new SourceCreateResult.Rejected("Source draft is not valid");
+                } catch (IOException unavailable) {
+                    return new SourceCreateResult.Unavailable();
+                }
+            }
+
+            @Override
+            public PipelinePreviewResult previewPipeline(PipelineDraft draft) {
+                try {
+                    return new PipelinePreviewResult.Ready(canonicalPipeline(draft));
+                } catch (RuntimeException rejected) {
+                    return new PipelinePreviewResult.Rejected("Pipeline draft is not valid");
+                }
+            }
+
+            @Override
+            public PipelineCreateResult createPipeline(PipelineCreateRequest request) {
+                try {
+                    Path relativePath = Path.of("pipeline", request.id() + ".tap.yml");
+                    Path target = resolveWorkbenchNewFile(relativePath);
+                    try {
+                        Files.writeString(target, request.canonicalYaml(), java.nio.file.StandardOpenOption.CREATE_NEW);
+                    } catch (java.nio.file.FileAlreadyExistsException exists) {
+                        return new PipelineCreateResult.Exists(relativePath);
+                    }
+                    return new PipelineCreateResult.Created(relativePath, request.canonicalYaml());
+                } catch (IllegalArgumentException rejected) {
+                    return new PipelineCreateResult.Rejected("Pipeline draft is not valid");
+                } catch (IOException unavailable) {
+                    return new PipelineCreateResult.Unavailable();
+                }
+            }
+
+            @Override
+            public PipelineApplyResult applyPipelines(PipelineApplyRequest request) {
+                if (!session.isConnected() || !session.isAuthenticated()) {
+                    return new PipelineApplyResult.Unavailable();
+                }
+                try {
+                    Map<String, LocalDraft> draftsById = new LinkedHashMap<>();
+                    for (Path relativePath : request.relativePaths()) {
+                        if (relativePath.getNameCount() < 2 || !"pipeline".equals(relativePath.getName(0).toString())) {
+                            return new PipelineApplyResult.Rejected(
+                                    "cli.pipeline-apply-path", "Only Pipeline workspace files can be applied here");
+                        }
+                        LocalDraft draft = draft(relativePath.normalize().toString(), resolveWorkbenchFile(relativePath), env);
+                        Resource resource = new DslParser().parse(draft.content());
+                        if (!(resource instanceof PipelineResource)) {
+                            return new PipelineApplyResult.Rejected(
+                                    "cli.pipeline-apply-kind", "The selected file is not a valid Pipeline artifact");
+                        }
+                        if (draftsById.putIfAbsent(resource.id(), draft) != null) {
+                            return new PipelineApplyResult.Rejected(
+                                    "cli.pipeline-apply-duplicate", "More than one local Pipeline has the same id");
+                        }
+                    }
+                    ListOutcome listed = withFailover(() -> controlPlane.list(
+                            session.landingNode(), session.credential(), "pipeline"),
+                            outcome -> outcome instanceof ListOutcome.Unreachable);
+                    if (listed instanceof ListOutcome.Rejected rejected) {
+                        return new PipelineApplyResult.Rejected(rejected.code(), rejected.message());
+                    }
+                    if (listed instanceof ListOutcome.Unreachable) {
+                        return new PipelineApplyResult.Unreachable();
+                    }
+                    Map<String, RemoteArtifact> remoteById = ((ListOutcome.Listed) listed).artifacts().stream()
+                            .collect(java.util.stream.Collectors.toMap(RemoteArtifact::id, artifact -> artifact,
+                                    (left, right) -> left, LinkedHashMap::new));
+                    List<LocalDraft> guarded = new ArrayList<>(draftsById.size());
+                    for (Map.Entry<String, LocalDraft> entry : draftsById.entrySet()) {
+                        RemoteArtifact remote = remoteById.get(entry.getKey());
+                        if (remote == null) {
+                            guarded.add(entry.getValue());
+                        } else if (!remote.readable() || remote.canonicalForm() == null) {
+                            return new PipelineApplyResult.Rejected(
+                                    "cli.pipeline-apply-unreadable", "A remote Pipeline cannot be read for safe update");
+                        } else {
+                            guarded.add(new LocalDraft(entry.getValue().source(), entry.getValue().content(),
+                                    remote.contentHash()));
+                        }
+                    }
+                    ApplyOutcome outcome = withFailover(() -> controlPlane.apply(
+                            session.landingNode(), session.credential(), guarded),
+                            value -> value instanceof ApplyOutcome.Unreachable);
+                    return switch (outcome) {
+                        case ApplyOutcome.Applied applied -> new PipelineApplyResult.Applied(applied.items().stream()
+                                .filter(item -> "pipeline".equals(item.kind()))
+                                .map(item -> new SourceApplyItem(item.id(), item.change())).toList());
+                        case ApplyOutcome.Rejected rejected -> new PipelineApplyResult.Rejected(
+                                rejected.code(), rejected.message());
+                        case ApplyOutcome.Unreachable ignored -> new PipelineApplyResult.Unreachable();
+                    };
+                } catch (DslException rejected) {
+                    return new PipelineApplyResult.Rejected(rejected.code().code(), "A local Pipeline is not valid");
+                } catch (IOException | RuntimeException unavailable) {
+                    return new PipelineApplyResult.Unavailable();
+                }
+            }
+
+            @Override
+            public PipelineLifecycleResult changePipelineLifecycle(PipelineLifecycleRequest request) {
+                if (!session.isConnected() || !session.isAuthenticated()) {
+                    return new PipelineLifecycleResult.Unavailable();
+                }
+                LifecycleOutcome outcome = withFailover(() -> controlPlane.lifecycle(
+                        session.landingNode(), session.credential(), request.pipelineId(), request.verb(), null),
+                        value -> value instanceof LifecycleOutcome.Unreachable);
+                return switch (outcome) {
+                    case LifecycleOutcome.Accepted accepted -> new PipelineLifecycleResult.Changed(accepted.targetState());
+                    case LifecycleOutcome.Rejected rejected -> new PipelineLifecycleResult.Rejected(
+                            rejected.code(), rejected.message());
+                    case LifecycleOutcome.Unreachable ignored -> new PipelineLifecycleResult.Unreachable();
+                };
+            }
+
+            @Override
+            public PipelineStatusResult readPipelineStatus(PipelineStatusRequest request) {
+                if (!session.isConnected() || !session.isAuthenticated()) {
+                    return new PipelineStatusResult.Unavailable();
+                }
+                StatusOutcome outcome = withFailover(() -> controlPlane.status(
+                        session.landingNode(), session.credential(), request.pipelineId()),
+                        value -> value instanceof StatusOutcome.Unreachable);
+                return switch (outcome) {
+                    case StatusOutcome.Found found -> new PipelineStatusResult.Available(
+                            found.pipelineId(), found.state(),
+                            Optional.ofNullable(found.failureCode()), Optional.ofNullable(found.failureMessage()));
+                    case StatusOutcome.Rejected rejected -> new PipelineStatusResult.Rejected(
+                            request.pipelineId(), rejected.code(), rejected.message());
+                    case StatusOutcome.Unreachable ignored -> new PipelineStatusResult.Unreachable();
+                    case StatusOutcome.NoObservation ignored -> new PipelineStatusResult.Unavailable();
+                };
+            }
+
+            @Override
+            public PipelineMetricsResult readPipelineMetrics(PipelineMetricsRequest request) {
+                if (!session.isConnected() || !session.isAuthenticated()) {
+                    return new PipelineMetricsResult.Unavailable();
+                }
+                MetricsOutcome outcome = withFailover(() -> controlPlane.metrics(
+                        session.landingNode(), session.credential(), request.pipelineId()),
+                        value -> value instanceof MetricsOutcome.Unreachable);
+                return switch (outcome) {
+                    case MetricsOutcome.Found found -> new PipelineMetricsResult.Available(
+                            found.pipelineId(), found.metrics(), found.targetAckedPosition(),
+                            found.positionsNotCollected(), found.facts());
+                    case MetricsOutcome.Rejected rejected -> new PipelineMetricsResult.Rejected(
+                            request.pipelineId(), rejected.code(), rejected.message());
+                    case MetricsOutcome.Unreachable ignored -> new PipelineMetricsResult.Unreachable();
+                };
+            }
+
+            @Override
+            public LogsOutcome readPipelineLogs(String pipelineId, RemoteLogCursor after) {
+                if (!session.isConnected() || !session.isAuthenticated()) {
+                    return new LogsOutcome.Unreachable();
+                }
+                return withFailover(() -> controlPlane.logs(
+                        session.landingNode(), session.credential(), pipelineId, after),
+                        value -> value instanceof LogsOutcome.Unreachable);
+            }
+
+            @Override
+            public PipelineLogLevelOutcome setPipelineLogLevel(String pipelineId, String level) {
+                if (!session.isConnected() || !session.isAuthenticated()) {
+                    return new PipelineLogLevelOutcome.Unreachable();
+                }
+                return withFailover(() -> controlPlane.logLevel(
+                        session.landingNode(), session.credential(), pipelineId, level),
+                        value -> value instanceof PipelineLogLevelOutcome.Unreachable);
+            }
+
+            @Override
+            public PipelineLogLevelOutcome readPipelineLogLevel(String pipelineId) {
+                if (!session.isConnected() || !session.isAuthenticated()) {
+                    return new PipelineLogLevelOutcome.Unreachable();
+                }
+                return withFailover(() -> controlPlane.logLevel(
+                        session.landingNode(), session.credential(), pipelineId),
+                        value -> value instanceof PipelineLogLevelOutcome.Unreachable);
+            }
+
+            @Override
+            public String followPipelineLogs(String pipelineId, RemoteLogCursor after, LogStream sink,
+                    java.util.function.BooleanSupplier stop) {
+                if (!session.isConnected() || !session.isAuthenticated()) {
+                    return "unavailable";
+                }
+                return controlPlane.followLogs(session.landingNode(), session.credential(), pipelineId, after, sink, stop);
+            }
+
+            @Override
+            public SourceApplyResult applySources(SourceApplyRequest request) {
+                if (!session.isConnected() || !session.isAuthenticated()) {
+                    return new SourceApplyResult.Unavailable();
+                }
+                try {
+                    List<LocalDraft> drafts = new ArrayList<>();
+                    Map<String, LocalDraft> draftsById = new LinkedHashMap<>();
+                    for (Path relativePath : request.relativePaths()) {
+                        Path file = resolveWorkbenchFile(relativePath);
+                        if (relativePath.getNameCount() < 2 || !"source".equals(relativePath.getName(0).toString())) {
+                            return new SourceApplyResult.Rejected(
+                                    "cli.source-apply-path", "Only Source workspace files can be applied here");
+                        }
+                        LocalDraft draft = draft(relativePath.normalize().toString(), file, env);
+                        Resource resource = new DslParser().parse(draft.content());
+                        if (!(resource instanceof SourceResource)) {
+                            return new SourceApplyResult.Rejected(
+                                    "cli.source-apply-kind", "The selected file is not a valid Source artifact");
+                        }
+                        if (draftsById.putIfAbsent(resource.id(), draft) != null) {
+                            return new SourceApplyResult.Rejected(
+                                    "cli.source-apply-duplicate", "More than one local Source has the same id");
+                        }
+                        drafts.add(draft);
+                    }
+                    ListOutcome listed = withFailover(() -> controlPlane.list(
+                            session.landingNode(), session.credential(), "source"),
+                            outcome -> outcome instanceof ListOutcome.Unreachable);
+                    if (listed instanceof ListOutcome.Rejected rejected) {
+                        return new SourceApplyResult.Rejected(rejected.code(), rejected.message());
+                    }
+                    if (listed instanceof ListOutcome.Unreachable) {
+                        return new SourceApplyResult.Unreachable();
+                    }
+                    Map<String, RemoteArtifact> remoteById = ((ListOutcome.Listed) listed).artifacts().stream()
+                            .collect(java.util.stream.Collectors.toMap(RemoteArtifact::id, artifact -> artifact,
+                                    (left, right) -> left, LinkedHashMap::new));
+                    List<LocalDraft> guarded = new ArrayList<>(drafts.size());
+                    for (Map.Entry<String, LocalDraft> entry : draftsById.entrySet()) {
+                        RemoteArtifact remote = remoteById.get(entry.getKey());
+                        if (remote == null) {
+                            guarded.add(entry.getValue());
+                        } else if (!remote.readable() || remote.canonicalForm() == null) {
+                            return new SourceApplyResult.Rejected(
+                                    "cli.source-apply-unreadable", "A remote Source cannot be read for safe update");
+                        } else {
+                            guarded.add(new LocalDraft(entry.getValue().source(), entry.getValue().content(),
+                                    remote.contentHash()));
+                        }
+                    }
+                    ApplyOutcome outcome = withFailover(() -> controlPlane.apply(
+                            session.landingNode(), session.credential(), guarded),
+                            value -> value instanceof ApplyOutcome.Unreachable);
+                    return switch (outcome) {
+                        case ApplyOutcome.Applied applied -> new SourceApplyResult.Applied(applied.items().stream()
+                                .filter(item -> "source".equals(item.kind()))
+                                .map(item -> new SourceApplyItem(item.id(), item.change())).toList());
+                        case ApplyOutcome.Rejected rejected -> new SourceApplyResult.Rejected(
+                                rejected.code(), rejected.message());
+                        case ApplyOutcome.Unreachable ignored -> new SourceApplyResult.Unreachable();
+                    };
+                } catch (DslException rejected) {
+                    return new SourceApplyResult.Rejected(rejected.code().code(), "A local Source is not valid");
+                } catch (IOException | RuntimeException unavailable) {
+                    return new SourceApplyResult.Unavailable();
+                }
+            }
+        };
+    }
+
+    private String canonicalSource(WorkbenchActionGateway.SourceDraft draft) {
+        TapstateCatalog catalog = TapstateCatalog.load();
+        var mode = SourceScaffold.resolveMode(catalog, draft.connector(), draft.mode());
+        SourceResource source = SourceScaffold.build(catalog, draft.connector(), draft.mode(),
+                SourceScaffold.tableRefs(draft.tables(), mode), draft.id(), draft.config());
+        return new CanonicalWriter().write(source);
+    }
+
+    private String canonicalPipeline(WorkbenchActionGateway.PipelineDraft draft) {
+        PipelineResource pipeline = new PipelineResource(draft.id(), null, List.of(SourceRef.bare(draft.sourceId())), null,
+                new ViewBlock.Inline("view", FromRef.regex(".*"), null, null), null, null, null);
+        return new CanonicalWriter().write(pipeline);
+    }
+
+    private static WorkbenchActionGateway.SourceConfigField sourceConfigField(ConfigField field) {
+        String label = field.label().getOrDefault("en_US", field.name());
+        Optional<WorkbenchActionGateway.SourceConfigVisibility> visibleWhen = field.visibleWhen() == null
+                ? Optional.empty()
+                : Optional.of(new WorkbenchActionGateway.SourceConfigVisibility(
+                        field.visibleWhen().controllingField(), field.visibleWhen().equalsAnyOf()));
+        return new WorkbenchActionGateway.SourceConfigField(
+                field.name(), field.type(), label, field.defaultValue(), field.secret(),
+                field.options().stream().map(option -> new WorkbenchActionGateway.SourceConfigOption(
+                        option.value(), option.label().getOrDefault("en_US", option.value()))).toList(), visibleWhen);
+    }
+
+    private Path resolveWorkbenchFile(Path relativePath) throws IOException {
+        Objects.requireNonNull(relativePath, "relativePath");
+        Path normalized = relativePath.normalize();
+        if (normalized.isAbsolute() || normalized.startsWith("..")) {
+            throw new IOException("Workspace file path is outside the workspace");
+        }
+        Path root = workdir.toRealPath();
+        Path file = root.resolve(normalized).toRealPath();
+        if (!file.startsWith(root) || !Files.isRegularFile(file)) {
+            throw new IOException("Workspace file path is outside the workspace");
+        }
+        return file;
+    }
+
+    private Path resolveWorkbenchNewFile(Path relativePath) throws IOException {
+        Objects.requireNonNull(relativePath, "relativePath");
+        Path normalized = relativePath.normalize();
+        if (normalized.isAbsolute() || normalized.startsWith("..") || normalized.getNameCount() != 2) {
+            throw new IOException("Workspace file path is outside the workspace");
+        }
+        Path root = workdir.toRealPath();
+        Path parent = root.resolve(normalized.getParent());
+        Files.createDirectories(parent);
+        Path realParent = parent.toRealPath();
+        if (!realParent.startsWith(root)) {
+            throw new IOException("Workspace file path is outside the workspace");
+        }
+        return realParent.resolve(normalized.getFileName());
+    }
+
+    private synchronized List<WorkbenchActionGateway.ContextOption> workbenchContextOptions() {
+        if (contextManager == null) {
+            return List.of();
+        }
+        try {
+            return contextManager.suggestions().stream()
+                    .map(choice -> new WorkbenchActionGateway.ContextOption(
+                            choice.name(), choice.suggested()))
+                    .toList();
+        } catch (RuntimeException unavailable) {
+            return List.of();
+        }
+    }
+
+    private synchronized WorkbenchActionGateway.ContextResult selectWorkbenchContext(String name) {
+        if (contextManager == null) {
+            return new WorkbenchActionGateway.ContextResult.Unavailable();
+        }
+        try {
+            ContextManager.ContextChoice choice = contextManager.suggestions().stream()
+                    .filter(candidate -> candidate.name().equals(name))
+                    .findFirst()
+                    .orElse(null);
+            if (choice == null) {
+                return new WorkbenchActionGateway.ContextResult.Unavailable();
+            }
+            ResolvedContext.Named selected = new ResolvedContext.Named(
+                    choice.name(), choice.definition(), ResolvedContext.Source.EXPLICIT);
+            contextManager.choose(name);
+            session.disconnect();
+            namedContext = selected;
+            WorkbenchRemoteState failure = prepareWorkbenchContext(
+                    selected, new RefreshRequest.CancellationToken());
+            if (failure instanceof WorkbenchRemoteState.Offline) {
+                return new WorkbenchActionGateway.ContextResult.Offline(name);
+            }
+            if (failure != null) {
+                return new WorkbenchActionGateway.ContextResult.Unavailable();
+            }
+            return new WorkbenchActionGateway.ContextResult.Ready(name, session.isAuthenticated());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return new WorkbenchActionGateway.ContextResult.Unavailable();
+        } catch (RuntimeException unavailable) {
+            return new WorkbenchActionGateway.ContextResult.Unavailable();
+        }
+    }
+
+    private synchronized WorkbenchActionGateway.ContextResult createWorkbenchContext(
+            String name, URI server, boolean verifyTls) {
+        if (contextManager == null) {
+            return new WorkbenchActionGateway.ContextResult.Unavailable();
+        }
+        try {
+            ContextDefinition definition = contextManager.create(name, List.of(server), verifyTls);
+            contextManager.bind(workdir, name);
+            contextManager.choose(name);
+            session.disconnect();
+            namedContext = new ResolvedContext.Named(
+                    name, definition, ResolvedContext.Source.EXPLICIT);
+            return new WorkbenchActionGateway.ContextResult.Ready(name, false);
+        } catch (RuntimeException unavailable) {
+            return new WorkbenchActionGateway.ContextResult.Unavailable();
+        }
+    }
+
+    private synchronized WorkbenchActionGateway.ContextDeleteResult deleteWorkbenchContext(String name) {
+        if (contextManager == null) {
+            return new WorkbenchActionGateway.ContextDeleteResult.Unavailable();
+        }
+        try {
+            contextManager.delete(name);
+            if (namedContext != null && namedContext.name().equals(name)) {
+                session.disconnect();
+                namedContext = null;
+            }
+            return new WorkbenchActionGateway.ContextDeleteResult.Deleted(name);
+        } catch (RuntimeException unavailable) {
+            return new WorkbenchActionGateway.ContextDeleteResult.Unavailable();
+        }
+    }
+
+    private synchronized WorkbenchActionGateway.LoginResult loginFromWorkbench(
+            WorkbenchActionGateway.LoginRequest request, SecretBuffer password) {
+        Objects.requireNonNull(request, "request");
+        Objects.requireNonNull(password, "password");
+        if (machineToken != null) {
+            password.close();
+            return new WorkbenchActionGateway.LoginResult.Unavailable();
+        }
+        try {
+            if (request.server().isPresent()) {
+                URI server = request.server().orElseThrow();
+                if (!controlPlane.isHealthy(server)) {
+                    return new WorkbenchActionGateway.LoginResult.Unreachable();
+                }
+                namedContext = null;
+                session.disconnect();
+                session.connect(List.of(server), server, controlPlane.serverVersion(server));
+            }
+            if (!session.isConnected() && (namedContext == null || authService == null)) {
+                return new WorkbenchActionGateway.LoginResult.Unavailable();
+            }
+            if (namedContext == null || authService == null) {
+                IssuerBinding.Verified verified = new IssuerBinding(controlPlane).verify(session.seeds(), null);
+                return password.consume(secret -> switch (verified.withCredential(
+                        secret, (node, credential) -> controlPlane.login(
+                                node, request.username(), credential))) {
+                    case LoginOutcome.Success success -> {
+                        session.reland(verified.seed());
+                        session.authenticate(
+                                success.token(), request.username(), null, session.seeds(), verified.issuer());
+                        yield new WorkbenchActionGateway.LoginResult.SignedIn(request.username());
+                    }
+                    case LoginOutcome.Rejected rejected ->
+                            new WorkbenchActionGateway.LoginResult.Rejected(rejected.code());
+                    case LoginOutcome.Unreachable ignored ->
+                            new WorkbenchActionGateway.LoginResult.Unreachable();
+                });
+            }
+            return password.consume(secret -> switch (authService.login(
+                    namedContext, request.username(), secret, true)) {
+                case AuthService.LoginResult.Success success -> {
+                    AuthService.ActiveSession active = success.session();
+                    session.connect(namedContext.definition().seeds(), active.seed(), null);
+                    session.authenticate(
+                            active.accessToken(),
+                            active.record().principal(),
+                            null,
+                            namedContext.definition().seeds(), active.record().issuer());
+                    yield new WorkbenchActionGateway.LoginResult.SignedIn(
+                            active.record().principal());
+                }
+                case AuthService.LoginResult.Rejected rejected ->
+                        new WorkbenchActionGateway.LoginResult.Rejected(rejected.code());
+                case AuthService.LoginResult.Unreachable ignored ->
+                        new WorkbenchActionGateway.LoginResult.Unreachable();
+            });
+        } catch (RuntimeException unavailable) {
+            return new WorkbenchActionGateway.LoginResult.Unavailable();
+        } finally {
+            password.close();
+        }
+    }
+
+    private WorkbenchSnapshot loadWorkbenchSnapshot(
+            long contextGeneration,
+            long requestSequence,
+            RefreshRequest.CancellationToken cancellationToken) throws InterruptedException {
+        cancellationToken.throwIfCancelled();
+        Path workspaceRoot = workdir;
+        List<WorkspaceScan.Artifact> localArtifacts = WorkspaceScan.of(workspaceRoot);
+        cancellationToken.throwIfCancelled();
+
+        WorkbenchContextSelection selection = resolveWorkbenchContext(workspaceRoot);
+        WorkbenchRemoteListing remote = loadWorkbenchRemote(selection, cancellationToken);
+        cancellationToken.throwIfCancelled();
+
+        return WorkbenchProjection.project(
+                contextGeneration,
+                requestSequence,
+                workbenchSession(workspaceRoot, selection.context()),
+                localArtifacts,
+                remote.state(),
+                remote.artifacts());
+    }
+
+    private WorkbenchContextSelection resolveWorkbenchContext(Path workspaceRoot) {
+        if (namedContext != null) {
+            return new WorkbenchContextSelection(Optional.of(namedContext), null);
+        }
+        if (session.isConnected() || contextResolver == null) {
+            return new WorkbenchContextSelection(Optional.empty(), null);
+        }
+        try {
+            Optional<ResolvedContext> resolved = contextResolver.resolve(null, explicitContext, workspaceRoot);
+            Optional<ResolvedContext.Named> named = resolved
+                    .filter(ResolvedContext.Named.class::isInstance)
+                    .map(ResolvedContext.Named.class::cast);
+            return new WorkbenchContextSelection(named, null);
+        } catch (io.tapstate.core.common.TapstateException failure) {
+            return new WorkbenchContextSelection(
+                    Optional.empty(),
+                    new WorkbenchRemoteState.Diagnostic(failure.code(), Map.of()));
+        }
+    }
+
+    private WorkbenchRemoteListing loadWorkbenchRemote(
+            WorkbenchContextSelection selection,
+            RefreshRequest.CancellationToken cancellationToken) throws InterruptedException {
+        if (selection.diagnostic() != null) {
+            return new WorkbenchRemoteListing(selection.diagnostic(), List.of());
+        }
+        if (!session.isConnected() && selection.context().isPresent()) {
+            WorkbenchRemoteState preparationFailure = prepareWorkbenchContext(
+                    selection.context().orElseThrow(), cancellationToken);
+            if (preparationFailure != null) {
+                return new WorkbenchRemoteListing(preparationFailure, List.of());
+            }
+        }
+        if (!session.isConnected()) {
+            WorkbenchRemoteState state = selection.context().isPresent()
+                    ? new WorkbenchRemoteState.Offline()
+                    : new WorkbenchRemoteState.NotConfigured();
+            return new WorkbenchRemoteListing(state, List.of());
+        }
+        if (!session.isAuthenticated()) {
+            return new WorkbenchRemoteListing(new WorkbenchRemoteState.SignedOut(), List.of());
+        }
+
+        cancellationToken.throwIfCancelled();
+        URI failedLanding = session.landingNode();
+        ListOutcome outcome = controlPlane.list(failedLanding, session.credential(), null);
+        if (outcome instanceof ListOutcome.Unreachable) {
+            cancellationToken.throwIfCancelled();
+            if (silentWorkbenchFailover(failedLanding, cancellationToken)) {
+                cancellationToken.throwIfCancelled();
+                outcome = controlPlane.list(session.landingNode(), session.credential(), null);
+            }
+        }
+        cancellationToken.throwIfCancelled();
+        return switch (outcome) {
+            case ListOutcome.Listed listed -> new WorkbenchRemoteListing(
+                    new WorkbenchRemoteState.Available(listed.artifacts().size()), listed.artifacts());
+            case ListOutcome.Rejected ignored -> new WorkbenchRemoteListing(
+                    new WorkbenchRemoteState.Rejected(
+                            WORKBENCH_REMOTE_REJECTED_CODE,
+                            WORKBENCH_REMOTE_REJECTED_MESSAGE),
+                    List.of());
+            case ListOutcome.Unreachable ignored -> new WorkbenchRemoteListing(
+                    new WorkbenchRemoteState.Offline(), List.of());
+        };
+    }
+
+    private WorkbenchRemoteState prepareWorkbenchContext(
+            ResolvedContext.Named context,
+            RefreshRequest.CancellationToken cancellationToken) throws InterruptedException {
+        cancellationToken.throwIfCancelled();
+        try {
+            if (machineToken != null) {
+                IssuerBinding.Verified verified = new IssuerBinding(controlPlane).verify(context.definition(), null);
+                mutateWorkbenchSession(cancellationToken, () -> {
+                    session.connect(context.definition().seeds(), verified.seed(), null);
+                    session.authenticateMachine(machineToken, context.definition().seeds(), verified.issuer());
+                    namedContext = context;
+                });
+                return null;
+            }
+
+            if (authService != null) {
+                Optional<AuthService.ActiveSession> resumed = authService.resume(context);
+                cancellationToken.throwIfCancelled();
+                if (resumed.isPresent()) {
+                    AuthService.ActiveSession active = resumed.orElseThrow();
+                    mutateWorkbenchSession(cancellationToken, () -> {
+                        session.connect(context.definition().seeds(), active.seed(), null);
+                        session.authenticate(
+                                active.accessToken(),
+                                active.record().principal(),
+                                null,
+                                context.definition().seeds(), active.record().issuer());
+                        namedContext = context;
+                    });
+                    return null;
+                }
+            }
+
+            IssuerBinding.Verified verified = new IssuerBinding(controlPlane).verify(context.definition(), null);
+            mutateWorkbenchSession(cancellationToken, () -> {
+                session.connect(context.definition().seeds(), verified.seed(), null);
+                namedContext = context;
+            });
+            return null;
+        } catch (io.tapstate.core.common.TapstateException failure) {
+            cancellationToken.throwIfCancelled();
+            if (isSessionUnreachable(failure)) {
+                return new WorkbenchRemoteState.Offline();
+            }
+            return new WorkbenchRemoteState.Diagnostic(failure.code(), Map.of());
+        }
+    }
+
+    private static boolean isSessionUnreachable(io.tapstate.core.common.TapstateException failure) {
+        return failure.code() == CliError.ISSUER_DISCOVERY_FAILED
+                || failure.code() == CliError.AUTH_SESSION_UNREACHABLE;
+    }
+
+    private boolean silentWorkbenchFailover(
+            URI failedLanding,
+            RefreshRequest.CancellationToken cancellationToken) throws InterruptedException {
+        if (!session.isConnected()) {
+            return false;
+        }
+        for (URI member : session.members()) {
+            cancellationToken.throwIfCancelled();
+            if (failedLanding.equals(member)) {
+                continue;
+            }
+            if (eligibleFailoverEndpoint(member, false)) {
+                mutateWorkbenchSession(cancellationToken, () -> session.reland(member));
+                return true;
+            }
+        }
+        mutateWorkbenchSession(cancellationToken, session::disconnect);
+        return false;
+    }
+
+    private static void mutateWorkbenchSession(
+            RefreshRequest.CancellationToken cancellationToken,
+            Runnable mutation) throws InterruptedException {
+        if (!cancellationToken.mutateIfActive(mutation)) {
+            cancellationToken.throwIfCancelled();
+        }
+    }
+
+    private WorkbenchSessionSnapshot workbenchSession(
+            Path workspaceRoot,
+            Optional<ResolvedContext.Named> selected) {
+        WorkbenchConnection connection = session.isConnected()
+                ? WorkbenchConnection.CONNECTED
+                : selected.isPresent() ? WorkbenchConnection.OFFLINE : WorkbenchConnection.NO_CONTEXT;
+        WorkbenchAuthentication authentication;
+        if (!session.isConnected()) {
+            authentication = WorkbenchAuthentication.NOT_APPLICABLE;
+        } else if (session.hasMachineCredential()) {
+            authentication = WorkbenchAuthentication.MACHINE;
+        } else if (session.isAuthenticated()) {
+            authentication = WorkbenchAuthentication.SIGNED_IN;
+        } else {
+            authentication = WorkbenchAuthentication.SIGNED_OUT;
+        }
+        return new WorkbenchSessionSnapshot(
+                workspaceRoot,
+                selected.map(ResolvedContext.Named::name),
+                selected.map(ResolvedContext.Named::source),
+                connection,
+                authentication,
+                Optional.ofNullable(session.principal()),
+                safeLandingNode(session.landingNode()),
+                session.versions());
+    }
+
+    private static Optional<URI> safeLandingNode(URI endpoint) {
+        if (endpoint == null || endpoint.getHost() == null) {
+            return Optional.empty();
+        }
+        String scheme = endpoint.getScheme();
+        if (!("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(new URI(
+                    scheme.toLowerCase(Locale.ROOT),
+                    null,
+                    endpoint.getHost().toLowerCase(Locale.ROOT),
+                    endpoint.getPort(),
+                    null,
+                    null,
+                    null));
+        } catch (URISyntaxException invalid) {
+            return Optional.empty();
+        }
+    }
+
+    private record WorkbenchContextSelection(
+            Optional<ResolvedContext.Named> context,
+            WorkbenchRemoteState.Diagnostic diagnostic) {
+    }
+
+    private record WorkbenchRemoteListing(
+            WorkbenchRemoteState state,
+            List<RemoteArtifact> artifacts) {
+        private WorkbenchRemoteListing {
+            artifacts = List.copyOf(artifacts);
+        }
     }
 
     /** The current connection state. */
@@ -681,20 +1561,45 @@ final class Repl {
             lastExitCode = commandLine.execute(withWorkspace(words));
             return true;
         }
-        if (!session.isConnected() && ONLINE_VERBS.contains(words.get(0)) && contextResolver != null) {
-            int resolved = resolveTarget(words);
-            if (resolved != Cli.EXIT_OK) {
-                lastExitCode = resolved;
-                return true;
-            }
-        }
-        if (session.isConnected() && ONLINE_VERBS.contains(words.get(0))) {
-            lastExitCode = onlineVerb(words);
+        if (ONLINE_VERBS.contains(words.get(0))) {
+            lastExitCode = dispatchOnline(words);
             return true;
         }
         // the offline path already had a status -- picocli returns one -- and it was being discarded
         lastExitCode = commandLine.execute(withWorkspace(words));
         return true;
+    }
+
+    private int dispatchOnline(List<String> words) {
+        boolean previous = quiet;
+        quiet = quiet || machineProjectionOutput(words);
+        try {
+            if (!session.isConnected() && contextResolver != null) {
+                int resolved = resolveTarget(words);
+                if (resolved != Cli.EXIT_OK) {
+                    return resolved;
+                }
+            }
+            return session.isConnected() ? onlineVerb(words) : commandLine.execute(withWorkspace(words));
+        } finally {
+            quiet = previous;
+        }
+    }
+
+    /** Machine output starts before target resolution or credential refresh can print a confirmation. */
+    private static boolean machineProjectionOutput(List<String> words) {
+        switch (words.getFirst()) {
+            case "cluster", "status", "explain" -> {
+                OutputFormat format = OutputFormat.TEXT;
+                for (int i = 1; i + 1 < words.size(); i++) {
+                    if (words.get(i).equals("-o") || words.get(i).equals("--output")) {
+                        format = outputFormat(words.get(++i));
+                    }
+                }
+                return format == OutputFormat.JSON || format == OutputFormat.YAML;
+            }
+            default -> { return false; }
+        }
     }
 
     private boolean explainRunsOffline(List<String> words) {
@@ -797,7 +1702,7 @@ final class Repl {
      * another member and the verb is retried once against the new node.
      */
     private int onlineVerb(List<String> words) {
-        int prepared = prepareCredential();
+        int prepared = prepareCredential(canRelandBeforeRead(words));
         if (prepared != Cli.EXIT_OK) {
             return prepared;
         }
@@ -835,8 +1740,6 @@ final class Repl {
         if (words.get(0).equals("connectors")) {
             return connectorsOnline(words);
         }
-        // `cluster` reads the topology and returns a structured list worth machine-reading, so it accepts
-        // an `-o` output flag and takes no operand -- routed here for the same reason `connectors` is.
         if (words.get(0).equals("cluster")) {
             return clusterOnline(words);
         }
@@ -887,12 +1790,12 @@ final class Repl {
         if (words.get(0).equals("derived-schema")) {
             return derivedSchemaOnline(words);
         }
-        // `status` carries `--rate`: wait for the second reading a rate is made of, which it does by
-        // default only at a terminal. It parses its own words for the reason `derived-schema` does -- the
-        // guard below would refuse the flag and leave the verb answering without it while reporting
-        // success.
-        if (words.get(0).equals("status")) {
-            return statusOnline(words);
+        // `aggregate` takes a second operand and its own flags, for the same reason.
+        if (words.get(0).equals("aggregate")) {
+            return aggregateOnline(words);
+        }
+        if (words.get(0).equals("status") || words.get(0).equals("explain")) {
+            return pipelineReadOnline(words);
         }
         // Current metrics is positional, while the history form carries a bounded range and selectors.
         // Parse both here so the generic connected-verb guard does not reject the history options.
@@ -913,9 +1816,7 @@ final class Repl {
             case "get" -> getOnline(words);
             case "ls" -> lsOnline(words);
             case "start", "pause", "resume" -> lifecycleOnline(words);
-            case "status" -> statusOnline(words);
             case "metrics" -> metricsOnline(words);
-            case "explain" -> explainOnline(words);
             case "snapshot" -> snapshotOnline(words);
             case "logs" -> logsOnline(words);
             case "position" -> positionOnline(words);
@@ -923,19 +1824,35 @@ final class Repl {
         };
     }
 
+    private static boolean canRelandBeforeRead(List<String> words) {
+        return switch (words.getFirst()) {
+            case "cluster", "connectors", "explain", "get", "logs", "ls", "metrics", "schema",
+                    "snapshot", "status", "test-result" -> true;
+            case "aggregate" -> !words.contains("--repair");
+            case "derived-schema" -> !words.contains("--accept");
+            case "position" -> !words.contains("-f");
+            case "storage" -> words.size() > 1 && words.get(1).equals("status");
+            case "token" -> words.size() > 1 && words.get(1).equals("list");
+            default -> false;
+        };
+    }
+
     /** Restores a named context's cached session after issuer verification and before an API call. */
-    private int resumeNamedSession() {
+    private int resumeNamedSession(boolean allowReland) {
         if (namedContext == null || authService == null) {
             return Cli.EXIT_OK;
         }
         try {
             boolean wasAuthenticated = session.isAuthenticated();
-            authService.resume(namedContext).ifPresent(active -> {
+            resumeAtLanding(wasAuthenticated, allowReland).ifPresent(active -> {
                 activate(active);
                 if (!wasAuthenticated) {
                     confirm("resumed " + active.record().principal() + "@" + namedContext.name());
                 }
             });
+            if (wasAuthenticated && !session.isConnected()) {
+                return Cli.EXIT_DIAGNOSTIC;
+            }
             return Cli.EXIT_OK;
         } catch (io.tapstate.core.common.TapstateException failure) {
             printDiagnostic(commandLine.getErr(), failure.code(), failure.args());
@@ -943,9 +1860,27 @@ final class Repl {
         }
     }
 
+    private Optional<AuthService.ActiveSession> resumeAtLanding(boolean wasAuthenticated, boolean allowReland) {
+        if (!wasAuthenticated) {
+            return authService.resume(namedContext);
+        }
+        try {
+            return authService.resume(namedContext, session.landingNode());
+        } catch (io.tapstate.core.common.TapstateException failure) {
+            if (!allowReland) throw failure;
+            boolean wrongCluster = failure.code() == CliError.AUTH_ISSUER_MISMATCH;
+            if (wrongCluster) {
+                printDiagnostic(commandLine.getErr(), failure.code(), failure.args());
+            } else if (!isSessionUnreachable(failure)) {
+                throw failure;
+            }
+            return failover(!wrongCluster) ? authService.resume(namedContext, session.landingNode()) : Optional.empty();
+        }
+    }
+
     /** Prepares the only credential source allowed for this process before an API request. */
-    private int prepareCredential() {
-        return machineToken == null ? resumeNamedSession() : activateMachineToken();
+    private int prepareCredential(boolean allowReland) {
+        return machineToken == null ? resumeNamedSession(allowReland) : activateMachineToken();
     }
 
     /**
@@ -960,7 +1895,7 @@ final class Repl {
             List<URI> seeds = namedContext == null ? session.seeds() : namedContext.definition().seeds();
             IssuerBinding.Verified verified = new IssuerBinding(controlPlane).verify(seeds, null);
             session.reland(verified.seed());
-            session.authenticateMachine(machineToken, session.members());
+            session.authenticateMachine(machineToken, session.members(), verified.issuer());
             adoptAdvertisedMembers(verified.issuer());
             return Cli.EXIT_OK;
         } catch (io.tapstate.core.common.TapstateException failure) {
@@ -1227,7 +2162,7 @@ final class Repl {
             printDiagnostic(err, CliError.NOT_CONNECTED, Map.of("verb", verb));
             return Cli.EXIT_VERB_UNAVAILABLE;
         }
-        int prepared = prepareCredential();
+        int prepared = prepareCredential(true);
         if (prepared != Cli.EXIT_OK) {
             return prepared;
         }
@@ -1783,7 +2718,8 @@ final class Repl {
                 }
                 LifecycleOutcome resumed = drive("resume", id, null);
                 if (resumed instanceof LifecycleOutcome.Rejected rejected
-                        && INCOMPATIBLE_REVISION.equals(rejected.code())) {
+                        && (INCOMPATIBLE_REVISION.equals(rejected.code())
+                        || LEGACY_INCOMPATIBLE_REVISION.equals(rejected.code()))) {
                     // The one refusal worth more than its own text. Carrying on runs the pipeline as it
                     // was when it paused, and the definition has been edited since -- so the refusal is
                     // right, and "try again" is the one thing that will never work. What the caller
@@ -1877,11 +2813,7 @@ final class Repl {
         // A server with no start checks: the rerun is the stop and the start it always was.
         int started = lifecycleOnline("start", id, null);
         if (started != Cli.EXIT_OK) {
-            PrintWriter err = commandLine.getErr();
-            err.println("restart: " + id + " was stopped and its state cleared, but starting it did not "
-                    + "go through; it is stopped with no position to resume from, so the next run reads "
-                    + "the whole source");
-            err.flush();
+            flow.reportRerunStartFailure(id, null);
         }
         return started;
     }
@@ -1972,6 +2904,11 @@ final class Repl {
                 return withFailover(() -> controlPlane.startChecks(
                                 session.landingNode(), session.credential(), pipelineId, intent),
                         outcome -> outcome instanceof StartChecksOutcome.Unreachable);
+            }
+
+            @Override
+            public StatusOutcome status(String pipelineId) {
+                return readStatus(pipelineId);
             }
         };
         StartFlow.Reporting reporting = new StartFlow.Reporting() {
@@ -2108,7 +3045,8 @@ final class Repl {
             LocalDraft only = drafts.get(0);
             drafts = List.of(new LocalDraft(only.source(), only.content(), ifMatch));
         }
-        ApplyOutcome outcome = applyDrafts(drafts);
+        URI requestTarget = session.landingNode();
+        ApplyOutcome outcome = applyDrafts(requestTarget, drafts);
         PrintWriter out = commandLine.getOut();
         return switch (outcome) {
             case ApplyOutcome.Applied applied -> {
@@ -2121,7 +3059,7 @@ final class Repl {
             }
             case ApplyOutcome.Rejected rejected ->
                     renderRejection(rejected.code(), rejected.message(), rejected.params());
-            case ApplyOutcome.Unreachable ignored -> reportRequestFailed();
+            case ApplyOutcome.Unreachable ignored -> reportRequestFailed(requestTarget);
         };
     }
 
@@ -2234,7 +3172,7 @@ final class Repl {
                 }
                 case GetOutcome.Absent ignored -> {
                     if (format != OutputFormat.TEXT) {
-                        return renderDeleteErrorDocument(format, "artifact.not-found",
+                        return renderDeleteErrorDocument(format, io.tapstate.core.common.ArtifactErrorDefinitions.NOT_FOUND.code(),
                                 "no artifact with id '" + target + "' is stored");
                     }
                     err.println("not found: " + target);
@@ -2362,14 +3300,14 @@ final class Repl {
         int status = renderRejection(rejected.code(), rejected.message(), rejected.params());
         PrintWriter err = commandLine.getErr();
         switch (rejected.code()) {
-            case "artifact.in-use" -> {
+            case "TS0240004", "artifact.in-use" -> {
                 Object referrers = rejected.params().get("referrers");
                 if (referrers != null) {
                     err.println("  still referenced by: " + renderReferrers(referrers));
                     err.println("  remove those first, or keep this resource.");
                 }
             }
-            case "artifact.pipeline-not-stopped" -> {
+            case "TS0240005", "artifact.pipeline-not-stopped" -> {
                 Object actual = rejected.params().get("actual");
                 Object desired = rejected.params().get("desired");
                 if (actual != null || desired != null) {
@@ -2381,9 +3319,9 @@ final class Repl {
                             + "` and wait for it to settle.");
                 }
             }
-            case "artifact.version-conflict" ->
+            case "TS0240003", "artifact.version-conflict" ->
                     err.println("  it changed since you read it; read it again and redo the removal.");
-            case "artifact.reclaim-incomplete" -> {
+            case "TS0240006", "artifact.reclaim-incomplete" -> {
                 // Not a refusal: the resource is gone. Saying "retry" here — the next step every other
                 // branch implies — sends the operator at a removal that can now only answer not-found,
                 // and the residue that does need clearing goes unmentioned.
@@ -2469,7 +3407,8 @@ final class Repl {
                 renderReport(tested.report(), chosen);
                 yield reportStatus(tested.report());
             }
-            case ConnectionTestOutcome.Rejected rejected -> renderRejection(rejected.code(), rejected.message());
+            case ConnectionTestOutcome.Rejected rejected -> renderConnectionRejection(
+                    rejected.code(), rejected.message(), rejected.params(), rejected.diagnostic(), chosen);
             case ConnectionTestOutcome.TimedOut ignored -> reportRequestTimedOut();
             case ConnectionTestOutcome.Unreachable ignored -> reportRequestFailed();
         };
@@ -2660,7 +3599,8 @@ final class Repl {
                 err.flush();
                 yield Cli.EXIT_DIAGNOSTIC;
             }
-            case ConnectionTestResultOutcome.Rejected rejected -> renderRejection(rejected.code(), rejected.message());
+            case ConnectionTestResultOutcome.Rejected rejected -> renderConnectionRejection(
+                    rejected.code(), rejected.message(), rejected.params(), rejected.diagnostic(), parsed.format());
             case ConnectionTestResultOutcome.Unreachable ignored -> reportRequestFailed();
         };
     }
@@ -2685,7 +3625,13 @@ final class Repl {
             return registerDirectory(artifactPath, parsed.format());
         }
         PrintWriter err = commandLine.getErr();
-        boolean publishedId = !Files.exists(artifactPath) && PublishedConnectorArtifacts.contains(parsed.path());
+        boolean catalogCandidate = !Files.exists(artifactPath)
+                && !parsed.path().toLowerCase(Locale.ROOT).endsWith(".jar");
+        if (catalogCandidate) {
+            var installed = controlPlane.downloadConnector(session.landingNode(), session.credential(), parsed.path());
+            if (installed.isPresent()) return renderRegistrationOutcome(installed.get(), parsed.format());
+        }
+        boolean publishedId = catalogCandidate && PublishedConnectorArtifacts.contains(parsed.path());
         byte[] artifact;
         String artifactName;
         if (publishedId) {
@@ -2712,13 +3658,17 @@ final class Repl {
         ConnectorRegisterOutcome outcome = withFailover(() -> controlPlane.register(
                 session.landingNode(), session.credential(), artifact),
                 o -> o instanceof ConnectorRegisterOutcome.Unreachable);
+        return renderRegistrationOutcome(outcome, parsed.format());
+    }
+
+    private int renderRegistrationOutcome(ConnectorRegisterOutcome outcome, OutputFormat format) {
         return switch (outcome) {
             case ConnectorRegisterOutcome.Registered registered -> {
-                renderRegistered(registered.connector(), parsed.format());
+                renderRegistered(registered.connector(), format);
                 yield Cli.EXIT_OK;
             }
             case ConnectorRegisterOutcome.Rejected rejected -> {
-                renderRegisterRejection(rejected.code(), rejected.message(), parsed.format());
+                renderRegisterRejection(rejected.code(), rejected.message(), format);
                 yield Cli.EXIT_DIAGNOSTIC;
             }
             case ConnectorRegisterOutcome.TimedOut ignored -> reportRequestTimedOut();
@@ -2867,7 +3817,8 @@ final class Repl {
             ConnectorRegisterOutcome outcome = withFailover(
                     () -> controlPlane.register(session.landingNode(), session.credential(), artifact),
                     o -> o instanceof ConnectorRegisterOutcome.Unreachable);
-            outcomes.add(new BatchEntry.Attempted(name, outcome));
+            outcomes.add(new BatchEntry.Attempted(name, outcome,
+                    outcome instanceof ConnectorRegisterOutcome.TimedOut ? hostPort(session.landingNode()) : null));
             if (outcome instanceof ConnectorRegisterOutcome.Unreachable) {
                 break;   // failover found no healthy member; the server is gone, so stop uploading the rest
             }
@@ -2885,7 +3836,7 @@ final class Repl {
     private sealed interface BatchEntry {
         String artifact();
 
-        record Attempted(String artifact, ConnectorRegisterOutcome outcome) implements BatchEntry {
+        record Attempted(String artifact, ConnectorRegisterOutcome outcome, String timeoutServer) implements BatchEntry {
         }
 
         record Unreadable(String artifact, String message) implements BatchEntry {
@@ -3046,7 +3997,8 @@ final class Repl {
                         row.put("newlyRegistered", connector.newlyRegistered());
                     }
                     case ConnectorRegisterOutcome.Rejected rejected -> row.put("error", errorObject(rejected.code(), rejected.message()));
-                    case ConnectorRegisterOutcome.TimedOut ignored -> row.put("error", errorObject("cli.request-timed-out", "the request timed out before the server answered"));
+                    case ConnectorRegisterOutcome.TimedOut ignored -> row.put("error", errorObject(CliError.REQUEST_TIMED_OUT.code(), MessageCatalog.bundled().render(
+                            CliError.REQUEST_TIMED_OUT, Map.of(SERVER_PARAM, attempted.timeoutServer())).message()));
                     case ConnectorRegisterOutcome.Unreachable ignored -> row.put("error", errorObject(null, "the server is unreachable"));
                 }
             }
@@ -3102,26 +4054,27 @@ final class Repl {
         return String.format(Locale.ROOT, "%.1f %s", size, units[unit]);
     }
 
-    /**
-     * {@code cluster [-o text|json|yaml]} — lists the cluster's members: each one's stable node id, the
-     * runtime identity of this boot of it, where members reach it, where a client reaches its control
-     * face, and what it is to the cluster. Takes no operand; an unknown option is a benign usage line; a
-     * coded refusal renders its code and message.
-     *
-     * <p>Every member answers this identically, so which one the session happens to be landed on does not
-     * change what is printed — the point of asking a cluster rather than a node.
-     */
+    /** Both cluster views use the same versioned topology response. */
     private int clusterOnline(List<String> words) {
-        OutputFormat format = parseFormatOnly("cluster", words);
+        String view = words.size() > 1 && !words.get(1).startsWith("-") ? words.get(1) : null;
+        List<String> options = words;
+        if (view != null) {
+            if (!view.equals("members") && !view.equals("status")) {
+                commandLine.getErr().println("usage: cluster [members|status] [-o text|json|yaml]");
+                commandLine.getErr().flush();
+                return Cli.EXIT_USAGE;
+            }
+            options = new ArrayList<>();
+            options.add("cluster " + view);
+            options.addAll(words.subList(2, words.size()));
+        }
+        OutputFormat format = parseFormatOnly(options.getFirst(), options);
         if (format == null) {
             return Cli.EXIT_USAGE;
         }
-        ClusterMembersOutcome outcome = withFailover(
-                () -> controlPlane.clusterMembers(session.landingNode(), session.credential()),
-                o -> o instanceof ClusterMembersOutcome.Unreachable);
-        return switch (outcome) {
+        return switch (readCluster()) {
             case ClusterMembersOutcome.Listed listed -> {
-                renderCluster(listed, format);
+                renderCluster(listed, format, view);
                 yield Cli.EXIT_OK;
             }
             case ClusterMembersOutcome.Rejected rejected ->
@@ -3130,10 +4083,31 @@ final class Repl {
         };
     }
 
-    private void renderCluster(ClusterMembersOutcome.Listed listed, OutputFormat format) {
+    private ClusterMembersOutcome readCluster() {
+        ClusterMembersOutcome outcome = withFailover(
+                () -> controlPlane.clusterMembers(session.landingNode(), session.credential()),
+                o -> o instanceof ClusterMembersOutcome.Unreachable);
+        if (outcome instanceof ClusterMembersOutcome.Listed listed) {
+            try {
+                IssuerBinding.verifyProjection(session.issuer(), listed.clusterId(), session.landingNode());
+            } catch (io.tapstate.core.common.TapstateException failure) {
+                return new ClusterMembersOutcome.Rejected(failure.code().code(),
+                        MessageCatalog.bundled().render(failure.code(), failure.args()).message());
+            }
+            if (listed.clusterId() != null) {
+                adoptAdvertisedMembers(listed);
+            }
+        }
+        return outcome;
+    }
+
+    private void renderCluster(ClusterMembersOutcome.Listed listed, OutputFormat format, String view) {
         PrintWriter out = commandLine.getOut();
         switch (format) {
             case TEXT -> {
+                if ("status".equals(view)) {
+                    renderClusterStatus(out, listed);
+                }
                 if (listed.members().isEmpty()) {
                     out.println("no members");
                 } else {
@@ -3141,11 +4115,10 @@ final class Repl {
                         out.println(memberHeadline(member));
                     }
                 }
-                for (RemotePipeline pipeline : listed.pipelines()) {
-                    out.println();
-                    out.println(pipelineHeadline(pipeline, listed.members().size()));
-                    for (RemoteVertex vertex : pipeline.vertices()) {
-                        out.println("  " + cell(vertex.name()) + "  " + where(vertex) + backlogOf(vertex));
+                if (!"members".equals(view)) {
+                    for (RemotePipeline pipeline : listed.pipelines()) {
+                        out.println();
+                        renderPipelinePlacement(out, pipeline, listed.members().size());
                     }
                 }
             }
@@ -3155,9 +4128,91 @@ final class Repl {
         out.flush();
     }
 
+    private static void renderClusterStatus(PrintWriter out, ClusterMembersOutcome.Listed listed) {
+        printFacts(out, "cluster", "id", listed.clusterId(), "topologyRevision", listed.topologyRevision());
+        RemoteClusterDetails details = listed.details();
+        if (details == null) {
+            return;
+        }
+        printFacts(out, "profile", "generation", details.profileGeneration(), "hash", details.profileHash());
+        if (details.observation() != null) {
+            var observed = details.observation();
+            printFacts(out, "observation", "revision", observed.revision(), "measuredAt", observed.measuredAt(),
+                    "quorumPresent", observed.quorumPresent(), "qualified", observed.qualified(),
+                    "source", observed.source());
+        }
+        if (details.recovery() != null) {
+            var recovery = details.recovery();
+            printFacts(out, "recovery", "status", recovery.status(), "cause", recovery.cause());
+        }
+        if (details.capacity() != null) {
+            var capacity = details.capacity();
+            printFacts(out, "capacity", "limits", JsonOut.compact(capacity.limits()));
+            capacity.used().forEach((member, used) ->
+                    printFacts(out, "  capacity used", "member", member, "used", JsonOut.compact(used)));
+            if (capacity.lastRefusal() != null) {
+                var refusal = capacity.lastRefusal();
+                printFacts(out, "capacity refusal", "pipeline", refusal.pipeline(), "member", refusal.member(),
+                        "dimension", refusal.dimension());
+            }
+        }
+        if (details.lastProfileRejection() != null) {
+            var rejected = details.lastProfileRejection();
+            printFacts(out, "profile rejection", "node", rejected.nodeId(), "boot", rejected.bootId(),
+                    "state", rejected.state(), "code", rejected.code(), "observedAt", rejected.observedAt());
+        }
+    }
+
     /** The human line: who it is, what it is to the cluster, and the address a reader can use. */
     private static String memberHeadline(RemoteClusterMember member) {
-        return cell(member.nodeId()) + "  " + cell(member.state()) + "  " + cell(member.controlUrl());
+        return cell(member.nodeId()) + "  " + cell(member.state()) + "  " + cell(member.controlUrl())
+                + facts("boot", member.bootId(), "memberUuid", member.memberUuid(), "hzAddress", member.hzAddress(),
+                        "sessionLeased", member.sessionLeased(), "heartbeatDeadline", member.heartbeatDeadline());
+    }
+
+    private static void renderPipelinePlacement(PrintWriter out, RemotePipeline pipeline, int members) {
+        out.println(pipelineHeadline(pipeline, members));
+        if (pipeline.recovery() != null) {
+            var recovery = pipeline.recovery();
+            var reason = recovery.reason();
+            printFacts(out, "  recovery", "status", recovery.status(), "cause", recovery.cause(),
+                    "queuePosition", recovery.queuePosition(), "attempt", recovery.attempt(),
+                    "oldExecution", recovery.oldExecutionGeneration(), "newExecution", recovery.newExecutionGeneration(),
+                    "retryEligibleAt", recovery.retryEligibleAt(), "reason", reason == null ? null : reason.kind(),
+                    "code", reason == null ? null : reason.code(),
+                    "params", reason == null || reason.params().isEmpty() ? null : JsonOut.compact(reason.params()));
+        }
+        printFacts(out, "  placement", "participating", pipeline.participating(), "source", pipeline.participationSource(),
+                "observedExecution", pipeline.executionGeneration(), "measuredAt", pipeline.measuredAt());
+        if (pipeline.controllerClaim() != null) {
+            printFacts(out, "  controller lease", "until", pipeline.controllerClaim().leaseUntil());
+        }
+        for (RemoteClaim capture : pipeline.captureClaims()) {
+            printFacts(out, "  capture", "resource", capture.resourceId(), "owner", capture.ownerNodeId(),
+                    "claim", capture.claimGeneration(), "leaseUntil", capture.leaseUntil());
+        }
+        for (RemoteVertex vertex : pipeline.vertices()) {
+            out.println("  " + cell(vertex.name()) + "  " + where(vertex) + backlogOf(vertex)
+                    + facts("requested", vertex.requested(), "local", vertex.computedLocal(), "effective", vertex.effective()));
+        }
+    }
+
+    private static void printFacts(PrintWriter out, String label, Object... fields) {
+        String values = facts(fields);
+        if (!values.isEmpty()) {
+            out.println(label + values);
+        }
+    }
+
+    /** Shows reported facts even when their value is false or zero. */
+    private static String facts(Object... fields) {
+        StringBuilder line = new StringBuilder();
+        for (int i = 0; i < fields.length; i += 2) {
+            if (fields[i + 1] != null) {
+                line.append("  ").append(fields[i]).append('=').append(fields[i + 1]);
+            }
+        }
+        return line.toString();
     }
 
     /** The topology as an ordered tree for the machine surfaces, omitting what the server did not say. */
@@ -3171,21 +4226,76 @@ final class Repl {
             putIfPresent(row, "hzAddress", member.hzAddress());
             putIfPresent(row, "controlUrl", member.controlUrl());
             putIfPresent(row, "state", member.state());
+            putIfPresent(row, "heartbeatDeadline", member.heartbeatDeadline());
+            putIfPresent(row, "sessionLeased", member.sessionLeased());
+            putIfPresent(row, "source", member.source());
             rows.add(row);
         }
         List<Object> pipelines = new ArrayList<>();
         for (RemotePipeline pipeline : listed.pipelines()) {
             pipelines.add(pipelineMap(pipeline));
         }
-        Map<String, Object> map = new LinkedHashMap<>();
-        putIfPresent(map, "clusterId", listed.clusterId());
-        // Absent rather than zero: nothing committed is not a cluster at revision zero.
-        if (listed.topologyRevision() != null) {
-            map.put("topologyRevision", listed.topologyRevision());
-        }
+        Map<String, Object> map = clusterIdentityMap(listed);
         map.put("members", rows);
         map.put("pipelines", pipelines);
+        if (listed.details() != null) clusterDetailsMap(map, listed.details());
         return map;
+    }
+
+    private static Map<String, Object> clusterIdentityMap(ClusterMembersOutcome.Listed listed) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        putIfPresent(map, "clusterId", listed.clusterId());
+        putIfPresent(map, "topologyRevision", listed.topologyRevision());
+        return map;
+    }
+
+    private static void clusterDetailsMap(Map<String, Object> map, RemoteClusterDetails details) {
+        putIfPresent(map, "profileGeneration", details.profileGeneration());
+        putIfPresent(map, "profileHash", details.profileHash());
+        if (details.capacity() != null) {
+            var capacity = details.capacity();
+            Map<String, Object> fields = new LinkedHashMap<>();
+            putIfPresent(fields, "profileGeneration", capacity.profileGeneration());
+            putIfPresent(fields, "profileHash", capacity.profileHash());
+            fields.put("inputs", capacity.inputs());
+            fields.put("limits", capacity.limits());
+            fields.put("used", capacity.used());
+            if (capacity.lastRefusal() != null) {
+                Map<String, Object> refusal = new LinkedHashMap<>();
+                putIfPresent(refusal, "pipeline", capacity.lastRefusal().pipeline());
+                putIfPresent(refusal, "member", capacity.lastRefusal().member());
+                putIfPresent(refusal, "dimension", capacity.lastRefusal().dimension());
+                fields.put("lastRefusal", refusal);
+            }
+            map.put("capacity", fields);
+        }
+        if (details.observation() != null) {
+            var observation = details.observation();
+            Map<String, Object> fields = new LinkedHashMap<>();
+            putIfPresent(fields, "revision", observation.revision());
+            putIfPresent(fields, "measuredAt", observation.measuredAt());
+            putIfPresent(fields, "quorumPresent", observation.quorumPresent());
+            putIfPresent(fields, "qualified", observation.qualified());
+            putIfPresent(fields, "source", observation.source());
+            map.put("observation", fields);
+        }
+        if (details.recovery() != null) {
+            Map<String, Object> fields = new LinkedHashMap<>();
+            putIfPresent(fields, "status", details.recovery().status());
+            putIfPresent(fields, "cause", details.recovery().cause());
+            map.put("recovery", fields);
+        }
+        if (details.lastProfileRejection() != null) {
+            var rejected = details.lastProfileRejection();
+            Map<String, Object> fields = new LinkedHashMap<>();
+            putIfPresent(fields, "nodeId", rejected.nodeId());
+            putIfPresent(fields, "bootId", rejected.bootId());
+            putIfPresent(fields, "candidateProfileHash", rejected.candidateProfileHash());
+            putIfPresent(fields, "observedAt", rejected.observedAt());
+            putIfPresent(fields, "state", rejected.state());
+            putIfPresent(fields, "code", rejected.code());
+            map.put("lastProfileRejection", fields);
+        }
     }
 
     /**
@@ -3217,9 +4327,9 @@ final class Repl {
         if (!pipeline.awaitingRebalance().isEmpty()) {
             line.append("  awaiting rebalance: ").append(String.join(", ", pipeline.awaitingRebalance()));
         }
-        if (pipeline.vertices().isEmpty()) {
+        if (pipeline.vertices().isEmpty() && pipeline.recovery() == null) {
             line.append("  (not running)");
-        } else if (pipeline.measuredFrom().size() < members) {
+        } else if (!pipeline.vertices().isEmpty() && pipeline.measuredFrom().size() < members) {
             line.append("  (measured from ").append(pipeline.measuredFrom().size())
                     .append(" of ").append(members).append(" members)");
         }
@@ -3267,6 +4377,10 @@ final class Repl {
         putIfPresent(row, "measuredAt", pipeline.measuredAt());
         row.put("measuredFrom", pipeline.measuredFrom());
         row.put("awaitingRebalance", pipeline.awaitingRebalance());
+        putIfPresent(row, "participating", pipeline.participating());
+        putIfPresent(row, "participationSource", pipeline.participationSource());
+        putIfPresent(row, "executionGeneration", pipeline.executionGeneration());
+        if (pipeline.recovery() != null) row.put("recovery", queueItemMap(pipeline.recovery()));
         List<Object> vertices = new ArrayList<>();
         for (RemoteVertex vertex : pipeline.vertices()) {
             Map<String, Object> entry = new LinkedHashMap<>();
@@ -3295,6 +4409,15 @@ final class Repl {
                 if (!processor.inFlightByTable().isEmpty()) {
                     one.put("inFlightByTable", new java.util.TreeMap<>(processor.inFlightByTable()));
                 }
+                if (processor.context() != null) {
+                    var context = processor.context();
+                    Map<String, Object> reading = new LinkedHashMap<>();
+                    putIfPresent(reading, "source", context.source());
+                    putIfPresent(reading, "measuredAt", context.measuredAt());
+                    putIfPresent(reading, "measuredFrom", context.measuredFrom());
+                    putIfPresent(reading, "localIndexSource", context.localIndexSource());
+                    one.put("context", reading);
+                }
                 processors.add(one);
             }
             entry.put("processors", processors);
@@ -3312,6 +4435,32 @@ final class Repl {
         putIfPresent(row, "claimGeneration", claim.claimGeneration());
         putIfPresent(row, "executionGeneration", claim.executionGeneration());
         putIfPresent(row, "leased", claim.leased());
+        putIfPresent(row, "topologyRevision", claim.topologyRevision());
+        putIfPresent(row, "leaseUntil", claim.leaseUntil());
+        return row;
+    }
+
+    private static Map<String, Object> queueItemMap(RemoteClusterDetails.QueueItem item) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        putIfPresent(row, "cause", item.cause());
+        putIfPresent(row, "status", item.status());
+        putIfPresent(row, "phase", item.phase());
+        putIfPresent(row, "sequence", item.sequence());
+        putIfPresent(row, "queuePosition", item.queuePosition());
+        putIfPresent(row, "attempt", item.attempt());
+        putIfPresent(row, "intentRevision", item.intentRevision());
+        putIfPresent(row, "profileGeneration", item.profileGeneration());
+        putIfPresent(row, "oldExecutionGeneration", item.oldExecutionGeneration());
+        putIfPresent(row, "newExecutionGeneration", item.newExecutionGeneration());
+        putIfPresent(row, "retryEligibleAt", item.retryEligibleAt());
+        putIfPresent(row, "source", item.source());
+        if (item.reason() != null) {
+            Map<String, Object> reason = new LinkedHashMap<>();
+            putIfPresent(reason, "kind", item.reason().kind());
+            putIfPresent(reason, "code", item.reason().code());
+            putIfPresent(reason, "params", item.reason().params());
+            row.put("reason", reason);
+        }
         return row;
     }
 
@@ -3565,6 +4714,9 @@ final class Repl {
             if (solution != null) {
                 out.println("          " + solution);
             }
+            if (!check.diagnostic().isEmpty()) {
+                renderConnectionDiagnostic(out, check.diagnostic(), "          ");
+            }
         }
         if (changeCaptureUnavailable(report)) {
             out.println();
@@ -3572,6 +4724,59 @@ final class Repl {
                     + CHANGE_STREAM_CHECK + " check passes.");
             out.println("  A snapshot will; a pipeline reading changes will start and never see any.");
         }
+    }
+
+    private static void renderConnectionDiagnostic(PrintWriter out, Map<?, ?> node, String indent) {
+        String code = node.get("code") instanceof String text ? text : "";
+        String message = node.get("message") instanceof String text ? text : "";
+        if (!code.isEmpty() || !message.isEmpty()) {
+            out.println(indent + (code + " " + message).strip());
+        }
+        if (node.get("rawMessage") instanceof String raw && !raw.equals(message)) {
+            out.println(indent + raw);
+        }
+        if (node.get("solution") instanceof String solution) {
+            out.println(indent + solution);
+        }
+        if (node.get("references") instanceof List<?> references) {
+            for (Object value : references) {
+                if (value instanceof Map<?, ?> reference) {
+                    String parent = reference.get("pipelineId") instanceof String id ? id + "/" : "";
+                    out.println(indent + reference.get("type") + ": " + parent + reference.get("id"));
+                }
+            }
+        }
+        if (node.get("cause") instanceof Map<?, ?> cause) {
+            renderConnectionDiagnostic(out, cause, indent + "  ");
+        }
+        if (node.get("causes") instanceof List<?> causes) {
+            for (Object value : causes) {
+                if (value instanceof Map<?, ?> cause) {
+                    renderConnectionDiagnostic(out, cause, indent + "  ");
+                }
+            }
+        }
+        if (Boolean.TRUE.equals(node.get("truncated"))) {
+            out.println(indent + "[Diagnostic truncated]");
+        }
+    }
+
+    private int renderConnectionRejection(
+            String code, String message, Map<String, Object> params, Map<String, Object> diagnostic,
+            OutputFormat format) {
+        if (diagnostic.isEmpty()) {
+            return renderRejection(code, message);
+        }
+        PrintWriter err = commandLine.getErr();
+        if (format == OutputFormat.TEXT) {
+            renderRejection(code, message, params);
+            renderConnectionDiagnostic(err, diagnostic, "  ");
+        } else {
+            var body = Map.of("code", code, "message", message, "params", params, "diagnostic", diagnostic);
+            err.println(format == OutputFormat.JSON ? JsonOut.write(body) : YamlOut.write(body));
+        }
+        err.flush();
+        return Cli.EXIT_DIAGNOSTIC;
     }
 
     /**
@@ -3630,16 +4835,8 @@ final class Repl {
         if (!present(value)) {
             return null;
         }
-        String trimmed = value.trim();
-        String key = PDK_TEST_ITEM_PREFIX + trimmed;
-        String rendered = MessageCatalog.bundled().render(key, Map.of()).message();
-        // The catalog answers an unknown code with the code itself. The original is returned in that
-        // case rather than the lookup's answer, so a value carrying braces cannot come back mangled.
-        return rendered.equals(key) ? trimmed : rendered;
+        return MessageCatalog.bundled().renderConnectorTestText(value.trim());
     }
-
-    /** The reserved catalog namespace the connector API's test-item keys are given wording under. */
-    private static final String PDK_TEST_ITEM_PREFIX = "pdk.testitem.";
 
     /** The report as an ordered tree for the machine surfaces, omitting the optional check fields left null. */
     private static Map<String, Object> reportMap(ConnectionReport report) {
@@ -3656,6 +4853,9 @@ final class Repl {
             putIfPresent(entry, REASON_PARAM, check.reason());
             putIfPresent(entry, "solution", check.solution());
             putIfPresent(entry, "connectorErrorCode", check.connectorErrorCode());
+            if (!check.diagnostic().isEmpty()) {
+                entry.put("diagnostic", check.diagnostic());
+            }
             checks.add(entry);
         }
         map.put("checks", checks);
@@ -3781,32 +4981,108 @@ final class Repl {
      * The state line above it is unchanged and still the first thing printed, so anything reading it keeps
      * working.
      */
-    private int statusOnline(List<String> words) {
-        String id = streamTargetId(words, "--rate");
+    private int pipelineReadOnline(List<String> words) {
+        String verb = words.getFirst();
+        boolean status = "status".equals(verb);
+        List<String> options = new ArrayList<>(List.of(verb));
+        String id = null;
+        boolean waitForRate = false;
+        for (int i = 1; i < words.size(); i++) {
+            String word = words.get(i);
+            if (word.equals("-o") || word.equals("--output")) {
+                options.add(word);
+                if (i + 1 < words.size()) {
+                    options.add(words.get(++i));
+                }
+            } else if (status && word.equals("--rate")) {
+                waitForRate = true;
+            } else if (id == null && !word.startsWith("-")) {
+                id = word;
+            } else {
+                commandLine.getErr().println(verb + ": unexpected argument " + word);
+                commandLine.getErr().flush();
+                return Cli.EXIT_USAGE;
+            }
+        }
         if (id == null) {
+            readTargetId(List.of(verb));
             return Cli.EXIT_USAGE;
         }
-        boolean waitForRate = words.contains("--rate");
-        ExplainOutcome outcome = readExplanation(id);
+        OutputFormat format = parseFormatOnly(verb, options);
+        if (format == null) {
+            return Cli.EXIT_USAGE;
+        }
+        if (waitForRate && format != OutputFormat.TEXT) {
+            commandLine.getErr().println("status: --rate requires text output");
+            commandLine.getErr().flush();
+            return Cli.EXIT_USAGE;
+        }
+        return pipelineRead(id, status, waitForRate, format);
+    }
+
+    private int pipelineRead(String id, boolean status, boolean waitForRate, OutputFormat format) {
+        ExplainOutcome explanation = readExplanation(id);
+        switch (explanation) {
+            case ExplainOutcome.Unreachable ignored -> { return reportRequestFailed(); }
+            case ExplainOutcome.Rejected rejected -> {
+                if (!io.tapstate.core.common.MonitorErrorDefinitions.NO_OBSERVATION.code().equals(rejected.code())) {
+                    return renderRejection(rejected.code(), rejected.message());
+                }
+            }
+            case ExplainOutcome.Found ignored -> { }
+        }
+        return switch (readCluster()) {
+            case ClusterMembersOutcome.Listed listed -> renderPipelineRead(
+                    id, explanation, listed, status, waitForRate, format);
+            case ClusterMembersOutcome.Rejected refused -> renderRejection(refused.code(), refused.message());
+            case ClusterMembersOutcome.Unreachable ignored -> reportRequestFailed();
+        };
+    }
+
+    private int renderPipelineRead(String id, ExplainOutcome explanation, ClusterMembersOutcome.Listed cluster,
+            boolean status, boolean waitForRate, OutputFormat format) {
+        RemotePipeline placement = cluster.pipelines().stream()
+                .filter(pipeline -> id.equals(pipeline.pipelineId())).findFirst().orElse(null);
+        ExplainOutcome.Found found = explanation instanceof ExplainOutcome.Found answer ? answer : null;
+        if (explanation instanceof ExplainOutcome.Rejected refused
+                && (placement == null || placement.recovery() == null)) {
+            return renderRejection(refused.code(), refused.message());
+        }
         PrintWriter out = commandLine.getOut();
-        return switch (outcome) {
-            case ExplainOutcome.Found found -> {
+        if (format == OutputFormat.TEXT) {
+            if (found != null) {
                 out.println(found.pipelineId() + "  " + found.state().toLowerCase(Locale.ROOT));
                 renderExplanation(out, found);
-                renderMovement(out, id, found, waitForRate);
-                out.flush();
-                yield Cli.EXIT_OK;
             }
-            case ExplainOutcome.Rejected rejected -> renderRejection(rejected.code(), rejected.message());
-            case ExplainOutcome.Unreachable ignored -> reportRequestFailed();
-        };
+            if (placement != null) {
+                renderPipelinePlacement(out, placement, cluster.members().size());
+            }
+            if (status && found != null) {
+                renderMovement(out, id, found, waitForRate);
+            }
+        } else {
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("pipelineId", id);
+            if (found != null) {
+                result.put("explanation", PipelineExplanationOutput.fields(found));
+            }
+            Map<String, Object> facts = clusterIdentityMap(cluster);
+            if (cluster.details() != null) clusterDetailsMap(facts, cluster.details());
+            if (placement != null) {
+                facts.put("pipeline", pipelineMap(placement));
+            }
+            result.put("cluster", facts);
+            out.println(format == OutputFormat.JSON ? JsonOut.write(result) : YamlOut.write(result));
+        }
+        out.flush();
+        return Cli.EXIT_OK;
     }
 
     /**
      * {@code metrics <pipeline-id>} — reads the pipeline's open map of run statistics and the one source
      * position it records, and prints one {@code <name>  <value>} line each in name order. Readable
-     * positions appear under {@code targetAckedPosition.<table>}; Java-serialized positions get a stable
-     * fingerprint because their connector-private bytes cannot be presented as source coordinates. A benign
+     * positions appear under {@code targetAckedPosition.<table>}; opaque positions get a stable
+     * fingerprint when no source coordinate is available. A benign
      * {@code no metrics} line appears when nothing is wired yet (unavailable, never faked). A coded
      * refusal renders its code and message.
      *
@@ -3836,20 +5112,21 @@ final class Repl {
             case MetricsOutcome.Found found -> {
                 Map<String, String> lines = new TreeMap<>();
                 found.metrics().forEach((name, value) -> lines.put(name, String.valueOf(value)));
-                List<String> serializedPositions = new ArrayList<>();
+                List<String> opaquePositions = new ArrayList<>();
                 found.targetAckedPosition().forEach((table, position) -> {
-                    if (isSerializedJavaPosition(position)) {
-                        serializedPositions.add(position);
+                    String fingerprint = metricsPositionFingerprint(position);
+                    if (fingerprint != null) {
+                        opaquePositions.add(fingerprint);
                         lines.put(TARGET_ACKED_POSITION + "." + table,
-                                "opaque position fingerprint " + opaquePositionFingerprint(position)
+                                "opaque position fingerprint " + fingerprint.substring(0, 16)
                                         + " (source coordinate unavailable)");
                     } else {
                         lines.put(TARGET_ACKED_POSITION + "." + table, position);
                     }
                 });
-                if (!serializedPositions.isEmpty()) {
-                    long distinct = serializedPositions.stream().distinct().count();
-                    int tables = serializedPositions.size();
+                if (!opaquePositions.isEmpty()) {
+                    long distinct = opaquePositions.stream().distinct().count();
+                    int tables = opaquePositions.size();
                     lines.put(TARGET_ACKED_POSITION, "recorded on " + tables
                             + (tables == 1 ? " table; " : " tables; ") + distinct
                             + (distinct == 1 ? " distinct opaque position" : " distinct opaque positions")
@@ -3879,24 +5156,16 @@ final class Repl {
         };
     }
 
-    private static boolean isSerializedJavaPosition(String position) {
-        // AC ED 00 05 is the Java serialization header (rO0AB in base64). The CLI has no connector
-        // class or safe source-coordinate decoder for these opaque tokens.
-        return position != null && position.startsWith("rO0AB");
-    }
-
-    private static String opaquePositionFingerprint(String position) {
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256")
-                    .digest(position.getBytes(StandardCharsets.UTF_8));
-            return HexFormat.of().formatHex(digest, 0, 8);
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException("SHA-256 is unavailable", impossible);
+    private static String metricsPositionFingerprint(String position) {
+        if (position.matches("opaque-v1:[0-9a-f]{64}")) {
+            return position.substring("opaque-v1:".length());
         }
+        // Older servers sent the serialized token itself. Keep the same displayed fingerprint.
+        return LegacyPositionEncoding.hasJavaStreamHeader(position) ? CanonicalHash.ofText(position) : null;
     }
 
     private static String positionForText(String position) {
-        return isSerializedJavaPosition(position) ? OPAQUE_POSITION : position;
+        return LegacyPositionEncoding.hasJavaStreamHeader(position) ? OPAQUE_POSITION : position;
     }
 
     private int historyOnline(String id, List<String> options) {
@@ -3988,8 +5257,9 @@ final class Repl {
 
     private int renderMalformedRequest(String reason) {
         Map<String, Object> args = Map.of(REASON_PARAM, reason);
-        String message = MessageCatalog.bundled().render("control.malformed-request", args).message();
-        return renderRejection("control.malformed-request", message, args);
+        String code = io.tapstate.core.common.RequestErrorDefinitions.MALFORMED_REQUEST.code();
+        String message = MessageCatalog.bundled().render(code, args).message();
+        return renderRejection(code, message, args);
     }
 
     private static void renderHistory(PrintWriter out, HistoryOutcome.Found history) {
@@ -4000,22 +5270,7 @@ final class Repl {
             out.println("segment    " + segment.startReason().toLowerCase(Locale.ROOT)
                     + "  " + segment.intervalStart() + " .. " + segment.intervalEnd());
             for (HistoryOutcome.Point point : segment.points()) {
-                StringBuilder line = new StringBuilder("  ").append(point.intervalEnd());
-                if (point.recordsOut() != null) {
-                    line.append("  records.out=").append(point.recordsOut().averageRate()).append("/s")
-                            .append(" delta=").append(point.recordsOut().delta())
-                            .append(" max=").append(point.recordsOut().maxRate()).append("/s");
-                }
-                if (point.bytesOut() != null) {
-                    line.append("  bytes.out=").append(point.bytesOut().averageRate()).append("/s")
-                            .append(" delta=").append(point.bytesOut().delta())
-                            .append(" max=").append(point.bytesOut().maxRate()).append("/s");
-                }
-                for (HistoryOutcome.Lag lag : point.lag()) {
-                    line.append("  lag.").append(lag.table()).append('=').append(lag.last()).append('s')
-                            .append(" max=").append(lag.max()).append('s');
-                }
-                out.println(line);
+                out.println(renderHistoryPoint(point));
             }
         }
         history.gaps().forEach(gap -> out.println(
@@ -4027,23 +5282,28 @@ final class Repl {
         out.println("nextCursor " + (history.nextCursor() == null ? "none" : history.nextCursor()));
     }
 
-    private int explainOnline(List<String> words) {
-        String id = readTargetId(words);
-        if (id == null) {
-            return Cli.EXIT_USAGE;
+    private static String renderHistoryPoint(HistoryOutcome.Point point) {
+        StringBuilder line = new StringBuilder("  ").append(point.intervalEnd());
+        if (point.recordsOut() != null) {
+            line.append("  records.out=").append(point.recordsOut().averageRate()).append("/s")
+                    .append(" delta=").append(point.recordsOut().delta())
+                    .append(" max=").append(point.recordsOut().maxRate()).append("/s");
         }
-        ExplainOutcome outcome = readExplanation(id);
-        PrintWriter out = commandLine.getOut();
-        return switch (outcome) {
-            case ExplainOutcome.Found found -> {
-                out.println(found.pipelineId() + "  " + found.state().toLowerCase(Locale.ROOT));
-                renderExplanation(out, found);
-                out.flush();
-                yield Cli.EXIT_OK;
-            }
-            case ExplainOutcome.Rejected rejected -> renderRejection(rejected.code(), rejected.message());
-            case ExplainOutcome.Unreachable ignored -> reportRequestFailed();
-        };
+        if (point.bytesOut() != null) {
+            line.append("  bytes.out=").append(point.bytesOut().averageRate()).append("/s")
+                    .append(" delta=").append(point.bytesOut().delta())
+                    .append(" max=").append(point.bytesOut().maxRate()).append("/s");
+        }
+        HistoryOutcome.CdcDelivery cdc = point.cdcDelivery();
+        if (cdc != null) {
+            line.append("  cdc.delivery.avg=").append(cdc.averageMillis()).append("ms")
+                    .append(" samples=").append(cdc.sampleCount());
+        }
+        for (HistoryOutcome.Lag lag : point.lag()) {
+            line.append("  lag.").append(lag.table()).append('=').append(lag.last()).append('s')
+                    .append(" max=").append(lag.max()).append('s');
+        }
+        return line.toString();
     }
 
     /**
@@ -4182,7 +5442,14 @@ final class Repl {
 
     /** One tailed line as {@code <iso-timestamp> <level> <message>}. */
     private static String renderLogLine(RemoteLogLine line) {
-        return Instant.ofEpochMilli(line.timestampMillis()) + "  " + line.level() + "  " + line.message();
+        String heading = Instant.ofEpochMilli(line.timestampMillis()) + "  " + line.level() + "  " + line.message();
+        if (line.diagnostic().isEmpty()) return heading;
+        var text = new java.io.StringWriter();
+        var out = new PrintWriter(text);
+        out.println(heading);
+        renderConnectionDiagnostic(out, line.diagnostic(), "  ");
+        out.flush();
+        return text.toString().stripTrailing();
     }
 
     /**
@@ -4222,16 +5489,19 @@ final class Repl {
             // again after a move is a re-poll, and a watcher who just saw the connection move is owed it.
             return streamAcrossMembers(frames, () -> controlPlane.watchStatus(
                     session.landingNode(), session.credential(), id,
-                    (pipelineId, state, failureCode, failureMessage) -> {
-                        frames.incrementAndGet();
-                        out.println(pipelineId + "  " + state.toLowerCase(Locale.ROOT));
-                        if (failureCode != null) {
-                            // Mirrors the one-shot `status` read: a failed state that cannot say what failed
-                            // sends the watcher hunting through logs instead of the frame that just reported it.
-                            // This frame arrived over an open stream, not a refusal, so it renders to stdout.
-                            renderStatusFailure(failureCode, failureMessage);
+                    new StatusStream() {
+                        @Override public void state(String pipelineId, String state, String failureCode, String failureMessage) {
+                            state(new StatusOutcome.Found(pipelineId, state, failureCode, failureMessage));
                         }
-                        out.flush();
+                        @Override public void state(StatusOutcome.Found found) {
+                            frames.incrementAndGet();
+                            out.println(found.pipelineId() + "  " + found.state().toLowerCase(Locale.ROOT));
+                            if (found.failureCode() != null) {
+                                renderStatusFailure(found.failureCode(), found.failureMessage());
+                                renderConnectionDiagnostic(out, found.diagnostic(), "  ");
+                            }
+                            out.flush();
+                        }
                     },
                     this::isStreamCancelled), code -> renderStreamRefusal(code, id));
         } finally {
@@ -4274,15 +5544,14 @@ final class Repl {
             if (refusal != null) {
                 return renderRefusal.applyAsInt(refusal);
             }
-            if (isStreamCancelled()) {
+            if (isStreamCancelled() || Thread.currentThread().isInterrupted()) {
                 // a stream ends because the user stopped it, which is the way it is meant to end
                 return Cli.EXIT_OK;
             }
             barren = frames.get() > before ? 0 : barren + 1;
             if (barren >= MAX_BARREN_ATTACHES) {
-                PrintWriter err = commandLine.getErr();
-                err.println("stopped: no cluster member is serving this stream");
-                err.flush();
+                printDiagnostic(commandLine.getErr(), CliError.STREAM_NO_FRAMES,
+                        Map.of("attempts", MAX_BARREN_ATTACHES));
                 return Cli.EXIT_DIAGNOSTIC;
             }
             if (!failover()) {
@@ -4429,6 +5698,141 @@ final class Repl {
      * check worth having is the one moment a person looks at the difference and decides; a flag on the
      * start is typed once and then lives in a script, which is the same as not checking.
      */
+    private static final String AGGREGATE_USAGE =
+            "aggregate <pipeline-id> <step> [--group <name=value,...>] [--repair]";
+
+    /**
+     * Checks a running aggregate step's groups against the rows the step holds for them, and with
+     * {@code --repair} writes them again from those rows.
+     *
+     * <p><b>What a clean answer means is printed with every answer.</b> The check compares each group's
+     * totals with the step's own stored rows. It reads neither the source nor the target, so it cannot
+     * say the view matches the source, and a line that let it be read that way would be believed for
+     * something nobody looked at.
+     *
+     * <p>Without {@code --group} it walks every group, a page at a time; the step answers each page
+     * between two of its own updates, so the walk does not stop the pipeline. With {@code --group} it
+     * looks at that one group, named by every name under the step's {@code groupBy:}; a name with no
+     * value is the null of that column.
+     */
+    private int aggregateOnline(List<String> words) {
+        PrintWriter err = commandLine.getErr();
+        if (words.size() < 3 || words.get(1).isBlank() || words.get(2).isBlank() || words.get(2).startsWith("--")) {
+            err.println("aggregate: usage: " + AGGREGATE_USAGE);
+            err.flush();
+            return Cli.EXIT_USAGE;
+        }
+        String id = words.get(1);
+        String step = words.get(2);
+        boolean repair = false;
+        Map<String, String> group = null;
+        for (int i = 3; i < words.size(); i++) {
+            String word = words.get(i);
+            if (word.equals("--repair") && !repair) {
+                repair = true;
+            } else if (word.equals("--group") && group == null && i + 1 < words.size()) {
+                group = groupNamed(words.get(++i));
+            } else if (word.startsWith("--group=") && group == null) {
+                group = groupNamed(word.substring("--group=".length()));
+            } else {
+                err.println("aggregate: usage: " + AGGREGATE_USAGE);
+                err.flush();
+                return Cli.EXIT_USAGE;
+            }
+        }
+        int groups = 0;
+        long conflicts = 0;
+        long withheld = 0;
+        List<AggregateCheckOutcome.Finding> findings = new ArrayList<>();
+        String after = null;
+        while (true) {
+            boolean repairing = repair;
+            Map<String, String> named = group;
+            String from = after;
+            AggregateCheckOutcome outcome = withFailover(() -> controlPlane.aggregateCheck(
+                    session.landingNode(), session.credential(), id, step, repairing, named, from),
+                    o -> o instanceof AggregateCheckOutcome.Unreachable);
+            switch (outcome) {
+                case AggregateCheckOutcome.Found found -> {
+                    groups += found.groups();
+                    findings.addAll(found.findings());
+                    conflicts = found.conflicts();
+                    withheld = found.withheld();
+                    after = found.next();
+                }
+                case AggregateCheckOutcome.Rejected rejected -> {
+                    return renderRejection(rejected.code(), rejected.message());
+                }
+                case AggregateCheckOutcome.Unreachable ignored -> {
+                    return reportRequestFailed();
+                }
+            }
+            if (after == null || group != null) {
+                break;
+            }
+        }
+        renderAggregateCheck(commandLine.getOut(), step, repair, groups, findings, conflicts, withheld);
+        return Cli.EXIT_OK;
+    }
+
+    /** {@code name=value,...} as a group: a name with no {@code =} is the null of that column. */
+    private static Map<String, String> groupNamed(String text) {
+        Map<String, String> group = new LinkedHashMap<>();
+        if (text.isEmpty()) {
+            return group;
+        }
+        for (String pair : text.split(",", -1)) {
+            int at = pair.indexOf('=');
+            group.put(at < 0 ? pair : pair.substring(0, at), at < 0 ? null : pair.substring(at + 1));
+        }
+        return group;
+    }
+
+    private static String groupShown(Map<String, String> group) {
+        if (group.isEmpty()) {
+            return "(the one group)";
+        }
+        StringBuilder shown = new StringBuilder();
+        group.forEach((name, value) -> shown.append(shown.isEmpty() ? "" : ",").append(name)
+                .append(value == null ? "" : "=" + value));
+        return shown.toString();
+    }
+
+    private static void renderAggregateCheck(PrintWriter out, String step, boolean repair, int groups,
+            List<AggregateCheckOutcome.Finding> findings, long conflicts, long withheld) {
+        long differing = findings.stream().filter(finding -> finding.verdict().equals("mismatch")).count();
+        long undecided = findings.stream().filter(finding -> finding.verdict().equals("inconclusive")).count();
+        if (groups == 1 && findings.size() == 1 && findings.getFirst().verdict().equals("absent")) {
+            out.println(step + ": the step holds no group " + groupShown(findings.getFirst().group())
+                    + "; nothing was " + (repair ? "written or sent" : "compared"));
+            out.println("A group is named by the values its rows were grouped by. List the groups with a check of every group.");
+            out.flush();
+            return;
+        }
+        out.println(step + ": " + groups + (groups == 1 ? " group " : " groups ") + (repair ? "written again from " : "compared with ")
+                + (groups == 1 ? "its" : "their") + " rows, " + differing + (repair ? " had differed" : (differing == 1 ? " differs" : " differ"))
+                + (undecided == 0 ? "" : ", " + undecided + " too large to decide"));
+        for (AggregateCheckOutcome.Finding finding : findings) {
+            StringBuilder line = new StringBuilder("  ").append(groupShown(finding.group())).append("  ");
+            switch (finding.verdict()) {
+                case "mismatch" -> line.append(repair ? "rewritten: " : "differs: ").append(String.join(", ", finding.fields()));
+                case "inconclusive" -> line.append("too large to decide; nothing was ").append(repair ? "changed" : "claimed");
+                default -> line.append("matches its rows");
+            }
+            if (finding.code() != null) {
+                line.append("  [cannot be given exactly: ").append(finding.code())
+                        .append(finding.field() == null ? "" : " on " + finding.field()).append(']');
+            }
+            out.println(line);
+        }
+        if (conflicts > 0 || withheld > 0) {
+            out.println("since the step started: " + conflicts + " input events not applied, " + withheld
+                    + " times a group was sent at its last good values");
+        }
+        out.println("This compares the step's totals with the rows the step holds. It does not read the source or the target.");
+        out.flush();
+    }
+
     private int derivedSchemaOnline(List<String> words) {
         String id = readTargetId(words);
         if (id == null) {
@@ -4570,13 +5974,13 @@ final class Repl {
      * is applied, because the server would refuse the same way later — after the sources were written.
      * Carried as the canonical code string, the way every server code reaches this ring.
      */
-    private static final String CONNECTOR_NOT_REGISTERED = "connector.not-registered";
+    private static final String CONNECTOR_NOT_REGISTERED = io.tapstate.core.common.ConnectorErrorDefinitions.NOT_REGISTERED.code();
     /**
      * The server's code for a connector that could not complete its connection test, carried as a
      * string for the same reason: it is the server's word, and a preflight that reports a check the
      * connector failed without a code of its own reports it under the code the server would have used.
      */
-    private static final String CONNECTOR_TEST_FAILED = "connector.test-failed";
+    private static final String CONNECTOR_TEST_FAILED = io.tapstate.core.common.ConnectorErrorDefinitions.TEST_FAILED.code();
 
     /** The pipeline state under which there is nothing left to start, as the server spells it. */
     private static final String RUNNING = "RUNNING";
@@ -4630,7 +6034,7 @@ final class Repl {
             }
             connectedHere = true;
         }
-        int prepared = prepareCredential();
+        int prepared = prepareCredential(false);
         if (prepared != Cli.EXIT_OK) {
             return prepared;
         }
@@ -4778,6 +6182,7 @@ final class Repl {
     private final class UpRun {
         private final Path workspace;
         private final OutputFormat format;
+        private final List<URI> originalSeeds;
         /** Whether this run made the connection, in which case the connect's probe was the reachability check. */
         private final boolean connectedHere;
         private List<UpDraft> drafts = List.of();
@@ -4796,6 +6201,7 @@ final class Repl {
         UpRun(Path workspace, OutputFormat format, boolean connectedHere, boolean yes) {
             this.workspace = workspace;
             this.format = format;
+            this.originalSeeds = List.copyOf(session.seeds());
             this.connectedHere = connectedHere;
             this.yes = yes;
         }
@@ -4835,8 +6241,8 @@ final class Repl {
                 return read;
             }
             if (!connectedHere && !landingAnswers()) {
-                return failure(UpCmd.STAGE_PREFLIGHT, hostPort(session.landingNode()), CliError.CONNECT_FAILED,
-                        Map.of(SEEDS_PARAM, hostPort(session.landingNode())));
+                return failure(UpCmd.STAGE_PREFLIGHT, failureTarget(session.landingNode()), CliError.CONNECT_FAILED,
+                        Map.of(SEEDS_PARAM, failureTarget(session.landingNode())));
             }
             Set<String> local = sources().stream().map(UpDraft::id).collect(Collectors.toSet());
             for (UpDraft pipeline : pipelines()) {
@@ -4853,11 +6259,11 @@ final class Repl {
                         .filter(connector -> "registered".equals(connector.origin()))
                         .map(CatalogConnector::id).collect(Collectors.toSet());
                 case ConnectorListOutcome.Rejected rejected -> {
-                    return failure(UpCmd.STAGE_PREFLIGHT, hostPort(session.landingNode()),
+                    return failure(UpCmd.STAGE_PREFLIGHT, failureTarget(session.landingNode()),
                             rejected.code(), rejected.message(), Map.of());
                 }
                 case ConnectorListOutcome.Unreachable ignored -> {
-                    return unreachable(UpCmd.STAGE_PREFLIGHT, hostPort(session.landingNode()));
+                    return unreachable(UpCmd.STAGE_PREFLIGHT, failureTarget(session.landingNode()));
                 }
             }
             for (UpDraft source : sources()) {
@@ -4922,7 +6328,7 @@ final class Repl {
                 }
                 case ConnectionTestOutcome.TimedOut ignored -> {
                     return failure(UpCmd.STAGE_PREFLIGHT, source.id(), CliError.REQUEST_TIMED_OUT,
-                            Map.of(SERVER_PARAM, hostPort(session.landingNode())));
+                            Map.of(SERVER_PARAM, failureTarget(session.landingNode())));
                 }
                 case ConnectionTestOutcome.Unreachable ignored -> {
                     return unreachable(UpCmd.STAGE_PREFLIGHT, source.id());
@@ -5001,7 +6407,7 @@ final class Repl {
                 return Cli.EXIT_OK;
             }
             List<String> ids = subjects.stream().map(UpDraft::id).toList();
-            switch (applyDrafts(batch.stream().map(UpDraft::draft).toList())) {
+            switch (applyDrafts(session.landingNode(), batch.stream().map(UpDraft::draft).toList())) {
                 case ApplyOutcome.Applied applied -> {
                     for (ApplyOutcome.Item item : applied.items()) {
                         // A resource an earlier stage already applied keeps that stage's verdict: it is
@@ -5064,7 +6470,7 @@ final class Repl {
                     }
                     case ConnectionDiscoverSchemaOutcome.TimedOut ignored -> {
                         return failure(UpCmd.STAGE_DISCOVER, id, CliError.REQUEST_TIMED_OUT,
-                                Map.of(SERVER_PARAM, hostPort(session.landingNode())));
+                                Map.of(SERVER_PARAM, failureTarget(session.landingNode())));
                     }
                     case ConnectionDiscoverSchemaOutcome.Unreachable ignored -> {
                         return unreachable(UpCmd.STAGE_DISCOVER, id);
@@ -5092,15 +6498,19 @@ final class Repl {
                     continue;
                 }
                 String target;
+                URI attemptedEndpoint = session.landingNode();
                 StartFlow.Result result = flow.start(id, new StartFlow.Answering(yes, List.of(), format, true));
+                URI resultingEndpoint = session.landingNode();
                 switch (result.attempt()) {
                     case StartAttempt.Started started -> {
                         target = started.targetState();
                         if (started.checks() != null) {
                             startChecks.put(id, started.checks().raw());
-                            started.checks().findings().stream()
-                                    .filter(finding -> StartChecks.WARN.equals(finding.behavior()))
-                                    .forEach(finding -> note(id, "start check: " + finding.message()));
+                            for (var finding : started.checks().findings()) {
+                                if (StartChecks.WARN.equals(finding.behavior())) {
+                                    note(id, "start check: " + finding.message());
+                                }
+                            }
                         }
                     }
                     case StartAttempt.Stopped stopped -> {
@@ -5114,12 +6524,13 @@ final class Repl {
                     case StartAttempt.Rejected rejected -> {
                         return failure(UpCmd.STAGE_START, id, rejected.code(), rejected.message(), rejected.params());
                     }
-                    case StartAttempt.Unreachable unreachable when unreachable.sent() -> {
-                        return failure(UpCmd.STAGE_START, id, CliError.START_MAY_HAVE_GONE_AHEAD,
-                                Map.of("pipeline", id, "server", hostPort(session.landingNode())));
-                    }
-                    case StartAttempt.Unreachable ignored -> {
-                        return unreachable(UpCmd.STAGE_START, id);
+                    case StartAttempt.Unreachable unreachable -> {
+                        if (unreachable.sent()) {
+                            return failure(UpCmd.STAGE_START, id, CliError.START_MAY_HAVE_GONE_AHEAD,
+                                    Map.of("pipeline", id, "server", failureTarget(
+                                            resultingEndpoint == null ? attemptedEndpoint : resultingEndpoint)));
+                        }
+                        return unreachable(UpCmd.STAGE_START, id, resultingEndpoint);
                     }
                     case null -> {
                         return Cli.EXIT_DIAGNOSTIC;
@@ -5163,7 +6574,17 @@ final class Repl {
 
         /** A stage that could not reach the server, after failover had its say. */
         private int unreachable(String stage, String on) {
-            return failure(stage, on, CliError.CONNECT_FAILED, Map.of(SEEDS_PARAM, hostPort(session.landingNode())));
+            return unreachable(stage, on, session.landingNode());
+        }
+
+        private int unreachable(String stage, String on, URI attemptedEndpoint) {
+            return failure(stage, on, CliError.CONNECT_FAILED, Map.of(SEEDS_PARAM, failureTarget(attemptedEndpoint)));
+        }
+
+        /** A failed request may have cleared the live session before its diagnostic is rendered. */
+        private String failureTarget(URI attemptedEndpoint) {
+            return attemptedEndpoint != null ? hostPort(attemptedEndpoint)
+                    : originalSeeds.stream().map(Repl::hostPort).collect(Collectors.joining(", "));
         }
 
         /** A stage failed on a code raised on this side, rendered from the catalog. */
@@ -5256,10 +6677,14 @@ final class Repl {
     // composite verb chains them. There is one way to apply, discover, start or read a pipeline from
     // here, whichever verb asked.
 
-    /** Applies one batch of drafts. */
-    private ApplyOutcome applyDrafts(List<LocalDraft> drafts) {
-        return withFailover(() -> controlPlane.apply(session.landingNode(), session.credential(), drafts),
-                o -> o instanceof ApplyOutcome.Unreachable);
+    /** Applies one batch without replaying a write whose result is unknown. */
+    private ApplyOutcome applyDrafts(URI requestTarget, List<LocalDraft> drafts) {
+        ApplyOutcome outcome = controlPlane.apply(requestTarget, session.credential(), drafts);
+        if (outcome instanceof ApplyOutcome.Unreachable) {
+            // Restore the session for subsequent calls; the server may have committed this write.
+            failover();
+        }
+        return outcome;
     }
 
     /** Runs a schema discovery for a connection with the connector and settings it declares. */
@@ -5461,8 +6886,24 @@ final class Repl {
         out.println(Ansi.AUTO.string("@|bold why:|@") + " " + answer.message());
         out.println("  kind       " + answer.kind());
         out.println("  freshness  " + answer.freshness().toLowerCase(Locale.ROOT));
-        answer.evidence().forEach(reading -> out.println("  read       "
-                + reading.source() + "." + reading.field() + " = " + evidenceValue(reading.value())));
+        answer.evidence().forEach(reading -> {
+            Object value = reading.value();
+            if ("failure".equals(reading.field()) && value instanceof Map<?, ?> failure
+                    && failure.containsKey("diagnostic")) {
+                Map<Object, Object> primary = new java.util.LinkedHashMap<>(failure);
+                primary.remove("diagnostic");
+                value = primary;
+            }
+            out.println("  read       " + reading.source() + "." + reading.field() + " = "
+                    + evidenceValue(value));
+            if ("failure".equals(reading.field()) && reading.value() instanceof Map<?, ?> failure) {
+                Map<String, Object> diagnostic = io.tapstate.core.common.RuntimeDiagnosticProjection.read(
+                        failure.get("diagnostic"));
+                if (!diagnostic.isEmpty()) {
+                    renderConnectionDiagnostic(out, diagnostic, "    ");
+                }
+            }
+        });
         if (answer.next() != null) {
             out.println("  next       " + answer.next().message() + " [" + answer.next().action() + "]");
         }
@@ -5477,6 +6918,44 @@ final class Repl {
             out.println("  awaiting   " + String.join(", ", answer.awaitingRebalance())
                     + " -- joined after this run was planned; given no part of it until a rebalance");
         }
+        answer.rollups().forEach(rollup -> out.println(rollupLine(rollup)));
+        answer.aggregates().forEach(aggregate -> out.println(aggregateLine(aggregate)));
+    }
+
+    /**
+     * What one aggregate step keeps: the entries per input row, which the definition decides, the total
+     * that comes to where the input's size is known, and what the running step last counted. A number
+     * nobody knows is said to be unknown; left out, the line would read as a step that costs nothing.
+     */
+    static String aggregateLine(ExplainOutcome.Aggregate aggregate) {
+        StringBuilder line = new StringBuilder("  aggregate  ").append(aggregate.step()).append(": up to ")
+                .append(aggregate.entriesPerRow()).append(" state entries per input row");
+        if (!aggregate.keptInputFields().isEmpty()) {
+            line.append(" (2, and 1 each for ").append(String.join(", ", aggregate.keptInputFields())).append(')');
+        }
+        line.append(aggregate.estimatedEntries() == null ? "; input size unknown, so no estimate"
+                : "; about " + aggregate.estimatedEntries() + " for " + aggregate.inputRows() + " input rows");
+        line.append(aggregate.storedEntries() == null ? "; not counted yet"
+                : "; " + aggregate.storedEntries() + " stored at the last count");
+        return line.toString();
+    }
+
+    /**
+     * One declared rollup field: where it lands, what it computes over which embed, its filter, and the
+     * references it reads - the ones that make it null, not smaller, while they cannot be resolved.
+     */
+    static String rollupLine(ExplainOutcome.Rollup rollup) {
+        StringBuilder line = new StringBuilder("  rollup     ")
+                .append(rollup.step()).append(": ").append(rollup.level()).append('.').append(rollup.field())
+                .append(" = ").append(rollup.function()).append('(')
+                .append(rollup.argument() == null ? "" : rollup.argument()).append(") over ").append(rollup.embed());
+        if (rollup.filter() != null) {
+            line.append(" where ").append(rollup.filter());
+        }
+        if (!rollup.references().isEmpty()) {
+            line.append(" -- null while ").append(String.join(", ", rollup.references())).append(" is missing");
+        }
+        return line.toString();
     }
 
     /**
@@ -5651,25 +7130,27 @@ final class Repl {
         out.flush();
     }
 
-    /**
-     * Reports that a request could not be completed after failover. Only reached when the retry itself was
-     * unreachable while a landing node is still held; a total loss of the cluster has already been reported
-     * by {@link #failover} (which then took the session offline), so this stays silent in that case.
-     */
     private int reportRequestFailed() {
+        return reportRequestFailed(session.landingNode());
+    }
+
+    /**
+     * Reports that a request could not be completed while a landing node is still held. A total loss of
+     * the cluster has already been reported by {@link #failover} (which then took the session offline),
+     * so this stays silent in that case.
+     */
+    private int reportRequestFailed(URI requestTarget) {
         if (!session.isConnected()) {
             return Cli.EXIT_DIAGNOSTIC;   // failover already reported the connection loss and went offline
         }
-        PrintWriter err = commandLine.getErr();
-        err.println("request failed: " + hostPort(session.landingNode()) + " is unreachable");
-        err.flush();
+        printDiagnostic(commandLine.getErr(), CliError.REQUEST_FAILED,
+                Map.of(SERVER_PARAM, hostPort(requestTarget)));
         return Cli.EXIT_DIAGNOSTIC;
     }
 
     /**
-     * Reports that a request reached the landing node but the server did not answer within the verb's
-     * timeout window — a distinct, coded outcome from {@link #reportRequestFailed()}, since the server is
-     * busy rather than gone and a heavy verb (a large register) may even have completed there already.
+     * Reports that no response arrived within the verb's timeout window. The deadline alone does not
+     * establish whether the server received or completed the operation.
      */
     private int reportRequestTimedOut() {
         if (!session.isConnected()) {
@@ -5786,7 +7267,7 @@ final class Repl {
      * {@code POST /auth/login}, and on success stores the returned bearer credential. Login requires an
      * established connection (authenticating is decoupled from connecting) and a username operand — both
      * absences are benign usage lines, not coded errors. A server refusal renders the server's coded
-     * message (a bad credential is {@code control.auth-failed}, revealing nothing about which half was
+     * message (a bad credential is {@code TS0210002}, revealing nothing about which half was
      * wrong); an unreachable landing node is a benign transient line. The member set for failover is the
      * seeds until membership discovery lands.
      */
@@ -5828,7 +7309,7 @@ final class Repl {
                 (node, credential) -> controlPlane.login(node, username, credential))) {
             case LoginOutcome.Success success -> {
                 session.reland(verified.seed());
-                session.authenticate(success.token(), username, null, session.members());
+                session.authenticate(success.token(), username, null, session.members(), verified.issuer());
                 adoptAdvertisedMembers(verified.issuer());
                 confirm("logged in as " + username);
                 yield Cli.EXIT_OK;
@@ -5879,7 +7360,8 @@ final class Repl {
 
     private void activate(AuthService.ActiveSession active) {
         session.reland(active.seed());
-        session.authenticate(active.accessToken(), active.record().principal(), null, session.members());
+        session.authenticate(active.accessToken(), active.record().principal(), null, session.members(),
+                active.record().issuer());
         adoptAdvertisedMembers(active.record().issuer());
     }
 
@@ -5916,14 +7398,22 @@ final class Repl {
                 || !IssuerBinding.issuedBy(issuer, listed.clusterId())) {
             return;
         }
+        adoptAdvertisedMembers(listed);
+    }
+
+    private void adoptAdvertisedMembers(ClusterMembersOutcome.Listed listed) {
         List<URI> candidates = new ArrayList<>();
         for (RemoteClusterMember member : listed.members()) {
-            addCandidate(candidates, member.controlUrl());
+            if (!"LOST".equals(member.state()) && !"INCOMPATIBLE".equals(member.state()))
+                addCandidate(candidates, member.controlUrl());
         }
         for (URI seed : session.seeds()) {
             if (!candidates.contains(seed)) {
                 candidates.add(seed);
             }
+        }
+        if (!candidates.contains(session.landingNode())) {
+            candidates.add(session.landingNode());
         }
         session.useAdvertisedMembers(candidates);
     }
@@ -5952,23 +7442,46 @@ final class Repl {
      * omitted for one node). Returns whether a landing node was kept.
      */
     boolean failover() {
+        return failover(true);
+    }
+
+    private boolean failover(boolean retryLanding) {
         if (!session.isConnected()) {
             return false;
         }
-        for (URI member : session.members()) {
-            if (controlPlane.isHealthy(member)) {
+        URI failed = session.landingNode();
+        List<URI> candidates = new ArrayList<>(session.members());
+        if (candidates.remove(failed) && retryLanding) {
+            candidates.add(failed);
+        }
+        for (URI member : candidates) {
+            if (eligibleFailoverEndpoint(member, true)) {
                 session.reland(member);
-                PrintWriter out = commandLine.getOut();
-                out.println("reconnected to " + hostPort(member));
-                out.flush();
+                confirm("reconnected to " + hostPort(member));
                 return true;
             }
         }
+        printDiagnostic(commandLine.getErr(), CliError.CONNECTION_LOST, Map.of());
         session.disconnect();
-        PrintWriter err = commandLine.getErr();
-        err.println("connection lost: no reachable cluster member");
-        err.flush();
         return false;
+    }
+
+    /** A healthy endpoint must also prove it belongs to the credential's issuer. */
+    private boolean eligibleFailoverEndpoint(URI member, boolean diagnostics) {
+        if (!controlPlane.isHealthy(member)) {
+            return false;
+        }
+        if (session.isAuthenticated()) {
+            try {
+                new IssuerBinding(controlPlane).verify(List.of(member), session.issuer());
+            } catch (io.tapstate.core.common.TapstateException failure) {
+                if (diagnostics) {
+                    printDiagnostic(commandLine.getErr(), failure.code(), failure.args());
+                }
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Drops the credential while keeping the transport connection; a benign line either way. */
@@ -6319,6 +7832,100 @@ final class Repl {
             builder.completer(completer);
         }
         return builder.build();
+    }
+
+    /** Runs the command session in a caller-owned virtual terminal. */
+    void runEmbeddedShell(Terminal terminal) {
+        PrintWriter previousOut = commandLine.getOut();
+        PrintWriter previousErr = commandLine.getErr();
+        Prompter previousPrompter = prompter;
+        BooleanSupplier previousTerminal = this.terminal;
+        IntSupplier previousScreenWidth = this.screenWidth;
+        commandLine.setOut(terminal.writer());
+        commandLine.setErr(terminal.writer());
+        this.terminal = () -> true;
+        this.screenWidth = () -> terminal.getWidth() > 0 ? terminal.getWidth() : DEFAULT_SCREEN_WIDTH;
+        this.prompter = new JLinePrompter(terminal, false);
+        try (Shell shell = buildEmbeddedShell(terminal)) {
+            shell.run();
+        } catch (Exception failure) {
+            terminal.writer().println("Shell crashed: " + failure.getClass().getSimpleName() + ": " + failure.getMessage());
+            terminal.writer().flush();
+        } finally {
+            commandLine.setOut(previousOut);
+            commandLine.setErr(previousErr);
+            this.prompter = previousPrompter;
+            this.terminal = previousTerminal;
+            this.screenWidth = previousScreenWidth;
+        }
+    }
+
+    private Shell buildEmbeddedShell(Terminal terminal) throws IOException {
+        return Shell.builder()
+                .terminal(terminal)
+                .prompt(Repl::embeddedPrompt)
+                .groups(tapstateCommandGroup(), new PosixCommandGroup(), new InteractiveCommandGroup())
+                .helpCommands(true)
+                .commandHighlighter(false)
+                .variable(LineReader.LIST_MAX, 50)
+                .onReaderReady((reader, dispatcher) -> {
+                    if (dispatcher instanceof DefaultCommandDispatcher commandDispatcher) {
+                        commandDispatcher.session().setWorkingDirectory(workdir);
+                    }
+                    terminal.handle(Terminal.Signal.INT, signal -> cancelStream());
+                })
+                .build();
+    }
+
+    private SimpleCommandGroup tapstateCommandGroup() {
+        LinkedHashSet<String> names = new LinkedHashSet<>(commandLine.getSubcommands().keySet());
+        names.addAll(List.of("connect", "disconnect", "login", "logout", ":ctx", "version"));
+        names.removeAll(Set.of(
+                "help", "exit", "quit", "cd", "pwd", "echo", "cat", "ls", "grep", "head", "tail", "wc",
+                "sort", "date", "sleep", "clear", "nano", "less", "more", "history"));
+        List<Command> commands = names.stream().map(this::tapstateCommand).toList();
+        return new SimpleCommandGroup("Tapstate", commands);
+    }
+
+    private Command tapstateCommand(String name) {
+        return new Command() {
+            @Override
+            public String name() {
+                return name;
+            }
+
+            @Override
+            public String description() {
+                CommandLine child = commandLine.getSubcommands().get(name);
+                if (child == null) {
+                    return "Tapstate interactive command";
+                }
+                String[] description = child.getCommandSpec().usageMessage().description();
+                return description.length == 0 ? "Tapstate command" : description[0];
+            }
+
+            @Override
+            public Object execute(org.jline.shell.CommandSession session, String[] arguments) {
+                List<String> words = new ArrayList<>(arguments.length + 1);
+                words.add(name);
+                words.addAll(List.of(arguments));
+                dispatch(words);
+                session.setLastExitCode(lastExitCode);
+                return null;
+            }
+        };
+    }
+
+    private static String embeddedPrompt() {
+        return new AttributedStringBuilder()
+                .append("tapstate", AttributedStyle.DEFAULT.bold().foregroundRgb(0x4FACBC))
+                .append("> ", AttributedStyle.DEFAULT)
+                .toAnsi();
+    }
+
+    /** The command table's diagnostic stream, shared with the workbench startup boundary. */
+    PrintWriter errorOutput() {
+        return commandLine.getErr();
     }
 
     /** Runs the interactive read loop until {@code exit} / {@code quit} or end-of-input. */

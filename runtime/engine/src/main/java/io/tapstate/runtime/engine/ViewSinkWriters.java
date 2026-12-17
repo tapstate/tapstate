@@ -59,6 +59,8 @@ public final class ViewSinkWriters {
             return guarded(writers.getEx(), view, key);
         }
 
+        @Override public boolean mayClearTargets() { return targets.mayClearTargets(); }
+
         @Override
         public void prepareTargets(HazelcastInstance coordinator) {
             targets.prepareTargets(coordinator);
@@ -84,6 +86,21 @@ public final class ViewSinkWriters {
                     }
                 }
                 return delegate.write(records);
+            }
+
+            @Override
+            public io.tapstate.core.common.FailureFact failureFact(Throwable failure) {
+                return delegate.failureFact(failure);
+            }
+
+            @Override
+            public Map<String, Object> diagnostic(Throwable failure) {
+                return delegate.diagnostic(failure);
+            }
+
+            @Override
+            public void snapshotDelivered(String stream) {
+                delegate.snapshotDelivered(stream);
             }
 
             @Override

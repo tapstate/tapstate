@@ -43,6 +43,8 @@ class SettledMongoCdcFrontierIT {
             MongoCollection<Document> source = sourceClient.getDatabase(SOURCE_DB).getCollection("orders");
             MongoCollection<Document> target = targetClient.getDatabase(TARGET_DB).getCollection("orders");
             source.insertMany(List.of(row("one", "first"), row("two", "second")));
+            sourceClient.getDatabase(SOURCE_DB).runCommand(new Document("collMod", "orders")
+                    .append("changeStreamPreAndPostImages", new Document("enabled", true)));
 
             ControlPlane control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
@@ -53,7 +55,7 @@ class SettledMongoCdcFrontierIT {
                     kind: source
                     id: src_mongo
                     connector: mongodb
-                    config: { uri: "%s", database: %s }
+                    config: { uri: "%s", database: %s, preImage: true }
                     mode: cdc
                     tables: [ orders ]
                     """.formatted(sourceUri, SOURCE_DB));
@@ -75,7 +77,8 @@ class SettledMongoCdcFrontierIT {
                       sync: [ { source: tgt_mongo, write_mode: upsert } ]
                     """.formatted(PIPELINE));
             control.apply(resources);
-            control.discoverSchema("src_mongo", "mongodb", Map.of("uri", sourceUri, "database", SOURCE_DB));
+            control.discoverSchema("src_mongo", "mongodb",
+                    Map.of("uri", sourceUri, "database", SOURCE_DB, "preImage", true));
             control.lifecycle(PIPELINE, LifecycleVerb.START);
 
             reconcile(source, target);
