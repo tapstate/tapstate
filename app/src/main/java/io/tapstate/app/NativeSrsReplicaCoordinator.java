@@ -34,6 +34,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     private final Map<String, SrsReplicaJob> jobs = new HashMap<>();
     private final Map<SrsReplicaId, String> homes = new HashMap<>();
     private final Map<SrsReplicaId, TapstateException> placementFailures = new HashMap<>();
+    private final Map<SrsReplicaId, SrsReplicaControl.Write> orphanedWrites = new HashMap<>();
     private final Map<SrsReplicaId, CompletableFuture<SrsReplicaControl>> handoffs = new HashMap<>();
 
     NativeSrsReplicaCoordinator(MongoConfigurationDomain configuration, StorageRuntime.Bound bound, ThreeLayerStorePort port,
@@ -119,6 +120,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         var controls = bound.cache().srsReplicaControls(scope, active);
         var held = new HashMap<>(controls.loadAll(configured.stream()
                 .map(setting -> replica(scope, setting.identity())).toList()));
+        held.forEach(this::observePendingWrite);
         // Do not assign any new Job placement while a legacy writer for this Source still has authority.
         if (held.values().stream().anyMatch(value -> value.placement() == null && value.writer() != null)) return;
         boolean firstPlacement = held.values().stream().noneMatch(value -> value.placement() != null);
@@ -372,15 +374,47 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 .map(setting -> setting.identity().table()).collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
 
+    private void observePendingWrite(SrsReplicaId id, SrsReplicaControl control) {
+        var job = running.get(id);
+        if (control.pendingWrite() != null && (job == null || job.job().getFuture().isDone())) {
+            orphanedWrites.put(id, control.pendingWrite());
+        } else {
+            orphanedWrites.remove(id);
+        }
+    }
+
+    private TapstateException blockingControlFailure(SrsReplicaId id) {
+        var placement = placementFailures.get(id);
+        if (placement != null) return placement;
+        var orphaned = orphanedWrites.get(id);
+        if (orphaned == null) return null;
+        var current = bound.cache().srsReplicaControls(id.scope(), active).load(id).orElse(null);
+        // Recheck the original intent. A late acknowledgement may have settled this write.
+        if (current == null || !orphaned.equals(current.pendingWrite())) return null;
+        return new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE,
+                Map.of("chain", current.replayAnchor().model().miningChainId()), null);
+    }
+
     private Optional<Throwable> jobFailure(SrsReplicaId id) {
         var job = running.get(id);
         return job == null ? Optional.empty() : job.failure(id.table())
-                .filter(cause -> !(cause instanceof SrsReplicaControlStore.InitialBuildDeferred));
+                .filter(cause -> !(cause instanceof SrsReplicaControlStore.InitialBuildDeferred))
+                .filter(cause -> !(cause instanceof InitializationFailed initialization) || initialization.missingTarget());
     }
 
-    synchronized void requireHealthy(SrsReplicaId id, String chain) {
-        var placementFailure = placementFailures.get(id);
-        if (placementFailure != null) throw placementFailure;
+    private java.util.function.BiConsumer<SrsReplicaId, String> replicaHealth = this::requireLocalHealthy;
+
+    void withHealthRouting(ScopedSrsReplicaHealth health) {
+        replicaHealth = health::requireHealthy;
+    }
+
+    void requireHealthy(SrsReplicaId id, String chain) {
+        replicaHealth.accept(id, chain);
+    }
+
+    synchronized void requireLocalHealthy(SrsReplicaId id, String chain) {
+        var blocked = blockingControlFailure(id);
+        if (blocked != null) throw blocked;
         jobFailure(id).ifPresent(failure -> {
             Throwable cause = failure instanceof InitializationFailed initialization ? initialization.getCause() : failure;
             if (cause instanceof TapstateException coded) throw coded;
@@ -389,8 +423,8 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     }
 
     synchronized io.tapstate.core.lifecycle.ObservationFailure failure(SrsReplicaId id) {
-        var placementFailure = placementFailures.get(id);
-        if (placementFailure != null) return PipelineFailures.of(id.sourceId(), placementFailure, Map.of("truncated", true));
+        var blocked = blockingControlFailure(id);
+        if (blocked != null) return PipelineFailures.of(id.sourceId(), blocked, Map.of("truncated", true));
         return jobFailure(id).map(failure -> {
             Throwable cause = failure instanceof InitializationFailed initialization ? initialization.getCause() : failure;
             if (cause instanceof TapstateException rejected && (NativeSrsReplicaTable.isImageFailure(rejected.code())
@@ -407,6 +441,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
 
     private void stopWhere(java.util.function.Predicate<SrsReplicaId> filter) {
         placementFailures.keySet().removeIf(filter);
+        orphanedWrites.keySet().removeIf(filter);
         var stopped = new HashSet<>(running.keySet());
         stopped.addAll(homes.keySet());
         var unusedHomes = new HashSet<String>();

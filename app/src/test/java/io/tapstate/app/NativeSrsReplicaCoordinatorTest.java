@@ -133,6 +133,32 @@ class NativeSrsReplicaCoordinatorTest {
         verify(fixture.controls, never()).replace(any(), any());
         verify(fixture.controls, never()).beginBuild(any(), any());
         verifyNoInteractions(fixture.member);
+        when(fixture.controls.load(ID)).thenReturn(java.util.Optional.of(original));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> fixture.coordinator.requireHealthy(ID, CHAIN))
+                .isInstanceOfSatisfying(TapstateException.class, error ->
+                        assertThat(error.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
+        assertThat(fixture.coordinator.failure(ID).code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE.code());
+        when(fixture.controls.load(ID)).thenReturn(java.util.Optional.of(original.confirmWrite("writer", pending)));
+        org.assertj.core.api.Assertions.assertThatCode(() -> fixture.coordinator.requireHealthy(ID, CHAIN))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    void retryableFactoryFailuresLetWaitersWaitForReattachment() {
+        var fixture = new Fixture();
+        var cause = new IllegalStateException("temporary target opening failure");
+        fixture.recordFactoryFailure(cause);
+        org.assertj.core.api.Assertions.assertThatCode(() -> fixture.coordinator.requireHealthy(ID, CHAIN))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    void missingTargetDuringFactoryOpeningRemainsTerminal() {
+        var fixture = new Fixture();
+        var cause = new TapstateException(IoError.DOCUMENT_UNREADABLE,
+                Map.of("id", TABLE, "field", "collection"), null);
+        fixture.recordFactoryFailure(cause);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> fixture.coordinator.requireHealthy(ID, CHAIN)).isSameAs(cause);
     }
 
     @Test
@@ -225,6 +251,19 @@ class NativeSrsReplicaCoordinatorTest {
             when(port.srsManagement()).thenReturn(management);
             when(management.cacheConnection()).thenReturn(new ConnectionConfig("cache", "mongodb", Map.of()));
             coordinator = new NativeSrsReplicaCoordinator(configuration, bound, port, member, mock(ConnectorProvisioner.class), ACTIVE);
+        }
+
+        @SuppressWarnings("unchecked")
+        void recordFactoryFailure(RuntimeException cause) {
+            var control = new SrsReplicaControl(ID, ID.shortName(0), 2, 1, 1,
+                    SrsReplicaControl.Phase.BUILDING, "writer", null, ANCHOR, null, -1, HOME);
+            var failure = org.assertj.core.api.Assertions.catchThrowable(() ->
+                    NativeSrsReplicaCoordinator.openOwned(controls, control, () -> { throw cause; }));
+            var job = mock(io.tapstate.runtime.srs.SrsReplicaJob.class);
+            when(job.failure(TABLE)).thenReturn(java.util.Optional.of(failure));
+            var running = (Map<SrsReplicaId, io.tapstate.runtime.srs.SrsReplicaJob>)
+                    org.springframework.test.util.ReflectionTestUtils.getField(coordinator, "running");
+            running.put(ID, job);
         }
 
         void held(SrsReplicaControl original) {

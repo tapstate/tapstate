@@ -25,6 +25,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 
 /** Reads each selected lookup row from the table and replica key bound to the original consumer. */
 record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<SnapshotInput>> snapshots,
@@ -41,7 +43,8 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         Stores open(CacheBusinessScope scope, Runnable active);
     }
 
-    record Stores(SrsReplicaControlStore controls, io.tapstate.spi.store.SrsReplicaLookup rows) {}
+    record Stores(SrsReplicaControlStore controls, io.tapstate.spi.store.SrsReplicaLookup rows,
+            BiConsumer<SrsReplicaId, String> requireHealthy) {}
 
     record Input(SrsConsumerRun run, String source, String binding, String database, String schema, String table,
             long floor, long keyVersion, List<String> rowKey, String preservedIdField) implements Serializable {
@@ -321,19 +324,27 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
 
         private void readBatch(Map<Object, Map<String, Object>> batch,
                 Map<Object, Map<String, Object>> resolved) {
+            try {
+                resolved.putAll(readReplica(() -> lookup.selected(id, generation, input.keyVersion(), input.floor(), batch)));
+            } catch (SrsReplicaRows.Failure invalid) {
+                throw new TapstateException(IoError.SRS_REPLICA_IMAGE_UNPROVEN,
+                        Map.of("source", id.sourceId(), "table", id.table()), invalid);
+            }
+        }
+
+        synchronized io.tapstate.spi.store.SrsReplicaLookup.Batch matching(List<Map<String, Object>> predicates,
+                List<String> association, int maxRows, long maxBsonBytes) {
+            ready(input.floor());
+            return readReplica(() -> lookup.matchingWithin(id, generation, input.keyVersion(), input.floor(),
+                    association, predicates, maxRows, maxBsonBytes));
+        }
+
+        private <T> T readReplica(Supplier<Optional<T>> read) {
             long unreadableRevision = -1;
             for (;;) {
                 active.run();
-                try {
-                    var found = lookup.selected(id, generation, input.keyVersion(), input.floor(), batch);
-                    if (found.isPresent()) {
-                        resolved.putAll(found.orElseThrow());
-                        return;
-                    }
-                } catch (SrsReplicaRows.Failure invalid) {
-                    throw new TapstateException(IoError.SRS_REPLICA_IMAGE_UNPROVEN,
-                            Map.of("source", id.sourceId(), "table", id.table()), invalid);
-                }
+                var found = read.get();
+                if (found.isPresent()) return found.orElseThrow();
                 var control = stores.controls().load(id).orElseThrow(() -> unavailable(null));
                 if (!sameGeneration(control)) throw unavailable(null);
                 if (control.pendingWrite() == null && control.canRead(generation, input.keyVersion(), input.floor())) {
@@ -344,14 +355,6 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
                 }
                 pause();
             }
-        }
-
-        synchronized io.tapstate.spi.store.SrsReplicaLookup.Batch matching(List<Map<String, Object>> predicates,
-                List<String> association, int maxRows, long maxBsonBytes) {
-            ready(input.floor());
-            return lookup.matchingWithin(id, generation, input.keyVersion(), input.floor(),
-                            association, predicates, maxRows, maxBsonBytes)
-                    .orElseThrow(() -> unavailable(null));
         }
 
         private boolean sameGeneration(SrsReplicaControl control) {
@@ -379,6 +382,7 @@ record ScopedNestReplicaLookups(Map<String, Input> inputs, Map<String, List<Snap
         }
 
         private void pause() {
+            stores.requireHealthy().accept(id, input.run().miningChainId());
             try {
                 Thread.sleep(WAIT_MILLIS);
                 active.run();

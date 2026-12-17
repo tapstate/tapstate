@@ -50,6 +50,18 @@ class ApiExceptionHandlerTest {
 
     private final ApiExceptionHandler handler = new ApiExceptionHandler(MessageCatalog.bundled());
 
+    @Test
+    void sharedReplicaValidationRefusalsAreClientErrors() {
+        var params = Map.<String, Object>of("pipeline", "flow", "source", "orders", "node", "input", "operator", "nest");
+        for (var definition : List.of(io.tapstate.core.common.CaptureErrorDefinitions.PIPELINE_SHARED_SRS_REQUIRED,
+                io.tapstate.core.common.CaptureErrorDefinitions.PIPELINE_SOURCE_SRS_DISABLED)) {
+            var response = handler.handle(new TapstateException(new StubCode(definition.code()), params, null));
+            assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+            assertThat(response.getBody().code()).isEqualTo(definition.code());
+            assertThat(response.getBody().params()).isEqualTo(params);
+        }
+    }
+
     @Test void confirmedDiagnosticsOnlyDecorateAuthenticatedBusinessErrors() throws Exception {
         var request = new MockHttpServletRequest();
         var response = new MockHttpServletResponse();

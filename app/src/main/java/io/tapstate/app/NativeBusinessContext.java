@@ -1146,6 +1146,14 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 HazelcastInstance member, ConnectorProvisioner connectors) {
             var replicas = new NativeSrsReplicaCoordinator(owner.configuration, owner.original, owner.port, member, connectors,
                     owner.original::requireBusiness);
+            var cache = owner.original.cache();
+            var scope = owner.original.preparation().businessScope();
+            var health = new ScopedSrsReplicaHealth(member, scope, cache.workloadClaims(scope), replicas::requireLocalHealthy);
+            replicas.withHealthRouting(health);
+            member.getUserContext().put(ScopedSrsReplicaHealth.CONTEXT, health);
+            member.getUserContext().put(ScopedNestReplicaLookups.STORES, (ScopedNestReplicaLookups.OpenStores) (expected, active) ->
+                    new ScopedNestReplicaLookups.Stores(cache.srsReplicaControls(expected, active),
+                            cache.srsReplicaLookup(expected, active), replicas::requireHealthy));
             owner.port.attachSrsReplicas(replicas);
             return replicas;
         }

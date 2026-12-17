@@ -522,6 +522,9 @@ public final class ApplyService {
             prepared.add(new PreparedArtifact(recorded, canonicalForm, CanonicalHash.of(recorded)));
         }
         prepared.forEach(artifact -> candidateById.put(artifact.id(), artifact.resource()));
+        prepared.stream().map(PreparedArtifact::resource).filter(PipelineResource.class::isInstance)
+                .map(PipelineResource.class::cast)
+                .forEach(pipeline -> io.tapstate.core.dsl.SharedReplicaInputs.requireSharedReading(pipeline, candidateById));
         ApplyPlan plan = new ApplyPlan(
                 prepared, advisories.review(validated, discovered), preconditions, workspacePreconditions);
         return new CandidateWorkspacePlan(plan, List.copyOf(candidateById.values()));
@@ -949,11 +952,6 @@ public final class ApplyService {
         var planned = planResourcesAndWorkspace(List.of(resource), Map.of(), ValidationScope.ONLINE_SOURCE, reads);
         var plan = planned.plan();
         var prepared = plan.artifacts().getFirst();
-        if (prepared.resource() instanceof PipelineResource replacement) {
-            var definitions = new LinkedHashMap<String, Resource>();
-            planned.resources().forEach(value -> definitions.put(value.id(), value));
-            io.tapstate.core.dsl.SharedReplicaInputs.requireSharedReading(replacement, definitions);
-        }
         if (live != null && prepared.resource() instanceof PipelineResource replacement) {
             live.refuseBufferingChangeWhileLive(
                     previous.filter(PipelineResource.class::isInstance).map(PipelineResource.class::cast).orElse(null),

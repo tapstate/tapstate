@@ -149,10 +149,8 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
         var lookup = (SrsReplicaScan) cache.srsReplicaLookup(fact.cacheScope(), active);
         var matches = new JoinReplicaMatches(plan, dimensions, lookup, new SrsReplicaScan.Budget(256, 1024L * 1024));
         if (!matches.prepare()) {
-            for (var dimension : dimensions.values()) {
-                var id = dimension.table().id();
-                requireHealthy.accept(id, fact.miningChainId());
-            }
+            dimensions.forEach((alias, dimension) ->
+                    requireHealthy.accept(dimension.table().id(), inputs.get(alias).binding().run().miningChainId()));
             return Optional.empty();
         }
         return Optional.of(new JoinReplicaPreparation(matches, results, Map.copyOf(anchors),

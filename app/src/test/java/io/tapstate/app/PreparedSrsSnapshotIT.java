@@ -708,8 +708,28 @@ class PreparedSrsSnapshotIT {
                 }).when(lookup).matching(org.mockito.ArgumentMatchers.eq(id), org.mockito.ArgumentMatchers.anyLong(),
                         org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),
                         org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.anyList());
+                org.mockito.Mockito.doAnswer(invocation -> {
+                    var result = ((io.tapstate.spi.store.SrsReplicaLookup.Bounded) actualRows).matchingWithin(
+                            invocation.getArgument(0), invocation.getArgument(1), invocation.getArgument(2),
+                            invocation.getArgument(3), invocation.getArgument(4), invocation.getArgument(5),
+                            invocation.getArgument(6), invocation.getArgument(7));
+                    if (result.isEmpty()) {
+                        var settle = afterBlockedLookup.getAndSet(null);
+                        if (settle != null) settle.run();
+                    }
+                    return result;
+                }).when(lookup).matchingWithin(org.mockito.ArgumentMatchers.eq(id), org.mockito.ArgumentMatchers.anyLong(),
+                        org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),
+                        org.mockito.ArgumentMatchers.anyList(), org.mockito.ArgumentMatchers.anyList(),
+                        org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyLong());
+                var terminalFailure = new AtomicReference<TapstateException>();
                 hz.getUserContext().put(ScopedNestReplicaLookups.STORES, (ScopedNestReplicaLookups.OpenStores)
-                        (scope, active) -> new ScopedNestReplicaLookups.Stores(observed, lookup));
+                        (scope, active) -> new ScopedNestReplicaLookups.Stores(observed, lookup, (replica, chain) -> {
+                            assertThat(replica).isEqualTo(id);
+                            assertThat(chain).isEqualTo(f.chain());
+                            var failure = terminalFailure.get();
+                            if (failure != null) throw failure;
+                        }));
                 var reader = lookups.bindSnapshot(hz, tree.assembler());
                 var root = Envelope.read(1, "t1", Map.of("_id", 101), null).withOrder(SourceOrder.snapshotRow(1));
                 var read = new java.util.concurrent.FutureTask<>(() -> reader.read(List.of(root)).orElseThrow());
@@ -746,6 +766,24 @@ class PreparedSrsSnapshotIT {
                     });
                     assertThat(reader.selected(1, Map.of(42, Map.of("_id", 42)))).containsEntry(42, latest);
                     assertThat(afterBlockedLookup.get()).isNull();
+
+                    var beforeMatch = controls.load(id).orElseThrow();
+                    var matchWrite = new SrsReplicaControl.Write("apply-through-102", 102);
+                    var pendingMatch = beforeMatch.beginWrite("job", matchWrite);
+                    assertThat(controls.replace(beforeMatch, pendingMatch)).isTrue();
+                    afterBlockedLookup.set(() -> assertThat(controls.replace(
+                            pendingMatch, pendingMatch.confirmWrite("job", matchWrite))).isTrue());
+                    assertThat(reader.read(List.of(root)).orElseThrow()).singleElement()
+                            .satisfies(item -> assertThat(item.row().after()).isEqualTo(latest));
+                    assertThat(afterBlockedLookup.get()).isNull();
+
+                    var beforeFailure = controls.load(id).orElseThrow();
+                    var orphaned = beforeFailure.beginWrite("job", new SrsReplicaControl.Write("orphaned", 103));
+                    assertThat(controls.replace(beforeFailure, orphaned)).isTrue();
+                    var blocked = new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", f.chain()), null);
+                    terminalFailure.set(blocked);
+                    assertThatThrownBy(() -> reader.read(List.of(root))).isSameAs(blocked);
+                    assertThat(controls.load(id)).contains(orphaned);
                 } finally {
                     read.cancel(true);
                 }
