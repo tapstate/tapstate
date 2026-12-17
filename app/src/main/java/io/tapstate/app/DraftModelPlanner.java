@@ -29,7 +29,7 @@ final class DraftModelPlanner {
     private record BranchCompiler(Function<String, ModelBranch> compile, String duplicateOutput) {}
     private record ExistingPipeline(PipelineResource resource, boolean drifted) {
         private static final ExistingPipeline NONE = new ExistingPipeline(null, false);
-        private static final ExistingPipeline DRIFTED = new ExistingPipeline(null, true);
+        private static final ExistingPipeline STALE = new ExistingPipeline(null, true);
     }
 
     private final StorePort store;
@@ -146,7 +146,7 @@ final class DraftModelPlanner {
             var stored = store.artifacts().get(draft.pipelineId()).orElse(null);
             if (!(stored instanceof PipelineResource pipeline)
                     || !draft.baseArtifactHash().equals(CanonicalHash.of(pipeline))) {
-                return ExistingPipeline.DRIFTED;
+                return ExistingPipeline.STALE;
             }
             return new ExistingPipeline(pipeline, false);
         } catch (TapstateException failure) {

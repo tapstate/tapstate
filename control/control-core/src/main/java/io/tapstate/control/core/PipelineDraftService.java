@@ -450,47 +450,62 @@ public final class PipelineDraftService {
             return publicationRefusal(PipelineDraftMutation.ARTIFACT_CONFLICT, attempt,
                     FirstPublicationAttempt.Phase.REQUEST_VALIDATION, null);
         }
-        PipelineResource candidate;
-        ApplyService.DraftPublicationPlan planned;
-        try {
-            candidate = compile(pipelineId, draft, existing.resource());
-            if (validation == null && SchemaDerivation.needsMatchFieldProof(candidate, Map.of())) {
-                throw new TapstateException(PipelineDraftError.INVALID,
-                        Map.of("id", pipelineId, "reason", "target match-field verification unavailable"), null);
-            }
-            planned = validation == null ? null : validation.captureDraftPublication(updatedBy, candidate);
-        } catch (TapstateException refusal) {
-            if (attempt != null) attempt.failed(refusal.code(), FirstPublicationAttempt.Phase.REQUEST_VALIDATION, null);
-            throw refusal;
-        }
-        ApplyPlan plan = planned == null ? null : planned.plan();
-        PipelineResource artifact = plan == null ? candidate
+        PreparedPublication prepared = preparePublication(pipelineId, draft, existing.resource(), updatedBy, attempt);
+        ApplyPlan plan = prepared.planned() == null ? null : prepared.planned().plan();
+        PipelineResource artifact = plan == null ? prepared.candidate()
                 : (PipelineResource) plan.artifacts().getFirst().resource();
         String artifactHash = CanonicalHash.of(artifact);
         PipelineDraft.Publication publication = new PipelineDraft.Publication(
                 pipelineId, expectedDraftRevision, draft.baseArtifactHash(), artifact, artifactHash,
                 Instant.now(clock), updatedBy, plan == null ? java.util.Map.of() : plan.workspacePreconditions());
-        PipelineDraftStore.Published written;
+        PipelineDraftStore.Published written = writePublication(publication, artifact, attempt);
+        PipelineDraftMutation outcome = written.mutation();
+        if (outcome != PipelineDraftMutation.PUBLISHED) {
+            return publicationRefusal(outcome, attempt, FirstPublicationAttempt.Phase.ARTIFACT_WRITE, artifact);
+        }
+        notifyPublished(creating, artifact, attempt);
+        List<ValidationDiagnostic> warnings = prepared.planned() == null ? List.of()
+                : validation.refreshPublishedPipeline(pipelineId, prepared.planned().inputs(), written.stateGeneration());
+        return new PublishResult(outcome, artifact, artifactHash, warnings);
+    }
+
+    private record PreparedPublication(PipelineResource candidate, ApplyService.DraftPublicationPlan planned) { }
+
+    private PreparedPublication preparePublication(String pipelineId, PipelineDraft draft,
+            PipelineResource existing, String updatedBy, FirstPublicationAttempt attempt) {
         try {
-            written = store.publishWithGeneration(publication);
+            PipelineResource candidate = compile(pipelineId, draft, existing);
+            if (validation == null && SchemaDerivation.needsMatchFieldProof(candidate, Map.of())) {
+                throw new TapstateException(PipelineDraftError.INVALID,
+                        Map.of("id", pipelineId, "reason", "target match-field verification unavailable"), null);
+            }
+            ApplyService.DraftPublicationPlan planned = validation == null ? null
+                    : validation.captureDraftPublication(updatedBy, candidate);
+            return new PreparedPublication(candidate, planned);
+        } catch (TapstateException refusal) {
+            if (attempt != null) attempt.failed(refusal.code(), FirstPublicationAttempt.Phase.REQUEST_VALIDATION, null);
+            throw refusal;
+        }
+    }
+
+    private PipelineDraftStore.Published writePublication(PipelineDraft.Publication publication,
+            PipelineResource artifact, FirstPublicationAttempt attempt) {
+        try {
+            return store.publishWithGeneration(publication);
         } catch (TapstateException refusal) {
             if (attempt != null && ApplyService.confirmsArtifactWriteRefusal(refusal.code())) {
                 attempt.failed(refusal.code(), FirstPublicationAttempt.Phase.ARTIFACT_WRITE, artifact);
             }
             throw refusal;
         }
-        PipelineDraftMutation outcome = written.mutation();
-        if (outcome != PipelineDraftMutation.PUBLISHED) {
-            return publicationRefusal(outcome, attempt, FirstPublicationAttempt.Phase.ARTIFACT_WRITE, artifact);
-        }
+    }
+
+    private void notifyPublished(boolean creating, PipelineResource artifact, FirstPublicationAttempt attempt) {
         if (attempt != null) {
             attempt.created(artifact);
         } else if (creating && validation != null) {
             validation.publishedNewPipeline(artifact);
         }
-        List<ValidationDiagnostic> warnings = planned == null ? List.of()
-                : validation.refreshPublishedPipeline(pipelineId, planned.inputs(), written.stateGeneration());
-        return new PublishResult(outcome, artifact, artifactHash, warnings);
     }
 
     private static boolean artifactMismatch(PipelineDraft draft, String expectedArtifactHash,
