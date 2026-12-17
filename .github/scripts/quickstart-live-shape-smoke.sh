@@ -118,6 +118,8 @@ has "and it is held to reaching the end of setup" "$rerun_step" 'pipeline starte
 
 # --- host access survives a server-only restart --------------------------------------------------
 restart_step="$(step 'Host access survives a server-only restart')"
+has "the server-only restart step is gated to the from-source leg" "$restart_step" \
+  "if:[[:space:]]*matrix\\.server == 'from-source'"
 has "the server-only restart step restarts only server" "$restart_step" 'docker compose restart server'
 has "and proves browser-gateway was not restarted" "$restart_step" 'gateway_before.*gateway_after'
 has "and verifies host healthz after the restart" "$restart_step" 'http://127\.0\.0\.1:8080/healthz'

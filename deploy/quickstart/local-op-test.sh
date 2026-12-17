@@ -65,7 +65,17 @@ case "$1" in
                 '{{.Image}}')
                     if [[ $SCENARIO == wrong-id ]]; then echo unexpected; else cat image; fi ;;
                 '{{.HostConfig.NetworkMode}}')
-                    if [[ $4 == server-id ]]; then
+                    if [[ $SCENARIO == legacy-stale-server || $SCENARIO == legacy-detached-gateway ]]; then
+                        if [[ $4 == gateway-id ]]; then
+                            if [[ $SCENARIO == legacy-stale-server && ! -f gateway-recreated ]]; then
+                                echo container:old-server-id
+                            else
+                                echo container:server-id
+                            fi
+                        else
+                            echo tapstate-local-op_default
+                        fi
+                    elif [[ $4 == server-id ]]; then
                         if [[ $SCENARIO == stale-gateway && ! -f server-recreated ]]; then
                             echo container:old-gateway-id
                         else
@@ -141,7 +151,18 @@ case "$1" in
         [[ $* == 'pull --platform linux/arm64 ghcr.io/tapstate/tapstate@sha256:'* ]]
         touch pulled ;;
     cp) [[ $2 == server-id:*/stage.json ]]; tar -cf - stage.json ;;
-    exec) [[ $3 == readlink ]]; echo 'net:[123]' ;;
+    exec)
+        if [[ $3 == readlink ]]; then
+            if [[ $SCENARIO == legacy-detached-gateway && $2 == gateway-id && ! -f gateway-restarted ]]; then
+                echo 'net:[999]'
+            else
+                echo 'net:[123]'
+            fi
+        elif [[ $3 == curl && $* == *'http://127.0.0.1:18080/healthz'* ]]; then
+            echo ok
+        else
+            exit 2
+        fi ;;
     compose)
         shift
         [[ "$*" == "--env-file /dev/null --project-directory $FIXTURE_DIR -p tapstate-local-op -f $FIXTURE_DIR/docker-compose.yml -f $FIXTURE_DIR/docker-compose.local-op.yml "* ]]
@@ -154,6 +175,10 @@ case "$1" in
             'up -d --wait --no-deps --no-build --pull never browser-gateway') ;;
             'up -d --wait --no-deps --no-build --pull never --force-recreate server')
                 touch server-recreated ;;
+            'up -d --wait --no-deps --no-build --pull never --force-recreate browser-gateway')
+                touch gateway-recreated ;;
+            'restart --no-deps browser-gateway')
+                touch gateway-restarted ;;
             'run --rm --no-deps -T --entrypoint sh server '*)
                 echo SETUP_REQUIRED > entry ;;
             'up -d --wait --no-build --pull never mongo browser-gateway server')
@@ -249,7 +274,7 @@ count=0
 run_case() {
     local expected=$1 rc=0
     shift
-    "$real_timeout" 15s sh "$here/quickstart.sh" local-op "$@" >output 2>&1 || rc=$?
+    "$real_timeout" 15s sh "$FIXTURE_DIR/quickstart.sh" local-op "$@" >output 2>&1 || rc=$?
     if grep -q 'fixture-password' output trace calls; then
         echo "FAIL: credential disclosed in $SCENARIO" >&2
         exit 1
@@ -364,6 +389,33 @@ prepare stale-gateway
 invoke ok start
 ready
 once 'up -d --wait --no-deps --no-build --pull never --force-recreate server'
+
+legacy_dir="$tmp/legacy-checkout"
+mkdir -p "$legacy_dir"
+legacy_dir=$(cd "$legacy_dir" && pwd -P)
+cp "$here/quickstart.sh" "$here/docker-compose.local-op.yml" "$legacy_dir/"
+cat > "$legacy_dir/docker-compose.yml" <<'YAML'
+services:
+  mongo:
+    image: mongo:7.0
+  server:
+    image: ghcr.io/tapstate/tapstate:0.10.0
+    ports:
+      - "127.0.0.1:8080:18080"
+  browser-gateway:
+    image: nginx:1.27.5-alpine
+    network_mode: "service:server"
+YAML
+FIXTURE_DIR="$legacy_dir"
+prepare legacy-stale-server
+invoke ok start
+ready
+once 'up -d --wait --no-deps --no-build --pull never --force-recreate browser-gateway'
+prepare legacy-detached-gateway
+invoke ok start
+ready
+once 'restart --no-deps browser-gateway'
+FIXTURE_DIR="$here"
 
 prepare uncached empty
 invoke ok start

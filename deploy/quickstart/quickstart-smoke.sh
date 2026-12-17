@@ -350,7 +350,7 @@ case " $* " in
   *" connectors -o json "*)
     printf 'connectors -o json\n' >> .cli-stdin
     case "${FAKE_GATEWAY:-}" in
-      detached|stalled)
+      detached|stalled|stale-peer)
         if [ ! -e .gateway-ready ]; then
           printf '%s\n' 'error: TS0330018' >&2
           exit 1
@@ -388,6 +388,9 @@ JAVA
   cat > "$shim/docker" <<'DOCK'
 #!/bin/sh
 case "$*" in
+  'compose stop browser-gateway server')
+    printf '%s\n' stop-legacy >> .init-calls
+    exit 0 ;;
   'compose up -d --no-deps browser-gateway')
     printf '%s\n' up-gateway >> .init-calls
     exit 0 ;;
@@ -397,17 +400,36 @@ case "$*" in
   'compose ps -q browser-gateway')
     [ -z "${FAKE_GATEWAY:-}" ] || echo gateway-id
     exit 0 ;;
-  'compose ps -q server') echo server-id; exit 0 ;;
+  'compose ps -q server')
+    if [ -e .server-recreated ]; then
+      echo server-id-recreated
+    else
+      echo server-id
+    fi
+    exit 0 ;;
+  'inspect server-id')
+    if [ "${FAKE_LEGACY_RUNNING_SERVER:-no}" = yes ]; then
+      printf '%s\n' '[{"State":{"Running":true},"NetworkSettings":{"Ports":{"18080/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]}},"HostConfig":{"PortBindings":{"18080/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]}}}]'
+    else
+      printf '%s\n' '[{"State":{"Running":true},"NetworkSettings":{"Ports":{}},"HostConfig":{"PortBindings":{}}}]'
+    fi
+    exit 0 ;;
   'inspect --format {{.HostConfig.NetworkMode}} server-id')
     if [ "${FAKE_GATEWAY_TOPOLOGY:-gateway-owns}" = server-owns ] || [ "${FAKE_GATEWAY:-}" = independent ]; then
       echo demo_default
+    elif [ "${FAKE_GATEWAY:-}" = stale-peer ]; then
+      echo container:old-gateway-id
     else
       echo container:gateway-id
     fi
     exit 0 ;;
   'inspect --format {{.HostConfig.NetworkMode}} gateway-id')
     if [ "${FAKE_GATEWAY_TOPOLOGY:-gateway-owns}" = server-owns ] && [ "${FAKE_GATEWAY:-}" != independent ]; then
-      echo container:server-id
+      if [ "${FAKE_GATEWAY:-}" = stale-peer ]; then
+        echo container:old-server-id
+      else
+        echo container:server-id
+      fi
     else
       echo demo_default
     fi
@@ -427,8 +449,33 @@ case "$*" in
     printf '%s\n' restart >> .gateway-calls
     [ "${FAKE_BUSINESS_READINESS:-}" != delayed ] || [ -e .business-ready ]
     exit $? ;;
+  'compose up -d --no-deps --force-recreate server')
+    printf '%s\n' recreate-server >> .gateway-calls
+    touch .server-recreated
+    [ "${FAKE_BUSINESS_READINESS:-}" != delayed ] || [ -e .business-ready ]
+    exit $? ;;
+  'compose up -d --no-deps --force-recreate browser-gateway')
+    printf '%s\n' recreate-gateway >> .gateway-calls
+    [ "${FAKE_BUSINESS_READINESS:-}" != delayed ] || [ -e .business-ready ]
+    exit $? ;;
   *"http://127.0.0.1:18080/healthz"*)
     printf '%s\n' health >> .gateway-calls
+    if [ "${FAKE_GATEWAY:-}" = stale-peer ]; then
+      if [ "${FAKE_GATEWAY_TOPOLOGY:-gateway-owns}" = server-owns ]; then
+        expected_calls="$(printf 'recreate-gateway\nhealth\nhealth')"
+        if [ "$(cat .gateway-calls)" = "$expected_calls" ]; then
+          touch .gateway-ready
+          exit 0
+        fi
+      else
+        expected_calls="$(printf 'recreate-server\nhealth\nhealth')"
+        if [ "$2" = server-id-recreated ] && [ "$(cat .gateway-calls)" = "$expected_calls" ]; then
+          touch .gateway-ready
+          exit 0
+        fi
+      fi
+      exit 1
+    fi
     expected_calls="$(printf 'restart-server\nhealth\nhealth')"
     if [ "${FAKE_GATEWAY_TOPOLOGY:-gateway-owns}" = server-owns ]; then
       expected_calls="$(printf 'restart\nhealth\nhealth')"
@@ -528,6 +575,7 @@ DOCK
     FAKE_CLI_STATUS="${FAKE_CLI_STATUS:-0}" \
     FAKE_BUSINESS_READINESS="${FAKE_BUSINESS_READINESS:-}" FAKE_CATALOG_UNAVAILABLE="${FAKE_CATALOG_UNAVAILABLE:-no}" \
     FAKE_GATEWAY="${FAKE_GATEWAY:-}" FAKE_GATEWAY_TOPOLOGY="${FAKE_GATEWAY_TOPOLOGY:-}" \
+    FAKE_LEGACY_RUNNING_SERVER="${FAKE_LEGACY_RUNNING_SERVER:-no}" \
     FAKE_AGENT_TOKEN="${FAKE_AGENT_TOKEN-tsk_fake_agent_token}" FAKE_TOKEN_ACCEPTED="${FAKE_TOKEN_ACCEPTED:-no}" \
     FAKE_JAVA_MAJOR="${FAKE_JAVA_MAJOR:-17}" JAVA_HOME='' \
     TAPSTATE_QUICKSTART_POLL_SECONDS=0 \
@@ -614,6 +662,15 @@ browser_gateway_cases() {
     bad "the gateway health wait did not preserve the CLI failure (rc=$RUN_RC): $RUN_OUT"
   fi
 
+  FAKE_INITIAL_ENTRY=LOGIN FAKE_BUSINESS_READINESS=delayed FAKE_GATEWAY=stale-peer run_phase_fakes
+  if [ "$RUN_RC" -eq 0 ] && [ -f "$RUN/.gateway-calls" ] \
+     && [ "$(cat "$RUN/.gateway-calls")" = "$(printf 'recreate-server\nhealth\nhealth')" ] \
+     && [ "$(grep -c '^connectors -o json$' "$RUN/.cli-stdin")" -eq 1 ]; then
+    ok "recreates server when it still references a stale browser-gateway container ID"
+  else
+    bad "the stale browser-gateway peer ID did not recreate server (rc=$RUN_RC): $RUN_OUT"
+  fi
+
   # Legacy topology compatibility: existing demo directories where browser-gateway joins service:server.
   FAKE_GATEWAY_TOPOLOGY=server-owns FAKE_INITIAL_ENTRY=LOGIN FAKE_BUSINESS_READINESS=delayed FAKE_GATEWAY=detached run_phase_fakes
   if [ "$RUN_RC" -eq 0 ] && [ -f "$RUN/.gateway-calls" ] \
@@ -622,6 +679,15 @@ browser_gateway_cases() {
     ok "still restarts the detached browser gateway once for legacy server-owned directories"
   else
     bad "the legacy detached browser gateway did not recover (rc=$RUN_RC): $RUN_OUT"
+  fi
+
+  FAKE_GATEWAY_TOPOLOGY=server-owns FAKE_INITIAL_ENTRY=LOGIN FAKE_BUSINESS_READINESS=delayed FAKE_GATEWAY=stale-peer run_phase_fakes
+  if [ "$RUN_RC" -eq 0 ] && [ -f "$RUN/.gateway-calls" ] \
+     && [ "$(cat "$RUN/.gateway-calls")" = "$(printf 'recreate-gateway\nhealth\nhealth')" ] \
+     && [ "$(grep -c '^connectors -o json$' "$RUN/.cli-stdin")" -eq 1 ]; then
+    ok "recreates browser-gateway when it still references a stale legacy server container ID"
+  else
+    bad "the stale legacy server peer ID did not recreate browser-gateway (rc=$RUN_RC): $RUN_OUT"
   fi
 
   FAKE_GATEWAY_TOPOLOGY=server-owns FAKE_INITIAL_ENTRY=LOGIN FAKE_GATEWAY=stalled run_phase_fakes
@@ -642,6 +708,14 @@ browser_gateway_cases() {
     ok "starts browser-gateway before initializing installation when server joins its namespace"
   else
     bad "did not start browser-gateway before compose run server (rc=$RUN_RC, calls=$(cat "$RUN/.init-calls" 2>/dev/null)): $RUN_OUT"
+  fi
+
+  FAKE_LEGACY_RUNNING_SERVER=yes FAKE_INITIAL_ENTRY=LOGIN run_phase_fakes
+  if [ "$RUN_RC" -eq 0 ] && [ -f "$RUN/.init-calls" ] \
+     && [ "$(cat "$RUN/.init-calls")" = "$(printf 'stop-legacy\nup-gateway\nrun-server')" ]; then
+    ok "stops running legacy server containers before pre-starting browser-gateway during migration"
+  else
+    bad "did not stop running legacy server before starting browser-gateway (rc=$RUN_RC, calls=$(cat "$RUN/.init-calls" 2>/dev/null)): $RUN_OUT"
   fi
 
   run_prepare Linux x86_64 glibc

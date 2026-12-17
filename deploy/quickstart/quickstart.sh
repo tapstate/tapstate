@@ -599,20 +599,44 @@ recover_browser_gateway() {
     server_id="$(quickstart_compose ps -q server 2>/dev/null)" || return 0
     [ -n "$server_id" ] || return 0
     server_mode="$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$server_id" 2>/dev/null)" || return 0
-    if [ "$server_mode" = "container:$gateway_id" ]; then
-        recovery_service=server
-    else
-        gateway_mode="$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$gateway_id" 2>/dev/null)" || return 0
-        [ "$gateway_mode" = "container:$server_id" ] || return 0
-        recovery_service=browser-gateway
-    fi
+    recovery_service=""
+    recovery_action=restart
+    case "$server_mode" in
+        "container:$gateway_id")
+            recovery_service=server ;;
+        container:*)
+            recovery_service=server
+            recovery_action=recreate ;;
+        *)
+            gateway_mode="$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$gateway_id" 2>/dev/null)" || return 0
+            case "$gateway_mode" in
+                "container:$server_id")
+                    recovery_service=browser-gateway ;;
+                container:*)
+                    recovery_service=browser-gateway
+                    recovery_action=recreate ;;
+                *)
+                    return 0 ;;
+            esac ;;
+    esac
 
-    # Restarting whichever container owns the shared network namespace leaves its peer in the old one.
-    server_net="$(quickstart_docker exec "$server_id" readlink /proc/1/ns/net 2>/dev/null)" || return 0
-    gateway_net="$(quickstart_docker exec "$gateway_id" readlink /proc/1/ns/net 2>/dev/null)" || return 0
-    [ "$server_net" != "$gateway_net" ] || return 0
-    quickstart_compose restart --no-deps "$recovery_service" || return 0
+    if [ "$recovery_action" = restart ]; then
+        # Restarting whichever container owns the shared network namespace leaves its peer in the old one.
+        server_net="$(quickstart_docker exec "$server_id" readlink /proc/1/ns/net 2>/dev/null)" || return 0
+        gateway_net="$(quickstart_docker exec "$gateway_id" readlink /proc/1/ns/net 2>/dev/null)" || return 0
+        [ "$server_net" != "$gateway_net" ] || return 0
+        quickstart_compose restart --no-deps "$recovery_service" || return 0
+    elif [ -n "$local_op_context" ]; then
+        # Recreating the owning container changes its ID, so the joining peer must be recreated to re-bind.
+        quickstart_compose up -d --wait --no-deps --no-build --pull never --force-recreate "$recovery_service" || return 0
+    else
+        quickstart_compose up -d --no-deps --force-recreate "$recovery_service" || return 0
+    fi
     if [ "$recovery_service" = server ]; then
+        if [ "$recovery_action" = recreate ]; then
+            server_id="$(quickstart_compose ps -q server 2>/dev/null)" || return 0
+            [ -n "$server_id" ] || return 0
+        fi
         await_entry LOGIN
     fi
 
@@ -707,14 +731,30 @@ configure_storage() {
         || die "could not save the storage configuration"
 }
 
+stop_legacy_server_for_gateway_migration() {
+    legacy_server_id="$(quickstart_compose ps -q server 2>/dev/null)" || return 0
+    [ -n "$legacy_server_id" ] || return 0
+    legacy_server_json="$(quickstart_docker inspect "$legacy_server_id" 2>/dev/null)" || return 0
+    if printf '%s' "$legacy_server_json" | jq -e '
+        (.[0] // .) | .State.Running and (
+            any(.NetworkSettings.Ports["18080/tcp"][]?; .HostPort != null)
+            or any(.HostConfig.PortBindings["18080/tcp"][]?; .HostPort != null)
+        )' >/dev/null 2>&1; then
+        quickstart_compose stop browser-gateway server \
+            || die "could not stop legacy server containers before starting the browser gateway"
+    fi
+}
+
 initialize_installation() {
     if server_uses_gateway_network; then
         # Server joins browser-gateway's network namespace, so the gateway container must exist
-        # before a one-off `compose run --no-deps server` starts.
+        # before a one-off `compose run --no-deps server` starts. Stop any running legacy server
+        # that still owns the published 18080/tcp port so browser-gateway can bind it cleanly.
         if [ -n "$local_op_context" ]; then
             quickstart_compose up -d --wait --no-deps --no-build --pull never browser-gateway \
                 || die "could not start the browser gateway before initialization"
         else
+            stop_legacy_server_for_gateway_migration
             quickstart_compose up -d --no-deps browser-gateway \
                 || die "could not start the browser gateway before initialization"
         fi
