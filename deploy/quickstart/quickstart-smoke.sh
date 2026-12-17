@@ -1064,6 +1064,27 @@ else
   bad "an edited .env was not repaired (rc=$RUN_RC): $(sed 's/=[0-9a-f]\{64\}$/=<key>/' "$RUN/.env" 2>/dev/null)"
 fi
 
+# Compose reads `KEY= value` as the value, so a key written with a space after the = is kept, not replaced.
+printf 'TAPSTATE_JWT_SECRET= user-chosen-key\n' > "$RUN/.env"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && [ "$(cat "$RUN/.env")" = 'TAPSTATE_JWT_SECRET= user-chosen-key' ]; then
+  ok "a signing key with a space after the = is kept"
+else
+  bad "a signing key with a space after the = was replaced (rc=$RUN_RC)"
+fi
+
+# A Compose file from before the key was passed to the server: the rerun still succeeds, and says that
+# sessions will not survive a restart there, without touching the user's file.
+sed -i.bak '/TAPSTATE_CONTROL_AUTH_JWTSECRET:/d' "$RUN/docker-compose.yml"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && grep -q 'does not pass the session signing key' <<<"$RUN_OUT" \
+   && ! grep -q 'TAPSTATE_CONTROL_AUTH_JWTSECRET:' "$RUN/docker-compose.yml"; then
+  ok "an older Compose file that drops the signing key is reported, not rewritten"
+else
+  bad "an older Compose file without the signing key was not reported (rc=$RUN_RC)"
+fi
+mv "$RUN/docker-compose.yml.bak" "$RUN/docker-compose.yml"
+
 # A key that is already there is kept even when the file was world-readable; only the mode changes.
 chmod 644 "$RUN/.env"
 key_before="$(cat "$RUN/.env")"

@@ -701,7 +701,8 @@ configure_storage() {
 ensure_session_signing_key() {
     (umask 077 && : >> .env) || die "could not create .env"
     chmod 600 .env || die "could not make .env readable by this user alone"
-    grep -Eq '^TAPSTATE_JWT_SECRET=[^[:space:]]' .env && return 0
+    # Compose drops spaces after the =, so a key written as `KEY= value` is still a key and is kept.
+    grep -Eq '^TAPSTATE_JWT_SECRET=[[:space:]]*[^[:space:]]' .env && return 0
     secret="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
     [ "${#secret}" -eq 64 ] || die "could not generate the session signing key"
     # Rewritten rather than appended: a blank assignment is dropped instead of left beside the new one,
@@ -1185,6 +1186,12 @@ main() {
         || die "this directory has an older demo Compose file. Run the installer from a new directory."
 
     ensure_session_signing_key
+    # A Compose file is never rewritten, so one from before the key was passed to the server keeps working
+    # but signs every browser out at each restart. Say so rather than replace the user's file.
+    if ! grep -q 'TAPSTATE_CONTROL_AUTH_JWTSECRET:' docker-compose.yml; then
+        printf '%s\n' "quickstart: this directory's Compose file does not pass the session signing key to the server," \
+            "            so browser sessions end at each restart. For sessions that survive a restart, run the installer from a new directory." >&2
+    fi
     initialize_installation
     docker compose up -d
 
