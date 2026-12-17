@@ -444,14 +444,29 @@ public final class MongoSrsChainStore implements SrsChainStore {
     }
 
     @Override public Optional<SrsChainState> checkpoint(String chain, long expectedRevision, SrsCaptureCheckpoint checkpoint, WorkloadClaimFence fence) {
+        return checkpoint(chain, expectedRevision, checkpoint, fence, List.of());
+    }
+
+    @Override public Optional<SrsChainState> checkpointWithIndex(String chain, long expectedRevision,
+            List<SrsCaptureCheckpoint> batches, WorkloadClaimFence fence) {
+        var evidence = List.copyOf(batches);
+        if (evidence.isEmpty()) throw unproven(chain);
+        return checkpoint(chain, expectedRevision, evidence.getLast(), fence, evidence);
+    }
+
+    private Optional<SrsChainState> checkpoint(String chain, long expectedRevision, SrsCaptureCheckpoint checkpoint,
+            WorkloadClaimFence fence, List<SrsCaptureCheckpoint> evidence) {
         requireName(chain); Objects.requireNonNull(checkpoint, "checkpoint");
         if (expectedRevision < 0 || expectedRevision == Long.MAX_VALUE) throw new IllegalArgumentException("invalid checkpoint revision");
         return transaction(session -> {
             prove(session, fence); Document row = requireRoot(session, chain);
             requireCurrent(row, checkpoint.position().order().epoch(), fence); SrsChainState held = state(session, row);
-            if (held.checkpointRevision() == expectedRevision + 1 && checkpoint.equals(held.checkpoint())) return Optional.of(held);
+            if (held.checkpointRevision() == expectedRevision + 1 && checkpoint.equals(held.checkpoint())) {
+                if (!evidence.isEmpty()) MongoSrsBatchCheckpointStore.verifyCommitted(database, session, held, evidence);
+                return Optional.of(held);
+            }
             if (held.checkpointRevision() != expectedRevision) return Optional.empty();
-            if (checkpoint.equals(held.checkpoint())) return Optional.of(held);
+            if (checkpoint.equals(held.checkpoint())) return evidence.isEmpty() ? Optional.of(held) : Optional.empty();
             if (expectedRevision >= Long.MAX_VALUE - 1 || !held.servingTables().equals(checkpoint.tables().keySet())
                     || !held.servingTables().containsAll(held.requestedTables())) throw unproven(chain);
             if ((held.pendingFreshFull() != null || held.checkpoint() != null && held.checkpoint().positionEditsRestricted())
@@ -476,7 +491,10 @@ public final class MongoSrsChainStore implements SrsChainStore {
             var replacement = new Document(row).append("checkpointRevision", expectedRevision + 1)
                     .append("checkpoint", checkpointDocument(checkpoint)).append("checkpointAt", Date.from(Instant.now()));
             if (held.resumeOverride() != null && checkpoint.position().order().epoch() > held.resumeOverride().fromEpoch()) replacement.put("resumeOverride", null);
-            replace(session, row, replacement); return Optional.of(decode(replacement));
+            replace(session, row, replacement);
+            if (!evidence.isEmpty()) MongoSrsBatchCheckpointStore.publish(database, session, held, evidence,
+                    replacement.getDate("checkpointAt").toInstant());
+            return Optional.of(decode(replacement));
         });
     }
 

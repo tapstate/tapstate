@@ -14,6 +14,7 @@ import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsBatchCheckpointStore;
+import io.tapstate.spi.store.SrsChainState;
 import io.tapstate.spi.store.SrsCaptureCheckpoint;
 import io.tapstate.spi.store.SrsRetentionPolicy;
 import io.tapstate.spi.store.WorkloadClaimFence;
@@ -50,6 +51,51 @@ final class MongoSrsBatchCheckpointStore implements SrsBatchCheckpointStore {
         this.database = database;
         this.scope = scope;
         this.requireActive = requireActive;
+    }
+
+    /** The caller has already fenced the chain and validated the final frontier in this transaction. */
+    static void publish(MongoDatabase database, ClientSession session, SrsChainState held,
+            List<SrsCaptureCheckpoint> batches, Instant committedAt) {
+        String chain = held.miningChainId();
+        var previous = held.checkpoint();
+        for (var batch : batches) {
+            var order = batch.position().order();
+            if (order.epoch() != held.epoch() || !batch.tables().keySet().equals(held.servingTables()))
+                throw unproved(chain);
+            if (previous != null && previous.position().order().epoch() == held.epoch()) {
+                long next = Math.max(0, previous.position().order().seq()) + 1;
+                if (order.seq() != next || !batch.continues(previous, held.servingTables())) throw unproved(chain);
+            } else if (order.seq() != io.tapstate.core.event.SourceOrder.SNAPSHOT_SEQ && order.seq() != 1) {
+                throw unproved(chain);
+            }
+            previous = batch;
+        }
+        var rows = evidenceRows(held, batches, committedAt);
+        SystemCollections.SRS_BATCH_CHECKPOINTS.on(database).insertMany(session, rows);
+    }
+
+    /** An uncertain commit may be retried with the original revision. Never recreate expired evidence. */
+    static void verifyCommitted(MongoDatabase database, ClientSession session, SrsChainState held,
+            List<SrsCaptureCheckpoint> batches) {
+        var expected = evidenceRows(held, batches, held.checkpointAt());
+        var ids = expected.stream().map(row -> row.get("_id")).toList();
+        var actual = SystemCollections.SRS_BATCH_CHECKPOINTS.on(database)
+                .find(session, new Document("_id", new Document("$in", ids)))
+                .sort(new Document("_id", 1)).into(new ArrayList<>());
+        if (!actual.equals(expected)) throw unproved(held.miningChainId());
+    }
+
+    private static List<Document> evidenceRows(SrsChainState held, List<SrsCaptureCheckpoint> batches, Instant committedAt) {
+        String chain = held.miningChainId();
+        if (batches.size() > MAX_BATCHES) throw unproved(chain);
+        long bytes = 0;
+        var rows = new ArrayList<Document>(batches.size());
+        for (var batch : batches) {
+            bytes += SrsBatchCheckpointStore.evidenceBytes(chain, held.captureId(), batch);
+            if (bytes > MAX_EVIDENCE_BYTES) throw unproved(chain);
+            rows.add(row(chain, held.captureId(), batch, committedAt));
+        }
+        return rows;
     }
 
     @Override public void index(String chain, WorkloadClaimFence fence, List<SrsCaptureCheckpoint> batches,

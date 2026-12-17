@@ -290,36 +290,114 @@ class SrsCaptureWriterTest {
         }
     }
 
-    @Test void indexRetryDoesNotHoldLogAppendsOrTheCoveringSourceCheckpoint() {
+    @Test void aFailedIndexWriteKeepsThePreviousCheckpointAndTheFullBatchForRetry() {
         var f = new Fixture();
-        var indexed = new ArrayList<String>();
-        var fail = new AtomicBoolean(true);
-        var index = new SrsBatchCheckpointStore() {
-            @Override public void index(String chain, WorkloadClaimFence fence, List<SrsCaptureCheckpoint> batches,
-                    SrsCaptureCheckpoint coveredBy, Instant committedAt) {
-                assertThat(f.saved).contains(coveredBy);
-                if (fail.getAndSet(false)) throw new IllegalStateException("index temporarily unavailable");
-                batches.forEach(batch -> indexed.add(batch.position().token()));
-            }
-            @Override public Optional<Map<String, Long>> exact(String chain, String captureId, String token, Set<String> tables) {
-                throw new AssertionError();
-            }
-        };
-        var writer = f.writer(true, index);
+        var writer = f.writer(true, INDEXED);
         var callback = new AtomicReference<CaptureListener>();
         try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {
-            assertThatThrownBy(writer::indexCommitted).isInstanceOf(IllegalStateException.class);
             callback.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)), Optional.of(new SourcePosition("first")));
             callback.get().onBatch(List.of(Envelope.insert(2, "quiet", Map.of("id", 2), null)), Optional.of(new SourcePosition("second")));
             assertThat(f.log.largestSequence(f.ring("orders"))).isZero();
             assertThat(f.log.largestSequence(f.ring("quiet"))).isZero();
+            f.failIndex = true;
+            assertThatThrownBy(writer::flushCheckpoint).isInstanceOf(IllegalStateException.class);
+            assertThat(f.saved).extracting(point -> point.position().token()).containsExactly("seam");
+            f.failIndex = false;
             writer.flushCheckpoint();
             assertThat(f.saved.getLast().position().token()).isEqualTo("second");
-            assertThat(indexed).isEmpty();
-            writer.indexCommitted();
-            writer.indexCommitted();
-            writer.indexCommitted();
-            assertThat(indexed).containsExactly("seam", "first", "second");
+            assertThat(f.indexed).extracting(point -> point.position().token()).containsExactly("seam", "first", "second");
+            assertThat(f.indexed.get(1).tables().get("quiet").sequence()).isEqualTo(-1);
+            assertThat(f.indexed.get(2).tables().get("quiet").sequence()).isZero();
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 129})
+    void checkpointBurstsPreserveEveryCoveredToken(int groupSize) {
+        var f = new Fixture();
+        var writer = f.writer(true, INDEXED);
+        var callback = new AtomicReference<CaptureListener>();
+        var expected = new ArrayList<>(List.of("seam"));
+        try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {
+            for (int i = 1; i <= 129; i++) {
+                expected.add("token-" + i);
+                callback.get().onBatch(List.of(Envelope.insert(i, "orders", Map.of("id", i), null)),
+                        Optional.of(new SourcePosition("token-" + i)));
+                if (i % groupSize == 0) writer.flushCheckpoint();
+                if (i == 128) assertThat(f.saved.getLast().position().token()).isEqualTo("token-128");
+            }
+            writer.flushCheckpoint();
+            assertThat(f.indexed).extracting(point -> point.position().token()).containsExactlyElementsOf(expected);
+        }
+    }
+
+    @Test void aLargeTokenFlushesTheEarlierGroupWithoutMovingItsFrontier() {
+        var f = new Fixture();
+        var writer = f.writer(true, INDEXED);
+        var callback = new AtomicReference<CaptureListener>();
+        try (var source = writer.start(f.port(writer, callback, true), f.config(), CaptureStart.present(), new CaptureHealth())) {
+            for (int i = 1; i <= 2; i++)
+                callback.get().onBatch(List.of(Envelope.insert(i, "orders", Map.of("id", i), null)),
+                        Optional.of(new SourcePosition("x".repeat(750_000) + i)));
+            assertThat(f.saved.getLast().tables().get("orders").sequence()).isZero();
+            writer.flushCheckpoint();
+            assertThat(f.indexed).hasSize(3);
+            assertThat(f.saved.getLast().tables().get("orders").sequence()).isOne();
+        }
+    }
+
+    private static final SrsBatchCheckpointStore INDEXED = new SrsBatchCheckpointStore() {
+        @Override public void index(String chain, WorkloadClaimFence fence, List<SrsCaptureCheckpoint> batches,
+                SrsCaptureCheckpoint coveredBy, Instant committedAt) {
+            throw new AssertionError("evidence cannot follow the checkpoint in a separate transaction");
+        }
+        @Override public Optional<Map<String, Long>> exact(String chain, String captureId, String token, Set<String> tables) {
+            throw new AssertionError();
+        }
+    };
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void oneStalledChainCannotDelayAnotherChainsDurableAcknowledgement(boolean stallAckRead) throws Exception {
+        var a = new Fixture();
+        var b = new Fixture();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var acknowledged = new CountDownLatch(1);
+        var chains = (SrsChainStore) java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{SrsChainStore.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("guardedBy")) return proxy;
+                    var fixture = a.chain.equals(args[0]) ? a : b;
+                    boolean block = stallAckRead ? method.getName().equals("load") && a.saved.size() == 2
+                            : method.getName().equals("checkpointWithIndex") && Long.valueOf(1).equals(args[1]);
+                    if (fixture == a && block) {
+                        entered.countDown();
+                        if (!release.await(15, TimeUnit.SECONDS)) throw new AssertionError("release timeout");
+                    }
+                    return invoke(fixture.chains, method, args);
+                });
+        b.ack = token -> { if (token.equals("second")) acknowledged.countDown(); };
+        var stores = new SrsStores(chains, a.models, SHARED_LOG, unusedConsumers, INDEXED);
+        try (var unit = new NativeSrsCaptureRunUnit(SCOPE, stores, member)) {
+            try {
+                for (var f : List.of(a, b)) {
+                    f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));
+                    var callback = new AtomicReference<CaptureListener>();
+                    var opened = new AtomicReference<SrsCaptureWriter>();
+                    unit.startTail(SCOPE, f.opened, FENCE, f.config(), CaptureStart.present(), writer -> {
+                        opened.set(writer);
+                        return f.port(writer, callback, true);
+                    }, () -> {});
+                    if (stallAckRead && f == b) assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+                    callback.get().onBatch(List.of(Envelope.insert(1, "orders", Map.of("id", 1), null)),
+                            Optional.of(new SourcePosition(f == a ? "first" : "second")));
+                    if (stallAckRead) opened.get().flushCheckpoint();
+                }
+                assertThat(entered.await(15, TimeUnit.SECONDS)).isTrue();
+                assertThat(acknowledged.await(8, TimeUnit.SECONDS)).as("B acknowledged while A stalled").isTrue();
+                assertThat(a.saved).hasSize(stallAckRead ? 2 : 1);
+                assertThat(b.indexed.getLast().position().token()).isEqualTo("second");
+            } finally { release.countDown(); }
         }
     }
 
@@ -764,10 +842,11 @@ class SrsCaptureWriterTest {
     private static final class Fixture {
         final String chain = "chain-" + UUID.randomUUID(); final AtomicBoolean active = new AtomicBoolean(true);
         final Map<String, SourceTable> actual = Map.of("orders", table("orders"), "quiet", table("quiet"));
-        final Map<SrsModelKey, SrsModel> published = new LinkedHashMap<>(); final List<SrsCaptureCheckpoint> saved = new ArrayList<>();
+        final Map<SrsModelKey, SrsModel> published = new LinkedHashMap<>(); final List<SrsCaptureCheckpoint> saved = new java.util.concurrent.CopyOnWriteArrayList<>();
         final Log log = new Log(); boolean conflict; int loadCalls; SrsChainState opened = state(0, null);
         java.util.function.BiFunction<CaptureConfig, CaptureStart, Map<String, Map<Op, CdcEventCapability>>> capabilityProbe =
                 (config, start) -> Map.of();
+        java.util.function.Consumer<String> ack = ignored -> {};
         Runnable beforeSourceStart = () -> {};
         SrsChainState state(long revision, SrsCaptureCheckpoint checkpoint) { return new SrsChainState(chain, "capture", null, 2, actual.keySet(), actual.keySet(), revision, checkpoint, checkpoint == null ? null : Instant.EPOCH, 0, 0); }
         CaptureConfig config() { return new CaptureConfig("connector", Map.of(), List.copyOf(actual.keySet())); }
@@ -802,7 +881,10 @@ class SrsCaptureWriterTest {
                     if (prepare) writer.prepare(actual); callback.set(listener);
                     beforeSourceStart.run();
                     ((CaptureStartedListener)listener).onStart(start instanceof CaptureStart.Resume resume ? resume.position() : new SourcePosition("seam"));
-                    return () -> {};
+                    return new Subscription() {
+                        @Override public void acknowledge(SourcePosition position) { ack.accept(position.token()); }
+                        @Override public void close() {}
+                    };
                 }
                 @Override public DiscoveredSchema discoverSchema(CaptureConfig config) { throw new AssertionError(); }
                 @Override public ConnectionReport testConnection(CaptureConfig config) { throw new AssertionError(); }
@@ -825,8 +907,17 @@ class SrsCaptureWriterTest {
             @Override public Optional<Map<String, SrsModel>> publishedForNewSnapshot(String chain, Map<String, String> rings) { throw new AssertionError("no latest lookup"); }
             @Override public SrsModel requireEvent(SrsModelKey key, String ring, long seq, WorkloadClaimFence fence) { throw new AssertionError(); }
         };
+        final List<SrsCaptureCheckpoint> indexed = new ArrayList<>();
+        boolean failIndex;
         final SrsChainStore chains = new SrsChainStore() {
             @Override public SrsChainStore guardedBy(Runnable guard) { return this; }
+            @Override public Optional<SrsChainState> checkpointWithIndex(String id, long expected,
+                    List<SrsCaptureCheckpoint> batches, WorkloadClaimFence fence) {
+                if (failIndex) throw new IllegalStateException("index unavailable");
+                var result = checkpoint(id, expected, batches.getLast(), fence);
+                if (result.isPresent()) indexed.addAll(batches);
+                return result;
+            }
             @Override public Optional<SrsChainState> checkpoint(String id, long expected, SrsCaptureCheckpoint value, WorkloadClaimFence fence) {
                 assertThat(id).isEqualTo(chain); assertThat(fence).isEqualTo(FENCE); assertThat(expected).isEqualTo(opened.checkpointRevision() + saved.size());
                 if (conflict) return Optional.empty(); saved.add(value); return Optional.of(state(expected + 1, value));

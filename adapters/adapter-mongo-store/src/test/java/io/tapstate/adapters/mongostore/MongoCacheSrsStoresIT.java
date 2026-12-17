@@ -1100,6 +1100,56 @@ class MongoCacheSrsStoresIT {
         });
     }
 
+    @Test void checkpointAndEveryCoveredVectorCommitTogetherOrRollBackTogether() {
+        withFixture(f -> {
+            f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            var chains = stores.chains();
+            var tables = Set.of("orders");
+            chains.requestTables(CHAIN, tables, f.capture);
+            assertThat(chains.openEpoch(CHAIN, 0, f.capture)).hasValue(1);
+            var model = f.model();
+            stores.models().publish(model, f.capture);
+            assertThat(chains.publishServingTables(CHAIN, 1, tables, f.capture)).isTrue();
+            var seam = new SrsCaptureCheckpoint(new ChainPosition(SourceOrder.snapshotRow(1), "start"),
+                    Map.of("orders", new SrsTableCheckpoint(model.key(), -1)));
+            var original = chains.checkpoint(CHAIN, 0, seam, f.capture).orElseThrow();
+            stores.log().storeAll(RING, 0, List.of(
+                    new SrsLogRecord("one", Op.INSERT, 1, null, Map.of("id", 1), 0, f.capture, 1),
+                    new SrsLogRecord("two", Op.INSERT, 2, null, Map.of("id", 2), 0, f.capture, 1)));
+            var first = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 1), "one"),
+                    Map.of("orders", new SrsTableCheckpoint(model.key(), 0)));
+            var second = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 2), "two"),
+                    Map.of("orders", new SrsTableCheckpoint(model.key(), 1)));
+            var group = List.of(first, second);
+            var rows = SystemCollections.SRS_BATCH_CHECKPOINTS.on(f.database);
+            var conflict = new Document("chain", CHAIN).append("epoch", 1L).append("batch", 2L);
+            rows.insertOne(new Document("_id", conflict).append("token", "conflict"));
+            assertThatThrownBy(() -> chains.checkpointWithIndex(CHAIN, 1, group, f.capture))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(chains.load(CHAIN)).contains(original);
+            assertThat(rows.countDocuments()).isOne();
+            assertThat(stores.batchCheckpoints().exact(CHAIN, "capture", "one", tables)).isEmpty();
+            assertThat(rows.deleteOne(new Document("_id", conflict)).getDeletedCount()).isOne();
+            assertThatThrownBy(() -> chains.checkpointWithIndex(CHAIN, 1, List.of(second), f.capture))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(chains.load(CHAIN)).contains(original);
+            var saved = chains.checkpointWithIndex(CHAIN, 1, group, f.capture).orElseThrow();
+            var reopened = f.domain.runtimeSrs(f.scope, ACTIVE);
+            assertThat(reopened.chains().checkpointWithIndex(CHAIN, 1, group, f.capture)).contains(saved);
+            assertThat(reopened.chains().load(CHAIN).orElseThrow().checkpoint()).isEqualTo(second);
+            assertThat(reopened.batchCheckpoints().exact(CHAIN, "capture", "one", tables)).contains(Map.of("orders", 0L));
+            assertThat(reopened.batchCheckpoints().exact(CHAIN, "capture", "two", tables)).contains(Map.of("orders", 1L));
+            assertThat(rows.countDocuments()).isEqualTo(2);
+            assertThat(rows.find().into(new ArrayList<>())).allSatisfy(row ->
+                    assertThat(row.getDate("committedAt").toInstant()).isEqualTo(saved.checkpointAt()));
+            rows.deleteOne(new Document("_id", conflict));
+            assertThatThrownBy(() -> chains.checkpointWithIndex(CHAIN, 1, group, f.capture))
+                    .isInstanceOf(TapstateException.class);
+            assertThat(rows.countDocuments()).isOne();
+        });
+    }
+
     @Test void logManagementUsesCommittedBatchesAndPrunesAnExpiredPrefixBeforeAnUnexpiredEvent() {
         withFixture(f -> {
             f.domain.prepareSrsLogManagement(f.scope, ACTIVE);

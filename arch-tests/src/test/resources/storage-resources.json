@@ -95,8 +95,8 @@
       ]
     },
     "srs-batch-checkpoints": {
-      "goal": "Provide only provable common checkpoint evidence while normal capture and same-mode recovery remain independent.",
-      "entry": "Resume asynchronous indexing from committed capture progress and later valid batches. An existing verified durable boundary can seed evidence on upgrade. Lookup uses capture binding and the full SHA-256 digest and rechecks the token and coverage.",
+      "goal": "Commit each indexed source checkpoint with the exact evidence for every batch it covers. Same-mode recovery reads the durable checkpoint even when earlier evidence is unavailable.",
+      "entry": "Resume at the last confirmed checkpoint. Failure to write evidence rolls back the new checkpoint. Do not infer missing historical evidence. An existing verified durable boundary can seed evidence on upgrade. Lookup uses capture binding and the full SHA-256 digest and rechecks the token and coverage.",
       "prerequisites": [
         "The source checkpoint covers the indexed batch and every indexed table sequence is durable.",
         "The index is in the log CACHE database. An absent, ambiguous or unavailable index cannot authorize a switch.",
@@ -1620,7 +1620,7 @@
     },
     "srs-chain-retention": {
       "atomicDomain": "CACHE",
-      "fencing": "Existing ordinary NODE/PIPELINE/CAPTURE and pending-full root/model/pin/checkpoint transactions remain. The separate shared replacement proves the exact original preparation, complete control view, current NODE and ended original tenures in one actual CACHE client/session transaction; it advances the known canonical CAPTURE annex/counters, expires exact old Pipeline tenures without discarding their private state, detaches the old shared relations, records a RETIRED control receipt and creates the entirely empty replacement physical root atomically. Cancellation competes on that same root, proves the unchanged old effective annex and absence of every replacement namespace fact, and persists CANCELLED before CONFIG can replan the same operation. Opaque handles and exact operation/plan/control digests prohibit old attempts after cancellation. Ordinary old-domain operations refuse both quarantine variants before reading payload. CONFIG checks stay outside the CACHE retry callback. CACHE stages the candidate against captured scope, claims, membership and ACK revisions. Releasing old membership is fenced to the original consumer and runs after durable CONFIG publication. CONFIG is a separate transaction domain. Publish a policy for the canonical capture binding and current physical chain through the existing CACHE root and CAPTURE fencing transaction. The policy stores the current version, effective retention days by table and capture or trim-only mode. A maintenance transaction must prove the expected policy version and current authority at commit before deleting. After the last enabled Source stops, CAPTURE authority permits trim only. Re-enable atomically ends trim-only authority when granting capture on the original chain. Neither policy publication nor handoff advances the source checkpoint or consumer ACK."
+      "fencing": "Existing ordinary NODE/PIPELINE/CAPTURE and pending-full root/model/pin/checkpoint transactions remain. The separate shared replacement proves the exact original preparation, complete control view, current NODE and ended original tenures in one actual CACHE client/session transaction; it advances the known canonical CAPTURE annex/counters, expires exact old Pipeline tenures without discarding their private state, detaches the old shared relations, records a RETIRED control receipt and creates the entirely empty replacement physical root atomically. Cancellation competes on that same root, proves the unchanged old effective annex and absence of every replacement namespace fact, and persists CANCELLED before CONFIG can replan the same operation. Opaque handles and exact operation/plan/control digests prohibit old attempts after cancellation. Ordinary old-domain operations refuse both quarantine variants before reading payload. CONFIG checks stay outside the CACHE retry callback. CACHE stages the candidate against captured scope, claims, membership and ACK revisions. Releasing old membership is fenced to the original consumer and runs after durable CONFIG publication. CONFIG is a separate transaction domain. Publish a policy for the canonical capture binding and current physical chain through the existing CACHE root and CAPTURE fencing transaction. The policy stores the current version, effective retention days by table and capture or trim-only mode. A maintenance transaction must prove the expected policy version and current authority at commit before deleting. After the last enabled Source stops, CAPTURE authority permits trim only. Re-enable atomically ends trim-only authority when granting capture on the original chain. Neither policy publication nor handoff advances the source checkpoint or consumer ACK. An indexed capture advances the checkpoint and writes the covered batch vectors in the same fenced CACHE transaction."
     },
     "srs-replica-settings": {
       "atomicDomain": "CONFIG",
@@ -1636,7 +1636,7 @@
     },
     "srs-batch-checkpoints": {
       "atomicDomain": "CACHE",
-      "fencing": "Publish asynchronously only after durable log and source checkpoint commits. Retry by capture binding, execution generation and batch sequence without replacing committed evidence. Prune under the current shared retention policy and prevent delayed writes from republishing expired evidence."
+      "fencing": "After the log is durable, write the covered batch evidence and its covering source checkpoint in the same CACHE session and transaction under the original capture fence. Retry by capture binding, execution generation and batch sequence without replacing committed evidence. Prune under the current shared retention policy and prevent delayed writes from republishing expired evidence."
     },
     "srs-log-daily": {
       "atomicDomain": "CACHE",
@@ -2063,7 +2063,7 @@
     {
       "id": "mongo.cache.srs_batch_checkpoints",
       "resourceVersion": 1,
-      "proposalVersion": 1,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -2079,8 +2079,9 @@
       ],
       "recovery": "srs-batch-checkpoints",
       "consistency": "srs-batch-checkpoints",
-      "growth": "One record per retained batch, with the original token, 32-byte digest, table sequence vector and original commit time. The four-table sample is about 385 bytes before indexes. Bound the pending queue. Age is based on original commit time and the longest effective policy of covered tables.",
+      "growth": "One record per retained batch, with the original token, 32-byte digest, table sequence vector and original commit time. The four-table sample is about 385 bytes before indexes. Flush at most 128 positions per transaction and limit the estimated batch evidence to 4 MiB. Age is based on original commit time and the longest effective policy of covered tables.",
       "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsChainStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java"
       ]
@@ -3964,7 +3965,7 @@
     {
       "id": "mongo.cache.srs_chains",
       "resourceVersion": 4,
-      "proposalVersion": 7,
+      "proposalVersion": 8,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -3984,6 +3985,7 @@
       "consistency": "srs-chain-retention",
       "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. One normal chain root and model/log retention set per retained physical chain. A retry of the same handoff reuses the reserved physical identity. One policy version and authority mode per current physical chain, and one current effective day count per relevant table under that chain. No policy history or per-run rows.",
       "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsChainStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
         "e2e/src/test/java/io/tapstate/e2e/IndependentCdcRecoveryIT.java",

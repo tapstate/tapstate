@@ -84,6 +84,12 @@ public interface SrsChainStore {
         throw new UnsupportedOperationException("Capture serving-state receipt is not supported");
     }
 
+    /** Atomically advance to the last covered position and publish the complete ordered batch evidence. */
+    default Optional<SrsChainState> checkpointWithIndex(String chain, long expectedRevision,
+            java.util.List<SrsCaptureCheckpoint> batches, WorkloadClaimFence originalCaptureFence) {
+        throw new UnsupportedOperationException("atomic checkpoint indexing is not supported");
+    }
+
     /** Original expected revision is fixed across retries; conflict never adopts a newer checkpoint. */
     Optional<SrsChainState> checkpoint(String miningChainId, long expectedRevision,
                                       SrsCaptureCheckpoint checkpoint, WorkloadClaimFence originalCaptureFence);
