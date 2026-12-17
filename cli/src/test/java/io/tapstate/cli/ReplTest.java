@@ -7488,13 +7488,45 @@ class ReplTest {
         var gateway = onlineSession(Path.of("tap-work"), client).repl().workbenchActionGateway();
         var request = new WorkbenchActionGateway.PipelineStatusRequest("pl1");
         client.statusOutcome = new StatusOutcome.NoObservation(
-                new StatusOutcome.StopDetails("CLEARING", null, null, Map.of()));
+                new StatusOutcome.StopDetails("CLEARING", "STOPPING", null, null, Map.of()));
 
         assertThat(gateway.readPipelineStatus(request)).isEqualTo(new WorkbenchActionGateway.PipelineStatusResult.Available(
                 "pl1", "STOPPING", Optional.empty(), Optional.empty()));
 
         client.statusOutcome = new StatusOutcome.NoObservation();
         assertThat(gateway.readPipelineStatus(request)).isEqualTo(new WorkbenchActionGateway.PipelineStatusResult.Unavailable());
+    }
+
+    @Test
+    void workbenchShowsUnprovenClearAsFailedWithOrWithoutAnObservation() {
+        var client = new FakeControlPlane(URI.create("http://node1:7900"));
+        var gateway = onlineSession(Path.of("tap-work"), client).repl().workbenchActionGateway();
+        var request = new WorkbenchActionGateway.PipelineStatusRequest("pl1");
+        String code = "io.clear-result-test";
+        String message = "Check the original scope";
+        var failed = new WorkbenchActionGateway.PipelineStatusResult.Available(
+                "pl1", "FAILED", Optional.of(code), Optional.of(message));
+
+        client.statusOutcome = new StatusOutcome.NoObservation(
+                new StatusOutcome.StopDetails("CLEARING", "FAILED", code, message, Map.of()));
+        var withoutObservation = gateway.readPipelineStatus(request);
+        client.statusOutcome = new StatusOutcome.Found(
+                "pl1", "STOPPED", code, message, null, Map.of(), Map.of(), "CLEARING", "FAILED");
+        var withObservation = gateway.readPipelineStatus(request);
+
+        assertThat(List.of(withoutObservation, withObservation)).containsExactly(failed, failed);
+    }
+
+    @Test
+    void workbenchUsesClearingDisplayStateWhileTheEngineStillReportsRunning() {
+        var client = new FakeControlPlane(URI.create("http://node1:7900"));
+        var gateway = onlineSession(Path.of("tap-work"), client).repl().workbenchActionGateway();
+        var request = new WorkbenchActionGateway.PipelineStatusRequest("pl1");
+        client.statusOutcome = new StatusOutcome.Found(
+                "pl1", "RUNNING", null, null, null, Map.of(), Map.of(), "CLEARING", "STOPPING");
+
+        assertThat(gateway.readPipelineStatus(request)).isEqualTo(new WorkbenchActionGateway.PipelineStatusResult.Available(
+                "pl1", "STOPPING", Optional.empty(), Optional.empty()));
     }
 
     @Test

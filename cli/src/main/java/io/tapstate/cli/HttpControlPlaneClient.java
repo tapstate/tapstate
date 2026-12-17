@@ -1961,6 +1961,7 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
             return null;
         }
         String stopState = stringOrNull(m.get("stopState"));
+        String clearingDisplayState = "CLEARING".equals(stopState) ? stringOrNull(m.get("displayState")) : null;
         String failureCode = null;
         String failureMessage = null;
         var params = new LinkedHashMap<String, Object>();
@@ -1982,13 +1983,15 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
         if (aggregate && (state instanceof String || state == null && (m.containsKey("displayState") || m.containsKey("desiredState")))) {
             Object observed = m.get("observedState");
             if (observed == null) {
-                return new StatusOutcome.NoObservation(new StatusOutcome.StopDetails(stopState, failureCode, failureMessage, params));
+                return new StatusOutcome.NoObservation(new StatusOutcome.StopDetails(
+                        stopState, clearingDisplayState, failureCode, failureMessage, params));
             }
             if (state instanceof String) state = observed;
         }
         if (!(state instanceof String observedState)) return null;
         Long ageMillis = m.get("observedAgeMillis") instanceof Number age ? age.longValue() : null;
-        return new StatusOutcome.Found(id, observedState, failureCode, failureMessage, ageMillis, params, diagnostic, stopState);
+        return new StatusOutcome.Found(id, observedState, failureCode, failureMessage, ageMillis, params, diagnostic,
+                stopState, clearingDisplayState);
     }
 
     /**
