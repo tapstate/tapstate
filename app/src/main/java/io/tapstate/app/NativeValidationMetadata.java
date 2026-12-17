@@ -129,8 +129,7 @@ final class NativeValidationMetadata {
                 comparison.dependencyHashes(),saved.original().canonicalResources(),task.task().generation(),saved.artifacts().managedDefaultSourceId().orElse(null));
         var borrowed = borrowStartupMetadata(retained);
         if (borrowed==null) throw invalid("startupMetadata");
-        try (var scope=new Scope(borrowed,clock.instant().plusSeconds(4),method,
-                method == ValidationMethod.COUNT ? null : original)) {
+        try (var scope=new Scope(borrowed,clock.instant().plusSeconds(4),method,original)) {
             scope.selected=ValidationSelectedDeclarations.preflight(inputs,selections);
             scope.artifactStore=scope.selected.artifacts();
             if(method==ValidationMethod.COUNT)scope.inspectDirectCounts(scope.selected.mappings());
@@ -162,7 +161,7 @@ final class NativeValidationMetadata {
         // An independent outer frame here would compete with the entry's progress response.
         var borrowed = borrowStartupMetadata(retained);
         if(borrowed==null)throw new IllegalStateException("startup metadata retired");
-        try(var scope=new Scope(borrowed,clock.instant().plusSeconds(4),method)){
+        try(var scope=new Scope(borrowed,clock.instant().plusSeconds(4),method,original)){
             scope.artifactStore=saved.artifacts();
             scope.inspectDirectCounts(declarations);
             for (int i = 0; i < declarations.size(); i++) {
@@ -213,7 +212,9 @@ final class NativeValidationMetadata {
         }
         void require(){
             frame.requireRetained(member);synchronized(this){if(closed)throw invalid("scopeClosed");}
-            throwFailure();if(!clock.instant().isBefore(deadline))throw new TapstateException(ValidationError.READ_CANCELLED,Map.of("table","metadata"),null);
+            throwFailure();
+            if (startup != null) startup.active().run();
+            if(!clock.instant().isBefore(deadline))throw new TapstateException(ValidationError.READ_CANCELLED,Map.of("table","metadata"),null);
         }
         ValidationSelectedDeclarations declarations(){require();return selected;}
         ValidationMethod method(){require();return method;}
@@ -366,10 +367,9 @@ final class NativeValidationMetadata {
                                                       List<ValidationDirectMappings.Declared> directSources) {
             var ref = artifact(resource);
             var connection = new ConnectionConfig(resource.id(), resource.connector(), resource.config());
-            var probe = startup == null ? member.admitProbe() : member.admitStartupProbe(clock, deadline, startup.original(), () -> {
-                startup.active().run();
-                require();
-            });
+            // COUNT observes its original cancellation but retains ordinary probe admission.
+            var probe = startup == null || method == ValidationMethod.COUNT ? member.admitProbe()
+                    : member.admitStartupProbe(clock, deadline, startup.original(), this::require);
             synchronized(this){if(closed){probe.close();throw invalid("scopeClosed");}active.add(probe);}
             observeRelease(probe);
             try {
