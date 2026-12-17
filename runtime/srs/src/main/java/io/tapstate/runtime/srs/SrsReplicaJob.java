@@ -51,15 +51,22 @@ public final class SrsReplicaJob {
                     new LocalSupplier(registration, table), address)).localParallelism(1);
         });
         var original = new Registry(Map.copyOf(slots));
-        member.getUserContext().put(registration, original);
-        Job submitted = member.getJet().newJob(dag, new JobConfig().setName(registration)
-                .setProcessingGuarantee(ProcessingGuarantee.NONE).setAutoScaling(false)
-                .setSuspendOnFailure(false));
-        submitted.getFuture().whenComplete((ignored, failure) -> {
-            member.getUserContext().remove(registration, original);
+        var context = member.getUserContext();
+        context.put(registration, original);
+        Runnable cleanup = () -> {
+            context.remove(registration, original);
             original.slots().values().forEach(Slot::end);
-        });
-        return new SrsReplicaJob(submitted, original.slots());
+        };
+        try {
+            Job submitted = member.getJet().newJob(dag, new JobConfig().setName(registration)
+                    .setProcessingGuarantee(ProcessingGuarantee.NONE).setAutoScaling(false)
+                    .setSuspendOnFailure(false));
+            submitted.getFuture().whenComplete((ignored, failure) -> cleanup.run());
+            return new SrsReplicaJob(submitted, original.slots());
+        } catch (RuntimeException | Error failure) {
+            cleanup.run();
+            throw failure;
+        }
     }
 
     public Job job() { return job; }

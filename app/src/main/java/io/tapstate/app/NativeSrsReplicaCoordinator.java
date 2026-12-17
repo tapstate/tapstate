@@ -171,7 +171,9 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                 boolean replace = record.keyVersion() != setting.keyVersion() || expired;
                 boolean canFencePrevious = !live && record.writer() != null && record.pendingWrite() == null
                         && !record.handoffPending();
-                if (canFencePrevious && (record.phase() == SrsReplicaControl.Phase.BUILDING || replace && replayPhase)) {
+                boolean interruptedBuild = record.phase() == SrsReplicaControl.Phase.CLEARING
+                        || record.phase() == SrsReplicaControl.Phase.BUILDING;
+                if (canFencePrevious && (interruptedBuild || replace && replayPhase)) {
                     // A competing write intent and the revocation both use the same control CAS.
                     requireSource.run();
                     var drained = record.release(record.writer());

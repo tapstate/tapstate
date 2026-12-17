@@ -323,6 +323,27 @@ class SrsCaptureWriterTest {
         }
     }
 
+    @Test void rejectedReplicaSubmissionRemovesOnlyItsOwnRegistration() {
+        var rejected = new IllegalStateException("submission rejected");
+        var jet = java.lang.reflect.Proxy.newProxyInstance(member.getClass().getClassLoader(),
+                new Class<?>[]{com.hazelcast.jet.JetService.class}, (proxy, method, args) -> {
+                    if ("newJob".equals(method.getName())) throw rejected;
+                    return invoke(member.getJet(), method, args);
+                });
+        var rejecting = (HazelcastInstance) java.lang.reflect.Proxy.newProxyInstance(member.getClass().getClassLoader(),
+                new Class<?>[]{HazelcastInstance.class}, (proxy, method, args) ->
+                        "getJet".equals(method.getName()) ? jet : invoke(member, method, args));
+        var before = replicaRegistrations();
+        assertThatThrownBy(() -> SrsReplicaJob.submit(rejecting, Map.of("orders", () -> {
+            throw new AssertionError("rejected factory ran");
+        }))).isSameAs(rejected);
+        assertThat(replicaRegistrations()).containsExactlyInAnyOrderElementsOf(before);
+    }
+
+    private static List<String> replicaRegistrations() {
+        return member.getUserContext().keySet().stream().filter(key -> key.startsWith("tapstate.srs.replica.")).toList();
+    }
+
     @Test void aPhysicalLogReadBackAfterLostSubmissionHasOneNamedJobAndItsOriginalWriter() {
         var f = new Fixture();
         f.actual.keySet().forEach(name -> SHARED_LOG.stores.put(f.ring(name), f.log));

@@ -130,6 +130,27 @@ class SrsReplicaTableRunTest {
     }
 
     @Test
+    void aNewGenerationAfterAnInterruptedClearRebuildsInPlaceAndFencesTheOldWriter() {
+        var anchor = new SrsTableCheckpoint(MODEL, -1);
+        var interrupted = initial().release(OWNER).startBuild("old", 1, anchor);
+        var next = interrupted.release("old").startBuild(OWNER, 1, anchor);
+        var fixture = new Fixture(next);
+        assertThat(next.collection()).isEqualTo(interrupted.collection());
+        assertThat(next.generation()).isEqualTo(interrupted.generation() + 1);
+        assertThat(fixture.store.replace(interrupted, interrupted.beginWrite("old",
+                new SrsReplicaControl.Write("late-clear", -1)))).isFalse();
+        fixture.target.rows.put(9, Map.of("id", 9));
+        fixture.snapshot.add(row(2));
+        try (var run = fixture.run(-1)) {
+            for (int i = 0; i < 4 && run.control().phase() != SrsReplicaControl.Phase.READY; i++)
+                run.pump().toCompletableFuture().join();
+            assertThat(run.control().phase()).isEqualTo(SrsReplicaControl.Phase.READY);
+            assertThat(fixture.clearCalled).isTrue();
+            assertThat(fixture.target.rows).containsOnlyKeys(2);
+        }
+    }
+
+    @Test
     void resumedCatchUpNeverOpensTheSnapshotAndAnUnknownWriteNeverClears() {
         var catchingUp = initial().finishScan(OWNER, new SrsTableCheckpoint(MODEL, -1));
         var fixture = new Fixture(catchingUp);

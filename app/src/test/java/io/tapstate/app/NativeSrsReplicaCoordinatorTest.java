@@ -124,6 +124,26 @@ class NativeSrsReplicaCoordinatorTest {
     }
 
     @Test
+    void aDepartedClearingWriterCanBeFencedOnlyBeforeItsClearIntent() {
+        var original = new SrsReplicaControl(ID, ID.shortName(0), 2, 2, 1, SrsReplicaControl.Phase.CLEARING,
+                "writer", null, ANCHOR, null, -1, HOME);
+        var departed = new Fixture();
+        departed.held(original);
+        when(departed.controls.replace(original, original.release("writer"))).thenReturn(true);
+        departed.reconcile();
+        var recovery = inOrder(departed.controls, departed.chains);
+        recovery.verify(departed.controls).replace(original, original.release("writer"));
+        recovery.verify(departed.chains).load(CHAIN);
+        verify(departed.controls, never()).beginBuild(any(), any());
+
+        var clearing = new Fixture();
+        clearing.held(original.beginWrite("writer", new SrsReplicaControl.Write("clear", -1)));
+        clearing.reconcile();
+        verify(clearing.controls, never()).replace(any(), any());
+        verifyNoInteractions(clearing.member);
+    }
+
+    @Test
     void anUnresolvedWriteHoldsItsOriginalAuthorityAfterLogExpiry() {
         var fixture = new Fixture();
         var pending = new SrsReplicaControl.Write("unresolved", 3);
@@ -222,6 +242,7 @@ class NativeSrsReplicaCoordinatorTest {
 
     private static final class Fixture {
         final SrsReplicaControlStore controls = mock(SrsReplicaControlStore.class);
+        final SrsChainStore chains = mock(SrsChainStore.class);
         final SrsLogStore log = mock(SrsLogStore.class);
         final HazelcastInstance member = mock(HazelcastInstance.class);
         final PdkCapturePort sourcePort = mock(PdkCapturePort.class);
@@ -246,7 +267,7 @@ class NativeSrsReplicaCoordinatorTest {
             when(bound.preparation()).thenReturn(CACHE);
             when(cache.srsReplicaControls(eq(CACHE.businessScope()), any(Runnable.class))).thenReturn(controls);
             when(controls.placeDrained(anyMap())).thenReturn(true);
-            var stores = new SrsStores(mock(SrsChainStore.class), mock(SrsModelStore.class), log, mock(SrsConsumerStore.class));
+            var stores = new SrsStores(chains, mock(SrsModelStore.class), log, mock(SrsConsumerStore.class));
             when(cache.runtimeSrs(CACHE.businessScope(), ACTIVE)).thenReturn(stores);
             var port = mock(ThreeLayerStorePort.class);
             var management = mock(NativeSrsManagement.class);

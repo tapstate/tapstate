@@ -180,6 +180,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             if (store.pending().filter(expected -> effect.operation().equals(expected.operation())).isEmpty())
                 throw refused();
         });
+        // Append targets record events at least once. A replay can repeat them until every target acknowledges.
         if (!histories.isEmpty()) {
             var change = store.history(effect.operation(), factStream);
             var projection = PdkJoinWriter.withBinaryCarriers(JoinStateEncoding.decodeRow(change.row()));

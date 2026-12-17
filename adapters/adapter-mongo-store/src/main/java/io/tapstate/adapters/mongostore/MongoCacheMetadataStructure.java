@@ -88,7 +88,9 @@ final class MongoCacheMetadataStructure {
     }
 
     boolean hasJoinResults() {
-        return !collections(names(JOIN_RESULTS)).isEmpty();
+        var found = collections(names(JOIN_RESULTS));
+        if (!found.isEmpty() && found.size() != JOIN_RESULTS.size()) throw unreadable("join-results");
+        return !found.isEmpty();
     }
 
     boolean hasNestLoadTables() {

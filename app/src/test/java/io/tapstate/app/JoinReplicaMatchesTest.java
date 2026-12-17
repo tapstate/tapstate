@@ -110,6 +110,31 @@ class JoinReplicaMatchesTest {
         }
     }
 
+    @Test void interruptedAppendHistoryReplaysBeforeTheCurrentResultCanSettle() {
+        var store = mock(MongoJoinResultStore.class);
+        var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
+        var history = mock(io.tapstate.spi.sink.SinkWriter.class);
+        var row = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41));
+        var pending = new MongoJoinResultStore.Effect("op", "41", "key", row, 1, true);
+        when(store.pending()).thenReturn(Optional.of(pending));
+        when(store.history("op", "orders")).thenReturn(new MongoJoinResultStore.History(row, 1));
+        when(history.write(anyList())).thenReturn(java.util.concurrent.CompletableFuture.completedFuture(
+                new io.tapstate.spi.sink.WriteResult(1)));
+        var interrupted = new IllegalStateException("lost commit");
+        doThrow(interrupted).doNothing().when(store).committed("op");
+        var load = new JoinReplicaFullLoad("pipeline", mock(JoinReplicaMatches.class), store,
+                List.of("id"), writer, Runnable::run, null);
+        load.coordinate("output", "orders", List.of());
+        load.append(history);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> load.resume("41", null)).isSameAs(interrupted);
+        verify(store, never()).settle(any());
+        verify(store, never()).confirmPrivate(any(), anyBoolean());
+        assertThat(load.resume("41", null)).isTrue();
+        verify(history, times(2)).write(anyList());
+        verify(store).settle("op");
+        verify(store).confirmPrivate("41", false);
+    }
+
     @Test void equalResultsAcrossPagesUseOneCountButStillCheckEveryConfiguredKey() {
         var plan = SqlFrontEnd.derive("SELECT o.id FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
