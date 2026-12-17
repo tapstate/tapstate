@@ -80,8 +80,7 @@ final class ValidationMemberResources implements AutoCloseable {
                         return admitMetadata();
                     } catch (TapstateException refused) {
                         // A sequential probe for the same command can win the frame before this reader wakes.
-                        if (refused.code() != ValidationError.VALUE_LIMIT_EXCEEDED
-                                || !"validation.metadataFrames".equals(refused.args().get("limit"))) throw refused;
+                        if (!metadataFramesExhausted(refused)) throw refused;
                         probe = startupProbe(original);
                         if (probe == null) return retryProgressAdmission(deadline, refused);
                     }
@@ -104,10 +103,13 @@ final class ValidationMemberResources implements AutoCloseable {
             try {
                 return admitMetadata();
             } catch (TapstateException refused) {
-                if (refused.code() == ValidationError.VALUE_LIMIT_EXCEEDED
-                        && "validation.metadataFrames".equals(refused.args().get("limit"))) throw busy;
+                if (metadataFramesExhausted(refused)) throw busy;
                 throw refused;
             }
+        }
+        private static boolean metadataFramesExhausted(TapstateException refusal) {
+            return refusal.code() == ValidationError.VALUE_LIMIT_EXCEEDED
+                    && "validation.metadataFrames".equals(refusal.args().get("limit"));
         }
         private Probe startupProbe(ValidationOwnerRouter.Request original) {
             synchronized (ValidationMemberResources.this) {
