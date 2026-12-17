@@ -35,6 +35,11 @@ public interface PipelineDraftStore {
         throw new UnsupportedOperationException("source definition notifications unavailable");
     }
 
+    /** Pipeline artifact edits can drift or restore a draft's published base artifact. */
+    default SchemaStore.PublicationFeed watchPipelineDefinitions() {
+        throw new UnsupportedOperationException("pipeline definition notifications unavailable");
+    }
+
     interface RevisionFeed extends AutoCloseable {
         /** Revision can be absent for a change that requires rereading the current draft. */
         record Notice(String pipelineId, Long revision, boolean deleted) {}
