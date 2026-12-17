@@ -582,21 +582,41 @@ await_entry() {
     die "the installation did not reach $* (last state: ${entry:-unavailable}). $recovery"
 }
 
+server_uses_gateway_network() {
+    _compose_file="${local_op_base:-./docker-compose.yml}"
+    [ -f "$_compose_file" ] || return 1
+    awk '
+        /^  server:[ \t]*$/ { in_server = 1; next }
+        /^[^ \t#]/ || /^  [^ \t#]/ { in_server = 0 }
+        in_server && /^[ \t]*network_mode:[ \t]*["'\'']?service:browser-gateway["'\'']?([ \t]*(#.*)?)?$/ { found = 1 }
+        END { exit(found ? 0 : 1) }
+    ' "$_compose_file"
+}
+
 recover_browser_gateway() {
     gateway_id="$(quickstart_compose ps -q browser-gateway 2>/dev/null)" || return 0
     [ -n "$gateway_id" ] || return 0
     server_id="$(quickstart_compose ps -q server 2>/dev/null)" || return 0
     [ -n "$server_id" ] || return 0
-    gateway_mode="$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$gateway_id" 2>/dev/null)" || return 0
-    [ "$gateway_mode" = "container:$server_id" ] || return 0
+    server_mode="$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$server_id" 2>/dev/null)" || return 0
+    if [ "$server_mode" = "container:$gateway_id" ]; then
+        recovery_service=server
+    else
+        gateway_mode="$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$gateway_id" 2>/dev/null)" || return 0
+        [ "$gateway_mode" = "container:$server_id" ] || return 0
+        recovery_service=browser-gateway
+    fi
 
-    # Starting a killed server can leave its running gateway in the old network namespace.
+    # Restarting whichever container owns the shared network namespace leaves its peer in the old one.
     server_net="$(quickstart_docker exec "$server_id" readlink /proc/1/ns/net 2>/dev/null)" || return 0
     gateway_net="$(quickstart_docker exec "$gateway_id" readlink /proc/1/ns/net 2>/dev/null)" || return 0
     [ "$server_net" != "$gateway_net" ] || return 0
-    quickstart_compose restart --no-deps browser-gateway || return 0
+    quickstart_compose restart --no-deps "$recovery_service" || return 0
+    if [ "$recovery_service" = server ]; then
+        await_entry LOGIN
+    fi
 
-    # Wait for nginx to proxy requests in the new namespace. The CLI still checks the host endpoint.
+    # Wait for nginx to proxy requests in the shared namespace. The CLI still checks the host endpoint.
     gateway_attempt=1
     until quickstart_docker exec "$server_id" curl --noproxy 127.0.0.1 -fsS --max-time 2 \
         http://127.0.0.1:18080/healthz >/dev/null 2>&1; do
@@ -688,6 +708,17 @@ configure_storage() {
 }
 
 initialize_installation() {
+    if server_uses_gateway_network; then
+        # Server joins browser-gateway's network namespace, so the gateway container must exist
+        # before a one-off `compose run --no-deps server` starts.
+        if [ -n "$local_op_context" ]; then
+            quickstart_compose up -d --wait --no-deps --no-build --pull never browser-gateway \
+                || die "could not start the browser gateway before initialization"
+        else
+            quickstart_compose up -d --no-deps browser-gateway \
+                || die "could not start the browser gateway before initialization"
+        fi
+    fi
     # The volume path is read from the container environment.
     # shellcheck disable=SC2016
     quickstart_compose run --rm --no-deps -T --entrypoint sh server -ec '
@@ -844,12 +875,24 @@ local_op_storage_status() {
 
 local_op_gateway_ready() {
     local_op_gateway_id=$(quickstart_compose ps -q browser-gateway)
-    local_op_binding=$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$local_op_gateway_id")
-    if [ "$local_op_binding" != "container:$local_op_server_id" ]; then
-        quickstart_compose up -d --wait --no-deps --no-build --pull never --force-recreate browser-gateway
-        local_op_gateway_id=$(quickstart_compose ps -q browser-gateway)
-        [ "$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$local_op_gateway_id")" = "container:$local_op_server_id" ] ||
-            die "Browser gateway is attached to a different server."
+    [ -n "$local_op_gateway_id" ] || die "Browser gateway is not running."
+    if server_uses_gateway_network; then
+        local_op_binding=$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$local_op_server_id")
+        if [ "$local_op_binding" != "container:$local_op_gateway_id" ]; then
+            quickstart_compose up -d --wait --no-deps --no-build --pull never --force-recreate server
+            local_op_server_id=$(quickstart_compose ps -q server)
+            [ "$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$local_op_server_id")" = "container:$local_op_gateway_id" ] ||
+                die "Server is attached to a different browser gateway."
+            await_entry LOGIN
+        fi
+    else
+        local_op_binding=$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$local_op_gateway_id")
+        if [ "$local_op_binding" != "container:$local_op_server_id" ]; then
+            quickstart_compose up -d --wait --no-deps --no-build --pull never --force-recreate browser-gateway
+            local_op_gateway_id=$(quickstart_compose ps -q browser-gateway)
+            [ "$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$local_op_gateway_id")" = "container:$local_op_server_id" ] ||
+                die "Browser gateway is attached to a different server."
+        fi
     fi
     recover_browser_gateway
     local_op_server_net=$(quickstart_docker exec "$local_op_server_id" readlink /proc/1/ns/net)
@@ -933,7 +976,7 @@ local_op_main() {
             if [ "$local_op_verb" = stop ]; then
                 local_op_deadline=$(( $(date +%s) + 60 ))
             fi
-            quickstart_compose "$local_op_verb" browser-gateway server mongo
+            quickstart_compose "$local_op_verb" server browser-gateway mongo
             return ;;
     esac
 
@@ -943,8 +986,12 @@ local_op_main() {
             die "Select the existing source image explicitly or use start --published."
     fi
     command -v nc >/dev/null || die "nc is required to check the loopback port."
-    if ! printf '%s' "$local_op_server" | jq -e '.State.Running and
-        any(.NetworkSettings.Ports["18080/tcp"][]?; .HostIp == "127.0.0.1" and .HostPort == "8080")' >/dev/null &&
+    if ! printf '%s' "$local_op_containers" | jq -e 'any(.[];
+        .State.Running
+        and .Config.Labels["com.docker.compose.oneoff"] == "False"
+        and (.Config.Labels["com.docker.compose.service"] == "server"
+             or .Config.Labels["com.docker.compose.service"] == "browser-gateway")
+        and any(.NetworkSettings.Ports["18080/tcp"][]?; .HostIp == "127.0.0.1" and .HostPort == "8080"))' >/dev/null &&
         local_op_run nc -z -w 1 127.0.0.1 8080 >/dev/null 2>&1; then
         die "127.0.0.1:8080 is occupied by another listener."
     fi
@@ -990,21 +1037,21 @@ local_op_main() {
             die "The original installation stage is unavailable. Preserve its volume."
         if [ "$local_op_previous_id" != "$local_op_selected_id" ]; then
             switching=yes
-            local_op_stage='stopping the gateway for server image replacement'
-            quickstart_compose stop browser-gateway
+        fi
+        if server_uses_gateway_network && printf '%s' "$local_op_server" | jq -e '
+            .State.Running and (
+                any(.NetworkSettings.Ports["18080/tcp"][]?; .HostPort != null)
+                or any(.HostConfig.PortBindings["18080/tcp"][]?; .HostPort != null)
+            )' >/dev/null; then
+            local_op_stage='stopping legacy containers before gateway migration'
+            quickstart_compose stop browser-gateway server
         fi
     fi
     local_op_stage='starting MongoDB and server'
-    quickstart_compose up -d --wait --no-build --pull never mongo server
+    quickstart_compose up -d --wait --no-build --pull never mongo browser-gateway server
     local_op_server_id=$(quickstart_compose ps -q server)
     [ -n "$local_op_server_id" ] && [ "$(quickstart_docker inspect --format '{{.Image}}' "$local_op_server_id")" = "$local_op_selected_id" ] ||
         die "The running server image does not match $local_op_selected_id."
-    local_op_stage='starting the browser gateway'
-    if [ "$switching" = yes ]; then
-        quickstart_compose up -d --wait --no-deps --no-build --pull never --force-recreate browser-gateway
-    else
-        quickstart_compose up -d --wait --no-deps --no-build --pull never browser-gateway
-    fi
 
     local_op_stage='checking the original installation state'
     if [ "$local_op_selection" = source ] || [ "$switching" = yes ]; then
