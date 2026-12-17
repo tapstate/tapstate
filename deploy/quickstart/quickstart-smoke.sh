@@ -1085,6 +1085,26 @@ else
 fi
 mv "$RUN/docker-compose.yml.bak" "$RUN/docker-compose.yml"
 
+# A quoted blank is a blank to Compose, so it is replaced like a bare one.
+printf 'TAPSTATE_QUICKSTART_JWT_SECRET=""\n' > "$RUN/.env"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && grep -Eqx 'TAPSTATE_QUICKSTART_JWT_SECRET=[0-9a-f]{64}' "$RUN/.env"; then
+  ok "a quoted blank signing key is replaced"
+else
+  bad "a quoted blank signing key was kept (rc=$RUN_RC): $(sed 's/=[0-9a-f]\{64\}$/=<key>/' "$RUN/.env" 2>/dev/null)"
+fi
+
+# A read-only .env that already holds a key is only read: the re-run succeeds and the file stays read-only.
+chmod 400 "$RUN/.env"
+key_before="$(cat "$RUN/.env")"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && [ "$(cat "$RUN/.env")" = "$key_before" ] && [ -n "$(find "$RUN/.env" -perm 400)" ]; then
+  ok "a read-only .env holding a key is read, not rewritten"
+else
+  bad "a read-only .env holding a key broke the re-run (rc=$RUN_RC): $RUN_OUT"
+fi
+chmod 600 "$RUN/.env"
+
 # A key that is already there is kept even when the file was world-readable; only the mode changes.
 chmod 644 "$RUN/.env"
 key_before="$(cat "$RUN/.env")"

@@ -364,10 +364,10 @@ print_next_steps() {
     # printing `rm -rf` on it puts a command that destroys unrelated work in front of someone who has
     # been told, correctly, that everything above was safe to copy.
     if [ "${demo_dir_is_ours:-no}" = yes ]; then
-        removal_line="  cd .. && rm -rf $demo_dir  remove this directory (CLI, jars, workspace, agent configuration)"
+        removal_line="  cd .. && rm -rf $demo_dir  remove this directory (CLI, jars, workspace, agent configuration, .env signing key)"
     else
         removal_line="  this directory is yours, so nothing here removes it. What the quickstart added:
-    tapstate tap versions/ mysql-init/ postgres-init/ work/ docker-compose.yml tapstate-mcp.json"
+    tapstate tap versions/ mysql-init/ postgres-init/ work/ docker-compose.yml tapstate-mcp.json .env"
     fi
     # The agent block names the file only when there is one; otherwise it says why there is not, so the
     # option is never advertised over a configuration that was never written.
@@ -552,9 +552,15 @@ read_hidden() {
 # minutes at the default 2s): storage activation on a first start with cold disks has been measured at
 # several minutes on a small VM, and a wait shorter than that fails a stack that is merely slow.
 await_entry() {
+    wait_polls="${TAPSTATE_QUICKSTART_WAIT_POLLS:-300}"
+    case "$wait_polls" in
+        ''|*[!0-9]*|0) die "TAPSTATE_QUICKSTART_WAIT_POLLS must be a whole number above zero." ;;
+    esac
     i=0
+    startup=
+    entry=
     waiting_for_business=no
-    while [ "$i" -lt "${TAPSTATE_QUICKSTART_WAIT_POLLS:-300}" ]; do
+    while [ "$i" -lt "$wait_polls" ]; do
         if [ -n "$local_op_deadline" ] && [ "$(date +%s)" -ge "$local_op_deadline" ]; then
             die "The installation did not reach $* before the startup deadline."
         fi
@@ -611,7 +617,7 @@ recover_browser_gateway() {
 
 setup_post() {
     # The product's installation listener is reachable only inside the server container.
-    response="$(quickstart_compose exec -T server curl -sS --max-time "${setup_max_time:-90}" -w '\n%{http_code}' \
+    response="$(quickstart_compose exec -T server curl -sS --max-time "${3:-90}" -w '\n%{http_code}' \
         -H 'Content-Type: application/json' --data-binary @- "$management_url$1")" || return 1
     status="${response##*
 }"
@@ -685,12 +691,16 @@ configure_storage() {
     esac
     stamp="$(printf '%s' "$test_result" | jq -er .testStamp)" || die "CACHE storage test returned no proof"
     # The commit waits on the store, and on a first start the store is the database initialising its files
-    # beside two others doing the same: ten minutes, not ninety seconds. Local-op keeps its own deadline.
+    # beside two others doing the same: ten minutes, not ninety seconds. Local-op gives it whatever is left
+    # of its own startup deadline.
     commit_max_time=600
-    [ -z "$local_op_context" ] || commit_max_time=90
+    if [ -n "$local_op_context" ] && [ -n "${local_op_deadline:-}" ]; then
+        commit_max_time=$((local_op_deadline - $(date +%s)))
+        [ "$commit_max_time" -gt 0 ] || die "The installation did not reach storage setup before the startup deadline."
+    fi
     printf '%s' "$setup" | jq -c --arg stamp "$stamp" --argjson confirmed "$confirmed" \
         '. + {testStamps: {CACHE: $stamp}} | if $confirmed then . + {confirmSlowCache: true} else . end' \
-        | setup_max_time="$commit_max_time" setup_post /api/storage/setup/commit >/dev/null \
+        | setup_post /api/storage/setup/commit '' "$commit_max_time" >/dev/null \
         || die "could not save the storage configuration"
 }
 
@@ -699,10 +709,20 @@ configure_storage() {
 # reads it; a re-run keeps a key that is there. The file is held owner-only whether it is new or not,
 # since a mode set at creation does not tighten a file that already existed.
 ensure_session_signing_key() {
-    (umask 077 && : >> .env) || die "could not create .env"
-    chmod 600 .env || die "could not make .env readable by this user alone"
-    # Compose drops spaces after the =, so a key written as `KEY= value` is still a key and is kept.
-    grep -Eq '^TAPSTATE_QUICKSTART_JWT_SECRET=[[:space:]]*[^[:space:]]' .env && return 0
+    if [ ! -e .env ]; then
+        (umask 077 && : > .env) || die "could not create .env"
+    fi
+    # Group and other lose access; the owner's own bits are left alone, so a .env the user made read-only
+    # stays read-only, and a re-run that only reads it still works.
+    chmod go-rwx .env || die "could not make .env readable by this user alone"
+    # The key counts as present when Compose would read a value from it: the last assignment, with spaces
+    # around it and one pair of quotes taken off, still holds something.
+    env_key="$(sed -n 's/^TAPSTATE_QUICKSTART_JWT_SECRET=//p' .env | tail -n 1 \
+        | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+              -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/" \
+              -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')" \
+        || die "could not read .env"
+    [ -n "$env_key" ] && return 0
     secret="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
     [ "${#secret}" -eq 64 ] || die "could not generate the session signing key"
     # Rewritten rather than appended: a blank assignment is dropped instead of left beside the new one,
@@ -712,7 +732,8 @@ ensure_session_signing_key() {
     env_tmp="$(mktemp .env.XXXXXX)" || die "could not save the session signing key"
     env_rc=0
     grep -v '^TAPSTATE_QUICKSTART_JWT_SECRET=' .env > "$env_tmp" || env_rc=$?
-    if [ "$env_rc" -gt 1 ] || ! printf 'TAPSTATE_QUICKSTART_JWT_SECRET=%s\n' "$secret" >> "$env_tmp" || ! mv "$env_tmp" .env; then
+    if [ "$env_rc" -gt 1 ] || ! printf 'TAPSTATE_QUICKSTART_JWT_SECRET=%s\n' "$secret" >> "$env_tmp" \
+        || ! mv -f "$env_tmp" .env; then
         rm -f "$env_tmp"
         die "could not save the session signing key"
     fi
@@ -1093,10 +1114,6 @@ main() {
             || die "Docker is required to run the stack. Install Docker with the Compose v2 plugin, or install only the offline CLI:  curl -sSL https://install.tapstate.dev/cli | sh"
         docker compose version >/dev/null 2>&1 \
             || die "Docker is present but the Compose v2 plugin is not ('docker compose version' failed). Update Docker, or install only the offline CLI:  curl -sSL https://install.tapstate.dev/cli | sh"
-        # Before the downloads, not after them: a run with no terminal and no credentials in the
-        # environment cannot finish, and saying so now costs nothing, where saying so after the CLI and
-        # the images has cost the user minutes.
-        require_admin_credentials_source
     fi
 
     # Where the stack's assets come from: the same release the CLI is pinned to, derived from that pin
@@ -1114,6 +1131,13 @@ main() {
     fetch "${qbase}/install/install.sh" "$work/install.sh"
     if ! platform="$(sh "$work/install.sh" --print-platform)"; then
         exit 1   # install.sh already said why (musl / Windows / unknown), pointing to WSL or source
+    fi
+
+    # After the platform gate, so an unsupported platform hears that first, and before the downloads: a
+    # run with no terminal and no credentials in the environment cannot finish, and saying so now costs
+    # nothing, where saying so after the CLI and the images has cost the user minutes.
+    if [ -z "${TAPSTATE_QUICKSTART_PREPARE_ONLY:-}" ]; then
+        require_admin_credentials_source
     fi
 
     # Fetch the stack into this directory, each asset only if absent, so a re-run neither re-downloads a
