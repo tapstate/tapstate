@@ -16,16 +16,16 @@ import static org.assertj.core.api.Assertions.*;
 
 class NativeValidationMetadataTest {
     @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.EnumSource(ValidationMethod.class)
+    @org.junit.jupiter.params.provider.CsvSource({"COUNT,true", "COUNT,false", "UNIQUE_KEY,false", "FULL_COLUMN,false"})
     @org.junit.jupiter.api.Timeout(20)
-    void startupCancellationReturnsBeforeTheNativeProbeDrains(ValidationMethod method,
+    void startupCancellationReturnsBeforeTheNativeProbeDrains(ValidationMethod method, boolean direct,
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
         var enumerating = new CountDownLatch(1);
         var stop = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var key = "tapstate.metadata.fixture." + UUID.randomUUID();
         var artifact = io.tapstate.adapters.pdk.ValidationMetadataBlockingFixture.artifact(directory);
-        var saved = savedForProbe(method, key, artifact.contentHash());
+        var saved = savedForProbe(method, direct, key, artifact.contentHash());
         var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
         var request = new ValidationOwnerRouter.Request("flow", "task", saved.original().task().task().generation(),
                 1, 1, "FULL", UUID.randomUUID(), "run");
@@ -58,7 +58,7 @@ class NativeValidationMetadataTest {
         }
     }
 
-    private static ValidationSavedDeclarations savedForProbe(ValidationMethod method, String gate, String hash) {
+    private static ValidationSavedDeclarations savedForProbe(ValidationMethod method, boolean direct, String gate, String hash) {
         boolean count = method == ValidationMethod.COUNT;
         var source = new SourceResource("input", null, "fixture", Map.of("gateKey", gate),
                 SourceMode.SNAPSHOT, List.of(TableRef.literal("orders")), null, null);
@@ -70,8 +70,8 @@ class NativeValidationMetadataTest {
                 source: input
                 %s
                 serve: {from: %s, sync: [{id: out, source: target}]}
-                """.formatted(count ? "" : "transforms: [{id: keep, type: filter, from: input.orders, expr: 'after.id > 0'}]",
-                        count ? "input.orders" : "keep"));
+                """.formatted(direct ? "" : "transforms: [{id: keep, type: filter, from: input.orders, expr: 'after.id > 0'}]",
+                        direct ? "input.orders" : "keep"));
         var hashes = new TreeMap<String,String>();
         var canonical = new TreeMap<String,String>();
         for (var resource : List.of(source, target, pipeline)) {
@@ -80,14 +80,15 @@ class NativeValidationMetadataTest {
         }
         var field = new ValidationKeyBinding.Component(List.of("id"), ValidationKey.Kind.EXACT_NUMBER, Set.of("exact-number"));
         var scan = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN, List.of(field), hash, hash);
-        var binding = new ValidationOperatorBinding(scan, scan, List.of(new ValidationOperatorBinding.Component(
+        var binding = new ValidationOperatorBinding(scan, scan, count ? List.of() : List.of(new ValidationOperatorBinding.Component(
                 ValidationOperatorBinding.Origin.FIELD, null, field)), List.of(), List.of(
-                new ValidationOperatorBinding.Rule("keep", "confirmed-key", UUID.randomUUID().toString(), hash)));
+                count ? new ValidationOperatorBinding.Rule("keep", "filter", "linear-v1", hash)
+                        : new ValidationOperatorBinding.Rule("keep", "confirmed-key", UUID.randomUUID().toString(), hash)));
         var mapping = new ValidationTaskSpec.Mapping("orders", ValidationTaskSpec.OutputKind.SYNC, "out",
-                new ValidationTaskSpec.Table("input","input",null,null,"orders",count ? null : "model",count ? null : "codec"),
-                new ValidationTaskSpec.Table("out","target",null,null,"orders",count ? null : "model",count ? null : "codec"),
-                null, count ? null : binding);
-        var spec = new ValidationTaskSpec("flow", hashes, 1, count ? "direct-full-v1" : "operator-full-v1", List.of(mapping));
+                new ValidationTaskSpec.Table("input","input",null,null,"orders",direct ? null : "model",direct ? null : "codec"),
+                new ValidationTaskSpec.Table("out","target",null,null,"orders",direct ? null : "model",direct ? null : "codec"),
+                null, direct ? null : binding);
+        var spec = new ValidationTaskSpec("flow", hashes, 1, direct ? "direct-full-v1" : "operator-full-v1", List.of(mapping));
         var task = new ValidationReportAdmission.Task("cluster", "flow", "task", UUID.randomUUID());
         var command = UUID.randomUUID();
         var snapshot = new ValidationTaskStore.Snapshot(task, 1, command, spec, ValidationTaskStore.Settings.defaults(method, 0),
