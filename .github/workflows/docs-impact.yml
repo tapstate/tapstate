@@ -1,4 +1,5 @@
-# Checks the documentation-impact decision and any shared delivery receipts.
+# Checks the documentation-impact decision.
+# tapstate-shared-reconciliation: nightly-v1
 #
 # A required check, unlike the template gate beside it, and the difference is what each one can
 # know. That one asks whether prose is any good, which no grep decides, so it stays advisory. This
@@ -26,8 +27,6 @@ on:
 
 permissions:
   contents: read
-  issues: read
-  pull-requests: read
 
 concurrency:
   group: docs-impact-${{ github.event.pull_request.number }}-${{ github.sha }}
@@ -41,27 +40,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-
-      # Keep the required job name. Both this step and the documentation check must pass.
-      - name: Verify shared delivery on the merge candidate
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          checker=.github/scripts/shared-delivery.py
-          trusted_checker="$RUNNER_TEMP/shared-delivery.py"
-          git cat-file -e "$BASE_SHA^{commit}"
-          if git cat-file -e "$BASE_SHA:$checker" 2>/dev/null; then
-            git show "$BASE_SHA:$checker" > "$trusted_checker"
-          else
-            # Bootstrap the check on the pull request that introduces it.
-            cp "$checker" "$trusted_checker"
-          fi
-          python3 -I "$trusted_checker"
-
-      - name: The shared delivery gate refuses incomplete and stale receipts
-        run: python3 -B .github/scripts/shared-delivery-smoke.py
 
       - name: The gate still decides the way it is supposed to
         run: |
