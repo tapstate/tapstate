@@ -340,4 +340,16 @@ class SchemaGeneratorTest {
                         + "element would reach the schema without a description")
                 .isEmpty();
     }
+
+    @Test
+    void sourceRefSpecDeclaresStartFromPropertyAndMatchesBundledSchema() {
+        Json.Obj defs = (Json.Obj) generator.generateTree().get("$defs");
+        Json.Obj spec = (Json.Obj) defs.get("SourceRef.Spec");
+        Json.Obj properties = (Json.Obj) spec.get("properties");
+        assertThat(properties.entries()).extracting(Json.Entry::key)
+                .containsExactlyInAnyOrder("id", "as", "srs", "start_from", "nodeConfig");
+        Json.Obj startFrom = (Json.Obj) properties.get("start_from");
+        assertThat(startFrom.get("type")).isEqualTo(new Json.Str("string"));
+        assertThat(TapstateSchema.json()).isEqualTo(generator.generate());
+    }
 }

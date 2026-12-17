@@ -61,7 +61,8 @@ final class NativeSourcePositionEdits implements PipelinePositionService.WriteBa
             if (privateChannel) {
                 var mode=pipeline.settings()==null || pipeline.settings().readMode()==null?ReadMode.SNAPSHOT_AND_CDC:pipeline.settings().readMode();
                 if (mode==ReadMode.SNAPSHOT_ONLY) throw fenced();
-                var preparation=DirectChannelPreparation.of(port.scope(pipelineId),source,reference,mode,pipeline.settings()==null?null:pipeline.settings().startFrom(),sourceReading.tables());
+                var preparation=DirectChannelPreparation.of(port.scope(pipelineId),source,reference,mode,
+                        io.tapstate.core.model.StartFromResolution.resolveExplicit(pipeline, reference),sourceReading.tables());
                 var before=cache.directChannels(business,active).load(preparation.context());
                 if (!before.context().channelId().equals(move.getKey()) || before.cursor().sinkAcked()==null) throw fenced();
                 direct.add(new Direct(before,move.getValue()));

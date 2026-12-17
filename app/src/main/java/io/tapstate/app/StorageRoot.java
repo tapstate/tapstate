@@ -82,16 +82,33 @@ final class StorageRoot implements AutoCloseable {
     StorageRoot(MongoProperties mongo, CloudRuntimeSettings cloud, CloudSdkBridge bridge, BootId boot,
             MetricsHistoryProperties history, TokenSecrets secrets, Clock clock, byte[] signingKey) {
         this(mongo, cloud, bridge, boot, history, secrets, clock, signingKey, () -> {},
-                cloud.cloud() ? new CachedCloudAnalyticsConfigProvider(cloud, clock) : CloudAnalyticsConfigProvider.NONE);
+                cloud.cloud() ? new CachedCloudAnalyticsConfigProvider(cloud, clock) : CloudAnalyticsConfigProvider.NONE,
+                ControlAuthProperties.CloudSessionLifetimes.DEFAULT);
     }
     StorageRoot(MongoProperties mongo, CloudRuntimeSettings cloud, CloudSdkBridge bridge, BootId boot,
             MetricsHistoryProperties history, TokenSecrets secrets, Clock clock, byte[] signingKey, Runnable installationActive) {
         this(mongo, cloud, bridge, boot, history, secrets, clock, signingKey, installationActive,
-                cloud.cloud() ? new CachedCloudAnalyticsConfigProvider(cloud, clock) : CloudAnalyticsConfigProvider.NONE);
+                cloud.cloud() ? new CachedCloudAnalyticsConfigProvider(cloud, clock) : CloudAnalyticsConfigProvider.NONE,
+                ControlAuthProperties.CloudSessionLifetimes.DEFAULT);
+    }
+    StorageRoot(MongoProperties mongo, CloudRuntimeSettings cloud, CloudSdkBridge bridge, BootId boot,
+            MetricsHistoryProperties history, TokenSecrets secrets, Clock clock, byte[] signingKey, Runnable installationActive,
+            ControlAuthProperties.CloudSessionLifetimes cloudSessionLifetimes) {
+        this(mongo, cloud, bridge, boot, history, secrets, clock, signingKey, installationActive,
+                cloud.cloud() ? new CachedCloudAnalyticsConfigProvider(cloud, clock) : CloudAnalyticsConfigProvider.NONE,
+                cloudSessionLifetimes);
     }
     StorageRoot(MongoProperties mongo, CloudRuntimeSettings cloud, CloudSdkBridge bridge, BootId boot,
             MetricsHistoryProperties history, TokenSecrets secrets, Clock clock, byte[] signingKey,
             Runnable installationActive, CloudAnalyticsConfigProvider analyticsConfig) {
+        this(mongo, cloud, bridge, boot, history, secrets, clock, signingKey, installationActive,
+                analyticsConfig, ControlAuthProperties.CloudSessionLifetimes.DEFAULT);
+    }
+    StorageRoot(MongoProperties mongo, CloudRuntimeSettings cloud, CloudSdkBridge bridge, BootId boot,
+            MetricsHistoryProperties history, TokenSecrets secrets, Clock clock, byte[] signingKey,
+            Runnable installationActive, CloudAnalyticsConfigProvider analyticsConfig,
+            ControlAuthProperties.CloudSessionLifetimes cloudSessionLifetimes) {
+        var resolvedCloudLifetimes = Objects.requireNonNull(cloudSessionLifetimes);
         this.installationActive = Objects.requireNonNull(installationActive);
         initializationProgress = new StorageInitializationProgress(clock);
         this.cloud = Objects.requireNonNull(cloud);
@@ -117,7 +134,8 @@ final class StorageRoot implements AutoCloseable {
         configurationLoader = settings == null ? null : initialization != null ? initialization::open
                 : () -> MongoConfigurationDomain.openForBusinessStartup(settings, null);
         authenticationKey = signingKey.clone();
-        authentications = configuration -> new StorageAuthentication(configuration, cloud, bridge, secrets, clock, authenticationKey, analyticsConfig);
+        authentications = configuration -> new StorageAuthentication(
+                configuration, cloud, bridge, secrets, clock, authenticationKey, analyticsConfig, resolvedCloudLifetimes);
         runtimes = original -> new StorageRuntime(original, binding -> {
             if (original == null) throw StorageRuntime.unavailable();
             var preparation = original.bindings().cachePreparation().orElseThrow(StorageRuntime::unavailable);

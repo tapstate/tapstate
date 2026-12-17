@@ -1,6 +1,7 @@
 package io.tapstate.control.core;
 
 import io.tapstate.core.lifecycle.ExecutionPlan;
+import io.tapstate.core.lifecycle.LastIncrementalEvent;
 import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineState;
 import java.time.Instant;
@@ -27,7 +28,8 @@ import java.util.Objects;
  * of it until it is rebalanced. Empty where every member is planned for, or where there is no plan.
  */
 public record PipelineStatus(String pipelineId, PipelineState state, ObservationFailure failure,
-        Instant observedAt, ExecutionPlan plan, List<String> awaitingRebalance, PipelineState observedState) {
+        Instant observedAt, ExecutionPlan plan, List<String> awaitingRebalance, PipelineState observedState,
+        LastIncrementalEvent lastIncrementalEvent) {
 
     public PipelineStatus {
         Objects.requireNonNull(pipelineId, "pipelineId");
@@ -37,10 +39,15 @@ public record PipelineStatus(String pipelineId, PipelineState state, Observation
         awaitingRebalance = awaitingRebalance == null ? List.of() : List.copyOf(awaitingRebalance);
     }
 
+    public PipelineStatus(String pipelineId, PipelineState state, ObservationFailure failure,
+            Instant observedAt, ExecutionPlan plan, List<String> awaitingRebalance, PipelineState observedState) {
+        this(pipelineId, state, failure, observedAt, plan, awaitingRebalance, observedState, null);
+    }
+
     /** Keeps the persisted state separate when a current, read-only diagnosis qualifies it. */
     public PipelineStatus diagnosed(ObservationFailure diagnosis) {
         return new PipelineStatus(pipelineId, PipelineState.FAILED, Objects.requireNonNull(diagnosis),
-                observedAt, plan, awaitingRebalance, observedState);
+                observedAt, plan, awaitingRebalance, observedState, lastIncrementalEvent);
     }
 
     public PipelineStatus(String pipelineId, PipelineState state, ObservationFailure failure,

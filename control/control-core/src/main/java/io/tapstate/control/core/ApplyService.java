@@ -11,6 +11,7 @@ import io.tapstate.core.dsl.CapabilityRules;
 import io.tapstate.core.dsl.DiscoveredTable;
 import io.tapstate.core.dsl.DslException;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.dsl.NestTopologyRules;
 import io.tapstate.core.dsl.ReferenceGraph;
 import io.tapstate.core.dsl.RowExpressionTypeRules;
 import io.tapstate.core.dsl.TargetConnectorRules;
@@ -39,6 +40,7 @@ import io.tapstate.spi.store.DiscoveredSourceModel;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SchemaStore;
 import io.tapstate.spi.store.SourceField;
+import io.tapstate.spi.store.SourceIndex;
 import io.tapstate.spi.store.SourceTable;
 
 import java.util.ArrayDeque;
@@ -434,6 +436,7 @@ public final class ApplyService {
         Map<String, List<DiscoveredTable>> discovered = discoveredTables(validationResources, observedModels);
         RowExpressionTypeRules.validate(validationResources, discovered);
         WriteKeyRules.validate(validationResources, discovered);
+        NestTopologyRules.validate(validationResources, discovered);
         // Judged over the submitted resources and resolved against the whole candidate workspace.
         // The two differ on both sides here: the typed path's validation set is a reference closure
         // that reaches stored referrers, which must not be refused for an edit they were pulled into,
@@ -681,7 +684,7 @@ public final class ApplyService {
                 SourceResource declaring = batchSources.get(ref.id());
                 own = declaring == null ? null : declaring.srsEnabled();
             }
-            refs.add(own == null ? ref : new SourceRef.Spec(ref.id(), own, ref.nodeConfig(), ref.alias()));
+            refs.add(own == null ? ref : new SourceRef.Spec(ref.id(), own, ref.nodeConfig(), ref.alias(), ref.startFrom()));
             anyRecorded |= own != null;
         }
         return anyRecorded
@@ -1266,18 +1269,28 @@ public final class ApplyService {
                     .ifPresent(discovered -> {
                         List<DiscoveredTable> tables = new ArrayList<>();
                         for (SourceTable table : SourceTableScope.select(source, discovered.model().tables())) {
-                            Map<String, TapstateType> columns = new LinkedHashMap<>();
-                            for (SourceField field : table.fields()) {
-                                columns.put(field.name(), field.type());
-                            }
-                            tables.add(new DiscoveredTable(
-                                    table.name(), columns, table.primaryKey(),
-                                    table.approximateRowCount()));
+                            tables.add(toDiscoveredTable(table));
                         }
                         bySource.put(source.id(), tables);
                     });
         }
         return bySource;
+    }
+
+    private static DiscoveredTable toDiscoveredTable(SourceTable table) {
+        Map<String, TapstateType> columns = new LinkedHashMap<>();
+        for (SourceField field : table.fields()) {
+            columns.put(field.name(), field.type());
+        }
+        List<List<String>> uniqueIndexes = new ArrayList<>();
+        for (SourceIndex index : table.indexes()) {
+            if (index.unique() && !index.fields().isEmpty()) {
+                uniqueIndexes.add(index.fields());
+            }
+        }
+        return new DiscoveredTable(
+                table.name(), columns, table.primaryKey(), uniqueIndexes,
+                table.approximateRowCount());
     }
 
     private ArtifactOutcome outcome(PreparedArtifact prepared) {

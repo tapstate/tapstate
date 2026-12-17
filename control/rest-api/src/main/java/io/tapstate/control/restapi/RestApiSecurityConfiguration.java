@@ -157,6 +157,7 @@ class RestApiSecurityConfiguration {
         http
                 .securityMatcher(new NegatedRequestMatcher(PathPatternRequestMatcher.pathPattern("/api/**")))
                 .addFilterAfter(new OperationErrorDiagnosticsFilter(), org.springframework.security.web.access.intercept.AuthorizationFilter.class)
+                .addFilterAfter(new StaticImageCacheControlFilter(), org.springframework.security.web.access.intercept.AuthorizationFilter.class)
                 .csrf(AbstractHttpConfigurer::disable)
                 .formLogin(AbstractHttpConfigurer::disable)
                 .httpBasic(AbstractHttpConfigurer::disable)
