@@ -378,7 +378,11 @@ final class PipelineConnectorExecutions {
             if (replacement != null && old.chainId().equals(replacement.chainId())) continue;
             var context = new SrsConsumerContext(new SrsConsumerKey(old.chainId(), scope.pipelineId(), old.nodeId()),
                     scope.stateGeneration());
-            var member = consumers.find(context.key()).orElse(null);
+            // A prepared candidate may fail before its shared chain or consumer exists in CACHE.
+            var member = consumers.findMembership(context.key())
+                    .filter(candidate -> !candidate.detached())
+                    .flatMap(candidate -> consumers.find(context.key()))
+                    .orElse(null);
             if (member != null && !member.detached()) {
                 if (!context.equals(member.context())
                         || consumers.detach(context, member.revision(), claim).isEmpty()) throw fenced();
