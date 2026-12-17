@@ -81,6 +81,7 @@
     "io.tapstate.e2e.MongoSampledDocumentRestartIT": 128.031,
     "io.tapstate.e2e.MongoSampledStringWidthRestartIT": 36.971,
     "io.tapstate.e2e.MongoScriptDecimalIT": 80.448,
+    "io.tapstate.e2e.MongoSharedSnapshotStartupIT": null,
     "io.tapstate.e2e.MongoTargetPreparationIT": 12.272,
     "io.tapstate.e2e.MongoTargetPreparationPoliciesIT": 1.204,
     "io.tapstate.e2e.MongoUnwindIdentityIT": 16.873,
