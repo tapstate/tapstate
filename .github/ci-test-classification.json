@@ -2836,6 +2836,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.MongoSharedSnapshotStartupIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Independent MongoDB snapshots and CDC must progress during capture maintenance in one two-processor OP process. existingCapturesDoNotStarveANewSnapshotPin"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.MongoTargetPreparationIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aFullLoadFailRefusesAnExistingNonEmptyCollection, aFullLoadFailPreparedAheadOfItsWritersRefusesAnExistingNonEmptyCollection"
