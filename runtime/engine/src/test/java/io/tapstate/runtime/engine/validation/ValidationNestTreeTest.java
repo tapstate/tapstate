@@ -372,6 +372,36 @@ class ValidationNestTreeTest {
         }
     }
 
+    @Test void aSplitRootRetainsFlatKeysFromEitherStage() {
+        for (boolean first : List.of(true, false)) {
+            var fixture = new Fixture();
+            fixture.flat = true;
+            fixture.flatKeys = true;
+            fixture.flatStage = first ? 1 : 2;
+            fixture.data.put("items", List.of());
+            var shipment = Map.<String, Object>of("ship_key", 77, "order_id", 102, "zip", "02101");
+            fixture.data.put("shipping", List.of(shipment));
+            var target = new HashMap<>(order());
+            target.putAll(shipment);
+            target.put("items", List.of());
+            target.put("zip", "unrelated");
+            for (int actual : List.of(77, 78)) {
+                target.put("ship_key", actual);
+                try (var merge = new ValidationOrderedMerge(
+                        new ValidationOrderedGroups("source", fixture.cursor("root", List.of(order())),
+                                row -> new ValidationOrderedGroups.Key(key(102), identity("root", 102)), ROW.bytes(), CLOCK),
+                        new ValidationOrderedGroups("target", fixture.cursor("target", List.of(target)),
+                                row -> new ValidationOrderedGroups.Key(key(102), identity("target", 102)), ROW.bytes(), CLOCK));
+                     var pair = merge.next().orElseThrow()) {
+                    var result = fixture.tree().readOrdered(ROOT, pair, ValidationMethod.UNIQUE_KEY, CLOCK, () -> {}, fixture.rule("root"),
+                            raw -> new ValidationRootReader.Target(raw, identity("target", 102)));
+                    if (actual == 77) assertThat(result.observedAgreement()).isTrue();
+                    else assertThat(result.counts()).containsOnlyKeys(Kind.TARGET_IDENTITY);
+                }
+            }
+        }
+    }
+
     @Test void orderedRootOperandsNameTheLastFilter() {
         var f = new Fixture();
         f.noChildren = true;
@@ -439,6 +469,7 @@ class ValidationNestTreeTest {
         final AtomicInteger queryIds = new AtomicInteger(); boolean partialProduct; boolean failProduct; int queryLimit = 20;
         boolean excludeItems; String sourceElement = "id"; boolean noChildren; long bytes = 32 * 1024 * 1024;
         boolean singleGather;
+        int flatStage;
         boolean wideTarget; boolean foreignEvidence; boolean partialItem; int rowLimit = 100; boolean rootArrayOnly; boolean flat; boolean flatChildren; boolean flatOptionalObject; boolean flatKeys; String predicate;
         Fixture() {
             data.put("root", List.of(order())); data.put("customer", List.of(Map.of("id", 9, "name", "Ada")));
@@ -474,6 +505,11 @@ class ValidationNestTreeTest {
             }
             var root = new NestRoot("root", List.of("id"), null, null, noChildren ? List.of()
                     : rootArrayOnly || singleGather ? List.of(items) : flat ? List.of(shipping) : List.of(customer, shipping));
+            if (flatStage != 0) {
+                var other = embed("items", Map.of("order_id", "id"), EmbedAs.ARRAY, List.of());
+                root = new NestRoot("root", List.of("id"), null, null,
+                        flatStage == 1 ? List.of(shipping, other) : List.of(other, shipping));
+            }
             var plan = ValidationNestRelations.compile("tree", root,
                     data.keySet(), Map.of(), new ValidationNestRelations.Limits(16, 8, 1024 * 1024));
             var bindings = new LinkedHashMap<List<String>, ValidationNestTree.Binding>(); bind(plan.children(), bindings);
@@ -484,7 +520,9 @@ class ValidationNestTreeTest {
                     Optional.empty(), flat ? Map.of(List.of("$flat[shipping]"),
                             new ValidationNestTree.Contribution(List.of("ship_key", "order_id", "zip"), List.of())) : Map.of(),
                     predicate == null ? Optional.empty() : Optional.of(ValidationNestFilter.compile(List.of(new Step.Inline("eligible",
-                            FromClause.list(FromRef.literal("root")), new TransformBody.Filter(predicate), null)), new ValidationPredicate.Limits(ROW, 2000, false))));
+                            FromClause.list(FromRef.literal("root")), new TransformBody.Filter(predicate), null)), new ValidationPredicate.Limits(ROW, 2000, false))),
+                    new io.tapstate.core.dsl.RollupFold.Validation(),
+                    new ValidationNestTree.RootStages(flatStage != 0 ? 1 : 0, Optional.empty(), 0));
         }
         void bind(List<ValidationNestRelations.Relation> relations, Map<List<String>, ValidationNestTree.Binding> bindings) {
             for (var relation : relations) {

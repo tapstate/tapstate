@@ -378,7 +378,7 @@ final class ValidationNestPreflight {
         return element.build();
     }
 
-    private static Map<String, ValueType> rollupTypes(SourceTable model) {
+    static Map<String, ValueType> rollupTypes(SourceTable model) {
         var types = new LinkedHashMap<String, ValueType>();
         model.fields().forEach(field -> types.put(field.name(), field.numericType() != null
                 && field.type() == io.tapstate.core.common.TapstateType.DECIMAL

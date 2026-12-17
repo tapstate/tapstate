@@ -68,7 +68,8 @@ final class ValidationMemberResources implements AutoCloseable {
         /** Wait for physical exit of the exact original probe. No progress data is read under its lease. */
         Metadata progressAfterProbe(ValidationOwnerRouter.Request original, long deadline, TapstateException busy) {
             var probe = startupProbe(original);
-            if (probe == null || !progressWaiter.tryAcquire()) throw busy;
+            if (probe == null) return retryProgressAdmission(deadline, busy);
+            if (!progressWaiter.tryAcquire()) throw busy;
             try (var waiting = reserve(new ValidationLocalBudget.Amount(64L * 1024, 1, 0, 0), 0)) {
                 for (;;) {
                     long remaining = deadline - System.nanoTime();
@@ -82,7 +83,7 @@ final class ValidationMemberResources implements AutoCloseable {
                         if (refused.code() != ValidationError.VALUE_LIMIT_EXCEEDED
                                 || !"validation.metadataFrames".equals(refused.args().get("limit"))) throw refused;
                         probe = startupProbe(original);
-                        if (probe == null) throw refused;
+                        if (probe == null) return retryProgressAdmission(deadline, refused);
                     }
                 }
             } catch (TimeoutException timeout) {
@@ -95,6 +96,17 @@ final class ValidationMemberResources implements AutoCloseable {
                 throw busy;
             } finally {
                 progressWaiter.release();
+            }
+        }
+        // A probe may have returned its frame between a refusal and the registry lookup.
+        private Metadata retryProgressAdmission(long deadline, TapstateException busy) {
+            if (System.nanoTime() - deadline >= 0) throw busy;
+            try {
+                return admitMetadata();
+            } catch (TapstateException refused) {
+                if (refused.code() == ValidationError.VALUE_LIMIT_EXCEEDED
+                        && "validation.metadataFrames".equals(refused.args().get("limit"))) throw busy;
+                throw refused;
             }
         }
         private Probe startupProbe(ValidationOwnerRouter.Request original) {
@@ -161,22 +173,20 @@ final class ValidationMemberResources implements AutoCloseable {
         Probe admitProbeWithConsumer(){return admitProbe(true);}
         private Probe admitProbe(boolean consumer){return admitRead(consumer,16L*1024*1024);}
         Probe admitRead(boolean consumer, long bytes){
-            return admitRead(consumer, bytes, admitWorkMetadata());
+            return admitRead(consumer, bytes, admitWorkMetadata(), null);
         }
         Probe admitStartupProbe(java.time.Clock clock, java.time.Instant deadline, ValidationOwnerRouter.Request original, Runnable active) {
             require();
             active.run();
             var immediate = metadata.tryStartupProbe(this);
             var frame = immediate != null ? checkedMetadata(immediate) : awaitWorkMetadata(clock, deadline, active);
-            var probe = admitRead(false, 16L * 1024 * 1024, frame);
-            synchronized (ValidationMemberResources.this) { probe.startup = original; }
-            return probe;
+            return admitRead(false, 16L * 1024 * 1024, frame, original);
         }
-        private Probe admitRead(boolean consumer, long bytes, Metadata frame) {
+        private Probe admitRead(boolean consumer, long bytes, Metadata frame, ValidationOwnerRouter.Request startup) {
             Unbound allocation=null;
             try{
                 int workers=consumer?3:2;
-                allocation=reserve(new ValidationLocalBudget.Amount(bytes,workers,1,1),0);var probe=new Probe(this,frame,allocation,workers);
+                allocation=reserve(new ValidationLocalBudget.Amount(bytes,workers,1,1),0);var probe=new Probe(this,frame,allocation,workers,startup);
                 synchronized(ValidationMemberResources.this){if(closed||retired)throw invalid("resources.contextClosed");probes.add(probe);}
                 return probe;
             }
@@ -340,10 +350,16 @@ final class ValidationMemberResources implements AutoCloseable {
         private final CompletableFuture<Void> released=new CompletableFuture<>();
         private final io.tapstate.core.validation.ValidationFailureLatch failure=new io.tapstate.core.validation.ValidationFailureLatch();
         private final ExecutorService query=new ProbeExecutor(queries),decode=new ProbeExecutor(decoders),consumer=new ProbeExecutor(checks);
-        private ValidationOwnerRouter.Request startup;
+        private final ValidationOwnerRouter.Request startup;
         private final int workerLimit;
         private int workers;private boolean retiring,returned;private ScheduledFuture<?> retry;
-        Probe(Member member,Metadata frame,Unbound allocation,int workerLimit){this.member=member;this.frame=frame;this.allocation=allocation;this.workerLimit=workerLimit;}
+        Probe(Member member, Metadata frame, Unbound allocation, int workerLimit, ValidationOwnerRouter.Request startup) {
+            this.member = member;
+            this.frame = frame;
+            this.allocation = allocation;
+            this.workerLimit = workerLimit;
+            this.startup = startup;
+        }
         CompletionStage<Void> released(){return released.minimalCompletionStage();}
         ExecutorService queryExecutor(){require();return query;}
         ExecutorService decodeExecutor(){require();return decode;}

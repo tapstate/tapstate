@@ -527,10 +527,15 @@ public final class ValidationNestTree {
             if (split == 0) return node(scope, original, input, children, 1);
             var first = node(scope, original, input, children.subList(0, split), 1);
             var next = node(scope, original, first.view, children.subList(split, children.size()), 1);
-            budget.reserve(256L + 128L * (first.children.size() + next.children.size()));
+            budget.reserve(256L + 128L * (first.children.size() + next.children.size()
+                    + first.flatChecks.size() + next.flatChecks.size() + first.liftedPaths.size() + next.liftedPaths.size()));
             var branches = new ArrayList<>(first.children);
             branches.addAll(next.children);
-            return new Node(scope, original, next.view, List.copyOf(branches), List.of(), Set.of());
+            var checks = new ArrayList<>(first.flatChecks);
+            checks.addAll(next.flatChecks);
+            var lifted = new LinkedHashSet<>(first.liftedPaths);
+            lifted.addAll(next.liftedPaths);
+            return new Node(scope, original, next.view, List.copyOf(branches), List.copyOf(checks), Set.copyOf(lifted));
         }
 
         Node node(ValidationNestScope scope, SampledSide original, ValidationStaticMap.Projection input,

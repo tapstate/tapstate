@@ -99,9 +99,8 @@ final class ValidationOperatorCompiler {
             if(aggregate!=null){
                 var model=scope.operatorModel(draft.source());
                 if(model==null)return null;
-                var types=new LinkedHashMap<String,io.tapstate.core.dsl.aggregate.ValueType>();
                 var original=model.model().model();
-                original.fields().forEach(field->types.put(field.name(),io.tapstate.core.dsl.aggregate.ValueType.of(field.type())));
+                var types = ValidationNestPreflight.rollupTypes(original);
                 var spec=io.tapstate.core.dsl.AggregateStepRules.compile(stepNode.id(),aggregate,types,true,original.primaryKey(),draft.source().table());
                 physicalFields=spec.key();
                 if(physicalFields.size()<spec.groupBy().size())return null;

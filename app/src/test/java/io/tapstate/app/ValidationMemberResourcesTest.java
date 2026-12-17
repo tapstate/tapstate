@@ -11,6 +11,30 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.*;
 
 class ValidationMemberResourcesTest {
+    @Test void progressCanAcquireTheFrameReleasedBetweenRefusalAndProbeLookup() throws Exception {
+        var clock = java.time.Clock.systemUTC();
+        var original = new ValidationOwnerRouter.Request("flow", "task", UUID.randomUUID(), 1, 1, "FULL", UUID.randomUUID(), "run");
+        try (var process = new ValidationMemberResources()) {
+            var member = process.bind("cluster", "node", "boot", 4, () -> {});
+            var pair = member.admitRetainedMetadata(2);
+            try (var entry = member.admitMetadata();
+                 var probe = member.admitStartupProbe(clock, clock.instant().plusSeconds(4), original, () -> {})) {
+                var busy = catchThrowableOfType(TapstateException.class, member::admitMetadata);
+                assertThat(busy.args()).containsEntry("limit", "validation.metadataFrames");
+                probe.close();
+                probe.released().toCompletableFuture().get(2, TimeUnit.SECONDS);
+                assertThat(member.snapshot().metadataFrames()).isEqualTo(3);
+                assertThatThrownBy(() -> member.progressAfterProbe(original, System.nanoTime() - 1, busy)).isSameAs(busy);
+                try (var read = member.progressAfterProbe(original, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500), busy)) {
+                    entry.requireRetained(member);
+                    read.requireRetained(member);
+                    assertThat(member.snapshot().metadataFrames()).isEqualTo(4);
+                }
+            } finally { pair.forEach(ValidationMemberResources.Metadata::close); }
+            assertThat(member.snapshot().metadataFrames()).isZero();
+        }
+    }
+
     @Test void countAdmissionReservesThePeakBeforeOpeningAParentAndItsSequentialLookup() {
         var hash = "a".repeat(64);
         var key = List.of(new ValidationKeyBinding.Component(List.of("id"),ValidationKey.Kind.EXACT_NUMBER,Set.of("exact-number")));

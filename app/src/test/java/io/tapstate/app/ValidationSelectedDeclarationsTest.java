@@ -52,6 +52,47 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void aggregateAveragesUseTheDeclaredScaleEvenWhenAllRowsAreWholeNumbers() {
+        var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                transforms: [{id: totals, from: input.orders, type: aggregate, key: [id], fields: {mean: {avg: $amount}}}]
+                serve: {from: totals, sync: [{id: out, source: target, on_full_load: clear}]}
+                """, false), List.of(choice("orders")));
+        var draft = selected.operatorMappings().getFirst();
+        var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class, org.mockito.Mockito.withSettings()
+                .useConstructor(org.mockito.Mockito.mock(ValidationMemberResources.Metadata.class), java.time.Instant.MAX,
+                        ValidationMethod.FULL_COLUMN).outerInstance(org.mockito.Mockito.mock(NativeValidationMetadata.class)));
+        org.mockito.Mockito.when(scope.method()).thenReturn(ValidationMethod.FULL_COLUMN);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        var inputs = new ArrayList<ValidationEvaluation.Input>();
+        for (var table : List.of(draft.source(), draft.target())) {
+            boolean target = table.equals(draft.target());
+            var key = target ? "aggregate" : "id";
+            var field = new io.tapstate.spi.store.SourceField(key, target ? "varchar" : "bigint",
+                    target ? io.tapstate.core.common.TapstateType.STRING : io.tapstate.core.common.TapstateType.INT64);
+            var amount = new io.tapstate.spi.store.SourceField(target ? "mean" : "amount", "decimal(38,8)",
+                    io.tapstate.core.common.TapstateType.DECIMAL, null,
+                    new io.tapstate.core.common.NumericType(null, true, false, null, null, null, 38, 8));
+            var model = new io.tapstate.spi.store.SourceTable(table.table(), List.of(field, amount), List.of(key), List.of());
+            var side = new NativeValidationMetadata.Side(new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
+                    new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound", "codec")), null, "a".repeat(64));
+            org.mockito.Mockito.when(scope.operatorModel(table)).thenReturn(side);
+            inputs.add(new ValidationEvaluation.Input(target ? "TARGET" : "SOURCE", table.sourceId(), table.database(),
+                    table.schema(), table.table(), side.artifactHash(), true, false, false, false, true, true,
+                    List.of(new ValidationEvaluation.Index(List.of(key), true)), "ORDERED_SCAN"));
+        }
+        var id = draft.mappingId();
+        org.mockito.Mockito.when(scope.inputs(id)).thenReturn(inputs);
+        var confirmation = new ValidationTaskCompiler.Confirmation(UUID.randomUUID(),
+                List.of(new ValidationTaskCompiler.Pair("aggregate", "aggregate")));
+        assertThat(ValidationOperatorCompiler.compile(scope, Map.of(id, confirmation), null, List.of(id))).isNotNull();
+        var field = scope.aggregates.get(id).fields().getFirst();
+        var mean = io.tapstate.core.dsl.aggregate.Aggregates.of(field.function()).init(field.argumentType());
+        for (int row = 1; row <= 3; row++) {
+            mean.add(io.tapstate.core.dsl.aggregate.Contribution.of(java.math.BigDecimal.valueOf(row == 1 ? 1 : 0), List.of(row)));
+        }
+        assertThat(mean.result()).isEqualTo(new java.math.BigDecimal("0.33333333"));
+    }
+
     @Test void aGlobalAggregateCannotAuthorizeAnotherMappingsTextIndex() {
         var aggregate = ValidationSelectedDeclarations.preflight(inputs("""
                 transforms: [{id: totals, from: input.orders, type: aggregate, key: [id], fields: {n: {count: true}}}]
