@@ -433,15 +433,50 @@ class PdkSinkPortTest {
                         response.setResults(List.of(Map.of("id", 101, "created_at", stored)));
                         consumer.accept(response);
                     });
+            for (var value : List.of(instant, carriedTimestamp(instant))) {
+                calls.clear();
+                for (var keys : List.of(List.of("id"), List.<String>of())) {
+                    try (var writer = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
+                            List.of("id", "created_at"), keys, () -> {})) {
+                        var peers = org.mockito.Mockito.mock(PdkJoinWriter.Peers.class);
+                        writer.reconcile(Map.of("id", 101, "created_at", value), 1, peers, () -> {});
+                        org.mockito.Mockito.verifyNoInteractions(peers);
+                    }
+                }
+                assertThat(calls).containsExactly("lookup", "lookup");
+            }
+        }
+    }
+
+    private static Object carriedTimestamp(java.time.Instant stamp) {
+        return TapEventCodec.decodeChange(TapInsertRecordEvent.create().table("orders")
+                .after(Map.of("stamp", new io.tapdata.entity.schema.value.TapDateTimeValue(
+                        new io.tapdata.entity.schema.value.DateTime(stamp)))),
+                new io.tapdata.entity.codec.TapCodecsRegistry(), PdkRowSchema.EMPTY).after().get("stamp");
+    }
+
+    @Test
+    void aProjectedNativeIdIsRecognizedOnReadback(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var id = new org.bson.types.ObjectId();
+        var carried = new io.tapstate.core.event.ConvertedValue(id.toHexString(), "OBJECT_ID", "TapStringValue", null, null);
+        try (var connector = PdkConnector.open("demo", ref, Map.of())) {
+            connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapStringValue.class,
+                    value -> "OBJECT_ID".equals(value.getOriginType()) ? new org.bson.types.ObjectId(value.getValue()) : value.getValue());
+            connector.functions().supportTransactionBeginFunction(ctx -> { throw new AssertionError("rewrote existing ID"); })
+                    .supportTransactionCommitFunction(ctx -> {}).supportTransactionRollbackFunction(ctx -> {})
+                    .supportQueryByAdvanceFilter((ctx, filter, table, consumer) -> {
+                        assertThat(filter.getMatch().get("id")).isEqualTo(id);
+                        var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                        response.setResults(List.of(Map.of("id", id)));
+                        consumer.accept(response);
+                    });
             for (var keys : List.of(List.of("id"), List.<String>of())) {
                 try (var writer = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
-                        List.of("id", "created_at"), keys, () -> {})) {
-                    var peers = org.mockito.Mockito.mock(PdkJoinWriter.Peers.class);
-                    writer.reconcile(Map.of("id", 101, "created_at", instant), 1, peers, () -> {});
-                    org.mockito.Mockito.verifyNoInteractions(peers);
+                        List.of("id"), keys, () -> {})) {
+                    writer.reconcile(Map.of("id", carried), 1, org.mockito.Mockito.mock(PdkJoinWriter.Peers.class), () -> {});
                 }
             }
-            assertThat(calls).containsExactly("lookup", "lookup");
         }
     }
 
@@ -465,17 +500,21 @@ class PdkSinkPortTest {
                         response.setResults(List.of());
                         consumer.accept(response);
                     });
-            var row = Map.<String, Object>of("id", 1, "created_at", java.time.Instant.parse("2026-12-15T10:22:33.123456Z"));
-            for (var keys : List.of(List.of("id"), List.<String>of())) {
-                try (var writer = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
-                        List.of("id", "created_at"), keys, () -> {})) {
-                    var peers = org.mockito.Mockito.mock(PdkJoinWriter.Peers.class);
-                    assertThatThrownBy(() -> writer.reconcile(row, 1, peers, () -> {}))
-                            .isInstanceOfSatisfying(TapstateException.class, failure -> {
-                                assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
-                                assertThat(failure.args()).containsEntry("detail", "Join target loses timestamp precision for created_at");
-                            });
-                    assertThat(calls).isEmpty();
+            var stamp = java.time.Instant.parse("2026-12-15T10:22:33.123456Z");
+            var carried = carriedTimestamp(stamp);
+            for (Object value : List.of(stamp, Map.of("rows", List.of(carried)), carried)) {
+                var row = Map.<String, Object>of("id", 1, "created_at", value);
+                for (var keys : List.of(List.of("id"), List.<String>of())) {
+                    try (var writer = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
+                            List.of("id", "created_at"), keys, () -> {})) {
+                        var peers = org.mockito.Mockito.mock(PdkJoinWriter.Peers.class);
+                        assertThatThrownBy(() -> writer.reconcile(row, 1, peers, () -> {}))
+                                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                                    assertThat(failure.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                                    assertThat(failure.args()).containsEntry("detail", "Join target loses timestamp precision for created_at");
+                                });
+                        assertThat(calls).isEmpty();
+                    }
                 }
             }
         }

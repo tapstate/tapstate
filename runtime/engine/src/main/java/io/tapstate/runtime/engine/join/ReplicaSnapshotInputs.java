@@ -84,7 +84,7 @@ public record ReplicaSnapshotInputs(JoinStoresBinding state, Map<String, Long> e
         }
 
         @Override public boolean tryProcessWatermark(int ordinal, Watermark watermark) {
-            if (!outgoing.isEmpty()) return drain();
+            if (!drain()) return false;
             String stream = axes.chainOn(watermark.key());
             var order = FrontierOrders.unpack(watermark.timestamp());
             if (order.seq() >= 0) return bounds.advance(ordinal, watermark, this::tryEmit);

@@ -165,7 +165,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                         && record.phase() == SrsReplicaControl.Phase.RESERVED;
                 boolean replayPhase = record.phase() == SrsReplicaControl.Phase.CATCHING_UP
                         || record.phase() == SrsReplicaControl.Phase.READY;
-                boolean expired = replayPhase && (!live || previous.failure(id.table()).isPresent())
+                boolean expired = replayPhase && (!live || failure != null)
                         && record.nextSequence() <= runtimeStores.log().bounds(
                                 io.tapstate.runtime.srs.SrsRingbuffer.ringName(capture.chainId(), id.table())).trimmedThrough();
                 boolean replace = record.keyVersion() != setting.keyVersion() || expired;
@@ -189,8 +189,10 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                     }
                     continue;
                 }
-                if (record.pendingWrite() != null
-                        || live && !replace && !record.handoffPending() && !waitingForInitialAnchor && !retryInitialization) continue;
+                boolean retryRejected = failure instanceof io.tapstate.spi.sink.SinkWriteNotApplied
+                        && previous.retryableRejection(id.table()).filter(record::equals).isPresent();
+                if (record.pendingWrite() != null || live && !replace && !record.handoffPending()
+                        && !waitingForInitialAnchor && !retryInitialization && !retryRejected) continue;
                 if (replace && !record.placement().rebuilding()) {
                     String rebuild = CanonicalHash.ofText(record.placement().homeJob() + "/" + id.table() + "/" + (record.generation() + 1));
                     var assigned = record.place(new SrsReplicaControl.Placement(record.placement().homeJob(), rebuild));
@@ -400,6 +402,8 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
     private Optional<Throwable> jobFailure(SrsReplicaId id) {
         var job = running.get(id);
         return job == null ? Optional.empty() : job.failure(id.table())
+                .filter(cause -> !(cause instanceof io.tapstate.spi.sink.SinkWriteNotApplied)
+                        || job.retryableRejection(id.table()).isEmpty())
                 .filter(cause -> !(cause instanceof SrsReplicaControlStore.InitialBuildDeferred))
                 .filter(cause -> !(cause instanceof InitializationFailed initialization) || initialization.missingTarget());
     }

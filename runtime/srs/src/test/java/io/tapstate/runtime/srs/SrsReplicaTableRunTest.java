@@ -228,6 +228,71 @@ class SrsReplicaTableRunTest {
     }
 
     @Test
+    void failedAsyncWriteRetainsItsTypedCauseOnTheIdleVertex() throws Exception {
+        var fixture = new Fixture(initial());
+        fixture.snapshot.add(row(1));
+        var cause = new TapstateException(io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE,
+                Map.of("chain", "chain"), null);
+        var rejection = new io.tapstate.spi.sink.SinkWriteNotApplied(cause);
+        fixture.target.rejection = rejection;
+        var member = Hazelcast.newHazelcastInstance(replicaMemberConfig());
+        try {
+            var job = SrsReplicaJob.submit(member, Map.of(MODEL.table(), () -> fixture.run(-1)));
+            await(() -> job.failure(MODEL.table()).isPresent());
+            assertThat(job.job().getFuture()).isNotDone();
+            assertThat(fixture.store.current.pendingWrite()).isNull();
+            assertThat(fixture.store.current.writer()).isNull();
+            assertThat(job.retryableRejection(MODEL.table())).isEmpty();
+            assertThat(job.failure(MODEL.table()).orElseThrow()).isSameAs(rejection).hasCause(cause);
+            job.job().cancel();
+        } finally {
+            member.shutdown();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void aSettledReplayRejectionGetsOneRetryPerAcknowledgedPosition(boolean catchingUp) throws Exception {
+        var fixture = new Fixture(initial().finishScan(OWNER, new SrsTableCheckpoint(MODEL, catchingUp ? 0 : -1)));
+        var member = Hazelcast.newHazelcastInstance(replicaMemberConfig());
+        try {
+            var job = SrsReplicaJob.submit(member, Map.of(MODEL.table(), () -> fixture.run(-1)));
+            if (!catchingUp) await(() -> fixture.store.current.phase() == SrsReplicaControl.Phase.READY);
+            fixture.forbidSnapshot = true;
+            var rejection = new io.tapstate.spi.sink.SinkWriteNotApplied(new TapstateException(
+                    io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", "chain"), null));
+            fixture.target.rejection = rejection;
+            fixture.change(0, new SrsItem(null, Op.INSERT, 1, null, Map.of("id", 1), 0, null, 1));
+            await(() -> job.retryableRejection(MODEL.table()).isPresent());
+            var first = job.retryableRejection(MODEL.table()).orElseThrow();
+            assertThat(first.phase()).isEqualTo(catchingUp ? SrsReplicaControl.Phase.CATCHING_UP : SrsReplicaControl.Phase.READY);
+            assertThat(first.nextSequence()).isZero();
+            assertThat(first.writer()).isNull();
+            fixture.target.rejection = null;
+            fixture.store.current = first.resume("retry", 1);
+            job.attach(MODEL.table(), () -> fixture.run(-1, "retry"));
+            await(() -> fixture.store.current.acknowledgedThrough() == 0);
+            assertThat(fixture.target.rows).containsOnlyKeys(1);
+            fixture.target.rejection = rejection;
+            fixture.change(1, new SrsItem(null, Op.INSERT, 2, null, Map.of("id", 2), 0, null, 1));
+            await(() -> job.retryableRejection(MODEL.table()).isPresent());
+            var second = job.retryableRejection(MODEL.table()).orElseThrow();
+            assertThat(second.nextSequence()).isOne();
+            fixture.store.current = second.resume("retry-next", 1);
+            job.attach(MODEL.table(), () -> fixture.run(-1, "retry-next"));
+            await(() -> job.failure(MODEL.table()).isPresent());
+            assertThat(job.retryableRejection(MODEL.table())).isEmpty();
+            assertThat(job.failure(MODEL.table())).contains(rejection);
+            assertThat(fixture.store.current.nextSequence()).isOne();
+            assertThat(fixture.store.current.generation()).isEqualTo(first.generation());
+            assertThat(fixture.target.rows).containsOnlyKeys(1);
+            job.job().cancel();
+        } finally {
+            member.shutdown();
+        }
+    }
+
+    @Test
     void theOriginalJetVertexResumesAfterTheCommittedHandoffResponseIsLost() throws Exception {
         var member = Hazelcast.newHazelcastInstance(replicaMemberConfig());
         try {
@@ -399,8 +464,11 @@ class SrsReplicaTableRunTest {
 
     private static final class Target implements SinkWriter {
         private final Map<Integer, Map<String, Object>> rows = new TreeMap<>();
+        private volatile RuntimeException rejection;
         private int writeCalls;
         @Override public CompletableFuture<WriteResult> write(List<Envelope> records) {
+            var failure = rejection;
+            if (failure != null) return CompletableFuture.failedFuture(failure);
             writeCalls++;
             for (var event : records) {
                 if (event.op() == Op.DELETE) rows.remove((Integer) event.before().get("id"));

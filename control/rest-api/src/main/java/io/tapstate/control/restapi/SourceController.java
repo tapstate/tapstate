@@ -1,5 +1,8 @@
 package io.tapstate.control.restapi;
 
+import io.tapstate.control.core.AuditContext;
+import io.tapstate.control.core.AuditGate;
+import io.tapstate.control.core.ControlOperations;
 import io.tapstate.control.core.SchemaDiscoveryService;
 import io.tapstate.control.core.SchemaReport;
 import io.tapstate.control.core.SourceSchemaQueryService;
@@ -34,16 +37,19 @@ class SourceController {
 
     private static final String QUOTED_HASH = "\"[0-9a-f]{64}\"";
 
+    private final AuditGate audit;
     private final SourceProjectionService sources;
     private final SourceSchemaQueryService schemas;
     private final ObjectProvider<SourceLogQueryService> sharedLogs;
     private final ObjectProvider<SchemaDiscoveryService> discovery;
 
     SourceController(
+            AuditGate audit,
             SourceProjectionService sources,
             SourceSchemaQueryService schemas,
             ObjectProvider<SourceLogQueryService> sharedLogs,
             ObjectProvider<SchemaDiscoveryService> discovery) {
+        this.audit = Objects.requireNonNull(audit, "audit");
         this.sources = Objects.requireNonNull(sources, "sources");
         this.schemas = Objects.requireNonNull(schemas, "schemas");
         this.sharedLogs = Objects.requireNonNull(sharedLogs, "sharedLogs");
@@ -140,7 +146,9 @@ class SourceController {
             @PathVariable("table") String table, @RequestParam("capture") String capture, @RequestBody ReplicaEdit edit) {
         var queries = sharedLogs.getIfAvailable();
         return queries == null ? ResponseEntity.notFound().build()
-                : ResponseEntity.of(queries.updateReplica(id, capture, table, edit.enabled(), edit.rowKey(), edit.expectedKeyVersion()));
+                : audit.dispatch(ControlOperations.SOURCE_UPDATE, new AuditContext(AuthenticatedCaller.subject(), id),
+                        () -> ResponseEntity.of(queries.updateReplica(id, capture, table,
+                                edit.enabled(), edit.rowKey(), edit.expectedKeyVersion())));
     }
 
     record ReplicaRebuild(long expectedKeyVersion, long expectedGeneration, long configurationRevision) {}
@@ -150,8 +158,10 @@ class SourceController {
     ResponseEntity<SourceLogViews.Replica> rebuildReplica(@PathVariable("id") String id,
             @PathVariable("table") String table, @RequestParam("capture") String capture, @RequestBody ReplicaRebuild request) {
         var queries = sharedLogs.getIfAvailable();
-        return queries == null ? ResponseEntity.notFound().build() : ResponseEntity.of(queries.rebuildReplica(id,
-                capture, table, request.expectedKeyVersion(), request.expectedGeneration(), request.configurationRevision()));
+        return queries == null ? ResponseEntity.notFound().build()
+                : audit.dispatch(ControlOperations.SOURCE_UPDATE, new AuditContext(AuthenticatedCaller.subject(), id),
+                        () -> ResponseEntity.of(queries.rebuildReplica(id, capture, table,
+                                request.expectedKeyVersion(), request.expectedGeneration(), request.configurationRevision())));
     }
 
     @Verb("source.update")

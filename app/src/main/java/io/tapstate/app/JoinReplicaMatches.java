@@ -253,8 +253,8 @@ final class JoinReplicaMatches {
     Map<String, Object> peerImage(Map<String, Object> stored) {
         var image = new LinkedHashMap<>(stored);
         for (var field : plan.outputFields()) {
-            if (stored.get(field.name()) instanceof Number original
-                    && Expressions.coerce(original, field.type()) instanceof Number converted
+            if (stored.get(field.name()) instanceof Number original && !nonFinite(original)
+                    && Expressions.coerce(original, field.type()) instanceof Number converted && !nonFinite(converted)
                     && !original.equals(converted)
                     && new BigDecimal(original.toString()).compareTo(new BigDecimal(converted.toString())) == 0) {
                 image.put(field.name(), converted);
@@ -287,14 +287,12 @@ final class JoinReplicaMatches {
             for (var field : plan.outputFields()) {
                 Object value;
                 if (field.from() instanceof Expr.Column) {
-                    // A direct projection must keep the origin of each nested value for the sink.
                     value = Expressions.evaluate(field.from(), sources);
-                    if (value instanceof ConvertedValue carrier) value = carrier.value();
                 } else {
                     if (logical == null) logical = logicalRows(sources);
                     value = Expressions.evaluate(field.from(), logical);
                 }
-                row.put(field.name(), Expressions.coerce(value, field.type()));
+                row.put(field.name(), project(value, field.type()));
             }
             stage.accept(new Result(List.copyOf(path), Collections.unmodifiableMap(row)));
             return;
@@ -349,8 +347,24 @@ final class JoinReplicaMatches {
         return exact ? values : Map.of();
     }
 
+    private static Object project(Object value, TapstateType type) {
+        if (!(value instanceof ConvertedValue carrier)) return Expressions.coerce(value, type);
+        var raw = carrier.value();
+        var projected = Expressions.coerce(raw, type);
+        // A changed SQL type cannot reuse the source codec. Containers already carry their leaves.
+        // Numeric contributions use SQL equality, including decimal scale normalization.
+        if (raw instanceof Number || raw instanceof Map<?, ?> || raw instanceof List<?> || !raw.equals(projected))
+            return projected;
+        return carrier;
+    }
+
+    private static boolean nonFinite(Number value) {
+        return value instanceof Double d && !Double.isFinite(d) || value instanceof Float f && !Float.isFinite(f);
+    }
+
     private static Object logical(Object raw) {
         var value = ConvertedValue.unwrap(raw);
+        if (value instanceof Number number && nonFinite(number)) return number.doubleValue();
         if (value instanceof Number) return ((BigDecimal) Expressions.coerce(value, TapstateType.DECIMAL)).stripTrailingZeros();
         if (value instanceof byte[] bytes) return new Bytes((byte) 0, bytes);
         return value;

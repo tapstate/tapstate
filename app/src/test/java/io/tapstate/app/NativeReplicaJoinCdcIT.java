@@ -45,6 +45,7 @@ import static org.awaitility.Awaitility.await;
 @RequiresDocker
 @RequiresCloudReleaseInputs
 class NativeReplicaJoinCdcIT {
+    private static final org.bson.types.ObjectId ORDER_REF = new org.bson.types.ObjectId("0123456789abcdef01234567");
     @TempDir Path work;
 
     @Test void signedCountedJoinKeepsDuplicateResultsThroughCdcAndRestart() throws Exception {
@@ -70,7 +71,7 @@ class NativeReplicaJoinCdcIT {
                 var database = raw.getDatabase(storage.masterDatabase());
                 var facts = database.getCollection("orders");
                 var dimensions = database.getCollection("customers");
-                facts.insertOne(new Document("_id", 101L).append("code", "C7").append("amount", 45L));
+                facts.insertOne(new Document("_id", 101L).append("code", "C7").append("amount", 45L).append("native_ref", ORDER_REF));
                 dimensions.insertMany(List.of(new Document("_id", 7L).append("code", "C7").append("name", "Alice"),
                         new Document("_id", 8L).append("code", "C7").append("name", "Alice")));
                 for (String table : List.of("orders", "customers")) database.runCommand(new Document("collMod", table)
@@ -90,6 +91,7 @@ class NativeReplicaJoinCdcIT {
                 var code = new SourceField("code", "string", TapstateType.STRING);
                 port.schemas().save(new DiscoveredSourceModel("join_input", "mongodb", System.currentTimeMillis(),
                         new SourceModel(List.of(new SourceTable("orders", List.of(id, code,
+                                new SourceField("native_ref", "OBJECT_ID", TapstateType.STRING),
                                 new SourceField("amount", "long", TapstateType.INT64)), List.of("_id"), List.of()),
                                 new SourceTable("customers", List.of(id, code,
                                         new SourceField("name", "string", TapstateType.STRING)), List.of("_id"), List.of())))));
@@ -104,7 +106,7 @@ class NativeReplicaJoinCdcIT {
                             type: join
                             from: {o: orders, c: customers}
                             engine: builtin
-                            sql: SELECT o.amount AS amount, c.name AS customer_name FROM o LEFT JOIN c ON o.code = c.code
+                            sql: SELECT o.amount AS amount, o.native_ref AS order_ref, c.name AS customer_name FROM o LEFT JOIN c ON o.code = c.code
                         serve:
                           from: joined
                           sync:
@@ -138,7 +140,7 @@ class NativeReplicaJoinCdcIT {
                 expectRows(targets, List.of(row(46L, "Bob"), row(46L, "Carol")));
                 facts.deleteOne(new Document("_id", 101L));
                 expectRows(targets, List.of());
-                facts.insertOne(new Document("_id", 102L).append("code", "missing").append("amount", 99L));
+                facts.insertOne(new Document("_id", 102L).append("code", "missing").append("amount", 99L).append("native_ref", ORDER_REF));
                 expectRows(targets, List.of(row(99L, null)));
                 await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
                         assertThat(progress.find(scope).into(new ArrayList<>())).hasSize(2).allSatisfy(checkpoint ->
@@ -149,7 +151,7 @@ class NativeReplicaJoinCdcIT {
     }
 
     private static Document row(long amount, String name) {
-        return new Document("amount", amount).append("customer_name", name);
+        return new Document("amount", amount).append("order_ref", ORDER_REF).append("customer_name", name);
     }
 
     private static void expectRows(List<MongoCollection<Document>> targets, List<Document> expected) {

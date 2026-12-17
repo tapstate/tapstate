@@ -155,7 +155,12 @@ public final class PdkJoinWriter implements AutoCloseable {
                     var value = raw.get(field);
                     var expected = projection.get(field);
                     // The containing row can be an array even for a scalar lookup.
-                    if (expected instanceof Map<?, ?> || expected instanceof List<?>
+                    if (expected instanceof ConvertedValue carrier && carrier.value() instanceof Instant instant
+                            && instant.equals(timestampValue(value))) {
+                        stored.put(field, expected);
+                        continue;
+                    }
+                    if (expected instanceof ConvertedValue || expected instanceof Map<?, ?> || expected instanceof List<?>
                             || keys.isEmpty() && (value instanceof Map<?, ?> || value instanceof List<?>)) {
                         // Decoding without the source schema can collapse a native identifier and
                         // its text. Compare the actual driver values before retaining a preimage.
@@ -172,8 +177,7 @@ public final class PdkJoinWriter implements AutoCloseable {
                     if (expected instanceof Instant) {
                         // The lookup already applied the destination offset. Interpret its
                         // local carrier through the PDK without applying a second zone.
-                        value = value instanceof java.time.LocalDateTime local
-                                ? new DateTime(local).toInstant() : timestampValue(value);
+                        value = timestampValue(value);
                     } else if (value != null && (expected instanceof Bytes
                             || expected instanceof Map<?, ?> || expected instanceof List<?>)) {
                         var decoded = TapEventCodec.row(Map.of(field, value), connector.conversions(), PdkRowSchema.EMPTY);
@@ -277,16 +281,25 @@ public final class PdkJoinWriter implements AutoCloseable {
                 ? new TapDateTimeValue(new DateTime(instant)) : value);
         var encoded = TapEventCodec.mutable(values, connector.conversions(), table.getNameFieldMap());
         // Check the actual destination codec before even looking up the affected group.
-        row.forEach((field, value) -> {
-            if (value instanceof Instant expected && timestampValue(encoded.get(field)) instanceof Instant actual
-                    && !expected.equals(actual)) {
-                throw refused("Join target loses timestamp precision for " + field);
-            }
-        });
+        row.forEach((field, value) -> checkTimestamps(field, value, encoded.get(field)));
         return encoded;
     }
 
+    private void checkTimestamps(String field, Object value, Object encoded) {
+        if (value instanceof ConvertedValue carrier) value = carrier.value();
+        if (value instanceof Map<?, ?> map && encoded instanceof Map<?, ?> target) {
+            map.forEach((key, child) -> checkTimestamps(field, child, target.get(key)));
+        } else if (value instanceof List<?> list && encoded instanceof List<?> target) {
+            for (int i = 0; i < Math.min(list.size(), target.size()); i++)
+                checkTimestamps(field, list.get(i), target.get(i));
+        } else if (value instanceof Instant expected && timestampValue(encoded) instanceof Instant actual
+                && !expected.equals(actual)) {
+            throw refused("Join target loses timestamp precision for " + field);
+        }
+    }
+
     private static Object timestampValue(Object value) {
+        if (value instanceof java.time.LocalDateTime local) return new DateTime(local).toInstant();
         if (value instanceof java.time.ZonedDateTime zoned) return zoned.toInstant();
         if (value instanceof java.util.Date date
                 && (date.getClass() == java.util.Date.class || date instanceof java.sql.Timestamp))

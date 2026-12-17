@@ -88,7 +88,7 @@
     },
     "srs-replica-control": {
       "goal": "Restore the exact replica mapping and effective authority and keep unrelated replicas available.",
-      "entry": "Read the current control record, its Job placement and durable target ACK. A reserved mapping without an installed first generation waits for a verified retained checkpoint on its original capture and then starts at that checkpoint. Rebuild in the same collection only after proving ownership and ending older writes. A transferred table resumes from the next sequence in its recorded active Job. A settled connector result proving no writes for the entire pending operation permits removing only that intent while retaining the ACK. Partial, timed-out and unknown outcomes retain their intent. Version 1 records remain readable. Enable version 2 only after legacy replica writers drain under the CACHE version gate. Roll back only to a binary that supports version 2.",
+      "entry": "Read the current control record, its Job placement and durable target ACK. A reserved mapping without an installed first generation waits for a verified retained checkpoint on its original capture and then starts at that checkpoint. Rebuild in the same collection only after proving ownership and ending older writes. A transferred table resumes from the next sequence in its recorded active Job. A settled connector result proving no writes for the entire pending operation permits removing only that intent while retaining the ACK. A running table vertex can retry one settled replay rejection at the same generation and ACK after the old writer releases its authority. A second rejection at that position remains visible for manual recovery. Partial, timed-out and unknown outcomes retain their intent. Version 1 records remain readable. Enable version 2 only after legacy replica writers drain under the CACHE version gate. Roll back only to a binary that supports version 2.",
       "prerequisites": [
         "The control record belongs to the original CACHE instance and resolved Source, capture binding and table.",
         "Resume requires the corresponding confirmed target progress and source or log evidence."
@@ -2036,7 +2036,7 @@
     {
       "id": "mongo.cache.srs_replica_control",
       "resourceVersion": 2,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
@@ -2054,6 +2054,8 @@
       "consistency": "srs-replica-control",
       "growth": "One bounded control record per replica including its original mapping and current scan, readiness and handoff facts. Store the home and active logical Job identities as two fixed-size values. A retry or generation change does not create another mapping or keep per-attempt history.",
       "evidence": [
+        "app/src/test/java/io/tapstate/app/NativeSrsReplicaCoordinatorTest.java",
+        "runtime/srs/src/test/java/io/tapstate/runtime/srs/SrsReplicaTableRunTest.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsChainStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",

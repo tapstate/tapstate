@@ -140,9 +140,17 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
                 interrupted.ifPresent(changes::accept);
                 load = candidate;
             } catch (RuntimeException | Error failed) {
-                if (!coordinated) peers.forEach(JoinReplicaFullLoad::close);
-                candidate.close();
+                if (!coordinated) peers.forEach(peer -> closeAfterFailure(peer, failed));
+                closeAfterFailure(candidate, failed);
                 throw failed;
+            }
+        }
+
+        private static void closeAfterFailure(JoinReplicaFullLoad handle, Throwable failure) {
+            try {
+                handle.close();
+            } catch (RuntimeException | Error cleanup) {
+                if (cleanup != failure) failure.addSuppressed(cleanup);
             }
         }
 

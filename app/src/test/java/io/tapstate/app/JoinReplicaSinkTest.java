@@ -40,7 +40,15 @@ class JoinReplicaSinkTest {
         exercise(complete, rejected, false);
     }
 
+    @Test void failedCoordinationClosesEachWriterOnceAndKeepsTheFirstFailure() throws Exception {
+        exercise(false, false, false, true);
+    }
+
     private static void exercise(boolean complete, boolean rejected, boolean missing) throws Exception {
+        exercise(complete, rejected, missing, false);
+    }
+
+    private static void exercise(boolean complete, boolean rejected, boolean missing, boolean failCoordination) throws Exception {
         var scope = new PipelineIntentScope("cluster", 1, "cache", "shop", 1);
         var run = new SrsConsumerRun(scope, "chain", "src", 1, "member", "boot", 1, 1, 1);
         var binding = new PipelineCaptureBindings.LoggedSource(run, 1, Map.of("orders", -1L));
@@ -84,6 +92,29 @@ class JoinReplicaSinkTest {
                 (ignored, pipeline, step) -> new MapJoinStores(), sink, "actual-target");
         try (var local = mockStatic(PdkSinkWriterFactory.class)) {
             local.when(PdkSinkWriterFactory::localMember).thenReturn(member);
+            if (failCoordination) {
+                var first = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
+                var second = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
+                var failure = new IllegalStateException("coordination refused");
+                var cleanup = new IllegalStateException("peer close failed");
+                doThrow(failure).when(results).coordinate(anyList());
+                doThrow(cleanup).when(second).close();
+                var matches = prepared.matches();
+                var otherStore = mock(MongoJoinResultStore.class);
+                when(prepared.openHandle(any(), any(), any(), any())).thenReturn(
+                        new JoinReplicaFullLoad("shop", matches, results, List.of(), first, Runnable::run, null),
+                        new JoinReplicaFullLoad("shop", matches, otherStore,
+                                List.of(), second, Runnable::run, null));
+                var outputs = List.of(factory.current().getFirst(), new JoinReplicaSink.Output(sink, "peer"));
+                var multi = new JoinReplicaSink("wide", plan, List.of("id"), factory.inputs(), factory.stores(), outputs, List.of());
+                try (var writer = multi.getEx()) {
+                    org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.write(List.of()))
+                            .isSameAs(failure).hasSuppressedException(cleanup);
+                }
+                verify(first).close();
+                verify(second).close();
+                return;
+            }
             try (var writer = factory.getEx()) {
                 var row = Envelope.read(0, "wide", Map.of("id", 42), null);
                 if (rejected) {

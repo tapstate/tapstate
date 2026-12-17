@@ -37,8 +37,9 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         output = step;
         var all = new java.util.ArrayList<>(peers);
         all.add(this);
-        targets = List.copyOf(all);
+        var coordinated = List.copyOf(all);
         store.coordinate(peers.stream().map(peer -> peer.store).toList());
+        targets = coordinated;
     }
 
     void append(io.tapstate.spi.sink.SinkWriter writer) { histories.add(writer); }

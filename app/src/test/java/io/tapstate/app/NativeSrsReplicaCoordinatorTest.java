@@ -208,6 +208,56 @@ class NativeSrsReplicaCoordinatorTest {
     }
 
     @Test
+    void aLostInitialBuildRaceDefersToFreshControlWithoutWriting() {
+        var fixture = new Fixture();
+        var reserved = SrsReplicaControl.reserved(ID, ID.shortName(0), 1).place(HOME);
+        var table = new NativeSrsReplicaTable(fixture.member, mock(SrsStores.class), fixture.controls,
+                fixture.sourcePort, mock(io.tapstate.adapters.pdk.PdkSinkPort.class));
+        var input = new NativeSrsReplicaTable.ReplicaSource(CHAIN, TABLE, null);
+        when(fixture.controls.beginInitialBuild(reserved, "owner", 1, CHAIN)).thenReturn(java.util.Optional.empty());
+        var failure = org.assertj.core.api.Assertions.catchThrowable(() -> table.beginBuild(reserved, "owner", 1, input));
+        assertThat(failure).isInstanceOf(SrsReplicaControlStore.InitialBuildDeferred.class);
+        fixture.recordJobFailure(failure);
+        fixture.coordinator.requireHealthy(ID, CHAIN);
+        verify(fixture.controls, never()).replace(any(), any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void aDrainedRejectedWriteDoesNotLeaveAnIdleLiveVertexStuck() {
+        var fixture = new Fixture();
+        var drained = new SrsReplicaControl(ID, ID.shortName(0), 4, 1, 1, SrsReplicaControl.Phase.READY,
+                null, null, ANCHOR, 0L, 2, HOME);
+        fixture.held(drained);
+        when(fixture.log.bounds(anyString())).thenReturn(new SrsLogBounds(8, -1));
+        var chain = mock(SrsChainState.class);
+        when(chain.captureId()).thenReturn(CAPTURE);
+        when(chain.servingTables()).thenReturn(java.util.Set.of(TABLE));
+        when(chain.epoch()).thenReturn(1L);
+        when(chain.checkpoint()).thenReturn(new SrsCaptureCheckpoint(new io.tapstate.core.event.ChainPosition(
+                new io.tapstate.core.event.SourceOrder(1, 0), "offset"), Map.of(TABLE, ANCHOR)));
+        when(fixture.chains.load(CHAIN)).thenReturn(java.util.Optional.of(chain));
+        var job = fixture.recordJobFailure(new io.tapstate.spi.sink.SinkWriteNotApplied(
+                new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", CHAIN), null)));
+        when(job.retryableRejection(TABLE)).thenReturn(java.util.Optional.of(drained));
+        fixture.coordinator.requireHealthy(ID, CHAIN);
+        var live = mock(com.hazelcast.jet.Job.class);
+        when(job.job()).thenReturn(live);
+        when(live.getFuture()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+        var jobs = (Map<String, io.tapstate.runtime.srs.SrsReplicaJob>)
+                org.springframework.test.util.ReflectionTestUtils.getField(fixture.coordinator, "jobs");
+        jobs.put(HOME.homeJob(), job);
+        fixture.reconcile();
+        when(job.retryableRejection(TABLE)).thenReturn(java.util.Optional.empty());
+        fixture.reconcile();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> fixture.coordinator.requireHealthy(ID, CHAIN))
+                .isInstanceOf(io.tapstate.spi.sink.SinkWriteNotApplied.class);
+        verify(job).attach(eq(TABLE), any());
+        verify(fixture.controls, never()).beginBuild(any(), any());
+        verify(live, never()).cancel();
+    }
+
+    @Test
     void aFailedFactoryReleasesOnlyTheNewWriterWithoutMovingItsAck() {
         var fixture = new Fixture();
         var owned = new SrsReplicaControl(ID, ID.shortName(0), 2, 1, 1, SrsReplicaControl.Phase.READY,
@@ -285,12 +335,13 @@ class NativeSrsReplicaCoordinatorTest {
         }
 
         @SuppressWarnings("unchecked")
-        void recordJobFailure(Throwable failure) {
+        io.tapstate.runtime.srs.SrsReplicaJob recordJobFailure(Throwable failure) {
             var job = mock(io.tapstate.runtime.srs.SrsReplicaJob.class);
             when(job.failure(TABLE)).thenReturn(java.util.Optional.of(failure));
             var running = (Map<SrsReplicaId, io.tapstate.runtime.srs.SrsReplicaJob>)
                     org.springframework.test.util.ReflectionTestUtils.getField(coordinator, "running");
             running.put(ID, job);
+            return job;
         }
 
         void held(SrsReplicaControl original) {

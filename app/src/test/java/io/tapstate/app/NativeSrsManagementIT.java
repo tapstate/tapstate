@@ -69,6 +69,58 @@ class NativeSrsManagementIT {
     @TempDir
     Path work;
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(180)
+    void replicaWritesRequireOneAttributedAuditBeforeExecution(boolean rebuild) throws Exception {
+        withApp("srs_audit", Set.of(TABLE), fixture -> {
+            String capture = (String) fixture.get(SOURCE_PATH).get("capture");
+            String path = SOURCE_PATH + "/replicas/" + TABLE;
+            String query = "?capture=" + capture;
+            await().atMost(BOUND).ignoreException(HttpClientErrorException.NotFound.class)
+                    .untilAsserted(() -> assertThat(fixture.get(path + query)).containsEntry("state", "EXCLUDED"));
+            if (rebuild) fixture.updateReplica(TABLE, capture);
+            var original = rebuild ? fixture.ready(TABLE, capture) : fixture.get(path + query);
+            var audit = SystemCollections.CONFIG_AUDIT.on(fixture.configuration());
+            var attempts = new Document("operationId", "source.update").append("resourceId", "input")
+                    .append("principal", fixture.subject());
+            long before = audit.countDocuments(attempts);
+            Runnable action = rebuild
+                    ? () -> fixture.http().post().uri(path + "/rebuild" + query).header(SOURCE_PAGE_PROBE, "true")
+                            .contentType(MediaType.APPLICATION_JSON).body(Map.of("expectedKeyVersion", original.get("keyVersion"),
+                                    "expectedGeneration", original.get("generation"),
+                                    "configurationRevision", original.get("configurationRevision")))
+                            .retrieve().toBodilessEntity()
+                    : () -> fixture.http().put().uri(path + query).header(SOURCE_PAGE_PROBE, "true")
+                            .contentType(MediaType.APPLICATION_JSON).body(Map.of("enabled", true)).retrieve().toBodilessEntity();
+            assertAuditRefusal(fixture, action);
+            assertThat(fixture.get(path + query)).containsEntry("state", original.get("state"));
+            assertThat(audit.countDocuments(attempts)).isEqualTo(before);
+            action.run();
+            assertThat(sourcePageCommands.get().collectionCommands()).containsEntry("insert:audit", 1);
+            assertThat(audit.countDocuments(attempts)).isEqualTo(before + 1);
+            await().atMost(BOUND).untilAsserted(() -> {
+                var settled = fixture.get(path + query);
+                assertThat(settled).containsEntry("state", "READY");
+                if (rebuild) assertThat(number(settled, "generation")).isGreaterThan(number(original, "generation"));
+            });
+        });
+    }
+
+    private void assertAuditRefusal(Fixture fixture, Runnable action) {
+        var config = fixture.configuration();
+        config.runCommand(new Document("collMod", "audit")
+                .append("validator", new Document("operationId", new Document("$ne", "source.update"))));
+        try {
+            assertThatThrownBy(action::run).isInstanceOfSatisfying(RestClientResponseException.class,
+                    failure -> assertThat(failure.getResponseBodyAsString()).contains("TS0210015"));
+            assertThat(sourcePageCommands.get().collectionCommands()).containsEntry("insert:audit", 1)
+                    .doesNotContainKeys("update:srs_replica_settings", "update:srs_replica_control");
+        } finally {
+            config.runCommand(new Document("collMod", "audit").append("validator", new Document()));
+        }
+    }
+
     @Test
     @Timeout(180)
     void rebuildKeepsThePhysicalReplicaAndDoesNotResetItsSibling() throws Exception {
@@ -653,11 +705,12 @@ class NativeSrsManagementIT {
     private Fixture fixture(ConfigurableApplicationContext app, NativeAppStorage binding, MongoClient mongo,
             MongoDatabase source, Set<String> tables, boolean preImage) {
         NativeAppStorage.awaitBusiness(app);
-        var token = NativeAppStorage.business(app).getBean(TokenService.class).create(Scope.WRITE);
+        var tokens = NativeAppStorage.business(app).getBean(TokenService.class);
+        var token = tokens.create(Scope.WRITE);
         var http = RestClient.builder().baseUrl("http://127.0.0.1:"
                 + ((WebServerApplicationContext) app).getWebServer().getPort())
                 .defaultHeader("Authorization", "Bearer " + token).build();
-        return new Fixture(http, source, mongo.getDatabase(binding.masterDatabase()), mongo.getDatabase(binding.cacheDatabase()),
+        return new Fixture(http, tokens.authenticate(token).orElseThrow().subject(), source, mongo.getDatabase(binding.masterDatabase()), mongo.getDatabase(binding.cacheDatabase()),
                 mongo.getDatabase(binding.configurationDatabase()), tables, preImage,
                 NativeAppStorage.business(app).getBean(ThreeLayerStorePort.class));
     }
@@ -680,7 +733,7 @@ class NativeSrsManagementIT {
 
     private record PausedBoundary(String chain, String consumer, Document cursor) {}
 
-    private record Fixture(RestClient http, MongoDatabase source, MongoDatabase target, MongoDatabase cache,
+    private record Fixture(RestClient http, String subject, MongoDatabase source, MongoDatabase target, MongoDatabase cache,
             MongoDatabase configuration, Set<String> tables, boolean preImage, ThreeLayerStorePort port) {
 
         MongoCollection<Document> source(String table) { return source.getCollection(table); }

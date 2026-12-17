@@ -23,6 +23,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.function.Supplier;
 
 /** Member-local Jet vertices for replica tables. Durable table authority is supplied by the caller. */
@@ -90,6 +91,11 @@ public final class SrsReplicaJob {
 
     public Optional<Throwable> failure(String table) { return slot(table).failure(); }
 
+    /** Exact drained control eligible for one reattachment at this replay position. */
+    public Optional<SrsReplicaControl> retryableRejection(String table) {
+        return slot(table).retryableRejection();
+    }
+
     private Slot slot(String table) {
         Slot found = slots.get(table);
         if (found == null) throw new IllegalArgumentException("replica vertex is absent");
@@ -107,6 +113,8 @@ public final class SrsReplicaJob {
         private boolean active;
         private boolean ended;
         private Throwable failure;
+        private SrsReplicaControl retryable;
+        private SrsReplicaControl lastRetry;
         private Handoff handoff;
 
         private Slot(Supplier<SrsReplicaTableRun> factory) {
@@ -122,6 +130,8 @@ public final class SrsReplicaJob {
 
         synchronized void attach(Supplier<SrsReplicaTableRun> factory) {
             if (ended || active || next != null) throw fenced();
+            if (retryable != null) lastRetry = retryable;
+            retryable = null;
             failure = null;
             next = Objects.requireNonNull(factory, "factory");
         }
@@ -137,6 +147,10 @@ public final class SrsReplicaJob {
 
         synchronized Optional<Throwable> failure() { return Optional.ofNullable(failure); }
 
+        synchronized Optional<SrsReplicaControl> retryableRejection() {
+            return Optional.ofNullable(retryable);
+        }
+
         synchronized void drained(SrsReplicaControl result) {
             Handoff request = handoff;
             handoff = null;
@@ -144,7 +158,14 @@ public final class SrsReplicaJob {
             request.result().complete(result);
         }
 
-        synchronized void failed(Throwable cause) {
+        synchronized void failed(Throwable cause, SrsReplicaControl drained) {
+            if (cause instanceof io.tapstate.spi.sink.SinkWriteNotApplied && drained != null
+                    && drained.writer() == null && drained.pendingWrite() == null
+                    && (drained.phase() == SrsReplicaControl.Phase.CATCHING_UP || drained.phase() == SrsReplicaControl.Phase.READY)
+                    && (lastRetry == null || drained.generation() != lastRetry.generation()
+                            || drained.acknowledgedThrough() != lastRetry.acknowledgedThrough())) {
+                retryable = drained;
+            }
             Handoff request = handoff;
             handoff = null;
             active = false;
@@ -154,7 +175,7 @@ public final class SrsReplicaJob {
 
         synchronized void end() {
             ended = true;
-            if (handoff != null) failed(fenced());
+            if (handoff != null) failed(fenced(), null);
             next = null;
         }
     }
@@ -234,12 +255,17 @@ public final class SrsReplicaJob {
                     work = null;
                     return false;
                 }
+                Throwable cause = failure;
+                while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
+                SrsReplicaControl drained = null;
                 try {
+                    var failedRun = run;
                     closeRun();
+                    if (failedRun != null) drained = failedRun.control();
                 } catch (RuntimeException closeFailure) {
-                    if (closeFailure != failure) failure.addSuppressed(closeFailure);
+                    if (closeFailure != cause) cause.addSuppressed(closeFailure);
                 }
-                slot.failed(failure);
+                slot.failed(cause, drained);
             }
             return false;
         }

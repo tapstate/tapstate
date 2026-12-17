@@ -37,6 +37,21 @@ class ReplicaSnapshotInputsTest {
         assertThat(take()).containsExactly(customers);
     }
 
+    @Test void aDifferentBoundAfterBackpressureIsNotMistakenForARetry() throws Exception {
+        gather.init(outbox, new TestProcessorContext());
+        var orders = marker("orders", 4);
+        var customers = marker("customers", 6);
+        var change = new Watermark(FrontierOrders.pack("orders", new SourceOrder(4, 0)), axes.axisOf("orders"));
+        assertThat(gather.tryProcessWatermark(0, orders)).isTrue();
+        assertThat(gather.tryProcessWatermark(1, customers)).isTrue();
+        assertThat(gather.tryProcessWatermark(2, customers)).isFalse();
+        assertThat(take()).containsExactly(orders);
+        assertThat(gather.tryProcessWatermark(0, change)).isFalse();
+        assertThat(take()).containsExactly(customers);
+        assertThat(gather.tryProcessWatermark(0, change)).isTrue();
+        assertThat(take()).containsExactly(change);
+    }
+
     @Test void onlyTheFactReachesThePrivateWriterAndCannotCarryEarlyProgress() throws Exception {
         gather.init(outbox, new TestProcessorContext());
         var customer = Envelope.read(7, "customers", Map.of("id", 1), null).withOrder(SourceOrder.snapshotRow(6));

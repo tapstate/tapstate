@@ -88,12 +88,75 @@ class JoinReplicaMatchesTest {
                 .containsEntry("detail", document).containsEntry("display_label", "ALICE"));
     }
 
+    @Test void directScalarProjectionRetainsTheNativeIdInBothTargetModes() {
+        var plan = SqlFrontEnd.derive("SELECT o.label AS native_id FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        assertThat(matches.prepare()).isTrue();
+        var id = new ConvertedValue("0123456789abcdef01234567", "OBJECT_ID", "TapStringValue", null, null);
+        for (var keys : List.of(List.<String>of(), List.of("native_id"))) {
+            var store = mock(MongoJoinResultStore.class);
+            var load = new JoinReplicaFullLoad("shop", matches, store, keys,
+                    mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
+                    new io.tapstate.runtime.engine.join.MapJoinStores());
+            assertThat(load.fact("42", Map.of("label", id, "code", "C8"))).isTrue();
+            var change = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
+            verify(store).stage(change.capture());
+            assertThat(io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(change.getValue().row()))
+                    .containsEntry("native_id", id);
+        }
+    }
+
+    @Test void carriedDecimalsWithDifferentScaleShareOneTargetCount() {
+        var plan = SqlFrontEnd.derive("SELECT o.hub FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
+                new SrsReplicaScan.Budget(1, 4096));
+        assertThat(matches.prepare()).isTrue();
+        var store = mock(MongoJoinResultStore.class);
+        var load = new JoinReplicaFullLoad("shop", matches, store, List.of(),
+                mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run,
+                new io.tapstate.runtime.engine.join.MapJoinStores());
+        for (String amount : List.of("45.0", "45.00")) {
+            var decimal = new ConvertedValue(new java.math.BigDecimal(amount), "decimal", "TapNumberValue", null, null);
+            assertThat(load.fact(amount, Map.of("hub", decimal, "code", "C8"))).isTrue();
+        }
+        var changes = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
+        verify(store, times(2)).stage(changes.capture());
+        assertThat(changes.getAllValues()).extracting(MongoJoinResultStore.Change::identity).containsOnly(changes.getValue().identity());
+    }
+
+    @Test void nonFiniteKeysUseTheSameEqualityForMatchingAndReverseReferences() {
+        var plan = SqlFrontEnd.derive("SELECT o.id FROM orders o JOIN customers c ON o.hub=c.hub", TABLES);
+        var scan = mock(SrsReplicaScan.class);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), scan,
+                new SrsReplicaScan.Budget(1, 4096));
+        when(scan.snapshot(anySet(), any())).thenAnswer(call -> {
+            Consumer<SrsReplicaScan.View> read = call.getArgument(1);
+            read.accept((index, equality, budget, emit) -> emit.accept(new SrsReplicaScan.Page(List.of(
+                    Map.of("_id", 1, "hub", Double.NaN), Map.of("_id", 2, "hub", Double.POSITIVE_INFINITY),
+                    Map.of("_id", 3, "hub", Double.NEGATIVE_INFINITY)), 90)));
+            return true;
+        });
+        var state = new io.tapstate.runtime.engine.join.MapJoinStores();
+        for (float key : new float[] {Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY}) {
+            var fact = Map.<String, Object>of("id", 1, "hub", key);
+            matches.persist(state, Float.toString(key), fact);
+            var rows = new ArrayList<JoinReplicaMatches.Result>();
+            assertThat(matches.enumerate(fact, rows::add)).isTrue();
+            assertThat(rows).hasSize(1);
+            var visited = new ArrayList<String>();
+            matches.affected(Set.of("c"), Map.of("hub", (double) key), null, state, (id, row) -> visited.add(id));
+            assertThat(visited).containsExactly(Float.toString(key));
+        }
+    }
+
     @Test void targetPeerUsesTheProjectedNumericCarrierOnlyWhenLossless() {
         var plan = SqlFrontEnd.derive("SELECT o.id, c.hub FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension("customers")), new Pages(),
                 new SrsReplicaScan.Budget(1, 4096));
         var exact = matches.peerImage(Map.of("id", 7, "hub", 45));
         assertThat(exact).containsEntry("id", 7L).containsEntry("hub", java.math.BigDecimal.valueOf(45));
+        assertThat(matches.peerImage(Map.of("hub", Float.NaN))).containsEntry("hub", Float.NaN);
         var fraction = new java.math.BigDecimal("7.5");
         assertThat(matches.peerImage(Map.of("id", fraction))).containsEntry("id", fraction);
     }
