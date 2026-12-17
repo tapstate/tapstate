@@ -621,7 +621,7 @@ else
   bad "the CLI did not receive the administrator credentials as expected"
 fi
 # .env holds the session signing key and nothing else: one line, 64 hex characters, owner-only.
-if [ "$(grep -c '' "$RUN/.env" 2>/dev/null)" = 1 ] && grep -Eqx 'TAPSTATE_JWT_SECRET=[0-9a-f]{64}' "$RUN/.env" \
+if [ "$(grep -c '' "$RUN/.env" 2>/dev/null)" = 1 ] && grep -Eqx 'TAPSTATE_QUICKSTART_JWT_SECRET=[0-9a-f]{64}' "$RUN/.env" \
    && [ -n "$(find "$RUN/.env" -perm 600)" ]; then
   ok "the session signing key is generated once into an owner-only .env"
 else
@@ -1053,11 +1053,11 @@ fi
 # blank key is replaced (the server would otherwise sign with a new key each start), the other setting
 # keeps its value instead of swallowing the key, and the file ends owner-only.
 chmod 644 "$RUN/.env"
-printf 'TAPSTATE_JWT_SECRET=\nCOMPOSE_PROJECT_NAME=demo' > "$RUN/.env"
+printf 'TAPSTATE_QUICKSTART_JWT_SECRET=\nCOMPOSE_PROJECT_NAME=demo' > "$RUN/.env"
 RUN_REUSE="$RUN" run_phase_fakes
 if [ "$RUN_RC" -eq 0 ] && grep -qx 'COMPOSE_PROJECT_NAME=demo' "$RUN/.env" \
-   && [ "$(grep -c '^TAPSTATE_JWT_SECRET=' "$RUN/.env")" = 1 ] \
-   && grep -Eqx 'TAPSTATE_JWT_SECRET=[0-9a-f]{64}' "$RUN/.env" \
+   && [ "$(grep -c '^TAPSTATE_QUICKSTART_JWT_SECRET=' "$RUN/.env")" = 1 ] \
+   && grep -Eqx 'TAPSTATE_QUICKSTART_JWT_SECRET=[0-9a-f]{64}' "$RUN/.env" \
    && [ -n "$(find "$RUN/.env" -perm 600)" ]; then
   ok "a blank signing key is replaced, the line before it kept, and .env made owner-only"
 else
@@ -1065,9 +1065,9 @@ else
 fi
 
 # Compose reads `KEY= value` as the value, so a key written with a space after the = is kept, not replaced.
-printf 'TAPSTATE_JWT_SECRET= user-chosen-key\n' > "$RUN/.env"
+printf 'TAPSTATE_QUICKSTART_JWT_SECRET= user-chosen-key\n' > "$RUN/.env"
 RUN_REUSE="$RUN" run_phase_fakes
-if [ "$RUN_RC" -eq 0 ] && [ "$(cat "$RUN/.env")" = 'TAPSTATE_JWT_SECRET= user-chosen-key' ]; then
+if [ "$RUN_RC" -eq 0 ] && [ "$(cat "$RUN/.env")" = 'TAPSTATE_QUICKSTART_JWT_SECRET= user-chosen-key' ]; then
   ok "a signing key with a space after the = is kept"
 else
   bad "a signing key with a space after the = was replaced (rc=$RUN_RC)"

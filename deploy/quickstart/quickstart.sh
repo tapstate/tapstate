@@ -702,7 +702,7 @@ ensure_session_signing_key() {
     (umask 077 && : >> .env) || die "could not create .env"
     chmod 600 .env || die "could not make .env readable by this user alone"
     # Compose drops spaces after the =, so a key written as `KEY= value` is still a key and is kept.
-    grep -Eq '^TAPSTATE_JWT_SECRET=[[:space:]]*[^[:space:]]' .env && return 0
+    grep -Eq '^TAPSTATE_QUICKSTART_JWT_SECRET=[[:space:]]*[^[:space:]]' .env && return 0
     secret="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
     [ "${#secret}" -eq 64 ] || die "could not generate the session signing key"
     # Rewritten rather than appended: a blank assignment is dropped instead of left beside the new one,
@@ -711,8 +711,8 @@ ensure_session_signing_key() {
     # grep's 1 means no other lines, anything above it a read that failed.
     env_tmp="$(mktemp .env.XXXXXX)" || die "could not save the session signing key"
     env_rc=0
-    grep -v '^TAPSTATE_JWT_SECRET=' .env > "$env_tmp" || env_rc=$?
-    if [ "$env_rc" -gt 1 ] || ! printf 'TAPSTATE_JWT_SECRET=%s\n' "$secret" >> "$env_tmp" || ! mv "$env_tmp" .env; then
+    grep -v '^TAPSTATE_QUICKSTART_JWT_SECRET=' .env > "$env_tmp" || env_rc=$?
+    if [ "$env_rc" -gt 1 ] || ! printf 'TAPSTATE_QUICKSTART_JWT_SECRET=%s\n' "$secret" >> "$env_tmp" || ! mv "$env_tmp" .env; then
         rm -f "$env_tmp"
         die "could not save the session signing key"
     fi

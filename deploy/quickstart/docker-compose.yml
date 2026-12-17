@@ -140,7 +140,9 @@ services:
       TAPSTATE_BROWSER_AUTH_ALLOW_INSECURE_LOOPBACK: "true"
       # The session signing key, generated once into .env by the quickstart. Unset or blank, the server
       # makes up a new key at every start and every browser session ends with each restart.
-      TAPSTATE_CONTROL_AUTH_JWTSECRET: ${TAPSTATE_JWT_SECRET:-}
+      # Named for this demo alone, so a cluster's TAPSTATE_JWT_SECRET exported in the shell is not handed
+      # to the demo container in place of its own key.
+      TAPSTATE_CONTROL_AUTH_JWTSECRET: ${TAPSTATE_QUICKSTART_JWT_SECRET:-}
     volumes:
       - tapstate-quickstart-installation:/var/lib/tapstate
     ports:
