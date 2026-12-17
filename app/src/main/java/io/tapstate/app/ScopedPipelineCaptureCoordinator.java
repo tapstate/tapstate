@@ -2863,19 +2863,28 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         stoppedPruneCursor = page.nextChain();
     }
 
-    private static Integer retentionDays(SourceResource source) {
+    static Integer retentionDays(SourceResource source) {
         String value = source.srs() == null ? null : source.srs().retention();
         if (value == null) return 7;
         try {
-            if (value.endsWith("h")) {
-                int hours = Integer.parseInt(value.substring(0, value.length() - 1));
-                return hours > 0 && hours % 24 == 0 ? hours / 24 : null;
-            }
-            int days = Integer.parseInt(value.endsWith("d") ? value.substring(0, value.length() - 1) : value);
-            return days > 0 ? days : null;
-        } catch (NumberFormatException unproved) {
+            Duration duration = retentionDuration(value.strip().toLowerCase(Locale.ROOT));
+            if (duration.isNegative() || duration.isZero()) return null;
+            // The durable policy uses whole days. Never expire an event before the requested duration.
+            long days = duration.toDays();
+            return Math.toIntExact(duration.equals(Duration.ofDays(days)) ? days : days + 1);
+        } catch (NumberFormatException | ArithmeticException | java.time.format.DateTimeParseException invalid) {
             return null;
         }
+    }
+
+    private static Duration retentionDuration(String value) {
+        if (value.startsWith("p") && !value.endsWith("w")) return Duration.parse(value);
+        if (value.endsWith("w")) {
+            int start = value.startsWith("p") ? 1 : 0;
+            return Duration.ofDays(Math.multiplyExact(7L, Long.parseLong(value.substring(start, value.length() - 1))));
+        }
+        if (value.endsWith("h")) return Duration.ofHours(Long.parseLong(value.substring(0, value.length() - 1)));
+        return Duration.ofDays(Long.parseLong(value.endsWith("d") ? value.substring(0, value.length() - 1) : value));
     }
 
     private record ForeignCheck(Session session, Source source, WorkloadClaimFence fence, boolean live, Throwable failure) {}
@@ -3226,7 +3235,6 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     }
     static Optional<Map<String, Integer>> scopedRetentionDays(Map<String, SourceLogDemand> sources,
             SrsConsumerStore.RetentionSnapshot snapshot, ArtifactStore artifacts) {
-        if (sources.values().stream().anyMatch(demand -> demand.retentionDays() == null)) return Optional.empty();
         var pipelineIds = snapshot.consumers().stream().map(consumer -> consumer.membership().context().key().pipelineId())
                 .collect(java.util.stream.Collectors.toUnmodifiableSet());
         var pipelines = artifacts == null || pipelineIds.isEmpty() ? Map.<String, Resource>of() : artifacts.getAll(pipelineIds);
@@ -3238,12 +3246,19 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
         var effective = new TreeMap<String, Integer>();
         var serving = snapshot.chain().servingTables();
+        var unknown = new HashSet<String>();
         for (var demand : sources.values()) {
+            if (demand.retentionDays() == null) {
+                unknown.addAll(demand.tables());
+                continue;
+            }
             for (String table : demand.tables()) {
                 if (serving.contains(table)) effective.merge(table, demand.retentionDays(), Math::max);
             }
         }
-        return Optional.of(effective);
+        // An unknown duration could exceed every known demand on the same table.
+        effective.keySet().removeAll(unknown);
+        return effective.isEmpty() && !unknown.isEmpty() ? Optional.empty() : Optional.of(effective);
     }
 
     private static boolean coveredByDemand(SrsConsumerStore.RetentionConsumer consumer,

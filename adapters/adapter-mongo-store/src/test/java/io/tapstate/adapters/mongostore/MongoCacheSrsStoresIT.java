@@ -28,6 +28,69 @@ import static org.assertj.core.api.Assertions.*;
 /** Native preparation and actual SRS facets share the cache owner, never the configuration client. */
 @RequiresDocker
 class MongoCacheSrsStoresIT {
+
+    @Test void expirationCrossesMultiplePagesButStopsAtTheFirstRetainedRow() {
+        withFixture(f -> {
+            f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            stores.chains().requestTables(CHAIN, Set.of("orders"), f.capture);
+            stores.chains().openEpoch(CHAIN, 0, f.capture).orElseThrow();
+            stores.models().publish(f.model(), f.capture);
+            assertThat(stores.chains().publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+            var policy = stores.chains().setRetentionPolicy(CHAIN, 0, Map.of("orders", 1), false, f.capture).orElseThrow();
+            var now = Instant.now();
+            var old = new SrsLogRecord("old", Op.INSERT, 1, null, Map.of("id", 1), 0, f.capture, 1);
+            var rows = new ArrayList<>(Collections.nCopies(1030, old));
+            rows.set(1025, new SrsLogRecord("new", Op.INSERT, now.toEpochMilli(), null, Map.of("id", 2), 0, f.capture, 1));
+            stores.log().storeAll(RING, 0, rows);
+            stores.log().trimExpired(CHAIN, RING, "orders", policy.revision(), now, f.capture);
+            assertThat(stores.log().bounds(RING).trimmedThrough()).isEqualTo(1024);
+            assertThat(stores.log().load(RING, 1025)).isPresent();
+            assertThat(stores.log().load(RING, 1026)).isPresent();
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void expirationRechecksPolicyWithoutChasingNewAppends(boolean changePolicy) {
+        withFixture(f -> {
+            f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            stores.chains().requestTables(CHAIN, Set.of("orders"), f.capture);
+            stores.chains().openEpoch(CHAIN, 0, f.capture).orElseThrow();
+            stores.models().publish(f.model(), f.capture);
+            assertThat(stores.chains().publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+            var policy = stores.chains().setRetentionPolicy(CHAIN, 0, Map.of("orders", 1), false, f.capture).orElseThrow();
+            var now = Instant.now();
+            var old = new SrsLogRecord("old", Op.INSERT, now.minus(Duration.ofDays(2)).toEpochMilli(),
+                    null, Map.of("id", 1), 0, f.capture, 1);
+            stores.log().storeAll(RING, 0, Collections.nCopies(513, old));
+            var deleted = new AtomicBoolean();
+            var changed = new AtomicBoolean();
+            MongoCommandObservation.COLLECTIONS.set((command, collection) -> {
+                if (command.equals("delete") && collection.equals("srs_events")) deleted.set(true);
+                if (!deleted.get() || !command.equals("update") || !collection.equals("workload_claims")
+                        || changed.get()) return;
+                MongoCommandObservation.COLLECTIONS.remove();
+                if (changePolicy) {
+                    stores.chains().setRetentionPolicy(CHAIN, policy.revision(), Map.of("orders", 7), false,
+                            f.capture).orElseThrow();
+                } else {
+                    stores.log().store(RING, 513, old);
+                }
+                changed.set(true);
+            });
+            try {
+                stores.log().trimExpired(CHAIN, RING, "orders", policy.revision(), now, f.capture);
+            } finally {
+                MongoCommandObservation.COLLECTIONS.remove();
+            }
+            assertThat(changed).isTrue();
+            assertThat(stores.log().bounds(RING).trimmedThrough()).isEqualTo(changePolicy ? 511 : 512);
+            assertThat(stores.log().load(RING, changePolicy ? 512 : 513)).isPresent();
+        });
+    }
+
     @Container private static final MongoDBContainer MONGO = mongo();
 
     private static MongoDBContainer mongo() {

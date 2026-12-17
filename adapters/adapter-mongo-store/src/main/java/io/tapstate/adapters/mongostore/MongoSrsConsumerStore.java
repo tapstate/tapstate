@@ -2466,7 +2466,8 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
                 .anyMatch(entry -> sequences.getOrDefault(entry.getKey(), -1L) < entry.getValue()))
             throw unavailable(context.key().miningChainId());
         validateSnapshot(session, context, completedSnapshot);
-        var next = new SrsConsumerMembership(context, revision + 1, false, sequences.keySet(), execution);
+        var next = new SrsConsumerMembership(context, revision + 1, false, sequences.keySet(), execution,
+                held == null || held.detached() ? null : held.sourceIdentity());
         var cursor = new ConsumerOffset(context.key().consumerId(), sequences, point,
                 completedSnapshot == null ? List.of() : sequences.keySet().stream().sorted().toList(),
                 completedSnapshot == null ? null : point.token(),

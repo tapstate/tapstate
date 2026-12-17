@@ -49,6 +49,43 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Events, bounds and the original claim proof commit together across independent cache collections. */
 @RequiresDocker
 class MongoSplitSrsLogStoreIT {
+
+    @Test void aSingleTrimReachesTheRequestedCutAcrossPages() {
+        withCache(f -> {
+            var record = new SrsLogRecord("position", Op.INSERT, 1, null, Map.of("id", 1), 3, f.fence(), 7);
+            f.log().storeAll(RING, 0, java.util.Collections.nCopies(1100, record));
+            f.log().trim(RING, 1024, f.fence());
+            assertThat(f.log().bounds(RING).trimmedThrough()).isEqualTo(1024);
+            assertThat(f.log().load(RING, 1025)).isPresent();
+        });
+    }
+
+    @Test
+    void aRevokedCaptureCannotContinueTrimmingTheSecondPage() {
+        withCache(f -> {
+            f.log().storeAll(RING, 0, java.util.Collections.nCopies(513, record(1, f.fence())));
+            var revoked = new java.util.concurrent.atomic.AtomicBoolean();
+            var listener = new com.mongodb.event.CommandListener() {
+                @Override public void commandSucceeded(com.mongodb.event.CommandSucceededEvent event) {
+                    if (event.getCommandName().equals("commitTransaction") && !revoked.get()) {
+                        var claims = new MongoWorkloadClaimStore(SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()));
+                        revoked.set(claims.release(f.claim()));
+                    }
+                }
+            };
+            try (var observed = MongoClients.create(MongoClientSettings.builder()
+                    .applyConnectionString(new ConnectionString(MONGO.getReplicaSetUrl())).addCommandListener(listener).build())) {
+                var store = log(observed, observed.getDatabase(f.database().getName()));
+                assertThatThrownBy(() -> store.trim(RING, 512, f.fence()))
+                        .isInstanceOfSatisfying(TapstateException.class, failure ->
+                                assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+            }
+            assertThat(revoked).isTrue();
+            assertThat(f.log().bounds(RING).trimmedThrough()).isEqualTo(511);
+            assertThat(f.log().load(RING, 512)).isPresent();
+        });
+    }
+
     @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
             .withCommand("--replSet", "docker-rs", "--setParameter", "enableTestCommands=1");
     private static final String RING = "srs.chain-a.orders";
@@ -469,7 +506,7 @@ class MongoSplitSrsLogStoreIT {
                 assertThat(log.cdcCapabilityRanges(RING, 0, 9))
                         .containsExactly(coverage(1, 1, f.fence(), fullEvidence()));
                 log.trim(RING, 9, f.fence());
-                assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(1, 1));
+                assertThat(log.bounds(RING)).isEqualTo(new SrsLogBounds(1, 1, 2, true));
                 assertThat(log.cdcCapabilityRanges(RING, 0, 9)).isEmpty();
             }
         });

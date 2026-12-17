@@ -40,6 +40,42 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 class RootStateBatchTest {
+
+    @Test void aCompactGrandchildReplaysItsCommittedHistoryUnderAnUncompactedParent() {
+        var topology = NestTopology.compile("p", "doc", nest("customer", List.of("customer_id"),
+                embed("policy", "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_id"),
+                        embed("claim", "policy_id", "policy_id", EmbedAs.ARRAY, "claims", List.of("claim_id")))), tables());
+        var root = new RootAssembly();
+        var order = new SourceOrder(1, 7);
+        var positions = Map.of("customer", new ChainPosition(order, "token"));
+        root.applyRoot(Map.of("customer_id", "C1"), order);
+        root.applyElement(new ElementRef(List.of("policies"), null, List.of("P1"), "P1"),
+                Map.of("policy_id", "P1", "customer_id", "C1"), order, positions);
+        var path = List.of("policies", "claims");
+        root.applyElement(new ElementRef(path, "P1", List.of("K1"), null),
+                Map.of("claim_id", "K1", "policy_id", "P1", "amount", 37), order, positions);
+        root.rememberMissingObjects(List.of(), Map.of());
+        root.documentSent();
+        var target = new NestBinding.OutputTarget("sink", "docs", "origin", List.of("customer_id"), List.of());
+        var keys = Map.<String, Object>of("customer_id", "C1");
+        assertThat(root.hasCompactChildren()).isFalse();
+        root.compactChildren(new NestInbound(2, "claim", path, List.of("policy_id"), List.of("claim_id")),
+                List.of("claim_id"));
+        var encoded = NestStateEncoding.encode(root);
+        String stateKey = NestStateKeys.nameOf(List.of("C1"));
+        assertThatThrownBy(() -> NestOutputReplay.inspectStored(stateKey, encoded, topology, "doc", List.of()))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error ->
+                        assertThat(error.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
+        var confirmed = positions.get("customer");
+        assertThat(NestOutputReplay.inferredImage(stateKey, encoded, topology, "doc", List.of(),
+                Map.of(List.of(), confirmed, List.of("policies"), confirmed, path, confirmed))).contains(keys);
+        root.outputHistory(NestOutputHistory.initialized(Map.of(target, new NestOutputHistory.Last(true, keys, positions))));
+        var restored = (RootAssembly) NestStateEncoding.decode("root", NestStateEncoding.encode(root));
+        var replay = NestOutputReplay.inspect(restored, topology, "doc", List.of());
+        assertThat(replay.image()).contains(keys);
+        assertThat(replay.positions()).isEqualTo(positions);
+    }
+
     @Test void preparedReferenceRowsShareLookupRegistrationAndKeepUnmatchedParents() {
         var topology = NestTopology.compile("p", "doc", nest("policy", List.of("policy_id"),
                 embed("customer", "customer_id", "customer_id", EmbedAs.OBJECT, "customer", List.of())), tables());

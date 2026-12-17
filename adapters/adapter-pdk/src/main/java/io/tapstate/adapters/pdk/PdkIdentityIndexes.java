@@ -35,15 +35,16 @@ final class PdkIdentityIndexes {
     }
 
     static Evidence read(PdkConnector connector, String table, boolean requireVisibleTable) throws Throwable {
-        return connector.connectorId().equals("postgres") ? postgres(connector, table)
+        return connector.connectorId().equals("postgres") ? postgres(connector, table, requireVisibleTable)
                 : mysql(connector, table, requireVisibleTable);
     }
 
-    private static Evidence postgres(PdkConnector connector, String table) throws Throwable {
+    private static Evidence postgres(PdkConnector connector, String table, boolean requireVisibleTable) throws Throwable {
         Object schema = connector.context().getConnectionConfig().get("schema");
         String schemaExpression = schema instanceof String name && !name.isBlank() ? literal(name, true) : "current_schema()";
         String sql = """
-                SELECT i.relname AS index_name, ix.indisvalid AS is_valid, ix.indisready AS is_ready,
+                SELECT CASE WHEN ix.indexrelid IS NULL THEN ct.relname END AS unindexed_table,
+                  i.relname AS index_name, ix.indisvalid AS is_valid, ix.indisready AS is_ready,
                   pg_get_expr(ix.indpred, ix.indrelid) AS predicate,
                   pg_get_expr(ix.indexprs, ix.indrelid) AS expressions,
                   (SELECT json_agg(a.attname)::text FROM unnest(ix.indkey) AS k(attnum)
@@ -56,13 +57,18 @@ final class PdkIdentityIndexes {
                    JOIN pg_attribute a ON a.attrelid = ct.oid AND a.attnum = k.attnum
                    WHERE k.ordinality <= ix.indnkeyatts) AS columns_json
                 FROM pg_class ct JOIN pg_namespace ns ON ns.oid = ct.relnamespace
-                JOIN pg_index ix ON ix.indrelid = ct.oid JOIN pg_class i ON i.oid = ix.indexrelid
-                WHERE ix.indisunique AND ns.nspname = %s AND ct.relname = %s
-                """.formatted(schemaExpression, literal(table, true));
+                LEFT JOIN pg_index ix ON ix.indrelid = ct.oid AND ix.indisunique
+                LEFT JOIN pg_class i ON i.oid = ix.indexrelid
+                WHERE ns.nspname = %s AND ct.relname = %s %s
+                """.formatted(schemaExpression, literal(table, true), requireVisibleTable ? "AND ct.relkind IN ('r', 'p')" : "");
         List<List<String>> result = new ArrayList<>();
         boolean opaque = false;
         Set<String> integers = new java.util.HashSet<>();
-        for (Map<?, ?> row : query(connector, sql)) {
+        var rows = query(connector, sql);
+        if (requireVisibleTable && rows.isEmpty()) throw new IllegalStateException("target table is not visible");
+        if (rows.size() == 1 && table.equals(rows.getFirst().get("unindexed_table"))
+                && rows.getFirst().get("index_name") == null) return new Evidence(List.of(), false, Set.of());
+        for (Map<?, ?> row : rows) {
             if (!addPostgresIndex(row, result, integers)) opaque = true;
         }
         return new Evidence(result, opaque, integers);

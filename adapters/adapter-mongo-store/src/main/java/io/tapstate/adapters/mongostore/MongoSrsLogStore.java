@@ -680,20 +680,27 @@ public final class MongoSrsLogStore implements SrsLogStore {
         if (originalCaptureFence == null || originalCaptureFence.key().type() != WorkloadClaimType.CAPTURE) {
             throw new TapstateException(IoError.WORKLOAD_CLAIM_FENCED, Map.of(), null);
         }
-        if (split) {
-            Long trimmed = transaction(originalCaptureFence, session -> {
-                var identity = models == null ? null : models.requireCaptureForTrim(session, ring, originalCaptureFence);
-                SrsLogBounds observed = splitBounds(session, ring);
-                long cut = Math.min(throughSeq, observed.largestSequence());
-                if (cut < 0 || cut <= observed.trimmedThrough()) return null;
-                if (models != null) cut = models.confirmedTrimCut(session,identity,cut);
-                if (cut < 0 || cut <= observed.trimmedThrough()) return null;
-                return retirePrefix(session, ring, observed, cut, null);
-            });
-            if (trimmed != null && capabilities != null) capabilities.trim(ring, trimmed, originalCaptureFence);
+        if (!split) {
+            trimLegacy(ring, throughSeq, originalCaptureFence);
             return;
         }
-        trimLegacy(ring, throughSeq, originalCaptureFence);
+        long limit = throughSeq;
+        while (true) {
+            long requested = limit;
+            TrimPage page = transaction(originalCaptureFence, session -> {
+                var identity = models == null ? null : models.requireCaptureForTrim(session, ring, originalCaptureFence);
+                var observed = splitBounds(session, ring);
+                long cut = Math.min(requested, observed.largestSequence());
+                if (cut <= observed.trimmedThrough()) return null;
+                if (models != null) cut = models.confirmedTrimCut(session, identity, cut);
+                if (cut <= observed.trimmedThrough()) return null;
+                return retirePage(session, ring, observed, cut, null);
+            });
+            if (page == null) return;
+            if (capabilities != null) capabilities.trim(ring, page.through(), originalCaptureFence);
+            if (!page.more()) return;
+            limit = page.limit();
+        }
     }
 
     @Override public void trimExpired(String chain, String ring, String table, long policyRevision, java.time.Instant now,
@@ -701,21 +708,34 @@ public final class MongoSrsLogStore implements SrsLogStore {
         if (models == null || fence == null || fence.key().type() != WorkloadClaimType.CAPTURE) {
             throw MongoCacheWorkloadClaimStore.claimFenced();
         }
-        transaction(fence, session -> {
-            var root = models.reserveRetentionRevision(session, chain, policyRevision, fence);
-            if (root == null) return null;
-            var selected = MongoSrsChainStore.readRetentionPolicy(root).orElseThrow();
-            Integer days = selected.daysByTable().get(table);
-            if (days == null) return null;
-            models.requireRetentionRing(root, table, ring);
-            var observed = splitBounds(session, ring);
-            if (observed.largestSequence() > observed.trimmedThrough()) {
+        // Freeze the first observed high-water mark. Each page rechecks the claim and retention revision.
+        long limit = Long.MAX_VALUE;
+        while (true) {
+            long requested = limit;
+            TrimPage page = transaction(fence, session -> {
+                var root = models.reserveRetentionRevision(session, chain, policyRevision, fence);
+                if (root == null) return null;
+                var selected = MongoSrsChainStore.readRetentionPolicy(root).orElseThrow();
+                Integer days = selected.daysByTable().get(table);
+                if (days == null) return null;
+                models.requireRetentionRing(root, table, ring);
+                var observed = splitBounds(session, ring);
+                if (selected.trimOnly() && requested == Long.MAX_VALUE) pruneDaily(session, ring);
+                long cut = Math.min(requested, observed.largestSequence());
+                if (cut <= observed.trimmedThrough()) return null;
                 long throughTime = now.minus(days, java.time.temporal.ChronoUnit.DAYS).toEpochMilli();
-                retirePrefix(session, ring, observed, observed.largestSequence(), throughTime);
-            }
-            if (selected.trimOnly()) pruneDaily(session, ring);
-            return null;
-        });
+                return retirePage(session, ring, observed, cut, throughTime);
+            });
+            if (page == null || !page.more()) return;
+            limit = page.limit();
+        }
+    }
+
+    private record TrimPage(long through, long limit, boolean more) {}
+
+    private TrimPage retirePage(ClientSession session, String ring, SrsLogBounds observed, long cut, Long expiredAt) {
+        long through = retirePrefix(session, ring, observed, cut, expiredAt);
+        return new TrimPage(through, cut, through < cut && through - observed.trimmedThrough() == TRIM_BATCH_SIZE);
     }
 
     private long retirePrefix(ClientSession session, String ring, SrsLogBounds observed, long cut, Long expiredAt) {

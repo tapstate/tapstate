@@ -9,6 +9,15 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class NativeSrsRetentionTest {
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"P1D,1", "PT48H,2", "PT24H0.1S,2", "P2W,14", "1w,7", "12h,1", "25h,2", "48h,2", "3d,3", "4,4"})
+    void supportedRetentionValuesKeepTheirSafeDayBoundary(String value, int expected) {
+        var source = new io.tapstate.core.model.SourceResource("source", null, "mysql", Map.of(),
+                io.tapstate.core.model.SourceMode.CDC, null, new io.tapstate.core.model.Srs(null, value, null, null, true), null);
+        assertThat(ScopedPipelineCaptureCoordinator.retentionDays(source)).isEqualTo(expected);
+    }
+
     @org.junit.jupiter.params.ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
     void originalTailIsRetainedAcrossFailedUnitCloseAndPostOpenGuardLoss(boolean loseGuard) {
         var scope=new CacheBusinessScope("cluster",1,"cache");var chains=mock(SrsChainStore.class);var models=mock(SrsModelStore.class);
@@ -31,6 +40,27 @@ class NativeSrsRetentionTest {
             else runtime.startTail(scope,opened,claim,new io.tapstate.spi.capture.CaptureConfig("fixture",Map.of(),List.of("orders")),io.tapstate.spi.capture.CaptureStart.present(),writer -> port,guard);
             assertThatThrownBy(runtime::close).isSameAs(pending);int before=closes.get();allowClose.set(true);runtime.close();assertThat(closes.get()).isGreaterThan(before);
         } finally {allowClose.set(true);runtime.close();}
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"", "0", "-1h", "PT0S", "P1M", "w", "unrecognized", "9999999999999999999w"})
+    void invalidOrOverflowingDurationsCannotAuthorizeTrimming(String value) {
+        var source = new io.tapstate.core.model.SourceResource("source", null, "mysql", Map.of(),
+                io.tapstate.core.model.SourceMode.CDC, null, new io.tapstate.core.model.Srs(null, value, null, null, true), null);
+        assertThat(ScopedPipelineCaptureCoordinator.retentionDays(source)).isNull();
+    }
+
+    @Test void unrecognizedRetentionOnlySuspendsTimeTrimmingOnTheAffectedTables() {
+        var tables = Set.of("orders", "customers");
+        var chain = new SrsChainState("chain", "capture", "7d", 1, tables, tables, 0, null, null, 0, 0);
+        var snapshot = new SrsConsumerStore.RetentionSnapshot(chain, List.of(),
+                new SrsRetentionPolicy(3, Map.of("orders", 7, "customers", 5), false));
+        var valid = new ScopedPipelineCaptureCoordinator.SourceLogDemand(tables, 2);
+        var unknown = new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("orders"), null);
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                Map.of("valid", valid, "unknown", unknown), snapshot, null)).contains(Map.of("customers", 2));
+        assertThat(ScopedPipelineCaptureCoordinator.scopedRetentionDays(
+                Map.of("unknown", unknown), snapshot, null)).isEmpty();
     }
 
     @Test void aPublishedAliasResolvesToItsSavedSourceBeforeMatchingRetention() {

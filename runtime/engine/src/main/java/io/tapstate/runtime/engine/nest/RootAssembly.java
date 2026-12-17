@@ -492,7 +492,23 @@ public final class RootAssembly implements Serializable {
 
     /** A cold compact row has identities for routing, but no historical child image. */
     boolean hasCompactChildren() {
-        return children.values().stream().flatMap(slot -> slot.values().stream()).anyMatch(node -> node.replicaKey);
+        if (hasCompactNodes(children)) return true;
+        for (var bucket : waiting.values()) {
+            for (var pending : bucket) {
+                var node = pending.node();
+                if (node != null && (node.replicaKey || hasCompactNodes(node.children))) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasCompactNodes(Map<String, Map<List<Object>, ElementNode>> slots) {
+        for (var slot : slots.values()) {
+            for (var node : slot.values()) {
+                if (node.replicaKey || hasCompactNodes(node.children)) return true;
+            }
+        }
+        return false;
     }
 
     boolean hasUnreleasedOutput() {

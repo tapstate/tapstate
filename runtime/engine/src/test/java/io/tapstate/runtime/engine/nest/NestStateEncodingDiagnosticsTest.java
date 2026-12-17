@@ -16,6 +16,8 @@ class NestStateEncodingDiagnosticsTest {
     @Test void malformedTypedColdValuesFailWithoutExposingTheirContents() {
         var invalid = List.of(
                 "{\"type\":\"array\",\"component\":\"java.lang.Runtime\",\"value\":[]}",
+                "{\"type\":\"array\",\"component\":\"java.lang.String\",\"value\":[true]}",
+                "{\"type\":\"array\",\"component\":\"int[]\",\"value\":[\"private-value\"]}",
                 "{\"type\":\"array\",\"component\":\"int[wrong]\",\"value\":[]}",
                 "{\"type\":\"utf16\",\"value\":{\"$binary\":{\"base64\":\"AA==\",\"subType\":\"00\"}}}",
                 "{\"type\":\"utf16\",\"value\":{\"$binary\":{\"base64\":\"AAA=\",\"subType\":\"01\"}}}",

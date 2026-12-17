@@ -61,6 +61,32 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Real transactions over an explicitly prepared business fixture; production capture is not exercised. */
 @RequiresDocker
 class MongoSrsConsumerStoreIT {
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void directCheckpointAdoptionKeepsOnlyTheActiveSourceIncarnation(boolean detach) {
+        withBusiness(f -> {
+            var refs = publishSnapshotModels(f, Set.of("orders"));
+            f.chains().requestTables(CHAIN, Set.of("orders"), f.captureFence());
+            assertThat(f.chains().publishServingTables(CHAIN, 1, Set.of("orders"), f.captureFence())).isTrue();
+            var point = new ChainPosition(SourceOrder.snapshotRow(1), "retained");
+            f.chains().checkpoint(CHAIN, 0, new SrsCaptureCheckpoint(point,
+                    Map.of("orders", new SrsTableCheckpoint(refs.get("orders"), -1))), f.captureFence()).orElseThrow();
+            var proof = new io.tapstate.spi.store.SourceBindingIdentity("saved-source", UUID.randomUUID().toString(), 1);
+            var store = new MongoSrsConsumerStore(f.client(), f.database(), SCOPE, () -> {}, () -> {});
+            var member = store.attachForStartup(A, Set.of("orders"), f.fenceA(), proof).orElseThrow();
+            assertThat(member.sourceIdentity()).isEqualTo(proof);
+            if (detach) assertThat(store.detach(A, member.revision(), f.fenceA()).orElseThrow().detached()).isTrue();
+            try (var session = f.client().startSession()) {
+                session.withTransaction(() -> {
+                    store.adoptDirectCheckpoint(session, A, f.fenceA(), point, Map.of("orders", -1L), null);
+                    return null;
+                });
+            }
+            var reopened = new MongoSrsConsumerStore(f.client(), f.database(), SCOPE);
+            assertThat(reopened.find(A.key()).orElseThrow().sourceIdentity()).isEqualTo(detach ? null : proof);
+        });
+    }
+
     @Container private static final MongoDBContainer MONGO = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))
             .withCommand("--replSet", "docker-rs", "--setParameter", "enableTestCommands=1");
     private static final CacheBusinessScope SCOPE = new CacheBusinessScope("cluster-a", 1, "cache-a");
