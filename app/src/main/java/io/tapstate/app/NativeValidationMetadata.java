@@ -15,6 +15,7 @@ import java.util.concurrent.*;
 
 /** Pre-owner independent metadata over selected CONFIG declarations; no task, count result or Job is created. */
 final class NativeValidationMetadata {
+    private static final String METADATA_TABLE = "metadata";
     private static final ValidationValues.Limits ROW=new ValidationValues.Limits(64L*1024,8192,32);
     record Projection(List<String> source,List<String> target){
         Projection{source=fields(source);target=fields(target);if(source.size()!=target.size())throw invalid("keyArity");}
@@ -214,7 +215,7 @@ final class NativeValidationMetadata {
             frame.requireRetained(member);synchronized(this){if(closed)throw invalid("scopeClosed");}
             throwFailure();
             if (startup != null) startup.active().run();
-            if(!clock.instant().isBefore(deadline))throw new TapstateException(ValidationError.READ_CANCELLED,Map.of("table","metadata"),null);
+            if(!clock.instant().isBefore(deadline))throw new TapstateException(ValidationError.READ_CANCELLED,Map.of("table",METADATA_TABLE),null);
         }
         ValidationSelectedDeclarations declarations(){require();return selected;}
         ValidationMethod method(){require();return method;}
@@ -472,7 +473,7 @@ final class NativeValidationMetadata {
                 var expected = new SchemaStore.Provenance(CanonicalHash.of(source), selectedArtifact.contentHash());
                 require();
                 var remaining = Duration.between(clock.instant(), deadline);
-                if (remaining.isNegative() || remaining.isZero()) throw new TapstateException(ValidationError.READ_CANCELLED,Map.of("table","metadata"),null);
+                if (remaining.isNegative() || remaining.isZero()) throw new TapstateException(ValidationError.READ_CANCELLED,Map.of("table",METADATA_TABLE),null);
                 var found = schemas.get().observedTable(key.sourceId(), key.table(), expected, remaining);
                 require();
                 found.ifPresent(value -> charge(value.table()));
@@ -536,7 +537,7 @@ final class NativeValidationMetadata {
         private <T>T await(Future<T> future){
             try{
                 while(true){require();try{return future.get(50,TimeUnit.MILLISECONDS);}catch(TimeoutException waiting){/* Recheck this original deadline and member. */}}
-            }catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new TapstateException(ValidationError.READ_CANCELLED,Map.of("table","metadata"),interrupted);}
+            }catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new TapstateException(ValidationError.READ_CANCELLED,Map.of("table",METADATA_TABLE),interrupted);}
             catch(ExecutionException failed){record(failed.getCause());throwFailure();throw new IllegalStateException("failed metadata lifetime has no diagnosis");}
         }
         private void closeUnsubmitted(AutoCloseable reader,Throwable original){
@@ -552,7 +553,7 @@ final class NativeValidationMetadata {
         }
         private void throwFailure(){
             var failed=failure.get();if(failed instanceof Error fatal)throw fatal;if(failed instanceof TapstateException coded)throw coded;
-            if(failed!=null)throw new TapstateException(ValidationError.READ_FAILED,Map.of("table","metadata"),failed);
+            if(failed!=null)throw new TapstateException(ValidationError.READ_FAILED,Map.of("table",METADATA_TABLE),failed);
         }
         @Override public void close(){
             List<ValidationMemberResources.Probe> retiring;synchronized(this){if(closed)return;closed=true;retiring=List.copyOf(active);}

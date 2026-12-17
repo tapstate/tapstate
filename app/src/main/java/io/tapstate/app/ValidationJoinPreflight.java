@@ -141,18 +141,22 @@ final class ValidationJoinPreflight {
             pairs.add(new ValidationEvaluation.RelationKey(left.column(), right.column(), member.domain().name()));
         }
         var actual = observed.get(child.declared());
-        var model = actual.table();
-        var key = identity(model);
-        if (!actual.current() || key.isEmpty() || !ValidationKeyMetadata.describe(model).fields().keySet().containsAll(key)) {
-            findings.add(unverified(node, child.declared() + "/key"));
-            key = List.of();
-        }
+        var key = dimensionKey(node, child.declared(), actual, findings);
         var input = inputs.get(child.declared());
         var source = new ValidationEvaluation.RelationInput(input.sourceId(), input.database(), input.schema(), input.table(),
                 actual.version(), actual.codec(), actual.artifactHash());
         relations.add(new ValidationEvaluation.Relation(node, child.declared(), parentDeclared, List.of(child.declared()),
                 "JOIN", join.kind().name(), source, pairs, key, List.of()));
         return incompatible;
+    }
+
+    private static List<String> dimensionKey(String node, String alias, Model model,
+            List<ValidationEvaluation.Finding> findings) {
+        var key = identity(model.table());
+        if (model.current() && !key.isEmpty()
+                && ValidationKeyMetadata.describe(model.table()).fields().keySet().containsAll(key)) return key;
+        findings.add(unverified(node, alias + "/key"));
+        return List.of();
     }
 
     private static boolean samePhysicalTable(ValidationTaskSpec.Table left,ValidationTaskSpec.Table right){
