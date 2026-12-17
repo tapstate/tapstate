@@ -40,13 +40,10 @@ final class MysqlTransactionResume {
         Evidence verification = sql -> readEvidence(connectorId, query, sql);
         try {
             Map<String, Object> document = json.fromJsonObject(json.toJson(offset));
-            if (!(document.get("offset") instanceof Map<?, ?> offsets) || offsets.size() != 1) throw unproven();
-            var partition = offsets.entrySet().iterator().next();
-            if (!(partition.getValue() instanceof String payload)
-                    || !(JsonReader.parseUnique(payload) instanceof Map<?, ?> coordinate)) throw unproven();
-            if (skip(coordinate, "event") == 0 && skip(coordinate, "row") == 0) return offset;
+            var partition = checkpointPartition(document);
+            var coordinate = checkpointCoordinate(partition.getValue());
             // File-only checkpoints already address one event and do not request GTID auto-positioning.
-            if (coordinate.get(GTIDS) == null || "".equals(coordinate.get(GTIDS))) return offset;
+            if (!requiresReplay(coordinate)) return offset;
             String saved = (String) coordinate.get(GTIDS);
             if (!(coordinate.get("file") instanceof String file)) throw unproven();
             var point = new PdkMysqlRetention.Point(file, PdkMysqlRetention.number(coordinate.get("pos")), true);
@@ -71,6 +68,22 @@ final class MysqlTransactionResume {
             // Parser failures can include the serialized checkpoint or a binlog event.
             throw unreadable(connectorId);
         }
+    }
+
+    private static Map.Entry<?, ?> checkpointPartition(Map<String, Object> document) {
+        if (!(document.get("offset") instanceof Map<?, ?> offsets) || offsets.size() != 1) throw unproven();
+        return offsets.entrySet().iterator().next();
+    }
+
+    private static Map<?, ?> checkpointCoordinate(Object value) {
+        if (!(value instanceof String payload)
+                || !(JsonReader.parseUnique(payload) instanceof Map<?, ?> coordinate)) throw unproven();
+        return coordinate;
+    }
+
+    private static boolean requiresReplay(Map<?, ?> coordinate) {
+        if (skip(coordinate, "event") == 0 && skip(coordinate, "row") == 0) return false;
+        return coordinate.get(GTIDS) != null && !"".equals(coordinate.get(GTIDS));
     }
 
     private static List<Map<Object, Object>> readEvidence(String connectorId, PdkMysqlRetention.Query query,
