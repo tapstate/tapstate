@@ -135,6 +135,12 @@ def workflow_contract(text):
                 if role == 'installer':
                     assert 'Installer checks were not evaluated' in step and '$GITHUB_STEP_SUMMARY' in step
                 continue
+            if role == 'image-smoke' and header.startswith('- uses: actions/cache/'):
+                architecture = "matrix.arch == 'amd64'"
+                if header == '- uses: actions/cache/save@v4':
+                    architecture += " && steps.image-maven-cache.outputs.cache-hit != 'true'"
+                assert conditions == ["${{ " + required + " && (" + architecture + ") }}"], (role, header, conditions)
+                continue
             assert len(conditions) == 1 and conditions[0] in accepted, (role, header, conditions)
     assert '- name: Documentation-only CI' in jobs['installer']
     # A failed full shard must still reach checkout and the aggregate evidence steps.

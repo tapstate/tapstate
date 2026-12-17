@@ -39,7 +39,7 @@ final class PipelineDraftEdits {
             if ("srs".equals(change.field())) {
                 if (graph == null) return draft;
                 var source = definition.sourceReference(change.element());
-                graph = sourceReadMode(graph, source.binding(), source.id(), Boolean.parseBoolean(change.to()));
+                graph = sourceReadMode(draft, graph, definition, source.binding(), source.id(), Boolean.parseBoolean(change.to()));
                 if (graph == null) return draft;
                 continue;
             }
@@ -68,8 +68,9 @@ final class PipelineDraftEdits {
                 draft.createdAt(), at, principal, draft.settings());
     }
 
-    private static PipelineDraft.Graph sourceReadMode(PipelineDraft.Graph graph, String binding, String sourceId, boolean shared) {
-        var bindings = PipelineDraftCompiler.graphSourceBindings(graph);
+    private static PipelineDraft.Graph sourceReadMode(PipelineDraft draft, PipelineDraft.Graph graph,
+            PipelineResource definition, String binding, String sourceId, boolean shared) {
+        var bindings = PipelineDraftCompiler.graphSourceBindings(draft, graph, definition);
         var matching = bindings.entrySet().stream().filter(entry -> binding.equals(entry.getValue().binding())
                 && sourceId.equals(entry.getValue().id())).toList();
         if (matching.size() != 1) return null;
@@ -83,8 +84,8 @@ final class PipelineDraftEdits {
         }).toList();
         var updated = new PipelineDraft.Graph(nodes, graph.edges(), graph.viewport(), graph.sourceNodeConfigs());
         // A mode change must keep the same source binding, even after draft recompilation.
-        var updatedBinding = PipelineDraftCompiler.graphSourceBindings(updated).get(selected.getKey());
-        return binding.equals(updatedBinding.binding()) ? updated : null;
+        var updatedBinding = PipelineDraftCompiler.graphSourceBindings(draft, updated, definition).get(selected.getKey());
+        return updatedBinding != null && binding.equals(updatedBinding.binding()) ? updated : null;
     }
 
     /** The graph with the policy set on the target or view node publishing {@code element}; null if none does. */

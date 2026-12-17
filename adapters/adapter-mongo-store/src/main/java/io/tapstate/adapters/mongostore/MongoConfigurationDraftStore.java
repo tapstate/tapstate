@@ -87,6 +87,10 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
         return MongoSchemaPublicationFeed.definitions(SystemCollections.SOURCES.on(database), watchTiming);
     }
 
+    @Override public io.tapstate.spi.store.SchemaStore.PublicationFeed watchPipelineDefinitions() {
+        return MongoSchemaPublicationFeed.definitions(SystemCollections.PIPELINES.on(database), watchTiming);
+    }
+
     @Override public RevisionFeed watchRevisions() {
         return new MongoDraftRevisionFeed(client, drafts, watchTiming);
     }
