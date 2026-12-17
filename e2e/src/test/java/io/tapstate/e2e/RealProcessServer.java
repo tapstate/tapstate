@@ -153,6 +153,12 @@ final class RealProcessServer implements ServerHandle {
                 ClusterMemberJvm.DEFAULT.arguments(), stagingDirectory, extraArguments));
     }
 
+    static RealProcessServer startObserved(String uri, IntFunction<List<String>> arguments) {
+        try (var launch = preparePrepared(uri, LOOPBACK, null, arguments, ProcessKeyAttempts.LIVE)) {
+            return awaitPrepared(launch.launch());
+        }
+    }
+
     private static RealProcessServer awaitPrepared(RealProcessServer server) {
         try {
             server.awaitReady();
@@ -640,7 +646,10 @@ final class RealProcessServer implements ServerHandle {
      * got rather than who did it, so the account the server gave of itself is the only place to look.
      */
     VirtualMachine attachDebugger() throws Exception {
-        Path log = output();
+        return attachDebugger(output());
+    }
+
+    static VirtualMachine attachDebugger(Path log) throws Exception {
         var port = Pattern.compile("Listening for transport dt_socket at address: (\\d+)").matcher(Files.readString(log));
         // After disconnecting, JDWP can listen on a new ephemeral port.
         String latestPort = null;

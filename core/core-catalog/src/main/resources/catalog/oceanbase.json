@@ -175,6 +175,18 @@
       "visibleWhen": null
     },
     {
+      "name": "cdcMemoryLimit",
+      "type": "string",
+      "label": {
+        "en_US": "CDC memory limit"
+      },
+      "required": false,
+      "default": "2G",
+      "secret": false,
+      "options": [],
+      "visibleWhen": null
+    },
+    {
       "name": "timezone",
       "type": "string",
       "label": {
@@ -352,7 +364,7 @@
   ],
   "provenance": {
     "specPath": "connectors/oceanbase-mysql-connector/src/main/resources/oceanbase-spec.json",
-    "specContentHash": "0db177a449218162",
+    "specContentHash": "677442b25c489266",
     "pdkApiVersion": null,
     "requiredLevel": null,
     "modeSource": {

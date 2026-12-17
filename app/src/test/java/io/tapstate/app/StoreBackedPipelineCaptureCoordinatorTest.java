@@ -1894,6 +1894,54 @@ class StoreBackedPipelineCaptureCoordinatorTest {
         coordinator.stopCapture("p",false);
     }
 
+    @Test
+    void multiSourceAndAliasedPipelineDispatchesDistinctStartFromPerBindingOverSrsAndDirect() {
+        InMemoryArtifactStore artifacts = new InMemoryArtifactStore();
+        artifacts.save(cdcSource("src_a", "orders", null));
+        artifacts.save(cdcSource("src_b", "items", null));
+        Instant pipelineTs = Instant.parse("2026-12-14T08:00:00Z");
+        Instant aliasTs = Instant.parse("2026-12-14T10:00:00+08:00");
+        PipelineResource multi = new PipelineResource(
+                "multi_start",
+                null,
+                List.of(
+                        SourceRef.of("src_a", true, Map.of(), null, "latest"),
+                        SourceRef.of("src_a", false, Map.of(), "src_a_hist", "2026-12-14T10:00:00+08:00"),
+                        SourceRef.of("src_b", true, Map.of(), null, null)),
+                null,
+                null,
+                new ServeBlock.Inline(null,
+                        FromClause.list(FromRef.literal("src_a.orders"), FromRef.literal("src_a_hist.orders"),
+                                FromRef.literal("src_b.items")),
+                        List.of(new SyncElement("sync_1", "src_a", null, null, null)), null, null),
+                new Settings(null, null, null, null, ReadMode.CDC_ONLY, pipelineTs.toString()),
+                null);
+        artifacts.save(multi);
+
+        Map<String, CaptureRunSpec> startedByBinding = new java.util.LinkedHashMap<>();
+        CaptureStarter starter = (spec, passthrough) -> {
+            startedByBinding.put(spec.config().node().nodeId(), spec);
+            return new CaptureRun(Optional.empty(), false, 0L, Optional.empty(), Optional.of(() -> { }),
+                    new CaptureHealth());
+        };
+        StoreBackedPipelineCaptureCoordinator coordinator = new StoreBackedPipelineCaptureCoordinator(
+                artifactsOnly(artifacts), starter, new SrsCoordinator(new InMemorySrsMetaStore()),
+                new SnapshotBuffer());
+
+        coordinator.startCapture("multi_start");
+
+        assertThat(startedByBinding).containsOnlyKeys("src_a", "src_a_hist", "src_b");
+        assertThat(startedByBinding.get("src_a").srsEnabled()).isTrue();
+        assertThat(startedByBinding.get("src_a").startFrom()).isEqualTo(io.tapstate.runtime.srs.StartFrom.latest());
+        assertThat(startedByBinding.get("src_a_hist").srsEnabled()).isFalse();
+        assertThat(startedByBinding.get("src_a_hist").startFrom())
+                .isEqualTo(io.tapstate.runtime.srs.StartFrom.at(aliasTs));
+        assertThat(startedByBinding.get("src_b").srsEnabled()).isTrue();
+        assertThat(startedByBinding.get("src_b").startFrom())
+                .isEqualTo(io.tapstate.runtime.srs.StartFrom.at(pipelineTs));
+        coordinator.stopCapture("multi_start", false);
+    }
+
     // ---- fixtures --------------------------------------------------------------------------------
 
     private static SourceResource cdcSource(String id, String table, String srsKey) {

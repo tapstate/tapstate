@@ -1,6 +1,7 @@
 package io.tapstate.spi.store;
 
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.core.model.Resource;
 import io.tapstate.core.model.SourceRef;
 import org.junit.jupiter.api.Test;
@@ -114,6 +115,39 @@ class PipelineDraftTest {
                 "hash", NOW, "author"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("expected draft revision must be positive");
+    }
+
+    @Test
+    void settingsNormalizesBlankFieldsAndEffectiveSettingsFallsBackToLegacyWizardMode() {
+        assertThat(PipelineDraft.Settings.normalize(null)).isNull();
+        PipelineDraft.Settings empty = new PipelineDraft.Settings(null, "   ");
+        assertThat(empty.isEmpty()).isTrue();
+        assertThat(PipelineDraft.Settings.normalize(empty)).isNull();
+
+        Map<String, String> sourceOverrides = new HashMap<>();
+        sourceOverrides.put("src_a", "  latest  ");
+        sourceOverrides.put("src_blank", "  ");
+        sourceOverrides.put("src_null", null);
+        PipelineDraft.Settings populated = new PipelineDraft.Settings(null, "  earliest  ", sourceOverrides);
+        assertThat(populated.isEmpty()).isFalse();
+        assertThat(populated.startFrom()).isEqualTo("earliest");
+        assertThat(populated.sourceStartFrom()).containsExactlyEntriesOf(Map.of("src_a", "latest"));
+        assertThat(PipelineDraft.Settings.normalize(populated)).isEqualTo(populated);
+
+        assertThat(new PipelineDraft.Settings(ReadMode.CDC_ONLY, null).isEmpty()).isFalse();
+        assertThat(new PipelineDraft.Settings(null, null, Map.of("src_a", "latest")).isEmpty()).isFalse();
+        assertThatThrownBy(() -> new PipelineDraft.Settings(null, null, Map.of("   ", "latest")))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        PipelineDraft plainDag = draft(PipelineDraft.Mode.DAG, graph(), null);
+        assertThat(plainDag.effectiveSettings()).isNull();
+
+        PipelineDraft.Wizard legacyWizard = new PipelineDraft.Wizard(
+                new PipelineDraft.Root("root", "mysql", "orders", List.of(), List.of()),
+                List.of(), List.of(), null, Map.of(), ReadMode.SNAPSHOT_ONLY);
+        PipelineDraft lifted = draft(PipelineDraft.Mode.WIZARD, null, legacyWizard);
+        assertThat(lifted.effectiveSettings())
+                .isEqualTo(new PipelineDraft.Settings(ReadMode.SNAPSHOT_ONLY, null, Map.of()));
     }
 
     private static PipelineDraft draft(PipelineDraft.Mode mode, PipelineDraft.Graph graph,

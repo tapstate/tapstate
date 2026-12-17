@@ -1,6 +1,10 @@
 package io.tapstate.runtime.engine.nest;
 
 import io.tapstate.runtime.engine.StageTimer;
+import io.tapstate.runtime.engine.NodeFlowObservation;
+import com.hazelcast.internal.metrics.DynamicMetricsProvider;
+import com.hazelcast.internal.metrics.MetricDescriptor;
+import com.hazelcast.internal.metrics.MetricsCollectionContext;
 import com.hazelcast.jet.datamodel.Tuple2;
 import com.hazelcast.jet.core.AbstractProcessor;
 import com.hazelcast.jet.core.Inbox;
@@ -52,7 +56,15 @@ import java.util.function.Function;
  * nothing later removes. A root that is deleted is the one thing that still goes out, because the sink
  * has a document to remove; it carries the key and nothing else, and is not an assembled document.
  */
-public final class AssemblerProcessor extends AbstractProcessor implements Staged {
+public final class AssemblerProcessor extends AbstractProcessor implements Staged, DynamicMetricsProvider {
+    private String logicalNode;
+    private final java.util.concurrent.atomic.AtomicReference<NodeFlowObservation> observation =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+    AssemblerProcessor withLogicalNode(String node) {
+        logicalNode = vertex.pathId().isEmpty() ? node : null;
+        return this;
+    }
 
     @Override
     public Stage stage() {
@@ -101,6 +113,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     /** How many records of deleted elements one document here may keep once what may go has gone. */
     private final long tombstoneLimit;
+    // Independent of the ordinary deletion budget. A record holds only one leaf address and its orders.
+    static final int LEAF_DEPARTURE_LIMIT = 20_000;
 
     /** How many changes one entry of the parking area carries. Read once, where everything else is chosen. */
     private final long migrationBatch;
@@ -134,7 +148,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     private static final int MAX_SNAPSHOT_LOOKAHEAD = 4_096;
 
     /**
-     * Keys keeping the record of a deletion, which is where the sweep that drops them has to look. Kept for
+     * Keys keeping a deletion or leaf departure, which is where the sweep that drops them has to look. Kept for
      * the same reason as {@link #holding}: the store cannot be asked which of its keys hold anything.
      *
      * <p>A restart starts it empty, and unlike {@link #holding} the keys do not all come back on their own —
@@ -197,6 +211,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      * document gaining it takes it, and the sweeps here walk the keys of documents.
      */
     private final NestStore<ParkedSubtree> parking;
+
+    /** A future root move can bring live rows whose original orders precede the leaf floors. */
+    private final boolean receivesRootHandovers;
 
     /**
      * Where what killed this vertex is written down before Jet is told, so a nest's own code reaches the
@@ -396,6 +413,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         this.deadLetter = Objects.requireNonNull(deadLetter, "deadLetter");
         this.settleMissingReferencesOnComplete = settleMissingReferencesOnComplete;
         this.vertex = Objects.requireNonNull(vertex, "vertex");
+        this.receivesRootHandovers = parking != null && vertex.inbound().stream()
+                .anyMatch(edge -> edge.pathId().isEmpty() && edge.tracksKeyChanges());
         this.slots = List.copyOf(slots);
         this.hasReferenceSlots = containsReferenceSlot(this.slots);
         this.rollupBoundary = rollupBoundaryOf(this.slots);
@@ -572,6 +591,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 candidates.remove();
             } else if (assembly.rootPresent()) {
                 candidates.remove();
+            } else if (receivesRootHandovers && assembly.leafDepartureCount() > 0) {
+                // The address must retain its departures, even while it has no root.
+                candidates.remove();
             } else if (forgettable(assembly, candidate.getValue())) {
                 store.remove(candidate.getKey());
                 candidates.remove();
@@ -601,18 +623,37 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         // A sweep uses one durable position per stream. Retained keys rotate so later candidates get a turn.
         Map<String, Optional<SourceOrder>> sampled = new LinkedHashMap<>();
         ReplayFloor sweepFloor = stream -> sampled.computeIfAbsent(stream, floor::of);
+        ReplayFloor leafFloor = leafDepartureFloor(sweepFloor);
         int candidates = Math.min(keeping.size(), TOMBSTONE_SWEEP_ROOTS);
         for (int i = 0; i < candidates; i++) {
             Object key = keeping.getFirst();
             RootAssembly assembly = store.load(key);
-            if (assembly != null && assembly.forgetDeletionsBelow(sweepFloor) > 0) {
+            keeping.removeFirst();
+            if (assembly == null) continue;
+            boolean forgotLeaves = hasSweepableLeafDepartures(assembly) && !isOwedAHandOver(key)
+                    && assembly.forgetLeafDeparturesBelow(leafFloor);
+            if (forgotLeaves && assembly.leafDepartureCount() == 0 && assembly.neverHeldARootOrAnyChildren()) {
+                store.remove(key);
+                continue;
+            }
+            if (assembly.forgetDeletionsBelow(sweepFloor) > 0 || forgotLeaves) {
                 store.save(key, assembly);
             }
-            keeping.removeFirst();
-            if (assembly != null && assembly.tombstones() > 0) {
+            if (assembly.tombstones() > 0 || hasSweepableLeafDepartures(assembly)) {
                 keeping.addLast(key);
             }
         }
+    }
+
+    private boolean hasSweepableLeafDepartures(RootAssembly assembly) {
+        return !receivesRootHandovers && assembly.leafDepartureCount() > 0;
+    }
+
+    private ReplayFloor leafDepartureFloor(ReplayFloor durable) {
+        // A durable floor rules out restart replay. The combined input bound also rules out an
+        // older arrival still queued on the other edge of this execution.
+        return chain -> bounds == null ? Optional.empty() : bounds.lastOfferedOn(chain).flatMap(input ->
+                durable.of(chain).map(replay -> input.compareTo(replay) < 0 ? input : replay));
     }
 
     /**
@@ -624,7 +665,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
      * whereas dropping it late costs one entry until the next sweep.
      */
     private boolean forgettable(RootAssembly assembly, Map<String, ChainPosition> covered) {
-        if (!assembly.lowestHeldByChain().isEmpty()) {
+        if (assembly.leafDepartureCount() > 0 || !assembly.lowestHeldByChain().isEmpty()) {
             return false;
         }
         for (Map.Entry<String, ChainPosition> position : covered.entrySet()) {
@@ -642,17 +683,71 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         this.failures = NestFailureRecording.of(context);
         this.timer = StageTimer.of(stage(), context);
         this.logger = context.logger();
+        observation.set(NodeFlowObservation.forNest(context, logicalNode));
+        for (var stage : outputStages) stage.init(context);
+    }
+
+    @Override
+    public void provideDynamicMetrics(MetricDescriptor descriptor, MetricsCollectionContext context) {
+        NodeFlowObservation measured = observation.get();
+        if (measured != null) measured.collect(descriptor, context);
+        for (var stage : outputStages) stage.collect(descriptor, context);
     }
 
     private NestOutputHistory initialOutputs;
-    private final List<TransformPort> outputStages = new ArrayList<>();
+    private final List<MeasuredOutputStage> outputStages = new ArrayList<>();
+    private long outputStageNanos;
 
     AssemblerProcessor withOutputStages(List<NestBinding.OutputStage> stages) {
-        for (var stage : stages) outputStages.add(stage.factory().get());
+        for (var stage : stages) outputStages.add(new MeasuredOutputStage(stage.node(), stage.factory().get()));
         return this;
     }
 
+    private final class MeasuredOutputStage implements TransformPort {
+        private final String node;
+        private final TransformPort port;
+        private final java.util.concurrent.atomic.AtomicReference<NodeFlowObservation> observation =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+        MeasuredOutputStage(String node, TransformPort port) {
+            this.node = node;
+            this.port = port;
+        }
+
+        void init(Processor.Context context) {
+            observation.set(NodeFlowObservation.forTransform(context, node));
+        }
+
+        @Override
+        public List<Envelope> transform(Envelope row) {
+            var measured = observation.get();
+            if (measured == null || row.op() == Op.DDL) return port.transform(row);
+            long started = System.nanoTime();
+            List<Envelope> result = null;
+            try {
+                result = port.transform(row);
+                return result;
+            } finally {
+                long finished = System.nanoTime();
+                outputStageNanos += finished - started;
+                measured.recordTransform(started, finished, result != null, result == null ? 0 : result.size());
+            }
+        }
+
+        void collect(MetricDescriptor descriptor, MetricsCollectionContext context) {
+            var measured = observation.get();
+            if (measured != null) measured.collect(descriptor, context);
+        }
+
+        @Override
+        public void close() {
+            if (observation.get() != null) observation.get().stop();
+            port.close();
+        }
+    }
+
     @Override public void close() {
+        if (observation.get() != null) observation.get().stop();
         outputStages.forEach(TransformPort::close);
     }
 
@@ -1510,24 +1605,16 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         Touched document = touched(key, touched);
         document.ts = event.ts();
         document.inputBytes = Math.max(0, document.inputBytes) + PayloadBytes.of(event);
-        settle(key, document, edge.carriesDepartures()
-                ? new NestElement(ref, null, order, event.positions(), from, true)
-                : new NestElement(ref, NestKeys.isDeletion(event) ? null : row, order,
-                        event.positions(), from, false));
-        // A leaf hanging straight off the root belongs to whichever document its join key names, so a row
-        // re-pointed at another root has to be taken out of the one it was in. Both are held here, so the
-        // pair needs no routing: this vertex is where the two keys would have met anyway.
-        //
-        // The arriving half claims no hand-over, whatever the join key did. Everything that reaches this
-        // vertex as a row of its own is a leaf of the tree - anything with children below it arrives having
-        // cascaded, already routed, and is settled above - and a leaf has no subtree for the half it left
-        // behind to park. The half that stays behind agrees: it parks only what the document actually holds
-        // beneath the element, which for a leaf is nothing.
-        //
-        // Claiming one anyway is the exact failure the flag exists to prevent, arrived at from the other
-        // side: the document is owed something nobody will ever send, so it is stored and never emitted,
-        // the element is in neither document downstream, and the change that started the move goes on
-        // holding the frontier down - with the run reporting RUNNING and no error.
+        if (edge.carriesDepartures()) {
+            document.assembly.departTrackedLeaf(new NestElement(ref, null, order, event.positions(), from, true));
+        } else {
+            // The old slot belongs to the old root on a cross-root move. A same-root rekey can move it here.
+            var arrival = new NestElement(ref, NestKeys.isDeletion(event) ? null : row, order,
+                    event.positions(), departed ? null : from);
+            if (edge.tracksKeyChanges()) document.assembly.takeTrackedLeaf(arrival);
+            else document.assembly.take(arrival);
+        }
+        refuseTooManyLeafDepartures(key, document.assembly, touched);
     }
 
     /**
@@ -1752,12 +1839,13 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
             }
             if (!assembly.rootSentAt(move.order())) assembly.outputHistory(transfer.history());
         }
-        waiting.changes().forEach(assembly::take);
+        // A parked row keeps its original order. A newer departure at the receiving root still wins.
+        waiting.changes().forEach(assembly::takeTrackedLeaf);
         for (int piece = 1; piece <= waiting.batches(); piece++) {
             ParkedSubtree more = parking.load(at.piece(piece));
             if (move != null && more == null) throw RootMoveAcks.unconfirmed(vertex);
             if (more != null) {
-                more.changes().forEach(assembly::take);
+                more.changes().forEach(assembly::takeTrackedLeaf);
             }
         }
     }
@@ -1946,6 +2034,28 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
     private void settle(Map<Object, Touched> touched, boolean allowMissingReferences, boolean allowMissingObjects,
             Map<String, Map<Object, Map<String, Object>>> snapshots, boolean batchLeaf, RootWrites writes) {
+        if (observation.get() == null || touched.isEmpty()) {
+            settleRoots(touched, allowMissingReferences, allowMissingObjects, snapshots, batchLeaf, writes);
+            return;
+        }
+        long started = System.nanoTime();
+        long priorOutputStages = outputStageNanos;
+        boolean settled = false;
+        try {
+            settleRoots(touched, allowMissingReferences, allowMissingObjects, snapshots, batchLeaf, writes);
+            settled = true;
+        } finally {
+            recordAssembly(started, priorOutputStages, settled);
+        }
+    }
+
+    private void recordAssembly(long started, long priorOutputStages, boolean succeeded) {
+        // Fused transforms publish their own durations, so exclude their work from the assembly time.
+        observation.get().recordWork(System.nanoTime() - started - (outputStageNanos - priorOutputStages), succeeded, 0);
+    }
+
+    private void settleRoots(Map<Object, Touched> touched, boolean allowMissingReferences, boolean allowMissingObjects,
+            Map<String, Map<Object, Map<String, Object>>> snapshots, boolean batchLeaf, RootWrites writes) {
         Map<String, Map<Object, Map<String, Object>>> resolved = snapshots == null
                 ? resolveReferences(touched) : snapshots;
         touched.forEach((key, document) -> {
@@ -2056,8 +2166,24 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         // Report the violating reading before refusing it, as on the individual write path.
         store.holding(pending);
         NestLimits.refuse(vertex, key, pending, pendingLimit);
-        if (refuseToKeepMoreDeletionsThanAllowed(key, document.assembly) > 0) keeping.add(key);
+        if (refuseToKeepMoreDeletionsThanAllowed(key, document.assembly) > 0
+                || hasSweepableLeafDepartures(document.assembly)) keeping.add(key);
         else keeping.remove(key);
+    }
+
+    private void refuseTooManyLeafDepartures(Object key, RootAssembly assembly, Map<Object, Touched> touched) {
+        if (assembly.leafDepartureCount() <= LEAF_DEPARTURE_LIMIT) return;
+        if (!receivesRootHandovers) {
+            Map<String, Optional<SourceOrder>> sampled = new LinkedHashMap<>();
+            assembly.forgetLeafDeparturesBelow(leafDepartureFloor(chain -> sampled.computeIfAbsent(chain, floor::of)));
+        }
+        if (assembly.leafDepartureCount() > LEAF_DEPARTURE_LIMIT) {
+            // The drain still settles its other roots on failure. Leave this root at its durable version.
+            touched.remove(key);
+            throw new TapstateException(NestError.LEAF_DEPARTURE_LIMIT_EXCEEDED,
+                    Map.of("namespace", vertex.mapName(), "key", String.valueOf(key),
+                            "departures", assembly.leafDepartureCount(), "limit", LEAF_DEPARTURE_LIMIT), null);
+        }
     }
 
     /** Bounded replacement writes for independent roots ready to be saved together. */
@@ -2311,20 +2437,33 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         boolean letGo = false;
         RootWrites writes = new RootWrites(false, onlyWhatHasRunOut);
         Iterator<Map.Entry<Object, Window>> open = windows.entrySet().iterator();
-        while (open.hasNext()) {
-            Map.Entry<Object, Window> entry = open.next();
-            Window window = entry.getValue();
-            if (!onlyWhatHasRunOut || now - window.openedAt >= sending.windowMillis()) {
-                if (window.unsent == null) {
-                    open.remove();
-                } else if (!isOwedAHandOver(entry.getKey()) && !waiting.contains(entry.getKey())) {
-                    // Neither an owed subtree nor a known missing reference is released on a clock.
-                    // Skipping known waits before reading also prevents repeated cold misses on idle turns.
-                    letGo = sendWindow(entry, open, now, allowMissingObjects, writes) || letGo;
+        boolean measured = false;
+        long started = 0;
+        long priorOutputStages = outputStageNanos;
+        boolean succeeded = false;
+        try {
+            while (open.hasNext()) {
+                Map.Entry<Object, Window> entry = open.next();
+                Window window = entry.getValue();
+                if (!onlyWhatHasRunOut || now - window.openedAt >= sending.windowMillis()) {
+                    if (window.unsent == null) {
+                        open.remove();
+                    } else if (!isOwedAHandOver(entry.getKey()) && !waiting.contains(entry.getKey())) {
+                        // Neither an owed subtree nor a known missing reference is released on a clock.
+                        // Skipping known waits before reading also prevents repeated cold misses on idle turns.
+                        if (!measured && observation.get() != null) {
+                            started = System.nanoTime();
+                            measured = true;
+                        }
+                        letGo = sendWindow(entry, open, now, allowMissingObjects, writes) || letGo;
+                    }
                 }
             }
+            writes.flush();
+            succeeded = true;
+        } finally {
+            if (measured) recordAssembly(started, priorOutputStages, succeeded);
         }
-        writes.flush();
         if (!flush()) return false;
         // A bound follows the actual output; queued documents must never be overtaken.
         return !letGo || bounds == null || bounds.release(this::tryEmit);
@@ -2598,7 +2737,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         long rendered = 0;
         while (!outgoing.isEmpty()) {
             Object next = outgoing.peek();
-            if (!tryEmit(next)) break;
+            boolean accepted = tryEmit(next);
+            if (observation.get() != null && next instanceof Envelope row) observation.get().offered(row, accepted);
+            if (!accepted) break;
             if (vertex.pathId().isEmpty() && next instanceof Envelope document && document.op() == io.tapstate.core.event.Op.INSERT) {
                 rendered++;
             }

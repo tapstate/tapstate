@@ -447,7 +447,7 @@ class ControlPlaneConfiguration {
                 stateDatabasePolicy == StateDatabasePolicy.CLOUD ? DeploymentProfile.CLOUD : DeploymentProfile.ON_PREM,
                 connectorCatalogView::detail, connectionProbe);
         return cloudProductOutcomes == null ? service : service.onPipelineCreatedWithDefinition(cloudProductOutcomes::created)
-                .onPipelineCreationAttempt(cloudProductOutcomes::beginPipelineCreation);
+                .onPipelineCreationContextAttempt(cloudProductOutcomes::beginPipelineCreationWithContext);
     }
 
     /** Preserves the direct assembly seam used by focused on-prem wiring tests. */
@@ -739,7 +739,7 @@ class ControlPlaneConfiguration {
                         : failure -> ConnectionDiagnosticCatalog.bundled().snapshot(failure,
                                 org.springframework.context.i18n.LocaleContextHolder.getLocale()));
         return cloudProductOutcomes == null ? service : service.onPublishedResult(cloudProductOutcomes::connection)
-                .onRequestedTest(cloudProductOutcomes::beginConnectionTest);
+                .onRequestedTestWithContext(cloudProductOutcomes::beginConnectionTestWithContext);
     }
 
     @Bean
@@ -862,7 +862,7 @@ class ControlPlaneConfiguration {
             StorePort storePort, ArtifactQueryService artifacts, AuditGate auditGate, ApplyService applyService) {
         var service = new PipelineDraftService(storePort.drafts(), artifacts, auditGate, applyService);
         return cloudProductOutcomes == null ? service
-                : service.onFirstPublicationAttempt(cloudProductOutcomes::beginPipelineCreation);
+                : service.onFirstPublicationContextAttempt(cloudProductOutcomes::beginPipelineCreationWithContext);
     }
 
     @Bean
@@ -913,6 +913,12 @@ class ControlPlaneConfiguration {
             HistoryCursorCodec cursors) {
         return new PipelineHistoryQueryService(
                 artifactQueryService, storePort.rateHistory(), history.getSampleInterval(), clock, cursors);
+    }
+
+    @Bean
+    io.tapstate.control.core.PipelineNodeHistoryQuery pipelineNodeHistoryQuery(
+            ArtifactQueryService artifacts, StorePort store, Clock clock) {
+        return new NativeNodeHistoryQuery(artifacts, store instanceof ThreeLayerStorePort scoped ? scoped : null, clock);
     }
 
     @Bean

@@ -1163,7 +1163,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             return value;
         }
         return new Observation(value.pipelineId(), value.state(), value.metrics(), value.snapshot(), value.positions(),
-                durable, value.observedAt(), value.facts(), value.initialLoad());
+                durable, value.observedAt(), value.facts(), value.initialLoad(), value.lastIncrementalEvent());
     }
 
     private java.util.Map<Object, Document> observationRows(com.mongodb.client.ClientSession session,
@@ -1294,6 +1294,33 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
                     active.run();
                     new MongoCacheBusinessIdentity(database, expected).admitMetadataWrite(session);
                     structure.preparePipelineRunProgressInTransaction(session, active);
+                    return null;
+                }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.LOCAL)
+                        .writeConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true)).build());
+            }
+        });
+    }
+
+    public MongoCacheNodeMetricsStore pipelineNodeMetrics(PipelineIntentScope scope,
+            WorkloadClaimFence claim, Runnable requireActive) {
+        return new MongoCacheNodeMetricsStore(pipelineAccess(scope, claim, requireActive));
+    }
+
+    /** Prepares the optional node metrics facet without placing schema work on the Start path. */
+    public void prepareNodeMetrics(CacheBusinessScope expected, Runnable requireActive) {
+        Runnable active = () -> { businessActive(); requireActive.run(); };
+        var structure = new MongoCacheMetadataStructure(database, rateRetention);
+        StoreIo.run(() -> {
+            active.run();
+            if (structure.hasNodeMetrics()) {
+                structure.verifyNodeMetrics(null);
+                return;
+            }
+            try (var session = client.startSession()) {
+                session.withTransaction(() -> {
+                    active.run();
+                    new MongoCacheBusinessIdentity(database, expected).admitMetadataWrite(session);
+                    structure.prepareNodeMetricsInTransaction(session, active);
                     return null;
                 }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.LOCAL)
                         .writeConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true)).build());

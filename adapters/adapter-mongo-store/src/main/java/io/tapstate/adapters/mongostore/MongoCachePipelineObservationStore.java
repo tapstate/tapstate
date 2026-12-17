@@ -8,6 +8,7 @@ import com.mongodb.client.model.BulkWriteOptions;
 import com.mongodb.client.model.UpdateOneModel;
 import com.mongodb.client.model.UpdateOptions;
 import io.tapstate.core.lifecycle.CheckpointDoc;
+import io.tapstate.core.lifecycle.LastIncrementalEvent;
 import io.tapstate.core.lifecycle.MetricFact;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.core.common.TapstateException;
@@ -101,6 +102,52 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         });
     }
 
+    @Override public Optional<LastIncrementalEvent> latestIncrementalEvent(String pipelineId) {
+        access.requirePipeline(pipelineId);
+        return access.inspectObservationFailure(() -> StoreIo.call(() -> {
+            access.requireObservationActive();
+            var row = collection().find(
+                            scopeFilter(access.scope).append(MongoObservationStore.LAST_INCREMENTAL_EVENT,
+                                    new Document("$exists", true)))
+                    .sort(new Document("_id", -1))
+                    .projection(new Document(MongoObservationStore.LAST_INCREMENTAL_EVENT, 1))
+                    .limit(1)
+                    .first();
+            if (row == null) return Optional.empty();
+            return Optional.ofNullable(MongoObservationStore.readLastIncrementalEvent(row, pipelineId));
+        }));
+    }
+
+    /**
+     * Carries the newest persisted incremental watermark across a state-clearing rebuild transaction
+     * so cleared pipelines retain their last-synced incremental reference without extra status reads.
+     */
+    static void carryLastIncrementalEventOnRebuild(ClientSession session, com.mongodb.client.MongoDatabase database,
+            io.tapstate.spi.store.PipelineIntentScope oldScope, io.tapstate.spi.store.PipelineIntentScope targetScope,
+            long targetEpoch, WorkloadClaimFence nextClaim, java.time.Instant touchTime) {
+        var collection = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(database)
+                .withWriteConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true));
+        var prior = collection.find(session,
+                        scopeFilter(oldScope).append(MongoObservationStore.LAST_INCREMENTAL_EVENT,
+                                new Document("$exists", true)))
+                .sort(new Document("_id", -1))
+                .projection(new Document(MongoObservationStore.LAST_INCREMENTAL_EVENT, 1))
+                .limit(1)
+                .first();
+        if (prior == null) return;
+        var carried = MongoObservationStore.readLastIncrementalEvent(prior, oldScope.pipelineId());
+        if (carried == null) return;
+        var targetId = key(targetScope, targetEpoch, nextClaim.claimGeneration(),
+                nextClaim.executionGeneration(), nextClaim.topologyRevision(),
+                nextClaim.owner().nodeId(), nextClaim.owner().bootId());
+        var stopped = new Observation(targetScope.pipelineId(), PipelineState.STOPPED,
+                Map.of(), Map.of(), Map.of(), null,
+                touchTime.truncatedTo(java.time.temporal.ChronoUnit.MILLIS),
+                List.of(), null, carried);
+        collection.replaceOne(session, new Document("_id", targetId), document(stopped, targetId),
+                new com.mongodb.client.model.ReplaceOptions().upsert(true));
+    }
+
     @Override public Optional<Observation> refreshTerminal(Observation expected, long checkpointEpoch, java.time.Instant at) {
         access.requirePipeline(expected.pipelineId());
         if (access.originalClaim() == null) throw MongoCachePipelineAccess.fenced();
@@ -115,7 +162,8 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         var id = keyOfFence(access, checkpointEpoch, access.originalClaim());
         var previous = document(expected, id);
         var refreshed = new Observation(expected.pipelineId(), expected.state(), expected.metrics(), expected.snapshot(),
-                expected.positions(), expected.failure(), at, expected.facts(), expected.initialLoad());
+                expected.positions(), expected.failure(), at, expected.facts(), expected.initialLoad(),
+                expected.lastIncrementalEvent());
         var captured = document(refreshed, id);
         return access.observationTransaction(session -> {
             var state = access.stateRow(session);
@@ -186,7 +234,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
                     ? decode(reading.access(), terminal, prior) : Optional.empty());
             return measured.map(value -> value.failure() == null ? new Observation(value.pipelineId(), value.state(),
                             value.metrics(), value.snapshot(), value.positions(), failure, value.observedAt(), value.facts(),
-                            value.initialLoad()) : value)
+                            value.initialLoad(), value.lastIncrementalEvent()) : value)
                     .or(() -> Optional.of(new Observation(reading.pipeline(), actual, Map.of(), Map.of(), Map.of(),
                             failure, null, List.of())));
         }
@@ -291,7 +339,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
                 var original = decoded.failure();
                 decoded = new Observation(decoded.pipelineId(), decoded.state(), decoded.metrics(), decoded.snapshot(),
                         decoded.positions(), new io.tapstate.core.lifecycle.ObservationFailure(original.code(), original.params(), diagnostic),
-                        decoded.observedAt(), decoded.facts(), decoded.initialLoad());
+                        decoded.observedAt(), decoded.facts(), decoded.initialLoad(), decoded.lastIncrementalEvent());
             }
             var canonical = document(decoded, expected);
             var window = MongoResumeWindow.decode(row, access.scope.pipelineId());
@@ -494,7 +542,12 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
 
     private static Document key(MongoCachePipelineAccess access, long epoch, long claim, long execution, long topology,
             String node, String boot) {
-        return new Document(SCOPE, MongoPipelinePreparationFacts.scope(access.scope)).append(EPOCH, epoch)
+        return key(access.scope, epoch, claim, execution, topology, node, boot);
+    }
+
+    private static Document key(io.tapstate.spi.store.PipelineIntentScope scope, long epoch, long claim,
+            long execution, long topology, String node, String boot) {
+        return new Document(SCOPE, MongoPipelinePreparationFacts.scope(scope)).append(EPOCH, epoch)
                 .append(CLAIM_GENERATION, claim).append(EXECUTION_GENERATION, execution).append(TOPOLOGY_REVISION, topology)
                 .append("node", node).append("boot", boot);
     }

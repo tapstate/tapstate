@@ -57,6 +57,32 @@ class NodeSessionLeaseStartupIT {
     }
 
     @Test
+    void ordinaryRenewalAndReleaseAvoidConfigurationKeyWrites() throws Exception {
+        try (var fixture = new CacheFixture()) {
+            Duration ttl = Duration.ofSeconds(5);
+            var initial = fixture.acquire(ttl);
+            var losses = new AtomicInteger();
+            var admin = fixture.admin.getDatabase("admin");
+            long before = KeyWriteFailpoint.armKeyWrites(admin, fixture.configName);
+            try (var lease = new NodeSessionLease(fixture.observed, initial.claim, initial.askedAt,
+                    ttl, Duration.ofMillis(300), losses::incrementAndGet)) {
+                await(() -> fixture.successfulWrites.get() >= 2, Duration.ofSeconds(5));
+                assertThat(lease.currentFence()).contains(WorkloadClaimFence.from(initial.claim));
+                var renewed = fixture.claims.read(initial.claim.key()).orElseThrow();
+                assertThat(renewed.leased()).isTrue();
+                assertThat(renewed.claim().leaseUntil()).isAfter(initial.claim.leaseUntil());
+            }
+            fixture.claims.awaitQuiescence(System.nanoTime() + Duration.ofSeconds(7).toNanos());
+            assertThat(KeyWriteFailpoint.keyWritesOff(admin)).isEqualTo(before);
+            assertThat(fixture.claims.read(initial.claim.key()).map(WorkloadClaimReading::leased).orElse(false)).isFalse();
+            assertThat(losses).hasValue(0);
+            assertThat(fixture.failedWrites).hasValue(0);
+            KeyWriteFailpoint.verifyRejectedKeyWrites(new MongoConnectionSettings(
+                    MONGO.getReplicaSetUrl(fixture.configName), null, Duration.ofSeconds(5)), admin, fixture.configName);
+        }
+    }
+
+    @Test
     void aLateAdoptedLiveClaimIsRenewedBeforeItsOriginalProofExpires() throws Exception {
         try (Fixture fixture = new Fixture()) {
             Duration ttl = Duration.ofSeconds(8);

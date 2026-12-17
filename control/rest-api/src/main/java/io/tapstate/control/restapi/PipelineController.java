@@ -1,5 +1,6 @@
 package io.tapstate.control.restapi;
 
+import io.tapstate.control.core.AnalyticsContext;
 import io.tapstate.control.core.PipelineError;
 import io.tapstate.control.core.PipelineInput;
 import io.tapstate.control.core.PipelineLifecycleService;
@@ -65,7 +66,8 @@ class PipelineController {
     @Verb("pipeline.create")
     @PostMapping("/pipelines")
     ResponseEntity<PipelineView> create(@RequestBody PipelineInput input, jakarta.servlet.http.HttpServletRequest request) {
-        PipelineView created = pipelines.create(AuthenticatedCaller.subject(), input, AnalyticsRetryHeaders.read(request));
+        PipelineView created = pipelines.create(AuthenticatedCaller.subject(), input,
+                AnalyticsContext.of(AnalyticsRetryHeaders.read(request), CloudAnalyticsActor.resolve(request)));
         return ConditionalHttpHeaders.created(
                 UriComponentsBuilder.fromPath("/api/pipelines/{id}")
                         .buildAndExpand(created.id()).encode().toUri(),
@@ -88,9 +90,11 @@ class PipelineController {
     @PostMapping("/pipelines/{id}:start")
     PipelineStartResponse start(@PathVariable("id") String id,
             @RequestHeader(name = HttpHeaders.IF_MATCH, required = false) String ifMatch,
-            @RequestBody(required = false) PipelineStartRequest request) {
+            @RequestBody(required = false) PipelineStartRequest request,
+            jakarta.servlet.http.HttpServletRequest http) {
         return PipelineStartResponse.of(starts.start(AuthenticatedCaller.subject(), id,
-                PipelineStartRequest.decisionsOf(request), ifMatch == null ? null : expectedHash(id, ifMatch)));
+                PipelineStartRequest.decisionsOf(request), ifMatch == null ? null : expectedHash(id, ifMatch),
+                CloudAnalyticsActor.resolve(http)));
     }
 
     @Verb("pipeline.start-checks")

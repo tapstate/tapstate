@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SqlFrontEndTest {
 
@@ -92,6 +93,11 @@ class SqlFrontEndTest {
         assertThat(SqlFrontEnd.factSource(
                 "SELECT c.c_name FROM customers c RIGHT JOIN orders o ON o.o_cust_id = c.c_id"))
                 .isEqualTo(new JoinTree.Source("o", "orders"));
+        assertThat(SqlFrontEnd.fromTree(
+                "SELECT c.c_name FROM customers c RIGHT JOIN orders o ON o.o_cust_id = c.c_id").sources())
+                .containsExactly(new JoinTree.Source("o", "orders"), new JoinTree.Source("c", "customers"));
+        assertThatThrownBy(() -> SqlFrontEnd.fromTree("NOT VALID SQL"))
+                .isInstanceOf(SqlFrontEndException.class);
     }
 
     @Test

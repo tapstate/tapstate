@@ -263,7 +263,8 @@ class OnPremAiProviderSettingsIT {
                 "destinationSourceId", "destination",
                 "destinationTable", "orders",
                 "destinationWriteMode", "upsert",
-                "destinationMatchFields", List.of("tenant_id", "order_no"));
+                "destinationMatchFields", List.of("tenant_id", "order_no"),
+                "destinationCreateMatchIndex", true);
         var reply = new ReplyExample(
                 "Embed order_items under items keyed by item_id and match destination upserts on tenant_id, order_no.",
                 "I will add the nested order_items array and set destinationMatchFields.",
@@ -302,25 +303,34 @@ class OnPremAiProviderSettingsIT {
                         Map.of("providerId", "openai-responses", "model", "test-model", "apiKey", "test-key"), 204);
 
                 var proposal = requestProposal(client, server, control, reply);
+                var systemMessage = (Map<?, ?>) ((List<?>) sentRequest.get().get("input")).getFirst();
+                assertThat(systemMessage.get("role")).isEqualTo("system");
+                assertThat(systemMessage.get("content")).asString()
+                        .contains("create_match_index",
+                                "the old key followed by an upsert of the new key",
+                                "plain upserts keyed");
                 var tool = (Map<?, ?>) ((List<?>) sentRequest.get().get("tools")).getFirst();
                 var toolParams = (Map<?, ?>) tool.get("parameters");
                 var candidateSchema = (Map<?, ?>) ((Map<?, ?>) toolParams.get("properties")).get("candidateWizard");
                 var candidateProps = (Map<?, ?>) candidateSchema.get("properties");
                 assertThat(candidateProps.containsKey("destinationMatchFields")).isTrue();
                 assertThat(candidateProps.containsKey("destinationMatchFieldsByTable")).isTrue();
+                assertThat(candidateProps.containsKey("destinationCreateMatchIndex")).isTrue();
                 assertThat(((List<?>) candidateSchema.get("required")).stream().map(String::valueOf).toList())
-                        .doesNotContain("destinationMatchFields", "destinationMatchFieldsByTable");
+                        .doesNotContain("destinationMatchFields", "destinationMatchFieldsByTable",
+                                "destinationCreateMatchIndex");
                 var relationSchema = (Map<?, ?>) ((Map<?, ?>) candidateProps.get("relations")).get("items");
                 assertThat(((List<?>) relationSchema.get("required")).stream().map(String::valueOf).toList())
                         .contains("primaryKey").doesNotContain("arrayKey");
 
                 var candidate = (Map<?, ?>) proposal.get("candidateWizard");
                 assertThat(candidate.get("destinationMatchFields")).isEqualTo(List.of("tenant_id", "order_no"));
+                assertThat(candidate.get("destinationCreateMatchIndex")).isEqualTo(true);
                 var proposedRelation = (Map<?, ?>) ((List<?>) candidate.get("relations")).getFirst();
                 assertThat(proposedRelation.get("primaryKey")).isEqualTo(List.of("item_id"));
                 assertThat(proposedRelation.get("arrayKey")).isEqualTo(List.of());
                 assertThat(((Map<?, ?>) proposal.get("diff")).get("after")).asString()
-                        .contains("match_fields:", "tenant_id", "order_no", "item_id")
+                        .contains("match_fields:", "tenant_id", "order_no", "create_match_index: true", "item_id")
                         .doesNotContain("array_key", "arrayKey");
 
                 String review = request(client, server, control, "/api/pipelines/orders/draft:assistant-validate", "POST",
@@ -344,14 +354,17 @@ class OnPremAiProviderSettingsIT {
                 var clearedCandidate = new LinkedHashMap<String, Object>();
                 candidate.forEach((k, v) -> clearedCandidate.put((String) k, v));
                 clearedCandidate.put("destinationMatchFields", List.of());
+                clearedCandidate.put("destinationCreateMatchIndex", false);
                 String clearedReview = request(client, server, control, "/api/pipelines/orders/draft:assistant-validate", "POST",
                         Map.of("revision", 1, "candidateWizard", clearedCandidate), 200);
                 var clearedResult = (Map<?, ?>) JsonReader.parse(clearedReview);
                 assertThat(clearedResult.get("valid")).isEqualTo(true);
                 assertThat(((Map<?, ?>) clearedResult.get("candidateWizard")).get("destinationMatchFields"))
                         .isEqualTo(List.of());
+                assertThat(((Map<?, ?>) clearedResult.get("candidateWizard")).get("destinationCreateMatchIndex"))
+                        .isEqualTo(false);
                 assertThat(((Map<?, ?>) clearedResult.get("diff")).get("after")).asString()
-                        .doesNotContain("match_fields");
+                        .doesNotContain("match_fields", "create_match_index");
             }
         } finally { upstream.stop(0); }
     }
@@ -363,10 +376,19 @@ class OnPremAiProviderSettingsIT {
         var result = (Map<?, ?>) JsonReader.parse(body);
         assertThat(result.get("valid")).isEqualTo(false);
         assertThat(result.containsKey("candidateWizard")).isFalse();
-        assertThat(((Map<?, ?>) result.get("validation")).get("diagnostics")).isEqualTo(List.of(
-                Map.of("code", ControlError.AI_INVALID_PROPOSAL.code(), "params", Map.of()),
-                Map.of("code", ControlError.MALFORMED_REQUEST.code(), "params", Map.of("reason", reason),
-                        "path", path, "reasonId", reasonId)));
+        var diagnostics = (List<?>) ((Map<?, ?>) result.get("validation")).get("diagnostics");
+        assertThat(diagnostics).hasSize(2);
+        var first = new java.util.LinkedHashMap<Object, Object>((Map<?, ?>) diagnostics.getFirst());
+        assertThat(first)
+                .containsEntry("code", ControlError.AI_INVALID_PROPOSAL.code())
+                .containsEntry("params", Map.of());
+        var second = new java.util.LinkedHashMap<Object, Object>((Map<?, ?>) diagnostics.get(1));
+        assertThat(second)
+                .containsEntry("code", ControlError.MALFORMED_REQUEST.code())
+                .containsEntry("params", Map.of("reason", reason))
+                .containsEntry("path", path)
+                .containsEntry("reasonId", reasonId);
+        assertThat(String.valueOf(second.get("message"))).contains(reason);
         assertThat(body).doesNotContain("private-policy-value", "private-field-value");
     }
 

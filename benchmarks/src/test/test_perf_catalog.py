@@ -46,8 +46,9 @@ class PerfCatalogTest(unittest.TestCase):
         code = """
 import actions_run, catalog, report, runner, workloads
 cases = catalog.build_catalog()["cases"]
-paused = catalog.read_json(actions_run.SCHEDULED_PAUSES)
-selected = [case for case in cases if f"{case['id']}@{case['case_version']}" not in paused]
+flags, paused = actions_run.scheduled_selection()
+assert all(flag == "--id" for flag in flags[::2]), flags
+selected = runner.select(cases, flags[1::2], [], "all")
 entries, unavailable = workloads.resolve(selected, catalog.read_json(catalog.BENCHMARKS / "cases/formal-workloads.json"),
                             runner.LOAD_DEFAULTS.keys())
 assert not unavailable, unavailable
@@ -57,8 +58,13 @@ manifest = {"batches": [{"index": 0, "entries": entries}], "unallocated": [],
 manifest["manifest_sha256"] = catalog.digest(manifest)
 result = report.reconcile(manifest, [])
 snapshots, cdc = result["snapshot_coverage"], result["cdc_coverage"]
-assert (len(snapshots), len(cdc), len(snapshots.keys() & cdc.keys())) == (37, 29, 0)
-assert "join.snapshot.basic.wide@2" in paused and "join.snapshot.basic.wide" not in snapshots
+primary_counts = len(snapshots), len(cdc), len(snapshots.keys() & cdc.keys())
+assert primary_counts == (38, 29, 0), primary_counts
+assert "join.snapshot.basic.wide" in snapshots
+assert {(case["id"], case["version"]) for case in paused} == {
+    ("join.snapshot.basic.small", 2), ("join.snapshot.basic.standard", 2),
+    ("nest.live.player360.step", 1),
+}
 assert "join.lifecycle.release.standard" in cdc
 """
         subprocess.run([sys.executable, "-B", "-c", code], cwd=BENCHMARKS, check=True)

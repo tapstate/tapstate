@@ -203,8 +203,10 @@ class MongoCachePipelineRebuildsIT {
         withFixture(true, f -> {
             var shared = preparedSharedFull(f);
             var frozen = shared.consumers.inspectFreshFull(shared.full, shared.run, 0, f.node, shared.capture);
-            f.initialSharedSource("other"); var fence = f.advance("other");
+            f.initialSharedSource("other");
             var other = new PipelineIntentScope(f.business.clusterId(), f.business.bindingVersion(), f.business.cacheIncarnation(), "other", 1);
+            MongoPreparedPipelineHistoryFixture.seed(f.cacheClient, f.cache, other);
+            var fence = f.advance("other");
             assertThat(f.configuration.capturePreparations().issueFirstCreate(new CapturePreparationRequest(other, fence, f.node, "input", f.sharedInputs(other))))
                     .isInstanceOf(CaptureCreationResult.AlreadyIssued.class);
             shared.consumers.attach(new SrsConsumerContext(new SrsConsumerKey(shared.chain, "other", "input"), 1),
@@ -1800,6 +1802,7 @@ class MongoCachePipelineRebuildsIT {
     }
     @Test void sameScopeExecutionChangeRequiresAFreshFixedIsolationCandidate() {
         withFixture(f -> {
+            MongoPreparedPipelineHistoryFixture.seed(f.cacheClient, f.cache, f.scope);
             var pipeline=f.configuration.artifacts().get("flow").orElseThrow();var original=f.advance("flow");
             var request=new PipelineRetirementRequest("delete-inflight-start",f.scope,CanonicalHash.of(pipeline),java.util.Optional.of(new PipelineRetirementRequest.CacheOriginal(original,0)));
             var pending=f.configuration.retirements().begin(request);
@@ -3025,6 +3028,48 @@ class MongoCachePipelineRebuildsIT {
             assertThat(f.rebuilds().originalDirectSources(pending,f.node)).isEqualTo(expected);
             assertThat(SystemCollections.DIRECT_CHANNEL_OFFSETS.on(f.cache).countDocuments(new Document("_id.scope",MongoPipelinePreparationFacts.scope(target)))).isEqualTo(successorDirect?1L:0L);
             f.configuration.rebuilds().complete(receipt);
+        });
+    }
+
+    @Test void clearingStopRebuildCarriesLastIncrementalEventAndRetirementReclaimsIt() {
+        withFixture(f -> {
+            Instant t1 = Instant.parse("2026-12-14T10:00:00Z");
+            Instant t2 = Instant.parse("2026-12-14T10:05:00Z");
+            var watermark = io.tapstate.core.lifecycle.LastIncrementalEvent.of(Map.of("src_a", t1, "src_b", t2));
+            f.states().updateOne(new Document("_id", "flow"),
+                    new Document("$set", new Document("stateJson", "STOPPED")));
+            long initialEpoch = f.state().getLong("epoch");
+            var initialClaim = WorkloadClaimFence.from(f.domain.workloadClaims(f.business).readPipeline(f.scope).orElseThrow().claim());
+            var gen1Obs = f.domain.pipelineObservations(f.scope, initialClaim, ACTIVE);
+            gen1Obs.save(new Observation("flow", PipelineState.STOPPED, Map.of(), Map.of(), Map.of(), null,
+                    AT, List.of(), null, watermark), initialEpoch);
+            assertThat(gen1Obs.read("flow").orElseThrow().lastIncrementalEvent()).isEqualTo(watermark);
+
+            // Clearing stop rebuild transitions gen 1 -> gen 2 and reaps gen 1 observations; watermark must survive.
+            var pending = f.pending(initialEpoch);
+            var receipt = f.rebuilds().prepare(pending, f.node, TTL, AT.plusSeconds(5));
+            f.configuration.rebuilds().complete(receipt);
+
+            var nextScope = new PipelineIntentScope(f.scope.clusterId(), f.scope.bindingVersion(),
+                    f.scope.cacheIncarnation(), "flow", f.scope.stateGeneration() + 1);
+            var gen2Obs = f.domain.pipelineObservations(nextScope);
+            var afterClear = gen2Obs.read("flow").orElseThrow();
+            assertThat(afterClear.state()).isEqualTo(PipelineState.STOPPED);
+            assertThat(afterClear.lastIncrementalEvent()).isEqualTo(watermark);
+            assertThat(gen2Obs.latestIncrementalEvent("flow")).contains(watermark);
+
+            // Pipeline deletion/retirement must reclaim the observation and its lastIncrementalEvent.
+            var pipeline = f.configuration.artifacts().get("flow").orElseThrow();
+            var claim = f.domain.workloadClaims(f.business).readPipeline(nextScope).orElseThrow().claim();
+            var originalCache = new PipelineRetirementRequest.CacheOriginal(
+                    WorkloadClaimFence.from(claim), f.state().getLong("epoch"));
+            var retirement = f.configuration.retirements().begin(new PipelineRetirementRequest(
+                    "delete-after-clear", nextScope, CanonicalHash.of(pipeline), java.util.Optional.of(originalCache)));
+            f.configuration.retirements().complete(f.domain.pipelineRetirements(f.business, ACTIVE).retire(retirement, f.node));
+
+            assertThat(f.configuration.artifacts().get("flow")).isEmpty();
+            assertThat(SystemCollections.CACHE_PIPELINE_OBSERVATION.on(f.cache)
+                    .countDocuments(new Document("pipelineId", "flow"))).isZero();
         });
     }
 

@@ -1,6 +1,6 @@
 # Sharded tests and their merge-blocking aggregate build gate.
-# PRs and pushes to main run all unit tests and selected integration tests.
-# Manual runs and version tags verify the full reactor.
+# PRs, main and maintenance pushes, and release SonarQube runs use all unit tests
+# and selected integration tests. Ordinary manual runs verify the full reactor.
 # Docs frontmatter validation (gen-index --check) lives with the docs in the
 # separate private repo and is not run here. The zero-agent-footprint gate is a
 # separate workflow (no-agent-footprint.yml).
@@ -95,10 +95,15 @@ jobs:
       - name: Derive the test selection from the current reactor
         if: steps.scope.outputs.docs-only != 'true'
         id: plan
+        env:
+          RELEASE_SONAR: ${{ inputs.release-sonar }}
         run: |
           selection=()
-          if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push &&
-                  ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/maintenance/* ) ) ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ||
+                ( "$GITHUB_EVENT_NAME" == push &&
+                  ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/maintenance/* ) ) ||
+                ( "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/tags/v* &&
+                  "$RELEASE_SONAR" == true ) ]]; then
             selection+=(--fast)
           fi
           .github/scripts/ci-shard.sh plan --root . --durations .github/ci-test-durations.json "${selection[@]}" --output "$RUNNER_TEMP/shards.json"
@@ -631,6 +636,9 @@ jobs:
               args+=("-Dsonar.projectVersion=$version")
             fi
           fi
+          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ]; then
+            rm -f target/sonar/report-task.txt
+          fi
           mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" sonar:sonar "${args[@]}"
 
       # Best-effort PR decoration for Community Edition. Runs even when the analyze step failed
@@ -646,6 +654,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           EXPECTED_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SONAR_OUTCOME: ${{ steps.analyze.outcome }}
         run: |
           set -euo pipefail
           # An old analysis remains bound to its own run. It must not replace a
@@ -658,12 +667,35 @@ jobs:
           host="${SONAR_HOST_URL%/}"
           dashboard="$host/dashboard?id=tapstate&pullRequest=${PR_NUMBER}"
 
-          # This instance has the Community Branch Plugin, so the PR is analyzed as a pull request
-          # whose new code is its diff against the base branch. Query the gate in that PR context,
-          # not the main branch (which would read empty). The analyze step already waited for the
-          # gate and concurrency serializes runs, so this status is this run's.
-          ps="$(curl -s -u "$SONAR_TOKEN:" "$host/api/qualitygates/project_status?projectKey=tapstate&pullRequest=${PR_NUMBER}" || true)"
+          ps=""
+          processing=""
+          if [ "$SONAR_OUTCOME" = success ]; then
+            # The scanner waited successfully for the gate and PR analyses are serialized.
+            ps="$(curl -s -u "$SONAR_TOKEN:" "$host/api/qualitygates/project_status?projectKey=tapstate&pullRequest=${PR_NUMBER}" || true)"
+          else
+            # A failed scanner can mean either failed processing or a completed analysis with a red gate.
+            # The PR-scoped status can still belong to an earlier analysis in the first case.
+            task_id="$(sed -n 's/^ceTaskId=//p' target/sonar/report-task.txt 2>/dev/null || true)"
+            if [[ "$task_id" =~ ^[A-Za-z0-9_-]+$ ]]; then
+              task="$(curl -fsS --max-time 30 -u "$SONAR_TOKEN:" "$host/api/ce/task?id=$task_id")" || task=""
+              processing="$(jq -r '.task.status // empty' <<< "$task" 2>/dev/null)" || processing=""
+              if [ "$processing" = SUCCESS ]; then
+                analysis_id="$(jq -r '.task.analysisId // empty' <<< "$task" 2>/dev/null)" || analysis_id=""
+                if [[ "$analysis_id" =~ ^[A-Za-z0-9_-]+$ ]]; then
+                  ps="$(curl -fsS --max-time 30 -u "$SONAR_TOKEN:" "$host/api/qualitygates/project_status?analysisId=$analysis_id")" || ps=""
+                fi
+              fi
+            fi
+          fi
           status="$(printf '%s' "$ps" | jq -r '.projectStatus.status // "UNKNOWN"' 2>/dev/null || echo UNKNOWN)"
+          analysis_notice=""
+          if [ "$SONAR_OUTCOME" != success ] && [ "$status" != ERROR ]; then
+            case "$processing:$status" in
+              FAILED:*)   analysis_notice="SonarQube analysis processing failed." ;;
+              SUCCESS:OK) analysis_notice="The SonarQube scanner step failed. See the linked workflow run for details." ;;
+              *)          analysis_notice="The SonarQube scanner step did not complete successfully. The quality gate for this run could not be verified." ;;
+            esac
+          fi
           details="$(printf '%s' "$ps" | jq -r '.projectStatus.conditions[]? | select(.status=="ERROR") | "- `\(.metricKey)`: \(.actualValue) (fails \(.comparator) \(.errorThreshold))"' 2>/dev/null || true)"
           scratch="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-$PWD}}/sonar-pr-comment.XXXXXX")"
           trap 'rm -rf "$scratch"' EXIT
@@ -674,7 +706,7 @@ jobs:
           complete=false
           page=1
           # Keep one JSON string per finding so multiline messages stay intact.
-          while :; do
+          while [ -z "$analysis_notice" ]; do
             if ! curl -fsS -u "$SONAR_TOKEN:" "$host/api/issues/search?componentKeys=tapstate&pullRequest=${PR_NUMBER}&resolved=false&ps=100&p=${page}" |
               jq -ces --argjson page "$page" --argjson retrieved "$retrieved" '
                 select(length == 1) | .[0]
@@ -713,13 +745,19 @@ jobs:
 
           {
             printf '<!-- sonarqube-gate -->\n'
-            printf '### :%s: SonarQube quality gate: **%s**\n\n' "$emoji" "$verdict"
+            if [ -n "$analysis_notice" ]; then
+              printf '### :warning: SonarQube analysis\n\n%s\n\n' "$analysis_notice"
+              head_label="PR head"
+            else
+              printf '### :%s: SonarQube quality gate: **%s**\n\n' "$emoji" "$verdict"
+              head_label="Analyzed PR head"
+            fi
             # shellcheck disable=SC2016
-            printf 'Analyzed PR head `%s` in [this workflow run](https://github.com/%s/actions/runs/%s/attempts/%s).\n\n' "$EXPECTED_HEAD_SHA" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
-            if [ -n "${details:-}" ]; then
+            printf '%s `%s` in [this workflow run](https://github.com/%s/actions/runs/%s/attempts/%s).\n\n' "$head_label" "$EXPECTED_HEAD_SHA" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            if [ -z "$analysis_notice" ] && [ -n "$details" ]; then
               printf 'Failing conditions:\n%s\n\n' "$details"
             fi
-            if [ "$complete" = false ]; then
+            if [ -z "$analysis_notice" ] && [ "$complete" = false ]; then
               printf 'SonarQube results are incomplete. Retrieved %s unresolved issues before pagination stopped.\n\n' "$retrieved"
             fi
             if [ "$retrieved" -gt 0 ]; then
@@ -730,8 +768,10 @@ jobs:
             if [ "$retrieved" -gt 0 ]; then
               printf '\n'
             fi
-            printf '[Open the pull-request dashboard](%s)\n\n' "$dashboard"
-            printf '_Posted by CI from the SonarQube pull-request quality gate._\n'
+            if [ -z "$analysis_notice" ]; then
+              printf '[Open the pull-request dashboard](%s)\n\n' "$dashboard"
+              printf '_Posted by CI from the SonarQube pull-request quality gate._\n'
+            fi
           } > "$scratch/footer"
 
           # Budget the entire UTF-8 body, including the links and omission notice.
@@ -785,7 +825,11 @@ jobs:
           else
             gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --input "$scratch/request.json" >/dev/null
           fi
-          echo "Posted quality gate comment (status=${status})."
+          if [ -n "$analysis_notice" ]; then
+            echo 'Posted SonarQube analysis diagnostic comment.'
+          else
+            echo "Posted quality gate comment (status=${status})."
+          fi
 
       - name: Upload SonarQube PR findings report
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (always() && steps.sonar-comment.outputs.findings_path != '') }}
@@ -1263,7 +1307,13 @@ jobs:
         with:
           distribution: temurin
           java-version: "21.0.13+9.0.LTS"
-          cache: maven
+          cache: ${{ matrix.arch == 'arm64' && 'maven' || '' }}
+      - uses: actions/cache/restore@v4
+        id: image-maven-cache
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (matrix.arch == 'amd64') }}
+        with:
+          path: ${{ runner.temp }}/image-smoke-m2
+          key: image-smoke-maven-v1-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('**/pom.xml', '.mvn/**', '.github/scripts/connector-maven-inputs.py', '.github/workflows/ci.yml') }}
       - name: Verify exact Java build
         if: needs.shard-plan.outputs.docs-only != 'true'
         shell: bash
@@ -1276,6 +1326,18 @@ jobs:
         if: needs.shard-plan.outputs.docs-only != 'true'
         env:
           TAPSTATE_TEST_CLOUD_RELEASE_DIR: ${{ runner.temp }}/image-test-release
+          TAPSTATE_IMAGE_SMOKE_MAVEN_CACHE_HIT: ${{ steps.image-maven-cache.outputs.cache-hit }}
         run: |
+          if [[ "$RUNNER_ARCH" == X64 ]]; then
+            settings="$RUNNER_TEMP/image-smoke-maven-settings.xml"
+            python3 .github/scripts/connector-maven-inputs.py mirror-settings "$HOME/.m2/settings.xml" "$settings"
+            export TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS="$settings"
+            export TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY="$RUNNER_TEMP/image-smoke-m2"
+          fi
           python3 deploy/cloud/prepare-test-inputs.py --output "$TAPSTATE_TEST_CLOUD_RELEASE_DIR"
           bash deploy/docker/image-smoke.sh --build
+      - uses: actions/cache/save@v4
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (matrix.arch == 'amd64' && steps.image-maven-cache.outputs.cache-hit != 'true') }}
+        with:
+          path: ${{ runner.temp }}/image-smoke-m2
+          key: ${{ steps.image-maven-cache.outputs.cache-primary-key }}

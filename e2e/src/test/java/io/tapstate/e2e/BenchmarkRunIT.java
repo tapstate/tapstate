@@ -2,6 +2,7 @@ package io.tapstate.e2e;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.mongodb.ReadConcern;
 import com.mongodb.WriteConcern;
 import com.mongodb.client.MongoClients;
@@ -14,15 +15,23 @@ import io.tapstate.e2e.benchmark.MongoWorkloadGenerator;
 import io.tapstate.e2e.benchmark.WorkloadRecipe;
 import io.tapstate.testsupport.RequiresDocker;
 import java.io.IOException;
+import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -53,6 +62,8 @@ class BenchmarkRunIT {
     private static final String DUMMY = "dummy_orders";
     private static final java.util.Set<String> PACED_BULK_CASES = java.util.Set.of(
             HANDOFF, SLOW_TARGET, "aggregate.live.basic.standard",
+            "copy.backlog.fixed-iud.standard", "copy.live.basic.standard",
+            "join.backlog.basic.standard", "unwind.live.basic.standard",
             "filter.backlog.basic.standard", "filter.live.basic.standard",
             "join.backlog.composite-key.standard", "join.backlog.rekey.standard", "join.lifecycle.release.standard",
             "join.live.steady-state.standard", "js.backlog.basic.standard", "js.live.basic.standard",
@@ -60,9 +71,16 @@ class BenchmarkRunIT {
             "union.backlog.basic.standard", "union.live.basic.standard");
     private static final java.util.Set<String> LARGE_SOURCE_BATCH_CASES = java.util.Set.of(
             HANDOFF, SLOW_TARGET, "aggregate.live.basic.standard",
+            "copy.backlog.fixed-iud.standard", "copy.live.basic.standard",
+            "join.backlog.basic.standard", "unwind.live.basic.standard",
             "filter.backlog.basic.standard", "filter.live.basic.standard", "join.backlog.composite-key.standard",
             "js.live.basic.standard", "nest.backlog.basic.standard", "nest.live.basic.standard",
             "union.backlog.basic.standard");
+    private static final String NODE_CALIBRATION_PROPERTY = "tapstate.e2e.node-calibration-evidence";
+    private static final java.util.Set<String> NODE_CALIBRATION_CASES = java.util.Set.of(
+            "map.live.basic.standard", "mixed.snapshot.double-map.standard",
+            "copy.snapshot.basic.standard", "copy.live.slow-target.large",
+            "join.snapshot.basic.standard", "nest.snapshot.basic.standard");
     private static final ObjectMapper JSON = new ObjectMapper();
 
     @Test
@@ -522,8 +540,10 @@ class BenchmarkRunIT {
             int defaultHeapLimit = memory ? number(memoryProfile, "op_heap_limit_mib") : 768;
             int heapLimit = entry.containsKey("op_heap_limit_mib") ? number(entry, "op_heap_limit_mib") : defaultHeapLimit;
             evidence.result.put("op_heap_limit_mib", heapLimit);
+            boolean nodeCalibration = Boolean.getBoolean(NODE_CALIBRATION_PROPERTY)
+                    && NODE_CALIBRATION_CASES.contains(text(definition, "id"));
             var jvmOptions = new ArrayList<>(List.of("-Xmx" + heapLimit + "m", "-XX:ActiveProcessorCount=2"));
-            if (memory) {
+            if (memory || nodeCalibration) {
                 jvmOptions.add("-Xlog:gc:file=" + folder.resolve("gc.log") + ":timemillis,uptime,level,tags");
             }
             try (var storage = PreparedNativeStore.create();
@@ -571,6 +591,7 @@ class BenchmarkRunIT {
                         workspace.put("pipeline.tap.yml", yaml);
                         control.apply(workspace);
                         evidence.phase("startup", startup);
+                        ProcessCpu nodeCalibrationCpuBefore = nodeCalibration ? processCpu(server.pid()) : null;
                         try {
                             if (operators != null) {
                                 operatorRun(entry, prepared, control, sourceDb, targetDb, operators, evidence, hot,
@@ -627,6 +648,16 @@ class BenchmarkRunIT {
                                     sourceDb.runCommand(new org.bson.Document("serverStatus", 1))
                                             .get("mem", org.bson.Document.class).getInteger("resident"));
                         }
+                        if (nodeCalibration) {
+                            evidence.diagnostic("node_calibration_evidence", () -> {
+                                try {
+                                    return readNodeHistoryEvidence(server, control, evidence, nodeCalibrationCpuBefore);
+                                } catch (Exception unavailable) {
+                                    throw new IllegalStateException("node-history-read-"
+                                            + unavailable.getClass().getSimpleName());
+                                }
+                            });
+                        }
                     }
                 }
             }
@@ -651,6 +682,149 @@ class BenchmarkRunIT {
             evidence.result.put("exit_attribution", "unattributed-process-exit");
             throw new Unverified("OP exited before teardown");
         }
+    }
+
+    private static Map<String, Object> readNodeHistoryEvidence(RealProcessServer server,
+            ControlPlane control, Evidence evidence, ProcessCpu before) throws Exception {
+        Instant from = Instant.ofEpochMilli(((Number) evidence.result.get("started_epoch_ms")).longValue());
+        Instant to = Instant.now();
+        String pipeline = URLEncoder.encode(PIPELINE, StandardCharsets.UTF_8);
+        String fromQuery = URLEncoder.encode(from.toString(), StandardCharsets.UTF_8);
+        String toQuery = URLEncoder.encode(to.toString(), StandardCharsets.UTF_8);
+        URI endpoint = server.baseUrl().resolve("/api/pipelines/" + pipeline
+                + "/metrics/node-history?from=" + fromQuery + "&to=" + toQuery);
+
+        ProcessCpu after = processCpu(server.pid());
+        var client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+        var request = HttpRequest.newBuilder(endpoint)
+                .timeout(Duration.ofSeconds(10))
+                .header("Authorization", "Bearer " + control.credential())
+                .GET()
+                .build();
+        long httpStarted = System.nanoTime();
+        HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+        long firstRequestNanos = System.nanoTime() - httpStarted;
+        long lastRequestNanos = firstRequestNanos;
+        int reads = 1;
+        if ("snapshot".equals(evidence.result.get("mode"))) {
+            // Snapshot completion need not wait for optional history publication.
+            while (response.statusCode() == 200 && JSON.readTree(response.body()).path("points").isEmpty()
+                    && System.nanoTime() - httpStarted < Duration.ofSeconds(5).toNanos()) {
+                Await.pauseBeforeNextPoll(Duration.ofMillis(150));
+                long nextRead = System.nanoTime();
+                response = client.send(request, HttpResponse.BodyHandlers.ofString());
+                lastRequestNanos = System.nanoTime() - nextRead;
+                reads++;
+            }
+        }
+
+        var scope = new LinkedHashMap<String, Object>();
+        scope.put("pipeline", PIPELINE);
+        scope.put("from", from.toString());
+        scope.put("to", to.toString());
+        scope.put("execution", null);
+
+        var result = new LinkedHashMap<String, Object>();
+        result.put("http_status", response.statusCode());
+        result.put("http_reads", reads);
+        result.put("http_first_request_nanos", firstRequestNanos);
+        result.put("http_last_request_nanos", lastRequestNanos);
+        result.put("http_probe_elapsed_nanos", System.nanoTime() - httpStarted);
+        result.put("http_response_bytes", response.body().getBytes(StandardCharsets.UTF_8).length);
+        result.put("scope", scope);
+        if (response.statusCode() >= 200 && response.statusCode() < 300) {
+            result.put("response", nodeHistoryResponse(response.body(), control.credential()));
+        }
+        boolean comparable = before != null && after != null && before.source().equals(after.source())
+                && after.nanos() >= before.nanos();
+        result.put("op_cpu_before_workload_nanos", before == null ? null : before.nanos());
+        result.put("op_cpu_after_workload_nanos", after == null ? null : after.nanos());
+        result.put("op_cpu_delta_nanos", comparable ? after.nanos() - before.nanos() : null);
+        result.put("op_cpu_source", comparable ? before.source() : null);
+        result.put("op_cpu_scope", "workload through target readback and existing post-run diagnostics, sampled before node-history GET");
+        return result;
+    }
+
+    private record ProcessCpu(long nanos, String source) {}
+
+    private static ProcessCpu processCpu(long pid) {
+        try {
+            var observed = ProcessHandle.of(pid).flatMap(process -> process.info().totalCpuDuration());
+            if (observed.isPresent()) return new ProcessCpu(observed.orElseThrow().toNanos(), "ProcessHandle.Info.totalCpuDuration");
+        } catch (SecurityException | UnsupportedOperationException unavailable) {
+            // Try the local system process listing when the JVM cannot expose these timings.
+        }
+
+        try {
+            var ps = new ProcessBuilder("/bin/ps", "-p", Long.toString(pid), "-o", "time=")
+                    .redirectError(ProcessBuilder.Redirect.DISCARD).start();
+            if (!ps.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)) {
+                ps.destroyForcibly();
+                return null;
+            }
+            if (ps.exitValue() != 0) return null;
+            try (var output = ps.getInputStream()) {
+                String elapsed = new String(output.readNBytes(64), StandardCharsets.US_ASCII).strip();
+                return elapsed.isBlank() ? null : new ProcessCpu(psCpuNanos(elapsed), "/bin/ps time");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (IOException | IllegalArgumentException | ArithmeticException | SecurityException unavailable) {
+            return null;
+        }
+    }
+
+    /** Parse the CPU counter emitted by the system for a single known OP PID. */
+    private static long psCpuNanos(String elapsed) {
+        String[] daysAndClock = elapsed.split("-", -1);
+        long days = daysAndClock.length == 2 ? Long.parseLong(daysAndClock[0]) : 0;
+        String[] clock = daysAndClock[daysAndClock.length - 1].split(":", -1);
+        long wholeSeconds = days * 86_400;
+        if (clock.length == 3) wholeSeconds += Long.parseLong(clock[0]) * 3_600;
+        if (clock.length >= 2) wholeSeconds += Long.parseLong(clock[clock.length - 2]) * 60;
+        return Duration.ofSeconds(wholeSeconds).toNanos()
+                + new java.math.BigDecimal(clock[clock.length - 1]).movePointRight(9).longValueExact();
+    }
+
+    private static String nodeHistoryResponse(String body, String token) throws IOException {
+        JsonNode parsed = JSON.readTree(body);
+        if (parsed == null || !parsed.isObject()) {
+            throw new IOException("node-history-response-not-an-object");
+        }
+        var selected = JSON.createObjectNode();
+        for (String field : List.of("status", "from", "to", "retentionCutoff", "resolution", "executions",
+                "selectedExecution", "points", "truncated")) {
+            if (parsed.has(field)) selected.set(field, parsed.get(field));
+        }
+        redactCredentialFields(selected);
+        return redactKnownCredentials(JSON.writeValueAsString(selected), token);
+    }
+
+    private static void redactCredentialFields(JsonNode value) {
+        if (value == null) return;
+        if (value.isObject()) {
+            ObjectNode object = (ObjectNode) value;
+            Iterator<Map.Entry<String, JsonNode>> fields = object.fields();
+            var redact = new ArrayList<String>();
+            while (fields.hasNext()) {
+                var field = fields.next();
+                String name = field.getKey().toLowerCase(java.util.Locale.ROOT);
+                if (name.contains("token") || name.contains("password") || name.contains("credential")
+                        || name.contains("authorization") || name.contains("secret")) {
+                    redact.add(field.getKey());
+                } else {
+                    redactCredentialFields(field.getValue());
+                }
+            }
+            redact.forEach(name -> object.put(name, "[redacted]"));
+        } else if (value.isArray()) {
+            value.forEach(BenchmarkRunIT::redactCredentialFields);
+        }
+    }
+
+    private static String redactKnownCredentials(String body, String token) {
+        return body.replace(token, "[redacted]");
     }
 
     private static void dropBenchmarkDatabases(MongoDatabase source, MongoDatabase target, Evidence evidence)
@@ -1367,7 +1541,9 @@ class BenchmarkRunIT {
                     });
         }
         Map<String, BsonDocument> nestInitial = nestLatency ? operators.expected(source) : Map.of();
-        var nestCounterStart = nestLatency ? BenchmarkNestLiveLatency.counter(control, PIPELINE) : null;
+        var nestCounterStart = nestLatency
+                ? awaitInitialNestCounter(entry, Instant.now(), () -> BenchmarkNestLiveLatency.counter(control, PIPELINE))
+                : null;
         var nestWarmBoundary = new BenchmarkNestLiveLatency.CountBoundary[1];
         if (nestLatency) {
             evidence.result.put("nest_live_initial_roots",
@@ -1757,6 +1933,17 @@ class BenchmarkRunIT {
         var values = entry.getArray("mix");
         return new WorkloadRecipe.Mix(values.get(0).asInt32().getValue(), values.get(1).asInt32().getValue(),
                 values.get(2).asInt32().getValue());
+    }
+
+    static BenchmarkNestLiveLatency.Counter awaitInitialNestCounter(BsonDocument entry, Instant readyAt,
+            Supplier<BenchmarkNestLiveLatency.Counter> sample) {
+        var initial = new BenchmarkNestLiveLatency.Counter[1];
+        // A stored sample from before the confirmed readiness readback can omit its last target write.
+        waitFor(entry, "timestamped Nest counter after readiness", () -> {
+            initial[0] = sample.get();
+            return !initial[0].observedAt().isBefore(readyAt);
+        });
+        return initial[0];
     }
 
     private static BenchmarkNestLiveLatency.CountBoundary reconcileNestCount(BsonDocument entry, ControlPlane control,

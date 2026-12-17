@@ -59,7 +59,7 @@ final class PipelineDraftEdits {
                 draft.description(), graph, wizard, toHash,
                 publishedHere ? Long.valueOf(revision) : draft.publishedDraftRevision(),
                 publishedHere ? toHash : draft.publishedArtifactHash(),
-                draft.createdAt(), at, principal);
+                draft.createdAt(), at, principal, draft.settings());
     }
 
     /** The graph with the policy set on the target or view node publishing {@code element}; null if none does. */

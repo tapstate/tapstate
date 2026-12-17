@@ -36,6 +36,7 @@ import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.Srs;
 import io.tapstate.core.model.SrsSchemaEvolution;
+import io.tapstate.core.model.StartFromResolution;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.Storage;
 import io.tapstate.core.model.SyncElement;
@@ -142,7 +143,7 @@ public final class DslParser {
     private static final Set<String> COLD_KEYS = Set.of("partition_by");
     private static final Set<String> SERVE_USE_KEYS = Set.of("id", "use", "from");
     private static final Set<String> SERVE_INLINE_KEYS = Set.of("id", "from", "sync", "query", "push");
-    static final Set<String> SOURCE_REF_KEYS = Set.of("id", "srs", "nodeConfig", "as");
+    static final Set<String> SOURCE_REF_KEYS = Set.of("id", "srs", "nodeConfig", "as", "start_from");
     static final Set<String> SYNC_KEYS = Set.of(
             "id", SOURCE_TOKEN, "write_mode", "rename", "ddl", "on_full_load", OPTIONS_FIELD, EXECUTION_FIELD,
             "match_fields", "match_fields_by_table", "create_match_index");
@@ -469,7 +470,12 @@ public final class DslParser {
             throw ref.errorAt("as", DslError.ILLEGAL_VALUE,
                     Map.of(VALUE_TOKEN, alias, EXPECTED_TOKEN, "a non-blank alias without dots"));
         }
-        return SourceRef.of(ref.requireString("id"), srs, ref.freeMap("nodeConfig"), alias);
+        String startFrom = ref.string("start_from");
+        if (startFrom != null && !StartFromResolution.isValidSyntax(startFrom)) {
+            throw ref.errorAt("start_from", DslError.ILLEGAL_VALUE,
+                    Map.of(VALUE_TOKEN, startFrom, EXPECTED_TOKEN, StartFromResolution.EXPECTED_FORMAT));
+        }
+        return SourceRef.of(ref.requireString("id"), srs, ref.freeMap("nodeConfig"), alias, startFrom);
     }
 
     // ---- transforms ---------------------------------------------------------------
@@ -1063,13 +1069,18 @@ public final class DslParser {
             return null;
         }
         s.requireOnly(SETTINGS_KEYS);
+        String startFrom = s.string("start_from");
+        if (startFrom != null && !StartFromResolution.isValidSyntax(startFrom)) {
+            throw s.errorAt("start_from", DslError.ILLEGAL_VALUE,
+                    Map.of(VALUE_TOKEN, startFrom, EXPECTED_TOKEN, StartFromResolution.EXPECTED_FORMAT));
+        }
         return new Settings(
                 enumByYaml(ErrorPolicy.values(), ErrorPolicy::yaml, s, "error_policy"),
                 intValue(s, "batch_size"),
                 intValue(s, "parallelism"),
                 s.string("schedule"),
                 enumByYaml(ReadMode.values(), ReadMode::yaml, s, "read_mode"),
-                s.string("start_from"));
+                startFrom);
     }
 
     private Metadata metadata(YamlMap m) {

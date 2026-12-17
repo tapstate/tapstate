@@ -556,7 +556,7 @@
   ],
   "provenance": {
     "specPath": "connectors/postgres-connector/src/main/resources/spec_postgres.json",
-    "specContentHash": "90fdcdb004498d09",
+    "specContentHash": "cbee38ea2853fe03",
     "pdkApiVersion": null,
     "requiredLevel": null,
     "modeSource": {

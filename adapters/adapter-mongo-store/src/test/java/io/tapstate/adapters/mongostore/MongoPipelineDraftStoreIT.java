@@ -381,6 +381,43 @@ class MongoPipelineDraftStoreIT {
     }
 
     @Test
+    void persistsTopLevelSettingsAndMigratesLegacyWizardReadModeOnRead() {
+        try (MongoClient client = MongoClients.create(REPLICA_SET.getReplicaSetUrl())) {
+            var db = client.getDatabase(REPLICA_SET.database("tapstate_draft_sync_settings_it"));
+            var drafts = db.getCollection("pipeline_drafts");
+            var artifacts = db.getCollection("artifacts");
+            drafts.drop();
+            artifacts.drop();
+            var store = new MongoPipelineDraftStore(client, drafts, artifacts);
+
+            var settings = new PipelineDraft.Settings(
+                    io.tapstate.core.model.ReadMode.CDC_ONLY,
+                    "2026-12-14T08:00:00Z",
+                    Map.of("crm", "latest", "crm_hist", "2026-12-14T10:00:00+08:00"));
+            var dag = new PipelineDraft("dag-settings", 1, 1, PipelineDraft.Mode.DAG, "DAG", "",
+                    new PipelineDraft.Graph(List.of(), List.of(), new PipelineDraft.Viewport(0, 0, 1)),
+                    null, null, null, null, Instant.EPOCH, Instant.EPOCH, "author", settings);
+            assertThat(store.create(dag)).isEqualTo(PipelineDraftMutation.CREATED);
+            assertThat(store.get("dag-settings")).contains(dag);
+
+            // Seed a legacy pre-settings wizard document directly in MongoDB and verify read-time lift.
+            drafts.insertOne(new Document("_id", "legacy-wizard-snap")
+                    .append("schemaVersion", 1)
+                    .append("revision", 1L)
+                    .append("mode", "wizard")
+                    .append("name", "Legacy")
+                    .append("wizard", new Document("readMode", "snapshot_only"))
+                    .append("createdAt", java.util.Date.from(Instant.EPOCH))
+                    .append("updatedAt", java.util.Date.from(Instant.EPOCH))
+                    .append("updatedBy", "legacy"));
+            var lifted = store.get("legacy-wizard-snap").orElseThrow();
+            assertThat(lifted.settings()).isEqualTo(new PipelineDraft.Settings(
+                    io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY, null, Map.of()));
+            assertThat(lifted.effectiveSettings().readMode()).isEqualTo(io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY);
+        }
+    }
+
+    @Test
     void watchRevisionsSeesConcurrentCreateWithoutGap() throws Exception {
         try (MongoClient client = MongoClients.create(REPLICA_SET.getReplicaSetUrl());
              var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
