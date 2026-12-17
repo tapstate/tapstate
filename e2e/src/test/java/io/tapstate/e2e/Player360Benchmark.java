@@ -75,6 +75,9 @@ final class Player360Benchmark {
         if (text(entry, "scale").equals("formal") && rows != players * Player360Workload.ROWS_PER_PLAYER) {
             throw new IllegalArgumentException("The player recipe row count must be fourteen rows per player");
         }
+        if (players >= NAME_PROBE) {
+            throw new IllegalArgumentException("The player recipe supports fewer than " + NAME_PROBE + " players");
+        }
         var workload = new Player360Workload(players, number(parameters, "seed"));
         var counts = new LinkedHashMap<String, Integer>();
         counts.put("players", players + 2);
@@ -220,7 +223,8 @@ final class Player360Benchmark {
             outcome.put("held", driven && latencyHeld && backlogHeld);
             results.add(outcome);
             if (results.size() == 1) recordFloorLatency(evidence, step, latency, driven);
-            if (formal && !driven) {
+            if (formal && !driven && results.size() == 1) {
+                // Only the first step anchors the fixed-rate latency comparison; a later underdriven step just ends the ladder.
                 throw new BenchmarkRunIT.Unverified("Source pressure did not reach 98% of the step rate " + rate);
             }
             if (!driven || !latencyHeld || !backlogHeld) break;
@@ -940,9 +944,15 @@ final class Player360Benchmark {
                 var got = new HashSet<List<Object>>();
                 for (var contact : doc.getList("contacts", Document.class, List.of())) {
                     if (contact.containsKey("deleted_at")) count(bad, samples, "contact_field", id, "deleted_at");
-                    var member = List.<Object>of(exactId(contact.get("id")),
-                            exactId(contact.get("player_id")), contact.getString("kind"),
-                            contact.getString("value"));
+                    Object contactId = exactId(contact.get("id"));
+                    Object owner = exactId(contact.get("player_id"));
+                    Object kind = contact.get("kind");
+                    Object value = contact.get("value");
+                    if (contactId == null || owner == null || kind == null || value == null) {
+                        count(bad, samples, "contact_field", id, "missing");
+                        continue;
+                    }
+                    var member = List.<Object>of(contactId, owner, kind, value);
                     if (!got.add(member)) count(bad, samples, "duplicate_contact", id, member.toString());
                 }
                 if (!got.equals(want.contacts())) {
