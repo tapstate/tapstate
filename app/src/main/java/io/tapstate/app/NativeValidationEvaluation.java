@@ -106,6 +106,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 boolean unavailable = replayRules.stream().anyMatch(rule -> rejectedScripts.contains(rule.node()));
                 var inputs=scope.inputs(mapping.mappingId());
                 var evidence=scope.relations(mapping.mappingId());
+                boolean hasRelationFindings = evidence != null && !evidence.findings().isEmpty();
                 var confirmed = confirmations.get(mapping.mappingId());
                 var ordinal = enabled && request.inspectMetadata() && compiled == null
                         && (request.previous() == null || !request.previous().hasOperatorBindings()
@@ -116,8 +117,8 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                         findings.add(ordinal);
                         unavailable = true;
                     }
-                    if (evidence != null && evidence.findings().stream().anyMatch(finding ->
-                            ValidationError.FULL_MEMBER_ORDER_UNAVAILABLE.code().equals(finding.code()))) unavailable = true;
+                    if (evidence != null && (evidence.incompatibleCondition() || evidence.findings().stream().anyMatch(finding ->
+                            ValidationError.FULL_MEMBER_ORDER_UNAVAILABLE.code().equals(finding.code())))) unavailable = true;
                     var lostArray = lostArrays.get(mapping.mappingId());
                     if (lostArray != null) {
                         findings.add(lostArray);
@@ -156,7 +157,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                         findings.add(capacity);
                         unavailable = true;
                     }
-                    if (!unavailable) findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
+                    if (!unavailable && !hasRelationFindings) findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_BINDING_UNVERIFIED.code(),
                             Map.of("node", output.output().id(), "field", "output")));
                 }
                 var bound=pinned.get(mapping.mappingId());
@@ -180,6 +181,8 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                         || request.method() == ValidationMethod.COUNT || unavailable ? List.of()
                         : output.sync().matchFieldsForTable(targetTable.table()).orElse(List.of());
                 var target=operatorSide(scope,targetTable,inputs.isEmpty() ? null : inputs.getLast(),false,writeKey);
+                // Preserve specific refusals ahead of relationship evidence, then report unbound key fields.
+                int relationIndex = findings.size();
                 var confirmation = request.confirmations().get(mapping.mappingId());
                 if (confirmation != null && bound==null && ordinal == null && !lostArrays.containsKey(mapping.mappingId())) {
                     for (var pair : confirmation.fields()) {
@@ -200,13 +203,16 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 projected+=projectionBytes(source)+projectionBytes(target);
                 if(evidence!=null)projected+=evidence.retainedBytes();
                 projected+=findings.stream().flatMap(finding->finding.params().values().stream()).mapToLong(value->96L+2L*value.length()).sum();
-                if(evidence!=null)findings.addAll(evidence.findings());
+                if (hasRelationFindings) findings.addAll(relationIndex, evidence.findings());
                 if(projected>8L*1024*1024)throw new io.tapstate.core.common.TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,
                         Map.of("limit","validation.evaluationProjection"),null);
-                mappings.add(new ValidationEvaluation.Mapping(mapping.mappingId(),source,target,
-                        unavailable?ValidationEvaluation.Readiness.UNAVAILABLE:compiled!=null&&request.inspectMetadata()?ValidationEvaluation.Readiness.AVAILABLE:
-                                !enabled?ValidationEvaluation.Readiness.WRITE_DISABLED:needsConfirmation?ValidationEvaluation.Readiness.KEY_CONFIRMATION_REQUIRED:
-                                ValidationEvaluation.Readiness.NOT_CHECKED,findings,relations,replayRules,inputs));
+                var readiness = ValidationEvaluation.Readiness.NOT_CHECKED;
+                if (unavailable) readiness = ValidationEvaluation.Readiness.UNAVAILABLE;
+                else if (compiled != null && request.inspectMetadata()) readiness = ValidationEvaluation.Readiness.AVAILABLE;
+                else if (!enabled) readiness = ValidationEvaluation.Readiness.WRITE_DISABLED;
+                else if (needsConfirmation && !hasRelationFindings) readiness = ValidationEvaluation.Readiness.KEY_CONFIRMATION_REQUIRED;
+                mappings.add(new ValidationEvaluation.Mapping(mapping.mappingId(), source, target, readiness,
+                        findings, relations, replayRules, inputs));
             }
             var byId=new HashMap<String,ValidationEvaluation.Mapping>();mappings.forEach(mapping->byId.put(mapping.id(),mapping));
             var ordered=request.choices().stream().map(choice->byId.get(choice.mappingId())).toList();

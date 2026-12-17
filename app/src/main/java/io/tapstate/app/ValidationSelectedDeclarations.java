@@ -136,6 +136,11 @@ final class ValidationSelectedDeclarations {
                 .max(Comparator.comparingInt(List::size)).orElse(List.of());
         int start = nestStart(steps);
         if (start < 0 || steps.size() != output.steps().size()) return List.of();
+        // A single tagged child can be the longest route. Its Map does not transform the parent.
+        if (output.view() != null && start > 0 && steps.get(start).from() instanceof FromClause.Aliases aliases) {
+            var root = ((TransformBody.Nest) steps.get(start).body()).root();
+            if (!FromRef.literal(steps.get(start - 1).id()).equals(aliases.aliases().get(root.from()))) return List.of();
+        }
         if (steps.subList(0, start).stream().anyMatch(step -> !staticMap(step) && !(step.body() instanceof TransformBody.Filter)))
             return List.of();
         if (output.sync() != null && ValidationNestExpansion.shape(steps)

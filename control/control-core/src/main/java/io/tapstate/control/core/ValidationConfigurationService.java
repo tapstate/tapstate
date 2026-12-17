@@ -124,8 +124,9 @@ public final class ValidationConfigurationService {
                                     && !item.code().equals(ValidationError.FULL_BINDING_UNVERIFIED.code())).findFirst()
                             .or(() -> mappings.stream().flatMap(mapping -> mapping.findings().stream())
                                     .filter(item -> item.code().equals(ValidationError.FULL_WRITE_DISABLED.code())).findFirst());
-                    if (finding.isEmpty() && checked.method == ValidationMethod.COUNT) {
-                        finding = mappings.stream().filter(mapping -> mapping.readiness() == ValidationEvaluation.Readiness.NOT_CHECKED)
+                    if (finding.isEmpty()) {
+                        finding = mappings.stream().filter(mapping -> mapping.readiness() == ValidationEvaluation.Readiness.UNAVAILABLE
+                                        || mapping.readiness() == ValidationEvaluation.Readiness.NOT_CHECKED)
                                 .flatMap(mapping -> mapping.findings().stream())
                                 .filter(item -> item.code().equals(ValidationError.FULL_BINDING_UNVERIFIED.code())).findFirst();
                     }

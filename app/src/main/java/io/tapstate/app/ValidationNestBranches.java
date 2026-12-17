@@ -67,7 +67,7 @@ record ValidationNestBranches(Map<String, Part> parts, Optional<Selection> selec
             branches.put(id,new Part(child.from(),field,tag));
             inputs.put(id,ValidationSelectedDeclarations.table(id,source,route.table()));
         }
-        if (branches.size()<=children.size() || !inputs.keySet().containsAll(aliases.keySet())) return Optional.empty();
+        if (branches.isEmpty() || branches.size() < children.size() || !inputs.keySet().containsAll(aliases.keySet())) return Optional.empty();
         Optional<Selection> pick = Optional.empty();
         if (tail.size()==2) {
             var map = (TransformBody.MapProjection)tail.getLast().body();

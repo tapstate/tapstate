@@ -88,20 +88,27 @@ final class ValidationJoinPreflight {
                 || factKey.stream().anyMatch(field -> plan.publishedAs(fact.name(), field) == null)) {
             findings.add(unverified(step.id(), "join.factKey"));
         }
-        visit(step.id(), plan.from(), inputs, observed, relations, findings);
+        boolean incompatible = visit(step.id(), plan.from(), inputs, observed, relations, findings);
         if (findings.isEmpty()) compiled.accept(plan);
-        return new ValidationRelationEvidence(relations,findings);
+        // Stale or incomplete type information cannot prove that a condition is impossible.
+        boolean confirmed = incompatible && plan.from().sources().stream().allMatch(source -> {
+            var model = observed.get(source.declared());
+            var required = plan.readColumns().get(source.name());
+            return model.current() && model.table().fields().stream().noneMatch(field ->
+                    field.type() == io.tapstate.core.common.TapstateType.UNKNOWN && required.contains(field.name()));
+        });
+        return new ValidationRelationEvidence(relations, findings, confirmed);
     }
 
-    private static void visit(String node, JoinTree tree, Map<String, ValidationTaskSpec.Table> inputs,
+    private static boolean visit(String node, JoinTree tree, Map<String, ValidationTaskSpec.Table> inputs,
             Map<String, Model> observed, List<ValidationEvaluation.Relation> relations,
             List<ValidationEvaluation.Finding> findings) {
-        if (!(tree instanceof JoinTree.Join join)) return;
-        visit(node, join.left(), inputs, observed, relations, findings);
+        if (!(tree instanceof JoinTree.Join join)) return false;
+        boolean incompatible = visit(node, join.left(), inputs, observed, relations, findings);
         if (!(join.right() instanceof JoinTree.Source child) || join.kind() == JoinKind.FULL
                 || join.hasUncapturedCondition() || join.on().isEmpty()) {
             findings.add(unverified(node, "join.condition"));
-            return;
+            return true;
         }
         var parents = join.left().sources().stream().map(JoinTree.Source::name).toList();
         var pairs = new ArrayList<ValidationEvaluation.RelationKey>();
@@ -118,7 +125,7 @@ final class ValidationJoinPreflight {
             if (!parents.contains(left.source()) || !right.source().equals(child.name())
                     || parentAlias != null && !parentAlias.equals(left.source())) {
                 findings.add(unverified(node, "join.condition"));
-                return;
+                return true;
             }
             parentAlias = left.source();
             String parentName = left.source();
@@ -129,7 +136,7 @@ final class ValidationJoinPreflight {
             var member = ValidationKeyMetadata.describe(observed.get(child.declared()).table()).fields().get(right.column());
             if (!compatible(parent, member)) {
                 findings.add(unverified(node, child.declared() + "/on/" + right.column()));
-                return;
+                return incompatible || parent != null && member != null;
             }
             pairs.add(new ValidationEvaluation.RelationKey(left.column(), right.column(), member.domain().name()));
         }
@@ -145,6 +152,7 @@ final class ValidationJoinPreflight {
                 actual.version(), actual.codec(), actual.artifactHash());
         relations.add(new ValidationEvaluation.Relation(node, child.declared(), parentDeclared, List.of(child.declared()),
                 "JOIN", join.kind().name(), source, pairs, key, List.of()));
+        return incompatible;
     }
 
     private static boolean samePhysicalTable(ValidationTaskSpec.Table left,ValidationTaskSpec.Table right){

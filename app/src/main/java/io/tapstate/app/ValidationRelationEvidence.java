@@ -4,7 +4,12 @@ import io.tapstate.runtime.probe.ValidationEvaluation;
 import java.util.List;
 
 /** Independently observed source-side relationship facts and outstanding preflight checks. */
-record ValidationRelationEvidence(List<ValidationEvaluation.Relation> relations,List<ValidationEvaluation.Finding> findings) {
+record ValidationRelationEvidence(List<ValidationEvaluation.Relation> relations, List<ValidationEvaluation.Finding> findings,
+                                  boolean incompatibleCondition) {
+    ValidationRelationEvidence(List<ValidationEvaluation.Relation> relations, List<ValidationEvaluation.Finding> findings) {
+        this(relations, findings, false);
+    }
+
     ValidationRelationEvidence {
         relations=List.copyOf(relations);
         findings=List.copyOf(findings);
