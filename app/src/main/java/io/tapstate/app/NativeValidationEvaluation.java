@@ -118,8 +118,8 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                         findings.add(lostArray);
                         unavailable = true;
                     }
-                    var history = ValidationHistoryInput.inspect(output);
-                    if (history != null && history.required(scope, mapping, confirmed)) {
+                    var history = ValidationHistoryInput.requiredInput(output, scope, mapping, confirmed);
+                    if (history != null) {
                         findings.add(new ValidationEvaluation.Finding(ValidationError.FULL_HISTORY_INPUT_UNAVAILABLE.code(),
                                 Map.of("node", history.node(), "field", history.field())));
                         unavailable = true;
@@ -145,7 +145,8 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                             unavailable = true;
                         }
                     }
-                    var capacity = enabled ? ValidationInputPlan.unionCapacity(scope, output, mapping, confirmed, inputs) : null;
+                    var capacity = enabled ? ValidationInputPlan.unionCapacity(scope, output, mapping, confirmed, inputs,
+                            request.previous() == null || !request.previous().hasOperatorBindings()) : null;
                     if (capacity != null) {
                         findings.add(capacity);
                         unavailable = true;

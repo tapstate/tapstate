@@ -192,13 +192,26 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void verifiedUnionFanInExplainsTheExecutionLimitBeforeAnyReadStarts() {
+        for (var method : ValidationMethod.values()) {
+            for (int branches : List.of(5, 6, 7)) {
+                var rejected = unionPreflight(branches, method, "upsert", true);
+                assertThat(rejected.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
+                assertThat(rejected.findings()).containsExactly(new ValidationEvaluation.Finding(
+                        ValidationError.FULL_RESOURCE_PLAN_UNAVAILABLE.code(),
+                        Map.of("node", "merged", "resource", "branches", "required", Integer.toString(branches), "limit", "4")));
+                assertThat(unionPreflight(branches, method, "upsert", false).readiness())
+                        .isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+            }
+        }
+    }
+
     @Test void unionCapacityUsesTheRequiredPlanAndNeverInfersContentionFromBranchCountAlone() {
         for (var method : List.of(ValidationMethod.UNIQUE_KEY, ValidationMethod.FULL_COLUMN)) {
             var excess = unionPreflight(8, method, "upsert", true);
             assertThat(excess.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
             assertThat(excess.findings()).containsExactly(new ValidationEvaluation.Finding(ValidationError.FULL_RESOURCE_PLAN_UNAVAILABLE.code(),
                     Map.of("node", "merged", "resource", "connections", "required", "9", "limit", "8")));
-            assertThat(unionPreflight(7, method, "upsert", true).readiness()).isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
             assertThat(unionPreflight(8, method, "upsert", false).readiness()).isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
         }
         var unique = unionPreflight(8, ValidationMethod.FULL_COLUMN, "upsert", true, "unique");
@@ -208,7 +221,9 @@ class ValidationSelectedDeclarationsTest {
         assertThat(count.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
         assertThat(count.findings()).containsExactly(new ValidationEvaluation.Finding(ValidationError.FULL_RESOURCE_PLAN_UNAVAILABLE.code(),
                 Map.of("node", "merged", "resource", "MiB", "required", "272", "limit", "256")));
-        assertThat(unionPreflight(15, ValidationMethod.COUNT, "upsert", true).readiness()).isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+        assertThat(unionPreflight(15, ValidationMethod.COUNT, "upsert", true).findings()).containsExactly(
+                new ValidationEvaluation.Finding(ValidationError.FULL_RESOURCE_PLAN_UNAVAILABLE.code(),
+                        Map.of("node", "merged", "resource", "branches", "required", "15", "limit", "4")));
         assertThat(unionPreflight(16, ValidationMethod.COUNT, "append", true).readiness()).isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
         assertThat(unionPreflight(16, ValidationMethod.COUNT, "upsert", false).readiness()).isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
     }
@@ -460,8 +475,43 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void nestedPreviousRowReferencesRefuseOnlyMethodsThatNeedTheValue() {
+        var expressions = Map.of("before.status == 'open' && after.id > 0", "status",
+                "before.a == before.b", "a", "!before.flag", "flag", "has(before.oldId)", "oldId",
+                "after.id > 0 || before.oldId == 1", "oldId", "size(before) > 0", "before");
+        for (var method : ValidationMethod.values()) {
+            for (var expr : expressions.entrySet()) {
+                var response = preflightRule("type: filter, expr: \"" + expr.getKey() + "\"", method, true);
+                assertThat(response.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
+                assertThat(response.findings()).containsExactly(new ValidationEvaluation.Finding(
+                        ValidationError.FULL_HISTORY_INPUT_UNAVAILABLE.code(), Map.of("node", "projected", "field", expr.getValue())));
+            }
+            var key = preflightRule("type: map, fields: {id: '=before.id + 1'}", method, true);
+            assertThat(key.findings()).containsExactly(new ValidationEvaluation.Finding(
+                    ValidationError.FULL_HISTORY_INPUT_UNAVAILABLE.code(), Map.of("node", "projected", "field", "id")));
+            var nonKey = preflightRule("type: map, fields: {amount: '=before.qty + 1'}", method, true);
+            if (method == ValidationMethod.FULL_COLUMN) {
+                assertThat(nonKey.findings()).containsExactly(new ValidationEvaluation.Finding(
+                        ValidationError.FULL_HISTORY_INPUT_UNAVAILABLE.code(), Map.of("node", "projected", "field", "qty")));
+            } else assertThat(nonKey.readiness()).isEqualTo(ValidationEvaluation.Readiness.AVAILABLE);
+        }
+    }
+
+    @Test void previousRowDiagnosticsKeepTheAffectedDestinationInAMixedMap() {
+        var rule = "type: map, fields: {amount: '=before.qty + 1', id: '=before.originalId + 1'}";
+        for (var method : ValidationMethod.values()) {
+            var response = preflightRule(rule, method, true);
+            assertThat(response.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
+            assertThat(response.findings()).singleElement().satisfies(finding -> {
+                assertThat(finding.code()).isEqualTo(ValidationError.FULL_HISTORY_INPUT_UNAVAILABLE.code());
+                if (method != ValidationMethod.FULL_COLUMN) assertThat(finding.params()).containsEntry("field", "originalId");
+            });
+        }
+    }
+
     @Test void previousRowRequirementsAreBoundToTheActualExpressionAndWriteKey() {
-        for (var expression : List.of("before.price >= 10", "10 < before.price", "after.name == 'before.price'", "after.before == 10")) {
+        for (var expression : List.of("before.price >= 10", "10 < before.price", "after.name == 'before.price'", "after.before == 10",
+                "after.items.exists(before, before.price > 0)")) {
             var selected = ValidationSelectedDeclarations.preflight(inputs("""
                     transforms: [{id: eligible, from: input.orders, type: filter, expr: "%s"}]
                     serve: {from: eligible, sync: [{id: out, source: target}]}
@@ -1295,6 +1345,28 @@ class ValidationSelectedDeclarationsTest {
 
     private static List<ValidationEvaluation.Finding> memberFindings(String predicate, ValidationMethod method,
                                                                    List<ValidationEvaluation.Index> keys) {
+        return memberInspection("as: array, path: items, arrayKey: [id]", predicate, method, keys).evidence().findings();
+    }
+
+    @Test void liftedFilterRequiresOneOwnerAndOnlyTheRollupsItUses() {
+        var keys = List.of(new ValidationEvaluation.Index(List.of("id"), true));
+        var rollup = "as: rollup, rollup: {total: {sum: $amount, type: int64}, n: {count: true}}";
+        for (var method : ValidationMethod.values()) {
+            var inspection = memberInspection(rollup, "after.total > 0", method, keys);
+            assertThat(inspection.evidence().findings()).isEmpty();
+            var rules = inspection.contributions().values().iterator().next().rollups();
+            assertThat(rules.stream().map(rule -> rule.field())).containsExactlyInAnyOrderElementsOf(
+                    method == ValidationMethod.FULL_COLUMN ? List.of("n", "total") : List.of("total"));
+            assertThat(memberInspection("as: flat", "after.amount > 0", method, keys).evidence().findings()).isEmpty();
+            for (String field : List.of("id", "missing")) {
+                assertThat(memberInspection("as: flat", "after." + field + " > 0", method, keys).evidence().findings())
+                        .singleElement().satisfies(finding -> assertThat(finding.params()).containsEntry("field", "nest.filterFields"));
+            }
+        }
+    }
+
+    private static ValidationNestPreflight.Inspection memberInspection(String shape, String predicate, ValidationMethod method,
+                                                                       List<ValidationEvaluation.Index> keys) {
         var selected = ValidationSelectedDeclarations.preflight(inputs("""
                 transforms:
                   - id: assembled
@@ -1303,10 +1375,10 @@ class ValidationSelectedDeclarationsTest {
                     root:
                       from: o
                       key: [id]
-                      embed: [{from: i, key: [id], on: {owner: id}, as: array, path: items, arrayKey: [id]}]
+                      embed: [{from: i, key: [id], on: {owner: id}, %s}]
                   - {id: chosen, type: filter, from: assembled, expr: '%s'}
                 serve: {from: chosen, sync: [{id: out, source: target}]}
-                """.formatted(predicate), false), List.of(choice("orders")));
+                """.formatted(shape, predicate), false), List.of(choice("orders")));
         var draft = selected.operatorMappings().getFirst();
         var declaration = ValidationNestPreflight.declare(selected.mapping(draft.mappingId()), draft, selected.artifacts()).orElseThrow();
         var models = new LinkedHashMap<String, NativeValidationMetadata.Side>();
@@ -1321,7 +1393,7 @@ class ValidationSelectedDeclarationsTest {
         });
         var input = new ValidationEvaluation.Input("DEPENDENCY", "input", "source_db", "source_schema", "items",
                 "a".repeat(64), true, true, true, true, true, true, keys, "LOOKUP");
-        return ValidationNestPreflight.inspect(declaration, models, method, List.of(input)).evidence().findings();
+        return ValidationNestPreflight.inspect(declaration, models, method, List.of(input));
     }
 
     @Test void anUnboundPresentationFieldDoesNotBlockAssociationKeys() {

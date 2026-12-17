@@ -221,6 +221,84 @@ class NativeValidationPdkCountIT {
         verifyOperators(ValidationMethod.FULL_COLUMN, true, null, NestFault.OBJECT_MEMBER_VALUE);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "flat,COUNT", "flat,UNIQUE_KEY", "flat,FULL_COLUMN",
+            "rollup,COUNT", "rollup,UNIQUE_KEY", "rollup,FULL_COLUMN"
+    })
+    @Timeout(120)
+    void liftedFilterUsesIndependentChildValues(String shape, ValidationMethod method) throws Exception {
+        var artifact = artifact("mongodb");
+        ConnectorProvisioner provisioner = id -> artifact;
+        try (var f = new NativeValidationOwnerReservationsIT.Fixture();
+             var runs = new NativeValidationRuns(f.owners, f.resources, f.process, f.timers);
+             var processors = new ValidationProcessorRegistry(f.member, () -> {});
+             var permit = io.tapstate.adapters.mongostore.IsolatedValidationWrites.open(MONGO, f.suffix, f.configuration, f.cache)) {
+            var source = "lifted_source_" + f.suffix;
+            var target = "lifted_target_" + f.suffix;
+            var input = new SourceResource("input", null, "mongodb", Map.of("uri", MONGO.getReplicaSetUrl(source),
+                    "isUri", true), SourceMode.SNAPSHOT, List.of(TableRef.literal("orders"), TableRef.literal("items")), null, null);
+            var dest = new SourceResource("dest", null, "mongodb", Map.of("uri", MONGO.getReplicaSetUrl(target),
+                    "isUri", true), null, null, null, null);
+            var db = f.raw.getDatabase(source);
+            db.getCollection("orders").insertMany(List.of(new Document("_id", 1L), new Document("_id", 2L)));
+            db.getCollection("items").insertMany(List.of(
+                    new Document("_id", 11L).append("owner", 1L).append("amount", 9L),
+                    new Document("_id", 12L).append("owner", 2L).append("amount", 2L)));
+            boolean flat = shape.equals("flat");
+            var field = flat ? "amount" : "total";
+            f.raw.getDatabase(target).getCollection("orders").insertMany(List.of(
+                    new Document("_id", 1L).append(field, 3L), new Document("_id", 2L).append(field, 8L)));
+            var pipeline = (PipelineResource) new io.tapstate.core.dsl.DslParser().parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: flow
+                    source: input
+                    transforms:
+                      - id: assembled
+                        type: nest
+                        from: {o: input.orders, i: input.items}
+                        root:
+                          from: o
+                          key: [_id]
+                          embed: [{from: i, key: [_id], on: {owner: _id}, as: %s}]
+                      - {id: eligible, from: assembled, type: filter, expr: 'after.%s > 5'}
+                    serve: {from: eligible, sync: [{id: out, source: dest}]}
+                    """.formatted(flat ? "flat" : "rollup, rollup: {total: {sum: $amount, type: int64}}", field));
+            var service = NativeValidationOperatorIT.configuration(f, input, dest, pipeline, artifact, provisioner);
+            var choice = new ValidationConfigurationService.Choice("orders", "out", "input", "orders");
+            var confirmation = new ValidationConfigurationService.Confirmation(UUID.randomUUID().toString(),
+                    List.of(new ValidationConfigurationService.Pair("_id", "_id")));
+            var request = new ValidationConfigurationService.Input("flow", "task", f.task.generation().toString(), "1",
+                    method.name(), List.of(choice), method == ValidationMethod.COUNT ? Map.of() : Map.of("orders", confirmation));
+            String fingerprint;
+            try (var evaluation = service.evaluate(request)) {
+                var mapping = evaluation.view().mappings().getFirst();
+                assertThat(mapping.readiness()).as("findings: %s", mapping.findings()).isEqualTo("AVAILABLE");
+                fingerprint = evaluation.view().fingerprint();
+            }
+            var save = new ValidationConfigurationService.Save(request, fingerprint, UUID.randomUUID().toString(), 10, null, false);
+            assertThat(service.save("operator", save).outcome()).isEqualTo("APPLIED");
+            var comparison = f.tasks.read("flow", "task").orElseThrow().comparison();
+            var report = runSaved(f, runs, processors, provisioner, new ValidationRunSpec(comparison, ValidationMode.FULL, method));
+            assertThat(report.terminal()).as("failure: %s", report.failure()).isEqualTo(ValidationRunState.COMPLETED);
+            if (method == ValidationMethod.COUNT) {
+                assertThat(report.counts()).singleElement().satisfies(pair -> {
+                    assertThat(pair.sourceCount()).isOne();
+                    assertThat(pair.targetCount()).isEqualTo(2);
+                });
+            } else {
+                var differences = f.raw.getDatabase(f.configName).getCollection("validation_differences").find().into(new ArrayList<>());
+                assertThat(root(differences, "orders", 2).getEmbedded(List.of("payload", "counts"), Document.class))
+                        .containsKey("TARGET_EXTRA");
+                if (method == ValidationMethod.FULL_COLUMN) {
+                    assertThat(root(differences, "orders", 1).getEmbedded(List.of("payload", "counts"), Document.class))
+                            .containsKey("TARGET_VALUE");
+                }
+            }
+        }
+    }
+
     enum NestFault {
         OBJECT_MEMBER_MISSING_KEY, OBJECT_MEMBER_VALUE,
         NONE, CHILD_CODEC, MISSING_MEMBER_KEY, WRONG_PARENT, NEST_MAP, TWO_NESTS_MAP, NEST_PREFIX, ROLLUP, ARRAY_ROLLUP, DESCENDANT_ROLLUP, REFERENCE_ROLLUP, FLAT, ROLLUP_OVERFLOW,

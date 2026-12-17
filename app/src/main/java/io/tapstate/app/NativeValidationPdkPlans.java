@@ -91,7 +91,8 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                         || nest.stream().anyMatch(step -> step.body() instanceof io.tapstate.core.model.TransformBody.Filter)))
                     nests.put(id, new ValidationNestedProgram(saved, mapping));
                 if(mapping.operator()!=null && mapping.operator().source().strategy()==ValidationOperatorBinding.Strategy.ORDERED_SCAN && !programs.containsKey(id) && ValidationReplay.needed(output))replays.put(id,new ValidationReplay(output,
-                        mapping.operator().source().physicalKey().stream().map(field->field.path().getFirst()).toList(),mapping.source().table(),this::require,ValidationOperatorProgram.jsonExpansions(mapping.operator())));
+                        mapping.operator().source().physicalKey().stream().map(field->field.path().getFirst()).toList(),mapping.source().table(),this::require,ValidationOperatorProgram.jsonExpansions(mapping.operator()),
+                        declarations.get(index).source().connector()));
                 compiled.add(new ValidationCountScan.Mapping(id,guard->read(selected,true,guard),guard->read(selected,false,guard)));
             }
             mappings=List.copyOf(compiled);

@@ -44,31 +44,45 @@ public record ValidationNestFilter(List<ValidationPredicate> predicates, Set<Lis
     }
 
     public boolean accepts(ValidationNestRelations.Plan plan, BiPredicate<String, String> physicalField) {
+        return accepts(plan, physicalField, (relation, field) -> false);
+    }
+
+    public boolean accepts(ValidationNestRelations.Plan plan, BiPredicate<String, String> physicalField,
+                           BiPredicate<ValidationNestRelations.Relation, String> contributedField) {
         for (var path : parentFields) {
             if (path.size() == 1 && childFields.containsKey(path.getFirst())) continue;
-            if (!containsField(plan.rootAlias(), plan.children(), path, physicalField)) return false;
+            if (!containsField(plan.rootAlias(), plan.children(), path, physicalField, contributedField)) return false;
         }
         for (var array : childFields.entrySet()) {
             var relation = plan.children().stream().filter(child -> child.shape() == EmbedAs.ARRAY
                     && child.outputPath().orElseThrow().equals(array.getKey())).findFirst().orElse(null);
             if (relation == null || array.getValue().stream().anyMatch(path ->
-                    !containsField(relation.alias(), relation.children(), path, physicalField))) return false;
+                    !containsField(relation.alias(), relation.children(), path, physicalField, contributedField))) return false;
         }
         return true;
     }
 
     private static boolean containsField(String alias, List<ValidationNestRelations.Relation> relations,
-            List<String> path, BiPredicate<String, String> physicalField) {
+            List<String> path, BiPredicate<String, String> physicalField,
+            BiPredicate<ValidationNestRelations.Relation, String> contributedField) {
         if (path.size() == 1) {
             String field = path.getFirst();
-            return physicalField.test(alias, field) && relations.stream().noneMatch(relation -> relation.outputPath()
-                    .filter(output -> output.equals(field) || output.startsWith(field + ".")).isPresent());
+            boolean found = physicalField.test(alias, field);
+            for (var relation : relations) {
+                if (relation.outputPath().filter(output -> output.equals(field) || output.startsWith(field + ".")).isPresent())
+                    return false;
+                if (contributedField.test(relation, field)) {
+                    if (found) return false;
+                    found = true;
+                }
+            }
+            return found;
         }
         for (var relation : relations) {
             if (relation.shape() != EmbedAs.OBJECT) continue;
             var prefix = List.of(relation.outputPath().orElseThrow().split("\\.", -1));
             if (path.size() > prefix.size() && path.subList(0, prefix.size()).equals(prefix)) {
-                return containsField(relation.alias(), relation.children(), path.subList(prefix.size(), path.size()), physicalField);
+                return containsField(relation.alias(), relation.children(), path.subList(prefix.size(), path.size()), physicalField, contributedField);
             }
         }
         return false;

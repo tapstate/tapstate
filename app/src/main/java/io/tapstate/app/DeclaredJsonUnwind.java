@@ -54,19 +54,20 @@ final class DeclaredJsonUnwind {
         return Set.copyOf(ids);
     }
 
-    static Envelope decode(Envelope event, String path, ValidationValues.Limits limits) {
-        var before = decode(event.before(), path, limits);
-        var after = decode(event.after(), path, limits);
+    static Envelope decode(Envelope event, String path, String connector, ValidationValues.Limits limits) {
+        var before = decode(event.before(), path, connector, event.src(), limits);
+        var after = decode(event.after(), path, connector, event.src(), limits);
         if (before == event.before() && after == event.after()) return event;
         return new Envelope(event.op(), event.ts(), event.src(), before, after, event.schema(), event.positions(), event.removed());
     }
 
-    private static Map<String, Object> decode(Map<String, Object> row, String path, ValidationValues.Limits limits) {
+    private static Map<String, Object> decode(Map<String, Object> row, String path, String connector,
+                                              String table, ValidationValues.Limits limits) {
         if (row == null) return null;
         Object value = row.get(path);
         while (value instanceof ConvertedValue carrier) value = carrier.value();
         if (!(value instanceof String text)) return row;
-        var decoded = PdkValidationJson.expansion(text, path, limits);
+        var decoded = PdkValidationJson.expansion(text, connector, table + "." + path, limits);
         if (!(decoded instanceof List<?>)) return row;
         var copy = new LinkedHashMap<>(row);
         copy.put(path, decoded);

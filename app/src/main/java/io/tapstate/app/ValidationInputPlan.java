@@ -105,7 +105,7 @@ final class ValidationInputPlan {
     /** A lower bound on the simultaneous readers for a single physical Union, independent of current load. */
     static ValidationEvaluation.Finding unionCapacity(NativeValidationMetadata.Scope scope, ValidationDeclarations.Inspection output,
             ValidationTaskSpec.Mapping mapping, ValidationTaskCompiler.Confirmation confirmed,
-            List<ValidationEvaluation.Input> inputs) {
+            List<ValidationEvaluation.Input> inputs, boolean checkBranchLimit) {
         int branches = output.routes().size();
         boolean count = scope.method() == ValidationMethod.COUNT;
         if (output.sync() == null || branches < 2 || branches > ValidationOperatorBinding.MAX_RELATIONS + 1
@@ -113,7 +113,8 @@ final class ValidationInputPlan {
         long required = count ? NativeValidationOwnerReservations.scanCountBytes(branches) / (1024 * 1024) : branches + 1L;
         long limit = count ? ValidationMemberResources.processByteLimit() / (1024 * 1024)
                 : NativeValidationOwnerReservations.ROW_CONNECTIONS_PER_TABLE;
-        if (required <= limit || count && output.sync().writeMode() == WriteMode.APPEND) return null;
+        if (count && output.sync().writeMode() == WriteMode.APPEND) return null;
+        if (required <= limit && (!checkBranchLimit || branches <= ValidationSelectedDeclarations.MAX_UNION_INPUTS)) return null;
         var step = ValidationSelectedDeclarations.singleOperator(output).orElse(null);
         if (step == null || !(step.body() instanceof TransformBody.Union)) return null;
 
@@ -134,6 +135,11 @@ final class ValidationInputPlan {
         }
         var ordered = inputs.subList(0, count ? branches : inputs.size());
         if (!ValidationOperatorCompiler.hasOrderedUnionInputs(scope, ordered, output, confirmed, false)) return null;
+        if (required <= limit) {
+            return new ValidationEvaluation.Finding(ValidationError.FULL_RESOURCE_PLAN_UNAVAILABLE.code(),
+                    Map.of("node", step.id(), "resource", "branches", "required", Integer.toString(branches),
+                            "limit", Integer.toString(ValidationSelectedDeclarations.MAX_UNION_INPUTS)));
+        }
         return new ValidationEvaluation.Finding(ValidationError.FULL_RESOURCE_PLAN_UNAVAILABLE.code(),
                 Map.of("node", step.id(), "resource", count ? "MiB" : "connections",
                         "required", Long.toString(required), "limit", Long.toString(limit)));

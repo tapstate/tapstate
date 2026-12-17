@@ -195,22 +195,14 @@ final class ValidationNestPreflight {
             return new Inspection(new ValidationRelationEvidence(relations,findings),Map.of());
         }
         for (var relation : plan.children()) inspectRelation(node, relation, declaration.inputs(), observed, models, keys, relations, findings);
-        if (!declaration.filters().isEmpty()) {
-            try {
-                var program = ValidationNestFilter.compile(declaration.filters(), ValidationOperatorProgram.LIMITS.predicate());
-                if (!program.accepts(plan, (alias, name) ->
-                        models.get(alias).fields().stream().anyMatch(field -> field.name().equals(name)))) {
-                    findings.add(unverified(node, "nest.filterFields"));
-                }
-            } catch (TapstateException unsupported) {
-                if (unsupported.code() != ValidationError.RULE_UNSUPPORTED) throw unsupported;
-                var order = findings.isEmpty() ? ValidationMemberOrder.inspect(declaration, plan, observed, inputs) : null;
-                findings.add(order != null ? order : unverified(node, "nest.filterExpression"));
-            }
-        }
         var contributions = new LinkedHashMap<List<String>, ValidationNestTree.Contribution>();
         try {
-            contributions(declaration.root().embed(), plan.children(), List.of(), models, method, contributions);
+            contributions(declaration.root().embed(), plan.children(), models, method, Map.of(), contributions);
+            if (!declaration.filters().isEmpty()) {
+                var needed = filterInputs(declaration, plan, models, contributions, findings, observed, inputs);
+                if (method != ValidationMethod.FULL_COLUMN && !needed.isEmpty() && findings.isEmpty())
+                    contributions(declaration.root().embed(), plan.children(), models, method, needed, contributions);
+            }
         } catch (TapstateException unsupported) {
             if (unsupported.code() != ValidationError.RULE_UNSUPPORTED) throw unsupported;
             findings.add(unverified(node, (String) unsupported.args().get("field")));
@@ -219,6 +211,31 @@ final class ValidationNestPreflight {
                 && !supportsOutputMap(declaration.outputMap().orElseThrow(), plan, root, contributions))
             findings.add(unverified(declaration.outputMap().orElseThrow().id(), "nest.outputMap"));
         return new Inspection(new ValidationRelationEvidence(relations, findings), Map.copyOf(contributions));
+    }
+
+    private static Map<List<String>, Set<String>> filterInputs(Declaration declaration, ValidationNestRelations.Plan plan,
+            Map<String, SourceTable> models, Map<List<String>, ValidationNestTree.Contribution> contributions,
+            List<ValidationEvaluation.Finding> findings, Map<String, NativeValidationMetadata.Side> observed,
+            List<ValidationEvaluation.Input> inputs) {
+        var needed = new LinkedHashMap<List<String>, Set<String>>();
+        var node = declaration.step().id();
+        try {
+            var program = ValidationNestFilter.compile(declaration.filters(), ValidationOperatorProgram.LIMITS.predicate());
+            boolean resolved = program.accepts(plan, (alias, name) ->
+                    models.get(alias).fields().stream().anyMatch(field -> field.name().equals(name)), (relation, field) -> {
+                var contribution = contributions.get(relation.treePath());
+                if (contribution == null || !contribution.fields().contains(field)) return false;
+                if (relation.shape() != EmbedAs.FLAT)
+                    needed.computeIfAbsent(relation.treePath(), ignored -> new LinkedHashSet<>()).add(field);
+                return true;
+            });
+            if (!resolved) findings.add(unverified(node, "nest.filterFields"));
+        } catch (TapstateException unsupported) {
+            if (unsupported.code() != ValidationError.RULE_UNSUPPORTED) throw unsupported;
+            var order = findings.isEmpty() ? ValidationMemberOrder.inspect(declaration, plan, observed, inputs) : null;
+            findings.add(order != null ? order : unverified(node, "nest.filterExpression"));
+        }
+        return needed;
     }
 
     private static boolean supportsPrefix(String output, List<Step.Inline> prefix, ValidationNestRelations.Plan plan) {
@@ -276,16 +293,14 @@ final class ValidationNestPreflight {
     }
 
     private static void contributions(List<Embed> children, List<ValidationNestRelations.Relation> relations,
-            List<String> parent, Map<String, SourceTable> models, ValidationMethod method,
-            Map<List<String>, ValidationNestTree.Contribution> result) {
+            Map<String, SourceTable> models, ValidationMethod method,
+            Map<List<String>, Set<String>> needed, Map<List<String>, ValidationNestTree.Contribution> result) {
         if (children == null) return;
         for (int i = 0; i < children.size(); i++) {
             var child = children.get(i);
             var relation = relations.get(i);
-            var steps = new ArrayList<>(parent);
-            steps.add(child.treeSegment());
-            var path = List.copyOf(steps);
-            contributions(child.embed(), relation.children(), path, models, method, result);
+            var path = relation.treePath();
+            contributions(child.embed(), relation.children(), models, method, needed, result);
             var model = models.get(child.from());
             if (child.as() == EmbedAs.FLAT) {
                 var fields = model.fields().stream().map(field -> field.name()).toList();
@@ -294,7 +309,8 @@ final class ValidationNestPreflight {
             } else if (!child.rollupFields().isEmpty()) {
                 if (child.rollupFields().size() > 32) throw unsupported(child, "nest.rollupFields");
                 var names = List.copyOf(child.rollupFields().keySet());
-                if (method != ValidationMethod.FULL_COLUMN) {
+                var selected = method == ValidationMethod.FULL_COLUMN ? child.rollupFields().keySet() : needed.getOrDefault(path, Set.of());
+                if (selected.isEmpty()) {
                     result.put(path, new ValidationNestTree.Contribution(names, List.of()));
                     continue;
                 }
@@ -302,6 +318,7 @@ final class ValidationNestPreflight {
                 var specs = new ArrayList<RollupSpec>();
                 var inputs = new LinkedHashMap<String, Set<List<String>>>();
                 for (var item : child.rollupFields().entrySet()) {
+                    if (!selected.contains(item.getKey())) continue;
                     requireShortExpressions(item.getValue());
                     try {
                         var spec = RollupCompiler.compile(item.getKey(), item.getValue(), scope);

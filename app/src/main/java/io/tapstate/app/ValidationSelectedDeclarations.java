@@ -181,10 +181,12 @@ final class ValidationSelectedDeclarations {
         return Optional.of(inputs);
     }
 
+    static final int MAX_UNION_INPUTS = 4;
+
     /** Each physical branch has a unique route and can filter rows before the terminal Union. */
     static Optional<Step.Inline> terminalUnion(ValidationDeclarations.Inspection output) {
         if (output.sync() == null || !output.pending().isEmpty() || output.routes().size() < 2
-                || output.routes().size() > 4) return Optional.empty();
+                || output.routes().size() > MAX_UNION_INPUTS) return Optional.empty();
         var sources = new HashSet<List<String>>();
         Step.Inline union = null;
         for (var route : output.routes()) {

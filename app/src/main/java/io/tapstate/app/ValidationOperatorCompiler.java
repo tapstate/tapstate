@@ -73,8 +73,7 @@ final class ValidationOperatorCompiler {
             boolean union=ValidationSelectedDeclarations.terminalUnion(output).isPresent();
             if (union) ValidationOperatorProgram.unionFilters(output);
             boolean linear=nest==null && join==null && !union;
-            if (union && (output.routes().size()<2
-                    || output.routes().size()>4 || inputs.size()!=output.routes().size()+1))return null;
+            if (union && inputs.size() != output.routes().size() + 1) return null;
             if (inputs.size()<2 || !output.pending().isEmpty()) return null;
             if (linear && (inputs.size()!=2 || output.routes().size()!=1)) return null;
             var stepNode=ValidationSelectedDeclarations.singleOperator(output).orElse(null);

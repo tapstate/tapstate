@@ -1896,6 +1896,10 @@ class StoreBackedDagSourceTargetModelTest {
 
     @Test
     void aUnionPreparesOneCompatibleTargetWithoutClaimingBranchKeysAreUniqueAcrossAppends() {
+        for (boolean projected : List.of(false, true)) verifyUnionTargets(projected);
+    }
+
+    private void verifyUnionTargets(boolean projected) {
         for (var mode : io.tapstate.core.model.WriteMode.values()) {
             InMemoryStorePort store = new InMemoryStorePort();
             for (String id : List.of("left", "right")) {
@@ -1911,8 +1915,11 @@ class StoreBackedDagSourceTargetModelTest {
             var sync = new SyncElement("out", "dest", mode, null, null);
             var union = Step.inline("merged", FromClause.list(FromRef.literal("left.orders"), FromRef.literal("right.orders")),
                     new TransformBody.Union(), null);
+            var projection = Step.inline("projected", FromClause.list(FromRef.literal("merged")),
+                    new TransformBody.MapProjection(Map.of("tag", io.tapstate.core.model.FieldRule.literal("checked"))), null);
             store.artifacts().save(new PipelineResource("p", null, List.of(SourceRef.bare("left"), SourceRef.bare("right")),
-                    List.of(union), null, new ServeBlock.Inline(null, FromRef.literal("merged"), List.of(sync), null, null),
+                    projected ? List.of(union, projection) : List.of(union), null,
+                    new ServeBlock.Inline(null, FromRef.literal(projected ? "projected" : "merged"), List.of(sync), null, null),
                     null, null));
             OpenRingGenerations.forSources(store, "left", "right");
             Map<String, TargetTable> bound = new LinkedHashMap<>();

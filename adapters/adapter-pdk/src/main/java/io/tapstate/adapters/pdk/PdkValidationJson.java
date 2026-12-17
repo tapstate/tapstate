@@ -31,10 +31,14 @@ public final class PdkValidationJson {
 
     /** Decode only array roots at a declared JSON expansion. Other root values retain scalar semantics. */
     public static Object expansion(String text, String field, ValidationValues.Limits limits) {
+        return expansion(text, "JSON", field, limits);
+    }
+
+    public static Object expansion(String text, String connector, String field, ValidationValues.Limits limits) {
         int i = 0;
         while (i < text.length() && " \t\r\n".indexOf(text.charAt(i)) >= 0) i++;
         if (i == text.length() || text.charAt(i) != '[') return text;
-        return parse(text, "unwind", field, limits, true);
+        return parse(text, connector, field, limits, true);
     }
 
     static Object parse(String text, String connector, String field, ValidationValues.Limits limits) {

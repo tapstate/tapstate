@@ -566,7 +566,7 @@ public final class ValidationNestTree {
                         claimed.addAll(flat.child().liftedPaths());
                     }
                     names = new ArrayList<>(claimed);
-                } else if (relation.shape() == EmbedAs.ROLLUP && method == ValidationMethod.FULL_COLUMN) {
+                } else if (relation.shape() == EmbedAs.ROLLUP && needsRollup(contribution)) {
                     budget.depth(depth + 1);
                     projected.put(owner, rollup(scope, original, input, binding, contribution));
                 }
@@ -593,7 +593,7 @@ public final class ValidationNestTree {
                 String owner = "embed-" + i;
                 var contribution = contributions.get(relation.treePath());
                 if (blocked.contains(owner)) {
-                    if (contribution != null && method == ValidationMethod.FULL_COLUMN) blockRollupFields(scope, relation, contribution);
+                    if (contribution != null && needsRollup(contribution)) blockRollupFields(scope, relation, contribution);
                     continue;
                 }
                 if (!known(input, path.getFirst())) { propagate(scope, List.of(path.getFirst()), path); continue; }
@@ -601,7 +601,7 @@ public final class ValidationNestTree {
                 var binding = bindings.get(relation.treePath());
                 Branch branch = relation.shape() == EmbedAs.ARRAY ? array(scope, original, input, relation, binding, depth)
                         : object(scope, original, input, relation, binding, depth);
-                if (contribution != null && method == ValidationMethod.FULL_COLUMN) {
+                if (contribution != null && needsRollup(contribution)) {
                     if (branch == null || branch.array == null || branch.array.groups().stream().anyMatch(group -> group.conflict())) {
                         blockRollupFields(scope, relation, contribution);
                     } else {
@@ -776,6 +776,11 @@ public final class ValidationNestTree {
                     new Finding(problem.kind() == ValidationKeyBinding.ProblemKind.MISSING_FIELD
                             ? Kind.SOURCE_FIELD_MISSING : Kind.SOURCE_FIELD_INVALID, scope.location(problem.path())),
                     Optional.of(parent), affected));
+        }
+
+        private boolean needsRollup(Contribution contribution) {
+            // Preflight compiles only filter dependencies for count and key comparisons.
+            return method == ValidationMethod.FULL_COLUMN || filter.isPresent() && !contribution.rollups().isEmpty();
         }
 
         void blockRollupFields(ValidationNestScope scope, ValidationNestRelations.Relation relation, Contribution contribution) {

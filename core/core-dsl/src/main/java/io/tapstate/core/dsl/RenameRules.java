@@ -13,6 +13,8 @@ import io.tapstate.core.model.SyncElement;
 import io.tapstate.core.model.TableRef;
 import io.tapstate.core.model.TableRename;
 
+import io.tapstate.core.sql.SqlFrontEnd;
+import io.tapstate.core.sql.SqlFrontEndException;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -65,11 +67,46 @@ public final class RenameRules {
         if (!(pipeline.serve() instanceof ServeBlock.Inline serve)
                 || !(serve.from() instanceof FromClause.Flow flow) || flow.refs().size() != 1
                 || !(flow.refs().getFirst() instanceof FromRef.Literal selected) || pipeline.transforms() == null) return null;
-        for (var step : pipeline.transforms()) {
-            if (step.id().equals(selected.ref()) && step instanceof Step.Inline inline
-                    && inline.body() instanceof TransformBody.Union) return step;
+        var steps = new LinkedHashMap<String, Step>();
+        pipeline.transforms().forEach(step -> steps.put(step.id(), step));
+        // Removing each visited step also stops a cyclic declaration.
+        var name = selected.ref();
+        while (steps.remove(name) instanceof Step.Inline step) {
+            if (step.body() instanceof TransformBody.Union) return step;
+            if (!preservesTable(step) || !(step.from() instanceof FromClause.Flow inputs)
+                    || inputs.refs().size() != 1 || !(inputs.refs().getFirst() instanceof FromRef.Literal ref)) return null;
+            name = ref.ref();
         }
         return null;
+    }
+
+    private static boolean preservesTable(Step.Inline step) {
+        return step.body() instanceof TransformBody.Filter || step.body() instanceof TransformBody.MapProjection
+                || step.body() instanceof TransformBody.Unwind;
+    }
+
+    /** Assemblies publish the root or fact table. Their dependencies never share its landing by implication. */
+    private static List<FromRef> publishedInputs(Step step) {
+        if (!(step instanceof Step.Inline inline)) return List.of();
+        if (inline.from() instanceof FromClause.Flow inputs) {
+            if (inline.body() instanceof TransformBody.Union || inline.body() instanceof TransformBody.Filter
+                    || inline.body() instanceof TransformBody.MapProjection
+                    || inline.body() instanceof TransformBody.Unwind && inputs.refs().size() == 1) return inputs.refs();
+            return List.of();
+        }
+        if (!(inline.from() instanceof FromClause.Aliases inputs)) return List.of();
+        String alias;
+        if (inline.body() instanceof TransformBody.Nest nest && nest.root() != null) {
+            alias = nest.root().from();
+        } else if (inline.body() instanceof TransformBody.Join join) {
+            try {
+                alias = SqlFrontEnd.factSource(join.sql()).declared();
+            } catch (SqlFrontEndException unresolved) {
+                return List.of();
+            }
+        } else return List.of();
+        var published = inputs.aliases().get(alias);
+        return published == null ? List.of() : List.of(published);
     }
 
     private static Set<String> unionTables(PipelineResource pipeline, Set<String> tables) {
@@ -85,9 +122,7 @@ public final class RenameRules {
             var name = literal.ref();
             var step = steps.get(name);
             if (step != null) {
-                if (step instanceof Step.Inline inline && step.from() instanceof FromClause.Flow inputs
-                        && (inline.body() instanceof TransformBody.Filter || inline.body() instanceof TransformBody.MapProjection
-                            || inline.body() instanceof TransformBody.Union)) pending.addAll(inputs.refs());
+                pending.addAll(publishedInputs(step));
             } else if (tables.contains(name)) {
                 selected.add(name);
             } else {

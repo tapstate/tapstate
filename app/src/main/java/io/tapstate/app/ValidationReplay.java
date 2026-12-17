@@ -19,6 +19,7 @@ final class ValidationReplay implements AutoCloseable {
     private final List<Operation> operations=new ArrayList<>();
     private final List<AutoCloseable> resources=new ArrayList<>();
     private final String source;
+    private final String connector;
     private final List<String> parentFields;
     private final List<String> projectedParentFields;
     private final Set<String> directKeyCopies = new HashSet<>();
@@ -43,6 +44,12 @@ final class ValidationReplay implements AutoCloseable {
 
     ValidationReplay(ValidationDeclarations.Inspection output, List<String> primary, String source, Runnable guard,
                      Set<String> jsonExpansions) {
+        this(output, primary, source, guard, jsonExpansions, "JSON");
+    }
+
+    ValidationReplay(ValidationDeclarations.Inspection output, List<String> primary, String source, Runnable guard,
+                     Set<String> jsonExpansions, String connector) {
+        this.connector = connector;
         this.source=source;
         parentFields=List.copyOf(primary);
         append=output.sync().writeMode()==WriteMode.APPEND;
@@ -172,7 +179,7 @@ final class ValidationReplay implements AutoCloseable {
             for(var record:batch){
                 guard.run();
                 if (step.jsonArray() && step.body() instanceof TransformBody.Unwind unwind)
-                    record = DeclaredJsonUnwind.decode(record, unwind.path(), ROW);
+                    record = DeclaredJsonUnwind.decode(record, unwind.path(), connector, ROW);
                 var fields=record.after();
                 long count=1;
                 if(step.body() instanceof TransformBody.Unwind unwind && ConvertedValue.unwrap(fields.get(unwind.path())) instanceof List<?> list)

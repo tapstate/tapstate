@@ -307,6 +307,24 @@ class ValidationLinearRulesTest {
     }
 
     @Test
+    void malformedDeclaredArrayIdentifiesItsSourceWithoutEchoingTheRow() {
+        var definition = declarations("""
+                transforms: [{id: open_items, from: src.orders, type: unwind, path: items, include_array_index: seq}]
+                serve: {from: open_items, sync: [{id: output, source: target}]}
+                """);
+        try (var replay = new ValidationReplay(definition, List.of("id"), "orders", () -> {}, java.util.Set.of("open_items"), "mysql")) {
+            assertThatThrownBy(() -> replay.apply(row(Map.of("id", 1L, "items", "[1,private_value"))))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(ValidationError.CODEC_FAILED);
+                        assertThat(failure.args()).containsEntry("field", "orders.items");
+                        assertThat(failure.args()).containsEntry("connector", "mysql");
+                        assertThat(failure.getMessage()).doesNotContain("private_value");
+                        assertThat(failure.getCause()).isInstanceOf(java.io.IOException.class);
+                    });
+        }
+    }
+
+    @Test
     void onlyDeclaredArrayExpansionsSurviveRenameAndRetainPhysicalSamples() {
         var declaration = declarations("""
                 transforms:

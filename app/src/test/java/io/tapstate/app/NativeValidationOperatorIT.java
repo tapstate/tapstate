@@ -227,7 +227,7 @@ class NativeValidationOperatorIT {
     }
 
 
-    private static ValidationConfigurationService configuration(NativeValidationOwnerReservationsIT.Fixture f,
+    static ValidationConfigurationService configuration(NativeValidationOwnerReservationsIT.Fixture f,
             SourceResource input, SourceResource dest, PipelineResource pipeline, ConnectorRef artifact,
             ConnectorProvisioner provisioner) throws Exception {
         var store = f.configuration.artifacts();

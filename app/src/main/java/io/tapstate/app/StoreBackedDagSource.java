@@ -3940,12 +3940,12 @@ final class StoreBackedDagSource implements DagSource {
             String previewExecutionId) {
         boolean bounded = capacitySizing != null && previewExecutionId == null;
         if (!(step instanceof Step.Inline inline)) {
-            return transformPort(step, List.of(), previewExecutionId, bounded, false);
+            return transformPort(step, List.of(), previewExecutionId, bounded, null);
         }
         String guardedPath = (inline.body() instanceof TransformBody.MapProjection || inline.body() instanceof TransformBody.Js)
                 ? downstreamUnwindPath(step.id(), steps, new HashSet<>()) : null;
         if (!(inline.body() instanceof TransformBody.Unwind) && guardedPath == null) {
-            return transformPort(step, List.of(), previewExecutionId, bounded, false);
+            return transformPort(step, List.of(), previewExecutionId, bounded, null);
         }
         Function<FromRef, Map<String, SourceTable>> sourceTables = ref -> {
             Map<String, SourceTable> byStream = new LinkedHashMap<>();
@@ -3971,11 +3971,13 @@ final class StoreBackedDagSource implements DagSource {
                 if (!renames.isEmpty()) guardedRenames.put(stream, renames);
             });
         }
-        var jsonStreams = new HashSet<String>();
+        var jsonStreams = new HashMap<String, String>();
         if (inline.body() instanceof TransformBody.Unwind unwind) {
-            states.forEach((stream, state) -> {
-                if (state.jsonFields().contains(unwind.path())) jsonStreams.add(stream);
-            });
+            for (var vertex : vertices.values()) {
+                var state = states.get(vertex.stream());
+                if (state != null && state.jsonFields().contains(unwind.path()))
+                    jsonStreams.put(vertex.stream(), vertex.resolution().config().connectorId());
+            }
         }
         return transformPortByStream(step, keys, guardedPath, guardedStreams, guardedRenames, previewExecutionId, bounded, jsonStreams);
     }
@@ -3983,15 +3985,15 @@ final class StoreBackedDagSource implements DagSource {
     /** Capture a serializable factory per logical stream; input tables need not share their key names. */
     static SupplierEx<? extends TransformPort> transformPortByStream(Step step,
             Map<String, List<String>> parentKeys, String guardedPath) {
-        return transformPortByStream(step, parentKeys, guardedPath, Set.copyOf(parentKeys.keySet()), Map.of(), null, false, Set.of());
+        return transformPortByStream(step, parentKeys, guardedPath, Set.copyOf(parentKeys.keySet()), Map.of(), null, false, Map.of());
     }
 
     private static SupplierEx<? extends TransformPort> transformPortByStream(Step step,
             Map<String, List<String>> parentKeys, String guardedPath, Set<String> guardedStreams,
-            Map<String, Map<String, String>> guardedRenames, String previewExecutionId, boolean bounded, Set<String> jsonStreams) {
+            Map<String, Map<String, String>> guardedRenames, String previewExecutionId, boolean bounded, Map<String, String> jsonStreams) {
         Map<String, SupplierEx<? extends TransformPort>> factories = new LinkedHashMap<>();
         parentKeys.forEach((stream, key) -> factories.put(stream,
-                transformPort(step, key, previewExecutionId, bounded, jsonStreams.contains(stream))));
+                transformPort(step, key, previewExecutionId, bounded, jsonStreams.get(stream))));
         if (parentKeys.isEmpty()) {
             throw unresolvedParentKey(step.id(), "unknown", "no source identity reaches this step");
         }
@@ -5572,16 +5574,16 @@ final class StoreBackedDagSource implements DagSource {
      * other kind is a function of its own body alone.
      */
     static SupplierEx<? extends TransformPort> transformPort(Step step, List<String> parentKey) {
-        return transformPort(step, parentKey, null, false, false);
+        return transformPort(step, parentKey, null, false, null);
     }
 
     static SupplierEx<? extends TransformPort> transformPort(
             Step step, List<String> parentKey, String previewExecutionId, boolean jsonArray) {
-        return transformPort(step, parentKey, previewExecutionId, false, jsonArray);
+        return transformPort(step, parentKey, previewExecutionId, false, jsonArray ? "JSON" : null);
     }
 
     private static SupplierEx<? extends TransformPort> transformPort(
-            Step step, List<String> parentKey, String previewExecutionId, boolean bounded, boolean jsonArray) {
+            Step step, List<String> parentKey, String previewExecutionId, boolean bounded, String jsonConnector) {
         if (!(step instanceof Step.Inline inline)) {
             throw new IllegalStateException("transform step '" + step.id() + "' is not inline");
         }
@@ -5597,12 +5599,12 @@ final class StoreBackedDagSource implements DagSource {
             }
             case TransformBody.Unwind unwind -> {
                 UnwindSpec spec = UnwindSpec.from(unwind, parentKey);
-                if (!jsonArray) yield (SupplierEx<TransformPort>) () -> bounded ? StatelessTransforms.boundedUnwind(spec) : StatelessTransforms.unwind(spec);
+                if (jsonConnector == null) yield (SupplierEx<TransformPort>) () -> bounded ? StatelessTransforms.boundedUnwind(spec) : StatelessTransforms.unwind(spec);
                 String path = unwind.path();
                 yield (SupplierEx<TransformPort>) () -> {
                     TransformPort port = bounded ? StatelessTransforms.boundedUnwind(spec) : StatelessTransforms.unwind(spec);
                     var limits = new io.tapstate.core.validation.ValidationValues.Limits(16L * 1024 * 1024, 65536, 64);
-                    return event -> port.transform(DeclaredJsonUnwind.decode(event, path, limits));
+                    return event -> port.transform(DeclaredJsonUnwind.decode(event, path, jsonConnector, limits));
                 };
             }
             case TransformBody.Js js -> {
