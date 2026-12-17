@@ -1,9 +1,6 @@
 name: Shared delivery verification
 
 on:
-  pull_request:
-    branches: [main]
-    types: [opened, reopened, synchronize, edited, ready_for_review]
   workflow_dispatch:
     inputs:
       pr-number:
@@ -22,15 +19,12 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: shared-delivery-verification-${{ github.event.pull_request.number || inputs.pr-number }}
+  group: shared-delivery-verification-${{ inputs.pr-number }}
   cancel-in-progress: false
 
 jobs:
   plan:
-    if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.ref_name != 'main') ||
-      (github.event.pull_request.state == 'open' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.ref_type == 'branch' && github.ref_name != 'main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -51,9 +45,9 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr-number }}
-          EVENT_HEAD: ${{ github.event.pull_request.head.sha || inputs.head-sha }}
-          DISPATCH_BRANCH: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || '' }}
+          PR_NUMBER: ${{ inputs.pr-number }}
+          EVENT_HEAD: ${{ inputs.head-sha }}
+          DISPATCH_BRANCH: ${{ github.ref_name }}
         run: python3 -B trusted-tools/.github/scripts/shared-delivery-verification.py plan "$RUNNER_TEMP/plan.json"
       - uses: actions/upload-artifact@v4
         if: steps.plan.outputs.enabled == 'true'

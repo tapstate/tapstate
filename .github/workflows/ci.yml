@@ -1062,6 +1062,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '21.0.13+9.0.LTS'
+      - name: Validate shared delivery evidence tooling
+        run: python3 -B .github/scripts/shared-delivery-smoke.py
       - name: Benchmark catalog and runner unit tests
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: python3 -B -m unittest discover -s benchmarks/src/test
