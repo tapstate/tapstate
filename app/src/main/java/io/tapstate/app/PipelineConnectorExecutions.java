@@ -27,6 +27,8 @@ import io.tapstate.spi.store.RequiredNoteScope;
 import io.tapstate.spi.store.RequiredNoteStore;
 import io.tapstate.spi.store.SrsConsumerContext;
 import io.tapstate.spi.store.SrsConsumerKey;
+import io.tapstate.spi.store.SrsConsumerMembership;
+import io.tapstate.spi.store.SrsConsumerStore;
 import io.tapstate.spi.store.SrsStoreViews;
 import io.tapstate.spi.store.WorkloadClaimFence;
 
@@ -295,33 +297,50 @@ final class PipelineConnectorExecutions {
         }
         var fixedNotes = notes.guardedBy(guard);
         if (pending.phase() == Phase.REQUESTED || retryStopped) {
-            if (!retryStopped && state.effective().isEmpty() && intent.intentRevision() > 1) {
-                var previous = new ArrayList<Binding>();
-                for (var node : nodes) {
-                    var retained = legacy(scope, node, fixedNotes, guard);
-                    if (retained != null) previous.add(retained);
-                }
-                if (!previous.isEmpty()) state = bindings.seed(intent, previous);
-            }
-            var selected = new ArrayList<Binding>();
-            for (var node : nodes) {
-                var old = find(state.effective(), node.id(), node.purpose());
-                var retained = retryStopped ? find(pending.candidates(), node.id(), node.purpose()) : null;
-                var candidate = retained == null
-                        ? select(scope, intent.intentRevision(), node, old, fixedNotes, guard)
-                        : retryBinding(scope, node, old, retained, fixedNotes, claim, guard);
-                if (candidate != null) selected.add(candidate);
-            }
-            if (retryStopped && !selected.containsAll(pending.candidates())) throw rebuildRequired(scope);
+            if (!retryStopped && state.effective().isEmpty() && intent.intentRevision() > 1)
+                state = seedLegacyBindings(intent, nodes, state, bindings, fixedNotes, guard);
+            var retained = retryStopped ? pending.candidates() : List.<Binding>of();
+            var selected = selectCandidates(intent, nodes, state.effective(), retained, fixedNotes, claim, guard);
             state = bindings.prepare(intent, selected);
         }
+        stagePrivateCandidates(nodes, state, fixedNotes);
+    }
+
+    private void stagePrivateCandidates(List<Node> nodes, ConnectorRunBindings state, RequiredNoteStore fixed) {
         for (var node : nodes) {
             var candidate = find(state.handoff().candidates(), node.id(), node.purpose());
             if (candidate != null && candidate.chainId() == null) {
                 var old = find(state.effective(), node.id(), node.purpose());
-                stagePrivate(candidate, old, node, fixedNotes);
+                stagePrivate(candidate, old, node, fixed);
             }
         }
+    }
+
+    private ConnectorRunBindings seedLegacyBindings(PipelineIntentSnapshot intent, List<Node> nodes,
+            ConnectorRunBindings state, ConnectorBindingStore bindings, RequiredNoteStore fixed, Runnable guard) {
+        var previous = new ArrayList<Binding>();
+        for (var node : nodes) {
+            var retained = legacy(intent.scope(), node, fixed, guard);
+            if (retained != null) previous.add(retained);
+        }
+        return previous.isEmpty() ? state : bindings.seed(intent, previous);
+    }
+
+    private List<Binding> selectCandidates(PipelineIntentSnapshot intent, List<Node> nodes,
+            List<Binding> effective, List<Binding> retained, RequiredNoteStore fixed, WorkloadClaimFence claim,
+            Runnable guard) {
+        var scope = intent.scope();
+        var selected = new ArrayList<Binding>();
+        for (var node : nodes) {
+            var old = find(effective, node.id(), node.purpose());
+            var pinned = find(retained, node.id(), node.purpose());
+            var candidate = pinned == null
+                    ? select(scope, intent.intentRevision(), node, old, fixed, guard)
+                    : retryBinding(scope, node, old, pinned, fixed, claim, guard);
+            if (candidate != null) selected.add(candidate);
+        }
+        if (!selected.containsAll(retained)) throw rebuildRequired(scope);
+        return selected;
     }
 
     void publish(PipelineIntentSnapshot intent, List<Node> nodes, WorkloadClaimFence claim, Runnable guard) {
@@ -356,21 +375,23 @@ final class PipelineConnectorExecutions {
         if (retriesRetainedStop(intent, pending)) return;
         long handoffRevision = pending.intentRevision();
         // A newer explicit start may commit while this stop is still finishing.
-        if (handoffRevision < intent.intentRevision()
-                || handoffRevision == intent.intentRevision()
-                    && intent.desired().targetState() != PipelineState.RUNNING) {
-            if (pending.phase() == Phase.PREPARED && PipelineRebuildCoordinator.clearsPrivateCapture(intent.desired())) {
-                // The clearing rebuild owns retirement of the entire original generation, including its pins.
-                return;
-            }
-            if (pending.phase() == Phase.PREPARED && intent.desired().targetState() == PipelineState.STOPPED) {
-                var pinned = detach(intent.scope(), pending.candidates(), state.effective(), claim, guard, true);
-                if (!pinned.isEmpty()) store(guard).retainForRetry(intent, pending, pinned);
-                else store(guard).abort(intent.scope(), handoffRevision);
-            } else {
-                settle(intent.scope(), state, claim, guard);
-            }
+        if (handoffRevision > intent.intentRevision()
+                || handoffRevision == intent.intentRevision() && intent.desired().targetState() == PipelineState.RUNNING) return;
+        if (pending.phase() == Phase.PREPARED && PipelineRebuildCoordinator.clearsPrivateCapture(intent.desired())) {
+            // The clearing rebuild owns retirement of the entire original generation, including its pins.
+            return;
         }
+        if (pending.phase() == Phase.PREPARED && intent.desired().targetState() == PipelineState.STOPPED)
+            settleKeepingStop(intent, state, claim, guard);
+        else settle(intent.scope(), state, claim, guard);
+    }
+
+    private void settleKeepingStop(PipelineIntentSnapshot intent, ConnectorRunBindings state,
+            WorkloadClaimFence claim, Runnable guard) {
+        var pending = state.handoff();
+        var pinned = detach(intent.scope(), pending.candidates(), state.effective(), claim, guard, true);
+        if (pinned.isEmpty()) store(guard).abort(intent.scope(), pending.intentRevision());
+        else store(guard).retainForRetry(intent, pending, pinned);
     }
 
     private static boolean retriesRetainedStop(PipelineIntentSnapshot intent, Handoff pending) {
@@ -417,16 +438,20 @@ final class PipelineConnectorExecutions {
             if (replacement != null && old.chainId().equals(replacement.chainId())) continue;
             var context = consumerContext(scope, old);
             var member = consumers.find(context.key()).orElse(null);
-            if (member != null && !member.detached()) {
-                if (!context.equals(member.context())) throw fenced();
-                if (keepUnpublishedPins && consumers.retainsUnpublishedSnapshot(member, old.captureId(), claim)) {
-                    pinned.add(old);
-                } else if (consumers.detach(context, member.revision(), claim).isEmpty()) {
-                    throw fenced();
-                }
+            if (member == null || member.detached()) continue;
+            if (retainOrDetach(consumers, context, member, old, claim, keepUnpublishedPins)) {
+                pinned.add(old);
             }
         }
         return pinned;
+    }
+
+    private static boolean retainOrDetach(SrsConsumerStore consumers, SrsConsumerContext context,
+            SrsConsumerMembership member, Binding binding, WorkloadClaimFence claim, boolean keepUnpublishedPins) {
+        if (!context.equals(member.context())) throw fenced();
+        if (keepUnpublishedPins && consumers.retainsUnpublishedSnapshot(member, binding.captureId(), claim)) return true;
+        if (consumers.detach(context, member.revision(), claim).isEmpty()) throw fenced();
+        return false;
     }
 
     private Binding retryBinding(PipelineIntentScope scope, Node node, Binding effective, Binding retained,

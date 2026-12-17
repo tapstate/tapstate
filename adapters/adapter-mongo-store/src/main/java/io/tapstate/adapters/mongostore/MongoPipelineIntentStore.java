@@ -44,7 +44,9 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build();
     private static final Set<String> HEADER = Set.of("_id", "formatVersion", "clusterId", "bindingVersion", "cacheIncarnation",
             "stateGeneration", "intentRevision", "deleted");
-    private static final Set<String> BODY = Set.of("targetState", "revision", "purgeState", "assemblyRevision", "reassemble", "rebuiltAtStateEpoch");
+    private static final String TARGET_STATE = "targetState";
+    private static final String PURGE_STATE = "purgeState";
+    private static final Set<String> BODY = Set.of(TARGET_STATE, "revision", PURGE_STATE, "assemblyRevision", "reassemble", "rebuiltAtStateEpoch");
     private static final String PREPARATION = "startPreparation";
     private static final String FAILURE = "startFailure";
     private static final String FAILURE_PARAMS = "startFailureParams";
@@ -139,8 +141,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         if (previous != null && previous.deleted() || pipelineHash == null || !pipelineHash.matches("[0-9a-f]{64}")) throw fenced();
         long revision = previous == null ? 0 : previous.intentRevision();
         if (revision >= Long.MAX_VALUE - 1) throw fenced();
-        var stopped = header(target, revision + 1, false).append("targetState", PipelineState.STOPPED.name())
-                .append("revision", pipelineHash).append("purgeState", false).append("assemblyRevision", null)
+        var stopped = header(target, revision + 1, false).append(TARGET_STATE, PipelineState.STOPPED.name())
+                .append("revision", pipelineHash).append(PURGE_STATE, false).append("assemblyRevision", null)
                 .append("reassemble", false).append("rebuiltAtStateEpoch", null);
         if (row == null) {
             intents.insertOne(session, stopped);
@@ -161,8 +163,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         var current=loadInTransaction(session,scope.pipelineId()).orElseThrow(MongoPipelineIntentStore::fenced);
         if(current.deleted() || !current.scope().equals(scope) || current.intentRevision()>=Long.MAX_VALUE-1
                 || pipelineHash==null || !pipelineHash.matches("[0-9a-f]{64}"))throw fenced();
-        var stopped=header(scope,current.intentRevision()+1,false).append("targetState",PipelineState.STOPPED.name())
-                .append("revision",pipelineHash).append("purgeState",false).append("assemblyRevision",null)
+        var stopped=header(scope,current.intentRevision()+1,false).append(TARGET_STATE,PipelineState.STOPPED.name())
+                .append("revision",pipelineHash).append(PURGE_STATE,false).append("assemblyRevision",null)
                 .append("reassemble",false).append("rebuiltAtStateEpoch",null);
         if (intents.replaceOne(session, withoutStopPermit(scope.pipelineId(), current.intentRevision()), stopped)
                 .getMatchedCount() != 1) throw fenced();
@@ -359,10 +361,10 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             var ids = new ArrayList<String>();
             var stopping = new java.util.HashSet<String>();
             for (var row : intents.find(session, new Document("deleted", new Document("$ne", true)))
-                    .projection(new Document("_id", 1).append("targetState", 1))) {
+                    .projection(new Document("_id", 1).append(TARGET_STATE, 1))) {
                 if (!(row.get("_id") instanceof String id) || id.isBlank()) throw unreadable();
                 ids.add(id);
-                if (PipelineState.STOPPED.name().equals(row.get("targetState"))) stopping.add(id);
+                if (PipelineState.STOPPED.name().equals(row.get(TARGET_STATE))) stopping.add(id);
             }
             return new DispatchSnapshot(ids, stopping);
         }));
@@ -377,12 +379,12 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
     @Override public List<ScanCandidate> scanCandidates() {
         return transaction(session -> intents.find(session, new Document("deleted", new Document("$ne", true)))
-                .projection(new Document("_id", 1).append("intentRevision", 1).append("targetState", 1).append(FAILURE, 1).append(ADMISSION_PHASE, 1)
+                .projection(new Document("_id", 1).append("intentRevision", 1).append(TARGET_STATE, 1).append(FAILURE, 1).append(ADMISSION_PHASE, 1)
                         .append("clusterId", 1).append("bindingVersion", 1).append("cacheIncarnation", 1)
                         .append("stateGeneration", 1))
                 .map(row -> {
                     if (!(row.get("_id") instanceof String id) || id.isBlank()) throw unreadable();
-                    long start = PipelineState.RUNNING.name().equals(row.get("targetState")) && !row.containsKey(FAILURE) && !refusedForDispatch(row)
+                    long start = PipelineState.RUNNING.name().equals(row.get(TARGET_STATE)) && !row.containsKey(FAILURE) && !refusedForDispatch(row)
                             && row.get("intentRevision") instanceof Long revision && revision > 0 ? revision : 0;
                     try {
                         if (!(row.get("intentRevision") instanceof Long revision) || revision < 1 || revision == Long.MAX_VALUE
@@ -390,7 +392,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                                 || !(row.get("stateGeneration") instanceof Long generation)) return new ScanCandidate(id, start);
                         var scope = new PipelineIntentScope(row.getString("clusterId"), binding,
                                 row.getString("cacheIncarnation"), id, generation);
-                        return new ScanCandidate(id, start, scope, revision, PipelineState.valueOf(row.getString("targetState")));
+                        return new ScanCandidate(id, start, scope, revision, PipelineState.valueOf(row.getString(TARGET_STATE)));
                     } catch (IllegalArgumentException | NullPointerException | ClassCastException invalidHint) {
                         // The full actuation read retains responsibility for diagnosing malformed rows.
                         return new ScanCandidate(id, start);
@@ -893,7 +895,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             if (mappings.updateOne(session, mapping, new Document("$set", recorded)
                     .append("$inc", new Document("noteWriteFence", 1L))).getMatchedCount() != 1) throw fenced();
             if (cleared && intents.replaceOne(session, withoutStopPermit(scope.pipelineId(), live.intentRevision()), new Document(current)
-                    .append("purgeState", false).append("intentRevision", revision)).getMatchedCount() != 1) throw fenced();
+                    .append(PURGE_STATE, false).append("intentRevision", revision)).getMatchedCount() != 1) throw fenced();
             return null;
         });
     }
@@ -992,7 +994,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         return new Document("_id", scope.pipelineId()).append("intentRevision", original.intentRevision())
                 .append("clusterId", scope.clusterId()).append("bindingVersion", scope.bindingVersion())
                 .append("cacheIncarnation", scope.cacheIncarnation()).append("stateGeneration", scope.stateGeneration())
-                .append("targetState", PipelineState.RUNNING.name()).append("deleted", false)
+                .append(TARGET_STATE, PipelineState.RUNNING.name()).append("deleted", false)
                 .append("revision", pending.inputs().pipelineHash()).append(PREPARATION, MongoPipelineSourcePreparations.encode(pending.inputs()))
                 .append(FAILURE, new Document("$exists", false))
                 .append(ADMISSION_PHASE, new Document("$ne", StartAdmission.Phase.REFUSED.name()));
@@ -1270,8 +1272,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             RunAnalytics analytics, boolean recordStartAdmission) {
         requireNoStopPermit(current);
         Document replacement = header(scope, revision + 1, desired == null);
-        if (desired != null) replacement.append("targetState", desired.targetState().name()).append("revision", desired.revision())
-                .append("purgeState", desired.purgeState()).append("assemblyRevision", desired.assemblyRevision())
+        if (desired != null) replacement.append(TARGET_STATE, desired.targetState().name()).append("revision", desired.revision())
+                .append(PURGE_STATE, desired.purgeState()).append("assemblyRevision", desired.assemblyRevision())
                 .append("reassemble", desired.reassemble()).append("rebuiltAtStateEpoch", desired.rebuiltAtStateEpoch());
         if (pending != null) replacement.append(PREPARATION, MongoPipelineSourcePreparations.encode(pending));
         if (recordStartAdmission) {
@@ -1284,20 +1286,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                     : MongoPipelineRunAttempt.mapping(attempt, scope.stateGeneration(), revision + 1));
         }
         if (explicitStart) {
-            var heldBindings = currentConnectorBindings(generation, scope)
-                    .orElse(new ConnectorRunBindings(scope, 0, List.of(), null));
-            var unfinished = heldBindings.handoff();
-            if (!heldBindings.scope().equals(scope)) throw fenced();
-            boolean carryRetained = carriesRetainedBindings(current, revision, unfinished) && !desired.purgeState();
-            if (unfinished != null && !carryRetained) {
-                if (unfinished.phase() != ConnectorRunBindings.Phase.REQUESTED) throw fenced();
-                // Deferred preparation can record a rejection before any connector handoff is prepared.
-                if (unfinished.intentRevision() == revision && !rejected(current))
-                    throw fenced();
-            }
-            var nextBindings = carryRetained ? heldBindings
-                    : new ConnectorRunBindings(scope, heldBindings.effectiveIntentRevision(), heldBindings.effective(),
-                    new ConnectorRunBindings.Handoff(revision + 1, ConnectorRunBindings.Phase.REQUESTED, List.of(), List.of()));
+            var nextBindings = bindingsForStart(scope, revision, desired, current, generation);
             MongoPipelineStateMappings.writeConnectorBindings(session, database, generation, nextBindings, telemetry);
         } else {
             var update = new Document("$inc", new Document("noteWriteFence", 1L));
@@ -1315,9 +1304,25 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         }
     }
 
+    private static ConnectorRunBindings bindingsForStart(PipelineIntentScope scope, long revision, DesiredState desired,
+            Document current, Document generation) {
+        var held = currentConnectorBindings(generation, scope)
+                .orElse(new ConnectorRunBindings(scope, 0, List.of(), null));
+        if (!held.scope().equals(scope)) throw fenced();
+        var unfinished = held.handoff();
+        if (carriesRetainedBindings(current, revision, unfinished) && !desired.purgeState()) return held;
+        if (unfinished != null) {
+            if (unfinished.phase() != ConnectorRunBindings.Phase.REQUESTED) throw fenced();
+            // Deferred preparation can record a rejection before any connector handoff is prepared.
+            if (unfinished.intentRevision() == revision && !rejected(current)) throw fenced();
+        }
+        return new ConnectorRunBindings(scope, held.effectiveIntentRevision(), held.effective(),
+                new ConnectorRunBindings.Handoff(revision + 1, ConnectorRunBindings.Phase.REQUESTED, List.of(), List.of()));
+    }
+
     private static boolean carriesRetainedBindings(Document current, long revision, ConnectorRunBindings.Handoff handoff) {
-        return current != null && PipelineState.STOPPED.name().equals(current.getString("targetState"))
-                && Boolean.FALSE.equals(current.get("purgeState")) && handoff != null
+        return current != null && PipelineState.STOPPED.name().equals(current.getString(TARGET_STATE))
+                && Boolean.FALSE.equals(current.get(PURGE_STATE)) && handoff != null
                 && handoff.phase() == ConnectorRunBindings.Phase.PREPARED && handoff.intentRevision() == revision;
     }
 
@@ -1374,8 +1379,8 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                 || !target.pipelineId().equals(original.scope().pipelineId()) || target.stateGeneration() != original.scope().stateGeneration() + 1
                 || !matchesCurrentCache(session, target)) throw fenced();
         var desired = original.desired(); long next = original.intentRevision() + 1;
-        var replacement = header(target, next, false).append("targetState", desired.targetState().name()).append("revision", desired.revision())
-                .append("purgeState", false).append("assemblyRevision", desired.assemblyRevision()).append("reassemble", false).append("rebuiltAtStateEpoch", null);
+        var replacement = header(target, next, false).append(TARGET_STATE, desired.targetState().name()).append("revision", desired.revision())
+                .append(PURGE_STATE, false).append("assemblyRevision", desired.assemblyRevision()).append("reassemble", false).append("rebuiltAtStateEpoch", null);
         if (intents.replaceOne(session, withoutStopPermit(target.pipelineId(), original.intentRevision())
                         .append("stateGeneration", original.scope().stateGeneration()), replacement).getMatchedCount() != 1)
             throw fenced();
@@ -1451,7 +1456,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         }
         if (!deleted && row.containsKey(PREPARATION)) {
             fields.add(PREPARATION);
-            if (!PipelineState.RUNNING.name().equals(row.get("targetState"))) throw unreadable();
+            if (!PipelineState.RUNNING.name().equals(row.get(TARGET_STATE))) throw unreadable();
             var code = startFailure(row);
             if (code.isPresent()) {
                 fields.add(FAILURE);
@@ -1460,7 +1465,7 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             }
         }
         if (!deleted && row.containsKey(MongoStartAdmission.FIELD)) {
-            if (!PipelineState.RUNNING.name().equals(row.get("targetState"))) throw unreadable();
+            if (!PipelineState.RUNNING.name().equals(row.get(TARGET_STATE))) throw unreadable();
             fields.add(MongoStartAdmission.FIELD);
         }
         if (!fields.equals(row.keySet())) throw unreadable();
@@ -1471,12 +1476,12 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
     }
 
     private static DesiredState decodeDesired(Document row, PipelineIntentScope scope) {
-        if (!(row.get("purgeState") instanceof Boolean purge) || !(row.get("reassemble") instanceof Boolean reassemble)
+        if (!(row.get(PURGE_STATE) instanceof Boolean purge) || !(row.get("reassemble") instanceof Boolean reassemble)
                 || !(row.get("revision") instanceof String hash) || hash.isBlank()
                 || (row.get("assemblyRevision") != null && !(row.get("assemblyRevision") instanceof String))
                 || (row.get("rebuiltAtStateEpoch") != null
                         && (!(row.get("rebuiltAtStateEpoch") instanceof Long epoch) || epoch < 0))) throw unreadable();
-        return new DesiredState(scope.pipelineId(), PipelineState.valueOf(row.getString("targetState")), hash, purge,
+        return new DesiredState(scope.pipelineId(), PipelineState.valueOf(row.getString(TARGET_STATE)), hash, purge,
                 row.getString("assemblyRevision"), reassemble, row.getLong("rebuiltAtStateEpoch"));
     }
 

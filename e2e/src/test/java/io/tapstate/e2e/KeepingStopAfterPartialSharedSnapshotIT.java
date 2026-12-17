@@ -95,7 +95,7 @@ class KeepingStopAfterPartialSharedSnapshotIT {
                     var refusal = control.start(PIPELINE, decisions,
                             decisions.isEmpty() ? null : (String) report.get("contentHash"));
                     assertThat(refusal.status()).isEqualTo(500);
-                    assertThat(refusal.body().get("code")).isEqualTo("TS0480015");
+                    assertThat(refusal.body()).containsEntry("code", "TS0480015");
                     assertThat(requireStranded(control.pipelineStatus(PIPELINE), configuration, retained, pin))
                             .isEqualTo(beforeStart);
                     throw new AssertionError("EXPECTED_DEFECT_PARTIAL_SHARED_SNAPSHOT_STOP: "
@@ -160,8 +160,7 @@ class KeepingStopAfterPartialSharedSnapshotIT {
         assertThat(claim).isNotNull();
         var rebuild = claim.get("pipelineRebuild", Document.class);
         assertThat(rebuild).isNotNull();
-        assertThat(rebuild.get("targetScope", Document.class).get("stateGeneration"))
-                .isEqualTo(generation.get("stateGeneration"));
+        assertThat(rebuild.get("targetScope", Document.class)).containsEntry("stateGeneration", generation.get("stateGeneration"));
         var pinned = new ArrayList<Document>();
         for (var member : cache.getCollection("srs_consumers").find(eq("pipelineId", PIPELINE))) {
             if (!generation.get("stateGeneration").equals(member.get("stateGeneration"))
@@ -172,7 +171,7 @@ class KeepingStopAfterPartialSharedSnapshotIT {
         }
         assertThat(pinned).as("one earlier consumer holds a pin in the rebuilt generation").hasSize(1);
         var cursor = pinned.getFirst();
-        assertThat(cursor.get("_id", Document.class).get("chain")).isNotEqualTo(failedChain);
+        assertThat(cursor.get("_id", Document.class)).doesNotContainEntry("chain", failedChain);
         assertThat(cursor.get("writerRun")).isNull();
         return cursor;
     }
@@ -189,7 +188,7 @@ class KeepingStopAfterPartialSharedSnapshotIT {
         assertThat(intent.getLong("intentRevision")).isGreaterThan(handoff.getLong("intentRevision"));
         var held = cache.getCollection("srs_consumer_offsets").find(eq("_id", originalPin.get("_id"))).first();
         assertThat(held).isNotNull();
-        assertThat(held.get("snapshot")).isEqualTo(originalPin.get("snapshot"));
+        assertThat(held).containsEntry("snapshot", originalPin.get("snapshot"));
         return new RetainedIntent(intent.getLong("intentRevision"), handoff);
     }
 
@@ -198,9 +197,9 @@ class KeepingStopAfterPartialSharedSnapshotIT {
     private static List<Map<String, Object>> keepDecisions(Map<String, Object> report) {
         var decisions = new ArrayList<Map<String, Object>>();
         for (var item : (List<?>) report.get("findings")) {
-            var finding = (Map<?, ?>) item;
+            Map<Object, Object> finding = new LinkedHashMap<>((Map<?, ?>) item);
             if ("CONFIRM".equals(finding.get("behavior"))) {
-                assertThat(finding.get("check")).isEqualTo("target-not-empty");
+                assertThat(finding).containsEntry("check", "target-not-empty");
                 decisions.add(Map.of("finding", finding.get("key"), "action", "keep"));
             }
         }
