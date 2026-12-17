@@ -488,6 +488,7 @@ class DraftModelSaveRefreshIT {
         Mockito.when(store.schemas()).thenReturn(Mockito.mock(SchemaStore.class));
         Mockito.when(store.schemas().watchPublications()).thenThrow(UnsupportedOperationException.class);
         Mockito.when(drafts.watchSourceDefinitions()).thenThrow(UnsupportedOperationException.class);
+        Mockito.when(drafts.watchPipelineDefinitions()).thenThrow(UnsupportedOperationException.class);
         Mockito.when(drafts.watchRevisions()).thenReturn(feed);
         var backlog = java.util.stream.IntStream.range(0, 129)
                 .mapToObj(i -> new PipelineDraftStore.RevisionFeed.Notice("failed" + i, 1L, false)).toList();
@@ -530,6 +531,63 @@ class DraftModelSaveRefreshIT {
                 assertThat(store.artifacts().create(sales)).isEqualTo(ArtifactMutation.CREATED);
                 assertThat(awaitReady(store.draftModels(), 1)).isEqualTo(first);
                 assertThat(calls).doesNotContainKey("peopleFilter");
+            }
+        }
+    }
+
+    @Test void restoringBasePipelineArtifactUnblocksSavedArtifactDriftWithoutEditingTheDraft() throws Exception {
+        try (var connection = new MongoConnection(new MongoConnectionSettings(MONGO.getReplicaSetUrl("pipeline_drift"),
+                null, Duration.ofSeconds(5), "pipeline-drift"))) {
+            connection.verify();
+            var store = new MongoStorePort(connection, "pipeline_drift_state");
+            seed(store, "salesdb", List.of("orders"));
+            seed(store, "people", List.of("contacts"));
+            var parser = new io.tapstate.core.dsl.DslParser();
+            var artifactA = parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: sync
+                    source: [salesdb, people]
+                    view:
+                      id: orders_view
+                      from: salesdb.orders
+                      primary_key: id
+                    """);
+            var artifactB = parser.parse("""
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: sync
+                    source:
+                      - { id: salesdb, as: alt_sales, nodeConfig: { preImage: true } }
+                      - people
+                    view:
+                      id: orders_view
+                      from: alt_sales.orders
+                      primary_key: id
+                    """);
+            String hashA = io.tapstate.core.model.canonical.CanonicalHash.of(artifactA);
+            assertThat(store.artifacts().create(artifactA)).isEqualTo(ArtifactMutation.CREATED);
+
+            var template = draft(1, "orders");
+            var basedDraft = new PipelineDraft(template.pipelineId(), template.schemaVersion(), template.revision(),
+                    template.mode(), template.name(), template.description(), template.graph(), template.wizard(),
+                    hashA, 1L, hashA, template.createdAt(), template.updatedAt(), template.updatedBy());
+            var planner = new DraftModelPlanner(store);
+            try (var worker = new DraftModelWorker(store, draft -> planner.plan(draft, null), Clock.systemUTC())) {
+                worker.start();
+                assertThat(store.drafts().create(basedDraft)).isEqualTo(PipelineDraftMutation.CREATED);
+                var first = awaitReady(store.draftModels(), 1);
+
+                assertThat(store.artifacts().replace("sync", hashA, artifactB)).isEqualTo(ArtifactMutation.REPLACED);
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> {
+                    var view = store.draftModels().readNodes("sync", 1, Set.of("salesTarget"), null).orElseThrow();
+                    return view.progress().stream().anyMatch(row -> row.phase() == DraftModelStore.Phase.BLOCKED
+                            && "artifact-drift".equals(row.diagnostic()));
+                });
+
+                String hashB = io.tapstate.core.model.canonical.CanonicalHash.of(artifactB);
+                assertThat(store.artifacts().replace("sync", hashB, artifactA)).isEqualTo(ArtifactMutation.REPLACED);
+                assertThat(awaitReady(store.draftModels(), 1)).isEqualTo(first);
             }
         }
     }
