@@ -108,6 +108,42 @@ class MongoCloudSessionStoreIT {
     }
 
     @Test
+    void absoluteCreationFloorRejectsAgedSessionsAndClampsSlidingIdleWithoutExtraFields() throws Exception {
+        withCollection(collection -> {
+            MongoCloudSessionStore store = new MongoCloudSessionStore(collection);
+            assertThat(store.create(record("bounded", HASH))).isTrue();
+            Duration absolute = Duration.ofMinutes(45);
+
+            Instant t1 = CREATED.plus(Duration.ofMinutes(20));
+            assertThat(store.authenticate(IDENTITY, "bounded", HASH, t1, t1.plus(IDLE), t1.minus(absolute)))
+                    .get().satisfies(session -> {
+                        assertThat(session.lastUsedAt()).isEqualTo(t1);
+                        assertThat(session.idleExpiresAt()).isEqualTo(CREATED.plus(absolute));
+                    });
+
+            Instant outOfOrder = CREATED.plus(Duration.ofMinutes(10));
+            assertThat(store.authenticate(IDENTITY, "bounded", HASH, outOfOrder, outOfOrder.plus(IDLE),
+                    outOfOrder.minus(absolute)))
+                    .get().satisfies(session -> {
+                        assertThat(session.lastUsedAt()).isEqualTo(t1);
+                        assertThat(session.idleExpiresAt()).isEqualTo(CREATED.plus(absolute));
+                    });
+
+            Document raw = collection.find(new Document("_id", MongoCloudSessionStore.sessionKey(IDENTITY, "bounded")))
+                    .first();
+            assertThat(raw).isNotNull();
+            assertThat(raw.toJson()).doesNotContain("absoluteExpiresAt");
+            assertThat(raw.keySet()).containsExactlyInAnyOrder("_id", "origin", "issuer", "organizationId",
+                    "clusterId", "jwtId", "secretHash", "userId", "scope", "revoked", "createdAt",
+                    "lastUsedAt", "idleExpiresAt");
+
+            Instant atAbsolute = CREATED.plus(absolute);
+            assertThat(store.authenticate(IDENTITY, "bounded", HASH, atAbsolute, atAbsolute.plus(IDLE),
+                    atAbsolute.minus(absolute))).isEmpty();
+        });
+    }
+
+    @Test
     void wrongSecretOrAnyWrongContextCannotAuthenticateOrLogoutOrTouchTheRecord() throws Exception {
         withCollection(collection -> {
             MongoCloudSessionStore store = new MongoCloudSessionStore(collection);

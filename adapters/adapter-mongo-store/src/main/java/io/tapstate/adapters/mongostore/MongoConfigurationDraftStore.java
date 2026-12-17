@@ -87,6 +87,10 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
         return MongoSchemaPublicationFeed.definitions(SystemCollections.SOURCES.on(database), watchTiming);
     }
 
+    @Override public io.tapstate.spi.store.SchemaStore.PublicationFeed watchPipelineDefinitions() {
+        return MongoSchemaPublicationFeed.definitions(SystemCollections.PIPELINES.on(database), watchTiming);
+    }
+
     @Override public RevisionFeed watchRevisions() {
         return new MongoDraftRevisionFeed(client, drafts, watchTiming);
     }
@@ -284,7 +288,8 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
                 if (generation == 0) return new Published(PipelineDraftMutation.ARTIFACT_CONFLICT, 0);
                 var published = new PipelineDraft(current.pipelineId(), current.schemaVersion(), current.revision(), current.mode(),
                         current.name(), current.description(), current.graph(), current.wizard(), publication.publishedArtifactHash(),
-                        publication.expectedDraftRevision(), publication.publishedArtifactHash(), current.createdAt(), publication.publishedAt(), publication.updatedBy());
+                        publication.expectedDraftRevision(), publication.publishedArtifactHash(), current.createdAt(), publication.publishedAt(), publication.updatedBy(),
+                        current.settings());
                 drafts.replaceOne(session, new Document("_id", current.pipelineId()).append("revision", current.revision()).append("deleted", false),
                         codec.encode(published, session));
                 return new Published(PipelineDraftMutation.PUBLISHED, generation);
@@ -372,6 +377,6 @@ final class MongoConfigurationDraftStore implements PipelineDraftStore {
     private static PipelineDraft withRevision(PipelineDraft draft, long revision) {
         return new PipelineDraft(draft.pipelineId(), draft.schemaVersion(), revision, draft.mode(), draft.name(), draft.description(),
                 draft.graph(), draft.wizard(), draft.baseArtifactHash(), draft.publishedDraftRevision(), draft.publishedArtifactHash(),
-                draft.createdAt(), draft.updatedAt(), draft.updatedBy());
+                draft.createdAt(), draft.updatedAt(), draft.updatedBy(), draft.settings());
     }
 }

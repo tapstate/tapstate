@@ -510,7 +510,10 @@ final class ThreeLayerStorePort implements StorePort {
             saveUncaptured(desired, PipelineIntentStore.RunAnalytics.NONE);
         }
         @Override public void saveExplicitStart(DesiredState desired) {
-            saveUncaptured(desired, startAnalytics(Optional.empty()));
+            saveUncaptured(desired, startAnalytics(Optional.empty(), null));
+        }
+        @Override public void saveExplicitStart(DesiredState desired, String analyticsActorId) {
+            saveUncaptured(desired, startAnalytics(Optional.empty(), analyticsActorId));
         }
         private void saveUncaptured(DesiredState desired, PipelineIntentStore.RunAnalytics analytics) {
             var original = scope(desired.pipelineId());
@@ -547,7 +550,7 @@ final class ThreeLayerStorePort implements StorePort {
                     Optional.of(original), current.map(PipelineIntentSnapshot::intentRevision).orElse(0L));
         }
         @Override public void saveStart(DesiredState desired, StartIntent original) {
-            saveCapturedStart(desired, original, Optional.empty());
+            saveCapturedStart(desired, original, Optional.empty(), null);
         }
         @Override public boolean commitRetainedTransition(DesiredState desired, StartIntent original) {
             return commitRetainedTransition(desired, original, false);
@@ -615,7 +618,7 @@ final class ThreeLayerStorePort implements StorePort {
             return switch (configuration.commitRetainedStart(scope, original.revision(), desired, captured.inputs(),
                     ThreeLayerStorePort.this::active,
                     () -> bound.cache().verifyRetainedTableSelection(scope, captured.inputs(), ThreeLayerStorePort.this::active),
-                    startAnalytics(Optional.of(captured)))) {
+                    startAnalytics(Optional.of(captured), captured.analyticsActorId()))) {
                 case SAVED -> true;
                 case FALLBACK -> false;
                 case VERSION_CONFLICT -> throw new TapstateException(io.tapstate.control.core.PipelineError.VERSION_CONFLICT,
@@ -628,19 +631,26 @@ final class ThreeLayerStorePort implements StorePort {
                     && !desired.purgeState() && captured.isPresent();
         }
         @Override public void saveStart(DesiredState desired, StartIntent original, Optional<StartPreparation> captured) {
-            saveCapturedStart(desired, original, captured);
+            saveCapturedStart(desired, original, captured, null);
         }
-        private void saveCapturedStart(DesiredState desired, StartIntent original, Optional<StartPreparation> captured) {
+        @Override public void saveStart(DesiredState desired, StartIntent original, Optional<StartPreparation> captured,
+                String analyticsActorId) {
+            saveCapturedStart(desired, original, captured, analyticsActorId);
+        }
+        private void saveCapturedStart(DesiredState desired, StartIntent original, Optional<StartPreparation> captured,
+                String analyticsActorId) {
             active();
             var scope = original.scope().orElseThrow(ThreeLayerStorePort::refused);
             if (!scope.pipelineId().equals(desired.pipelineId())) throw refused();
             if (defersStart(desired, original, captured)) {
                 var inputs = captured.orElseThrow();
                 if (!scope.equals(inputs.scope()) || !configuration.intents().guardedBy(ThreeLayerStorePort.this::active)
-                        .compareAndSetStart(scope, original.revision(), desired, inputs.inputs(), startAnalytics(captured))) throw refused();
+                        .compareAndSetStart(scope, original.revision(), desired, inputs.inputs(),
+                                startAnalytics(captured, analyticsActorId))) throw refused();
                 return;
             }
-            submit(desired, scope, original.desired(), original.revision(), captured, true, startAnalytics(captured));
+            submit(desired, scope, original.desired(), original.revision(), captured, true,
+                    startAnalytics(captured, analyticsActorId));
         }
         private void submit(DesiredState desired, PipelineIntentScope original, Optional<DesiredState> previous,
                 long revision, Optional<StartPreparation> captured, boolean explicitStart,
@@ -686,9 +696,10 @@ final class ThreeLayerStorePort implements StorePort {
             return writesBindings ? intents.compareAndSetExplicitStart(original, revision, desired, analytics)
                     : intents.compareAndSet(original, revision, desired, analytics);
         }
-        private PipelineIntentStore.RunAnalytics startAnalytics(Optional<StartPreparation> captured) {
+        private PipelineIntentStore.RunAnalytics startAnalytics(Optional<StartPreparation> captured, String analyticsActorId) {
+            String actorId = captured.map(StartPreparation::analyticsActorId).orElse(analyticsActorId);
             return trackRunAttempts ? new PipelineIntentStore.RunAnalytics(Instant.now(), false,
-                    captured.map(StartPreparation::dimensions).orElse(PipelineRunAttempt.Dimensions.EMPTY))
+                    captured.map(StartPreparation::dimensions).orElse(PipelineRunAttempt.Dimensions.EMPTY), actorId)
                     : PipelineIntentStore.RunAnalytics.NONE;
         }
         @Override public Optional<DesiredState> read(String pipeline) {
@@ -1002,7 +1013,7 @@ final class ThreeLayerStorePort implements StorePort {
                 if (unprepared(pipeline.id())) return Optional.empty();
                 var tables = PipelineTableSelection.resolve(pipeline, reference, source, SourceDiscovery.model(this, source));
                 var channel = DirectChannelPreparation.of(scope(pipeline.id()), source, reference, mode,
-                        pipeline.settings() == null ? null : pipeline.settings().startFrom(), tables);
+                        io.tapstate.core.model.StartFromResolution.resolveExplicit(pipeline, reference), tables);
                 var original = bound.cache().directChannels(business(), this::active).load(channel.context());
                 return Optional.of(original);
             }

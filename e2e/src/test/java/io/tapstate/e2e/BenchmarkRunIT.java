@@ -98,7 +98,7 @@ class BenchmarkRunIT {
             var entry = value.asDocument();
             var definition = entry.getDocument("case");
             var required = new java.util.LinkedHashSet<>(List.of(text(definition, "source")));
-            if (RelationalNestBenchmark.applies(definition)) {
+            if (RelationalNestBenchmark.applies(definition) || Player360Benchmark.applies(definition)) {
                 required.add("mongodb");
                 var scenario = definition.getDocument("workload_spec").getDocument("scenario");
                 scenario.getArray("additional_source_connectors").forEach(
@@ -144,10 +144,13 @@ class BenchmarkRunIT {
             String scenario = definition.getString("spec").getValue();
             boolean slowTarget = scenario.equals("specs/copy-slow-target.json");
             boolean relational = RelationalNestBenchmark.applies(definition);
-            BenchmarkOperators operators = relational || text(definition, "group").equals("copy")
+            boolean player360 = Player360Benchmark.applies(definition);
+            BenchmarkOperators operators = relational || player360 || text(definition, "group").equals("copy")
                     ? null : new BenchmarkOperators(definition, number(entry, "rows"), false);
             if (relational) {
                 RelationalNestBenchmark.run(entry, artifacts, folder, evidence);
+            } else if (player360) {
+                Player360Benchmark.run(entry, artifacts, folder, evidence);
             } else if (connector.equals("dummy")) {
                 evidence.stage = "snapshot";
                 runDummy(entry, artifact, folder, evidence, false);
@@ -1538,7 +1541,9 @@ class BenchmarkRunIT {
                     });
         }
         Map<String, BsonDocument> nestInitial = nestLatency ? operators.expected(source) : Map.of();
-        var nestCounterStart = nestLatency ? BenchmarkNestLiveLatency.counter(control, PIPELINE) : null;
+        var nestCounterStart = nestLatency
+                ? awaitInitialNestCounter(entry, Instant.now(), () -> BenchmarkNestLiveLatency.counter(control, PIPELINE))
+                : null;
         var nestWarmBoundary = new BenchmarkNestLiveLatency.CountBoundary[1];
         if (nestLatency) {
             evidence.result.put("nest_live_initial_roots",
@@ -1928,6 +1933,17 @@ class BenchmarkRunIT {
         var values = entry.getArray("mix");
         return new WorkloadRecipe.Mix(values.get(0).asInt32().getValue(), values.get(1).asInt32().getValue(),
                 values.get(2).asInt32().getValue());
+    }
+
+    static BenchmarkNestLiveLatency.Counter awaitInitialNestCounter(BsonDocument entry, Instant readyAt,
+            Supplier<BenchmarkNestLiveLatency.Counter> sample) {
+        var initial = new BenchmarkNestLiveLatency.Counter[1];
+        // A stored sample from before the confirmed readiness readback can omit its last target write.
+        waitFor(entry, "timestamped Nest counter after readiness", () -> {
+            initial[0] = sample.get();
+            return !initial[0].observedAt().isBefore(readyAt);
+        });
+        return initial[0];
     }
 
     private static BenchmarkNestLiveLatency.CountBoundary reconcileNestCount(BsonDocument entry, ControlPlane control,

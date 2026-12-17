@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.control.core.AnalyticsContext;
 import io.tapstate.control.core.AnalyticsRetry;
 
 import io.tapstate.cloud.sdk.ApiException;
@@ -100,8 +101,12 @@ final class CloudProductOutcomes implements AutoCloseable {
     }
 
     RequestedTest beginConnectionTest(String connectorId, AnalyticsRetry retry) {
+        return beginConnectionTestWithContext(connectorId, AnalyticsContext.of(retry, null));
+    }
+
+    RequestedTest beginConnectionTestWithContext(String connectorId, AnalyticsContext context) {
         if (!transportAllowed) return null;
-        var attempt = new ProductAttempt(retry);
+        var attempt = new ProductAttempt(context);
         var dimensions = connectionDimensions(connectorId);
         submit("data_source_connection_start", attempt.id, attempt.startedAt, attempt.parameters(dimensions), null);
         return new RequestedTest() {
@@ -214,12 +219,20 @@ final class CloudProductOutcomes implements AutoCloseable {
     }
 
     FirstPublicationAttempt beginPipelineCreation(AnalyticsRetry retry) {
-        return beginPipelineCreation(retry, null);
+        return beginPipelineCreationWithContext(AnalyticsContext.of(retry, null), null);
     }
 
     FirstPublicationAttempt beginPipelineCreation(AnalyticsRetry retry, PipelineResource definition) {
+        return beginPipelineCreationWithContext(AnalyticsContext.of(retry, null), definition);
+    }
+
+    FirstPublicationAttempt beginPipelineCreationWithContext(AnalyticsContext context) {
+        return beginPipelineCreationWithContext(context, null);
+    }
+
+    FirstPublicationAttempt beginPipelineCreationWithContext(AnalyticsContext context, PipelineResource definition) {
         if (!transportAllowed) return null;
-        var attempt = new ProductAttempt(retry);
+        var attempt = new ProductAttempt(context);
         String type = definition == null ? "draft" : pipelineType(definition);
         submit("pipeline_create_start", attempt.id, attempt.startedAt, attempt.parameters(Map.of("pipeline_type", type)), null);
         return new FirstPublicationAttempt() {
@@ -242,13 +255,16 @@ final class CloudProductOutcomes implements AutoCloseable {
     private final class ProductAttempt {
         private final String operationId;
         private final int retryCount;
+        private final String actorId;
         private final String id = UUID.randomUUID().toString();
         private final Instant startedAt = clock.instant();
         private final long startedNanos = System.nanoTime();
 
-        ProductAttempt(AnalyticsRetry retry) {
+        ProductAttempt(AnalyticsContext context) {
+            var retry = context == null ? null : context.retry();
             operationId = retry == null ? UUID.randomUUID().toString() : retry.operationId().toString();
             retryCount = retry == null ? 0 : retry.retryCount();
+            actorId = context == null ? null : context.actorId();
         }
 
         Map<String, Object> parameters(Map<String, Object> dimensions) {
@@ -256,6 +272,7 @@ final class CloudProductOutcomes implements AutoCloseable {
             params.put("operation_id", operationId);
             params.put("attempt_id", id);
             params.put("retry_count", retryCount);
+            if (actorId != null) params.put("analytics_actor_id", actorId);
             return params;
         }
 
@@ -277,6 +294,9 @@ final class CloudProductOutcomes implements AutoCloseable {
         params.put("operation_id", attempt.operationId().toString());
         params.put("attempt_id", attempt.attemptId().toString());
         params.put("retry_count", attempt.retryCount());
+        if (attempt.analyticsActorId() != null) {
+            params.put("analytics_actor_id", attempt.analyticsActorId());
+        }
         if (failureAt != null) {
             params.put("duration_ms", failureAt.isBefore(attempt.startedAt()) ? 0L
                     : Duration.between(attempt.startedAt(), failureAt).toMillis());

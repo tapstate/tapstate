@@ -195,8 +195,20 @@ def check(workflows, contexts, inputs):
         assert re.search(r'(?:run: | -- )mvn -B -T 2 -Dmaven\.repo\.local="\$RUNNER_TEMP/m2" -DskipTests install',
                          ci[job]), f'{job} must resolve published dependencies in its isolated Maven build'
     assert 'bash deploy/docker/image-smoke.sh --build' in ci['image-smoke'] \
-        and 'mvn -q -pl app -am -DskipTests package' in inputs['deploy/docker/image-smoke.sh'], \
+        and 'run_image_maven mvn -pl app -am -DskipTests package' in inputs['deploy/docker/image-smoke.sh'], \
         'image-smoke must build the actual application through Maven dependency resolution'
+    image_smoke = ci['image-smoke']
+    restore = image_smoke.split('uses: actions/cache/restore@v4', 1)
+    save = image_smoke.split('uses: actions/cache/save@v4', 1)
+    assert len(restore) == len(save) == 2, 'image smoke must restore and save its dependency cache'
+    smoke = 'bash deploy/docker/image-smoke.sh --build'
+    assert smoke in restore[1] and smoke in save[0], 'save only after the image checks have passed'
+    path = 'path: ${{ runner.temp }}/image-smoke-m2'
+    assert path in restore[1].split(smoke, 1)[0] and path in save[1], 'restore and save must use the same repository'
+    assert 'key: image-smoke-maven-v1-' in restore[1].split(smoke, 1)[0]
+    assert 'key: ${{ steps.image-maven-cache.outputs.cache-primary-key }}' in save[1]
+    assert 'TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY="$RUNNER_TEMP/image-smoke-m2"' in image_smoke
+    assert '-Dmaven.repo.local="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:?' in inputs['deploy/docker/image-smoke.sh']
     cloud_context_test = 'io.tapstate.app.CloudClusterContextCarriesTheCurrentEgressAddressIT'
     assert cloud_context_test in shards, 'the Cloud context e2e shard must prepare its release inputs'
     cloud_context_source = inputs['app/src/test/java/io/tapstate/app/CloudClusterContextCarriesTheCurrentEgressAddressIT.java']
@@ -367,7 +379,9 @@ for name, original, replacement in [
      '<artifactId>missing-cloud-sdk</artifactId>'),
     ('app/pom.xml', '${cloud.sdk.version}', 'LATEST'),
     ('pom.xml', 'https://nexus.tapdata.net/repository/maven-snapshots/', 'https://invalid.example.test/'),
-    ('deploy/docker/image-smoke.sh', 'mvn -q -pl app -am -DskipTests package',
+    ('deploy/docker/image-smoke.sh', '-Dmaven.repo.local="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:?',
+     '-Dmaven.repo.local="${UNRELATED_MAVEN_REPOSITORY:?'),
+    ('deploy/docker/image-smoke.sh', 'run_image_maven mvn -pl app -am -DskipTests package',
      'echo Maven-resolution-removed'),
 ]:
     assert original in inputs[name], f'SDK mutation target absent: {original}'

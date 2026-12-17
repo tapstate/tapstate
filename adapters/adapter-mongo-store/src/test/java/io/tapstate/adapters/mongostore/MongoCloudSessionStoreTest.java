@@ -138,6 +138,15 @@ class MongoCloudSessionStoreTest {
                 .isSameAs(defect);
     }
 
+    @Test
+    void nonPositiveAbsoluteWindowFailsClosedWithoutTouchingMongo() {
+        MongoCloudSessionStore store = new MongoCloudSessionStore(failingInsert(new IllegalStateException("unexpected call")));
+        assertThat(store.authenticate(IDENTITY, "jwt-one", "sha256-cookie-fixture",
+                CREATED, CREATED.plusSeconds(60), CREATED)).isEmpty();
+        assertThat(store.authenticate(IDENTITY, "jwt-one", "sha256-cookie-fixture",
+                CREATED, CREATED.plusSeconds(60), CREATED.plusSeconds(1))).isEmpty();
+    }
+
     private static void assertUnreadableWithoutValues(Document document) {
         assertThatThrownBy(() -> MongoCloudSessionStore.toRecord(document))
                 .isInstanceOfSatisfying(TapstateException.class, failure -> {

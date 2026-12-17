@@ -19,6 +19,7 @@ import org.testcontainers.containers.MongoDBContainer;
 /** Real native installation facts for assembly tests; the class container owns the isolated databases. */
 public record NativeAppStorage(String configurationUri,String configurationDatabase,String cacheUri,String cacheDatabase,
         String masterUri,String masterDatabase,String clusterId,CachePreparation preparation,int schemaVersion) {
+    static final String INSTALLATION_ID = "fixture-installation";
     static final String USERNAME="fixture-admin";
     static final String PASSWORD="fixture-native-password";
 
@@ -47,7 +48,7 @@ public record NativeAppStorage(String configurationUri,String configurationDatab
         var configDb=new com.mongodb.ConnectionString(configUri).getDatabase();
         var cacheDb=new com.mongodb.ConnectionString(cacheUri).getDatabase();
         var masterDb=new com.mongodb.ConnectionString(masterUri).getDatabase();
-        var setup=new StorageSetupScope(clusterId,"fixture-installation","fixture-setup",1);
+        var setup=new StorageSetupScope(clusterId,INSTALLATION_ID,"fixture-setup",1);
         var cache=new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,cacheUri,cacheDb,null);
         try(var configuration=MongoConfigurationBootstrap.prepare(new MongoConnectionSettings(configUri,null,Duration.ofSeconds(5)),
                 setup.clusterId(),setup.installationId(),setup.operationId(),1)) {

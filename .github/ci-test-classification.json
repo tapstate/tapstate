@@ -844,6 +844,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.adapters.pdk.MysqlTransactionResumeIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L2 capture adapter and MySQL GTID recovery, including delivery after reopening, exact replay of an interrupted transaction, and refusal of unverifiable binlog positions."
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.adapters.pdk.RealConnectorBootstrapsOnHostIT",
       "nightly": "basic",
       "reason": "R-BASIC: Reviewed normal Pipeline lifecycle or supporting store/session/configuration guarantee. aRealConnectorConstructsOnTheHostRuntimeClasspath"
@@ -1393,6 +1399,12 @@
       "class": "io.tapstate.app.PdkRuntimeInBootJarIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. manifestDescribesThePackagedHostJars"
+    },
+    {
+      "module": "app",
+      "class": "io.tapstate.app.PerSourceStartFromIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Multi-source and aliased per-source start_from resolution over shared SRS and direct capture paths, including snapshot-seam anchoring and retained-checkpoint precedence. sharedMultiSourceAndAliasedPipelineResolvesDistinctCursorsAndRetainedOutranksStartFrom, directMultiSourceAndAliasedPipelineUsesPerSourceStartFromAndSnapshotAndCdcRemainsSnapshotAnchored"
     },
     {
       "module": "app",
@@ -2440,6 +2452,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.CloudAnalyticsActorAndConfigIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Verifies Cloud cluster context analytics key propagation and consent-gated analytics_actor_id delivery across prod, dev, denied, and non-Cloud hosts. cloudContextReturnsAnalyticsKeyAndOnlyConsentedCloudHostRequestsCarryActorId"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.CloudAtlasObservabilityRecoveryIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aCloudCookieReadsAllObservationSurfacesDuringAtlasFailureAndRecovery"
@@ -2734,6 +2752,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.LastIncrementalEventWatermarkIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Multi-source target-confirmed lastIncrementalEvent watermark persistence across retained and cleared stops, pipeline delete reclamation, and zero-extra-command status HTTP budget. multiSourceLastIncrementalEventSurvivesRetainedAndClearedStopsWithZeroExtraStatusCommands"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.LifecycleObservationIsolationIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. twoPipelinesProgressDuringTwoIndependentHolds"
@@ -2818,6 +2842,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.MongoSharedSnapshotStartupIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Independent MongoDB snapshots and CDC must progress during capture maintenance in one two-processor OP process. existingCapturesDoNotStarveANewSnapshotPin"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.MongoTargetPreparationIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aFullLoadFailRefusesAnExistingNonEmptyCollection, aFullLoadFailPreparedAheadOfItsWritersRefusesAnExistingNonEmptyCollection"
@@ -2851,6 +2881,12 @@
       "class": "io.tapstate.e2e.MySqlUnwindIdentityIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. exactNumericKeysWorkButBusinessPrefixAndCollatedConstraintsBlock"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.MysqlGtidRecoveryIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L3 recovery through the CLI and real MySQL and MongoDB connectors, with target rows and CDC acknowledgements across restart, rerun, and sequential Source reuse."
     },
     {
       "module": "e2e",
@@ -2914,9 +2950,21 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.NestExtraJoinPredicateIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Verifies Nest on: extra equality predicates in gathering and reference directions over real PostgreSQL CDC, MongoDB target writes, and candidate preview."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.NestFrontierDoesNotOutrunDeferredEventsIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aChangeHeldForAnAbsentParentOutlivesTheRunThatWasHoldingIt"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.NestHandoverDepartureSweepIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L2 coordination of root handover, leaf frontiers, and reclamation keeps departed policies out of the destination document."
     },
     {
       "module": "e2e",

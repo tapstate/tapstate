@@ -166,7 +166,7 @@ public final class PipelineObservationQueryService {
                 && status.failure() != null ? PipelineState.FAILED : status.observedState();
         // Reuse the catalog's proof snapshot; converting it neither remeasures nor acquires authority.
         return Optional.of(withCurrentPlan(new PipelineStatus(item.id(), effective, status.failure(),
-                status.observedAt(), null, List.of(), status.observedState()), item.id()));
+                status.observedAt(), null, List.of(), status.observedState(), status.lastIncrementalEvent()), item.id()));
     }
 
     Map<String, PipelineStatus> findStatuses(List<String> ids) {
@@ -198,7 +198,8 @@ public final class PipelineObservationQueryService {
     }
 
     PipelineStatus statusOf(Observation observation) {
-        var stored = new PipelineStatus(observation.pipelineId(), observation.state(), observation.failure(), observation.observedAt());
+        var stored = new PipelineStatus(observation.pipelineId(), observation.state(), observation.failure(),
+                observation.observedAt(), null, List.of(), observation.state(), observation.lastIncrementalEvent());
         if (observation.failure() != null || (observation.state() != PipelineState.RUNNING
                 && observation.state() != PipelineState.PAUSED)) return stored;
         return diagnostics.failure(observation.pipelineId(), observation.state()).map(stored::diagnosed).orElse(stored);
@@ -207,7 +208,8 @@ public final class PipelineObservationQueryService {
     private PipelineStatus withCurrentPlan(PipelineStatus status, String pipelineId) {
         ExecutionPlan plan = plans.current(List.of(pipelineId)).get(pipelineId);
         return new PipelineStatus(status.pipelineId(), status.state(), status.failure(), status.observedAt(), plan,
-                plan == null ? List.of() : plan.notPlannedFor(members.get()), status.observedState());
+                plan == null ? List.of() : plan.notPlannedFor(members.get()), status.observedState(),
+                status.lastIncrementalEvent());
     }
 
     /**
