@@ -495,9 +495,24 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
             var rows = bindingRows(session, scope, true);
             return currentConnectorBindings(rows.mapping(), scope).map(value -> {
                 if (rows.intent() == null || !scope.equals(rows.intent().scope())) throw fenced();
-                return new ExecutionBindings(value, rows.intent().intentRevision());
+                return executionBindings(rows.intent(), value);
             });
         });
+    }
+
+    private static ExecutionBindings executionBindings(PipelineIntentSnapshot intent, ConnectorRunBindings value) {
+        var handoff = value.handoff();
+        if (!intent.deleted() && handoff != null && handoff.phase() == ConnectorRunBindings.Phase.PREPARED
+                && !intent.desired().purgeState()) {
+            // The retained Stop roster is recovery input, not an old execution or an already prepared retry.
+            if (intent.desired().targetState() == PipelineState.STOPPED && handoff.intentRevision() == intent.intentRevision())
+                value = new ConnectorRunBindings(value.scope(), value.effectiveIntentRevision(), value.effective(), null);
+            else if (intent.desired().targetState() == PipelineState.RUNNING && handoff.intentRevision() == intent.intentRevision() - 1)
+                value = new ConnectorRunBindings(value.scope(), value.effectiveIntentRevision(), value.effective(),
+                        new ConnectorRunBindings.Handoff(intent.intentRevision(), ConnectorRunBindings.Phase.REQUESTED,
+                                List.of(), List.of()));
+        }
+        return new ExecutionBindings(value, intent.intentRevision());
     }
 
     @Override public ConnectorBindingStore connectorBindings() {
@@ -596,6 +611,15 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         @Override public ConnectorRunBindings prepare(PipelineIntentSnapshot original, List<ConnectorRunBindings.Binding> candidates) {
             var fixed = List.copyOf(candidates);
             return bindingChange(original, (session, held) -> {
+                var retained = held.handoff();
+                if (retained != null && retained.phase() == ConnectorRunBindings.Phase.PREPARED
+                        && retained.intentRevision() == original.intentRevision() - 1) {
+                    if (original.desired().targetState() != PipelineState.RUNNING || original.desired().purgeState()
+                            || !fixed.containsAll(retained.candidates())) throw fenced();
+                    return new ConnectorRunBindings(held.scope(), held.effectiveIntentRevision(), held.effective(),
+                            new ConnectorRunBindings.Handoff(original.intentRevision(),
+                                    ConnectorRunBindings.Phase.PREPARED, fixed, List.of()));
+                }
                 var pending = requirePending(held, original.intentRevision());
                 if (pending.phase() != ConnectorRunBindings.Phase.REQUESTED) {
                     if (!pending.candidates().equals(fixed)) throw fenced();
@@ -624,6 +648,23 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         }
         @Override public void abort(PipelineIntentScope scope, long startIntentRevision) {
             finishBindings(scope, startIntentRevision, false);
+        }
+        @Override public void retainForRetry(PipelineIntentSnapshot stop, ConnectorRunBindings.Handoff original,
+                List<ConnectorRunBindings.Binding> retained) {
+            var fixed = List.copyOf(retained);
+            bindingChange(stop, (session, held) -> {
+                if (stop.desired().targetState() != PipelineState.STOPPED || stop.desired().purgeState()
+                        || !original.equals(held.handoff()) || original.phase() != ConnectorRunBindings.Phase.PREPARED
+                        || original.intentRevision() > stop.intentRevision() || fixed.isEmpty()
+                        || !original.candidates().containsAll(fixed) || notes == null) throw fenced();
+                for (var binding : fixed) {
+                    if (binding.chainId() == null) throw fenced();
+                    notes.requireBinding(session, binding);
+                }
+                return new ConnectorRunBindings(held.scope(), held.effectiveIntentRevision(), held.effective(),
+                        new ConnectorRunBindings.Handoff(stop.intentRevision(),
+                                ConnectorRunBindings.Phase.PREPARED, fixed, List.of()));
+            });
         }
     }
 
@@ -1247,13 +1288,15 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                     .orElse(new ConnectorRunBindings(scope, 0, List.of(), null));
             var unfinished = heldBindings.handoff();
             if (!heldBindings.scope().equals(scope)) throw fenced();
-            if (unfinished != null) {
+            boolean carryRetained = carriesRetainedBindings(current, revision, unfinished) && !desired.purgeState();
+            if (unfinished != null && !carryRetained) {
                 if (unfinished.phase() != ConnectorRunBindings.Phase.REQUESTED) throw fenced();
                 // Deferred preparation can record a rejection before any connector handoff is prepared.
                 if (unfinished.intentRevision() == revision && !rejected(current))
                     throw fenced();
             }
-            var nextBindings = new ConnectorRunBindings(scope, heldBindings.effectiveIntentRevision(), heldBindings.effective(),
+            var nextBindings = carryRetained ? heldBindings
+                    : new ConnectorRunBindings(scope, heldBindings.effectiveIntentRevision(), heldBindings.effective(),
                     new ConnectorRunBindings.Handoff(revision + 1, ConnectorRunBindings.Phase.REQUESTED, List.of(), List.of()));
             MongoPipelineStateMappings.writeConnectorBindings(session, database, generation, nextBindings, telemetry);
         } else {
@@ -1270,6 +1313,12 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                 new ReplaceOptions().upsert(false)).getMatchedCount() != 1) {
             throw new IllegalStateException("Pipeline intent changed within one transaction snapshot");
         }
+    }
+
+    private static boolean carriesRetainedBindings(Document current, long revision, ConnectorRunBindings.Handoff handoff) {
+        return current != null && PipelineState.STOPPED.name().equals(current.getString("targetState"))
+                && Boolean.FALSE.equals(current.get("purgeState")) && handoff != null
+                && handoff.phase() == ConnectorRunBindings.Phase.PREPARED && handoff.intentRevision() == revision;
     }
 
     private PipelineRunAttempt nextRunAttempt(DesiredState desired, Document current, Document mapping, RunAnalytics analytics) {

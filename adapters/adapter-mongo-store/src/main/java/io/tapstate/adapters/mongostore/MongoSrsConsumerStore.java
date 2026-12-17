@@ -2508,11 +2508,41 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
     }
     static void requireDetachWithoutActiveRebuild(Document row, io.tapstate.spi.store.PipelineIntentScope physical,
             Document state, String miningChainId) {
-        if (MongoCachePipelineRebuilds.requirePriorMarker(row, physical,
-                row.get("pipelinePreparation", Document.class).getString("preparationId"), state)) {
+        if (rebuildProtectsSnapshot(row, physical, state)) {
             // Only the original explicit rebuild/retirement paths may discard this full's fixed pin.
             throw fullUnproven(miningChainId);
         }
+    }
+
+    private static boolean rebuildProtectsSnapshot(Document row, io.tapstate.spi.store.PipelineIntentScope physical,
+            Document state) {
+        return MongoCachePipelineRebuilds.requirePriorMarker(row, physical,
+                row.get("pipelinePreparation", Document.class).getString("preparationId"), state);
+    }
+
+    @Override public boolean retainsUnpublishedSnapshot(SrsConsumerMembership original, String captureId,
+            WorkloadClaimFence fence) {
+        var context = original.context();
+        var chain = context.key().miningChainId();
+        return checkpointTransaction(context.key().pipelineId(), session -> {
+            prove(session, context, fence);
+            var held = view(session, chain);
+            var key = context.key().consumerId();
+            if (original.detached() || !original.equals(held.members().get(key))
+                    || !captureId.equals(held.state().captureId())) throw fenced();
+            var cursor = held.cursors().get(key);
+            if (cursor.snapshot() == null) return false;
+            var row = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database).find(session,
+                    new Document("_id", MongoWorkloadClaimStore.id(fence.key()))).first();
+            if (row == null || !row.containsKey("pipelineRebuild")) return false;
+            var physical = new io.tapstate.spi.store.PipelineIntentScope(scope.clusterId(), scope.bindingVersion(),
+                    scope.cacheIncarnation(), context.key().pipelineId(), context.stateGeneration());
+            var access = new MongoCachePipelineAccess(client, database, physical, fence, requireActive);
+            if (!rebuildProtectsSnapshot(row, physical, access.state(session, runtimeStructure))) return false;
+            if (cursor.writerRun() != null) throw fullUnproven(chain);
+            validateSnapshot(session, context, cursor.snapshot());
+            return true;
+        });
     }
     @Override public Optional<SrsConsumerMembership> detachForRebuild(io.tapstate.spi.store.PipelineRebuildPreparation original,
             SrsConsumerMembership membership,WorkloadClaimFence currentNode) {

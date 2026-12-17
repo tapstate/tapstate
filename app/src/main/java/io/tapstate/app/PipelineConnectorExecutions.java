@@ -5,6 +5,7 @@ import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.adapters.pdk.LocalConnectorArtifacts;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.runtime.srs.CaptureId;
@@ -14,6 +15,7 @@ import io.tapstate.spi.store.CaptureStatePreparations;
 import io.tapstate.spi.store.ConnectorBindingStore;
 import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.ConnectorRunBindings.Binding;
+import io.tapstate.spi.store.ConnectorRunBindings.Handoff;
 import io.tapstate.spi.store.ConnectorRunBindings.Phase;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
@@ -34,17 +36,25 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** Reserves one exact artifact selection for an explicit start, and publishes it before submitting the run. */
 final class PipelineConnectorExecutions {
     record Node(String id, PipelineNode.Purpose purpose, String connectorId, Map<String, Object> settings,
                 String canonicalSharedChain, Map<String, Object> nodeConfig, String legacySharedChain,
+                String sourceSharedChain, String sourceResourceId, Set<String> tables) {
+        Node(String id, PipelineNode.Purpose purpose, String connectorId, Map<String, Object> settings,
+                String canonicalSharedChain, Map<String, Object> nodeConfig, String legacySharedChain,
                 String sourceSharedChain, String sourceResourceId) {
+            this(id, purpose, connectorId, settings, canonicalSharedChain, nodeConfig, legacySharedChain,
+                    sourceSharedChain, sourceResourceId, Set.of());
+        }
         Node(String id, PipelineNode.Purpose purpose, String connectorId, Map<String, Object> settings,
                 String canonicalSharedChain, Map<String, Object> nodeConfig, String legacySharedChain,
                 String sourceSharedChain) {
-            this(id, purpose, connectorId, settings, canonicalSharedChain, nodeConfig, legacySharedChain, sourceSharedChain, id);
+            this(id, purpose, connectorId, settings, canonicalSharedChain, nodeConfig, legacySharedChain, sourceSharedChain, id,
+                    Set.of());
         }
         Node(String id, PipelineNode.Purpose purpose, String connectorId, Map<String, Object> settings,
                 String canonicalSharedChain, Map<String, Object> nodeConfig, String legacySharedChain) {
@@ -277,14 +287,15 @@ final class PipelineConnectorExecutions {
         var state = bindings.load(scope).orElse(null);
         if (state == null || state.handoff() == null) return;
         var pending = state.handoff();
+        boolean retryStopped = retriesRetainedStop(intent, pending);
         if (!(connectors instanceof LocalConnectorArtifacts) || pending.phase() == Phase.PUBLISHED
-                || pending.intentRevision() != intent.intentRevision()) {
+                || !retryStopped && pending.intentRevision() != intent.intentRevision()) {
             settle(scope, state, claim, guard);
             return;
         }
         var fixedNotes = notes.guardedBy(guard);
-        if (pending.phase() == Phase.REQUESTED) {
-            if (state.effective().isEmpty() && intent.intentRevision() > 1) {
+        if (pending.phase() == Phase.REQUESTED || retryStopped) {
+            if (!retryStopped && state.effective().isEmpty() && intent.intentRevision() > 1) {
                 var previous = new ArrayList<Binding>();
                 for (var node : nodes) {
                     var retained = legacy(scope, node, fixedNotes, guard);
@@ -295,9 +306,13 @@ final class PipelineConnectorExecutions {
             var selected = new ArrayList<Binding>();
             for (var node : nodes) {
                 var old = find(state.effective(), node.id(), node.purpose());
-                var candidate = select(scope, intent.intentRevision(), node, old, fixedNotes, guard);
+                var retained = retryStopped ? find(pending.candidates(), node.id(), node.purpose()) : null;
+                var candidate = retained == null
+                        ? select(scope, intent.intentRevision(), node, old, fixedNotes, guard)
+                        : retryBinding(scope, node, old, retained, fixedNotes, claim, guard);
                 if (candidate != null) selected.add(candidate);
             }
+            if (retryStopped && !selected.containsAll(pending.candidates())) throw rebuildRequired(scope);
             state = bindings.prepare(intent, selected);
         }
         for (var node : nodes) {
@@ -336,13 +351,31 @@ final class PipelineConnectorExecutions {
         originWaits.remove(intent.scope().pipelineId());
         var state = store(guard).load(intent.scope()).orElse(null);
         if (state == null || state.handoff() == null) return;
-        long handoffRevision = state.handoff().intentRevision();
+        var pending = state.handoff();
+        // Reassembly can close the preceding run after the retry has already taken over its retained roster.
+        if (retriesRetainedStop(intent, pending)) return;
+        long handoffRevision = pending.intentRevision();
         // A newer explicit start may commit while this stop is still finishing.
         if (handoffRevision < intent.intentRevision()
                 || handoffRevision == intent.intentRevision()
-                    && intent.desired().targetState() != io.tapstate.core.lifecycle.PipelineState.RUNNING) {
-            settle(intent.scope(), state, claim, guard);
+                    && intent.desired().targetState() != PipelineState.RUNNING) {
+            if (pending.phase() == Phase.PREPARED && PipelineRebuildCoordinator.clearsPrivateCapture(intent.desired())) {
+                // The clearing rebuild owns retirement of the entire original generation, including its pins.
+                return;
+            }
+            if (pending.phase() == Phase.PREPARED && intent.desired().targetState() == PipelineState.STOPPED) {
+                var pinned = detach(intent.scope(), pending.candidates(), state.effective(), claim, guard, true);
+                if (!pinned.isEmpty()) store(guard).retainForRetry(intent, pending, pinned);
+                else store(guard).abort(intent.scope(), handoffRevision);
+            } else {
+                settle(intent.scope(), state, claim, guard);
+            }
         }
+    }
+
+    private static boolean retriesRetainedStop(PipelineIntentSnapshot intent, Handoff pending) {
+        return pending.phase() == Phase.PREPARED && pending.intentRevision() == intent.intentRevision() - 1
+                && intent.desired().targetState() == PipelineState.RUNNING && !intent.desired().purgeState();
     }
 
     private void settle(PipelineIntentScope scope, ConnectorRunBindings state, WorkloadClaimFence claim, Runnable guard) {
@@ -370,20 +403,50 @@ final class PipelineConnectorExecutions {
 
     private void detach(PipelineIntentScope scope, List<Binding> from, List<Binding> retained,
             WorkloadClaimFence claim, Runnable guard) {
-        if (from.stream().noneMatch(binding -> binding.chainId() != null)) return;
+        detach(scope, from, retained, claim, guard, false);
+    }
+
+    private List<Binding> detach(PipelineIntentScope scope, List<Binding> from, List<Binding> retained,
+            WorkloadClaimFence claim, Runnable guard, boolean keepUnpublishedPins) {
+        if (from.stream().noneMatch(binding -> binding.chainId() != null)) return List.of();
         var consumers = srs.srs(business(scope), guard).consumers();
+        var pinned = new ArrayList<Binding>();
         for (var old : from) {
             if (old.chainId() == null) continue;
             var replacement = find(retained, old.nodeId(), old.purpose());
             if (replacement != null && old.chainId().equals(replacement.chainId())) continue;
-            var context = new SrsConsumerContext(new SrsConsumerKey(old.chainId(), scope.pipelineId(), old.nodeId()),
-                    scope.stateGeneration());
+            var context = consumerContext(scope, old);
             var member = consumers.find(context.key()).orElse(null);
             if (member != null && !member.detached()) {
-                if (!context.equals(member.context())
-                        || consumers.detach(context, member.revision(), claim).isEmpty()) throw fenced();
+                if (!context.equals(member.context())) throw fenced();
+                if (keepUnpublishedPins && consumers.retainsUnpublishedSnapshot(member, old.captureId(), claim)) {
+                    pinned.add(old);
+                } else if (consumers.detach(context, member.revision(), claim).isEmpty()) {
+                    throw fenced();
+                }
             }
         }
+        return pinned;
+    }
+
+    private Binding retryBinding(PipelineIntentScope scope, Node node, Binding effective, Binding retained,
+            RequiredNoteStore fixed, WorkloadClaimFence claim, Runnable guard) {
+        if (retained.chainId() == null || effective != null && !effective.equals(retained)) throw rebuildRequired(scope);
+        boolean legacy = pinCompatibleLegacyBinding(scope, node, retained, fixed);
+        var context = consumerContext(scope, retained);
+        var consumers = srs.srs(business(scope), guard).consumers();
+        var member = consumers.find(context.key())
+                .filter(value -> !value.detached() && context.equals(value.context()))
+                .orElseThrow(PipelineConnectorExecutions::fenced);
+        if (!member.tables().equals(node.tables())) throw rebuildRequired(scope);
+        if (!consumers.retainsUnpublishedSnapshot(member, retained.captureId(), claim)) throw fenced();
+        if (!legacy) connectors.resolveRetained(fixed, retained.notes(), fixed.origin(retained.notes()));
+        return retained;
+    }
+
+    private static SrsConsumerContext consumerContext(PipelineIntentScope scope, Binding binding) {
+        return new SrsConsumerContext(new SrsConsumerKey(binding.chainId(), scope.pipelineId(), binding.nodeId()),
+                scope.stateGeneration());
     }
 
     private Binding legacy(PipelineIntentScope scope, Node node, RequiredNoteStore fixed, Runnable guard) {
