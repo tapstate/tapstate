@@ -960,9 +960,10 @@ local_op_main() {
         stop|logs)
             [ -n "$local_op_previous_id" ] || die "No identifiable server in tapstate-local-op."
             local_op_stage=$local_op_verb
-            # Allow the server's 30s grace period and the two dependent stops.
+            # Compose stops these in dependency order, so the grace periods add up: the gateway, then the
+            # server's 30s, then MongoDB's 30s, with room left for the client itself.
             if [ "$local_op_verb" = stop ]; then
-                local_op_deadline=$(( $(date +%s) + 60 ))
+                local_op_deadline=$(( $(date +%s) + 90 ))
             fi
             quickstart_compose "$local_op_verb" browser-gateway server mongo
             return ;;

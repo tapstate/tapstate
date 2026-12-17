@@ -291,7 +291,7 @@ once 'logs browser-gateway server mongo'
 invoke ok stop
 invoke ok stop
 [[ $(grep -c '^stop browser-gateway server mongo$' calls) == 2 ]] || fail 'stop is not repeatable'
-[[ $(cat stop-limit) =~ ^[0-9]+s$ && $(tr -d s <stop-limit) -ge 50 ]] || fail 'stop grace too short'
+[[ $(cat stop-limit) =~ ^[0-9]+s$ && $(tr -d s <stop-limit) -ge 80 ]] || fail 'stop budget does not cover the server and MongoDB grace periods'
 
 prepare switch
 RUNTIME=0.10.0
