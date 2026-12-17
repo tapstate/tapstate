@@ -213,8 +213,11 @@ def check(workflows, contexts, inputs):
         assert required_input in key_line, f'image smoke cache key must track {required_input}'
     assert '.github/workflows/ci.yml' not in key_line, \
         'unrelated ci.yml edits must not invalidate the image smoke Maven cache key'
-    assert 'restore-keys: image-smoke-maven-v1-${{ runner.os }}-${{ matrix.arch }}-' in restore_step, \
-        'image smoke must warm incrementally from prior caches when the primary key rotates'
+    assert re.search(
+        r'^          restore-keys: image-smoke-maven-v1-\$\{\{ runner\.os \}\}-\$\{\{ matrix\.arch \}\}-$',
+        restore_step,
+        re.M,
+    ), 'image smoke must warm incrementally from prior caches when the primary key rotates'
     assert 'key: ${{ steps.image-maven-cache.outputs.cache-primary-key }}' in save[1]
     assert 'TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY="$RUNNER_TEMP/image-smoke-m2"' in image_smoke
     assert '-Dmaven.repo.local="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:?' in inputs['deploy/docker/image-smoke.sh']
@@ -358,7 +361,8 @@ for original, replacement in [
     ('-DskipTests install', '-Dmaven.test.skip=true install'),
     ('ci-build-observation.sh', 'observation-removed.sh'),
     ('--maven-observation "$RUNNER_TEMP/maven-observation/summary.json"', '--maven-observation omitted'),
-    ('restore-keys: image-smoke-maven-v1-${{ runner.os }}-${{ matrix.arch }}-', '# restore-keys removed'),
+    ('restore-keys: image-smoke-maven-v1-${{ runner.os }}-${{ matrix.arch }}-',
+     '# restore-keys: image-smoke-maven-v1-${{ runner.os }}-${{ matrix.arch }}-'),
     ("hashFiles('**/pom.xml', '.mvn/**', '.github/scripts/connector-maven-inputs.py')",
      "hashFiles('**/pom.xml', '.mvn/**', '.github/scripts/connector-maven-inputs.py', '.github/workflows/ci.yml')"),
 ]:
