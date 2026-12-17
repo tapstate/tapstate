@@ -368,7 +368,7 @@ public final class PipelineDraftService {
                 return partial;
             } catch (DslException | IllegalArgumentException error) {
                 throw new TapstateException(PipelineDraftError.INVALID,
-                        java.util.Map.of("id", pipelineId, "reason", error.getMessage() == null
+                        java.util.Map.of("id", pipelineId, REASON, error.getMessage() == null
                                 ? "candidate cannot be compiled" : error.getMessage()), error);
             }
         }
@@ -477,7 +477,7 @@ public final class PipelineDraftService {
             PipelineResource candidate = compile(pipelineId, draft, existing);
             if (validation == null && SchemaDerivation.needsMatchFieldProof(candidate, Map.of())) {
                 throw new TapstateException(PipelineDraftError.INVALID,
-                        Map.of("id", pipelineId, "reason", "target match-field verification unavailable"), null);
+                        Map.of("id", pipelineId, REASON, "target match-field verification unavailable"), null);
             }
             ApplyService.DraftPublicationPlan planned = validation == null ? null
                     : validation.captureDraftPublication(updatedBy, candidate);
@@ -539,11 +539,11 @@ public final class PipelineDraftService {
         } catch (DslException diagnostic) {
             String reason = validationReason(new ValidationDiagnostic(diagnostic.code().code(), diagnostic.args()));
             throw new TapstateException(PipelineDraftError.INVALID,
-                    java.util.Map.of("id", pipelineId, "reason", reason), diagnostic);
+                    java.util.Map.of("id", pipelineId, REASON, reason), diagnostic);
         } catch (IllegalArgumentException error) {
             throw new TapstateException(PipelineDraftError.INVALID,
                     java.util.Map.of("id", pipelineId,
-                            "reason", error.getMessage() == null ? "draft cannot be compiled" : error.getMessage()),
+                            REASON, error.getMessage() == null ? "draft cannot be compiled" : error.getMessage()),
                     error);
         }
     }
@@ -583,7 +583,7 @@ public final class PipelineDraftService {
         } catch (TapstateException error) {
             String reason = validationReason(new ValidationDiagnostic(error.code().code(), error.args()));
             throw new TapstateException(PipelineDraftError.INVALID,
-                    java.util.Map.of("id", pipelineId, "reason", reason), error);
+                    java.util.Map.of("id", pipelineId, REASON, reason), error);
         }
     }
 
