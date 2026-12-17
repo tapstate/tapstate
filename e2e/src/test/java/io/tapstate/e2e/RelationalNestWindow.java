@@ -260,7 +260,18 @@ final class RelationalNestWindow {
         long read() { return total(readByTable); }
         long confirmed() { return total(confirmedByTable); }
         boolean caughtUp(long expected) {
-            return heads() == expected && persistedByTable.entrySet().stream().allMatch(e ->
+            return heads() == expected && confirmedThroughHeads();
+        }
+        /**
+         * Every table has persisted at least its expected changes, and every persisted change is read and confirmed.
+         * The check is per table, so extra events on one table cannot stand in for a change missing on another.
+         */
+        boolean settled(Map<String, Long> expectedByTable) {
+            return expectedByTable.entrySet().stream().allMatch(e ->
+                    persistedByTable.getOrDefault(e.getKey(), 0L) >= e.getValue()) && confirmedThroughHeads();
+        }
+        private boolean confirmedThroughHeads() {
+            return persistedByTable.entrySet().stream().allMatch(e ->
                     readByTable.getOrDefault(e.getKey(), 0L) >= e.getValue()
                             && confirmedByTable.getOrDefault(e.getKey(), 0L) >= e.getValue());
         }
@@ -276,11 +287,18 @@ final class RelationalNestWindow {
         private final Map<Integer, Long> mysql = new ConcurrentHashMap<>();
         private final List<Long> writes = new ArrayList<>();
         private final com.mongodb.client.MongoChangeStreamCursor<ChangeStreamDocument<BsonDocument>> cursor;
+        private final java.util.function.ObjLongConsumer<BsonDocument> fieldsObserver;
         private final Thread worker;
         private volatile boolean closing;
         private int fence;
 
         TargetWatch(MongoDatabase db, String target) {
+            this(db, target, (fields, at) -> {});
+        }
+
+        /** Also hands the written or updated fields of each target write to the observer, with its arrival time. */
+        TargetWatch(MongoDatabase db, String target, java.util.function.ObjLongConsumer<BsonDocument> fieldsObserver) {
+            this.fieldsObserver = fieldsObserver;
             this.db = db;
             this.target = target;
             cursor = db.watch(List.of(com.mongodb.client.model.Aggregates.match(
@@ -313,6 +331,7 @@ final class RelationalNestWindow {
             var updates = change.getUpdateDescription();
             if (fields == null && updates != null) fields = updates.getUpdatedFields();
             if (fields == null) return;
+            fieldsObserver.accept(fields, now);
             remember(fields.get("amount"), postgres, now);
             for (var card : fields.getArray("cards", new org.bson.BsonArray())) {
                 if (card.isDocument() && card.asDocument().getNumber("row_id").longValue() == 1) {
