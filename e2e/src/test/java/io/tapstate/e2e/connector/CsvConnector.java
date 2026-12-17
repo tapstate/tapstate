@@ -166,6 +166,7 @@ public class CsvConnector implements TapConnector {
      */
     private static final String READ_WITNESS = "read_witness";
     private static final String RESUME_OFFSETS = "resume_offsets";
+    private static final String POSITIONED_START_HEARTBEAT = "positioned_start_heartbeat";
     /**
      * A test affordance naming a directory through which a case holds a schema discovery part way through
      * reading a resource of this connector's own jar: the discovery reads the resource's first bytes,
@@ -485,6 +486,11 @@ public class CsvConnector implements TapConnector {
             TapLogger.error("CsvConnector", CDC_STREAM_DIED_ALOUD);
             throw new IllegalStateException(
                     "the '" + FAIL_CDC + "' setting makes this source's cdc stream fail");
+        }
+        if (resumeOffsets && Boolean.parseBoolean(String.valueOf(connection.getObject(POSITIONED_START_HEARTBEAT)))
+                && !stopped && !Thread.currentThread().isInterrupted()) {
+            // The supplied position was accepted for every table. Report it even when there are no changes.
+            consumer.accept(List.of(), new LinkedHashMap<>(delivered));
         }
         while (!stopped && !Thread.currentThread().isInterrupted()) {
             for (String table : tables) {

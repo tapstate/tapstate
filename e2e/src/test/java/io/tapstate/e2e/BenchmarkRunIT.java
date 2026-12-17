@@ -1538,7 +1538,9 @@ class BenchmarkRunIT {
                     });
         }
         Map<String, BsonDocument> nestInitial = nestLatency ? operators.expected(source) : Map.of();
-        var nestCounterStart = nestLatency ? BenchmarkNestLiveLatency.counter(control, PIPELINE) : null;
+        var nestCounterStart = nestLatency
+                ? awaitInitialNestCounter(entry, Instant.now(), () -> BenchmarkNestLiveLatency.counter(control, PIPELINE))
+                : null;
         var nestWarmBoundary = new BenchmarkNestLiveLatency.CountBoundary[1];
         if (nestLatency) {
             evidence.result.put("nest_live_initial_roots",
@@ -1928,6 +1930,17 @@ class BenchmarkRunIT {
         var values = entry.getArray("mix");
         return new WorkloadRecipe.Mix(values.get(0).asInt32().getValue(), values.get(1).asInt32().getValue(),
                 values.get(2).asInt32().getValue());
+    }
+
+    static BenchmarkNestLiveLatency.Counter awaitInitialNestCounter(BsonDocument entry, Instant readyAt,
+            Supplier<BenchmarkNestLiveLatency.Counter> sample) {
+        var initial = new BenchmarkNestLiveLatency.Counter[1];
+        // A stored sample from before the confirmed readiness readback can omit its last target write.
+        waitFor(entry, "timestamped Nest counter after readiness", () -> {
+            initial[0] = sample.get();
+            return !initial[0].observedAt().isBefore(readyAt);
+        });
+        return initial[0];
     }
 
     private static BenchmarkNestLiveLatency.CountBoundary reconcileNestCount(BsonDocument entry, ControlPlane control,

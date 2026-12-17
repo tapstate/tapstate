@@ -2836,6 +2836,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.MongoSharedSnapshotStartupIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Independent MongoDB snapshots and CDC must progress during capture maintenance in one two-processor OP process. existingCapturesDoNotStarveANewSnapshotPin"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.MongoTargetPreparationIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aFullLoadFailRefusesAnExistingNonEmptyCollection, aFullLoadFailPreparedAheadOfItsWritersRefusesAnExistingNonEmptyCollection"
@@ -2929,6 +2935,12 @@
       "class": "io.tapstate.e2e.NestConvergesWhenChildArrivesBeforeParentIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. childrenReadBeforeTheirParentExistsConvergeWhenItArrives"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.NestExtraJoinPredicateIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Verifies Nest on: extra equality predicates in gathering and reference directions over real PostgreSQL CDC, MongoDB target writes, and candidate preview."
     },
     {
       "module": "e2e",
