@@ -63,6 +63,9 @@ class MongoValidationReportsIT {
                 try (var permit = f.configuration.permitOperatorValidation(f.cache)) {
                     assertThat(reports.mirror(mirror)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
                 }
+                var legacy = new ValidationControlStore.Status(known.run(), known.state(), true, known.endedAt());
+                assertThat(reports.mirror(new ValidationReports.TerminalMirror(legacy, Instant.EPOCH, null, null)))
+                        .isEqualTo(ValidationReports.Mirror.DUPLICATE);
                 var snapshot = reports.find(ref).orElseThrow();
                 assertThat(snapshot.stopReason()).isEqualTo(isolated ? known.stopReason() : null);
                 assertThat(snapshot.rootCount()).isOne();
@@ -76,6 +79,36 @@ class MongoValidationReportsIT {
                                     error -> assertThat(error.args()).containsEntry("field", "report.conflictingStopReason"));
                 }
             }
+        }
+    }
+
+    @Test void aLegacyMirrorRetainsTheConfirmedManualStopOnlyForTheSameTerminal() throws Exception {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var create = f.create("flow");
+            f.tasks.create(create);
+            var original = open(f, create.task(), "manual");
+            var access = original.reservation().access();
+            var reports = access.reports();
+            ValidationControlStore.Status known;
+            try (var permit = f.configuration.permitOperatorValidation(f.cache)) {
+                assertThat(access.control().transition(new ValidationControlStore.Transition(original.run(),
+                        ValidationRunState.RUNNING, ValidationRunState.STOPPING, true))).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+                known = retire(original, ValidationRunState.STOPPED);
+                assertThat(known.stopReason()).isEqualTo(ValidationControlStore.StopReason.MANUAL);
+                assertThat(reports.mirror(new ValidationReports.TerminalMirror(known, Instant.EPOCH, null, null)))
+                        .isEqualTo(ValidationReports.Mirror.APPLIED);
+            }
+            var ref = reference(original.reservation().start());
+            var legacy = new ValidationControlStore.Status(known.run(), known.state(), true, known.endedAt());
+            assertThat(reports.mirror(new ValidationReports.TerminalMirror(legacy, Instant.EPOCH.plusSeconds(1), null, null)))
+                    .isEqualTo(ValidationReports.Mirror.DUPLICATE);
+            var changed = new ValidationControlStore.Status(known.run(), known.state(), true, known.endedAt().plusSeconds(1));
+            assertThatThrownBy(() -> reports.mirror(new ValidationReports.TerminalMirror(changed, Instant.EPOCH, null, null)))
+                    .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                            error -> assertThat(error.args()).containsEntry("field", "report.conflictingTerminalTime"));
+            var snapshot = reports.find(ref).orElseThrow();
+            assertThat(snapshot.stopReason()).isEqualTo(ValidationControlStore.StopReason.MANUAL);
+            assertThat(snapshot.observationsVisible()).isFalse();
         }
     }
 

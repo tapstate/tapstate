@@ -27,6 +27,7 @@ import java.util.ArrayList;
 
 /** Complete root replacement and closure share the original prepared CONFIG transaction domain. */
 final class MongoValidationResultStore implements ValidationResultStore,ValidationReports {
+    private static final String STOP_REASON = "stopReason";
     static final long MAX_REPORT_BYTES = 64L * 1024 * 1024;
     static final int MAX_ROOT_BYTES = 1024 * 1024;
     static final int MAX_REPORT_HEADER_BYTES=2*1024*1024;
@@ -126,8 +127,8 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             // Legacy history writers replace direct terminal metadata without a cause. Never backfill it.
             if (known.stopReason() != null) {
                 boolean includeReason = previous == null ? MongoValidationTaskCodec.canWrite(database)
-                        : previous.containsKey("stopReason") || known.run().snapshot().task().hasOperatorBindings();
-                if (includeReason) next.put("stopReason", known.stopReason().name());
+                        : previous.containsKey(STOP_REASON) || known.run().snapshot().task().hasOperatorBindings();
+                if (includeReason) next.put(STOP_REASON, known.stopReason().name());
             }
             // Recovery may only have the terminal status. Never reconstruct the exemption from current models.
             if (previous != null && previous.containsKey(GENERATED_ROOT_IDS)) {
@@ -148,9 +149,14 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             if(previous!=null){
                 if(!known.state().name().equals(previous.getString("state"))||number(previous,"countingGeneration")!=known.run().countingGeneration())
                     throw invalid("report.conflictingTerminal");
-                if(!Objects.equals(previous.get("stopReason"),next.get("stopReason")))throw invalid("report.conflictingStopReason");
                 next.put("knownAt",previous.get("knownAt"));
                 if(!Objects.equals(previous.get("endedAt"),next.get("endedAt")))throw invalid("report.conflictingTerminalTime");
+                // A legacy replay can lack the cause already confirmed for this exact terminal.
+                var retainedReason = previous.get(STOP_REASON);
+                if (known.stopReason() == null && known.state() == ValidationRunState.STOPPED
+                        && (StopReason.MANUAL.name().equals(retainedReason) || StopReason.PROBLEM_LIMIT.name().equals(retainedReason)))
+                    next.put(STOP_REASON, retainedReason);
+                if (!Objects.equals(retainedReason, next.get(STOP_REASON))) throw invalid("report.conflictingStopReason");
                 mergeFacts(next,previous);
                 if(previous.equals(next))return Mirror.DUPLICATE;
             }
@@ -581,7 +587,7 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
             return new Snapshot(start,specification,row.getBoolean("closed"),terminal==null?null:ValidationRunState.valueOf(terminal.getString("state")),
                     terminal==null?null:java.time.Instant.parse(terminal.getString("knownAt")),terminalEnd(terminal),window(facts),
                     facts==null||!facts.containsKey("failure")?null:failure(facts.get("failure",Document.class)),rootCount,retained,counts,failures,
-                    terminal!=null&&terminal.containsKey("stopReason")?StopReason.valueOf(terminal.getString("stopReason")):null,
+                    terminal!=null&&terminal.containsKey(STOP_REASON)?StopReason.valueOf(terminal.getString(STOP_REASON)):null,
                     generatedRootIds(terminal, specification));
         }catch(RuntimeException bad){throw unreadable("report-snapshot");}
     }
