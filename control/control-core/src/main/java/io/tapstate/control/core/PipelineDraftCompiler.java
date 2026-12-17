@@ -100,6 +100,13 @@ public final class PipelineDraftCompiler {
         }
     }
 
+    /** Signals a stored-binding conflict or ambiguity that blocks publication and dependent model branches. */
+    public static final class StoredBindingConflictException extends IllegalArgumentException {
+        StoredBindingConflictException(String message) {
+            super(message);
+        }
+    }
+
     /** Compiles one complete or incomplete draft without persisting or mutating it. */
     public PipelineResource compile(PipelineDraft draft) {
         return compile(draft, null);
@@ -166,8 +173,13 @@ public final class PipelineDraftCompiler {
         requiredText(selected.table(), "relation table");
         var configs = new LinkedHashMap<>(wizard.sourceNodeConfigs());
         configs.keySet().retainAll(sources.keySet());
-        var binding = sourceBindings(new BindingRequest(sources, unionSources, configs, Map.of(),
-                wizardReservedBindings(draft, wizard), sourceStartFromBindings(draft), existing)).get(relationId);
+        var resolved = resolveSourceBindings(new BindingRequest(sources, unionSources, configs, Map.of(),
+                wizardReservedBindings(draft, wizard), sourceStartFromBindings(draft), existing), true);
+        StoredBindingFailure relationFailure = resolved.failures().get(relationId);
+        if (relationFailure != null) {
+            throw new StoredBindingConflictException(relationFailure.message());
+        }
+        var binding = resolved.bindings().get(relationId);
         var steps = new ArrayList<Step>();
         var branchSourceIds = new LinkedHashSet<String>();
         checkModelDepth(selected.transforms().size());
@@ -851,7 +863,40 @@ public final class PipelineDraftCompiler {
         return stepIndex == 1 ? owner + "__pre" : owner + "__pre__" + stepIndex + "__" + transformId;
     }
 
+    private record StoredBindingFailure(String nodeId, String sourceId, Set<String> candidateBindings,
+            String message) {}
+
+    private record ResolvedBindings(Map<String, SourceRef> bindings, Map<String, StoredBindingFailure> failures) {}
+
+    private static final class StoredBindingIssues {
+        private final boolean defer;
+        private final Map<String, StoredBindingFailure> failures = new LinkedHashMap<>();
+
+        private StoredBindingIssues(boolean defer) {
+            this.defer = defer;
+        }
+
+        void report(String nodeId, String sourceId, List<String> bindings, String message) {
+            if (!defer) {
+                throw new StoredBindingConflictException(message);
+            }
+            failures.putIfAbsent(nodeId, new StoredBindingFailure(nodeId, sourceId, Set.copyOf(bindings), message));
+        }
+
+        boolean hasFailure(String nodeId) {
+            return failures.containsKey(nodeId);
+        }
+
+        Map<String, StoredBindingFailure> snapshot() {
+            return Map.copyOf(failures);
+        }
+    }
+
     private static Map<String, SourceRef> sourceBindings(BindingRequest request) {
+        return resolveSourceBindings(request, false).bindings();
+    }
+
+    private static ResolvedBindings resolveSourceBindings(BindingRequest request, boolean deferStoredErrors) {
         var nodes = request.nodes();
         var otherSources = request.otherSources();
         var configs = request.configs();
@@ -865,12 +910,14 @@ public final class PipelineDraftCompiler {
         // Generated and preserved aliases avoid pipeline step/view IDs so references never shadow them.
         occupied.addAll(request.reserved().stepIds());
         List<String> orderedNodeIds = nodes.keySet().stream().sorted().toList();
-        Map<String, String> allocated = new HashMap<>(preserveStoredAliases(request, orderedNodeIds, uses, occupied));
-        preserveLegacyStartFromAliases(request, orderedNodeIds, uses, occupied, allocated);
+        var issues = new StoredBindingIssues(deferStoredErrors);
+        Map<String, String> allocated = new HashMap<>(
+                preserveStoredAliases(request, orderedNodeIds, uses, occupied, issues));
+        preserveLegacyStartFromAliases(request, orderedNodeIds, uses, occupied, allocated, issues);
         // Newly generated aliases also avoid source table names and dotted table prefixes so they never hijack from:.
         occupied.addAll(request.reserved().sourceSelectors());
         for (String node : orderedNodeIds) {
-            if (existingAliases.containsKey(node) || allocated.containsKey(node)) {
+            if (existingAliases.containsKey(node) || allocated.containsKey(node) || issues.hasFailure(node)) {
                 continue;
             }
             var input = nodes.get(node);
@@ -883,10 +930,13 @@ public final class PipelineDraftCompiler {
         }
         Map<String, SourceRef> result = new LinkedHashMap<>();
         nodes.forEach((node, input) -> {
+            if (issues.hasFailure(node)) {
+                return;
+            }
             String alias = existingAliases.getOrDefault(node, allocated.get(node));
             result.put(node, SourceRef.of(input.source(), null, configs.getOrDefault(node, Map.of()), alias));
         });
-        return result;
+        return new ResolvedBindings(result, issues.snapshot());
     }
 
     private static Set<String> collectOccupiedBindings(Map<String, InputBinding> nodes, Set<String> otherSources,
@@ -908,65 +958,58 @@ public final class PipelineDraftCompiler {
     }
 
     private static Map<String, String> preserveStoredAliases(BindingRequest request, List<String> orderedNodeIds,
-            Map<String, Long> uses, Set<String> occupied) {
+            Map<String, Long> uses, Set<String> occupied, StoredBindingIssues issues) {
         if (request.existing() == null) {
             return Map.of();
         }
         Map<String, String> preserved = new LinkedHashMap<>();
-        preserveAvailableStoredAliases(request, orderedNodeIds, uses, occupied, preserved, true);
-        preserveAvailableStoredAliases(request, orderedNodeIds, uses, occupied, preserved, false);
-        rejectConflictingStoredAliases(request, orderedNodeIds, uses, preserved);
+        for (String node : orderedNodeIds) {
+            if (request.existingAliases().containsKey(node)) {
+                continue;
+            }
+            var input = request.nodes().get(node);
+            var config = request.configs().getOrDefault(node, Map.of());
+            if (!requiresSourceAlias(input.source(), uses, request.otherSources(), config)) {
+                continue;
+            }
+            preserveOneStoredAlias(node, input, request, occupied, preserved, issues);
+        }
         return preserved;
     }
 
-    private static void preserveAvailableStoredAliases(BindingRequest request, List<String> orderedNodeIds,
-            Map<String, Long> uses, Set<String> occupied, Map<String, String> preserved, boolean requireConfigMatch) {
-        for (String node : orderedNodeIds) {
-            if (preserved.containsKey(node) || request.existingAliases().containsKey(node)) {
-                continue;
-            }
-            var input = request.nodes().get(node);
-            var config = request.configs().getOrDefault(node, Map.of());
-            if (requiresSourceAlias(input.source(), uses, request.otherSources(), config)) {
-                String stored = storedAliasFor(node, input, request, requireConfigMatch ? config : null, occupied);
-                if (stored != null) {
-                    occupied.add(stored);
-                    preserved.put(node, stored);
-                }
-            }
+    private static void preserveOneStoredAlias(String node, InputBinding input, BindingRequest request,
+            Set<String> occupied, Map<String, String> preserved, StoredBindingIssues issues) {
+        List<String> available = storedMatches(node, input, request, occupied);
+        if (available.size() == 1) {
+            String chosen = available.getFirst();
+            occupied.add(chosen);
+            preserved.put(node, chosen);
+            return;
         }
-    }
-
-    private static void rejectConflictingStoredAliases(BindingRequest request, List<String> orderedNodeIds,
-            Map<String, Long> uses, Map<String, String> preserved) {
-        for (String node : orderedNodeIds) {
-            if (preserved.containsKey(node) || request.existingAliases().containsKey(node)) {
-                continue;
-            }
-            var input = request.nodes().get(node);
-            var config = request.configs().getOrDefault(node, Map.of());
-            if (requiresSourceAlias(input.source(), uses, request.otherSources(), config)) {
-                String conflicting = storedAliasFor(node, input, request, null, null);
-                if (conflicting != null) {
-                    throw new IllegalArgumentException(STORED_BINDING_CONFLICT_PREFIX + conflicting);
-                }
-            }
+        if (available.size() > 1) {
+            issues.report(node, input.source(), available,
+                    AMBIGUOUS_STORED_BINDING_PREFIX + node + ": " + String.join(", ", available));
+            return;
+        }
+        List<String> conflicts = storedMatches(node, input, request, null);
+        if (!conflicts.isEmpty()) {
+            issues.report(node, input.source(), conflicts, STORED_BINDING_CONFLICT_PREFIX + conflicts.getFirst());
         }
     }
 
     private static void preserveLegacyStartFromAliases(BindingRequest request, List<String> orderedNodeIds,
-            Map<String, Long> uses, Set<String> occupied, Map<String, String> allocated) {
+            Map<String, Long> uses, Set<String> occupied, Map<String, String> allocated, StoredBindingIssues issues) {
         if (request.startFromBindings().isEmpty()) {
             return;
         }
         for (String node : orderedNodeIds) {
-            if (allocated.containsKey(node) || request.existingAliases().containsKey(node)) {
+            if (allocated.containsKey(node) || request.existingAliases().containsKey(node) || issues.hasFailure(node)) {
                 continue;
             }
             var input = request.nodes().get(node);
             var config = request.configs().getOrDefault(node, Map.of());
             if (requiresSourceAlias(input.source(), uses, request.otherSources(), config)) {
-                String legacy = legacyStartFromAliasFor(node, input, request, occupied);
+                String legacy = legacyStartFromAliasFor(node, input, request, occupied, issues);
                 if (legacy != null) {
                     occupied.add(legacy);
                     allocated.put(node, legacy);
@@ -976,65 +1019,56 @@ public final class PipelineDraftCompiler {
     }
 
     private static String legacyStartFromAliasFor(String node, InputBinding input, BindingRequest request,
-            Set<String> occupied) {
+            Set<String> occupied, StoredBindingIssues issues) {
         String legacyPrefix = legacyAliasPrefix(node);
         List<String> available = new ArrayList<>();
-        String conflicting = null;
+        List<String> conflicting = new ArrayList<>();
         for (String binding : request.startFromBindings()) {
             if (!isLegacyGeneratedAlias(binding, legacyPrefix)) {
                 continue;
             }
             if (isStoredAliasAvailable(binding, input, occupied, request.reserved())) {
                 available.add(binding);
-            } else if (conflicting == null) {
-                conflicting = binding;
+            } else {
+                conflicting.add(binding);
             }
         }
-        if (available.size() > 1) {
-            throw new IllegalArgumentException(
-                    AMBIGUOUS_STORED_BINDING_PREFIX + node + ": " + String.join(", ", available));
-        }
-        if (!available.isEmpty()) {
+        if (available.size() == 1) {
             return available.getFirst();
         }
-        if (conflicting != null) {
-            throw new IllegalArgumentException(STORED_BINDING_CONFLICT_PREFIX + conflicting);
+        if (available.size() > 1) {
+            issues.report(node, input.source(), available,
+                    AMBIGUOUS_STORED_BINDING_PREFIX + node + ": " + String.join(", ", available));
+            return null;
+        }
+        if (!conflicting.isEmpty()) {
+            issues.report(node, input.source(), conflicting, STORED_BINDING_CONFLICT_PREFIX + conflicting.getFirst());
         }
         return null;
     }
 
-    private static String storedAliasFor(String node, InputBinding input, BindingRequest request,
-            Map<String, Object> requiredConfig, Set<String> occupied) {
+    private static List<String> storedMatches(String node, InputBinding input, BindingRequest request,
+            Set<String> occupied) {
         String legacyPrefix = legacyAliasPrefix(node);
         String fingerprint = nodeFingerprint(node);
-        List<String> legacyMatches = new ArrayList<>();
-        List<String> readableMatches = new ArrayList<>();
+        List<String> matches = new ArrayList<>();
         for (SourceRef ref : request.existing().sources()) {
-            if (!matchesStoredSource(ref, input, requiredConfig, occupied, request.reserved())) {
+            if (!matchesStoredSource(ref, input, occupied, request.reserved())) {
                 continue;
             }
-            if (isLegacyGeneratedAlias(ref.alias(), legacyPrefix)) {
-                legacyMatches.add(ref.alias());
-            } else if (isStoredReadableAlias(ref.alias(), fingerprint)) {
-                readableMatches.add(ref.alias());
+            if (isLegacyGeneratedAlias(ref.alias(), legacyPrefix)
+                    || isStoredReadableAlias(ref.alias(), fingerprint)) {
+                matches.add(ref.alias());
             }
         }
-        List<String> matches = !legacyMatches.isEmpty() ? legacyMatches : readableMatches;
-        if (matches.isEmpty()) {
-            return null;
-        }
-        if (matches.size() > 1 && occupied != null) {
-            throw new IllegalArgumentException(
-                    AMBIGUOUS_STORED_BINDING_PREFIX + node + ": " + String.join(", ", matches));
-        }
-        return matches.getFirst();
+        return matches;
     }
 
-    private static boolean matchesStoredSource(SourceRef ref, InputBinding input, Map<String, Object> requiredConfig,
-            Set<String> occupied, ReservedBindings reserved) {
+    private static boolean matchesStoredSource(SourceRef ref, InputBinding input, Set<String> occupied,
+            ReservedBindings reserved) {
         return input.source().equals(ref.id())
                 && ref.alias() != null
-                && (requiredConfig == null || ref.nodeConfig().equals(requiredConfig))
+                && !ref.nodeConfig().isEmpty()
                 && (occupied == null || isStoredAliasAvailable(ref.alias(), input, occupied, reserved));
     }
 
@@ -1323,7 +1357,8 @@ public final class PipelineDraftCompiler {
     }
 
     private record GraphInputs(Map<String, PipelineDraft.Node> nodes, Map<String, List<String>> inputs,
-            Map<String, SourceRef> bindings, Map<String, String> aliasesBySource, Map<String, String> stepNodes) {}
+            Map<String, SourceRef> bindings, Map<String, String> aliasesBySource, Map<String, String> stepNodes,
+            Map<String, StoredBindingFailure> bindingFailures) {}
 
     public static String graphModelDiagnostic(PipelineDraft draft) {
         return draft.graph() != null && graphSizeError(draft.graph()) != null ? "draft-graph-too-large" : null;
@@ -1363,10 +1398,10 @@ public final class PipelineDraftCompiler {
                 stepIds.add(graphViewId(node));
             }
         }
-        var bindings = sourceBindings(new BindingRequest(inputSources, Set.of(), graph.sourceNodeConfigs(),
+        var resolved = resolveSourceBindings(new BindingRequest(inputSources, Set.of(), graph.sourceNodeConfigs(),
                 existingAliases, new ReservedBindings(stepIds, sourceSelectors, explicitFromTokens),
-                sourceStartFromBindings(draft), existing));
-        return indexGraphInputs(graph, requireCompleteEdges, nodes, bindings);
+                sourceStartFromBindings(draft), existing), !requireCompleteEdges);
+        return indexGraphInputs(graph, requireCompleteEdges, nodes, resolved);
     }
 
     private static InputBinding graphInputBinding(PipelineDraft.Node node) {
@@ -1454,7 +1489,8 @@ public final class PipelineDraftCompiler {
     }
 
     private static GraphInputs indexGraphInputs(PipelineDraft.Graph graph, boolean requireCompleteEdges,
-            Map<String, PipelineDraft.Node> nodes, Map<String, SourceRef> bindings) {
+            Map<String, PipelineDraft.Node> nodes, ResolvedBindings resolved) {
+        var bindings = resolved.bindings();
         Map<String, List<String>> inputs = new LinkedHashMap<>();
         for (PipelineDraft.Edge edge : graph.edges()) {
             if (requireCompleteEdges && (!nodes.containsKey(edge.source()) || !nodes.containsKey(edge.target()))) {
@@ -1477,7 +1513,7 @@ public final class PipelineDraftCompiler {
         }
         aliases.keySet().removeAll(reserved);
         aliases.keySet().removeAll(stepNodes.keySet());
-        return new GraphInputs(nodes, inputs, bindings, aliases, stepNodes);
+        return new GraphInputs(nodes, inputs, bindings, aliases, stepNodes, resolved.failures());
     }
 
     /** Node IDs accepted by the authoring model query. A Wizard target has a field selector once it names a table. */
@@ -1557,17 +1593,35 @@ public final class PipelineDraftCompiler {
             if (!graph.nodes().get(entry.getKey()).config().containsKey("from")) continue;
             for (var input : graphReferences(entry.getValue().from())) {
                 // Only discovery knows which bindings own a bare table or match a pattern.
-                if (!(input instanceof FromRef.Literal literal)) return graph.bindings();
+                if (!(input instanceof FromRef.Literal literal)) {
+                    checkBranchBindingFailures(graph, stepIds, referenced, true);
+                    return graph.bindings();
+                }
                 if (stepIds.contains(literal.ref())) continue;
                 int dot = literal.ref().indexOf('.');
-                if (dot <= 0) return graph.bindings();
+                if (dot <= 0) {
+                    checkBranchBindingFailures(graph, stepIds, referenced, true);
+                    return graph.bindings();
+                }
                 referenced.add(literal.ref().substring(0, dot));
             }
         }
+        checkBranchBindingFailures(graph, stepIds, referenced, false);
         var active = new LinkedHashMap<>(graph.bindings());
         active.entrySet().removeIf(entry -> !walked.contains(entry.getKey())
                 && !referenced.contains(entry.getValue().binding()));
         return active;
+    }
+
+    private static void checkBranchBindingFailures(GraphInputs graph, Set<String> stepIds,
+            Set<String> referenced, boolean allBindings) {
+        for (var failure : graph.bindingFailures().values()) {
+            if (allBindings || referenced.contains(failure.sourceId())
+                    || failure.candidateBindings().stream()
+                            .anyMatch(binding -> stepIds.contains(binding) || referenced.contains(binding))) {
+                throw new StoredBindingConflictException(failure.message());
+            }
+        }
     }
 
     private PipelineResource compileGraph(PipelineDraft draft, PipelineResource existing) {
@@ -1842,6 +1896,10 @@ public final class PipelineDraftCompiler {
         }
         List<String> result;
         if (FIELD_SOURCE.equals(node.type())) {
+            StoredBindingFailure failure = graph.bindingFailures().get(node.id());
+            if (failure != null) {
+                throw new StoredBindingConflictException(failure.message());
+            }
             requiredNodeText(node.sourceId(), "source id", node.id());
             String sourceId = bindings.get(node.id()).binding();
             result = sourceTableSelections(node).stream()

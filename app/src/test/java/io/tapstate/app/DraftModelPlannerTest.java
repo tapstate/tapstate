@@ -315,6 +315,59 @@ class DraftModelPlannerTest {
     }
 
     @Test
+    void plannerKeepsUnrelatedBranchModelsReadyWhenStoredBindingConflicts() {
+        var store = new InMemoryStorePort();
+        seed(store, "crm", "orders", "policies");
+        seed(store, "warehouse", "events");
+        String storedAlias = "crm_orders_"
+                + io.tapstate.core.model.canonical.CanonicalHash.ofText("n1").substring(0, 32);
+        var published = new io.tapstate.core.model.PipelineResource("dag_partial_conflict", null, List.of(
+                io.tapstate.core.model.SourceRef.of("crm", true, Map.of("preImage", true), storedAlias),
+                io.tapstate.core.model.SourceRef.bare("crm"),
+                io.tapstate.core.model.SourceRef.bare("warehouse")), List.of(), null, null, null, Map.of());
+        String baseHash = io.tapstate.core.model.canonical.CanonicalHash.of(published);
+        store.artifacts().save(published);
+
+        // Step flt shadows n1's stored binding X, while warehouse.events (wh -> whFilter) is independent.
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("n2", "source", "crm", "policies", Map.of(), Map.of()),
+                new PipelineDraft.Node("flt", "filter", null, null,
+                        Map.of("expr", "id > 0"), Map.of("stepId", storedAlias)),
+                new PipelineDraft.Node("wh", "source", "warehouse", "events", Map.of(), Map.of()),
+                new PipelineDraft.Node("whFilter", "filter", null, null, Map.of("expr", "id > 0"), Map.of())),
+                List.of(new PipelineDraft.Edge("e1", "n1", "flt"),
+                        new PipelineDraft.Edge("e2", "wh", "whFilter")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("n1", Map.of("preImage", true)));
+        var draft = new PipelineDraft("dag_partial_conflict", 1, 2, PipelineDraft.Mode.DAG, "dag_partial_conflict",
+                null, graph, null, baseHash, 1L, baseHash, Instant.EPOCH, Instant.EPOCH.plusSeconds(1), "author");
+
+        var planner = new DraftModelPlanner(store);
+        // Requesting the independent warehouse source alone succeeds without being blocked by crm's conflict.
+        assertThat(planner.plan(draft, Set.of("wh"))).singleElement().satisfies(plan -> {
+            assertThat(plan.diagnostic()).isNull();
+            assertThat(plan.deriveJson()).isNotNull();
+            assertThat(plan.deriveJson().get()).contains("\"id\"");
+        });
+        assertThat(planner.plan(draft, Set.of("whFilter"))).singleElement().satisfies(plan -> {
+            assertThat(plan.diagnostic()).isNull();
+            assertThat(plan.deriveJson()).isNotNull();
+            assertThat(plan.deriveJson().get()).contains("\"id\"");
+        });
+        // Branches depending on the conflicting binding still report invalid-draft-graph, and compile remains fatal.
+        assertThat(planner.plan(draft, Set.of("n1", "flt", "wh")))
+                .extracting(plan -> plan.output().node(), plan -> plan.diagnostic())
+                .containsExactlyInAnyOrder(
+                        org.assertj.core.groups.Tuple.tuple("n1", "invalid-draft-graph"),
+                        org.assertj.core.groups.Tuple.tuple("flt", "invalid-draft-graph"),
+                        org.assertj.core.groups.Tuple.tuple("wh", null));
+        assertThatThrownBy(() -> new io.tapstate.control.core.PipelineDraftCompiler().compile(draft, published))
+                .isInstanceOf(io.tapstate.control.core.PipelineDraftCompiler.StoredBindingConflictException.class)
+                .hasMessageContaining("stored source binding conflicts with draft identifier: " + storedAlias);
+    }
+
+    @Test
     void workerRefreshesSavedArtifactDriftModelsWhenBaseArtifactIsRestoredAtSameRevision() throws Exception {
         var backing = new InMemoryStorePort();
         seed(backing, "crm", "orders", "policies");

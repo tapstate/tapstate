@@ -2657,26 +2657,63 @@ class PipelineDraftCompilerTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("ambiguous stored source binding for node n2:");
 
-        // When distinct nodeConfigs disambiguate stored ownership, changing n1's explicit alias still retains X_2.
-        Map<String, Map<String, Object>> distinctConfigs = Map.of(
-                "n1", Map.of("preImage", true), "n2", Map.of("preImage", false));
-        PipelineResource distinctFirst = compiler.compile(new PipelineDraft("explicit-collision", 1, 1,
-                PipelineDraft.Mode.DAG, "explicit-collision", "",
-                new PipelineDraft.Graph(List.of(explicitOwner, autoNode, union), edges,
-                        new PipelineDraft.Viewport(0, 0, 1), distinctConfigs),
-                null, null, null, null, java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test",
-                new PipelineDraft.Settings(ReadMode.CDC_ONLY, "earliest", Map.of(n2Base + "_2", "latest"))));
-        var distinctRenamed = new PipelineDraft("explicit-collision", 1, 2, PipelineDraft.Mode.DAG,
+        // Edited config cannot prove ownership when renaming n1 frees X alongside n2's legacy binding L.
+        String legacyN2 = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText("n2");
+        var legacyAndReadableArtifact = new PipelineResource("explicit-collision", null, List.of(
+                SourceRef.of("crm", true, Map.of("preImage", true), n2Base),
+                SourceRef.of("crm", true, Map.of("preImage", false), legacyN2, "latest")),
+                List.of(), null, null, null, Map.of());
+        var legacySettings = new PipelineDraft.Settings(ReadMode.CDC_ONLY, "earliest", Map.of(legacyN2, "latest"));
+        // Keeping n1 on explicit X preserves n2's legacy L even if n2 edits its config to match n1.
+        var keptExplicitWithEditedConfig = new PipelineDraft("explicit-collision", 1, 2, PipelineDraft.Mode.DAG,
                 "explicit-collision", "",
-                new PipelineDraft.Graph(List.of(renamedExplicitOwner, autoNode, union), edges,
-                        new PipelineDraft.Viewport(0, 0, 1), distinctConfigs),
-                null, "h1", 1L, "h1", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test",
-                new PipelineDraft.Settings(ReadMode.CDC_ONLY, "earliest", Map.of(n2Base + "_2", "latest")));
-        assertThat(compiler.compile(distinctRenamed, distinctFirst).sources())
+                new PipelineDraft.Graph(List.of(explicitOwner, autoNode, union), edges,
+                        new PipelineDraft.Viewport(0, 0, 1), sameConfig),
+                null, "h1", 1L, "h1", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", legacySettings);
+        assertThat(compiler.compile(keptExplicitWithEditedConfig, legacyAndReadableArtifact).sources())
                 .extracting(SourceRef::binding, SourceRef::startFrom)
                 .containsExactly(
-                        org.assertj.core.groups.Tuple.tuple("custom_explicit_alias", null),
-                        org.assertj.core.groups.Tuple.tuple(n2Base + "_2", "latest"));
+                        org.assertj.core.groups.Tuple.tuple(n2Base, null),
+                        org.assertj.core.groups.Tuple.tuple(legacyN2, "latest"));
+        // Renaming n1 to Y while changing n2's config to match n1's old config must reject as ambiguous.
+        var renamedWithEditedConfig = new PipelineDraft("explicit-collision", 1, 2, PipelineDraft.Mode.DAG,
+                "explicit-collision", "",
+                new PipelineDraft.Graph(List.of(renamedExplicitOwner, autoNode, union), edges,
+                        new PipelineDraft.Viewport(0, 0, 1), sameConfig),
+                null, "h1", 1L, "h1", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", legacySettings);
+        assertThatThrownBy(() -> compiler.compile(renamedWithEditedConfig, legacyAndReadableArtifact))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("ambiguous stored source binding for node n2:");
+
+        // Cross-format ambiguity: n1 explicitly owns legacy L while n2 owns readable R.
+        var explicitLegacyOwner = new PipelineDraft.Node("n1", "source", "crm", "orders",
+                Map.of(), Map.of("sourceAlias", legacyN2));
+        var readableSettings = new PipelineDraft.Settings(ReadMode.CDC_ONLY, "earliest", Map.of(n2Base, "latest"));
+        var crossFormatDraft = new PipelineDraft("explicit-collision", 1, 1, PipelineDraft.Mode.DAG,
+                "explicit-collision", "",
+                new PipelineDraft.Graph(List.of(explicitLegacyOwner, autoNode, union), edges,
+                        new PipelineDraft.Viewport(0, 0, 1), sameConfig),
+                null, null, null, null, java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", readableSettings);
+        PipelineResource crossFormatPublished = compiler.compile(crossFormatDraft);
+        assertThat(crossFormatPublished.sources()).extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple(legacyN2, null),
+                        org.assertj.core.groups.Tuple.tuple(n2Base, "latest"));
+        // Keeping n1 on L preserves R for n2.
+        assertThat(compiler.compile(crossFormatDraft, crossFormatPublished).sources())
+                .extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple(legacyN2, null),
+                        org.assertj.core.groups.Tuple.tuple(n2Base, "latest"));
+        // Renaming n1 from L to Y frees L alongside R -> reject cross-format ambiguity instead of switching n2 to L.
+        var crossFormatRenamed = new PipelineDraft("explicit-collision", 1, 2, PipelineDraft.Mode.DAG,
+                "explicit-collision", "",
+                new PipelineDraft.Graph(List.of(renamedExplicitOwner, autoNode, union), edges,
+                        new PipelineDraft.Viewport(0, 0, 1), sameConfig),
+                null, "h1", 1L, "h1", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test", readableSettings);
+        assertThatThrownBy(() -> compiler.compile(crossFormatRenamed, crossFormatPublished))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("ambiguous stored source binding for node n2:");
 
         // If a new step shadows n2's only free stored binding X_2, the edit is still rejected.
         var shadowSecond = new PipelineDraft.Node("f1", "filter", null, null,

@@ -24,6 +24,7 @@ import java.util.function.Function;
 final class DraftModelPlanner {
     private static final String UNKNOWN_DRAFT_NODE = "unknown-draft-node";
     private static final String INCOMPLETE_DRAFT_NODE = "incomplete-draft-node";
+    private static final String INVALID_DRAFT_GRAPH = "invalid-draft-graph";
     private static final String ARTIFACT_DRIFT = "artifact-drift";
 
     private record BranchCompiler(Function<String, ModelBranch> compile, String duplicateOutput) {}
@@ -60,7 +61,7 @@ final class DraftModelPlanner {
         }
         BranchCompiler branchCompiler = branchCompiler(draft, existing.resource());
         if (branchCompiler == null) {
-            return blocked(selected, ids, "invalid-draft-graph");
+            return blocked(selected, ids, INVALID_DRAFT_GRAPH);
         }
 
         var result = new ArrayList<PlannedOutput>();
@@ -116,6 +117,8 @@ final class DraftModelPlanner {
             var branch = branchCompiler.compile().apply(id);
             branches.put(id, branch);
             sourceIds.addAll(branch.pipeline().sourceIds());
+        } catch (PipelineDraftCompiler.StoredBindingConflictException conflict) {
+            result.add(unresolved(id, INVALID_DRAFT_GRAPH));
         } catch (IllegalArgumentException incomplete) {
             result.add(unresolved(id, INCOMPLETE_DRAFT_NODE));
         } catch (TapstateException failure) {
