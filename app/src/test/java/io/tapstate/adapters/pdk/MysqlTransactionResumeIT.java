@@ -169,6 +169,13 @@ class MysqlTransactionResumeIT {
 
     private static void verifyPartialTransaction(PdkCapturePort port, CaptureConfig config, ClassLoader loader,
             Statement sql, boolean ownedServer) throws Exception {
+        // Leave a compressed payload earlier in this binlog. The resumed transaction itself is uncompressed.
+        sql.execute("SET SESSION binlog_transaction_compression=ON");
+        try {
+            sql.execute("INSERT INTO orders VALUES (3, 'compressed-before')");
+        } finally {
+            sql.execute("SET SESSION binlog_transaction_compression=OFF");
+        }
         String before = query(sql, "SELECT @@global.gtid_executed");
         var original = new Tail();
         Delivery prefix;
@@ -193,6 +200,13 @@ class MysqlTransactionResumeIT {
         sql.execute("UPDATE orders SET region='north' WHERE id=1");
 
         assertRemainingRows(port, config, prefix.position(), prefix);
+
+        var legacy = offset(prefix.position(), loader);
+        legacy.coordinates().remove("server_id");
+        legacy.coordinates().remove("transaction_id");
+        assertRefused(port, config, legacy.token());
+        legacy.coordinates().put("transaction_id", transaction);
+        assertRemainingRows(port, config, legacy.token(), prefix);
 
         // A valid GTID checkpoint excludes its in-flight transaction and can use auto-positioning.
         var gtidReplay = offset(prefix.position(), loader);

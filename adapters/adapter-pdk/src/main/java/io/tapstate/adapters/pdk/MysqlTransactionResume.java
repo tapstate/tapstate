@@ -22,8 +22,14 @@ final class MysqlTransactionResume {
     private static final String UUID = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
     private static final Pattern SOURCE_UUID = Pattern.compile(UUID);
     private static final Pattern GTID = Pattern.compile("SET @@SESSION.GTID_NEXT= '(" + UUID + "):([1-9]\\d*)'");
+    private static final String GTID_TAG = "[a-zA-Z_][a-zA-Z0-9_]*";
+    private static final Pattern TAGGED_GTID_INFO = Pattern.compile(
+            "SET @@SESSION.GTID_NEXT= '" + UUID + ":" + GTID_TAG + ":[1-9]\\d*'");
+    private static final Pattern TAG = Pattern.compile(GTID_TAG);
     private static final String GTIDS = "gtids";
-    private static final int PAGE_SIZE = 256;
+    private static final int PAGE_SIZE = 1024;
+    private static final String COMPRESSED = "Transaction_payload";
+    private static final String TAGGED = "tagged GTIDs are not supported for MySQL row checkpoint replay";
     private static final int BINLOG_COMMAND_FAILED = 1220;
 
     private MysqlTransactionResume() {}
@@ -44,10 +50,12 @@ final class MysqlTransactionResume {
             String saved = (String) coordinate.get(GTIDS);
             if (!(coordinate.get("file") instanceof String file)) throw unproven();
             var point = new PdkMysqlRetention.Point(file, PdkMysqlRetention.number(coordinate.get("pos")), true);
-            long recordedServerId = PdkMysqlRetention.number(coordinate.get("server_id"));
+            Long recordedServerId = coordinate.containsKey("server_id")
+                    ? PdkMysqlRetention.number(coordinate.get("server_id")) : null;
             var recorded = intervals(saved);
             var transaction = transactionAt(verification, point, recordedServerId, recorded);
-            if (canUseGtid(verification, saved, transaction, recorded, recordedServerId)) return offset;
+            if (recordedServerId == null) verifyLegacyIdentity(coordinate, transaction);
+            if (canUseGtid(verification, saved, transaction, recorded)) return offset;
 
             // Request the verified GTID event by file so the server sends it independently of the
             // saved set. BEGIN still resets the event count at the original transaction boundary.
@@ -57,6 +65,8 @@ final class MysqlTransactionResume {
             replay.put("pos", transaction.position());
             document.put("offset", Map.of(partition.getKey(), json.toJson(replay)));
             return json.fromJson(json.toJson(document), offset.getClass());
+        } catch (UnsupportedCheckpoint unsupported) {
+            throw unreadable(connectorId, unsupported.getMessage());
         } catch (IllegalArgumentException | ClassCastException | ArithmeticException invalid) {
             // Parser failures can include the serialized checkpoint or a binlog event.
             throw unreadable(connectorId);
@@ -89,9 +99,12 @@ final class MysqlTransactionResume {
     }
 
     private static TapstateException unreadable(String connectorId) {
+        return unreadable(connectorId, "cannot verify the original MySQL binlog transaction for the saved row checkpoint");
+    }
+
+    private static TapstateException unreadable(String connectorId, String detail) {
         return new TapstateException(ConnectorError.POSITION_UNREADABLE,
-                Map.of("connector", connectorId, "detail",
-                        "cannot verify the original MySQL binlog transaction for the saved row checkpoint"), null);
+                Map.of("connector", connectorId, "detail", detail), null);
     }
 
     @FunctionalInterface
@@ -100,9 +113,9 @@ final class MysqlTransactionResume {
     }
 
     private static boolean canUseGtid(Evidence query, String saved, Transaction transaction,
-            Map<String, List<Interval>> recorded, long recordedServerId) throws InterruptedException {
+            Map<String, List<Interval>> recorded) throws InterruptedException {
         long last = lastGtid(recorded.getOrDefault(transaction.source(), List.of()));
-        String transactionGtid = transaction.source() + ":" + transaction.sequence();
+        String transactionGtid = transaction.gtid();
         var rows = query.read("SELECT @@GLOBAL.server_uuid AS source_uuid, @@GLOBAL.server_id AS source_id,"
                 + " @@GLOBAL.gtid_mode AS gtid_mode, GTID_SUBSET(" + literal(saved)
                 + ", @@GLOBAL.gtid_executed) AS owns_gtids, GTID_SUBSET(" + literal(transactionGtid)
@@ -114,7 +127,7 @@ final class MysqlTransactionResume {
                 || PdkMysqlRetention.number(server.get("owns_transaction")) != 1) throw unproven();
         // A replica can reuse a file coordinate while its events retain the original server ID.
         // Verify the connected source before either replay path trusts that coordinate.
-        if (recordedServerId != PdkMysqlRetention.number(server.get("source_id"))
+        if (transaction.serverId() != PdkMysqlRetention.number(server.get("source_id"))
                 || !transaction.source().equalsIgnoreCase((String) server.get("source_uuid"))) throw unproven();
         if (transaction.sequence() > last && last != 0 && transaction.precedingCovered()
                 && "ON".equals(server.get("gtid_mode"))
@@ -133,25 +146,65 @@ final class MysqlTransactionResume {
                 : contains(recorded, transaction.source(), preceding, preceding);
     }
 
-    private record Transaction(String source, long sequence, long position,
-            long precedingInSource, boolean precedingCovered) {}
+    private static void verifyLegacyIdentity(Map<?, ?> coordinate, Transaction transaction) {
+        // A GTID set describes history. Only a transaction ID ties these skip counts to an exact transaction.
+        if (!(coordinate.get("transaction_id") instanceof String id) || !transaction.gtid().equalsIgnoreCase(id)) {
+            throw new UnsupportedCheckpoint("the MySQL row checkpoint has no server ID or matching transaction ID");
+        }
+    }
+
+    private record Transaction(String source, long sequence, long position, long serverId,
+            long precedingInSource, boolean precedingCovered) {
+        String gtid() {
+            return source + ":" + sequence;
+        }
+    }
 
     private static Transaction transactionAt(Evidence query, PdkMysqlRetention.Point point,
-            long serverId, Map<String, List<Interval>> recorded) throws InterruptedException {
+            Long serverId, Map<String, List<Interval>> recorded) throws InterruptedException {
         long from = 4;
         var history = new TransactionHistory(recorded, serverId);
         while (from <= point.position()) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
             var page = query.read(point.eventsSql(from, PAGE_SIZE));
             if (page.isEmpty()) throw unproven();
-            for (var event : page) {
-                long end = nextPosition(point, from, event);
-                if (from == point.position()) return history.atBegin(event);
-                history.accept(from, event);
-                from = end;
-                if (from > point.position()) throw unproven();
-            }
+            var scanned = scanPage(point, from, page, history);
+            if (scanned.transaction() != null) return scanned.transaction();
+            from = scanned.next();
         }
         throw unproven();
+    }
+
+    private record ScanPage(long next, Transaction transaction) {}
+
+    private static ScanPage scanPage(PdkMysqlRetention.Point point, long from, List<Map<Object, Object>> page,
+            TransactionHistory history) {
+        long payloadEnd = -1;
+        for (var event : page) {
+            if (payloadEnd == from && payloadChild(point, event, payloadEnd)) continue;
+            long end = nextPosition(point, from, event);
+            if (COMPRESSED.equals(event.get("Event_type"))) {
+                requireCheckpointAfterPayload(point, end);
+                payloadEnd = end;
+            } else {
+                if (from == point.position()) return new ScanPage(from, history.atBegin(event));
+                if (end > point.position()) throw unproven();
+            }
+            history.accept(from, event);
+            from = end;
+        }
+        return new ScanPage(from, null);
+    }
+
+    private static void requireCheckpointAfterPayload(PdkMysqlRetention.Point point, long end) {
+        if (point.position() <= end) {
+            throw new UnsupportedCheckpoint("compressed MySQL transactions are not supported for row checkpoint replay");
+        }
+    }
+
+    private static boolean payloadChild(PdkMysqlRetention.Point point, Map<Object, Object> event, long end) {
+        return point.file().equals(event.get("Log_name")) && PdkMysqlRetention.number(event.get("Pos")) == end
+                && PdkMysqlRetention.number(event.get("End_log_pos")) == end;
     }
 
     private static long nextPosition(PdkMysqlRetention.Point point, long from, Map<Object, Object> event) {
@@ -163,20 +216,23 @@ final class MysqlTransactionResume {
 
     private static final class TransactionHistory {
         private final Map<String, List<Interval>> recorded;
-        private final long serverId;
+        private final Long serverId;
         private final Map<String, Long> lastInSource = new HashMap<>();
         private Transaction previous;
         private boolean precedingCovered;
 
-        private TransactionHistory(Map<String, List<Interval>> recorded, long serverId) {
+        private TransactionHistory(Map<String, List<Interval>> recorded, Long serverId) {
             this.recorded = recorded;
             this.serverId = serverId;
         }
 
         private Transaction atBegin(Map<Object, Object> event) {
             if (previous == null || !"Query".equals(event.get("Event_type"))
-                    || !"BEGIN".equals(event.get("Info"))
-                    || serverId != PdkMysqlRetention.number(event.get("Server_id"))) throw unproven();
+                    || previous.serverId() != PdkMysqlRetention.number(event.get("Server_id"))) throw unproven();
+            if (event.get("Info") instanceof String info && info.startsWith("XA START ")) {
+                throw new UnsupportedCheckpoint("MySQL XA transactions are not supported for row checkpoint replay");
+            }
+            if (!"BEGIN".equals(event.get("Info"))) throw unproven();
             return previous;
         }
 
@@ -189,6 +245,8 @@ final class MysqlTransactionResume {
                 prefix.forEach((source, ranges) -> lastInSource.put(source, lastGtid(ranges)));
             } else if ("Gtid".equals(type)) {
                 acceptGtid(position, event);
+            } else if ("Gtid_tagged".equals(type)) {
+                throw new UnsupportedCheckpoint(TAGGED);
             } else if ("Anonymous_Gtid".equals(type)) {
                 precedingCovered = false;
             }
@@ -196,11 +254,17 @@ final class MysqlTransactionResume {
 
         private void acceptGtid(long position, Map<Object, Object> event) {
             var gtid = GTID.matcher((String) event.get("Info"));
-            if (!gtid.matches()) throw unproven();
+            if (!gtid.matches()) {
+                if (event.get("Info") instanceof String info && TAGGED_GTID_INFO.matcher(info).matches()) {
+                    throw new UnsupportedCheckpoint(TAGGED);
+                }
+                throw unproven();
+            }
             String source = gtid.group(1).toLowerCase(Locale.ROOT);
             long sequence = Long.parseLong(gtid.group(2));
-            if (serverId == PdkMysqlRetention.number(event.get("Server_id"))) {
-                previous = new Transaction(source, sequence, position,
+            long eventServerId = PdkMysqlRetention.number(event.get("Server_id"));
+            if (serverId == null || serverId == eventServerId) {
+                previous = new Transaction(source, sequence, position, eventServerId,
                         lastInSource.getOrDefault(source, 0L), precedingCovered);
             }
             lastInSource.put(source, sequence);
@@ -222,6 +286,7 @@ final class MysqlTransactionResume {
             if (fields.length < 2 || !SOURCE_UUID.matcher(fields[0]).matches()) throw unproven();
             var intervals = result.computeIfAbsent(fields[0].toLowerCase(Locale.ROOT), ignored -> new ArrayList<>());
             for (int index = 1; index < fields.length; index++) {
+                if (TAG.matcher(fields[index]).matches()) throw new UnsupportedCheckpoint(TAGGED);
                 String[] bounds = fields[index].split("-", -1);
                 long first = Long.parseLong(bounds[0]);
                 long last = Long.parseLong(bounds[bounds.length - 1]);
@@ -248,6 +313,12 @@ final class MysqlTransactionResume {
 
     private static String literal(String text) {
         return "CONVERT(X'" + HexFormat.of().formatHex(text.getBytes(StandardCharsets.UTF_8)) + "' USING utf8mb4)";
+    }
+
+    private static final class UnsupportedCheckpoint extends RuntimeException {
+        private UnsupportedCheckpoint(String detail) {
+            super(detail);
+        }
     }
 
     private static IllegalArgumentException unproven() {

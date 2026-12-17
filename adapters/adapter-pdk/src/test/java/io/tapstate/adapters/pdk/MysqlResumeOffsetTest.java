@@ -322,6 +322,111 @@ class MysqlResumeOffsetTest {
     }
 
     @Test
+    void legacyCheckpointWithoutServerIdRequiresTheExactSavedTransaction() throws Exception {
+        Object saved = checkpointWithoutServerId(SOURCE + ":1-9", SOURCE + ":9");
+        assertThat(coordinate(MysqlTransactionResume.forReplay("mysql", saved, PARSER, verifiedHistory(19, 1))))
+                .containsEntry("pos", 72).doesNotContainKey("gtids");
+        assertThatThrownBy(() -> MysqlTransactionResume.forReplay("mysql", saved, PARSER, verifiedHistory(20, 1)))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ConnectorError.POSITION_UNREADABLE));
+
+        assertReplayRefused(checkpointWithoutServerId(SOURCE + ":1-9", ""), verifiedHistory(19, 1),
+                "no server ID or matching transaction ID");
+        assertReplayRefused(checkpointWithoutServerId(SOURCE + ":1-9", SOURCE + ":8"), verifiedHistory(19, 1),
+                "no server ID or matching transaction ID");
+    }
+
+    @Test
+    void xaCompressedAndTaggedCheckpointsAreRefusedWithSpecificReasons() throws Exception {
+        Object saved = checkpoint(SOURCE + ":1-9", 100, 2);
+        assertReplayRefused(saved, historyWith(event(100, 124, "Query", "XA START X'7769746E657373',X'',1")),
+                "XA transactions");
+        assertReplayRefused(saved, historyWith(event(100, 124, "Transaction_payload", "compression='ZSTD'")),
+                "compressed MySQL transactions");
+        for (String gtids : List.of(SOURCE + ":audit:1-9", SOURCE + ":1-8:audit:9")) {
+            assertReplayRefused(checkpoint(gtids, 100, 2), sql -> {
+                throw new AssertionError("an unsupported checkpoint must be refused before querying");
+            }, "tagged GTIDs");
+        }
+        assertReplayRefused(saved, sql -> List.of(event(4, 40, "Format_desc", ""),
+                event(40, 72, "Previous_gtids", SOURCE + ":1-8"),
+                event(72, 100, "Gtid_tagged", "SET @@SESSION.GTID_NEXT= '" + SOURCE + ":audit:9'")),
+                "tagged GTIDs");
+    }
+
+    @Test
+    void aPriorCompressedPayloadDoesNotObscureTheNextPhysicalTransaction() throws Exception {
+        var verified = verifiedHistory(19, 1);
+        var requests = new java.util.ArrayList<String>();
+        PdkMysqlRetention.Query query = sql -> {
+            requests.add(sql);
+            if (sql.startsWith("SELECT")) return verified.read(sql);
+            if (sql.contains("FROM 4 LIMIT")) return List.of(event(4, 40, "Format_desc", ""),
+                    event(40, 72, "Previous_gtids", SOURCE + ":1-7"),
+                    event(72, 100, "Gtid", "SET @@SESSION.GTID_NEXT= '" + SOURCE + ":8'"),
+                    event(100, 150, "Transaction_payload", "compression='ZSTD'"),
+                    event(150, 150, "Query", "BEGIN"),
+                    event(150, 180, "Gtid", "SET @@SESSION.GTID_NEXT= '" + SOURCE + ":9'"),
+                    event(180, 200, "Query", "BEGIN"));
+            throw new AssertionError(sql);
+        };
+        Object saved = checkpoint(SOURCE + ":1-9", 180, 2);
+        assertThat(coordinate(MysqlTransactionResume.forReplay("mysql", saved, PARSER, query)))
+                .containsEntry("pos", 150).doesNotContainKey("gtids");
+        assertThat(requests).hasSize(2);
+        assertThat(requests.getFirst()).endsWith("LIMIT 1024");
+    }
+
+    @Test
+    void binlogVerificationContinuesAtExactBoundariesAcrossLargePages() throws Exception {
+        var verifiesServer = verifiedHistory(19, 1);
+        var starts = new java.util.ArrayList<Integer>();
+        PdkMysqlRetention.Query query = sql -> {
+            if (sql.startsWith("SELECT")) return verifiesServer.read(sql);
+            var matcher = java.util.regex.Pattern.compile("FROM (\\d+) LIMIT (\\d+)$").matcher(sql);
+            assertThat(matcher.find()).isTrue();
+            int from = Integer.parseInt(matcher.group(1));
+            int limit = Integer.parseInt(matcher.group(2));
+            starts.add(from);
+            assertThat(limit).isEqualTo(1024);
+            var page = new java.util.ArrayList<Map<Object, Object>>();
+            for (int pos = from; page.size() < limit && pos <= 2054; pos++) {
+                if (pos == 5) page.add(event(pos, pos + 1, "Previous_gtids", SOURCE + ":1-8"));
+                else if (pos == 2053) page.add(event(pos, pos + 1, "Gtid",
+                        "SET @@SESSION.GTID_NEXT= '" + SOURCE + ":9'"));
+                else if (pos == 2054) page.add(event(pos, pos + 1, "Query", "BEGIN"));
+                else page.add(event(pos, pos + 1, "Table_map", ""));
+            }
+            return page;
+        };
+        var saved = checkpoint(SOURCE + ":1-9", 2054, 2);
+        assertThat(coordinate(MysqlTransactionResume.forReplay("mysql", saved, PARSER, query)))
+                .containsEntry("pos", 2053).doesNotContainKey("gtids");
+        assertThat(starts).containsExactly(4, 1028, 2052);
+    }
+
+    private static Object checkpointWithoutServerId(String gtids, String transactionId) throws Exception {
+        return offset("recorded", Map.of("{\"server\":\"recorded\"}", JSON.writeValueAsString(
+                Map.of("file", LOG, "pos", 100, "gtids", gtids, "event", 2, "row", 1,
+                        "transaction_id", transactionId))));
+    }
+
+    private static PdkMysqlRetention.Query historyWith(Map<Object, Object> start) {
+        return sql -> List.of(event(4, 40, "Format_desc", ""), event(40, 72, "Previous_gtids", SOURCE + ":1-8"),
+                event(72, 100, "Gtid", "SET @@SESSION.GTID_NEXT= '" + SOURCE + ":9'"), start);
+    }
+
+    private static void assertReplayRefused(Object saved, PdkMysqlRetention.Query query, String detail) throws Exception {
+        String before = JSON.writeValueAsString(saved);
+        assertThatThrownBy(() -> MysqlTransactionResume.forReplay("mysql", saved, PARSER, query))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ConnectorError.POSITION_UNREADABLE);
+                    assertThat(failure.getMessage()).contains(detail);
+                });
+        assertThat(JSON.writeValueAsString(saved)).isEqualTo(before);
+    }
+
+    @Test
     void aMysqlBinlogReadErrorStillRefusesThePosition() throws Exception {
         Object saved = checkpoint(SOURCE + ":1-9", 100, 2);
         assertThatThrownBy(() -> MysqlTransactionResume.forReplay("mysql", saved, PARSER, sql -> {
