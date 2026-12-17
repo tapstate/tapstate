@@ -18,7 +18,6 @@ import java.util.function.Supplier;
  * Each reader keeps its own state, including schema history, and its own isolated connector loader.
  */
 final class MysqlResumeOffset {
-    private static final String TYPE = "io.tapdata.connector.mysql.entity.MysqlStreamOffset";
     private static final String SERVER_NAME = "SERVER_NAME";
 
     private MysqlResumeOffset() {
@@ -33,7 +32,7 @@ final class MysqlResumeOffset {
             Supplier<JsonParser> parser, boolean allocateIdentity) {
         // No connector class is imported or scanned. Snapshot seams and every other offset retain
         // their original objects; this compatibility rule is specific to the MySQL offset contract.
-        if (offset == null || !TYPE.equals(offset.getClass().getName())) {
+        if (offset == null || !MysqlTransactionResume.TYPE.equals(offset.getClass().getName())) {
             return offset;
         }
         try {
@@ -52,15 +51,8 @@ final class MysqlResumeOffset {
                 throw new IllegalArgumentException("the MySQL offset name disagrees with its partition");
             }
 
-            Object identity = state.get(SERVER_NAME);
-            if (identity == null) {
-                if (!allocateIdentity) return null;
-                // A new node must not borrow the other reader's state or logical identity. Publishing
-                // its own name before streamRead lets the connector and this offset agree on one name.
-                String proposed = UUID.randomUUID().toString();
-                Object incumbent = state.putIfAbsent(SERVER_NAME, proposed);
-                identity = incumbent == null ? proposed : incumbent;
-            }
+            Object identity = readerIdentity(state, allocateIdentity);
+            if (identity == null) return null;
             if (!(identity instanceof String reader) || reader.isBlank()) {
                 throw new TapstateException(ConnectorError.STATE_UNREADABLE,
                         Map.of("detail", "the MySQL reader identity is not a non-blank string"), null);
@@ -83,5 +75,13 @@ final class MysqlResumeOffset {
                     Map.of("connector", connectorId, "detail", "cannot bind MySQL offset to its reader: "
                             + String.valueOf(failure.getMessage())), failure);
         }
+    }
+    private static Object readerIdentity(KVMap<Object> state, boolean allocateIdentity) {
+        Object identity = state.get(SERVER_NAME);
+        if (identity != null || !allocateIdentity) return identity;
+        // A new node keeps its own logical identity and schema history.
+        String proposed = UUID.randomUUID().toString();
+        Object incumbent = state.putIfAbsent(SERVER_NAME, proposed);
+        return incumbent == null ? proposed : incumbent;
     }
 }
