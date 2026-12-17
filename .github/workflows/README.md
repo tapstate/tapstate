@@ -429,6 +429,21 @@ leaves **Maintenance tag** empty and selects the bump.
   mainline `patch` counts up from it. For example, bringing `v0.9.2` into
   `main` lets the next mainline patch use `v0.9.3`.
 
+## Nightly shared delivery
+
+When a pull request also delivers independently tracked Nightly issues, list
+the member issues in the pull request description using `Refs #123`. The
+Development primary follows the normal pull request process. After merge,
+reconcile the registered members in Nightly using the exact merge commit and
+the original target inventory. A passing ordinary PR check does not close
+those members.
+
+Maintainers can manually dispatch Shared delivery verification from the
+published PR branch to inspect JUnit reports for a previously approved target
+scope. This optional evidence workflow does not feed docs-impact or the normal
+merge checks. Its review artifact includes per-issue advisory results and a
+legacy-format draft for the corresponding candidate when all cases pass.
+
 ## Test placement
 
 Add new tests to the existing Maven reactor. Classify a new test or a material
