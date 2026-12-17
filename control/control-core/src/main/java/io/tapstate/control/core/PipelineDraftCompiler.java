@@ -2114,13 +2114,13 @@ public final class PipelineDraftCompiler {
             if (!regex) {
                 return sourceId + "." + table;
             }
-            return "/" + Pattern.quote(sourceId) + "\\."
-                    + scopedTablePattern(Objects.requireNonNull(table, "table")) + "/";
+            return "/" + Pattern.quote(sourceId) + "\\." + scopedTablePattern(table) + "/";
         }
 
         private static String scopedTablePattern(String selectedTable) {
-            String pattern = isRegexReference(selectedTable)
-                    ? selectedTable.substring(1, selectedTable.length() - 1) : selectedTable;
+            String nonNullTable = Objects.requireNonNull(selectedTable, FIELD_TABLE);
+            String pattern = isRegexReference(nonNullTable)
+                    ? nonNullTable.substring(1, nonNullTable.length() - 1) : nonNullTable;
             List<String> alternatives = topLevelAlternatives(pattern);
             return alternatives.size() == 1 ? withoutOuterAnchors(pattern)
                     : "(?:" + alternatives.stream().map(SourceTableSelection::withoutOuterAnchors)
