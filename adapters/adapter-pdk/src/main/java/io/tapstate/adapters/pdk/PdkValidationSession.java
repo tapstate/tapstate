@@ -318,8 +318,8 @@ final class PdkValidationSession {
                         PdkBsonDecimal.usesBsonModel(artifact.className()));
                 var admittedDecoder = Objects.requireNonNull(admission.prepare(model, codecs), "admitted decoder");
                 var modelFields = model.getNameFieldMap();
-                if (modelFields == null || scan instanceof Scan direct && direct.bindAfterDiscovery()
-                        && !modelFields.keySet().containsAll(scan.ascendingKeys())) throw protocol();
+                // Paired binding can defer this check through discovery, but admission is now complete.
+                if (modelFields == null || !modelFields.keySet().containsAll(scan.ascendingKeys())) throw protocol();
                 decoder = raw -> {
                     ValidationValues.Row decoded = admittedDecoder.decode(raw);
                     if (scan instanceof Lookup lookup) {

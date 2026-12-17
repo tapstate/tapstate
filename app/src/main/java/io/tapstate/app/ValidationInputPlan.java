@@ -105,7 +105,7 @@ final class ValidationInputPlan {
     /** A lower bound on the simultaneous readers for a single physical Union, independent of current load. */
     static ValidationEvaluation.Finding unionCapacity(NativeValidationMetadata.Scope scope, ValidationDeclarations.Inspection output,
             ValidationTaskSpec.Mapping mapping, ValidationTaskCompiler.Confirmation confirmed,
-            List<ValidationEvaluation.Input> inputs, boolean checkBranchLimit) {
+            List<ValidationEvaluation.Input> inputs, boolean newBinding) {
         int branches = output.routes().size();
         boolean count = scope.method() == ValidationMethod.COUNT;
         if (output.sync() == null || branches < 2 || branches > ValidationOperatorBinding.MAX_RELATIONS + 1
@@ -114,9 +114,9 @@ final class ValidationInputPlan {
         long limit = count ? ValidationMemberResources.processByteLimit() / (1024 * 1024)
                 : NativeValidationOwnerReservations.ROW_CONNECTIONS_PER_TABLE;
         if (count && output.sync().writeMode() == WriteMode.APPEND) return null;
-        if (required <= limit && (!checkBranchLimit || branches <= ValidationSelectedDeclarations.MAX_UNION_INPUTS)) return null;
-        var step = ValidationSelectedDeclarations.singleOperator(output).orElse(null);
-        if (step == null || !(step.body() instanceof TransformBody.Union)) return null;
+        if (required <= limit && (!newBinding || branches <= ValidationSelectedDeclarations.MAX_UNION_INPUTS)) return null;
+        var step = ValidationSelectedDeclarations.terminalUnionShape(output).orElse(null);
+        if (step == null || (!newBinding && output.steps().size() != 1)) return null;
 
         var target = inputs.getLast();
         if (!"TARGET".equals(target.role()) || !Boolean.TRUE.equals(target.present())
@@ -126,9 +126,8 @@ final class ValidationInputPlan {
 
         var sources = new HashSet<List<String>>();
         for (var route : output.routes()) {
-            if (route.table() == null || route.steps().size() != 1 || !route.steps().getFirst().id().equals(step.id())
-                    || !TableRename.apply(route.table(), output.sync().rename()).equals(target.table())
-                    || !sources.add(List.of(route.source(), route.table()))) return null;
+            if (!TableRename.apply(route.table(), output.sync().rename()).equals(target.table())) return null;
+            sources.add(List.of(route.source(), route.table()));
         }
         for (var input : inputs.subList(0, branches)) {
             if (!sources.remove(List.of(input.sourceId(), input.table()))) return null;

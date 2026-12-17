@@ -31,7 +31,8 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
             boolean hasOperators=!scope.declarations().operatorMappings().isEmpty();
             boolean countUnavailable=request.method()==ValidationMethod.COUNT&&scope.mappings().stream()
                     .anyMatch(value->missingNativeCount(value.source())||missingNativeCount(value.target()));
-            boolean canCompile=!countUnavailable&&(request.method()==ValidationMethod.COUNT||!confirmations.isEmpty());
+            boolean needsConfirmation = request.method() != ValidationMethod.COUNT && confirmations.isEmpty();
+            boolean canCompile = !countUnavailable && !needsConfirmation;
             if(request.inspectMetadata()&&!confirmations.isEmpty()){
                 if(hasOperators)ValidationTaskCompiler.verifyConfirmedMappings(scope,confirmations);
                 else ValidationTaskCompiler.compile(scope,confirmations,request.previous());
@@ -85,10 +86,14 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                 if(observed!=null&&(missingNativeCount(observed.source())||missingNativeCount(observed.target()))){
                     addCountFinding(findings,declared.mapping().source(),observed.source());
                     addCountFinding(findings,declared.mapping().target(),observed.target());
-                    readiness=findings.stream().anyMatch(item->ValidationError.FULL_EXACT_COUNT_UNAVAILABLE.code().equals(item.code()))
-                            ?ValidationEvaluation.Readiness.UNAVAILABLE:ValidationEvaluation.Readiness.WRITE_DISABLED;
-                    if(readiness==ValidationEvaluation.Readiness.WRITE_DISABLED)
+                    if (findings.stream().anyMatch(item -> ValidationError.FULL_EXACT_COUNT_UNAVAILABLE.code().equals(item.code()))) {
+                        readiness = ValidationEvaluation.Readiness.UNAVAILABLE;
+                    } else if (!scope.writesEnabled()) {
+                        readiness = ValidationEvaluation.Readiness.WRITE_DISABLED;
                         findings.add(writesDisabled(request.selection().pipelineId()));
+                    } else {
+                        readiness = ValidationEvaluation.Readiness.NOT_CHECKED;
+                    }
                 }
                 mappings.add(new ValidationEvaluation.Mapping(declared.mapping().mappingId(),source,target,readiness,findings));
             }
@@ -200,7 +205,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
                         Map.of("limit","validation.evaluationProjection"),null);
                 mappings.add(new ValidationEvaluation.Mapping(mapping.mappingId(),source,target,
                         unavailable?ValidationEvaluation.Readiness.UNAVAILABLE:compiled!=null&&request.inspectMetadata()?ValidationEvaluation.Readiness.AVAILABLE:
-                                !enabled?ValidationEvaluation.Readiness.WRITE_DISABLED:!canCompile?ValidationEvaluation.Readiness.KEY_CONFIRMATION_REQUIRED:
+                                !enabled?ValidationEvaluation.Readiness.WRITE_DISABLED:needsConfirmation?ValidationEvaluation.Readiness.KEY_CONFIRMATION_REQUIRED:
                                 ValidationEvaluation.Readiness.NOT_CHECKED,findings,relations,replayRules,inputs));
             }
             var byId=new HashMap<String,ValidationEvaluation.Mapping>();mappings.forEach(mapping->byId.put(mapping.id(),mapping));

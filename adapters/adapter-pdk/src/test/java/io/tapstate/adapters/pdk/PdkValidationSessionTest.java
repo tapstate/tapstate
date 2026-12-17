@@ -596,6 +596,41 @@ import java.util.concurrent.TimeoutException;
         assertThat(probe.stops.get()).isPositive();
     }
 
+    @Test void losingASortFieldDuringAdmissionPreventsTheQuery() {
+        var probe = new Probe("changed", "normal");
+        try (var io = Executors.newSingleThreadExecutor();
+             var cursor = scan(probe, io, (model, codecs) -> {
+                 var decoded = decoder(model, codecs);
+                 var changed = new java.util.LinkedHashMap<>(model.getNameFieldMap());
+                 assertThat(changed.remove("id")).isNotNull();
+                 model.setNameFieldMap(changed);
+                 return decoded;
+             }, () -> {})) {
+            assertCode(cursor, ValidationError.READ_PROTOCOL_VIOLATION);
+        }
+        assertThat(probe.queries).hasValue(0);
+    }
+
+    @Test @org.junit.jupiter.api.Timeout(15)
+    void aMissingPreparedSortKeyIsVisibleToThePairBeforeConfirmation() throws Exception {
+        var probe = new Probe("missing", "normal");
+        try (var io = Executors.newSingleThreadExecutor();
+             var scan = new PdkValidationReads.PreparedScan(
+                     new io.tapstate.spi.store.ConnectionConfig("input", "fixture", probe.settings()),
+                     hashedArtifact(), "c".repeat(64), "records", List.of("gone"), PdkValidationReads.ModelScope.STRUCTURAL,
+                     () -> {}, io, decodeIo, 2, LIMITS)) {
+            scan.discover();
+            assertThat(scan.metadata().model().fields()).extracting(field -> field.name()).doesNotContain("gone");
+            var key = new ValidationKeyBinding.Component(List.of("gone"), ValidationKey.Kind.EXACT_NUMBER,
+                    java.util.Set.of("exact-number"));
+            assertThatThrownBy(() -> scan.confirm(List.of(key))).isInstanceOfSatisfying(TapstateException.class, error -> {
+                assertThat(error.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED);
+                assertThat(error.args()).containsEntry("field", "gone").containsEntry("rule", "key-model-unknown");
+            });
+        }
+        assertThat(probe.queries).hasValue(0);
+    }
+
     @Test void missingProjectedModelFieldFailsBeforeAdmissionOrQuery() {
         var probe = new Probe("missing", "normal");
         AtomicInteger admissions = new AtomicInteger();

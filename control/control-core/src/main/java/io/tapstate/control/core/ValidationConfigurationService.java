@@ -124,6 +124,11 @@ public final class ValidationConfigurationService {
                                     && !item.code().equals(ValidationError.FULL_BINDING_UNVERIFIED.code())).findFirst()
                             .or(() -> mappings.stream().flatMap(mapping -> mapping.findings().stream())
                                     .filter(item -> item.code().equals(ValidationError.FULL_WRITE_DISABLED.code())).findFirst());
+                    if (finding.isEmpty() && checked.method == ValidationMethod.COUNT) {
+                        finding = mappings.stream().filter(mapping -> mapping.readiness() == ValidationEvaluation.Readiness.NOT_CHECKED)
+                                .flatMap(mapping -> mapping.findings().stream())
+                                .filter(item -> item.code().equals(ValidationError.FULL_BINDING_UNVERIFIED.code())).findFirst();
+                    }
                     return new Saved("PRECHECK_REQUIRED",null,null,finding.map(item->new Finding(item.code(),item.params())).orElse(null));
                 }
                 var view=evaluated.view();if(!command.fingerprint().equals(view.fingerprint()))return new Saved("CONFLICT",view.fingerprint(),null);

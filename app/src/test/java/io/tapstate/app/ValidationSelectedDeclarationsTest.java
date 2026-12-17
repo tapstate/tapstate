@@ -1,5 +1,7 @@
 package io.tapstate.app;
 
+import io.tapstate.control.core.AuditGate;
+import io.tapstate.control.core.ValidationConfigurationService;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.model.*;
@@ -206,6 +208,21 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void filtersBeforeTheSameUnionKeepTheProvenCapacityRequirement() {
+        for (var method : ValidationMethod.values()) {
+            for (int branches : List.of(5, method == ValidationMethod.COUNT ? 16 : 8)) {
+                var direct = unionPreflight(branches, method, "upsert", true);
+                var filtered = unionPreflight(branches, method, "upsert", true, "filters");
+                assertThat(filtered.findings()).as("%s, %d branches", method, branches).isEqualTo(direct.findings());
+                assertThat(filtered.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
+                assertThat(unionPreflight(branches, method, "upsert", false, "filters").readiness())
+                        .isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+            }
+        }
+        assertThat(unionPreflight(5, ValidationMethod.COUNT, "append", true, "filters").readiness())
+                .isEqualTo(ValidationEvaluation.Readiness.NOT_CHECKED);
+    }
+
     @Test void unionCapacityUsesTheRequiredPlanAndNeverInfersContentionFromBranchCountAlone() {
         for (var method : List.of(ValidationMethod.UNIQUE_KEY, ValidationMethod.FULL_COLUMN)) {
             var excess = unionPreflight(8, method, "upsert", true);
@@ -246,12 +263,19 @@ class ValidationSelectedDeclarationsTest {
     private static ValidationEvaluation.Mapping unionPreflight(int branches, ValidationMethod method, String mode,
                                                                 boolean complete, String fault) {
         var names = java.util.stream.IntStream.range(0, branches).mapToObj(i -> i == 0 ? "orders" : "s" + i).toList();
-        var sources = String.join(", ", names.stream().map(name -> "input." + name).toList());
+        var filters = new StringBuilder();
+        var sources = String.join(", ", names.stream().map(name -> {
+            if (!fault.equals("filters")) return "input." + name;
+            filters.append("  - {id: kept_").append(name).append(", from: input.").append(name)
+                    .append(", type: filter, expr: 'after.id > 0'}\n");
+            return "kept_" + name;
+        }).toList());
         var rename = String.join(", ", names.stream().skip(1).map(name -> name + ": orders").toList());
         var declaration = inputs("""
-                transforms: [{id: merged, type: union, from: [%s]}]
+                transforms:
+                %s  - {id: merged, type: union, from: [%s]}
                 serve: {from: merged, sync: [{id: out, source: target, write_mode: %s, rename: {map: {%s}}}]}
-                """.formatted(sources, mode, rename), false, names.stream().map(TableRef::literal).map(TableRef.class::cast).toList());
+                """.formatted(filters, sources, mode, rename), false, names.stream().map(TableRef::literal).map(TableRef.class::cast).toList());
         return evaluateUnion(declaration, names, method, complete, fault);
     }
 
@@ -869,6 +893,52 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void unboundOrderedCountAndItsSiblingDoNotRequestWriteAccessOrKeyConfirmation() {
+        var original = inputs("""
+                transforms: [{id: priced, type: map, from: input.items, fields: {price: $amount}}]
+                serve: {from: [input.orders, priced], sync: [{id: out, source: target}]}
+                """, false);
+        var choices = List.of(choice("orders"), choice("items"));
+        var selected = ValidationSelectedDeclarations.preflight(original, choices);
+        var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        org.mockito.Mockito.when(scope.method()).thenReturn(ValidationMethod.COUNT);
+        org.mockito.Mockito.when(scope.writesEnabled()).thenReturn(true);
+        var id = choices.getFirst().mappingId();
+        var source = new NativeValidationMetadata.Side(null, null, "a".repeat(64),
+                new PdkValidationCounts.Capabilities(null, false, true));
+        var target = new NativeValidationMetadata.Side(null, PdkValidationCounts.Operation.PARTITION_FILTER, "b".repeat(64));
+        org.mockito.Mockito.when(scope.mappings()).thenReturn(List.of(new NativeValidationMetadata.Mapping(id, source, target)));
+        org.mockito.Mockito.when(scope.inputs(id)).thenReturn(List.of(
+                new ValidationEvaluation.Input("SOURCE", "input", "source_db", "source_schema", "orders",
+                        "a".repeat(64), true, false, false, false, true, false, List.of(), "ORDERED_SCAN"),
+                new ValidationEvaluation.Input("TARGET", "target", "target_db", null, "orders",
+                        "b".repeat(64), true, true, false, false, false, false, List.of(), "NATIVE_COUNT")));
+        var reader = org.mockito.Mockito.mock(NativeValidationMetadata.class);
+        var clock = java.time.Clock.fixed(java.time.Instant.EPOCH, java.time.ZoneOffset.UTC);
+        org.mockito.Mockito.when(reader.inspect(original.selection(), choices, ValidationMethod.COUNT, Map.of(),
+                clock.instant().plusSeconds(45), true)).thenReturn(scope);
+        var tasks = org.mockito.Mockito.mock(ValidationTaskStore.class);
+        var service = new ValidationConfigurationService("cluster", tasks, new NativeValidationEvaluation(reader),
+                new ValidationScheduleCalculator(), new AuditGate(event -> {}, clock), clock);
+        var request = new ValidationConfigurationService.Input("flow", "task", UUID.randomUUID().toString(), "0",
+                "COUNT", choices.stream().map(c -> new ValidationConfigurationService.Choice(
+                        c.mappingId(), c.outputId(), c.sourceId(), c.table())).toList(), Map.of());
+        var refused = service.save("operator", new ValidationConfigurationService.Save(request, "a".repeat(64),
+                UUID.randomUUID().toString(), 10, null, false));
+        assertThat(refused.outcome()).isEqualTo("PRECHECK_REQUIRED");
+        org.mockito.Mockito.verify(tasks, org.mockito.Mockito.never()).createFresh(org.mockito.ArgumentMatchers.any());
+        try (var result = service.evaluate(request)) {
+            assertThat(result.view().fingerprint()).isNull();
+            var mappings = result.view().mappings();
+            assertThat(mappings).extracting(ValidationConfigurationService.Mapping::readiness).containsExactly("NOT_CHECKED", "NOT_CHECKED");
+            for (var mapping : mappings)
+                assertThat(mapping.findings()).extracting(ValidationConfigurationService.Finding::code)
+                        .containsExactly(ValidationError.FULL_BINDING_UNVERIFIED.code());
+            assertThat(refused.finding()).isEqualTo(mappings.getFirst().findings().getFirst());
+        }
+    }
+
     @Test void countPreflightDistinguishesARetainedBatchPlanFromIncompatibleWritersAndMissingReads() {
         var selected = ValidationSelectedDeclarations.preflight(inputs(
                 "serve: {from: input.orders, sync: [{id: out, source: target}]}", false), List.of(choice("orders")));
@@ -1346,6 +1416,60 @@ class ValidationSelectedDeclarationsTest {
     private static List<ValidationEvaluation.Finding> memberFindings(String predicate, ValidationMethod method,
                                                                    List<ValidationEvaluation.Index> keys) {
         return memberInspection("as: array, path: items, arrayKey: [id]", predicate, method, keys).evidence().findings();
+    }
+
+    @Test void flatIdentityIsBoundOnlyWhenTheChildKeyIsObservableOnTheTarget() {
+        for (boolean visible : List.of(true, false)) {
+            var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                    transforms:
+                      - id: assembled
+                        type: nest
+                        from: {o: input.orders, i: input.items}
+                        root:
+                          from: o
+                          key: [id]
+                          embed: [{from: i, key: [item_id], on: {owner: id}, as: flat}]
+                    serve: {from: assembled, sync: [{id: out, source: target}]}
+                    """, false), List.of(choice("orders")));
+            var draft = selected.operatorMappings().getFirst();
+            var id = draft.mappingId();
+            var declaration = ValidationNestPreflight.declare(selected.mapping(id), draft, selected.artifacts()).orElseThrow();
+            var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+            org.mockito.Mockito.when(scope.method()).thenReturn(ValidationMethod.UNIQUE_KEY);
+            org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+            var models = new LinkedHashMap<String, NativeValidationMetadata.Side>();
+            var inputs = new ArrayList<ValidationEvaluation.Input>();
+            for (var alias : List.of("o", "i", "out")) {
+                boolean target = alias.equals("out");
+                boolean child = alias.equals("i");
+                var table = target ? draft.target() : declaration.inputs().get(alias);
+                var primary = List.of(child ? "item_id" : "id");
+                var columns = child ? List.of("item_id", "owner") : target && visible ? List.of("id", "item_id") : primary;
+                var fields = columns.stream().map(name -> new io.tapstate.spi.store.SourceField(name, "BIGINT",
+                        io.tapstate.core.common.TapstateType.INT64)).toList();
+                var model = new io.tapstate.spi.store.SourceTable(table.table(), fields, primary, List.of());
+                var metadata = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
+                        new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound", "codec"));
+                var side = new NativeValidationMetadata.Side(metadata, null, (target ? "b" : "a").repeat(64));
+                if (!target) models.put(alias, side);
+                org.mockito.Mockito.when(scope.operatorModel(table)).thenReturn(side);
+                if (alias.equals("o")) org.mockito.Mockito.when(scope.operatorModel(draft.source())).thenReturn(side);
+                inputs.add(new ValidationEvaluation.Input(target ? "TARGET" : child ? "DEPENDENCY" : "SOURCE",
+                        table.sourceId(), table.database(), table.schema(), table.table(), side.artifactHash(),
+                        true, true, true, false, true, true, List.of(new ValidationEvaluation.Index(primary, true)), "ORDERED_SCAN"));
+            }
+            var inspected = ValidationNestPreflight.inspect(declaration, models, ValidationMethod.UNIQUE_KEY, inputs);
+            assertThat(inspected.evidence().findings()).isEmpty();
+            org.mockito.Mockito.when(scope.inputs(id)).thenReturn(inputs);
+            org.mockito.Mockito.when(scope.relations(id)).thenReturn(inspected.evidence());
+            var confirmed = new ValidationTaskCompiler.Confirmation(UUID.randomUUID(), List.of(new ValidationTaskCompiler.Pair("id", "id")));
+            var compiled = ValidationOperatorCompiler.compile(scope, Map.of(id, confirmed), null, List.of(id));
+            var mapping = compiled.comparison().mappings().getFirst();
+            var relation = mapping.operator().relations().getFirst();
+            assertThat(relation.sourceMemberKey()).isEqualTo(relation.targetMemberKey());
+            assertThat(relation.targetMemberKey().stream().map(part -> part.path()).toList())
+                    .isEqualTo(visible ? List.of(List.of("item_id")) : List.of());
+        }
     }
 
     @Test void liftedFilterRequiresOneOwnerAndOnlyTheRollupsItUses() {
