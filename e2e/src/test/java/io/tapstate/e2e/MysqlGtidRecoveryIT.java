@@ -100,7 +100,6 @@ class MysqlGtidRecoveryIT {
                     config: {uri: "%s"}
                     """.formatted(targetUri);
             var target = EndpointAddress.uri(targetUri);
-            String original;
             try (var server = Tiers.IN_PROCESS.launch(storage, storage.connectorDirectory())) {
                 var control = new ControlPlane(server.baseUrl());
                 storage.loginAndAwaitBusiness(control);
@@ -111,7 +110,7 @@ class MysqlGtidRecoveryIT {
                 control.discoverSchema("gtid_source", "mysql",
                         Map.of("host", host, "port", port, "database", database, "username", username, "password", password));
                 control.lifecycle(FIRST, LifecycleVerb.START);
-                original = awaitSnapshot(control, FIRST, null);
+                awaitSnapshot(control, FIRST, null);
                 sql.execute("START TRANSACTION");
                 sql.execute("UPDATE orders SET region='checkpoint-a' WHERE id=3");
                 sql.execute("UPDATE orders SET region='checkpoint-b' WHERE id=1");
@@ -125,12 +124,12 @@ class MysqlGtidRecoveryIT {
             sql.execute("UPDATE orders SET region='while-stopped' WHERE id=1");
             sql.execute("DELETE FROM orders WHERE id=2");
             sql.execute("UPDATE orders SET region='resumed-control' WHERE id=3");
-            verifyRestartedServer(storage, mongo, target, cliHome, sql, original, source, sink);
+            verifyRestartedServer(storage, mongo, target, cliHome, sql, source, sink);
         }
     }
 
     private static void verifyRestartedServer(PreparedNativeStore storage, MongoEndpoints mongo, EndpointAddress target,
-            Path cliHome, Statement sql, String original, String source, String sink) throws Exception {
+            Path cliHome, Statement sql, String source, String sink) throws Exception {
         try (var server = Tiers.IN_PROCESS.launch(storage, storage.connectorDirectory())) {
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
@@ -146,8 +145,9 @@ class MysqlGtidRecoveryIT {
             sql.execute("UPDATE orders SET region='after-restart' WHERE id=1");
             awaitRows(control, FIRST, mongo, target, "after-restart", "resumed-control");
 
+            String beforeRerun = awaitSnapshot(control, FIRST, null);
             restart(server, cliHome, FIRST, true);
-            awaitSnapshot(control, FIRST, original);
+            awaitSnapshot(control, FIRST, beforeRerun);
             assertUpdateAndDelete(control, FIRST, sql, mongo, target, "after-rerun");
 
             String firstArtifact = control.contentHash(FIRST);

@@ -9,7 +9,10 @@ import io.tapdata.entity.utils.JsonParser;
 import io.tapdata.entity.utils.cache.KVMap;
 import io.tapstate.core.common.RetryPolicy;
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.common.FailureFact;
+import io.tapstate.core.event.Envelope;
 import io.tapstate.spi.capture.CaptureConfig;
+import io.tapstate.spi.capture.CaptureStartedListener;
 import io.tapstate.spi.capture.CaptureStart;
 import io.tapstate.spi.capture.SourcePosition;
 import java.io.IOException;
@@ -22,7 +25,10 @@ import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -292,10 +298,17 @@ class MysqlResumeOffsetTest {
     void firstResumeRetriesAQueryDisconnectBeforeStartingTheReader(@TempDir Path dir) throws Exception {
         String channel = "resume-query-" + java.util.UUID.randomUUID();
         AtomicInteger historyReads = new AtomicInteger();
+        var deadlines = new LinkedBlockingQueue<Runnable>();
         PdkMysqlRetention.Query evidence = verifiedHistory(19, 1);
         Function<String, List<Map<Object, Object>>> query = sql -> {
-            if (sql.startsWith("SHOW") && historyReads.incrementAndGet() == 1) {
-                throw new UncheckedIOException(new IOException("source disconnected during verification"));
+            if (sql.startsWith("SHOW")) {
+                if (historyReads.incrementAndGet() == 1) {
+                    throw new UncheckedIOException(new IOException("source disconnected during verification"));
+                }
+                // A timer that was already dispatched can wake during the next attempt.
+                var stale = deadlines.poll();
+                assertThat(stale).isNotNull();
+                stale.run();
             }
             try {
                 return evidence.read(sql);
@@ -310,13 +323,66 @@ class MysqlResumeOffsetTest {
         var delivered = new CountDownLatch(1);
         System.getProperties().put(channel, query);
         try (var port = new PdkCapturePort(id -> ref, new HeapKeyedState(), Duration.ofMillis(500))
-                .withReadRetries(operation -> new RetryPolicy(true, Duration.ofMillis(750), Duration.ofSeconds(3)));
+                .withReadRetries(operation -> new RetryPolicy(true, Duration.ofMillis(750), Duration.ofSeconds(3)))
+                .withStreamRecoveryScheduler((deadline, action) -> {
+                    deadlines.add(action);
+                    return () -> {};
+                });
              var prepared = port.withStreamPreparation(actual -> {});
              var subscription = prepared.cdc(new CaptureConfig("mysql", Map.of(), List.of("t1")),
                      CaptureStart.resume(position), (events, next) -> delivered.countDown())) {
             assertThat(delivered.await(5, TimeUnit.SECONDS)).isTrue();
             assertThat(historyReads).hasValue(2);
         } finally {
+            System.getProperties().remove(channel);
+        }
+    }
+
+    @Test
+    void aBlockedBinlogQueryTimesOutWithoutPublishingAStartOrCheckpoint(@TempDir Path dir) throws Exception {
+        String channel = "resume-blocked-query-" + java.util.UUID.randomUUID();
+        var release = new CompletableFuture<Void>();
+        var evidence = verifiedHistory(19, 1);
+        Function<String, List<Map<Object, Object>>> query = sql -> {
+            release.join();
+            try {
+                return evidence.read(sql);
+            } catch (Throwable unexpected) {
+                throw new AssertionError(unexpected);
+            }
+        };
+        var jar = Synthetic.resumeVerificationSource(dir, channel);
+        var ref = new ConnectorRef(List.of(jar, offsetJar), "synthetic.ResumeVerificationSource", "2.0.8", null);
+        var saved = checkpoint(SOURCE + ":1-9", 100, 2);
+        var position = new SourcePosition(ConnectorOffsetCodec.toToken("mysql", saved));
+        var notifications = new LinkedBlockingQueue<Object>();
+        System.getProperties().put(channel, query);
+        try (var port = new PdkCapturePort(id -> ref, new HeapKeyedState(), Duration.ofMillis(500));
+             var prepared = port.withStreamPreparation(actual -> {});
+             var subscription = prepared.cdc(new CaptureConfig("mysql", Map.of(), List.of("t1")),
+                     CaptureStart.resume(position), new CaptureStartedListener() {
+                         @Override public void onStart(SourcePosition start) {
+                             notifications.add(start);
+                         }
+                         @Override public void onBatch(List<Envelope> events, Optional<SourcePosition> next) {
+                             notifications.add(events);
+                         }
+                         @Override public void onFailure(FailureFact failure) {
+                             notifications.add(failure.cause());
+                         }
+                     })) {
+            try {
+                assertThat(notifications.poll(5, TimeUnit.SECONDS)).isInstanceOfSatisfying(
+                        TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(ConnectorError.POSITION_UNREADABLE);
+                            assertThat(failure.getMessage()).contains("verification timed out");
+                        });
+            } finally {
+                release.complete(null);
+            }
+            assertThat(notifications.poll(750, TimeUnit.MILLISECONDS)).isNull();
+        } finally {
+            release.complete(null);
             System.getProperties().remove(channel);
         }
     }

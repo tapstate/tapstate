@@ -1552,14 +1552,15 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             CdcCapabilitiesObserver observer) {
         var interrupted = new AtomicReference<Throwable>();
         var captured = new AtomicReference<PdkConnector.CapturedReadFailure>();
+        var verification = new ReplayVerification(listener, delivery);
         try {
             Map<String, TapTable> tables = connector.underLoader(
                     () -> prepareStreamForRead(connector, config, delivery, interrupted, captured));
             if (!prepareStreamHost(config, tables, delivery, preflight) || delivery.closed) return;
             // The metadata deadline does not govern binlog verification or its retry interval.
             if (preflight != null) preflight.complete(null);
-            Object replay = verifiedReplay(connector, resumeAt, delivery, interrupted, captured);
-            if (delivery.closed) return;
+            Object replay = verifiedReplay(connector, resumeAt, verification, interrupted, captured);
+            if (!verification.canContinue()) return;
             Throwable downstreamFailure = connector.underLoader(() -> {
                 if (delivery.closed) return null;
                 // streamRead is handed only stream names, so the connector reads each changed table's
@@ -1594,21 +1595,22 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             });
             if (downstreamFailure != null) throw downstreamFailure;
         } catch (Throwable failure) {
-            reportStreamFailure(connector, listener, preflight, delivery, recovery, interrupted, captured.get(), failure);
+            verification.reportFailure(connector, preflight, recovery, interrupted, captured.get(), failure);
         }
     }
 
-    private Object verifiedReplay(PdkConnector connector, Object resumeAt, CdcDelivery delivery,
+    private Object verifiedReplay(PdkConnector connector, Object resumeAt, ReplayVerification verification,
             AtomicReference<Throwable> interrupted,
             AtomicReference<PdkConnector.CapturedReadFailure> captured) throws Throwable {
         if (resumeAt == null || !MysqlTransactionResume.TYPE.equals(resumeAt.getClass().getName())) return resumeAt;
         return connector.underLoader(() -> {
             try {
-                return replayWithRetry(connector, resumeAt, delivery);
+                return replayWithRetry(connector, resumeAt, verification);
             } catch (TapstateException failure) {
-                recordStreamFailureFact(connector, delivery, captured, failure);
+                if (verification.expired()) throw failure;
+                recordStreamFailureFact(connector, verification.delivery, captured, failure);
                 if (failure.code() == ConnectorError.CAPTURE_FAILED
-                        && !delivery.closed && streamReopening.getAsBoolean()
+                        && !verification.delivery.closed && streamReopening.getAsBoolean()
                         && retryableStream(connector, failure.getCause())) {
                     interrupted.set(failure);
                 }
@@ -1617,21 +1619,78 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
         });
     }
 
-    private Object replayWithRetry(PdkConnector connector, Object resumeAt, CdcDelivery delivery) throws Throwable {
-        RetryWindow.Operation<Object> verify = () -> MysqlTransactionResume.forReplay(connector.connectorId(),
-                resumeAt, PdkJsonProvider.parser(), sql -> PdkMysqlRetention.read(connector, sql));
+    private Object replayWithRetry(PdkConnector connector, Object resumeAt, ReplayVerification verification) throws Throwable {
+        RetryWindow.Operation<Object> verify = () -> verification.attempt(connector, resumeAt);
         // A running recovery episode owns its own retry budget. Initial preflight has no such owner yet.
         if (streamReopening.getAsBoolean()) return verify.attempt();
         return RetryWindow.execute(() -> readRetries.apply(RetrySettingsStore.STREAM_READ),
-                failure -> failure instanceof TapstateException coded && coded.code() == ConnectorError.CAPTURE_FAILED
-                        ? PdkReadRetry.prepare(connector, PDKMethod.SOURCE_STREAM_READ, coded.getCause())
+                failure -> !verification.expired() && failure instanceof TapstateException coded
+                        && coded.code() == ConnectorError.CAPTURE_FAILED ? PdkReadRetry.prepare(connector, PDKMethod.SOURCE_STREAM_READ, coded.getCause())
                         : Optional.empty(),
                 () -> {
-                    if (delivery.closed || Thread.currentThread().isInterrupted()) {
+                    if (verification.delivery.closed || verification.expired() || Thread.currentThread().isInterrupted()) {
                         throw new CancellationException("the capture was closed during checkpoint verification");
                     }
                     connector.requireActive();
                 }, verify);
+    }
+
+    private enum ReplayAttemptState { FINISHED, EXPIRED }
+
+    /** Bounds each log inspection independently of the source retry interval. */
+    private final class ReplayVerification {
+        private final CaptureListener listener;
+        private final CdcDelivery delivery;
+        private final AtomicReference<Object> state = new AtomicReference<>(ReplayAttemptState.FINISHED);
+
+        private ReplayVerification(CaptureListener listener, CdcDelivery delivery) {
+            this.listener = listener;
+            this.delivery = delivery;
+        }
+
+        private boolean canContinue() {
+            return !delivery.closed && !expired();
+        }
+
+        private void reportFailure(PdkConnector connector, CompletableFuture<Void> preflight, StreamRecovery recovery,
+                AtomicReference<Throwable> interrupted, PdkConnector.CapturedReadFailure captured, Throwable failure) {
+            if (!expired() || failure instanceof VirtualMachineError) {
+                reportStreamFailure(connector, listener, preflight, delivery, recovery, interrupted, captured, failure);
+            }
+        }
+
+        private boolean expired() {
+            return state.get() == ReplayAttemptState.EXPIRED;
+        }
+
+        private Object attempt(PdkConnector connector, Object resumeAt) throws Throwable {
+            // Each timer can expire only the attempt that installed it.
+            Object attempt = new Object();
+            state.set(attempt);
+            Thread worker = Thread.currentThread();
+            long deadline = streamRecoveryScheduler.nanoTime() + preflightTimeout.toNanos();
+            Runnable cancel = streamRecoveryScheduler.scheduleAt(deadline, () -> {
+                if (state.compareAndSet(attempt, ReplayAttemptState.EXPIRED) && !delivery.closed) {
+                    worker.interrupt();
+                    reportTimeout(connector.connectorId());
+                }
+            });
+            try {
+                return MysqlTransactionResume.forReplay(connector.connectorId(), resumeAt,
+                        PdkJsonProvider.parser(), sql -> PdkMysqlRetention.read(connector, sql));
+            } finally {
+                if (state.compareAndSet(attempt, ReplayAttemptState.FINISHED)) cancel.run();
+            }
+        }
+
+        private void reportTimeout(String connectorId) {
+            String detail = "MySQL checkpoint verification timed out";
+            var failure = new TapstateException(ConnectorError.POSITION_UNREADABLE,
+                    Map.of(CONNECTOR, connectorId, DETAIL, detail), null);
+            var publicFailure = new FailureFact.PublicFailure(failure.code().code(),
+                    Map.of(CONNECTOR, connectorId, DETAIL, detail));
+            listener.onFailure(new FailureFact(failure, Map.of(), publicFailure));
+        }
     }
 
     private static Throwable invokeStream(PdkConnector.Action<Void> read, StreamRecovery recovery,
