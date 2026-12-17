@@ -118,6 +118,44 @@ class ValidationNestRelationsTest {
         }
     }
 
+    @Test void extraJoinPredicatesAreRefusedExplicitlyWhileTrulyInvalidJoinsKeepTheirOwnReason() {
+        var gatheringSuperset = new LinkedHashMap<String, String>();
+        gatheringSuperset.put("case_no", "case_no");
+        gatheringSuperset.put("hospital_code", "hospital_code");
+        gatheringSuperset.put("specialty", "last_specialty");
+        var discharge = embed("discharges", gatheringSuperset, EmbedAs.ARRAY, "Discharge",
+                List.of("discharge_id"), null, List.of());
+        assertThatThrownBy(() -> compile("nest", root(List.of("hospital_code", "case_no"), List.of(discharge)),
+                Set.of("orders", "discharges"), Map.of(), LIMITS))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED);
+                    assertThat(error.args()).containsEntry("rule", "nest.extraJoinPredicate")
+                            .containsEntry("field", "Discharge");
+                });
+
+        var referenceSuperset = new LinkedHashMap<String, String>();
+        referenceSuperset.put("patient_key", "patient_key");
+        referenceSuperset.put("hospital_code", "hospital_code");
+        var patient = embed("patients", referenceSuperset, EmbedAs.OBJECT, "Patient",
+                List.of("patient_key"), null, List.of());
+        assertThatThrownBy(() -> compile("nest", root(List.of("hospital_code", "case_no"), List.of(patient)),
+                Set.of("orders", "patients"), Map.of(), LIMITS))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED);
+                    assertThat(error.args()).containsEntry("rule", "nest.extraJoinPredicate")
+                            .containsEntry("field", "Patient");
+                });
+
+        var invalid = embed("discharges", Map.of("case_no", "case_no"), EmbedAs.ARRAY, "Discharge",
+                List.of("discharge_id"), null, List.of());
+        assertThatThrownBy(() -> compile("nest", root(List.of("hospital_code", "case_no"), List.of(invalid)),
+                Set.of("orders", "discharges"), Map.of(), LIMITS))
+                .isInstanceOfSatisfying(TapstateException.class, error -> {
+                    assertThat(error.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED);
+                    assertThat(error.args()).containsEntry("rule", "nest.onDoesNotIdentifyEitherSide");
+                });
+    }
+
     private static NestRoot root(List<String> key, List<Embed> children) { return new NestRoot("orders", key, null, null, children); }
     private static Embed embed(String alias, Map<String, String> on, EmbedAs shape, String path, List<String> key, List<String> arrayKey, List<Embed> children) {
         return new Embed(alias, on, shape, path, key, arrayKey, true, true, children);

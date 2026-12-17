@@ -677,6 +677,76 @@ class AuthTest {
     }
 
     @Test
+    void staticImagesAreCachedWhileNonImagesAndErrorsStayUncached() {
+        ResponseEntity<byte[]> rootImage = client().get().uri("/tapstate-lockup-dark.svg")
+                .retrieve().toEntity(byte[].class);
+        assertThat(rootImage.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertPublicImageCacheHeaders(rootImage.getHeaders());
+        assertThat(rootImage.getHeaders().getLastModified()).isPositive();
+
+        HttpHeaders headHeaders = client().head().uri("/tapstate-lockup-dark.svg")
+                .exchange((request, response) -> {
+                    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+                    return HttpHeaders.copyOf(response.getHeaders());
+                });
+        assertPublicImageCacheHeaders(headHeaders);
+
+        HttpHeaders revalidated = client().get().uri("/tapstate-lockup-dark.svg")
+                .header(HttpHeaders.IF_MODIFIED_SINCE, rootImage.getHeaders().getFirst(HttpHeaders.LAST_MODIFIED))
+                .exchange((request, response) -> {
+                    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_MODIFIED);
+                    return HttpHeaders.copyOf(response.getHeaders());
+                });
+        assertPublicImageCacheHeaders(revalidated);
+
+        ResponseEntity<byte[]> nestedAsset = client().get().uri("/assets/connectors/overview/pg.svg")
+                .retrieve().toEntity(byte[].class);
+        assertThat(nestedAsset.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertPublicImageCacheHeaders(nestedAsset.getHeaders());
+
+        ResponseEntity<byte[]> hyphenatedAsset = client().get().uri("/assets/sqlserver-enterprise.svg")
+                .retrieve().toEntity(byte[].class);
+        assertThat(hyphenatedAsset.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertPublicImageCacheHeaders(hyphenatedAsset.getHeaders());
+
+        ResponseEntity<byte[]> hashedAsset = client().get().uri("/assets/logo-a1b2c3d4.svg")
+                .retrieve().toEntity(byte[].class);
+        assertThat(hashedAsset.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertPublicImageCacheHeaders(hashedAsset.getHeaders());
+
+        String missingAssetCache = client().get().uri("/assets/missing-image.svg")
+                .exchange((request, response) -> {
+                    assertThat(response.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+                    return response.getHeaders().getCacheControl();
+                });
+        assertThat(cacheControlDirectives(missingAssetCache)).contains("no-store");
+
+        ResponseEntity<String> jsAsset = client().get().uri("/assets/app-a1b2c3d4.js")
+                .retrieve().toEntity(String.class);
+        assertThat(jsAsset.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(cacheControlDirectives(jsAsset.getHeaders().getCacheControl())).contains("no-store");
+
+        ResponseEntity<String> htmlAsset = client().get().uri("/assets/page.html")
+                .retrieve().toEntity(String.class);
+        assertThat(htmlAsset.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(cacheControlDirectives(htmlAsset.getHeaders().getCacheControl())).contains("no-store");
+    }
+
+    private static void assertPublicImageCacheHeaders(HttpHeaders headers) {
+        assertThat(cacheControlDirectives(headers.getCacheControl()))
+                .containsExactlyInAnyOrder("public", "max-age=3600", "stale-while-revalidate=86400");
+        assertThat(headers.getPragma()).isNull();
+        assertThat(headers.getFirst(HttpHeaders.EXPIRES)).isNull();
+    }
+
+    private static List<String> cacheControlDirectives(String header) {
+        assertThat(header).isNotBlank();
+        return java.util.Arrays.stream(header.split(","))
+                .map(String::trim)
+                .toList();
+    }
+
+    @Test
     void theControlFaceUsesThreeStatelessSecurityChainsInsteadOfTheLegacyInterceptor() {
         assertThat(context.getBeansOfType(SecurityFilterChain.class)).hasSize(3);
     }
