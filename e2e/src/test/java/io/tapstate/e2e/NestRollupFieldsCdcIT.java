@@ -2,6 +2,7 @@ package io.tapstate.e2e;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.mongodb.ReadConcern;
 import com.mongodb.client.MongoClients;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
@@ -19,11 +20,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
+import java.util.stream.LongStream;
 import org.bson.Document;
 import org.bson.types.Decimal128;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -170,6 +175,92 @@ class NestRollupFieldsCdcIT {
         }
     }
 
+    @Test
+    void aBacklogOfRecentlyInsertedItemsLeavesOnlyTheirCurrentContributions() throws Exception {
+        Map<String, Object> mysql = SharedMySql.settings("rollup_backlog_src");
+        int pairs = 32;
+        int probeRoot = 2 * pairs + 1;
+        sql(mysql, "CREATE TABLE transactions (id INT PRIMARY KEY)",
+                "CREATE TABLE items (id INT PRIMARY KEY, transaction_id INT NOT NULL, amount INT NOT NULL)",
+                "INSERT INTO transactions VALUES " + LongStream.rangeClosed(1, probeRoot)
+                        .mapToObj(id -> "(" + id + ")").collect(Collectors.joining(", ")),
+                "INSERT INTO items VALUES " + LongStream.rangeClosed(1, pairs)
+                        .mapToObj(id -> "(" + id + ", " + id + ", 20)").collect(Collectors.joining(", ")));
+        String targetUri = SharedMongo.replicaSetUrl("rollup_backlog_target");
+        String pipeline = "rollup_move_backlog";
+        Map<String, Object> items = Map.of("from", "i", "on", Map.of("transaction_id", "id"), "as", "array",
+                "path", "item_movement", "arrayKey", List.of("id"), "trackKeyChanges", true, "rollup", Map.of(
+                        "qty", Map.of("sum", "$amount", "default", 0),
+                        "lines", Map.of("count", true),
+                        "latest_item", Map.of("last", Map.of("value", "$id", "by", "$id"))));
+        var definition = pipelineOf(pipeline, Map.of("t", "transactions", "i", "items"), "t", List.of(items));
+
+        int firstMove = 1_000;
+        int moveCount = 2_048;
+        int group = 8;
+        Set<String> tables = Set.of("items");
+        try (var storage = PreparedNativeStore.create();
+                var server = RealProcessServer.startPreparedInJvm(storage.configurationUri(),
+                        List.of("-XX:ActiveProcessorCount=2", "-Djava.io.tmpdir=" + System.getProperty("java.io.tmpdir")),
+                        storage.connectorDirectory(), ignored -> List.of("--tapstate.hz.jet.cooperative-thread-count=2"));
+                var target = MongoClients.create(targetUri); var cache = MongoClients.create(storage.cacheUri())) {
+            var control = start(server, storage, mysql, List.of("transactions", "items"), targetUri, pipeline, definition);
+            var documents = target.getDatabase(new com.mongodb.ConnectionString(targetUri).getDatabase())
+                    .getCollection(TARGET).withReadConcern(ReadConcern.MAJORITY);
+            var progress = cache.getDatabase(storage.cacheDatabase());
+            Await.until("the transaction snapshots landed", () -> control.snapshotTables(pipeline).size() == 2
+                    && control.snapshotTables(pipeline).values().stream().allMatch(TableSnapshot::landed),
+                    () -> String.valueOf(control.snapshotTables(pipeline)));
+            sql(mysql, "INSERT INTO items VALUES (9000, " + probeRoot + ", 3)");
+            Await.until("the first change is confirmed",
+                    () -> RelationalNestWindow.frontiers(progress, tables).caughtUp(1),
+                    () -> String.valueOf(RelationalNestWindow.frontiers(progress, tables)));
+
+            // Interleave newly filed items across many roots, then move them while their initial inserts are queued.
+            try (var connection = SharedMySql.connect(mysql); var statement = connection.createStatement()) {
+                for (int start = firstMove; start < firstMove + moveCount; start += group) {
+                    for (int id = start; id < start + group; id++) {
+                        int oldOwner = 1 + (id - firstMove) % pairs;
+                        statement.executeUpdate("INSERT INTO items VALUES (" + id + ", " + oldOwner + ", 61)");
+                    }
+                    for (int id = start; id < start + group; id++) {
+                        int newOwner = pairs + 1 + (id - firstMove) % pairs;
+                        statement.executeUpdate("UPDATE items SET transaction_id = " + newOwner + " WHERE id = " + id);
+                    }
+                }
+                statement.executeUpdate("INSERT INTO items VALUES (9001, " + probeRoot + ", 5)");
+            }
+            long expected = 2L * moveCount + 2;
+            Await.until("the backlog and final probe are confirmed", () -> {
+                var probe = documents.find(new Document("id", probeRoot)).first();
+                return probe != null && movementIds(probe).contains(9001L)
+                        && RelationalNestWindow.frontiers(progress, tables).caughtUp(expected);
+            }, () -> String.valueOf(RelationalNestWindow.frontiers(progress, tables)));
+
+            var byPlayer = new TreeMap<Integer, Document>();
+            documents.find().forEach(doc -> byPlayer.put(((Number) doc.get("id")).intValue(), doc));
+            for (int old = 1; old <= pairs; old++) {
+                long first = firstMove + old - 1L;
+                long count = moveCount / pairs;
+                var expectedIds = LongStream.iterate(first, id -> id + pairs).limit(count).boxed().toList();
+                Document newOwner = byPlayer.get(old + pairs);
+                assertThat(movementIds(newOwner)).containsExactlyInAnyOrderElementsOf(expectedIds);
+                assertThat(newOwner).containsEntry("qty", 61 * count).containsEntry("lines", count)
+                        .containsEntry("latest_item", expectedIds.getLast());
+                Document oldOwner = byPlayer.get(old);
+                assertThat(movementIds(oldOwner)).as("old owner %d array after the backlog is confirmed", old)
+                        .containsExactly((long) old);
+                assertThat(oldOwner).containsEntry("qty", 20L).containsEntry("lines", 1L)
+                        .containsEntry("latest_item", (long) old);
+            }
+        }
+    }
+
+    private static List<Long> movementIds(Document document) {
+        return document.getList("item_movement", Document.class, List.of()).stream()
+                .map(item -> ((Number) item.get("id")).longValue()).toList();
+    }
+
     private static void awaitTotals(MongoEndpoints mongo, EndpointAddress target, String when,
             Map<Integer, List<Long>> expected) {
         AtomicReference<String> last = new AtomicReference<>("not observed");
@@ -195,8 +286,45 @@ class NestRollupFieldsCdcIT {
         }, last::get);
     }
 
-    // ---- the numeric contract ---------------------------------------------------------------------------
+    // ---- rollup refusals --------------------------------------------------------------------------------
+    @ParameterizedTest
+    @EnumSource(Tiers.class)
+    void aMysqlZeroDatetimeNamesTheDeclaredRollupOrderingType(Tiers tier) throws Exception {
+        String suffix = tier.name().toLowerCase(Locale.ROOT);
+        String pipeline = "rollup_zero_" + suffix;
+        var mysql = SharedMySql.settings(pipeline + "_src");
+        sql(mysql, "CREATE TABLE tx (id INT PRIMARY KEY)",
+                "CREATE TABLE bets (id INT PRIMARY KEY, tx_id INT NOT NULL, game VARCHAR(32), placed_at DATETIME)",
+                "INSERT INTO tx VALUES (103)",
+                "INSERT INTO bets VALUES (1, 103, 'Old', '2025-12-01 00:00:00')");
+        String targetUri = SharedMongo.replicaSetUrl(pipeline + "_target");
+        var target = EndpointAddress.uri(targetUri);
+        var definition = rollupOver(pipeline, "bets", Map.of(
+                "last_game", Map.of("last", Map.of("value", "$game", "by", "$placed_at"))));
 
+        try (PreparedNativeStore storage = PreparedNativeStore.create(); MongoEndpoints mongo = new MongoEndpoints();
+                ServerHandle server = tier.launch(storage)) {
+            ControlPlane control = start(server, storage, mysql, List.of("tx", "bets"), targetUri, pipeline, definition);
+            Await.until("the two snapshots landed with the valid bet", () -> {
+                var snapshots = control.snapshotTables(pipeline);
+                return snapshots.size() == 2 && snapshots.values().stream().allMatch(TableSnapshot::landed)
+                        && mongo.fetch(target, pipeline + "_tx", Map.of("id", 103))
+                                .map(row -> "Old".equals(row.get("last_game"))).orElse(false);
+            }, () -> String.valueOf(control.snapshotTables(pipeline)));
+
+            sql(mysql, "SET SESSION sql_mode = ''",
+                    "INSERT INTO bets VALUES (61000001, 103, 'ZeroDate', '0000-00-00 00:00:00')");
+            Await.until("the failed pipeline publishes its rollup error",
+                    () -> control.state(pipeline).filter(PipelineState.FAILED::equals).isPresent()
+                            && control.failure(pipeline).isPresent(), () -> String.valueOf(control.failure(pipeline)));
+            var failure = control.failure(pipeline).orElseThrow();
+            assertThat(failure.code()).isEqualTo("TS0490034");
+            assertThat(failure.params()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                    "field", "last_game", "root", "[103]", "declared", "datetime", "actual", "String"));
+        }
+    }
+
+    // ---- the numeric contract ---------------------------------------------------------------------------
     @ParameterizedTest
     @EnumSource(Tiers.class)
     void decimalRollupsAreExactAndWhatCannotBeExactStopsTheDocumentWithACode(Tiers tier) throws Exception {

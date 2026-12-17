@@ -1,5 +1,6 @@
 package io.tapstate.runtime.engine.nest;
 
+import io.tapstate.core.dsl.NestJoinSplit;
 import io.tapstate.core.dsl.aggregate.RollupSpec;
 import io.tapstate.core.model.EmbedAs;
 
@@ -19,6 +20,9 @@ import java.util.Objects;
  * {@code orOn} alternative of its embed, tried in order after the slot's own reference. The first one whose
  * row is live is the one rendered. Empty for every slot that declares none.
  *
+ * <p>{@code matchPredicates} are extra equality predicates split out of {@code on:} beyond the routing
+ * or lookup key, evaluated dynamically at render and rollup time against each child and parent row.
+ *
  * <p>The shape is a property of the declared tree, not of the data, which is why it is handed to a
  * render rather than remembered per document: an array embed that has never received a row still
  * renders an empty array, and only the declaration says so.
@@ -32,7 +36,8 @@ public record EmbedSlot(
         String lookupMap,
         List<EmbedSlot> children,
         List<RollupSpec> rollups,
-        List<Reference> alternatives) implements Serializable {
+        List<Reference> alternatives,
+        List<NestJoinSplit.MatchPredicate> matchPredicates) implements Serializable {
 
     /** One further place a referenced slot's row may be read from: the fields naming it, and its namespace. */
     public record Reference(List<String> referenceFields, String lookupMap) implements Serializable {
@@ -49,7 +54,8 @@ public record EmbedSlot(
      */
     public EmbedSlot(String stateField, String path, String diagnosticPath, EmbedAs as,
             List<String> referenceFields, String lookupMap, List<EmbedSlot> children) {
-        this(stateField, path, diagnosticPath, as, referenceFields, lookupMap, children, List.of(), List.of());
+        this(stateField, path, diagnosticPath, as, referenceFields, lookupMap, children,
+                List.of(), List.of(), List.of());
     }
 
     /**
@@ -58,13 +64,13 @@ public record EmbedSlot(
      * from.
      */
     public EmbedSlot(String path, EmbedAs as, List<EmbedSlot> children) {
-        this(path, path, path, as, null, null, children, List.of(), List.of());
+        this(path, path, path, as, null, null, children, List.of(), List.of(), List.of());
     }
 
     /** A referenced object or array embed using its output path as its state identity. */
     public EmbedSlot(String path, EmbedAs as, List<String> referenceFields, String lookupMap,
             List<EmbedSlot> children) {
-        this(path, path, path, as, referenceFields, lookupMap, children, List.of(), List.of());
+        this(path, path, path, as, referenceFields, lookupMap, children, List.of(), List.of(), List.of());
     }
 
     public EmbedSlot {
@@ -82,6 +88,7 @@ public record EmbedSlot(
         children = List.copyOf(children);
         rollups = rollups == null ? List.of() : List.copyOf(rollups);
         alternatives = alternatives == null ? List.of() : List.copyOf(alternatives);
+        matchPredicates = matchPredicates == null ? List.of() : List.copyOf(matchPredicates);
         if (!alternatives.isEmpty() && lookupMap == null) {
             throw new IllegalArgumentException("slot " + path + " has alternatives but is not a reference");
         }

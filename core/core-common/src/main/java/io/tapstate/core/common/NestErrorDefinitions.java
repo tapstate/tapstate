@@ -98,6 +98,9 @@ public final class NestErrorDefinitions {
     public static final ProductErrorDefinition STATE_VALUE_NOT_SERIALIZABLE =
             DEFINITIONS.define(39, Severity.ERROR, Set.of("type"));
 
+    public static final ProductErrorDefinition LEAF_DEPARTURE_LIMIT_EXCEEDED =
+            DEFINITIONS.define(40, Severity.ERROR, Set.of("namespace", "key", "departures", "limit"));
+
     private NestErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {
