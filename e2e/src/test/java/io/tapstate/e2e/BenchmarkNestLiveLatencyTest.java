@@ -121,6 +121,20 @@ class BenchmarkNestLiveLatencyTest {
     }
 
     @Test
+    void waitsForTheReadinessWriteBeforeTakingTheWarmupCounterBaseline() {
+        var older = counter(900, 7645);
+        var fresh = counter(1050, 7646);
+        var observations = List.of(older, fresh).iterator();
+        var entry = new BsonDocument("timeout_seconds", new BsonInt32(5));
+        var initial = BenchmarkRunIT.awaitInitialNestCounter(entry, Instant.ofEpochMilli(1000), observations::next);
+        var warmup = counter(32_000, 8246);
+        var trace = new TraceBoundary(600, 31_900);
+        assertEquals(fresh, initial);
+        assertFalse(warmup.matches(older, trace));
+        assertTrue(warmup.matches(initial, trace));
+    }
+
+    @Test
     void requiresFreshMatchingCountsInTheSameGenerationAtBothBoundaries() {
         var trace = new TraceBoundary(2, 3500);
         assertFalse(counter(3450, 252).matches(START, trace));

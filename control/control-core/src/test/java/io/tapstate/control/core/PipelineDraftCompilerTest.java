@@ -233,6 +233,68 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void compilesTopLevelSettingsAndPerSourceStartFromAcrossDagAndWizardDrafts() {
+        var template = wizardDraft();
+        var wizard = template.wizard();
+        var erpPolicy = new PipelineDraft.Related(
+                "policy", "orders", "erp", "policies",
+                wizard.related().getFirst().relation(), wizard.related().getFirst().preTransforms());
+        var wizardSettings = new PipelineDraft.Settings(
+                ReadMode.CDC_ONLY,
+                "2026-12-14T08:00:00Z",
+                Map.of("crm", "latest", "erp", "2026-12-14T10:00:00+08:00"));
+        var wizardConfigured = new PipelineDraft(template.pipelineId(), template.schemaVersion(),
+                template.revision(), template.mode(), template.name(), template.description(), null,
+                new PipelineDraft.Wizard(wizard.root(), List.of(erpPolicy), wizard.transforms(), wizard.output()),
+                template.baseArtifactHash(), template.publishedDraftRevision(), template.publishedArtifactHash(),
+                template.createdAt(), template.updatedAt(), template.updatedBy(), wizardSettings);
+
+        PipelineResource compiledWizard = compiler.compile(wizardConfigured);
+        assertThat(compiledWizard.settings().readMode()).isEqualTo(ReadMode.CDC_ONLY);
+        assertThat(compiledWizard.settings().startFrom()).isEqualTo("2026-12-14T08:00:00Z");
+        assertThat(compiledWizard.sources()).extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple("crm", "latest"),
+                        org.assertj.core.groups.Tuple.tuple("erp", "2026-12-14T10:00:00+08:00"));
+
+        var dagGraph = new PipelineDraft.Graph(
+                List.of(
+                        new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of("sourceAlias", "crm_live")),
+                        new PipelineDraft.Node("n2", "source", "crm", "policies", Map.of(), Map.of("sourceAlias", "crm_hist")),
+                        new PipelineDraft.Node("t1", "target", "atlas", null, Map.of(), Map.of())),
+                List.of(
+                        new PipelineDraft.Edge("e1", "n1", "t1"),
+                        new PipelineDraft.Edge("e2", "n2", "t1")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        var dagSettings = new PipelineDraft.Settings(
+                ReadMode.CDC_ONLY,
+                "2026-12-14T08:00:00Z",
+                Map.of("crm_live", "latest", "crm_hist", "2026-12-14T10:00:00+08:00"));
+        var dagDraft = new PipelineDraft("dag-sync", 1, 1, PipelineDraft.Mode.DAG, "dag-sync", "", dagGraph, null,
+                null, null, null,
+                java.time.Instant.parse("2026-09-21T00:00:00Z"),
+                java.time.Instant.parse("2026-09-21T00:00:00Z"), "test", dagSettings);
+
+        PipelineResource compiledDag = compiler.compile(dagDraft);
+        assertThat(compiledDag.settings().readMode()).isEqualTo(ReadMode.CDC_ONLY);
+        assertThat(compiledDag.settings().startFrom()).isEqualTo("2026-12-14T08:00:00Z");
+        assertThat(compiledDag.sources()).extracting(SourceRef::binding, SourceRef::startFrom)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple("crm_live", "latest"),
+                        org.assertj.core.groups.Tuple.tuple("crm_hist", "2026-12-14T10:00:00+08:00"));
+
+        var snapshotDag = new PipelineDraft("dag-snap", 1, 1, PipelineDraft.Mode.DAG, "dag-snap", "", dagGraph, null,
+                null, null, null,
+                java.time.Instant.parse("2026-09-21T00:00:00Z"),
+                java.time.Instant.parse("2026-09-21T00:00:00Z"), "test",
+                new PipelineDraft.Settings(ReadMode.SNAPSHOT_ONLY, "earliest", Map.of("crm_live", "latest")));
+        PipelineResource compiledSnapshot = compiler.compile(snapshotDag);
+        assertThat(compiledSnapshot.settings().readMode()).isEqualTo(ReadMode.SNAPSHOT_ONLY);
+        assertThat(compiledSnapshot.settings().startFrom()).isNull();
+        assertThat(compiledSnapshot.sources()).allSatisfy(ref -> assertThat(ref.startFrom()).isNull());
+    }
+
+    @Test
     void compilesIndependentOverridesForWizardTablesOfTheSameSource() {
         PipelineDraft template = wizardDraft();
         PipelineDraft.Wizard wizard = template.wizard();

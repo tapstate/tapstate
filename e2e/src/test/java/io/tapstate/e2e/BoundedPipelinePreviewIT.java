@@ -3,6 +3,7 @@ package io.tapstate.e2e;
 import com.mongodb.client.MongoClients;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.testsupport.DockerGate;
+import org.assertj.core.api.InstanceOfAssertFactories;
 import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -82,6 +83,90 @@ class BoundedPipelinePreviewIT {
             assertThat(documents(payload(events, "result.completed")))
                     .isEqualTo(List.of(Map.of("ORDER_ID", "order-1", "company", "Northwind")));
             assertThat(control.artifactIds()).doesNotContain(SOURCE_ID, PIPELINE_ID, "preview_target");
+            assertThat(source.resolve("preview-target")).doesNotExist();
+        }
+    }
+
+    @Test
+    void previewsNestWithSingleTableAliasedSourceReferences(@TempDir Path directory) throws Exception {
+        try (var storage = PreparedNativeStore.create(); ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+            ControlPlane control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            Path source = Files.createDirectory(directory.resolve("source"));
+            Files.writeString(source.resolve("orders.csv"), "id,customer_id,amount\norder-1,cust-1,42\n");
+            Files.writeString(source.resolve("customers.csv"), "id,name\ncust-1,Northwind\n");
+            Files.writeString(source.resolve("order_items.csv"), "id,order_id,sku\nitem-1,order-1,SKU-1\n");
+            control.discoverSchema(SOURCE_ID, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+
+            String pipeline = """
+                    version: tapstate/v1
+                    kind: pipeline
+                    id: preview_pipeline
+                    source:
+                      - id: preview_source
+                        as: input_orders
+                        srs: true
+                        nodeConfig: { fail_cdc: false }
+                      - id: preview_source
+                        srs: true
+                      - id: preview_source
+                        as: input_items
+                        srs: true
+                        nodeConfig: { fail_cdc: false }
+                    settings: { read_mode: snapshot_and_cdc }
+                    transforms:
+                      - id: order_tree
+                        type: nest
+                        from:
+                          root: input_orders.orders
+                          customer: preview_source.customers
+                          items: input_items.order_items
+                        root:
+                          from: root
+                          key: [ id ]
+                          embed:
+                            - from: customer
+                              on: { id: customer_id }
+                              as: object
+                              path: customer
+                            - from: items
+                              on: { order_id: id }
+                              as: array
+                              path: items
+                              key: [ id ]
+                    serve:
+                      from: order_tree
+                      sync:
+                        - { id: preview_sync, source: preview_target }
+                    """;
+            List<Map<String, Object>> events = control.preview(PIPELINE_ID, "preview_sync", 2,
+                    SAMPLE_ID + "-aliased-sources", List.of(
+                            new ControlPlane.PreviewDraft("source.tap.yml", """
+                                    version: tapstate/v1
+                                    kind: source
+                                    id: preview_source
+                                    connector: e2e_file
+                                    config: { uri: "%s" }
+                                    mode: cdc
+                                    tables: [ orders, customers, order_items ]
+                                    """.formatted(source)),
+                            new ControlPlane.PreviewDraft("pipeline.tap.yml", pipeline),
+                            new ControlPlane.PreviewDraft("target.tap.yml",
+                                    targetYaml(source.resolve("preview-target")))));
+
+            assertThat(events).extracting(event -> event.get("kind"))
+                    .as("aliased source nest preview events: %s", events)
+                    .startsWith("run.accepted", "compile.completed", "sample.completed")
+                    .endsWith("result.completed", "run.completed");
+            List<?> rows = documents(payload(events, "result.completed"));
+            assertThat(rows).hasSize(1);
+            Map<String, Object> doc = documentBy(rows, "id", "order-1");
+            assertThat(doc.get("customer"))
+                    .asInstanceOf(InstanceOfAssertFactories.MAP)
+                    .containsEntry("name", "Northwind");
+            assertThat((List<?>) doc.get("items")).hasSize(1);
             assertThat(source.resolve("preview-target")).doesNotExist();
         }
     }
@@ -456,6 +541,108 @@ class BoundedPipelinePreviewIT {
             assertThat(order.get("c_name")).isEqualTo("Matched");
             assertThat(order.containsKey("c_credit")).isFalse();
         }
+    }
+
+    @Test
+    void reportsInvalidNestTopologyBeforeSamplingWithLocalizedGuidance(@TempDir Path directory) throws Exception {
+        try (var storage = PreparedNativeStore.create(); ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+            ControlPlane control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            Path source = Files.createDirectory(directory.resolve("source"));
+            Files.writeString(source.resolve("cases.csv"), """
+                    hospital_code,case_no,patient_name
+                    h1,c1,Alice
+                    """);
+            Files.writeString(source.resolve("items.csv"), """
+                    id,hospital_code,case_no,sku
+                    item-1,h1,c1,sku-a
+                    """);
+            control.discoverSchema(SOURCE_ID, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+
+            Path unreachable = directory.resolve("missing-source");
+            Path target = source.resolve("preview-target");
+            Map<String, Object> expectedParams = Map.of(
+                    "embedPath", "items",
+                    "fields", "case_no",
+                    "parentKey", "hospital_code, case_no");
+
+            List<Map<String, Object>> englishEvents = previewCompositeNest(
+                    control, unreachable, target, "case_no: case_no", "en");
+            assertThat(englishEvents).extracting(event -> event.get("kind"))
+                    .as("invalid nest topology events: %s", englishEvents)
+                    .containsExactly("run.accepted", "compile.completed", "run.failed");
+            Map<String, Object> english = payload(englishEvents, "run.failed");
+            assertThat(english)
+                    .containsEntry("code", "TS0490002")
+                    .containsEntry("params", expectedParams);
+            assertThat((String) english.get("reason"))
+                    .contains("items", "case_no", "hospital_code, case_no")
+                    .doesNotContain("the preview could not be completed safely");
+            assertThat((String) english.get("solution"))
+                    .contains("Join on the parent's key.");
+
+            Map<String, Object> simplified = payload(
+                    previewCompositeNest(control, unreachable, target, "case_no: case_no", "zh-CN"), "run.failed");
+            Map<String, Object> traditional = payload(
+                    previewCompositeNest(control, unreachable, target, "case_no: case_no", "zh-TW"), "run.failed");
+            assertThat(simplified).containsEntry("code", "TS0490002").containsEntry("params", expectedParams);
+            assertThat(traditional).containsEntry("code", "TS0490002").containsEntry("params", expectedParams);
+            assertThat((String) simplified.get("reason")).contains("\u7236\u952e\u4e3a hospital_code, case_no");
+            assertThat((String) simplified.get("solution")).contains("\u4f7f\u7528\u7236\u952e\u5173\u8054");
+            assertThat((String) traditional.get("reason")).contains("\u7236\u9375\u70ba hospital_code, case_no");
+            assertThat((String) traditional.get("solution")).contains("\u4f7f\u7528\u7236\u9375\u95dc\u806f");
+
+            List<Map<String, Object>> repaired = previewCompositeNest(
+                    control, source, target, "hospital_code: hospital_code, case_no: case_no", "en");
+            assertThat(repaired).extracting(event -> event.get("kind"))
+                    .as("repaired nest preview events: %s", repaired)
+                    .startsWith("run.accepted", "compile.completed", "sample.completed")
+                    .endsWith("result.completed", "run.completed");
+            Map<?, ?> caseDoc = documentBy(documents(payload(repaired, "result.completed")), "case_no", "c1");
+            assertThat((List<?>) caseDoc.get("items")).hasSize(1);
+            assertThat(target).doesNotExist();
+        }
+    }
+
+    private static List<Map<String, Object>> previewCompositeNest(
+            ControlPlane control, Path source, Path target, String joinOn, String language) {
+        String sourceDraft = """
+                version: tapstate/v1
+                kind: source
+                id: preview_source
+                connector: e2e_file
+                config: { uri: "%s" }
+                mode: cdc
+                tables: [ cases, items ]
+                """.formatted(source);
+        String pipeline = """
+                version: tapstate/v1
+                kind: pipeline
+                id: preview_pipeline
+                source: preview_source
+                transforms:
+                  - id: case_tree
+                    type: nest
+                    from: { c: cases, i: items }
+                    root:
+                      from: c
+                      key: [ hospital_code, case_no ]
+                      embed:
+                        - from: i
+                          on: { %s }
+                          as: array
+                          path: items
+                serve:
+                  from: case_tree
+                  sync:
+                    - { id: preview_sync, source: preview_target }
+                """.formatted(joinOn);
+        return control.preview(PIPELINE_ID, "preview_sync", 5, SAMPLE_ID + "-composite-nest",
+                List.of(new ControlPlane.PreviewDraft("source.tap.yml", sourceDraft),
+                        new ControlPlane.PreviewDraft("pipeline.tap.yml", pipeline),
+                        new ControlPlane.PreviewDraft("target.tap.yml", targetYaml(target))), language);
     }
 
     private static List<Map<String, Object>> previewCompositeAssociation(

@@ -68,8 +68,10 @@ final class MongoClaimOperations {
         return worker;
     }
 
+    // Startup can hold the coordinator monitor while waiting for a pin. Maintenance waiting
+    // for that monitor can occupy the virtual-thread carriers needed to run the pin.
     private final java.util.concurrent.ExecutorService snapshotPins =
-            Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("mongo-snapshot-pin-io-", 0).factory());
+            Executors.newThreadPerTaskExecutor(Thread.ofPlatform().daemon().name("mongo-snapshot-pin-io-", 0).factory());
     private final Set<SrsConsumerKey> activeSnapshotPins = new java.util.HashSet<>();
 
     private final Set<Call<?>> calls = ConcurrentHashMap.newKeySet();

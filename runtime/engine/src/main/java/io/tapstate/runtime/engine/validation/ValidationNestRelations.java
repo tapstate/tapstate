@@ -1,6 +1,7 @@
 package io.tapstate.runtime.engine.validation;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.dsl.NestJoinSplit;
 import io.tapstate.core.model.Embed;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.NestRoot;
@@ -139,11 +140,14 @@ public final class ValidationNestRelations {
 
     private Direction direction(Optional<List<String>> parentKey, Optional<List<String>> childKey, Map<String, String> on, String path) {
         if (parentKey.isEmpty()) return Direction.GATHER;
-        boolean parentMatches = parentKey.orElseThrow().size() == on.size()
-                && new HashSet<>(parentKey.orElseThrow()).equals(new HashSet<>(on.values()));
-        if (parentMatches) return Direction.GATHER;
+        Optional<NestJoinSplit.SplitResult> split = NestJoinSplit.split(on, parentKey.orElseThrow(), childKey.orElse(null));
+        if (split.isPresent()) {
+            if (!split.get().extraPredicates().isEmpty()) {
+                throw unsupported(path, "nest.extraJoinPredicate");
+            }
+            return split.get().isReference() ? Direction.REFERENCE : Direction.GATHER;
+        }
         if (childKey.isEmpty()) throw unsupported(path, "nest.rowKeyUnavailable");
-        if (childKey.orElseThrow().size() == on.size() && new HashSet<>(childKey.orElseThrow()).equals(on.keySet())) return Direction.REFERENCE;
         throw unsupported(path, "nest.onDoesNotIdentifyEitherSide");
     }
     private Optional<List<String>> key(String alias, List<String> explicit) {

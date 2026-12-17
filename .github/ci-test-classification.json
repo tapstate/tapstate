@@ -1396,6 +1396,12 @@
     },
     {
       "module": "app",
+      "class": "io.tapstate.app.PerSourceStartFromIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Multi-source and aliased per-source start_from resolution over shared SRS and direct capture paths, including snapshot-seam anchoring and retained-checkpoint precedence. sharedMultiSourceAndAliasedPipelineResolvesDistinctCursorsAndRetainedOutranksStartFrom, directMultiSourceAndAliasedPipelineUsesPerSourceStartFromAndSnapshotAndCdcRemainsSnapshotAnchored"
+    },
+    {
+      "module": "app",
       "class": "io.tapstate.app.PipelineDirectPreparationIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. retainedSharedStartsResolveTheirOwnCursorAndRestartKeepsIt, nativeSharedRecoveryFinalizesTheEndedOriginalAndResumesItsExactAppliedReceipt"
@@ -2740,6 +2746,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.LastIncrementalEventWatermarkIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Multi-source target-confirmed lastIncrementalEvent watermark persistence across retained and cleared stops, pipeline delete reclamation, and zero-extra-command status HTTP budget. multiSourceLastIncrementalEventSurvivesRetainedAndClearedStopsWithZeroExtraStatusCommands"
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.LifecycleObservationIsolationIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. twoPipelinesProgressDuringTwoIndependentHolds"
@@ -2821,6 +2833,12 @@
       "class": "io.tapstate.e2e.MongoScriptDecimalIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. decimalDescriptionsAreUsedOnlyForUnchangedScriptValues, parallelWritersWaitForDeferredClearPastTenSeconds"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.MongoSharedSnapshotStartupIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Independent MongoDB snapshots and CDC must progress during capture maintenance in one two-processor OP process. existingCapturesDoNotStarveANewSnapshotPin"
     },
     {
       "module": "e2e",
@@ -2920,9 +2938,21 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.NestExtraJoinPredicateIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Verifies Nest on: extra equality predicates in gathering and reference directions over real PostgreSQL CDC, MongoDB target writes, and candidate preview."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.NestFrontierDoesNotOutrunDeferredEventsIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. aChangeHeldForAnAbsentParentOutlivesTheRunThatWasHoldingIt"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.NestHandoverDepartureSweepIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: L2 coordination of root handover, leaf frontiers, and reclamation keeps departed policies out of the destination document."
     },
     {
       "module": "e2e",
