@@ -433,13 +433,19 @@ leaves **Maintenance tag** empty and selects the bump.
 
 The Shared delivery verification workflow prepares evidence for the approved
 scope of a same-repository PR to main. It starts on a PR update and can also be
-dispatched with a PR number and the current full head SHA. It runs selected Maven test methods and matches
+dispatched from the published PR branch with a PR number and the current full
+head SHA. The branch ref scopes preparation away from the main Nightly queue
+and its cache writes. It runs selected Maven test methods and matches
 approved targets against exact JUnit case names, including parameter instances.
 Case IDs use `Class#method` or `Class#method(types)[index]`; qualify ambiguous
 class names with the Java package. Targets requiring another execution mode
 still need their original evidence.
 
-Review the attempt-specific artifact containing the run summary and raw JUnit.
+Review the attempt-specific artifact and run logs alongside the candidate's
+test, build, and fixture changes. The JUnit was produced by the candidate;
+verify the cases independently when those changes make its evidence inconclusive.
+A newer update lets an active run retain its evidence, while the final scope and
+commit check withholds stale drafts.
 An all-passing, current run includes an unsigned draft for the maintainer to
 publish. Use the existing Ready procedure after publishing the draft. A failed,
 skipped, duplicate, or missing target, unsuccessful Maven invocation, or changed

@@ -219,6 +219,20 @@ class VerificationDraft(unittest.TestCase):
             state["body"] = gate.INTENT
             self.assertIsNone(self.verifier.snapshot(REPO, PR))
 
+    def test_manual_dispatch_requires_the_published_pull_request_branch(self):
+        state = dict(state="open", body="", user=dict(login="maintainer"),
+                     head=dict(ref="ws/verification", sha=HEAD, repo=dict(full_name=REPO)),
+                     base=dict(sha=BASE, repo=dict(full_name=REPO), ref="main"))
+
+        def github(path, *_args):
+            return state if path.endswith(f"/pulls/{PR}") else [[]]
+
+        with patch.dict(self.verifier.GATE, gh=github):
+            for branch in ("main", "ws/unrelated"):
+                with self.subTest(branch=branch), self.assertRaisesRegex(ValueError, "pull request branch"):
+                    self.verifier.snapshot(REPO, PR, branch)
+            self.assertIsNone(self.verifier.snapshot(REPO, PR, "ws/verification"))
+
 
 if __name__ == "__main__":
     unittest.main()

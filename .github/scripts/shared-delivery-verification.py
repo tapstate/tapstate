@@ -38,7 +38,7 @@ def load(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def snapshot(repo, number):
+def snapshot(repo, number, dispatch_branch=""):
     require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) and number > 0,
             "An exact repository and pull request number are required.")
     gh = GATE["gh"]
@@ -48,6 +48,8 @@ def snapshot(repo, number):
             or (pr["base"].get("repo") or {}).get("full_name") != repo
             or (pr["head"].get("repo") or {}).get("full_name") != repo):
         return None
+    require(not dispatch_branch or dispatch_branch == pr["head"]["ref"] != "main",
+            "Dispatch verification from the published pull request branch.")
     pages = gh(f"{path}/issues/{number}/comments?per_page=100", "--paginate", "--slurp")
     shared, groups = GATE["collect"](
         pr, (comment for page in pages for comment in page),
@@ -71,7 +73,10 @@ def target_keys(plan):
 def make_plan(path):
     number = os.environ.get("PR_NUMBER", "")
     require(re.fullmatch(r"[1-9][0-9]{0,9}", number), "A pull request number is required.")
-    state = snapshot(os.environ["GITHUB_REPOSITORY"], int(number))
+    dispatch_branch = os.environ.get("DISPATCH_BRANCH", "")
+    require(os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or dispatch_branch,
+            "Dispatch verification from the published pull request branch.")
+    state = snapshot(os.environ["GITHUB_REPOSITORY"], int(number), dispatch_branch)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
         if state is None:
             outputs.write("enabled=false\n")
@@ -207,7 +212,8 @@ def report(plan, evidence):
             f"<!-- tapstate-shared-verification {marker} -->\n\n" + "\n".join(lines) + "\n",
             encoding="utf-8",
         )
-        lines.extend(["", "Review the raw JUnit before publishing the unsigned verification draft.",
+        lines.extend(["", "Review the raw JUnit and run logs alongside the candidate's test, build, and fixture changes.",
+                      "If those changes make the run evidence inconclusive, verify the cases independently before publishing.",
                       "Publish using the existing maintainer verification and Ready procedure."])
     else:
         reason = "The approved scope, head, or main changed." if not current_candidate else (
