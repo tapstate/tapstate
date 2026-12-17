@@ -24,7 +24,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -121,47 +120,102 @@ class ManagedStorageInspectionTest {
         when(clock.millis()).thenAnswer(invocation -> now.get().toEpochMilli());
         var reads = new AtomicInteger();
         try (var worker = new ManagedStorageInspection(clock, () -> true,
-                List.of(new ManagedStorageInspection.Domain(SystemCollections.Database.CACHE, budget -> {
-                    if (reads.getAndIncrement() == 0) now.set(afterHour);
+                List.of(new ManagedStorageInspection.Domain(SystemCollections.Database.CONFIG, budget -> {
+                    reads.incrementAndGet();
+                    return List.of();
+                }), new ManagedStorageInspection.Domain(SystemCollections.Database.CACHE, budget -> {
+                    if (reads.incrementAndGet() == 2) now.set(afterHour);
                     return List.of();
                 })), observation -> {}, timer)) {
             worker.start(() -> {});
-            verify(timer, never()).scheduleAtFixedRate(any(Runnable.class), anyLong(), anyLong(), any(TimeUnit.class));
             runQueuedTasks(timer);
 
             var hourly = ArgumentCaptor.forClass(Runnable.class);
-            verify(timer).scheduleAtFixedRate(hourly.capture(), eq(3_599_000L), eq(3_600_000L),
+            verify(timer).scheduleAtFixedRate(hourly.capture(), eq(1_000L), eq(3_600_000L),
                     eq(TimeUnit.MILLISECONDS));
-            assertThat(reads).hasValue(1);
-            now.set(Instant.parse("2026-12-17T11:00:00Z"));
+            assertThat(reads).hasValue(2);
             hourly.getValue().run();
             assertThat(reads).hasValue(2);
+            now.set(Instant.parse("2026-12-17T11:00:00Z"));
+            hourly.getValue().run();
+            assertThat(reads).hasValue(4);
         }
     }
 
-    @Test void unavailableFirstInspectionRetriesBeforeInstallingHourlySchedule() {
+    @Test void unavailableDomainRetriesWithoutRereadingHealthyDomain() {
         var timer = mock(ScheduledThreadPoolExecutor.class);
         var attempts = new AtomicInteger();
+        var configReads = new AtomicInteger();
         var recorded = new ArrayList<ManagedStorageInspection.Observation>();
         var now = Instant.parse("2026-12-17T09:10:00Z");
         try (var worker = new ManagedStorageInspection(Clock.fixed(now, ZoneOffset.UTC), () -> true,
-                List.of(new ManagedStorageInspection.Domain(SystemCollections.Database.CACHE, budget -> {
+                List.of(new ManagedStorageInspection.Domain(SystemCollections.Database.CONFIG, budget -> {
+                    configReads.incrementAndGet();
+                    return List.of();
+                }), new ManagedStorageInspection.Domain(SystemCollections.Database.CACHE, budget -> {
                     if (attempts.getAndIncrement() == 0)
                         throw new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "inspection unavailable"), null);
                     return List.of();
                 })), recorded::add, timer)) {
             startInitialTasks(worker, timer);
             var retry = ArgumentCaptor.forClass(Runnable.class);
-            verify(timer).schedule(retry.capture(), eq(1L), eq(TimeUnit.MINUTES));
-            verify(timer, never()).scheduleAtFixedRate(any(Runnable.class), anyLong(), anyLong(), any(TimeUnit.class));
+            verify(timer).schedule(retry.capture(), eq(5L), eq(TimeUnit.SECONDS));
+            verify(timer).scheduleAtFixedRate(any(Runnable.class), eq(3_000_000L), eq(3_600_000L),
+                    eq(TimeUnit.MILLISECONDS));
 
             retry.getValue().run();
 
+            assertThat(configReads).hasValue(1);
             assertThat(recorded).containsExactly(
+                    new ManagedStorageInspection.Observation(SystemCollections.Database.CONFIG, now, List.of(), true),
                     new ManagedStorageInspection.Observation(SystemCollections.Database.CACHE, now, List.of(), false),
                     new ManagedStorageInspection.Observation(SystemCollections.Database.CACHE, now, List.of(), true));
-            verify(timer).scheduleAtFixedRate(any(Runnable.class), eq(3_000_000L), eq(3_600_000L),
-                    eq(TimeUnit.MILLISECONDS));
+        }
+    }
+
+    @Test void reportUnavailabilityRetriesTheSameObservationWithoutRescanning() {
+        var timer = mock(ScheduledThreadPoolExecutor.class);
+        var reads = new AtomicInteger();
+        var reports = new ArrayList<ManagedStorageInspection.Observation>();
+        var clock = Clock.fixed(Instant.parse("2026-12-17T09:10:00Z"), ZoneOffset.UTC);
+        try (var worker = new ManagedStorageInspection(clock, () -> true,
+                List.of(new ManagedStorageInspection.Domain(SystemCollections.Database.CACHE, budget -> {
+                    reads.incrementAndGet();
+                    return List.of();
+                })), report -> {
+                    reports.add(report);
+                    if (reports.size() == 1)
+                        throw new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "report unavailable"), null);
+                }, timer)) {
+            startInitialTasks(worker, timer);
+            var retry = ArgumentCaptor.forClass(Runnable.class);
+            verify(timer).schedule(retry.capture(), eq(5L), eq(TimeUnit.SECONDS));
+            retry.getValue().run();
+
+            assertThat(reads).hasValue(1);
+            assertThat(reports).hasSize(2);
+            assertThat(reports.get(1)).isSameAs(reports.getFirst());
+        }
+    }
+
+    @Test void anUnexpectedSelectionFailureKeepsHourlyAndStartupChecksScheduled() {
+        var timer = mock(ScheduledThreadPoolExecutor.class);
+        var selections = new AtomicInteger();
+        var reads = new AtomicInteger();
+        var clock = Clock.fixed(Instant.parse("2026-12-17T09:10:00Z"), ZoneOffset.UTC);
+        try (var worker = new ManagedStorageInspection(clock, () -> {
+            if (selections.getAndIncrement() == 0) throw new IllegalStateException("selection failed");
+            return true;
+        }, List.of(new ManagedStorageInspection.Domain(SystemCollections.Database.CACHE, budget -> {
+            reads.incrementAndGet();
+            return List.of();
+        })), ignored -> {}, timer)) {
+            startInitialTasks(worker, timer);
+            verify(timer).scheduleAtFixedRate(any(Runnable.class), anyLong(), anyLong(), eq(TimeUnit.MILLISECONDS));
+            var retry = ArgumentCaptor.forClass(Runnable.class);
+            verify(timer).schedule(retry.capture(), eq(1L), eq(TimeUnit.SECONDS));
+            retry.getValue().run();
+            assertThat(reads).hasValue(1);
         }
     }
 
