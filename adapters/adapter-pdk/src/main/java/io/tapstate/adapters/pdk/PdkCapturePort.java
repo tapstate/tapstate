@@ -1689,7 +1689,11 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                     Map.of(CONNECTOR, connectorId, DETAIL, detail), null);
             var publicFailure = new FailureFact.PublicFailure(failure.code().code(),
                     Map.of(CONNECTOR, connectorId, DETAIL, detail));
-            listener.onFailure(new FailureFact(failure, Map.of(), publicFailure));
+            try {
+                delivery.accept(() -> listener.onFailure(new FailureFact(failure, Map.of(), publicFailure)));
+            } catch (CancellationException cancelled) {
+                // A closed capture neither owns this timeout nor accepts a new callback.
+            }
         }
     }
 
