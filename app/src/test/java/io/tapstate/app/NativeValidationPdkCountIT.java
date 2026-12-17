@@ -206,7 +206,23 @@ class NativeValidationPdkCountIT {
         verifyOperators(ValidationMethod.FULL_COLUMN, true, null, NestFault.CHILD_CODEC);
     }
 
+    @Test @Timeout(180)
+    void sameSourceAppendUnionCountsBothNativeBranches() throws Exception {
+        verifyOperators(ValidationMethod.COUNT, false, "UNION_APPEND");
+    }
+
+    @Test @Timeout(180)
+    void anArrayInsideAnObjectRetainsTheUnboundMemberPosition() throws Exception {
+        verifyOperators(ValidationMethod.FULL_COLUMN, true, null, NestFault.OBJECT_MEMBER_MISSING_KEY);
+    }
+
+    @Test @Timeout(180)
+    void anArrayInsideAnObjectRetainsTheBoundMemberPath() throws Exception {
+        verifyOperators(ValidationMethod.FULL_COLUMN, true, null, NestFault.OBJECT_MEMBER_VALUE);
+    }
+
     enum NestFault {
+        OBJECT_MEMBER_MISSING_KEY, OBJECT_MEMBER_VALUE,
         NONE, CHILD_CODEC, MISSING_MEMBER_KEY, WRONG_PARENT, NEST_MAP, TWO_NESTS_MAP, NEST_PREFIX, ROLLUP, ARRAY_ROLLUP, DESCENDANT_ROLLUP, REFERENCE_ROLLUP, FLAT, ROLLUP_OVERFLOW,
         FILTER, FILTER_MEMBER_OBJECT, FILTER_MISSING_MEMBER_VALUE, FILTER_DUPLICATE_MEMBER, FLAT_NESTED, FLAT_NESTED_MISSING_KEY, FLAT_NESTED_OBJECT
     }
@@ -216,7 +232,8 @@ class NativeValidationPdkCountIT {
     }
 
     static void verifyOperators(ValidationMethod method, boolean nested, String join, NestFault nestFault) throws Exception {
-        boolean missingKey = nestFault == NestFault.MISSING_MEMBER_KEY;
+        boolean objectParent = nestFault == NestFault.OBJECT_MEMBER_MISSING_KEY || nestFault == NestFault.OBJECT_MEMBER_VALUE;
+        boolean missingKey = nestFault == NestFault.MISSING_MEMBER_KEY || nestFault == NestFault.OBJECT_MEMBER_MISSING_KEY;
         boolean wrongParent = nestFault == NestFault.WRONG_PARENT;
         boolean twoNests = nestFault == NestFault.TWO_NESTS_MAP;
         boolean nestMap = nestFault == NestFault.NEST_MAP || twoNests;
@@ -261,7 +278,8 @@ class NativeValidationPdkCountIT {
         boolean left="LEFT".equals(join);
         boolean filteredUnion = "UNION_FILTER".equals(join) || "UNION_FILTER_FULL".equals(join);
         boolean fullUnion = "UNION_FULL".equals(join) || "UNION_ADMISSION".equals(join) || "UNION_FILTER_FULL".equals(join);
-        boolean union = filteredUnion || fullUnion || "UNION".equals(join);
+        boolean appendUnion = "UNION_APPEND".equals(join);
+        boolean union = appendUnion || filteredUnion || fullUnion || "UNION".equals(join);
         boolean aggregate="AGGREGATE".equals(join);
         boolean replay="REPLAY".equals(join) || aggregate;
         var artifact = artifact("mongodb");
@@ -374,8 +392,8 @@ class NativeValidationPdkCountIT {
                 var root = new Document("_id", 102L);
                 if (nestMap) root.append("amount", 349L);
                 sourceRows.insertOne(root);
-                db.getCollection("items").insertMany(List.of(new Document("_id",11L).append("order_id",102L),
-                        new Document("_id",12L).append("order_id",102L)));
+                db.getCollection("items").insertOne(new Document("_id",11L).append("order_id",102L));
+                if (!objectParent) db.getCollection("items").insertOne(new Document("_id",12L).append("order_id",102L));
                 var part = new Document("_id",501L).append("item_id",11L).append("amount",349L);
                 if (nestFault == NestFault.CHILD_CODEC)
                     part.append("detail", new Document("fee", org.bson.types.Decimal128.NEGATIVE_ZERO));
@@ -508,7 +526,7 @@ class NativeValidationPdkCountIT {
                     items.getFirst().put("parts", List.of(existing, misplaced));
                     items.getLast().put("parts", List.of());
                 }
-                var root = new Document("_id", 102L).append("items", items);
+                var root = new Document("_id", 102L).append("items", objectParent ? items.getLast() : items);
                 var tag = new Document("_id", 77L).append("order_id", 102L);
                 if (twoNests) tag.append("fee", 25L);
                 root.append(twoNests ? "shipments" : "tags", List.of(tag));
@@ -593,8 +611,8 @@ class NativeValidationPdkCountIT {
                     source: input
                     transforms:
                       - { id: merged, type: union, from: [input.orders, input.items] }
-                    serve: { from: merged, sync: [{ id: out, source: dest, rename: { map: { items: orders } } }] }
-                    """ : join!=null ? """
+                    serve: { from: merged, sync: [{ id: out, source: dest%s, rename: { map: { items: orders } } }] }
+                    """.formatted(appendUnion ? ", write_mode: append" : "") : join!=null ? """
                     version: tapstate/v1
                     kind: pipeline
                     id: flow
@@ -713,13 +731,13 @@ class NativeValidationPdkCountIT {
                             - from: i
                               key: [_id]
                               on: { order_id: _id }
-                              as: array
-                              path: items
-                              arrayKey: [_id]
+                              as: %s
+                              path: items%s
                               embed:
                                 - { from: p, key: [_id], on: { item_id: _id }, as: array, path: parts, arrayKey: [_id] }
                     %s%sserve: { from: %s, sync: [{ id: out, source: dest }] }
-                    """.formatted(twoNests ? "" : ", t: input.tags", twoNests ? """
+                    """.formatted(twoNests ? "" : ", t: input.tags", objectParent ? "object" : "array",
+                            objectParent ? "" : "\n          arrayKey: [_id]", twoNests ? """
                       - id: shipped
                         type: nest
                         from: { document: assembled, t: input.tags }
@@ -797,6 +815,13 @@ class NativeValidationPdkCountIT {
                 String fingerprint;
                 try(var evaluation=service.evaluate(authored)){
                     assertThat(evaluation.view().mappings().getFirst().readiness()).as("observations: %s",evaluation.view().mappings()).isEqualTo("AVAILABLE");
+                    if (appendUnion || "INNER".equals(join) || objectParent) {
+                        var inputs = evaluation.view().mappings().getFirst().inputs();
+                        assertThat(inputs).filteredOn(inputPlan -> inputPlan.role().equals("DEPENDENCY"))
+                                .isNotEmpty().allSatisfy(dependency -> assertThat(dependency.readCandidate())
+                                        .isEqualTo(appendUnion ? "NATIVE_COUNT" : "LOOKUP"));
+                        assertThat(inputs.getLast().readCandidate()).isEqualTo(count ? "NATIVE_COUNT" : "ORDERED_SCAN");
+                    }
                     fingerprint=evaluation.view().fingerprint();
                 }
                 var command=new ValidationConfigurationService.Save(authored,fingerprint,UUID.randomUUID().toString(),10,null,false);
@@ -808,6 +833,15 @@ class NativeValidationPdkCountIT {
                     var saved = f.tasks.read("flow", "task").orElseThrow();
                     assertGatheredOrdinalRefused(service, displayIndex, f.task.generation().toString(), Long.toString(saved.revision()), choices);
                     assertThat(f.tasks.read("flow", "task").orElseThrow().comparison()).isEqualTo(comparison);
+                }
+                if (appendUnion) {
+                    var binding = comparison.mappings().getFirst().operator();
+                    assertThat(binding.source().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.NATIVE_COUNT);
+                    assertThat(binding.branches()).singleElement().satisfies(branch -> {
+                        assertThat(branch.table().sourceId()).isEqualTo("input");
+                        assertThat(branch.table().table()).isEqualTo("items");
+                        assertThat(branch.read().strategy()).isEqualTo(ValidationOperatorBinding.Strategy.NATIVE_COUNT);
+                    });
                 }
                 if ((nestFilter || prefixNest) && count) {
                     var binding = comparison.mappings().getFirst().operator();
@@ -916,7 +950,8 @@ class NativeValidationPdkCountIT {
                 if (count) {
                 assertThat(report.rootCount()).isZero();
                 assertThat(report.counts()).singleElement().satisfies(check -> {
-                    assertThat(check.sourceCount()).isEqualTo(nestFilter || prefixNest ? 2 : union || expand || descendantRollup ? 3 : nested || join!=null?1:3);
+                    if (appendUnion) assertThat(check.sourceCount()).isEqualTo(4);
+                    else assertThat(check.sourceCount()).isEqualTo(nestFilter || prefixNest ? 2 : union || expand || descendantRollup ? 3 : nested || join!=null?1:3);
                     assertThat(check.targetCount()).isEqualTo(descendantRollup || renameExpand ? 3 : !nestFilter && !prefixNest && (nested || replay) ? 1 : 2);
                 });
                 if (nestFilter || prefixNest) {
@@ -991,7 +1026,12 @@ class NativeValidationPdkCountIT {
                             var unbound=payload.getList("unboundMembers",Document.class).getFirst();
                             assertThat(unbound).containsEntry("position",0).containsEntry("side","TARGET");
                             assertThat(unbound.get("identity",Document.class).toJson()).contains("102","orders");
-                            assertThat(unbound.get("finding",Document.class).toJson()).contains("items","parts","11").doesNotContain("501");
+                            if (objectParent) {
+                                assertThat(unbound.getEmbedded(List.of("finding", "location", "fieldPath"), List.class))
+                                        .containsExactly("items", "parts", 0, "_id");
+                            } else {
+                                assertThat(unbound.get("finding",Document.class).toJson()).contains("items","parts","11").doesNotContain("501");
+                            }
                         }
                         if (flat) {
                             var counts = payload.get("counts", Document.class);
@@ -1032,6 +1072,17 @@ class NativeValidationPdkCountIT {
                                 assertThat(difference).isEqualTo(expandedRoot(differences, 1, 1));
                                 assertComposedValue(payload.getList("operands", Document.class),
                                         "items", List.of(), List.of(), "4", "99");
+                            } else if (objectParent) {
+                                assertThat(comparisonValue.get("source", Document.class).toJson()).contains("349");
+                                assertThat(comparisonValue.get("target", Document.class).toJson()).contains("999");
+                                var location = comparisonValue.getEmbedded(List.of("finding", "location"), Document.class);
+                                assertThat(location.getList("fieldPath", String.class)).containsExactly("amount");
+                                assertThat(location.get("scope", Document.class).getList("ancestors", Document.class))
+                                        .singleElement().satisfies(member -> {
+                                            assertThat(member.getList("fieldPath", String.class)).containsExactly("items", "parts");
+                                            assertThat(member.getList("key", Document.class).getFirst()
+                                                    .getEmbedded(List.of("value", "unscaled"), String.class)).isEqualTo("501");
+                                        });
                             } else if (nestMap) {
                                 assertThat(difference).isEqualTo(root(differences, "orders", 102));
                                 var operands = payload.getList("operands", Document.class);

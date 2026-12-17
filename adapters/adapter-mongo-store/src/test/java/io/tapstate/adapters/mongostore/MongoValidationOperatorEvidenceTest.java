@@ -135,6 +135,32 @@ class MongoValidationOperatorEvidenceTest {
     }
 
     @Test
+    void objectSegmentsMustMatchWithinTheOwningArray() throws IOException {
+        var direct = MongoValidationTaskCodec.snapshot(legacyTask(), "cluster").comparison();
+        var table = direct.mappings().getFirst().source();
+        var key = direct.mappings().getFirst().keys().source();
+        var operator = comparison(direct, ValidationOperatorBinding.Origin.DECLARATION).mappings().getFirst().operator();
+        var parent = new ValidationOperatorBinding.Relation("orders", null, List.of("orders"),
+                ValidationOperatorBinding.Shape.ARRAY, table, key, key, key, key, HASH, HASH);
+        var detail = new ValidationOperatorBinding.Relation("detail", "orders", List.of("detail"),
+                ValidationOperatorBinding.Shape.OBJECT, table, key, key, List.of(), List.of(), HASH, HASH);
+        var items = new ValidationOperatorBinding.Relation("items", "detail", List.of("items"),
+                ValidationOperatorBinding.Shape.ARRAY, table, key, key, key, key, HASH, HASH);
+        var binding = new ValidationOperatorBinding(operator.source(), operator.target(), operator.comparisonKey(),
+                List.of(parent, detail, items), operator.rules());
+        var path = List.of("detail", "items");
+        assertThat(MongoValidationObservationCodec.outputRelation(binding, "orders", path)).isEqualTo(items);
+        assertThat(MongoValidationObservationCodec.outputRelation(binding, "orders", List.of("items"))).isNull();
+        assertThat(MongoValidationObservationCodec.outputRelation(binding, null, path)).isNull();
+        assertThat(MongoValidationObservationCodec.outputRelation(binding, null, List.of("orders", "detail", "items"))).isNull();
+        var duplicate = new ValidationOperatorBinding.Relation("other", "detail", List.of("items"),
+                ValidationOperatorBinding.Shape.ARRAY, table, key, key, key, key, HASH, HASH);
+        var ambiguous = new ValidationOperatorBinding(operator.source(), operator.target(), operator.comparisonKey(),
+                List.of(parent, detail, items, duplicate), operator.rules());
+        assertThat(MongoValidationObservationCodec.outputRelation(ambiguous, "orders", path)).isNull();
+    }
+
+    @Test
     void memberSamplesCannotUseAnotherMembersPhysicalKey() throws IOException {
         verifyMemberEvidence(false);
     }

@@ -1,6 +1,7 @@
 package io.tapstate.app;
 
 import io.tapstate.core.model.FieldRule;
+import io.tapstate.core.model.TableRef;
 import io.tapstate.core.model.WriteMode;
 import io.tapstate.core.dsl.ValidationDeclarations;
 import io.tapstate.core.model.TransformBody;
@@ -286,7 +287,15 @@ final class ValidationOperatorCompiler {
         var projected=new ArrayList<>(primary);
         var route = output.view()==null ? output.routes().getFirst() : output.routes().stream()
                 .filter(r -> r.source().equals(draft.source().sourceId()) && draft.source().table().equals(r.table()))
-                .findFirst().orElseThrow();
+                .findFirst().orElse(null);
+        if (route == null) {
+            // A whole-source route feeds one view collection. A selected table alone cannot exclude fan-in.
+            if (output.routes().size() != 1) return false;
+            route = output.routes().getFirst();
+            if (route.table() != null || !route.source().equals(draft.source().sourceId())) return false;
+            var tables = StoredArtifacts.requireSource(scope.declarations().artifacts(), route.source()).tables();
+            if (tables == null || tables.size() != 1 || tables.getFirst() instanceof TableRef.Regex) return false;
+        }
         for (var step:route.steps()) {
             if (!(step.body() instanceof TransformBody.MapProjection projection)) continue;
             if (projection.softDelete()!=null) return false;

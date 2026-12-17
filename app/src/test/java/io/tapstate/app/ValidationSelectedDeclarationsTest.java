@@ -893,6 +893,56 @@ class ValidationSelectedDeclarationsTest {
                 .isInstanceOf(TapstateException.class).hasMessageContaining("operator.artifact");
     }
 
+    @Test void wholeSourceViewChecksTheSelectedTableAndProjectedIdentity() {
+        var orders = List.<TableRef>of(TableRef.literal("orders"));
+        for (var method : ValidationMethod.values()) {
+            assertThat(viewPlan(method, "input.orders", orders, "id")).isTrue();
+            assertThat(viewPlan(method, "input", orders, "id")).isTrue();
+            assertThat(viewPlan(method, "input", orders, "wrong")).isFalse();
+            assertThat(viewPlan(method, "renamed", orders, "id")).isFalse();
+            assertThat(viewPlan(method, "renamed", orders, "order_id")).isTrue();
+            assertThat(viewPlan(method, "input", List.of(TableRef.literal("orders"), TableRef.literal("items")), "id")).isFalse();
+            assertThat(viewPlan(method, "input", List.of(TableRef.regex("ord.*")), "id")).isFalse();
+            assertThat(viewPlan(method, "input", null, "id")).isFalse();
+        }
+    }
+
+    private static boolean viewPlan(ValidationMethod method, String from, List<TableRef> tables, String outputKey) {
+        var transform = from.equals("renamed")
+                ? "transforms: [{id: renamed, from: input, type: map, fields: {order_id: $id}}]\n" : "";
+        var original = inputs(transform + "view: {id: out, from: " + from + ", primary_key: " + outputKey + "}", false, tables);
+        var bound = new ValidationTaskStore.DeclarationInputs(original.selection(), original.configurationRevision(),
+                original.dependencyHashes(), original.canonicalResources(), original.parentGeneration(), "target");
+        var selected = ValidationSelectedDeclarations.preflight(bound, List.of(choice("orders")));
+        var draft = selected.operatorMappings().getFirst();
+        var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        org.mockito.Mockito.when(scope.method()).thenReturn(method);
+        var facts = new ArrayList<ValidationEvaluation.Input>();
+        for (var table : List.of(draft.source(), draft.target())) {
+            boolean target = table.equals(draft.target());
+            var name = target ? outputKey : "id";
+            var field = new io.tapstate.spi.store.SourceField(name, "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+            var model = new io.tapstate.spi.store.SourceTable(table.table(), List.of(field), List.of(name), List.of());
+            var metadata = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
+                    new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound", "codec"));
+            var side = new NativeValidationMetadata.Side(metadata, null, (target ? "b" : "a").repeat(64));
+            org.mockito.Mockito.when(scope.operatorModel(table)).thenReturn(side);
+            facts.add(new ValidationEvaluation.Input(target ? "TARGET" : "SOURCE", table.sourceId(), table.database(),
+                    table.schema(), table.table(), side.artifactHash(), true, true, false, false, true, true,
+                    List.of(new ValidationEvaluation.Index(List.of(name), true)), "ORDERED_SCAN"));
+        }
+        org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(facts);
+        var confirmation = new ValidationTaskCompiler.Confirmation(UUID.randomUUID(), List.of(new ValidationTaskCompiler.Pair("id", outputKey)));
+        var keys = method == ValidationMethod.COUNT ? Map.<String,ValidationTaskCompiler.Confirmation>of()
+                : Map.of(draft.mappingId(), confirmation);
+        var order = List.of(draft.mappingId());
+        var compiled = ValidationOperatorCompiler.compile(scope, keys, null, order);
+        if (compiled == null) return false;
+        assertThat(ValidationOperatorCompiler.compile(scope, keys, compiled.comparison(), order)).isEqualTo(compiled);
+        return true;
+    }
+
     private static ValidationSelectedDeclarations view(String tail,String options) {
         var original=inputs("""
                 transforms:

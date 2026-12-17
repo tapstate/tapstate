@@ -65,7 +65,7 @@ final class MongoValidationObservationCodec {
                 && binding.rules().stream().anyMatch(rule -> rule.version().equals("nest-branches-v1"));
     }
 
-    /** An array below a flat relation is visible at the containing output level. */
+    /** Object paths are visible between array identities. Flat relations add no path component. */
     static ValidationOperatorBinding.Relation outputRelation(ValidationOperatorBinding binding, String parent, List<String> path) {
         var exact = binding.relations().stream().filter(relation -> Objects.equals(parent, relation.parentId())
                 && relation.path().equals(path)).toList();
@@ -83,17 +83,16 @@ final class MongoValidationObservationCodec {
         for (var relation : binding.relations()) {
             if (relation.shape() != ValidationOperatorBinding.Shape.ARRAY) continue;
             var visible = new ArrayList<>(outputPath(relation));
-            boolean flattened = false;
             String owner = relation.parentId();
+            if (Objects.equals(parent, owner)) continue; // Already checked as an exact path.
             while (!Objects.equals(parent, owner)) {
                 var enclosing = byId.get(owner);
                 if (enclosing == null) break;
-                if (enclosing.shape() == ValidationOperatorBinding.Shape.FLAT) flattened = true;
-                else if (enclosing.shape() == ValidationOperatorBinding.Shape.OBJECT) visible.addAll(0, outputPath(enclosing));
-                else break;
+                if (enclosing.shape() == ValidationOperatorBinding.Shape.OBJECT) visible.addAll(0, outputPath(enclosing));
+                else if (enclosing.shape() != ValidationOperatorBinding.Shape.FLAT) break;
                 owner = enclosing.parentId();
             }
-            if (flattened && Objects.equals(parent, owner) && visible.equals(path)) {
+            if (Objects.equals(parent, owner) && visible.equals(path)) {
                 if (match != null) return null;
                 match = relation;
             }
