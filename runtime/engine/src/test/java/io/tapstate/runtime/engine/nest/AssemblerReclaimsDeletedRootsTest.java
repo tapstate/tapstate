@@ -9,11 +9,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.hazelcast.jet.core.test.TestInbox;
 import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
+import io.tapstate.core.common.NestDeleteReceiptKey;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.TransformBody;
 import io.tapstate.runtime.engine.ReplayFloor;
+import io.tapstate.runtime.engine.NestDeleteWrite;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -45,8 +47,10 @@ class AssemblerReclaimsDeletedRootsTest {
 
     private final HeapNestStore<RootAssembly> store = new HeapNestStore<>();
     private final CountingFloor floor = new CountingFloor();
+    private final java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong();
     private final AssemblerProcessor processor =
-            new AssemblerProcessor(TOPOLOGY.assembler(), TOPOLOGY.slots(), store, "doc", floor);
+            new AssemblerProcessor(TOPOLOGY.assembler(), TOPOLOGY.slots(), store, "doc", null, null, floor,
+                    NestSettings.defaults(), clock::get);
     private final TestOutbox outbox = new TestOutbox(128);
 
     private void init() throws Exception {
@@ -106,6 +110,37 @@ class AssemblerReclaimsDeletedRootsTest {
         assertThat(store.load(CUSTOMER_1))
                 .as("everything up to the deletion has been acked, so nothing can build the root back")
                 .isNull();
+    }
+
+    @Test
+    void retiresOnlyTheDeletedRootsTargetReceiptBelowTheReplayFloor() throws Exception {
+        var target = new NestBinding.OutputTarget("sink", "customers", "origin", List.of("customer_id"), List.of());
+        var receipts = new HeapKeyedStateStore();
+        byte[] identity = {1, 2, 3};
+        var key = NestDeleteReceiptKey.of(NestStateKeys.nameOf(CUSTOMER_1), target.node());
+        var other = NestDeleteReceiptKey.of(NestStateKeys.nameOf(List.of("c2")), target.node());
+        processor.withOutputTargets(List.of(target)).withRootDeleteReceipts("customers", receipts);
+        init();
+        feed(ROOT_ROWS, customer(1, "c1"));
+        var inbox = new TestInbox(List.of(customerGone(2, "c1")));
+        processor.process(ROOT_ROWS, inbox);
+        var sent = new ArrayList<Object>();
+        outbox.drainQueueAndReset(0, sent, false);
+        assertThat(sent).singleElement().isInstanceOfSatisfying(NestDeleteWrite.class,
+                deletion -> assertThat(deletion.row().before()).containsEntry("customer_id", "c1"));
+        receipts.save("customers", key, identity);
+        receipts.save("customers", other, identity);
+
+        floor.at("customer", at(2));
+        processor.tryProcess();
+        assertThat(receipts.load("customers", key).orElseThrow()).containsExactly(identity);
+
+        floor.at("customer", at(3));
+        clock.addAndGet(1_000);
+        processor.tryProcess();
+        assertThat(store.load(CUSTOMER_1)).isNull();
+        assertThat(receipts.load("customers", key)).isEmpty();
+        assertThat(receipts.load("customers", other).orElseThrow()).containsExactly(identity);
     }
 
     @Test

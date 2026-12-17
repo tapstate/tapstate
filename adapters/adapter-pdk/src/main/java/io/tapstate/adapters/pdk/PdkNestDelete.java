@@ -20,7 +20,15 @@ final class PdkNestDelete {
     private static final String DOCUMENT_ID = "_id";
     private static final String VERSION = "1/";
 
-    private PdkNestDelete() {}
+    private final PdkConnector connector;
+    private final TargetTable target;
+    private final String node;
+
+    PdkNestDelete(PdkConnector connector, TargetTable target, String node) {
+        this.connector = connector;
+        this.target = target;
+        this.node = node;
+    }
 
     static boolean supported(PdkConnector connector, TargetTable target, List<String> ownerFields) {
         return target != null && target.matchFields() != null && target.uniqueMatchKey()
@@ -50,14 +58,14 @@ final class PdkNestDelete {
         return true;
     }
 
-    static WriteResult execute(PdkConnector connector, TargetTable target, String node, Envelope row,
-            Map<String, Object> nativeBefore, boolean replay, List<String> ownerFields, Receipt receipts) throws Throwable {
+    WriteResult execute(Envelope row, Map<String, Object> nativeBefore, boolean replay,
+            List<String> ownerFields, Receipt receipts) throws Throwable {
         var fields = new LinkedHashSet<>(target.matchFields());
         fields.addAll(ownerFields);
         var predicates = new ArrayList<Map<String, Object>>();
         for (String field : fields) {
             if (!MongoIdentityKeys.validFieldName(field)) throw unproven("the original owner field cannot be addressed");
-            predicates.add(equal(field, nativeBefore.get(field)));
+            predicates.add(ownershipPredicate(field, nativeBefore.get(field)));
         }
         Map<String, Object> originalFilter = Map.of("$expr", Map.of("$and", predicates));
         var positions = new java.util.TreeMap<String, Object>();
@@ -74,21 +82,21 @@ final class PdkNestDelete {
             if (replay || encoded.startsWith(operation)) throw unproven("the original delete receipt is unavailable");
             // This is the ordered original writer. The lookup includes the structural owner.
             // Persist the selected native identity before issuing any mutation.
-            original = locate(connector, target.name(), originalFilter);
+            original = locate(originalFilter);
             if (original == null) throw unproven("the original visible document could not be identified");
             receipts.save(node, (operation + original).getBytes(StandardCharsets.US_ASCII));
         }
 
         var idFilter = Map.<String, Object>of(DOCUMENT_ID, Map.of("$oid", original));
         var filter = Map.<String, Object>of("$and", List.of(idFilter, originalFilter));
-        long deleted = delete(connector, target.name(), filter);
-        if (deleted == 0 && locate(connector, target.name(), idFilter) != null) {
+        long deleted = delete(filter);
+        if (deleted == 0 && locate(idFilter) != null) {
             throw unproven("the original document still exists with different ownership fields");
         }
         return new WriteResult(deleted, 1);
     }
 
-    private static Map<String, Object> equal(String field, Object value) {
+    private static Map<String, Object> ownershipPredicate(String field, Object value) {
         // Use the same converted values the regular writer received. Expression equality
         // also avoids treating a scalar key as a match for an element of an array.
         Object literal = switch (value) {
@@ -103,10 +111,10 @@ final class PdkNestDelete {
         return Map.of("$eq", List.of("$" + field, Map.of("$literal", literal)));
     }
 
-    private static String locate(PdkConnector connector, String table, Map<String, Object> filter) throws Throwable {
+    private String locate(Map<String, Object> filter) throws Throwable {
         var hit = List.of(Map.of("$project", Map.of(DOCUMENT_ID, 0, "nativeType", Map.of("$type", "$_id"),
                 "identity", Map.of("$convert", Map.of("input", "$_id", "to", "string", "onError", "", "onNull", "")))));
-        var result = PdkIdentityIndexes.execute(connector, "aggregate", Map.of("collection", table, "pipeline",
+        var result = PdkIdentityIndexes.execute(connector, "aggregate", Map.of("collection", target.name(), "pipeline",
                 List.of(Map.of("$match", filter), Map.of("$limit", 2), Map.of("$facet", Map.of("hits", hit))),
                 "batchSize", 1));
         if (result.size() != 1 || !(result.getFirst().get("hits") instanceof List<?> matches)) {
@@ -123,10 +131,10 @@ final class PdkNestDelete {
 
     private static boolean validId(String id) { return id.matches("[0-9a-f]{24}"); }
 
-    private static long delete(PdkConnector connector, String table, Map<String, Object> filter) throws Throwable {
+    private long delete(Map<String, Object> filter) throws Throwable {
         var params = new LinkedHashMap<String, Object>();
         params.put("op", "delete");
-        params.put("collection", table);
+        params.put("collection", target.name());
         params.put("filter", filter);
         var report = new AtomicReference<Long>();
         var failure = new AtomicReference<Throwable>();

@@ -270,8 +270,8 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
             try {
                 var result = connector.underLoader(() -> {
                     var encoded = (TapDeleteRecordEvent) encode(row, target);
-                    return PdkNestDelete.execute(connector, target, identityConfig.node().nodeId(), row,
-                            encoded.getBefore(), replay, ownerFields, receipt);
+                    return new PdkNestDelete(connector, target, identityConfig.node().nodeId())
+                            .execute(row, encoded.getBefore(), replay, ownerFields, receipt);
                 });
                 operation(target.name(), null);
                 return result;

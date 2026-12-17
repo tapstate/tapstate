@@ -46,6 +46,8 @@ import java.util.function.Function;
 final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStateStore, OrderedStateStore {
     private static final String STATE_FIELD = "state";
     private static final String FORMAT_VERSION_FIELD = "formatVersion";
+    private static final String ID_PLACEMENT = "_id.placement";
+    private static final String ID_KEY = "_id.key";
     private static final int BATCH_KEYS = 256;
     private static final int BATCH_BYTES = 4 * 1024 * 1024;
     private final MongoCachePipelineAccess access;
@@ -270,7 +272,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
     }
 
     private Document stoppedRootFilter() {
-        return new Document("_id.placement", address).append("_id.key", new Document("$not",
+        return new Document(ID_PLACEMENT, address).append(ID_KEY, new Document("$not",
                 java.util.regex.Pattern.compile("^" + OperatorStateText.encode(
                         io.tapstate.core.common.NestDeleteReceiptKey.PREFIX))));
     }
@@ -301,12 +303,12 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         if (table != SystemCollections.CACHE_NEST_STATE) throw MongoCachePipelineAccess.fenced();
         return transaction(false, session -> {
             access.verifyOriginalClaim(session);
-            var filter = new Document("_id.placement", address).append("pendingRelease", true);
-            if (afterKey != null) filter.append("_id.key", new Document("$gt", OperatorStateText.encode(afterKey)));
+            var filter = new Document(ID_PLACEMENT, address).append("pendingRelease", true);
+            if (afterKey != null) filter.append(ID_KEY, new Document("$gt", OperatorStateText.encode(afterKey)));
             var found = new java.util.ArrayList<PendingKey>(); long bytes = 0;
             try (var cursor = table.on(target).find(session, filter)
                     .hintString(SystemCollections.CACHE_NEST_STATE.indexes().get(1).indexName())
-                    .sort(new Document("_id.key", 1)).projection(new Document("_id", 1).append("releaseKey", 1).append(FORMAT_VERSION_FIELD, 1))
+                    .sort(new Document(ID_KEY, 1)).projection(new Document("_id", 1).append("releaseKey", 1).append(FORMAT_VERSION_FIELD, 1))
                     .limit(MAX_PAGE_KEYS).batchSize(1).iterator()) {
                 while (cursor.hasNext()) {
                     var value = cursor.next();
@@ -346,7 +348,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
 
     @Override public long count(String namespace) {
         requireNamespace(namespace);
-        return transaction(false, session -> table.on(target).countDocuments(session, new Document("_id.placement", address)));
+        return transaction(false, session -> table.on(target).countDocuments(session, new Document(ID_PLACEMENT, address)));
     }
 
     @Override public void dropLease() { lease.set(ended()); }
@@ -482,7 +484,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         return access.metadataTransaction(table, target, mutation, session -> {
             Document inventory = MongoOperatorInventory.require(session, access.database, placement.scope());
             if (!MongoOperatorInventory.knowsPlacement(inventory, placement)) {
-                if (table.on(target).find(session, new Document("_id.placement", address)).projection(new Document("_id", 1)).first() != null)
+                if (table.on(target).find(session, new Document(ID_PLACEMENT, address)).projection(new Document("_id", 1)).first() != null)
                     throw access.unreadable("operator-inventory");
                 if (mutation) {
                     MongoOperatorInventory.rememberPlacement(session, access.database, inventory, placement);

@@ -101,11 +101,7 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
         var deletion = item instanceof NestDeleteWrite guarded ? guarded : null;
         Object data = deletion == null ? item : deletion.row();
         if (!(data instanceof Envelope row) || row.op() == Op.DDL || row.op() == Op.READ) {
-            if (!active.isEmpty() || !waiting.isEmpty()) return false;
-            confirmedKeys = Set.of();
-            int edge = item instanceof Envelope e && e.op() == Op.READ && spread.contains(e.src())
-                    ? SinkRouter.SPREAD : SinkRouter.BY_KEY;
-            return send(edge, item);
+            return sendAfterReservations(item);
         }
         var domain = claims.get(row.src());
         if (domain == null) {
@@ -123,6 +119,14 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
         if (!dispatch(candidate)) waiting.add(candidate);
         flush();
         return true;
+    }
+
+    private boolean sendAfterReservations(Object item) {
+        if (!active.isEmpty() || !waiting.isEmpty()) return false;
+        confirmedKeys = Set.of();
+        int edge = item instanceof Envelope row && row.op() == Op.READ && spread.contains(row.src())
+                ? SinkRouter.SPREAD : SinkRouter.BY_KEY;
+        return send(edge, item);
     }
 
     private void rememberOrdinary(SinkLaneClaims domain, Envelope row) {

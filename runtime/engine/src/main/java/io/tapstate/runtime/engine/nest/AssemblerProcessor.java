@@ -1633,12 +1633,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
     private void handleRoot(NestInbound edge, boolean departure, Envelope event, Map<String, Object> row, SourceOrder order,
             Map<Object, Touched> touched) {
         List<Object> key = NestKeys.stateKeyOf(row, vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
-        if (initialOutputs != null && !edge.tracksKeyChanges() && event.op() == Op.UPDATE) {
-            // A business-key edit can use local history. A structural move needs the old owner's ticket.
-            NestKeys.requireEarlierColumns(edge, event, vertex.partitionKey());
-            if (!key.equals(NestKeys.stateKeyOf(event.before(), vertex.partitionKey(), vertex.mapName(),
-                    event.src(), "root identity"))) throw RootMoveAcks.unconfirmed(vertex);
-        }
+        requireTrackedRootMove(edge, event, key);
         Map<String, Object> was = NestKeys.replacedRow(edge, event);
         List<Object> leaving = was == null ? null : NestKeys.stateKeyOf(was, vertex.partitionKey(), vertex.mapName(), event.src(), "root identity");
         boolean movedKey = leaving != null && !leaving.equals(key);
@@ -1653,35 +1648,46 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         document.inputBytes = Math.max(document.inputBytes, PayloadBytes.of(event));
         document.ts = event.ts();
         if (NestKeys.isDeletion(event)) {
-            if (document.assembly.deleteRoot(order, event.positions())) {
-                document.deleteInput = event.positions();
-                document.rootDeleted = true;
-            } else if (initialOutputs != null && !belowReplayFloor(event.positions())) {
-                if (document.rootDeleted && event.positions().equals(document.deleteInput)) return;
-                var deletion = document.assembly.rootDeletion();
-                if (!document.assembly.rootDeletedAt(order) || deletion == null
-                        || !deletion.input().equals(event.positions())
-                        || !deletion.previous().outputs().keySet().equals(initialOutputs.outputs().keySet())) {
-                    throw unprovenRootDelete();
-                }
-                document.rootDeleted = true;
-                document.replayDelete = true;
-            } else if (initialOutputs == null) {
-                document.rootDeleted = true;
-            }
+            handleRootDelete(document, event.positions(), order);
             return;
         }
         boolean previouslySent = movedKey && document.assembly.rootSentAt(order);
         document.assembly.applyRoot(row, order, event.positions());
-        if (movedKey && parking != null) {
-            // The half that has never seen this document before. What it was is somewhere both halves can
-            // reach, addressed by the key that arrived - which is the only thing this side knows.
-            ParkedSubtree.At at = ParkedSubtree.At.ofRoot(key);
-            if (previouslySent) document.assembly.coverRootReplay(event.positions());
-            var move = moveIdentity(document, leaving, key, order);
-            if (!collect(key, document.assembly, at, move) && !previouslySent) {
-                owed.putIfAbsent(at, new Owed(key, document.ts, clock.millis(), event.positions(), move));
+        if (!movedKey || parking == null) return;
+        // The half that has never seen this document before. What it was is somewhere both halves can
+        // reach, addressed by the key that arrived - which is the only thing this side knows.
+        ParkedSubtree.At at = ParkedSubtree.At.ofRoot(key);
+        if (previouslySent) document.assembly.coverRootReplay(event.positions());
+        var move = moveIdentity(document, leaving, key, order);
+        if (!collect(key, document.assembly, at, move) && !previouslySent) {
+            owed.putIfAbsent(at, new Owed(key, document.ts, clock.millis(), event.positions(), move));
+        }
+    }
+
+    private void requireTrackedRootMove(NestInbound edge, Envelope event, List<Object> key) {
+        if (initialOutputs == null || edge.tracksKeyChanges() || event.op() != Op.UPDATE) return;
+        // A business-key edit can use local history. A structural move needs the old owner's ticket.
+        NestKeys.requireEarlierColumns(edge, event, vertex.partitionKey());
+        if (!key.equals(NestKeys.stateKeyOf(event.before(), vertex.partitionKey(), vertex.mapName(),
+                event.src(), "root identity"))) throw RootMoveAcks.unconfirmed(vertex);
+    }
+
+    private void handleRootDelete(Touched document, Map<String, ChainPosition> positions, SourceOrder order) {
+        if (document.assembly.deleteRoot(order, positions)) {
+            document.deleteInput = positions;
+            document.rootDeleted = true;
+        } else if (initialOutputs == null) {
+            document.rootDeleted = true;
+        } else if (!belowReplayFloor(positions)) {
+            if (document.rootDeleted && positions.equals(document.deleteInput)) return;
+            var deletion = document.assembly.rootDeletion();
+            if (!document.assembly.rootDeletedAt(order) || deletion == null
+                    || !deletion.input().equals(positions)
+                    || !deletion.previous().outputs().keySet().equals(initialOutputs.outputs().keySet())) {
+                throw unprovenRootDelete();
             }
+            document.rootDeleted = true;
+            document.replayDelete = true;
         }
     }
 

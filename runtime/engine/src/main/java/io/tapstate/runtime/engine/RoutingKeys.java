@@ -92,18 +92,22 @@ final class RoutingKeys {
             return lane(target.table(), "");
         }
         if (target.nonUniqueMatchFields()) {
-            if (orderChangesByTable && event.op() != Op.READ) {
-                return lane(target.table(), "");
-            }
-            Map<String, Object> image = event.op() == Op.DELETE ? event.before() : event.after();
-            JoinKey key = keyFrom(image, target.keyColumns());
-            return lane(target.table(), key == null ? "" : key.name());
+            return nonUniqueLane(target, event, orderChangesByTable);
         }
         boolean byTable = (orderChangesByTable || target.uncoordinatedUniqueMatchFields())
                 && event.op() != Op.READ;
         String key = rowKey(node, event.src(), target.keyColumns(), event, !byTable,
                 target.explicitMatchFields());
         return lane(target.table(), byTable ? "" : key);
+    }
+
+    private static String nonUniqueLane(SinkTarget target, Envelope event, boolean orderChangesByTable) {
+        if (orderChangesByTable && event.op() != Op.READ) {
+            return lane(target.table(), "");
+        }
+        Map<String, Object> image = event.op() == Op.DELETE ? event.before() : event.after();
+        JoinKey key = keyFrom(image, target.keyColumns());
+        return lane(target.table(), key == null ? "" : key.name());
     }
 
     /**
