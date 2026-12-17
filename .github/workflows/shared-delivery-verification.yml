@@ -64,6 +64,14 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && !cancelled() }}
+        with:
+          name: shared-delivery-selection-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/selection.json
+          if-no-files-found: ignore
+          retention-days: 7
+
   maven-inputs:
     needs: plan
     if: needs.plan.outputs.enabled == 'true'
@@ -175,6 +183,11 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: .github/scripts
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.head }}
+          path: candidate-source
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: shared-delivery-plan
@@ -189,7 +202,7 @@ jobs:
         run: |
           status=0
           python3 -B .github/scripts/shared-delivery-verification.py report \
-            "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/shared-delivery-evidence" \
+            "$RUNNER_TEMP/plan.json" "$GITHUB_WORKSPACE/candidate-source" "$RUNNER_TEMP/shared-delivery-evidence" \
             "$RUNNER_TEMP/shared-delivery-report" || status=$?
           if [[ -f "$RUNNER_TEMP/shared-delivery-report/review.md" ]]; then
             cat "$RUNNER_TEMP/shared-delivery-report/review.md" >> "$GITHUB_STEP_SUMMARY"

@@ -446,6 +446,14 @@ test, build, and fixture changes. The JUnit was produced by the candidate;
 verify the cases independently when those changes make its evidence inconclusive.
 A newer update lets an active run retain its evidence, while the final scope and
 commit check withholds stale drafts.
+The selection artifact describes whether the request selected a current
+approved scope, lacked a scope, or used a stale or unsupported target. The
+review artifact includes `acceptance.json` with advisory per-issue and
+per-target results, candidate and run identity, and JUnit checksums. The
+reporter resolves the target identity from a separate checkout of the
+candidate before reading the execution artifact. The advisory JSON is not a
+signed receipt.
+
 An all-passing, current run includes an unsigned draft for the maintainer to
 publish. Use the existing Ready procedure after publishing the draft. A failed,
 skipped, duplicate, or missing target, unsuccessful Maven invocation, or changed
