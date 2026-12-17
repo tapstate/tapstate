@@ -13,7 +13,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
-/** Runs the same read-only catalog inspection once per hour on the selected member. */
+/** Runs a read-only catalog inspection when first selected, then on the hour. */
 final class ManagedStorageInspection implements AutoCloseable {
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(ManagedStorageInspection.class);
     private static final Duration INTERVAL = Duration.ofHours(1);
@@ -29,21 +29,46 @@ final class ManagedStorageInspection implements AutoCloseable {
     private final BooleanSupplier selected;
     private final List<Domain> domains;
     private final java.util.function.Consumer<Observation> publish;
-    private final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1,
-            task -> ShutdownAwait.daemon(task, "tapstate-storage-inspection"));
+    private final ScheduledThreadPoolExecutor timer;
+
+    private enum InspectionResult { COMPLETE, NOT_SELECTED, UNAVAILABLE }
 
     ManagedStorageInspection(Clock clock, BooleanSupplier selected, List<Domain> domains,
             java.util.function.Consumer<Observation> publish) {
+        this(clock, selected, domains, publish, new ScheduledThreadPoolExecutor(1,
+                task -> ShutdownAwait.daemon(task, "tapstate-storage-inspection")));
+    }
+
+    ManagedStorageInspection(Clock clock, BooleanSupplier selected, List<Domain> domains,
+            java.util.function.Consumer<Observation> publish, ScheduledThreadPoolExecutor timer) {
         this.clock = clock;
         this.selected = selected;
         this.domains = List.copyOf(domains);
         this.publish = publish;
+        this.timer = timer;
         timer.setRemoveOnCancelPolicy(true);
     }
 
     void start(Runnable prepareOptionalCache) {
         timer.execute(() -> prepareOnAttach(prepareOptionalCache));
+        timer.execute(this::inspectInitially);
+    }
+
+    private void inspectInitially() {
+        var result = runOnce();
+        synchronized (this) {
+            if (timer.isShutdown()) return;
+            switch (result) {
+                case COMPLETE -> scheduleHourly();
+                case NOT_SELECTED -> timer.schedule(this::inspectInitially, 1, TimeUnit.SECONDS);
+                case UNAVAILABLE -> timer.schedule(this::inspectInitially, 1, TimeUnit.MINUTES);
+            }
+        }
+    }
+
+    private void scheduleHourly() {
         long period = INTERVAL.toMillis();
+        // A first inspection spanning an hour boundary already covers that occurrence.
         long delay = period - Math.floorMod(clock.millis(), period);
         timer.scheduleAtFixedRate(this::runOnce, delay, period, TimeUnit.MILLISECONDS);
     }
@@ -58,10 +83,11 @@ final class ManagedStorageInspection implements AutoCloseable {
         }
     }
 
-    void runOnce() {
-        if (timer.isShutdown() || !selected.getAsBoolean()) return;
+    InspectionResult runOnce() {
+        if (timer.isShutdown() || !selected.getAsBoolean()) return InspectionResult.NOT_SELECTED;
+        boolean allComplete = true;
         for (var domain : domains) {
-            if (timer.isShutdown() || !selected.getAsBoolean()) return;
+            if (timer.isShutdown() || !selected.getAsBoolean()) return InspectionResult.NOT_SELECTED;
             List<MongoStructureInspection.Difference> differences;
             boolean complete = true;
             try {
@@ -70,8 +96,9 @@ final class ManagedStorageInspection implements AutoCloseable {
                 LOG.warn("Storage inspection unavailable [domain={}, code={}]", domain.role(), unavailable.code().code());
                 differences = List.of();
                 complete = false;
+                allComplete = false;
             }
-            if (timer.isShutdown() || !selected.getAsBoolean()) return;
+            if (timer.isShutdown() || !selected.getAsBoolean()) return InspectionResult.NOT_SELECTED;
             if (!differences.isEmpty()) {
                 LOG.warn("Storage structure differs [domain={}, differences={}, first={}]",
                         domain.role(), differences.size(), differences.getFirst().description());
@@ -82,9 +109,10 @@ final class ManagedStorageInspection implements AutoCloseable {
                 LOG.warn("Storage inspection report unavailable [domain={}, code={}]", domain.role(), unavailable.code().code());
             }
         }
+        return allComplete ? InspectionResult.COMPLETE : InspectionResult.UNAVAILABLE;
     }
 
-    @Override public void close() { timer.shutdownNow(); }
+    @Override public synchronized void close() { timer.shutdownNow(); }
 
     void awaitStopped(long deadline) { ShutdownAwait.executor(timer, deadline); }
 }
