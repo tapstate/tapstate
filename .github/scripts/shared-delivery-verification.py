@@ -175,9 +175,8 @@ def collect_results(targets, evidence):
     return results, unrelated_failures
 
 
-def report(plan, evidence):
-    for name in ("verification-draft.json", "verification-draft.md"):
-        (evidence / name).unlink(missing_ok=True)
+def report(plan, evidence, output):
+    output.mkdir()
     execution = load(evidence / "execution.json")
     require(all(execution.get(key) == plan[key] for key in ("head", "base")), "Run identity changed.")
     targets = load(evidence / "targets.json")
@@ -206,9 +205,9 @@ def report(plan, evidence):
             issue: {target: dict(verdict="passed", evidence=link) for target in approved}
             for issue, approved in plan["issues"].items()
         })
-        dump(evidence / "verification-draft.json", draft)
+        dump(output / "verification-draft.json", draft)
         marker = json.dumps(draft, sort_keys=True, separators=(",", ":"))
-        (evidence / "verification-draft.md").write_text(
+        (output / "verification-draft.md").write_text(
             f"<!-- tapstate-shared-verification {marker} -->\n\n" + "\n".join(lines) + "\n",
             encoding="utf-8",
         )
@@ -221,7 +220,7 @@ def report(plan, evidence):
             "At least one approved target lacks a unique passing JUnit result."
         )
         lines.extend(["", f"No verification draft was produced. {reason}"])
-    (evidence / "review.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (output / "review.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     require(can_draft, "Review the evidence artifact for incomplete or outdated verification.")
 
 
@@ -237,13 +236,14 @@ def main():
     report_parser = commands.add_parser("report")
     report_parser.add_argument("plan", type=Path)
     report_parser.add_argument("evidence", type=Path)
+    report_parser.add_argument("output", type=Path)
     args = parser.parse_args()
     if args.command == "plan":
         make_plan(args.plan)
     elif args.command == "run":
         sys.exit(execute(load(args.plan), args.source.resolve(), args.evidence.resolve(), args.maven_options))
     else:
-        report(load(args.plan), args.evidence)
+        report(load(args.plan), args.evidence, args.output)
 
 
 if __name__ == "__main__":

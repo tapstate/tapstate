@@ -441,7 +441,7 @@ Case IDs use `Class#method` or `Class#method(types)[index]`; qualify ambiguous
 class names with the Java package. Targets requiring another execution mode
 still need their original evidence.
 
-Review the attempt-specific artifact and run logs alongside the candidate's
+Review the attempt-specific raw artifact, generated summary, and run logs alongside the candidate's
 test, build, and fixture changes. The JUnit was produced by the candidate;
 verify the cases independently when those changes make its evidence inconclusive.
 A newer update lets an active run retain its evidence, while the final scope and

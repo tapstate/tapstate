@@ -143,7 +143,8 @@ class VerificationDraft(unittest.TestCase):
         spec.loader.exec_module(self.verifier)
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.evidence = Path(temp.name)
+        self.evidence = Path(temp.name) / "raw"
+        self.output = Path(temp.name) / "review"
         self.suite = self.evidence / "junit/app/target/failsafe-reports/TEST-io.tapstate.ExampleIT.xml"
         self.suite.parent.mkdir(parents=True)
         self.target = "ExampleIT#verify(boolean)[1]"
@@ -162,14 +163,15 @@ class VerificationDraft(unittest.TestCase):
         ) + '</testsuite>')
 
     def render(self, candidate):
+        self.output = Path(self.evidence.parent) / f"review-{len(list(self.evidence.parent.glob('review-*')))}"
         with patch.object(self.verifier, "snapshot", return_value=candidate), \
              patch.dict(os.environ, dict(GITHUB_RUN_ID="100", GITHUB_RUN_ATTEMPT="2")):
-            self.verifier.report(self.plan, self.evidence)
+            self.verifier.report(self.plan, self.evidence, self.output)
 
     def test_rendered_receipt_reuses_exact_instance_across_issues(self):
         self.record([("verify(boolean)[1]", ""), ("verify(boolean)[2]", "")])
         self.render(self.plan)
-        draft = self.verifier.load(self.evidence / "verification-draft.json")
+        draft = self.verifier.load(self.output / "verification-draft.json")
         self.assertEqual((draft["head"], draft["base"], draft["scope"]), (HEAD, BASE, 1))
         self.assertEqual(draft["results"]["11"], draft["results"]["12"])
         self.assertEqual(set(draft["results"]["11"]), {self.target})
@@ -187,8 +189,17 @@ class VerificationDraft(unittest.TestCase):
                 self.record(cases)
                 with self.assertRaisesRegex(ValueError, "incomplete or outdated"):
                     self.render(self.plan)
-                self.assertIn(f"| {status} |", (self.evidence / "review.md").read_text())
-                self.assertFalse((self.evidence / "verification-draft.json").exists())
+                self.assertIn(f"| {status} |", (self.output / "review.md").read_text())
+                self.assertFalse((self.output / "verification-draft.json").exists())
+
+    def test_raw_artifact_cannot_supply_a_draft_or_summary_on_report_failure(self):
+        (self.evidence / "review.md").write_text("raw review")
+        (self.evidence / "verification-draft.json").mkdir()
+        (self.evidence / "verification-draft.md").write_text("raw draft")
+        (self.evidence / "execution.json").unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.render(self.plan)
+        self.assertEqual(list(self.output.iterdir()), [])
 
     def test_stale_candidate_or_scope_never_produces_draft(self):
         self.record([("verify(boolean)[1]", "")])
@@ -196,14 +207,14 @@ class VerificationDraft(unittest.TestCase):
             with self.subTest(field=field):
                 with self.assertRaisesRegex(ValueError, "incomplete or outdated"):
                     self.render(dict(self.plan, **{field: value}))
-        self.assertFalse((self.evidence / "verification-draft.json").exists())
+        self.assertFalse((self.output / "verification-draft.json").exists())
 
     def test_maven_failure_keeps_target_and_unrelated_outcomes_separate(self):
         self.record([("verify(boolean)[1]", ""), ("verify(boolean)[2]", "<failure/>")])
         self.verifier.dump(self.evidence / "execution.json", dict(head=HEAD, base=BASE, exit_code=1, run="100", attempt="1"))
         with self.assertRaisesRegex(ValueError, "incomplete or outdated"):
             self.render(self.plan)
-        summary = (self.evidence / "review.md").read_text()
+        summary = (self.output / "review.md").read_text()
         self.assertIn("Other failing cases: 1", summary)
         self.assertIn("| passed |", summary)
 

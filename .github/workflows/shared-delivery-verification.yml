@@ -189,16 +189,17 @@ jobs:
         run: |
           status=0
           python3 -B .github/scripts/shared-delivery-verification.py report \
-            "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/shared-delivery-evidence" || status=$?
-          if [[ -f "$RUNNER_TEMP/shared-delivery-evidence/review.md" ]]; then
-            cat "$RUNNER_TEMP/shared-delivery-evidence/review.md" >> "$GITHUB_STEP_SUMMARY"
+            "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/shared-delivery-evidence" \
+            "$RUNNER_TEMP/shared-delivery-report" || status=$?
+          if [[ -f "$RUNNER_TEMP/shared-delivery-report/review.md" ]]; then
+            cat "$RUNNER_TEMP/shared-delivery-report/review.md" >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$status"
-      - name: Preserve the candidate reports and review draft
+      - name: Preserve the generated review and draft
         if: ${{ always() && !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: shared-delivery-evidence-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/shared-delivery-evidence/
-          if-no-files-found: error
+          name: shared-delivery-review-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shared-delivery-report/
+          if-no-files-found: ignore
           retention-days: 7
