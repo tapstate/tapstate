@@ -679,28 +679,7 @@ final class Repl {
 
             @Override
             public PipelineStatusResult readPipelineStatus(PipelineStatusRequest request) {
-                if (!session.isConnected() || !session.isAuthenticated()) {
-                    return new PipelineStatusResult.Unavailable();
-                }
-                StatusOutcome outcome = withFailover(() -> controlPlane.status(
-                        session.landingNode(), session.credential(), request.pipelineId()),
-                        value -> value instanceof StatusOutcome.Unreachable);
-                var stop = outcome.stopDetails();
-                String displayState = stop.displayState();
-                if ("CLEARING".equals(stop.state())
-                        && ("STOPPING".equals(displayState) || "FAILED".equals(displayState))) {
-                    return new PipelineStatusResult.Available(request.pipelineId(), displayState,
-                            Optional.ofNullable(stop.failureCode()), Optional.ofNullable(stop.failureMessage()));
-                }
-                return switch (outcome) {
-                    case StatusOutcome.Found found -> new PipelineStatusResult.Available(
-                            found.pipelineId(), found.state(),
-                            Optional.ofNullable(found.failureCode()), Optional.ofNullable(found.failureMessage()));
-                    case StatusOutcome.Rejected rejected -> new PipelineStatusResult.Rejected(
-                            request.pipelineId(), rejected.code(), rejected.message());
-                    case StatusOutcome.Unreachable ignored -> new PipelineStatusResult.Unreachable();
-                    case StatusOutcome.NoObservation ignored -> new PipelineStatusResult.Unavailable();
-                };
+                return readWorkbenchPipelineStatus(request.pipelineId());
             }
 
             @Override
@@ -837,6 +816,30 @@ final class Repl {
         SourceResource source = SourceScaffold.build(catalog, draft.connector(), draft.mode(),
                 SourceScaffold.tableRefs(draft.tables(), mode), draft.id(), draft.config());
         return new CanonicalWriter().write(source);
+    }
+
+    private WorkbenchActionGateway.PipelineStatusResult readWorkbenchPipelineStatus(String pipelineId) {
+        if (!session.isConnected() || !session.isAuthenticated()) {
+            return new WorkbenchActionGateway.PipelineStatusResult.Unavailable();
+        }
+        StatusOutcome outcome = withFailover(() -> controlPlane.status(
+                session.landingNode(), session.credential(), pipelineId),
+                value -> value instanceof StatusOutcome.Unreachable);
+        var stop = outcome.stopDetails();
+        String displayState = stop.clearingDisplay();
+        if (displayState != null) {
+            return new WorkbenchActionGateway.PipelineStatusResult.Available(pipelineId, displayState,
+                    Optional.ofNullable(stop.failureCode()), Optional.ofNullable(stop.failureMessage()));
+        }
+        return switch (outcome) {
+            case StatusOutcome.Found found -> new WorkbenchActionGateway.PipelineStatusResult.Available(
+                    found.pipelineId(), found.state(),
+                    Optional.ofNullable(found.failureCode()), Optional.ofNullable(found.failureMessage()));
+            case StatusOutcome.Rejected rejected -> new WorkbenchActionGateway.PipelineStatusResult.Rejected(
+                    pipelineId, rejected.code(), rejected.message());
+            case StatusOutcome.Unreachable ignored -> new WorkbenchActionGateway.PipelineStatusResult.Unreachable();
+            case StatusOutcome.NoObservation ignored -> new WorkbenchActionGateway.PipelineStatusResult.Unavailable();
+        };
     }
 
     private String canonicalPipeline(WorkbenchActionGateway.PipelineDraft draft) {

@@ -25,6 +25,14 @@ sealed interface StatusOutcome {
         public StopDetails {
             failureParams = java.util.Collections.unmodifiableMap(new java.util.LinkedHashMap<>(failureParams));
         }
+
+        String clearingDisplay() {
+            if (!"CLEARING".equals(state)) return null;
+            return switch (displayState) {
+                case "STOPPING", "FAILED" -> displayState;
+                case null, default -> null;
+            };
+        }
     }
 
     default StopDetails stopDetails() {
