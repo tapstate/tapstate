@@ -314,6 +314,191 @@ class DraftModelPlannerTest {
                         org.assertj.core.groups.Tuple.tuple("missing", "unknown-draft-node"));
     }
 
+    @Test
+    void workerRefreshesSavedArtifactDriftModelsWhenBaseArtifactIsRestoredAtSameRevision() throws Exception {
+        var backing = new InMemoryStorePort();
+        seed(backing, "crm", "orders", "policies");
+        String storedAlias = "crm_orders_"
+                + io.tapstate.core.model.canonical.CanonicalHash.ofText("n1").substring(0, 32) + "_2";
+        var artifactA = new io.tapstate.core.model.PipelineResource("dag_drift", null, List.of(
+                io.tapstate.core.model.SourceRef.bare("crm")), List.of(), null, null, null, Map.of());
+        var artifactB = new io.tapstate.core.model.PipelineResource("dag_drift", null, List.of(
+                io.tapstate.core.model.SourceRef.of("crm", true, Map.of("preImage", true), storedAlias),
+                io.tapstate.core.model.SourceRef.bare("crm")), List.of(), null, null, null, Map.of());
+        String hashA = io.tapstate.core.model.canonical.CanonicalHash.of(artifactA);
+        backing.artifacts().save(artifactB);
+
+        var driftedGraph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("n1", "source", "crm", "orders", Map.of(), Map.of()),
+                new PipelineDraft.Node("n2", "source", "crm", "policies", Map.of(), Map.of()),
+                new PipelineDraft.Node("flt", "filter", null, null,
+                        Map.of("expr", "id > 0"), Map.of("stepId", storedAlias))),
+                List.of(new PipelineDraft.Edge("e1", "n1", "flt")),
+                new PipelineDraft.Viewport(0, 0, 1),
+                Map.of("n1", Map.of("preImage", true)));
+        var draft = new PipelineDraft("dag_drift", 1, 2, PipelineDraft.Mode.DAG, "dag_drift", null,
+                driftedGraph, null, hashA, 1L, hashA, Instant.EPOCH, Instant.EPOCH.plusSeconds(1), "author");
+
+        var revisionQueue = new java.util.concurrent.LinkedBlockingQueue<io.tapstate.spi.store.PipelineDraftStore.RevisionFeed.Notice>();
+        var pipelineQueue = new java.util.concurrent.LinkedBlockingQueue<String>();
+        var models = new MemoryDraftModelStore();
+
+        var drafts = Mockito.mock(io.tapstate.spi.store.PipelineDraftStore.class);
+        Mockito.when(drafts.get("dag_drift")).thenReturn(java.util.Optional.of(draft));
+        Mockito.when(drafts.watchRevisions()).thenReturn(new io.tapstate.spi.store.PipelineDraftStore.RevisionFeed() {
+            @Override public List<Notice> poll() {
+                try {
+                    var next = revisionQueue.poll(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    return next == null ? List.of() : List.of(next);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return List.of();
+                }
+            }
+            @Override public void close() {}
+        });
+        Mockito.when(drafts.watchSourceDefinitions()).thenThrow(UnsupportedOperationException.class);
+        Mockito.when(drafts.watchPipelineDefinitions()).thenReturn(new io.tapstate.spi.store.SchemaStore.PublicationFeed() {
+            @Override public List<String> poll() {
+                try {
+                    var next = pipelineQueue.poll(50, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    return next == null ? List.of() : List.of(next);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return List.of();
+                }
+            }
+            @Override public void close() {}
+        });
+
+        var schemas = Mockito.mock(io.tapstate.spi.store.SchemaStore.class);
+        Mockito.when(schemas.get(Mockito.anyString())).thenAnswer(inv -> backing.schemas().get(inv.getArgument(0)));
+        Mockito.when(schemas.getAll(Mockito.anySet())).thenAnswer(inv -> backing.schemas().getAll(inv.getArgument(0)));
+        Mockito.when(schemas.watchPublications()).thenThrow(UnsupportedOperationException.class);
+
+        var store = Mockito.mock(StorePort.class);
+        Mockito.when(store.artifacts()).thenReturn(backing.artifacts());
+        Mockito.when(store.schemas()).thenReturn(schemas);
+        Mockito.when(store.drafts()).thenReturn(drafts);
+        Mockito.when(store.draftModels()).thenReturn(models);
+
+        var planner = new DraftModelPlanner(store);
+        var savedModels = new io.tapstate.control.core.DraftNodeModels(() -> models, planner::plan);
+
+        try (var worker = new DraftModelWorker(store, current -> planner.plan(current, null), java.time.Clock.systemUTC())) {
+            worker.start();
+            revisionQueue.add(new io.tapstate.spi.store.PipelineDraftStore.RevisionFeed.Notice("dag_drift", 2L, false));
+
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5)).untilAsserted(() -> {
+                var answer = savedModels.saved(draft, Set.of("flt"), null, null);
+                assertThat(answer.outputs()).singleElement().satisfies(item -> {
+                    assertThat(item.phase()).isEqualTo(io.tapstate.spi.store.DraftModelStore.Phase.BLOCKED);
+                    assertThat(item.diagnostic()).isEqualTo("artifact-drift");
+                });
+            });
+
+            // Restore the base artifact without changing draft revision 2 and notify pipeline definitions.
+            backing.artifacts().save(artifactA);
+            pipelineQueue.add("dag_drift");
+
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5)).untilAsserted(() -> {
+                var answer = savedModels.saved(draft, Set.of("flt"), null, null);
+                assertThat(answer.outputs()).singleElement().satisfies(item -> {
+                    assertThat(item.phase()).isEqualTo(io.tapstate.spi.store.DraftModelStore.Phase.READY);
+                    assertThat(item.diagnostic()).isNull();
+                    assertThat(item.model()).isNotNull();
+                });
+            });
+        }
+    }
+
+    private static final class MemoryDraftModelStore implements io.tapstate.spi.store.DraftModelStore {
+        private final Map<String, Refresh> refreshes = new java.util.concurrent.ConcurrentHashMap<>();
+        private final Map<String, Boolean> sealed = new java.util.concurrent.ConcurrentHashMap<>();
+        private final Map<String, Map<Output, Progress>> progressByGen = new java.util.concurrent.ConcurrentHashMap<>();
+        private final Map<String, Snapshot> snapshots = new java.util.concurrent.ConcurrentHashMap<>();
+
+        @Override public synchronized java.util.Optional<Refresh> current(String pipelineId) {
+            return java.util.Optional.ofNullable(refreshes.get(pipelineId));
+        }
+
+        @Override public synchronized boolean begin(String pipelineId, Refresh previous, Refresh next) {
+            if (!java.util.Objects.equals(refreshes.get(pipelineId), previous)) return false;
+            refreshes.put(pipelineId, next);
+            sealed.put(pipelineId, false);
+            progressByGen.put(pipelineId, new java.util.LinkedHashMap<>());
+            return true;
+        }
+
+        @Override public synchronized boolean retire(String pipelineId, long deletedRevision) { return true; }
+        @Override public boolean pruneProgress(String pipelineId) { return false; }
+
+        @Override public synchronized boolean sealManifest(String pipelineId, Refresh generation) {
+            if (!generation.equals(refreshes.get(pipelineId))) return false;
+            sealed.put(pipelineId, true);
+            return true;
+        }
+
+        @Override public synchronized boolean recordProgress(String pipelineId, Refresh generation,
+                java.util.UUID previousVersion, Progress next) {
+            if (!generation.equals(refreshes.get(pipelineId))) return false;
+            var rows = progressByGen.computeIfAbsent(pipelineId, ignored -> new java.util.LinkedHashMap<>());
+            var prior = rows.get(next.output());
+            if (!java.util.Objects.equals(prior == null ? null : prior.version(), previousVersion)) return false;
+            rows.put(next.output(), next);
+            return true;
+        }
+
+        @Override public synchronized List<Progress> progress(String pipelineId, Refresh generation, Set<Output> outputs) {
+            if (!generation.equals(refreshes.get(pipelineId))) return List.of();
+            return List.copyOf(progressByGen.getOrDefault(pipelineId, Map.of()).values());
+        }
+
+        @Override public synchronized java.util.Optional<ReadView> readNodes(String pipelineId, long revision,
+                Set<String> nodes, String table) {
+            var refresh = refreshes.get(pipelineId);
+            if (refresh == null || refresh.revision() != revision) return java.util.Optional.empty();
+            var rows = progressByGen.getOrDefault(pipelineId, Map.of()).values().stream()
+                    .filter(row -> nodes.contains(row.output().node()))
+                    .toList();
+            var found = new java.util.LinkedHashMap<String, Snapshot>();
+            for (var row : rows) {
+                if (row.modelId() != null && snapshots.containsKey(row.modelId())) {
+                    found.put(row.modelId(), snapshots.get(row.modelId()));
+                }
+            }
+            return java.util.Optional.of(new ReadView(refresh, Boolean.TRUE.equals(sealed.get(pipelineId)), rows, found));
+        }
+
+        @Override public SweepCursor sweepExpired(SweepCursor after) { throw new UnsupportedOperationException(); }
+        @Override public Claim claim(String pipelineId, long revision, String modelId, java.util.UUID attempt,
+                java.time.Duration lease) {
+            return snapshots.containsKey(modelId) ? Claim.READY : Claim.ACQUIRED;
+        }
+        @Override public boolean renew(String pipelineId, String modelId, java.util.UUID attempt, java.time.Duration lease) { return true; }
+        @Override public boolean complete(String pipelineId, Snapshot snapshot, java.util.UUID attempt) {
+            snapshots.put(snapshot.modelId(), snapshot);
+            return true;
+        }
+        @Override public boolean complete(String pipelineId, Snapshot snapshot, java.util.UUID attempt, String stateJson) {
+            snapshots.put(snapshot.modelId(), snapshot);
+            return true;
+        }
+        @Override public Map<String, SavedStage> stages(String pipelineId, Set<String> modelIds) { return Map.of(); }
+        @Override public boolean release(String pipelineId, String modelId, java.util.UUID attempt) { return true; }
+        @Override public void put(String pipelineId, Snapshot snapshot) { snapshots.put(snapshot.modelId(), snapshot); }
+        @Override public Set<String> existing(String pipelineId, Set<String> modelIds) {
+            var present = new java.util.HashSet<String>();
+            for (String id : modelIds) if (snapshots.containsKey(id)) present.add(id);
+            return present;
+        }
+        @Override public Map<String, Snapshot> get(String pipelineId, Set<String> modelIds) {
+            var result = new java.util.LinkedHashMap<String, Snapshot>();
+            for (String id : modelIds) if (snapshots.containsKey(id)) result.put(id, snapshots.get(id));
+            return result;
+        }
+    }
+
     private static void seed(InMemoryStorePort store, String source, String... tables) {
         store.artifacts().save(new SourceResource(source, null, "mysql", Map.of("host", "test"), SourceMode.CDC,
                 java.util.Arrays.stream(tables).<TableRef>map(TableRef::literal).toList(), null, null));

@@ -62,6 +62,7 @@ public final class PipelineDraftCompiler {
     private static final String TRANSFORMS_SUFFIX = ".transforms";
     private static final String DUPLICATE_WIZARD_ID_PREFIX = "duplicate wizard id: ";
     private static final String STORED_BINDING_CONFLICT_PREFIX = "stored source binding conflicts with draft identifier: ";
+    private static final String AMBIGUOUS_STORED_BINDING_PREFIX = "ambiguous stored source binding for node ";
     private static final String GENERATED_ALIAS_FALLBACK = "input";
     private static final int MAX_GENERATED_ALIAS_LENGTH = 63;
     private static final int NODE_FINGERPRINT_LENGTH = 32;
@@ -765,11 +766,23 @@ public final class PipelineDraftCompiler {
         return Step.inline(transform.id(), from, body, Map.of());
     }
 
-    private record InputBinding(String source, String table, Set<String> literalTables) {
+    private record InputBinding(String source, String table, Set<String> literalTables, List<Pattern> regexTables) {
         private static InputBinding ofSingle(String source, String table) {
             Set<String> literals = table == null || table.isBlank() || isRegexReference(table)
                     ? Set.of() : Set.of(table);
-            return new InputBinding(source, table, literals);
+            return new InputBinding(source, table, literals, List.of());
+        }
+
+        boolean selectsTable(String tableName) {
+            if (literalTables.contains(tableName)) {
+                return true;
+            }
+            for (Pattern pattern : regexTables) {
+                if (pattern.matcher(tableName).matches()) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -781,7 +794,7 @@ public final class PipelineDraftCompiler {
 
     private static Set<String> sourceStartFromBindings(PipelineDraft draft) {
         PipelineDraft.Settings authored = draft.effectiveSettings();
-        return authored == null || authored.sourceStartFrom().isEmpty()
+        return authored == null || authored.readMode() == ReadMode.SNAPSHOT_ONLY || authored.sourceStartFrom().isEmpty()
                 ? Set.of() : authored.sourceStartFrom().keySet();
     }
 
@@ -863,7 +876,7 @@ public final class PipelineDraftCompiler {
             var input = nodes.get(node);
             var config = configs.getOrDefault(node, Map.of());
             if (requiresSourceAlias(input.source(), uses, otherSources, config)) {
-                String alias = allocateSourceAlias(aliasParts(node, input), input.literalTables(),
+                String alias = allocateSourceAlias(aliasParts(node, input), input,
                         occupied, request.reserved().explicitFromTokens());
                 allocated.put(node, alias);
             }
@@ -965,17 +978,24 @@ public final class PipelineDraftCompiler {
     private static String legacyStartFromAliasFor(String node, InputBinding input, BindingRequest request,
             Set<String> occupied) {
         String legacyPrefix = legacyAliasPrefix(node);
+        List<String> available = new ArrayList<>();
         String conflicting = null;
         for (String binding : request.startFromBindings()) {
             if (!isLegacyGeneratedAlias(binding, legacyPrefix)) {
                 continue;
             }
             if (isStoredAliasAvailable(binding, input, occupied, request.reserved())) {
-                return binding;
-            }
-            if (conflicting == null) {
+                available.add(binding);
+            } else if (conflicting == null) {
                 conflicting = binding;
             }
+        }
+        if (available.size() > 1) {
+            throw new IllegalArgumentException(
+                    AMBIGUOUS_STORED_BINDING_PREFIX + node + ": " + String.join(", ", available));
+        }
+        if (!available.isEmpty()) {
+            return available.getFirst();
         }
         if (conflicting != null) {
             throw new IllegalArgumentException(STORED_BINDING_CONFLICT_PREFIX + conflicting);
@@ -987,19 +1007,27 @@ public final class PipelineDraftCompiler {
             Map<String, Object> requiredConfig, Set<String> occupied) {
         String legacyPrefix = legacyAliasPrefix(node);
         String fingerprint = nodeFingerprint(node);
-        String storedReadable = null;
+        List<String> legacyMatches = new ArrayList<>();
+        List<String> readableMatches = new ArrayList<>();
         for (SourceRef ref : request.existing().sources()) {
             if (!matchesStoredSource(ref, input, requiredConfig, occupied, request.reserved())) {
                 continue;
             }
             if (isLegacyGeneratedAlias(ref.alias(), legacyPrefix)) {
-                return ref.alias();
-            }
-            if (storedReadable == null && isStoredReadableAlias(ref.alias(), fingerprint)) {
-                storedReadable = ref.alias();
+                legacyMatches.add(ref.alias());
+            } else if (isStoredReadableAlias(ref.alias(), fingerprint)) {
+                readableMatches.add(ref.alias());
             }
         }
-        return storedReadable;
+        List<String> matches = !legacyMatches.isEmpty() ? legacyMatches : readableMatches;
+        if (matches.isEmpty()) {
+            return null;
+        }
+        if (matches.size() > 1 && occupied != null) {
+            throw new IllegalArgumentException(
+                    AMBIGUOUS_STORED_BINDING_PREFIX + node + ": " + String.join(", ", matches));
+        }
+        return matches.getFirst();
     }
 
     private static boolean matchesStoredSource(SourceRef ref, InputBinding input, Map<String, Object> requiredConfig,
@@ -1014,7 +1042,7 @@ public final class PipelineDraftCompiler {
             ReservedBindings reserved) {
         return !occupied.contains(stored)
                 && !reserved.sourceSelectors().contains(stored)
-                && !isBlockedByExplicitFrom(stored, input.literalTables(), reserved.explicitFromTokens());
+                && !isBlockedByExplicitFrom(stored, input, reserved.explicitFromTokens());
     }
 
     private static String legacyAliasPrefix(String nodeId) {
@@ -1111,21 +1139,21 @@ public final class PipelineDraftCompiler {
         return prefix + leftPart + "_" + rightPart;
     }
 
-    private static String allocateSourceAlias(AliasParts parts, Set<String> nodeTables, Set<String> occupied,
+    private static String allocateSourceAlias(AliasParts parts, InputBinding input, Set<String> occupied,
             Set<String> explicitFromTokens) {
         String base = parts.base();
-        if (!isBlockedByExplicitFrom(base, nodeTables, explicitFromTokens) && occupied.add(base)) {
+        if (!isBlockedByExplicitFrom(base, input, explicitFromTokens) && occupied.add(base)) {
             return base;
         }
         int suffix = 2;
         String candidate = parts.suffixed(suffix);
-        while (isBlockedByExplicitFrom(candidate, nodeTables, explicitFromTokens) || !occupied.add(candidate)) {
+        while (isBlockedByExplicitFrom(candidate, input, explicitFromTokens) || !occupied.add(candidate)) {
             candidate = parts.suffixed(++suffix);
         }
         return candidate;
     }
 
-    private static boolean isBlockedByExplicitFrom(String candidate, Set<String> nodeTables,
+    private static boolean isBlockedByExplicitFrom(String candidate, InputBinding input,
             Set<String> explicitFromTokens) {
         for (String token : explicitFromTokens) {
             if (candidate.equals(token)) {
@@ -1134,7 +1162,7 @@ public final class PipelineDraftCompiler {
             if (!token.startsWith(".")) {
                 int dot = token.indexOf('.');
                 if (dot >= 0 && candidate.equals(token.substring(0, dot))
-                        && !nodeTables.contains(token.substring(dot + 1))) {
+                        && !input.selectsTable(token.substring(dot + 1))) {
                     return true;
                 }
             }
@@ -1323,9 +1351,9 @@ public final class PipelineDraftCompiler {
                 throw new IllegalArgumentException("duplicate graph node: " + node.id());
             }
             if (FIELD_SOURCE.equals(node.type()) && node.sourceId() != null && !node.sourceId().isBlank()) {
-                Set<String> literalTables = graphSourceLiteralTables(node);
-                literalTables.forEach(table -> addSelectorToken(table, sourceSelectors));
-                inputSources.put(node.id(), new InputBinding(node.sourceId(), graphSourceTableHint(node), literalTables));
+                InputBinding binding = graphInputBinding(node);
+                binding.literalTables().forEach(table -> addSelectorToken(table, sourceSelectors));
+                inputSources.put(node.id(), binding);
                 String alias = optionalText(node.metadata(), "sourceAlias");
                 if (alias != null) existingAliases.put(node.id(), alias);
             } else if (isGraphTransform(node)) {
@@ -1341,36 +1369,46 @@ public final class PipelineDraftCompiler {
         return indexGraphInputs(graph, requireCompleteEdges, nodes, bindings);
     }
 
-    private static Set<String> graphSourceLiteralTables(PipelineDraft.Node node) {
+    private static InputBinding graphInputBinding(PipelineDraft.Node node) {
         Set<String> literals = new LinkedHashSet<>();
+        List<Pattern> regexes = new ArrayList<>();
         boolean hasSelections = false;
         if (node.config().get(FIELD_TABLES) instanceof List<?> values) {
             for (Object value : values) {
-                hasSelections |= collectLiteralSelection(value, literals);
+                hasSelections |= collectTableSelection(value, literals, regexes);
             }
         }
-        if (!hasSelections && node.table() != null && !node.table().isBlank()
-                && !isRegexSelection(node.table(), node.config())) {
-            literals.add(node.table());
+        if (!hasSelections && node.table() != null && !node.table().isBlank()) {
+            addTableSelection(node.table(), isRegexSelection(node.table(), node.config()), literals, regexes);
         }
-        return Set.copyOf(literals);
+        return new InputBinding(node.sourceId(), graphSourceTableHint(node), Set.copyOf(literals), List.copyOf(regexes));
     }
 
-    private static boolean collectLiteralSelection(Object value, Set<String> literals) {
+    private static boolean collectTableSelection(Object value, Set<String> literals, List<Pattern> regexes) {
         if (value instanceof String table && !table.isBlank()) {
-            addLiteralTable(table, literals);
+            addTableSelection(table, isRegexReference(table), literals, regexes);
             return true;
         }
         if (value instanceof Map<?, ?> tableValue) {
             String table = mapText(tableValue, FIELD_TABLE);
             if (table != null) {
-                if (!isRegexSelection(table, tableValue)) {
-                    literals.add(table);
-                }
+                addTableSelection(table, isRegexSelection(table, tableValue), literals, regexes);
                 return true;
             }
         }
         return false;
+    }
+
+    private static void addTableSelection(String table, boolean regex, Set<String> literals, List<Pattern> regexes) {
+        if (!regex) {
+            literals.add(table);
+            return;
+        }
+        try {
+            regexes.add(Pattern.compile(SourceTableSelection.scopedTablePattern(table)));
+        } catch (java.util.regex.PatternSyntaxException ignored) {
+            // Invalid regex syntax is diagnosed when compiling the source reference.
+        }
     }
 
     private static void addLiteralTable(String token, Set<String> literals) {
@@ -2076,14 +2114,17 @@ public final class PipelineDraftCompiler {
             if (!regex) {
                 return sourceId + "." + table;
             }
-            String selectedTable = Objects.requireNonNull(table, "table");
+            return "/" + Pattern.quote(sourceId) + "\\."
+                    + scopedTablePattern(Objects.requireNonNull(table, "table")) + "/";
+        }
+
+        private static String scopedTablePattern(String selectedTable) {
             String pattern = isRegexReference(selectedTable)
                     ? selectedTable.substring(1, selectedTable.length() - 1) : selectedTable;
             List<String> alternatives = topLevelAlternatives(pattern);
-            String scoped = alternatives.size() == 1 ? withoutOuterAnchors(pattern)
+            return alternatives.size() == 1 ? withoutOuterAnchors(pattern)
                     : "(?:" + alternatives.stream().map(SourceTableSelection::withoutOuterAnchors)
                             .collect(java.util.stream.Collectors.joining("|")) + ")";
-            return "/" + Pattern.quote(sourceId) + "\\." + scoped + "/";
         }
 
         private static String withoutOuterAnchors(String pattern) {
