@@ -141,8 +141,9 @@ public final class SrsReplicaTableRun implements AutoCloseable {
                     rows.add(Objects.requireNonNull(snapshotRows.apply(row), "mapped snapshot row"));
                 }
             } catch (RuntimeException failure) {
-                scanFailure = failure;
-                throw failure;
+                scanFailure = failure instanceof SrsReplicaRows.Failure invalid
+                        ? invalid.diagnostic(control.id(), control.replayAnchor().sequence()) : failure;
+                throw scanFailure;
             }
             pendingSnapshot = List.copyOf(rows);
         }

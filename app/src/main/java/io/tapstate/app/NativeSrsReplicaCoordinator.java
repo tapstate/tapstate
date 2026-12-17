@@ -427,7 +427,7 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
         if (blocked != null) return PipelineFailures.of(id.sourceId(), blocked, Map.of("truncated", true));
         return jobFailure(id).map(failure -> {
             Throwable cause = failure instanceof InitializationFailed initialization ? initialization.getCause() : failure;
-            if (cause instanceof TapstateException rejected && (NativeSrsReplicaTable.isImageFailure(rejected.code())
+            if (cause instanceof TapstateException rejected && (SrsReplicaRows.isImageFailure(rejected.code())
                     || failure instanceof InitializationFailed initialization && initialization.missingTarget())) {
                 // Render the replica projection's named facts without exposing the original connector failure.
                 return PipelineFailures.of(id.sourceId(), rejected, Map.of("truncated", true));

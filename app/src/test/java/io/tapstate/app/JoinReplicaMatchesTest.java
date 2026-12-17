@@ -148,13 +148,83 @@ class JoinReplicaMatchesTest {
         assertThat(visited).isEmpty();
     }
 
+    @Test void aRejectedPageIsDiscardedForEveryTargetBeforeTheFactIsRetried() {
+        var controls = mock(io.tapstate.spi.store.SrsReplicaControlStore.class);
+        var dimension = dimension("customers", controls);
+        var id = dimension.table().id();
+        var anchor = new io.tapstate.spi.store.SrsTableCheckpoint(
+                new io.tapstate.spi.store.SrsModelKey("chain", "customers", "cache", 1, 1), -1);
+        var ready = io.tapstate.spi.store.SrsReplicaControl.reserved(id, id.shortName(0), 1)
+                .startBuild("writer", 1, anchor).finishScan("writer", anchor).publishReady("writer");
+        when(controls.load(id)).thenReturn(Optional.of(ready));
+        var scan = mock(SrsReplicaScan.class);
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        when(scan.snapshot(anySet(), any())).thenAnswer(invocation -> {
+            int attempt = attempts.incrementAndGet();
+            Consumer<SrsReplicaScan.View> read = invocation.getArgument(1);
+            read.accept((index, equality, budget, emit) -> emit.accept(new SrsReplicaScan.Page(List.of(
+                    Map.of("_id", 1, "code", "C7", "label", attempt == 1 ? "old" : "new")), 70)));
+            return attempt == 2;
+        });
+        var plan = SqlFrontEnd.derive("SELECT o.id, c.label FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension), scan, new SrsReplicaScan.Budget(1, 4096));
+        var counted = mock(MongoJoinResultStore.class);
+        var keyed = mock(MongoJoinResultStore.class);
+        var state = new io.tapstate.runtime.engine.join.MapJoinStores();
+        var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
+        var load = new JoinReplicaFullLoad("shop", matches, counted, List.of(), writer, Runnable::run, state);
+        var peer = new JoinReplicaFullLoad("shop", matches, keyed, List.of("id"), writer, Runnable::run, state);
+        load.coordinate("step", "orders", List.of(peer));
+        var fact = Map.<String, Object>of("id", 41, "code", "C7");
+
+        matches.withSharedLookup(() -> assertThat(load.fact("41", fact)).isTrue());
+
+        var ordered = inOrder(keyed, counted);
+        ordered.verify(keyed).stage(any());
+        ordered.verify(keyed).restartFact("41");
+        ordered.verify(counted).restartFact("41");
+        ordered.verify(keyed).stage(any());
+        var accepted = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
+        verify(counted).stage(accepted.capture());
+        assertThat(accepted.getValue().count()).isOne();
+        assertThat(io.tapstate.runtime.engine.join.JoinStateEncoding.decodeRow(accepted.getValue().row()))
+                .containsEntry("label", "new");
+        verify(counted).confirmPrivate("41", true);
+        assertThat(attempts.get()).isEqualTo(2);
+    }
+
+    @Test void aPersistentlyUnavailableSnapshotStopsWithoutPublishingOrAdvancingTheFact() {
+        var controls = mock(io.tapstate.spi.store.SrsReplicaControlStore.class);
+        var dimension = dimension("customers", controls);
+        var id = dimension.table().id();
+        var anchor = new io.tapstate.spi.store.SrsTableCheckpoint(
+                new io.tapstate.spi.store.SrsModelKey("chain", "customers", "cache", 1, 1), -1);
+        var ready = io.tapstate.spi.store.SrsReplicaControl.reserved(id, id.shortName(0), 1)
+                .startBuild("writer", 1, anchor).finishScan("writer", anchor).publishReady("writer");
+        when(controls.load(id)).thenReturn(Optional.of(ready));
+        var scan = mock(SrsReplicaScan.class);
+        when(scan.snapshot(anySet(), any())).thenReturn(false, false, true);
+        var plan = SqlFrontEnd.derive("SELECT o.id FROM orders o JOIN customers c ON o.code=c.code", TABLES);
+        var matches = new JoinReplicaMatches(plan, Map.of("c", dimension), scan, new SrsReplicaScan.Budget(1, 4096));
+        var store = mock(MongoJoinResultStore.class);
+        var state = new io.tapstate.runtime.engine.join.MapJoinStores();
+        var load = new JoinReplicaFullLoad("shop", matches, store, List.of(),
+                mock(io.tapstate.adapters.pdk.PdkJoinWriter.class), Runnable::run, state);
+
+        assertThat(load.fact("41", Map.of("id", 41, "code", "C7"))).isFalse();
+        verify(store, times(2)).restartFact("41");
+        verify(store, never()).dispatch(any());
+        verify(store, never()).confirmPrivate(anyString(), anyBoolean());
+        assertThat(state.fact("41")).isNull();
+    }
+
     @Test void onlyCompletePagesAtTheSameReplicaRevisionCanBeSharedForOneChange() {
         var pages = new Pages();
-        var dimension = dimension("customers");
+        var controls = mock(io.tapstate.spi.store.SrsReplicaControlStore.class);
+        var dimension = dimension("customers", controls);
         var plan = SqlFrontEnd.derive("SELECT o.id, c.label FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension), pages, new SrsReplicaScan.Budget(1, 4096));
         assertThat(matches.prepare()).isTrue();
-        var controls = org.mockito.Mockito.mock(io.tapstate.spi.store.SrsReplicaControlStore.class);
         var id = dimension.table().id();
         var anchor = new io.tapstate.spi.store.SrsTableCheckpoint(
                 new io.tapstate.spi.store.SrsModelKey("chain", "customers", "cache", 1, 1), -1);
@@ -162,7 +232,7 @@ class JoinReplicaMatchesTest {
                 .startBuild("writer", 1, anchor).finishScan("writer", anchor).publishReady("writer");
         org.mockito.Mockito.when(controls.load(id)).thenReturn(Optional.of(ready));
         var rows = new ArrayList<JoinReplicaMatches.Result>();
-        matches.withSharedLookup(controls, () -> {
+        matches.withSharedLookup(() -> {
             for (int n = 0; n < 3; n++) assertThat(matches.enumerate(Map.of("id", n, "code", "C8"), rows::add)).isTrue();
             assertThat(rows).extracting(row -> row.projection().get("id")).containsExactly(0L, 1L, 2L);
             assertThat(pages.scans).isOne();
@@ -182,11 +252,11 @@ class JoinReplicaMatchesTest {
 
     @Test void knownEmptyPagesAreReusableOnlyWhileTheReplicaRemainsReadable() {
         var pages = new Pages();
-        var dimension = dimension("customers");
+        var controls = mock(io.tapstate.spi.store.SrsReplicaControlStore.class);
+        var dimension = dimension("customers", controls);
         var plan = SqlFrontEnd.derive("SELECT o.id, c.label FROM orders o JOIN customers c ON o.code=c.code", TABLES);
         var matches = new JoinReplicaMatches(plan, Map.of("c", dimension), pages, new SrsReplicaScan.Budget(1, 4096));
         assertThat(matches.prepare()).isTrue();
-        var controls = mock(io.tapstate.spi.store.SrsReplicaControlStore.class);
         var id = dimension.table().id();
         var anchor = new io.tapstate.spi.store.SrsTableCheckpoint(
                 new io.tapstate.spi.store.SrsModelKey("chain", "customers", "cache", 1, 1), -1);
@@ -196,7 +266,7 @@ class JoinReplicaMatchesTest {
         when(controls.load(id)).thenReturn(Optional.of(ready), Optional.of(ready), Optional.of(unavailable), Optional.empty());
         var rows = new ArrayList<JoinReplicaMatches.Result>();
         var fact = Map.<String, Object>of("id", 7, "code", "missing");
-        matches.withSharedLookup(controls, () -> {
+        matches.withSharedLookup(() -> {
             assertThat(matches.enumerate(fact, rows::add)).isTrue();
             assertThat(matches.enumerate(fact, rows::add)).isTrue();
             assertThat(pages.scans).isOne();
@@ -206,7 +276,7 @@ class JoinReplicaMatchesTest {
         });
         assertThat(rows).isEmpty();
         org.assertj.core.api.Assertions.assertThatThrownBy(
-                () -> matches.awaitApplied(Set.of("c"), 1, controls, () -> {}))
+                () -> matches.awaitApplied(Set.of("c"), 1, () -> {}))
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
                         error -> assertThat(error.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE));
     }
@@ -277,9 +347,13 @@ class JoinReplicaMatchesTest {
     }
 
     private static JoinReplicaMatches.Dimension dimension(String table) {
+        return dimension(table, mock(io.tapstate.spi.store.SrsReplicaControlStore.class));
+    }
+
+    private static JoinReplicaMatches.Dimension dimension(String table, io.tapstate.spi.store.SrsReplicaControlStore controls) {
         var id = new SrsReplicaId(new CacheBusinessScope("cluster", 1, "cache"), "source", "chain", "db", "", table);
         return new JoinReplicaMatches.Dimension(new SrsReplicaScan.Table(id, 1, 1, -1),
-                new SrsReplicaRows(table, List.of("id"), "_id", "_original"));
+                new SrsReplicaRows(table, List.of("id"), "_id", "_original"), "chain", controls, () -> {});
     }
 
     private static final class Pages implements SrsReplicaScan {

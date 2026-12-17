@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
@@ -10,6 +11,9 @@ import io.tapstate.core.sql.JoinPlan;
 import io.tapstate.core.sql.JoinTree;
 import io.tapstate.runtime.srs.RowKeyV1;
 import io.tapstate.runtime.srs.SrsReplicaRows;
+import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.SrsReplicaControl;
+import io.tapstate.spi.store.SrsReplicaControlStore;
 import io.tapstate.spi.store.SrsReplicaScan;
 import io.tapstate.spi.store.SrsReplicaScan.Index;
 import io.tapstate.spi.store.SrsReplicaScan.Table;
@@ -26,7 +30,19 @@ import java.util.function.Consumer;
 
 /** Streams combinations into a private revision. Publication requires a successful snapshot. */
 final class JoinReplicaMatches {
-    record Dimension(Table table, SrsReplicaRows rows) {}
+    record Dimension(Table table, SrsReplicaRows rows, String chain, SrsReplicaControlStore controls,
+            Runnable requireHealthy) {
+        SrsReplicaControl current() {
+            var held = controls.load(table.id()).orElseThrow(this::unavailable);
+            if (held.generation() != table.generation() || held.keyVersion() != table.keyVersion()
+                    || Thread.currentThread().isInterrupted()) throw unavailable();
+            return held;
+        }
+
+        TapstateException unavailable() {
+            return new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", chain), null);
+        }
+    }
     record Match(String alias, Bytes identity) {}
     record Result(List<Match> matches, Map<String, Object> projection) {}
 
@@ -163,29 +179,43 @@ final class JoinReplicaMatches {
         return true;
     }
 
-    void awaitApplied(Set<String> names, long through, io.tapstate.spi.store.SrsReplicaControlStore controls,
-            Runnable guard) {
+    void awaitApplied(Set<String> names, long through, Runnable guard) {
         for (var alias : aliases) {
             if (!names.contains(alias.name())) continue;
-            var table = alias.dimension().table();
+            var dimension = alias.dimension();
+            var table = dimension.table();
             while (true) {
                 guard.run();
-                var held = controls.load(table.id()).orElse(null);
-                if (held == null || held.generation() != table.generation() || held.keyVersion() != table.keyVersion()
-                        || Thread.currentThread().isInterrupted())
-                    throw new io.tapstate.core.common.TapstateException(io.tapstate.spi.store.IoError.SRS_CONSUMER_UNAVAILABLE,
-                            Map.of("chain", table.id().table()), null);
+                var held = dimension.current();
                 if (held.pendingWrite() == null && held.canRead(table.generation(), table.keyVersion(), through)) break;
+                dimension.requireHealthy().run();
                 java.util.concurrent.locks.LockSupport.parkNanos(100_000_000L);
             }
         }
     }
 
+    /** Recheck all aliases after a rejected snapshot, including dimensions unrelated to this event. */
+    List<Long> awaitSnapshot() {
+        if (shared != null) shared = new LookupPage();
+        var revisions = new ArrayList<Long>(aliases.size());
+        for (var alias : aliases) {
+            var dimension = alias.dimension();
+            var held = dimension.current();
+            while (!dimension.table().readable(held)) {
+                dimension.requireHealthy().run();
+                java.util.concurrent.locks.LockSupport.parkNanos(100_000_000L);
+                held = dimension.current();
+            }
+            revisions.add(held.revision());
+        }
+        return revisions;
+    }
+
     /** Reuse only a complete single-page lookup for this one dimension event. The writer
      * is serial. Larger results and multi-alias combinations keep their own read view. */
-    void withSharedLookup(io.tapstate.spi.store.SrsReplicaControlStore controls, Runnable action) {
+    void withSharedLookup(Runnable action) {
         if (aliases.size() == 1 && aliases.getFirst().branches().size() == 1)
-            shared = new LookupPage(controls);
+            shared = new LookupPage();
         try {
             action.run();
         } finally {
@@ -194,14 +224,9 @@ final class JoinReplicaMatches {
     }
 
     private static final class LookupPage {
-        private final io.tapstate.spi.store.SrsReplicaControlStore controls;
         private Map<String, Object> predicate;
         private SrsReplicaScan.Page page;
         private long revision;
-
-        LookupPage(io.tapstate.spi.store.SrsReplicaControlStore controls) {
-            this.controls = controls;
-        }
 
         void scan(long observed, SrsReplicaScan.View view, Index index, Map<String, Object> equality,
                 SrsReplicaScan.Budget budget, Consumer<SrsReplicaScan.Page> emit) {
@@ -243,9 +268,10 @@ final class JoinReplicaMatches {
         sources.put(plan.factSource().name(), fact);
         if (shared == null) return store.snapshot(indexes, view -> expand(view, fact, sources, new ArrayList<>(), stage));
         // Sample before opening the snapshot. A newer revision cannot be assigned to an older page.
-        var table = aliases.getFirst().dimension().table();
-        long stamp = shared.controls.load(table.id())
-                .filter(table::readable).map(io.tapstate.spi.store.SrsReplicaControl::revision).orElse(-1L);
+        var dimension = aliases.getFirst().dimension();
+        var table = dimension.table();
+        long stamp = dimension.controls().load(table.id())
+                .filter(table::readable).map(SrsReplicaControl::revision).orElse(-1L);
         return store.snapshot(indexes, view -> {
             SrsReplicaScan.View lookup = (index, equality, limit, emit) ->
                     shared.scan(stamp, view, index, equality, limit, emit);

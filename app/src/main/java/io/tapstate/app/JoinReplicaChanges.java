@@ -71,9 +71,9 @@ final class JoinReplicaChanges {
         });
         boolean fact = aliases.remove(factAlias);
         var matches = prepared.matches();
-        matches.awaitApplied(aliases, order.seq(), prepared.controls(), guard);
+        matches.awaitApplied(aliases, order.seq(), guard);
         if (fact) replaceFact(input, event, change);
-        if (!aliases.isEmpty()) matches.withSharedLookup(prepared.controls(), () -> {
+        if (!aliases.isEmpty()) matches.withSharedLookup(() -> {
             boolean indexed = matches.affected(aliases, change.before(), change.after(), state,
                     (key, row) -> settle(key, row, null));
             if (!indexed) {

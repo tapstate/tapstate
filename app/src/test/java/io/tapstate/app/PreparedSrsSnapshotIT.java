@@ -135,9 +135,14 @@ class PreparedSrsSnapshotIT {
             org.mockito.Mockito.when(sinks.openPreparedJoin(config, table, List.of())).thenReturn(target);
             var pending = requestStore.request(challenge, destination.contract(), "allocation", expires);
             signer.update(pending);
+            var onBlockedRead = new AtomicReference<Runnable>();
             java.util.function.Supplier<JoinReplicaPreparation.Authorized> submitted = () ->
                     JoinReplicaPreparation.submitted(f.domain, settings, "join", plan, inputs, destination,
-                            issuer.getPublic(), (replica, chain) -> {}, () -> {}).orElseThrow();
+                            issuer.getPublic(), (replica, chain) -> {
+                                assertThat(replica).isEqualTo(id);
+                                assertThat(chain).isEqualTo(run.miningChainId());
+                                onBlockedRead.getAndSet(null).run();
+                            }, () -> {}).orElseThrow();
             assertThatThrownBy(submitted::get).isInstanceOf(TapstateException.class);
             var signature = signer.sign();
             requestStore.submit(destination.contract(), signature);
@@ -168,7 +173,16 @@ class PreparedSrsSnapshotIT {
                     .isEqualTo(fact);
             assertThat(load.beginScan()).isGreaterThan(scan);
             assertThat(privateState.fact("41")).isEqualTo(fact);
+            var ready = controls.load(id).orElseThrow();
+            var concurrent = new SrsReplicaControl.Write("concurrent-write", 0);
+            var writing = ready.beginWrite("job", concurrent);
+            assertThat(controls.replace(ready, writing)).isTrue();
+            onBlockedRead.set(() -> {
+                assertThat(consumers.progress(run.context())).contains(pinned);
+                assertThat(controls.replace(writing, writing.rejectWrite("job", concurrent))).isTrue();
+            });
             assertThat(load.fact("41", fact)).isTrue();
+            assertThat(onBlockedRead.get()).isNull();
             assertThat(load.fact("42", fact)).isTrue();
             assertThat(load.fact("43", Map.of("code", 99))).isTrue();
             var reverse = prepared.matches().references(Map.of("code", 7.0), true).get("c");

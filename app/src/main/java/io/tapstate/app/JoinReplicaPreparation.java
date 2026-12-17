@@ -132,7 +132,8 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
                 generation = current.generation();
                 var rows = NativeSrsReplicaCoordinator.target(model.table(), key, current.collection()).rows();
                 dimensions.put(alias.name(), new JoinReplicaMatches.Dimension(
-                        new SrsReplicaScan.Table(id, generation, keyVersion, floor), rows));
+                        new SrsReplicaScan.Table(id, generation, keyVersion, floor), rows, run.miningChainId(),
+                        controls, () -> requireHealthy.accept(id, run.miningChainId())));
             }
             // Keep the original anchor in the admission CAS. Only the per-table reader advances.
             long pinnedFloor = floor;
@@ -149,8 +150,7 @@ record JoinReplicaPreparation(JoinReplicaMatches matches, MongoJoinResultStore r
         var lookup = (SrsReplicaScan) cache.srsReplicaLookup(fact.cacheScope(), active);
         var matches = new JoinReplicaMatches(plan, dimensions, lookup, new SrsReplicaScan.Budget(256, 1024L * 1024));
         if (!matches.prepare()) {
-            dimensions.forEach((alias, dimension) ->
-                    requireHealthy.accept(dimension.table().id(), inputs.get(alias).binding().run().miningChainId()));
+            dimensions.values().forEach(dimension -> dimension.requireHealthy().run());
             return Optional.empty();
         }
         return Optional.of(new JoinReplicaPreparation(matches, results, Map.copyOf(anchors),

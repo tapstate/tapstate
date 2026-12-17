@@ -101,12 +101,14 @@ class NativeSrsReplicaCoordinatorTest {
         var rows = new io.tapstate.runtime.srs.SrsReplicaRows(control.collection(), List.of("_id"), "_id", "source_id");
         var row = new io.tapstate.core.event.Envelope(io.tapstate.core.event.Op.READ, 0L, TABLE, null,
                 Map.of("code", 7), null);
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> NativeSrsReplicaTable.snapshotRow(control, rows, row))
-                .isInstanceOfSatisfying(TapstateException.class, error -> {
-                    assertThat(error.code()).isEqualTo(IoError.SRS_REPLICA_INSERT_AFTER_INCOMPLETE);
-                    assertThat(error.args()).containsEntry("source", SOURCE).containsEntry("table", TABLE)
-                            .containsEntry("sequence", ANCHOR.sequence()).containsEntry("fields", "_id");
-                });
+        var failure = org.assertj.core.api.Assertions.catchThrowableOfType(
+                io.tapstate.runtime.srs.SrsReplicaRows.Failure.class, () -> rows.snapshot(row));
+        var fixture = new Fixture();
+        fixture.recordJobFailure(failure.diagnostic(control.id(), ANCHOR.sequence()));
+        var diagnostic = fixture.coordinator.failure(ID);
+        assertThat(diagnostic.code()).isEqualTo(IoError.SRS_REPLICA_INSERT_AFTER_INCOMPLETE.code());
+        assertThat(diagnostic.params()).containsEntry("source", SOURCE).containsEntry("table", TABLE)
+                .containsEntry("sequence", Long.toString(ANCHOR.sequence())).containsEntry("fields", "_id");
     }
 
     @Test
@@ -253,12 +255,16 @@ class NativeSrsReplicaCoordinatorTest {
             coordinator = new NativeSrsReplicaCoordinator(configuration, bound, port, member, mock(ConnectorProvisioner.class), ACTIVE);
         }
 
-        @SuppressWarnings("unchecked")
         void recordFactoryFailure(RuntimeException cause) {
             var control = new SrsReplicaControl(ID, ID.shortName(0), 2, 1, 1,
                     SrsReplicaControl.Phase.BUILDING, "writer", null, ANCHOR, null, -1, HOME);
             var failure = org.assertj.core.api.Assertions.catchThrowable(() ->
                     NativeSrsReplicaCoordinator.openOwned(controls, control, () -> { throw cause; }));
+            recordJobFailure(failure);
+        }
+
+        @SuppressWarnings("unchecked")
+        void recordJobFailure(Throwable failure) {
             var job = mock(io.tapstate.runtime.srs.SrsReplicaJob.class);
             when(job.failure(TABLE)).thenReturn(java.util.Optional.of(failure));
             var running = (Map<SrsReplicaId, io.tapstate.runtime.srs.SrsReplicaJob>)

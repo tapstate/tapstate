@@ -63,6 +63,25 @@ class JoinReplicaPreparationTest {
         assertThat(JoinReplicaPreparation.prepare(cache, settings, "step", plan,
                 Map.of("f", factInput, "d", dimensionInput), "output", authority, health, active)).isEmpty();
         verify(health).accept(id, dimension.miningChainId());
+
+        when(((SrsReplicaScan) lookup).prepare(any())).thenReturn(true);
+        var prepared = JoinReplicaPreparation.prepare(cache, settings, "step", plan,
+                Map.of("f", factInput, "d", dimensionInput), "output", authority, health, active).orElseThrow();
+        var failure = new io.tapstate.core.common.TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE,
+                Map.of("chain", dimension.miningChainId()), null);
+        doThrow(failure).when(health).accept(id, dimension.miningChainId());
+        var writing = ready.beginWrite("writer", new SrsReplicaControl.Write("unconfirmed", 0));
+        when(controls.load(id)).thenReturn(Optional.of(writing));
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                prepared.matches().awaitApplied(java.util.Set.of("d"), 0, () -> {
+                    if (attempts.incrementAndGet() > 1) throw new AssertionError("waited after terminal failure");
+                })).isSameAs(failure);
+        when(controls.load(id)).thenReturn(Optional.empty());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                prepared.matches().awaitApplied(java.util.Set.of("d"), 0, active))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, error ->
+                        assertThat(error.args()).containsEntry("chain", dimension.miningChainId()));
     }
 
     private static SrsConsumerRun run(PipelineIntentScope scope, String source) {

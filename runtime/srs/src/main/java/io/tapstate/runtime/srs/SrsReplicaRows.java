@@ -1,9 +1,14 @@
 package io.tapstate.runtime.srs;
 
+import io.tapstate.core.common.TapstateErrorCode;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.RowDelta;
+import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.SrsReplicaId;
+
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -47,7 +52,20 @@ public final class SrsReplicaRows {
         }
     }
 
-    /** The runtime boundary maps each reason to its registered table diagnostic. */
+    private static final Map<Reason, IoError> IMAGE_FAILURE_CODES = Map.of(
+            Reason.UPDATE_KEY_UNPROVEN, IoError.SRS_REPLICA_UPDATE_KEY_UNPROVEN,
+            Reason.UPDATE_OLD_KEY_MISSING, IoError.SRS_REPLICA_UPDATE_OLD_KEY_MISSING,
+            Reason.DELETE_KEY_MISSING, IoError.SRS_REPLICA_DELETE_KEY_MISSING,
+            Reason.INSERT_AFTER_INCOMPLETE, IoError.SRS_REPLICA_INSERT_AFTER_INCOMPLETE,
+            Reason.UPDATE_AFTER_INCOMPLETE, IoError.SRS_REPLICA_UPDATE_AFTER_INCOMPLETE,
+            Reason.DELTA_SEMANTICS_UNPROVEN, IoError.SRS_REPLICA_DELTA_SEMANTICS_UNPROVEN,
+            Reason.PREDECESSOR_UNAVAILABLE, IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE);
+
+    public static boolean isImageFailure(TapstateErrorCode code) {
+        return code == IoError.SRS_REPLICA_EVENT_UNPROVEN || IMAGE_FAILURE_CODES.containsValue(code);
+    }
+
+    /** Snapshot and replay use the same diagnostic for the same projection failure. */
     public static final class Failure extends RuntimeException {
         private final Reason reason;
         private final List<String> fields;
@@ -60,6 +78,14 @@ public final class SrsReplicaRows {
 
         public Reason reason() { return reason; }
         public List<String> fields() { return fields; }
+
+        public TapstateException diagnostic(SrsReplicaId id, long sequence) {
+            var code = IMAGE_FAILURE_CODES.getOrDefault(reason, IoError.SRS_REPLICA_EVENT_UNPROVEN);
+            boolean generic = code == IoError.SRS_REPLICA_EVENT_UNPROVEN;
+            return new TapstateException(code, Map.of("source", id.sourceId(), "table", id.table(),
+                    "sequence", sequence, generic ? "reason" : "fields",
+                    generic ? reason.name() : String.join(", ", fields)), this);
+        }
     }
 
     private final String target;

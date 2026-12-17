@@ -111,8 +111,26 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     }
 
     private boolean replace(String instance, Map<String, Object> image) {
+        List<Long> rejected = null;
+        while (image != null && !stageFact(instance, image)) {
+            // A rejected view may have delivered pages. Discard every peer's attempt
+            // before retrying with fresh counters and the original fact.
+            targets.forEach(target -> target.store.restartFact(instance));
+            var readable = matches.awaitSnapshot();
+            // The write may have settled before the control read. A second refusal at
+            // the same readable revisions has no evidence of a concurrent writer.
+            if (readable.equals(rejected)) return false;
+            rejected = readable;
+        }
+        for (var target : targets) target.dispatch();
+        matches.persist(privateState, instance, image);
+        store.confirmPrivate(instance, image != null);
+        return true;
+    }
+
+    private boolean stageFact(String instance, Map<String, Object> image) {
         var groups = targets.stream().map(target -> target.new Contributions()).toList();
-        if (image != null && !matches.enumerate(image, result -> {
+        boolean accepted = matches.enumerate(image, result -> {
             var row = canonical(result.projection());
             byte[] keyed = null;
             Change counted = null;
@@ -129,15 +147,9 @@ final class JoinReplicaFullLoad implements AutoCloseable {
                     groups.get(index).add(target.keyedChange(instance, row, keyed));
                 }
             }
-        })) {
-            targets.forEach(target -> target.store.restartFact(instance));
-            return false;
-        }
-        groups.forEach(Contributions::flush);
-        for (var target : targets) target.dispatch();
-        matches.persist(privateState, instance, image);
-        store.confirmPrivate(instance, image != null);
-        return true;
+        });
+        if (accepted) groups.forEach(Contributions::flush);
+        return accepted;
     }
 
     private static byte[] countedImage(Map<String, Object> row) {

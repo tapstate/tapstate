@@ -46,6 +46,25 @@ class SrsReplicaTableRunTest {
             "source", "capture", "sales", "", "orders");
 
     @Test
+    void snapshotProjectionFailureRetainsTheTableDiagnosticBeforeAnyWrite() {
+        var fixture = new Fixture(initial());
+        fixture.snapshot.add(row(1));
+        var projection = new SrsReplicaRows("orders", List.of("missing"), "_id", "source_id");
+        fixture.snapshotRows = projection::snapshot;
+        try (var run = fixture.run(-1)) {
+            assertThatThrownBy(run::pump).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_REPLICA_INSERT_AFTER_INCOMPLETE);
+                assertThat(failure.args()).containsEntry("source", ID.sourceId()).containsEntry("table", ID.table())
+                        .containsEntry("fields", "missing").containsEntry("sequence", -1L);
+                assertThat(failure.getCause()).isInstanceOf(SrsReplicaRows.Failure.class);
+                assertThatThrownBy(run::pump).isSameAs(failure);
+            });
+            assertThat(fixture.target.rows).isEmpty();
+            assertThat(run.control().pendingWrite()).isNull();
+        }
+    }
+
+    @Test
     void quietTablePublishesAfterItsBoundedScanAndEmptyReplayRange() {
         var fixture = new Fixture(initial());
         fixture.snapshot.add(row(1));
@@ -276,6 +295,7 @@ class SrsReplicaTableRunTest {
         private long hotHead;
         private long trimmedThrough = -1;
         private boolean forbidSnapshot;
+        private java.util.function.UnaryOperator<Envelope> snapshotRows = java.util.function.UnaryOperator.identity();
 
         private Fixture(SrsReplicaControl control) { store = new Control(control); }
         private void change(long sequence, SrsItem item) { changes.put(sequence, item); }
@@ -323,7 +343,7 @@ class SrsReplicaTableRunTest {
                 clearCalled.set(true);
                 target.rows.clear();
             }, () -> new SrsTableCheckpoint(MODEL, catchUpThrough), new SrsRingbuffer(backing), log,
-                    SrsEventModelVerifier.NONE, value -> value,
+                    SrsEventModelVerifier.NONE, snapshotRows,
                     (control, events) -> events.stream().map(event -> {
                         var item = event.item();
                         return List.of(new Envelope(item.op(), item.ts(), "orders", item.before(), item.after(), null));

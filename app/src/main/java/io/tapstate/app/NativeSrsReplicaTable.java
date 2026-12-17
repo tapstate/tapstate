@@ -3,7 +3,6 @@ package io.tapstate.app;
 import com.hazelcast.core.HazelcastInstance;
 import io.tapstate.adapters.pdk.PdkCapturePort;
 import io.tapstate.adapters.pdk.PdkSinkPort;
-import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.runtime.srs.CaptureError;
@@ -41,15 +40,6 @@ import java.util.function.Supplier;
 
 /** Binds a mapped table's Jet vertex to the native capture and PDK target ports. */
 final class NativeSrsReplicaTable {
-    private static final Map<SrsReplicaRows.Reason, IoError> IMAGE_FAILURE_CODES = Map.of(
-            SrsReplicaRows.Reason.UPDATE_KEY_UNPROVEN, IoError.SRS_REPLICA_UPDATE_KEY_UNPROVEN,
-            SrsReplicaRows.Reason.UPDATE_OLD_KEY_MISSING, IoError.SRS_REPLICA_UPDATE_OLD_KEY_MISSING,
-            SrsReplicaRows.Reason.DELETE_KEY_MISSING, IoError.SRS_REPLICA_DELETE_KEY_MISSING,
-            SrsReplicaRows.Reason.INSERT_AFTER_INCOMPLETE, IoError.SRS_REPLICA_INSERT_AFTER_INCOMPLETE,
-            SrsReplicaRows.Reason.UPDATE_AFTER_INCOMPLETE, IoError.SRS_REPLICA_UPDATE_AFTER_INCOMPLETE,
-            SrsReplicaRows.Reason.DELTA_SEMANTICS_UNPROVEN, IoError.SRS_REPLICA_DELTA_SEMANTICS_UNPROVEN,
-            SrsReplicaRows.Reason.PREDECESSOR_UNAVAILABLE, IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE);
-
     record PhysicalTarget(TargetTable model, SrsReplicaRows rows) { }
     record ReplicaSource(String miningChain, String stream, CaptureConfig capture) { }
     record ReplicaSink(String connector, Map<String, Object> settings, Function<String, PhysicalTarget> model) { }
@@ -120,7 +110,7 @@ final class NativeSrsReplicaTable {
             return new SrsReplicaTableRun(controls, held, held.writer(), sink,
                     () -> source.snapshotOnly(input.capture().forStreams(List.of(input.stream()))),
                     () -> target.prepare(config(output, physical.model(), OnFullLoad.CLEAR, true), targets),
-                    () -> requireCheckpoint(held.id(), input), ring, srs.log(), eventModels, row -> snapshotRow(held, physical.rows(), row),
+                    () -> requireCheckpoint(held.id(), input), ring, srs.log(), eventModels, physical.rows()::snapshot,
                     (current, batch) -> replayBatch(current, input, physical.rows(), evidence, batch), batchSize);
         };
     }
@@ -149,7 +139,7 @@ final class NativeSrsReplicaTable {
                 selectedIds.put(batchKey(keys.previous()), keys.previous());
                 selectedIds.put(batchKey(keys.next()), keys.next());
             } catch (SrsReplicaRows.Failure invalid) {
-                throw imageFailure(current.id(), event.sequence(), invalid);
+                throw invalid.diagnostic(current.id(), event.sequence());
             }
         }
         var preceding = new HashMap<String, Map<String, Object>>();
@@ -189,7 +179,7 @@ final class NativeSrsReplicaTable {
                 }
                 resolved.add(writes);
             } catch (SrsReplicaRows.Failure invalid) {
-                throw imageFailure(current.id(), event.sequence(), invalid);
+                throw invalid.diagnostic(current.id(), event.sequence());
             }
         }
         return resolved;
@@ -197,27 +187,6 @@ final class NativeSrsReplicaTable {
 
     private static Envelope replayRow(ReplicaSource input, SrsItem item) {
         return new Envelope(item.op(), item.ts(), input.stream(), item.before(), item.after(), null);
-    }
-
-    static Envelope snapshotRow(SrsReplicaControl current, SrsReplicaRows rows, Envelope row) {
-        try {
-            return rows.snapshot(row);
-        } catch (SrsReplicaRows.Failure invalid) {
-            throw imageFailure(current.id(), current.replayAnchor().sequence(), invalid);
-        }
-    }
-
-    private static TapstateException imageFailure(SrsReplicaId id, long sequence, SrsReplicaRows.Failure invalid) {
-        var code = IMAGE_FAILURE_CODES.getOrDefault(invalid.reason(), IoError.SRS_REPLICA_EVENT_UNPROVEN);
-        var contextName = code == IoError.SRS_REPLICA_EVENT_UNPROVEN ? "reason" : "fields";
-        String context = code == IoError.SRS_REPLICA_EVENT_UNPROVEN
-                ? invalid.reason().name() : String.join(", ", invalid.fields());
-        return new TapstateException(code, Map.of("source", id.sourceId(), "table", id.table(),
-                "sequence", sequence, contextName, context), invalid);
-    }
-
-    static boolean isImageFailure(TapstateErrorCode code) {
-        return code == IoError.SRS_REPLICA_EVENT_UNPROVEN || IMAGE_FAILURE_CODES.containsValue(code);
     }
 
     private static String batchKey(Object id) {
