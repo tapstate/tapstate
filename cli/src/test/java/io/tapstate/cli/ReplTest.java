@@ -7483,6 +7483,21 @@ class ReplTest {
     }
 
     @Test
+    void workbenchShowsClearingWhileTheRetainedObservationIsHidden() {
+        var client = new FakeControlPlane(URI.create("http://node1:7900"));
+        var gateway = onlineSession(Path.of("tap-work"), client).repl().workbenchActionGateway();
+        var request = new WorkbenchActionGateway.PipelineStatusRequest("pl1");
+        client.statusOutcome = new StatusOutcome.NoObservation(
+                new StatusOutcome.StopDetails("CLEARING", null, null, Map.of()));
+
+        assertThat(gateway.readPipelineStatus(request)).isEqualTo(new WorkbenchActionGateway.PipelineStatusResult.Available(
+                "pl1", "STOPPING", Optional.empty(), Optional.empty()));
+
+        client.statusOutcome = new StatusOutcome.NoObservation();
+        assertThat(gateway.readPipelineStatus(request)).isEqualTo(new WorkbenchActionGateway.PipelineStatusResult.Unavailable());
+    }
+
+    @Test
     void workbenchFileGatewayStaysInsideTheWorkspace(@TempDir Path home) throws IOException {
         Path workspace = Files.createDirectories(home.resolve("orders/source"));
         Path root = workspace.getParent();

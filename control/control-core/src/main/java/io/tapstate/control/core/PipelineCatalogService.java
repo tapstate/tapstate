@@ -175,15 +175,18 @@ public final class PipelineCatalogService {
         var state = catalogDisplayState(intent, target, effective, stateFacts, observation, recoveryAtRest, commandFailure);
         var stop = stopState(intent.desired(), stateFacts, state, recoveryAtRest);
 
+        boolean pendingReplacement = stop == PipelineCatalogItem.StopState.CLEARING
+                && state == PipelineCatalogItem.DisplayState.STOPPED;
         // The retained stop can still be observable before the clear reserves its replacement.
-        boolean retainedStopObservation = stop == PipelineCatalogItem.StopState.CLEARING && observed == PipelineState.STOPPED;
+        boolean retainedStopObservation = pendingReplacement && observed == PipelineState.STOPPED;
         var currentObservation = retainedStopObservation ? null : observation;
         return new PipelineCatalogItem.Status(
                 runtimeState(engineState, observation, stateFacts, checkpoint, effective, state),
-                uiState(state, hasArtifact, recoveryAtRest, stop),
-                target, retainedStopObservation ? null : observed, projectedFailure(commandFailure, observation),
+                uiState(state, hasArtifact, recoveryAtRest, pendingReplacement),
+                target, retainedStopObservation ? null : observed, projectedFailure(commandFailure, currentObservation),
                 currentObservation == null ? null : currentObservation.observedAt(),
                 intent.failure(), stop, startRefusal,
+                // The last confirmed event remains useful across a completed clear and is not a lifecycle sample.
                 observation == null ? null : observation.lastIncrementalEvent());
     }
 
@@ -208,9 +211,9 @@ public final class PipelineCatalogService {
     }
 
     private static PipelineCatalogItem.UiState uiState(PipelineCatalogItem.DisplayState state, boolean hasArtifact,
-            boolean recovering, PipelineCatalogItem.StopState stop) {
+            boolean recovering, boolean pendingReplacement) {
         if (recovering) return PipelineCatalogItem.UiState.RECOVERY_REQUIRED;
-        if (stop == PipelineCatalogItem.StopState.CLEARING && state == PipelineCatalogItem.DisplayState.STOPPED) {
+        if (pendingReplacement) {
             return PipelineCatalogItem.UiState.of(PipelineCatalogItem.DisplayState.STOPPING, hasArtifact);
         }
         return PipelineCatalogItem.UiState.of(state, hasArtifact);

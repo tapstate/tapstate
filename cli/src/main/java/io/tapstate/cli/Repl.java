@@ -692,6 +692,10 @@ final class Repl {
                     case StatusOutcome.Rejected rejected -> new PipelineStatusResult.Rejected(
                             request.pipelineId(), rejected.code(), rejected.message());
                     case StatusOutcome.Unreachable ignored -> new PipelineStatusResult.Unreachable();
+                    case StatusOutcome.NoObservation pending when "CLEARING".equals(pending.stopDetails().state()) ->
+                            new PipelineStatusResult.Available(request.pipelineId(), "STOPPING",
+                                    Optional.ofNullable(pending.stopDetails().failureCode()),
+                                    Optional.ofNullable(pending.stopDetails().failureMessage()));
                     case StatusOutcome.NoObservation ignored -> new PipelineStatusResult.Unavailable();
                 };
             }
