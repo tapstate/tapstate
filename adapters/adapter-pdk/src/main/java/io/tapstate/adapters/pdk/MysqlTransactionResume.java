@@ -51,7 +51,7 @@ final class MysqlTransactionResume {
                     ? PdkMysqlRetention.number(coordinate.get("server_id")) : null;
             var recorded = intervals(saved);
             var transaction = transactionAt(verification, point, recordedServerId, recorded);
-            if (recordedServerId == null) verifyLegacyIdentity(coordinate, transaction);
+            verifyCheckpointIdentity(coordinate, recordedServerId, transaction, recorded);
             if (canUseGtid(verification, saved, transaction, recorded)) return offset;
 
             // Request the verified GTID event by file so the server sends it independently of the
@@ -159,11 +159,23 @@ final class MysqlTransactionResume {
                 : contains(recorded, transaction.source(), preceding, preceding);
     }
 
-    private static void verifyLegacyIdentity(Map<?, ?> coordinate, Transaction transaction) {
-        // A GTID set describes history. Only a transaction ID ties these skip counts to an exact transaction.
-        if (!(coordinate.get("transaction_id") instanceof String id) || !transaction.gtid().equalsIgnoreCase(id)) {
+    private static void verifyCheckpointIdentity(Map<?, ?> coordinate, Long serverId, Transaction transaction,
+            Map<String, List<Interval>> recorded) {
+        if (coordinate.get("transaction_id") instanceof String id && !id.isBlank()) {
+            if (!transaction.gtid().equalsIgnoreCase(id)) {
+                throw new UnsupportedCheckpoint("the saved MySQL transaction ID does not match the binlog");
+            }
+            return;
+        }
+        if (serverId == null) {
             throw new UnsupportedCheckpoint("the MySQL row checkpoint has no server ID or matching transaction ID");
         }
+
+        // Older checkpoints identify the transaction only at the end of the saved source interval.
+        // Earlier GTIDs may occupy the same file coordinate after the binlog is replaced.
+        long last = lastGtid(recorded.getOrDefault(transaction.source(), List.of()));
+        if (last == 0 || transaction.sequence() < last
+                || (transaction.sequence() != last && transaction.precedingInSource() != last)) throw unproven();
     }
 
     private record Transaction(String source, long sequence, long position, long serverId,

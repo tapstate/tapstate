@@ -256,16 +256,26 @@ class MysqlResumeOffsetTest {
     @Test
     void laterGtidsDoNotBlockFileReplayWhenTheTransactionOrItsPredecessorIsKnown() throws Exception {
         for (String recorded : List.of(SOURCE + ":1-10", SOURCE + ":8:10")) {
-            Object saved = checkpoint(recorded, 100, 2);
+            Object saved = checkpoint(recorded, 100, 2, SOURCE + ":9");
             assertThat(coordinate(MysqlTransactionResume.forReplay("mysql", saved, PARSER, verifiedHistory(19, 1))))
                     .containsEntry("pos", 72).doesNotContainKey("gtids");
         }
     }
 
     @Test
+    void anOlderGtidAtTheSameCoordinateCannotReuseTheSavedSkipCounts() throws Exception {
+        for (String transactionId : List.of("", SOURCE + ":10")) {
+            Object saved = checkpoint(SOURCE + ":1-10", 100, 2, transactionId);
+            assertThatThrownBy(() -> MysqlTransactionResume.forReplay("mysql", saved, PARSER, verifiedHistory(19, 1)))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ConnectorError.POSITION_UNREADABLE));
+        }
+    }
+
+    @Test
     void aFirstLocalTransactionCanReplayWhenTheOtherSourcePrefixIsCovered() throws Exception {
         String other = "abcdef01-0123-0123-0123-0123456789ab:1-42";
-        Object saved = checkpoint(other, 100, 2);
+        Object saved = checkpoint(other, 100, 2, SOURCE + ":9");
         assertThat(coordinate(MysqlTransactionResume.forReplay("mysql", saved, PARSER,
                 verifiedHistory(19, 1, 1, other)))).containsEntry("pos", 72).doesNotContainKey("gtids");
     }
@@ -399,7 +409,7 @@ class MysqlResumeOffsetTest {
         assertReplayRefused(checkpointWithoutServerId(SOURCE + ":1-9", ""), verifiedHistory(19, 1),
                 "no server ID or matching transaction ID");
         assertReplayRefused(checkpointWithoutServerId(SOURCE + ":1-9", SOURCE + ":8"), verifiedHistory(19, 1),
-                "no server ID or matching transaction ID");
+                "transaction ID does not match");
     }
 
     @Test
@@ -559,8 +569,13 @@ class MysqlResumeOffsetTest {
     }
 
     private static Object checkpoint(String gtids, int pos, int events) throws Exception {
+        return checkpoint(gtids, pos, events, "");
+    }
+
+    private static Object checkpoint(String gtids, int pos, int events, String transactionId) throws Exception {
         return offset("recorded", Map.of("{\"server\":\"recorded\"}", JSON.writeValueAsString(
-                Map.of("file", LOG, "pos", pos, "server_id", 19, "gtids", gtids, "event", events, "row", 1))));
+                Map.of("file", LOG, "pos", pos, "server_id", 19, "gtids", gtids, "event", events, "row", 1,
+                        "transaction_id", transactionId))));
     }
 
     @SuppressWarnings("unchecked")
