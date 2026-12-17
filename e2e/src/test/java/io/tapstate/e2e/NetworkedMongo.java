@@ -50,24 +50,29 @@ final class NetworkedMongo implements AutoCloseable {
 
     /** Starts the store and returns once a primary has been elected, not merely once the port opens. */
     static NetworkedMongo start() {
-        return start(false);
+        return start(false, true);
     }
 
     /** A private server whose owning case may inject namespace-specific command failures. */
     static NetworkedMongo startWithTestCommands() {
-        return start(true);
+        return start(true, true);
     }
 
-    private static NetworkedMongo start(boolean testCommands) {
+    static NetworkedMongo startForHostWithTestCommands() {
+        return start(true, false);
+    }
+
+    private static NetworkedMongo start(boolean testCommands, boolean containerPeers) {
         DockerGate.require();
-        Network network = Network.newNetwork();
+        Network network = containerPeers ? Network.newNetwork() : null;
         GenericContainer<?> container = new GenericContainer<>(IMAGE)
-                .withNetwork(network)
-                .withNetworkAliases(ALIAS)
                 .withExposedPorts(MONGO_PORT)
                 .withCommand(testCommands
                         ? new String[] {"--replSet", "rs0", "--bind_ip_all", "--setParameter", "enableTestCommands=1"}
                         : new String[] {"--replSet", "rs0", "--bind_ip_all"});
+        if (network != null) container.withNetwork(network).withNetworkAliases(ALIAS);
+        else container.withExtraHost(ALIAS, "127.0.0.1");
+        io.tapstate.testsupport.ContainerLabels.configure(container);
         container.start();
         initiate(container);
         return new NetworkedMongo(network, container);
@@ -165,7 +170,7 @@ final class NetworkedMongo implements AutoCloseable {
         processes.closeWith(() -> {
             thaw();
             container.stop();
-            network.close();
+            if (network != null) network.close();
         });
     }
 }

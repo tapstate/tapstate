@@ -105,12 +105,31 @@ public final class RootAssembly implements Serializable {
 
     // Null on legacy bytes. Only creation of a new root may initialize a never-emitted history.
     private transient NestOutputHistory outputHistory;
+    private transient RootDeletion rootDeletion;
+
+    record RootDeletion(NestOutputHistory previous, Map<String, ChainPosition> input,
+            Map<String, ChainPosition> coverage) implements Serializable {
+        RootDeletion {
+            Objects.requireNonNull(previous);
+            input = Map.copyOf(input);
+            coverage = Map.copyOf(coverage);
+        }
+    }
+
+    RootDeletion rootDeletion() { return rootDeletion; }
+
+    void retainRootDeletion(NestOutputHistory previous, Map<String, ChainPosition> input,
+            Map<String, ChainPosition> coverage) {
+        rootDeletion = new RootDeletion(previous, input, coverage);
+    }
 
     // Keep UID 2 readable. Only selected targets need output-history extension data.
     @Serial
     private void writeObject(ObjectOutputStream out) throws IOException {
         out.defaultWriteObject();
+        if (rootDeletion != null) out.writeByte(2);
         if (outputHistory != null) outputHistory.writeTo(out);
+        if (rootDeletion != null) out.writeObject(rootDeletion);
     }
 
     @Serial
@@ -134,7 +153,12 @@ public final class RootAssembly implements Serializable {
             outputHistory = (NestOutputHistory) fields.get("outputHistory", null);
         } else {
             int version = in.read();
-            if (version >= 0) outputHistory = NestOutputHistory.readFrom(in, version);
+            if (version == 2) {
+                outputHistory = NestOutputHistory.readFrom(in, in.readUnsignedByte());
+                rootDeletion = (RootDeletion) in.readObject();
+            } else if (version >= 0) {
+                outputHistory = NestOutputHistory.readFrom(in, version);
+            }
         }
     }
 
@@ -149,11 +173,14 @@ public final class RootAssembly implements Serializable {
     /** Encode an isolated stopped candidate, restoring the original even when encoding fails. */
     byte[] encodeCandidate(NestOutputHistory candidate) {
         var original = outputHistory;
+        var deletion = rootDeletion;
         try {
             outputHistory = candidate;
+            rootDeletion = null;
             return StateWaveSize.encode(this);
         } finally {
             outputHistory = original;
+            rootDeletion = deletion;
         }
     }
 
@@ -305,6 +332,7 @@ public final class RootAssembly implements Serializable {
         rootFields = copyOf(fields);
         rootOrder = order;
         rootPresent = true;
+        rootDeletion = null;
         missingObjectReferences = null;
         fromRoot.add(positions);
         return true;
@@ -352,6 +380,7 @@ public final class RootAssembly implements Serializable {
         rootFields = null;
         rootOrder = order;
         rootPresent = false;
+        rootDeletion = null;
         missingObjectReferences = new LinkedHashSet<>();
         fromRoot.add(positions);
         return true;

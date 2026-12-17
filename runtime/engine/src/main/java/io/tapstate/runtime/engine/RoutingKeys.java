@@ -81,7 +81,7 @@ final class RoutingKeys {
         if (item instanceof SettledPositions) {
             return SETTLED_POSITIONS_LANE;
         }
-        Envelope event = (Envelope) item;
+        Envelope event = item instanceof NestDeleteWrite deletion ? deletion.row() : (Envelope) item;
         SinkTarget target = targetsByStream.get(event.src());
         if (target == null) {
             // Every stream a sink receives had its target worked out when the graph was drawn.

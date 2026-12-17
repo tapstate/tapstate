@@ -472,6 +472,72 @@ class PdkSinkKeyConstraintsTest {
         assertThat(PdkSinkKeyConstraints.relational(evidence, badFieldTarget).exactScalarEquality()).isFalse();
     }
 
+    @Test
+    void rootDeleteOwnershipRequiresReadsFromThePrimary() {
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", "mongodb://localhost/orders"))).isTrue();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", "mongodb://localhost/orders?readPreference=primary"))).isTrue();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", "mongodb://localhost/orders?readPreference=secondary"))).isFalse();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", "mongodb://localhost/orders?read%50reference=nearest"))).isFalse();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("host", "localhost", "additionalString", "readPreference=secondaryPreferred"))).isFalse();
+    }
+
+    @Test
+    void rootDeletePersistsTheOriginalIdBeforeWritingAndReusesItAfterALostResponse(@TempDir Path directory)
+            throws Throwable {
+        var target = new TargetTable("orders", TARGET.fields(), TARGET.indexes(), null, List.of("owner"));
+        var row = io.tapstate.core.event.Envelope.delete(1, "stream", Map.of("owner", "Ada", "id", 51L), null)
+                .withPosition(new io.tapstate.core.event.ChainPosition(new io.tapstate.core.event.SourceOrder(1, 1), "delete"));
+        String original = "0123456789abcdef01234567";
+        var persisted = new java.util.concurrent.atomic.AtomicReference<byte[]>();
+        var receipt = new io.tapstate.spi.sink.internal.NestDeleteWriter.Receipt() {
+            @Override public java.util.Optional<byte[]> load(String node) {
+                return java.util.Optional.ofNullable(persisted.get());
+            }
+            @Override public void save(String node, byte[] bytes) {
+                assertThat(node).isEqualTo("orders");
+                assertThat(persisted.compareAndSet(null, bytes)).isTrue();
+            }
+        };
+        try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(directory), Map.of())) {
+            var commands = new ArrayList<String>();
+            var expectLostResponse = new java.util.concurrent.atomic.AtomicBoolean(true);
+            connector.functions().supportExecuteCommandFunction((context, command, out) -> {
+                commands.add(command.getCommand());
+                if (command.getCommand().equals("aggregate")) {
+                    if (expectLostResponse.get()) {
+                        out.accept(new ExecuteResult<>().result(List.of(Map.of("hits",
+                                List.of(Map.of("nativeType", "objectId", "identity", original))))));
+                    } else {
+                        out.accept(new ExecuteResult<>().result(List.of(Map.of("hits", List.of()))));
+                    }
+                    return;
+                }
+                assertThat(persisted.get()).isNotNull();
+                assertThat(command.getParams()).containsEntry("op", "delete").containsEntry("collection", "orders");
+                assertThat(command.getParams().get("filter")).isEqualTo(Map.of("$and", List.of(
+                        Map.of("_id", Map.of("$oid", original)), Map.of("$expr", Map.of("$and", List.of(
+                                Map.of("$eq", List.of("$owner", Map.of("$literal", "Ada"))),
+                                Map.of("$eq", List.of("$id", Map.of("$literal", Map.of("$numberLong", "51"))))))))));
+                if (expectLostResponse.get()) throw new IllegalStateException("lost response");
+                out.accept(new ExecuteResult<Long>().result(0L));
+            });
+            assertThatThrownBy(() -> PdkNestDelete.execute(connector, target, "orders", row, row.before(),
+                    false, List.of("id"), receipt)).hasMessage("lost response");
+            assertThat(commands).containsExactly("aggregate", "execute");
+            commands.clear();
+            expectLostResponse.set(false);
+            assertThat(PdkNestDelete.execute(connector, target, "orders", row, row.before(),
+                    true, List.of("id"), receipt)).isEqualTo(new io.tapstate.spi.sink.WriteResult(0, 1));
+            assertThat(commands).containsExactly("execute", "aggregate");
+
+            commands.clear();
+            persisted.set(null);
+            assertThatThrownBy(() -> PdkNestDelete.execute(connector, target, "orders", row, row.before(),
+                    true, List.of("id"), receipt)).isInstanceOf(PdkNestDelete.Unproven.class);
+            assertThat(commands).isEmpty();
+        }
+    }
+
     private static final class CodedServerFailure extends RuntimeException {
         private final int errorCode;
 

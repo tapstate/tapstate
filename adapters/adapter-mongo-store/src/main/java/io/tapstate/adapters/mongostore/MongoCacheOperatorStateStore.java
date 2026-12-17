@@ -236,7 +236,7 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
     void replaceStoppedRoots(ClientSession session, Document inventory, long count,
             java.util.function.Consumer<java.util.function.BiConsumer<String, byte[]>> replay) {
         requireStoppedPlacement(session, inventory);
-        if (table.on(target).countDocuments(session, new Document("_id.placement", address)) != count) {
+        if (table.on(target).countDocuments(session, stoppedRootFilter()) != count) {
             throw MongoCachePipelineAccess.claimFenced();
         }
         class Batch implements java.util.function.BiConsumer<String, byte[]> {
@@ -269,10 +269,16 @@ final class MongoCacheOperatorStateStore implements NestReleaseStore, LeasedStat
         if (batch.matched != count) throw MongoCachePipelineAccess.claimFenced();
     }
 
+    private Document stoppedRootFilter() {
+        return new Document("_id.placement", address).append("_id.key", new Document("$not",
+                java.util.regex.Pattern.compile("^" + OperatorStateText.encode(
+                        io.tapstate.core.common.NestDeleteReceiptKey.PREFIX))));
+    }
+
     long inspectStopped(ClientSession session, Document inventory, Runnable check, PipelineStoreViews.NestVisitor visitor) {
         requireStoppedPlacement(session, inventory);
         long count = 0;
-        try (var cursor = table.on(target).find(session, new Document("_id.placement", address))
+        try (var cursor = table.on(target).find(session, stoppedRootFilter())
                 .hintString("operator_placement").batchSize(BATCH_KEYS).iterator()) {
             while (cursor.hasNext()) {
                 if (count % BATCH_KEYS == 0) check.run();

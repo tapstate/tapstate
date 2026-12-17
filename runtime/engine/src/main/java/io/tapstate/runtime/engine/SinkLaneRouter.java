@@ -98,7 +98,9 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
             // pending moves while allowing later, unrelated rows to reach their writers.
             return send(SinkRouter.BY_KEY, item);
         }
-        if (!(item instanceof Envelope row) || row.op() == Op.DDL || row.op() == Op.READ) {
+        var deletion = item instanceof NestDeleteWrite guarded ? guarded : null;
+        Object data = deletion == null ? item : deletion.row();
+        if (!(data instanceof Envelope row) || row.op() == Op.DDL || row.op() == Op.READ) {
             if (!active.isEmpty() || !waiting.isEmpty()) return false;
             confirmedKeys = Set.of();
             int edge = item instanceof Envelope e && e.op() == Op.READ && spread.contains(e.src())
@@ -108,16 +110,16 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
         var domain = claims.get(row.src());
         if (domain == null) {
             confirmedKeys = Set.of();
-            return send(SinkRouter.BY_KEY, row);
+            return send(SinkRouter.BY_KEY, item);
         }
-        boolean reserve = domain.requiresReservation(row);
+        boolean reserve = deletion != null || domain.requiresReservation(row);
         // Key-stable updates remain plain rows on their usual writer edge.
         if (!reserve && !pendingTables.contains(domain.table())) {
             rememberOrdinary(domain, row);
             return send(SinkRouter.BY_KEY, row);
         }
         if (active.size() + waiting.size() >= MAX_HELD) return false;
-        var candidate = domain.describe(row, reserve);
+        var candidate = domain.describe(row, reserve).withDeletion(deletion);
         if (!dispatch(candidate)) waiting.add(candidate);
         flush();
         return true;
@@ -174,7 +176,7 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
             });
             if (move.fences.isEmpty()) {
                 move.applied = replies.reserve();
-                enqueue(new SinkLaneCommand.Move(move.row.destination(), move.row.event(), move.applied));
+                enqueue(new SinkLaneCommand.Move(move.row.destination(), move.row.event(), move.applied, move.row.deletion()));
             }
         }
         // A fence only advances its own move. Other rows stay blocked until that move commits.
@@ -209,7 +211,7 @@ final class SinkLaneRouter extends AbstractProcessor implements Staged {
         hold(row);
         if (reusableMove(row) && !confirmedKeys.isEmpty() && confirmedKeys.equals(row.keys())) {
             move.applied = replies.reserve();
-            enqueue(new SinkLaneCommand.Move(row.destination(), row.event(), move.applied));
+            enqueue(new SinkLaneCommand.Move(row.destination(), row.event(), move.applied, row.deletion()));
             return true;
         }
         for (var lane : ordinary.fences(row)) {

@@ -595,6 +595,7 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
                 // The address must retain its departures, even while it has no root.
                 candidates.remove();
             } else if (forgettable(assembly, candidate.getValue())) {
+                retireRootDeleteReceipts(candidate.getKey(), assembly);
                 store.remove(candidate.getKey());
                 candidates.remove();
             }
@@ -940,7 +941,9 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
         inbox.remove();
         // Append settles each version; folding keeps at most one bounded drain of distinct roots.
-        if (!sending.foldingAllowed() || touched.size() >= DrainFolding.MAX_KEYS_HELD) {
+        if (!sending.foldingAllowed() || touched.size() >= DrainFolding.MAX_KEYS_HELD
+                || item instanceof Envelope event && event.op() == Op.DELETE
+                        && touched.values().stream().anyMatch(document -> document.replayDelete)) {
             settleInput(touched, ownedSnapshot, batchSnapshotSettlement);
             touched.clear();
             return flush();
@@ -1650,8 +1653,22 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         document.inputBytes = Math.max(document.inputBytes, PayloadBytes.of(event));
         document.ts = event.ts();
         if (NestKeys.isDeletion(event)) {
-            document.assembly.deleteRoot(order, event.positions());
-            document.rootDeleted = true;
+            if (document.assembly.deleteRoot(order, event.positions())) {
+                document.deleteInput = event.positions();
+                document.rootDeleted = true;
+            } else if (initialOutputs != null && !belowReplayFloor(event.positions())) {
+                if (document.rootDeleted && event.positions().equals(document.deleteInput)) return;
+                var deletion = document.assembly.rootDeletion();
+                if (!document.assembly.rootDeletedAt(order) || deletion == null
+                        || !deletion.input().equals(event.positions())
+                        || !deletion.previous().outputs().keySet().equals(initialOutputs.outputs().keySet())) {
+                    throw unprovenRootDelete();
+                }
+                document.rootDeleted = true;
+                document.replayDelete = true;
+            } else if (initialOutputs == null) {
+                document.rootDeleted = true;
+            }
             return;
         }
         boolean previouslySent = movedKey && document.assembly.rootSentAt(order);
@@ -2146,12 +2163,57 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
         }
     }
 
+    private String deleteNamespace;
+    private io.tapstate.spi.store.KeyedStateStore deleteReceipts;
+
+    AssemblerProcessor withRootDeleteReceipts(String namespace, io.tapstate.spi.store.KeyedStateStore receipts) {
+        deleteNamespace = namespace;
+        deleteReceipts = receipts;
+        return this;
+    }
+
+    private void emitRootDelete(Object key, Touched document, Envelope output) {
+        if (deleteNamespace == null || initialOutputs == null || document.rootDeparture) {
+            outgoing.add(output);
+        } else {
+            var owner = keyRow(key);
+            var fields = outputStages.isEmpty() && owner.entrySet().stream().allMatch(field -> Objects.equals(field.getValue(),
+                    io.tapstate.core.event.ConvertedValue.unwrap(output.before().get(field.getKey()))))
+                    ? List.copyOf(owner.keySet()) : List.<String>of();
+            outgoing.add(new io.tapstate.runtime.engine.NestDeleteWrite(
+                    output, deleteNamespace, NestStateKeys.nameOf(key), document.replayDelete, fields));
+        }
+    }
+
+    private void retireRootDeleteReceipts(Object key, RootAssembly assembly) {
+        if (deleteReceipts == null || assembly.rootDeletion() == null) return;
+        for (var target : assembly.rootDeletion().previous().outputs().keySet()) {
+            deleteReceipts.delete(deleteNamespace, io.tapstate.core.common.NestDeleteReceiptKey.of(
+                    NestStateKeys.nameOf(key), target.node()));
+        }
+    }
+
+    private TapstateException unprovenRootDelete() {
+        return new TapstateException(NestError.ROOT_DELETE_UNPROVEN, Map.of("node", vertex.name()), null);
+    }
+
+    private boolean belowReplayFloor(Map<String, ChainPosition> positions) {
+        return !positions.isEmpty() && positions.entrySet().stream().allMatch(entry ->
+                floor.of(entry.getKey()).filter(next -> entry.getValue().order().compareTo(next) < 0).isPresent());
+    }
+
     private void settleDeleted(Object key, Touched document) {
         if (!document.rootDeleted) return;
-        Map<String, ChainPosition> covered = document.assembly.coveredByADeletion();
+        var retained = document.assembly.rootDeletion();
+        var covered = document.replayDelete ? retained.coverage() : document.assembly.coveredByADeletion();
         var deletion = Envelope.delete(document.ts, outputStream, keyRow(key), null).withPositions(covered);
-        var output = recordOutput(document.assembly, deletion);
-        if (output != null) outgoing.add(output);
+        var previous = document.assembly.outputHistory();
+        var output = document.replayDelete ? retained.previous().emit(vertex, deletion, null).row()
+                : recordOutput(document.assembly, deletion);
+        if (initialOutputs != null && !document.rootDeparture && !document.replayDelete) {
+            document.assembly.retainRootDeletion(previous, document.deleteInput, covered);
+        }
+        if (output != null) emitRootDelete(key, document, output);
         else if (!document.rootDeparture) SettledPositions.fold(settledAhead, covered);
         document.assembly.deletionSent();
         deleted.put(key, covered);
@@ -2763,6 +2825,8 @@ public final class AssemblerProcessor extends AbstractProcessor implements Stage
 
         private boolean rootDeleted;
         private boolean rootDeparture;
+        private boolean replayDelete;
+        private Map<String, ChainPosition> deleteInput = Map.of();
         private RootMoveAcks.Ticket moveTicket;
         private RootMoveAcks.Ticket handover;
         private boolean leaving;
