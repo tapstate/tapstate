@@ -56,8 +56,16 @@ class PdkValidationCountsTest {
                         if (t.getNameFieldMap() == null || t.getNameFieldMap().get("id").getTapType() == null
                                 || c.getTableMap().get("records") != t)
                             throw new AssertionError("batch requires the discovered, typed table in its own context");
+                        if (mode(c).equals("batch-changed")) t.setId("other");
+                        String eventTable = switch (mode(c)) {
+                            case "wrong" -> "other";
+                            case "batch-name", "batch-request" -> "records";
+                            case "batch-blank" -> " ";
+                            case "batch-null" -> null;
+                            default -> t.getId();
+                        };
                         var row = io.tapdata.entity.event.dml.TapInsertRecordEvent.create()
-                                .table(mode(c).equals("wrong") ? "other" : t.getId()).after(Map.of("id", 1L));
+                                .table(eventTable).after(Map.of("id", 1L));
                         if (mode(c).equals("empty")) return;
                         try {
                             consumer.accept(Collections.nCopies(mode(c).equals("oversized") ? 65 : 64, row), 1L);
@@ -116,12 +124,20 @@ class PdkValidationCountsTest {
                         throw new Exception("first cleanup failed");
                 }
                 public void discoverSchema(TapConnectionContext c,List<String> t,int n,Consumer<List<TapTable>> sink) {
-                    if (!Set.of("batch", "wrong", "empty", "oversized", "partial", "wait").contains(mode(c)))
+                    if (!mode(c).startsWith("batch-") && !Set.of("batch", "wrong", "empty", "oversized", "partial", "wait").contains(mode(c)))
                         throw new AssertionError("native count must not discover or sample business values");
                     loader();
                     if (!t.equals(List.of("records"))) throw new AssertionError("unexpected discovery scope");
-                    sink.accept(List.of(new TapTable("records").add(new io.tapdata.entity.schema.TapField("id","BIGINT")
-                            .tapType(new io.tapdata.entity.schema.type.TapNumber().fixed(true)))));
+                    var table = new TapTable("records").add(new io.tapdata.entity.schema.TapField("id","BIGINT")
+                            .tapType(new io.tapdata.entity.schema.type.TapNumber().fixed(true)));
+                    switch (mode(c)) {
+                        case "batch-name", "batch-null" -> table.setId(null);
+                        case "batch-id", "batch-request", "batch-changed" -> table.setId("catalog_42");
+                        case "batch-blank" -> table.setId(" ");
+                        case "batch-foreign" -> { table.setName("other"); table.setId("other"); }
+                    }
+                    sink.accept(List.of(table));
+                    if (mode(c).equals("batch-duplicate")) sink.accept(List.of(table));
                 }
                 public ConnectionOptions connectionTest(TapConnectionContext c,Consumer<TestItem> sink) { return ConnectionOptions.create(); }
                 public int tableCount(TapConnectionContext c) { return 1; }
@@ -200,6 +216,25 @@ class PdkValidationCountsTest {
         }
         try (var reader=read(settings("zero"))) { assertThat(reader.count()).isZero(); }
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"batch-name", "batch-id", "batch-request"})
+    void batchCountRecognizesOnlyTheSelectedDescriptorsIdentifiers(String mode) {
+        try (var reader = read(settings(mode))) {
+            assertThat(reader.countBatch()).isEqualTo(349);
+            assertThat(reader.drained()).isTrue();
+        }
+    }
+
+    @Test void batchCountRejectsUnrelatedOrUnboundEventIdentifiers() {
+        for (var mode : List.of("batch-changed", "batch-null", "batch-blank", "batch-foreign", "batch-duplicate")) {
+            try (var reader = read(settings(mode))) {
+                assertThatThrownBy(reader::countBatch).as(mode).isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ValidationError.READ_PROTOCOL_VIOLATION));
+                assertThat(reader.drained()).isTrue();
+            }
+        }
+    }
+
     @Test void batchCountRequiresNormalReturnAndCountsOnlyTheSelectedTable() {
         var input = settings("batch");
         try (var reader = read(input)) {

@@ -336,6 +336,7 @@ public final class PdkValidationCounts implements AutoCloseable {
         private boolean sealed;
 
         private TapTable model;
+        private String discoveredId;
         private boolean reading;
 
         synchronized void discovered(List<TapTable> tables) {
@@ -343,9 +344,13 @@ public final class PdkValidationCounts implements AutoCloseable {
                 check();
                 if (reading || tables == null || tables.size() > 1) throw protocol();
                 for (var table : tables) {
-                    if (model != null || table == null || !request.table().equals(table.getId())
+                    if (model != null || table == null) throw protocol();
+                    var id = table.getId();
+                    if ((!request.table().equals(id) && !request.table().equals(table.getName()))
                             || table.getNameFieldMap() == null || table.getNameFieldMap().isEmpty()
                             || table.getNameFieldMap().size() > 4096) throw protocol();
+                    // The connector receives the mutable descriptor. Only discovery can establish its id.
+                    discoveredId = id;
                     model = table;
                 }
             } catch (RuntimeException | Error failure) {
@@ -367,13 +372,16 @@ public final class PdkValidationCounts implements AutoCloseable {
                 if (sealed || events == null || events.size() > SIZE) throw protocol();
                 for (var event : events) {
                     if (!(event instanceof TapInsertRecordEvent row) || row.getAfter() == null
-                            || !request.table().equals(row.getTableId())) throw protocol();
+                            || !matchesTable(row.getTableId())) throw protocol();
                 }
                 total = Math.addExact(total, events.size());
             } catch (RuntimeException | Error failure) {
                 record(failure);
                 throw failure;
             }
+        }
+        private boolean matchesTable(String table) {
+            return table != null && !table.isBlank() && (request.table().equals(table) || table.equals(discoveredId));
         }
         synchronized void seal() { sealed = true; }
     }
