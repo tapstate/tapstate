@@ -1,0 +1,205 @@
+name: Shared delivery verification
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr-number:
+        description: Open same-repository pull request to verify
+        required: true
+        type: number
+      head-sha:
+        description: Full commit SHA from the published pull request branch
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: shared-delivery-verification-${{ github.event.pull_request.number || inputs.pr-number }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && github.ref_name != 'main') ||
+      (github.event.pull_request.state == 'open' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      enabled: ${{ steps.plan.outputs.enabled }}
+      head: ${{ steps.plan.outputs.head }}
+      cloud: ${{ steps.plan.outputs.cloud }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: trusted-tools
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Read the approved targets for the current candidate
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr-number }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha || inputs.head-sha }}
+          DISPATCH_BRANCH: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || '' }}
+        run: python3 -B trusted-tools/.github/scripts/shared-delivery-verification.py plan "$RUNNER_TEMP/plan.json"
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.enabled == 'true'
+        with:
+          name: shared-delivery-plan
+          path: ${{ runner.temp }}/plan.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+  maven-inputs:
+    needs: plan
+    if: needs.plan.outputs.enabled == 'true'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/nightly-maven.yml
+    with:
+      artifact-lane: shared-delivery
+      source-sha: ${{ needs.plan.outputs.head }}
+
+  verify:
+    needs: [plan, maven-inputs]
+    if: needs.plan.outputs.enabled == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    outputs:
+      raw-artifact: ${{ steps.artifact.outputs.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.head }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .shared-delivery-tools
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21.0.13+9.0.LTS'
+      - name: Set up the pinned reactor Maven
+        run: bash .shared-delivery-tools/.github/scripts/setup-ci-maven.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-delivery-plan
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-delivery-connector-maven-inputs
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          path: ${{ runner.temp }}/connector-maven/run
+      - name: Check the existing Docker runtime
+        run: docker info
+      - name: Prepare pinned MongoDB and Dummy fixtures
+        run: python3 deploy/cloud/prepare-test-inputs.py --mongodb-only --with-dummy --output "$RUNNER_TEMP/managed-mongo"
+      - name: Prepare pinned Cloud startup fixtures
+        if: needs.plan.outputs.cloud == 'true'
+        run: |
+          python3 deploy/cloud/prepare-test-inputs.py --output "$RUNNER_TEMP/cloud-test-release"
+          echo "TAPSTATE_TEST_CLOUD_RELEASE_DIR=$RUNNER_TEMP/cloud-test-release" >> "$GITHUB_ENV"
+      - name: Restore frozen Maven inputs
+        env:
+          SOURCE_SHA: ${{ needs.plan.outputs.head }}
+          NIGHTLY_MAVEN_USE_PROXY: 'true'
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          java -XshowSettings:properties -version 2>&1 | grep -Fx '    java.runtime.version = 21.0.13+9-LTS'
+          bash .shared-delivery-tools/.github/scripts/connector-maven-inputs.sh restore
+          rm "$RUNNER_TEMP/connector-maven/run/connector-maven-inputs.tar.gz"
+      - name: Execute the approved target methods
+        id: targets
+        env:
+          PREPARE_CLOUD_INPUTS: ${{ needs.plan.outputs.cloud }}
+        run: |
+          options=(-o --settings "$RUNNER_TEMP/connector-maven/mirror-settings.xml"
+                   "-Dmaven.repo.local=$RUNNER_TEMP/m2" -DforkCount=2
+                   "-Dtapstate.e2e.managed-mongo-jar=$RUNNER_TEMP/managed-mongo/mongodb-connector.jar"
+                   "-Dtapstate.dummy.jar=$RUNNER_TEMP/managed-mongo/dummy-connector.jar")
+          if [[ "$PREPARE_CLOUD_INPUTS" == true ]]; then
+            for connector in mongodb mongodb-atlas mysql postgres; do
+              jar="$TAPSTATE_TEST_CLOUD_RELEASE_DIR/connectors/$connector-connector.jar"
+              test -f "$jar"
+              options+=("-Dtapstate.pdk.it.$connector-jar=$jar")
+            done
+          fi
+          python3 -B .shared-delivery-tools/.github/scripts/shared-delivery-verification.py run \
+            "$RUNNER_TEMP/plan.json" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/shared-delivery-evidence" "${options[@]}"
+      - name: Identify the attempt's raw test artifact
+        id: artifact
+        if: ${{ always() && !cancelled() && (steps.targets.outcome == 'success' || steps.targets.outcome == 'failure') }}
+        run: |
+          if [[ -d "$RUNNER_TEMP/shared-delivery-evidence" ]]; then
+            echo "name=shared-delivery-raw-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && !cancelled() && steps.artifact.outputs.name != '' }}
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: ${{ runner.temp }}/shared-delivery-evidence/
+          if-no-files-found: error
+          retention-days: 7
+
+  report:
+    needs: [plan, verify]
+    if: ${{ always() && !cancelled() && needs.verify.outputs.raw-artifact != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-delivery-plan
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.verify.outputs.raw-artifact }}
+          path: ${{ runner.temp }}/shared-delivery-evidence
+      - name: Prepare the maintainer review and unsigned receipt draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status=0
+          python3 -B .github/scripts/shared-delivery-verification.py report \
+            "$RUNNER_TEMP/plan.json" "$RUNNER_TEMP/shared-delivery-evidence" \
+            "$RUNNER_TEMP/shared-delivery-report" || status=$?
+          if [[ -f "$RUNNER_TEMP/shared-delivery-report/review.md" ]]; then
+            cat "$RUNNER_TEMP/shared-delivery-report/review.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+      - name: Preserve the generated review and draft
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-delivery-review-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/shared-delivery-report/
+          if-no-files-found: ignore
+          retention-days: 7
