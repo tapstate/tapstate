@@ -164,5 +164,9 @@
   "TS0490040": {
     "message": "Nest state {namespace} for root {key} needs {departures} leaf departure records, above its limit of {limit}.",
     "solution": "Check that the sink is confirming changes and the affected child streams can advance their replay positions before restarting."
+  },
+  "TS0490041": {
+    "message": "Nest node {node} cannot prove the original target document for this root deletion.",
+    "solution": "Keep the saved state and checkpoint. Reconcile the original target document and source position before restarting the pipeline."
   }
 }
