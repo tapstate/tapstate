@@ -1836,6 +1836,27 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @Test void pastTimeChecksTheCurrentVersionedCaptureBeforeReservingIt() {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var pipeline = new PipelineResource("flow", null, List.of(SourceRef.spec("input", true)),
+                    null, null, null, new Settings(null, null, null, null, ReadMode.CDC_ONLY, Instant.EPOCH.toString()), null);
+            f.memory.artifacts().save(pipeline);
+            var base = PipelineSourceConfig.chain(pipeline, f.source);
+            var binding = versionedBinding(f, base, base);
+            var artifact = new CapturePreparationRequest.SharedArtifact(binding.sha256(), null);
+            when(f.configuration.isNewSharedCapture(argThat(request -> artifact.equals(request.sharedArtifact())),
+                    eq(binding.captureId()))).thenReturn(true);
+
+            var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models()))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW));
+            verify(f.configuration, never()).issueFirstCreate(any());
+            verify(f.configuration, never()).issueForStartup(any(), anyString());
+            verifyNoInteractions(f.cache);
+        }
+    }
+
     @ParameterizedTest @ValueSource(booleans = {false, true})
     void pastTimeLeavesLegacyAndHandoffBindingsToTheOriginalLookup(boolean handoff) {
         try (var f = new Fixture(ReadMode.CDC_ONLY)) {
