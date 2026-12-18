@@ -3,6 +3,8 @@ import importlib.util
 from pathlib import Path
 import tempfile
 
+from maven_repository_sources import public_origins
+
 spec = importlib.util.spec_from_file_location('repository', Path(__file__).with_name('shared-maven-repository.py'))
 repository = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(repository)
@@ -12,11 +14,14 @@ with tempfile.TemporaryDirectory() as temporary:
     source = root / 'source'
     directory = source / 'example/artifact/1-SNAPSHOT'
     directory.mkdir(parents=True)
-    names = ['artifact-1-20260101.000000-1.jar', 'artifact-1-SNAPSHOT.jar', 'artifact-local.jar', 'private.jar']
+    names = ['artifact-1-20260101.000000-1.jar', 'artifact-1-SNAPSHOT.jar', 'artifact-local.jar',
+             'private.jar', 'artifact-1-20260102.000000-2.jar']
+    approved = next(key for key in public_origins() if key.startswith('nexus-snapshots-'))
     for name in names:
         (directory / name).write_text(name)
     (directory / '_remote.repositories').write_text(
-        names[0] + '>central=\n' + names[1] + '>central=\n' + names[2] + '>=\n' + names[3] + '>private=\n')
+        f'{names[0]}>{approved}=\n{names[1]}>{approved}=\n{names[2]}>=\n{names[3]}>private=\n'
+        f'{names[4]}>nexus-snapshots-{"0" * 40}=\n')
     store = root / 'store'
     repository.collect(source, store / 'repository')
     files = repository.inventory(store / 'repository')

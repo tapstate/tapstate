@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 
-ALLOWED = {'central', 'nexus-snapshots', 'nexus-releases'}
+from maven_repository_sources import public_origins
 
 
 def digest(path):
@@ -44,6 +44,7 @@ def verify(root):
 
 
 def collect(source, target):
+    allowed = public_origins()
     if source.is_symlink() or target.is_symlink():
         raise ValueError('Maven repository root contains a symlink')
     target.mkdir(parents=True, exist_ok=True)
@@ -58,7 +59,7 @@ def collect(source, target):
             name, origin = line.split('>', 1)
             if origin == '=':
                 installed.add(name)
-            elif origin.endswith('=') and origin[:-1] in ALLOWED:
+            elif origin.endswith('=') and origin[:-1] in allowed:
                 entries.setdefault(name, set()).add(origin[:-1])
         relative = record.parent.relative_to(source)
         if len(relative.parts) < 3:

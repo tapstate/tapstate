@@ -2,6 +2,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 python3 -B - "$here/connector-maven-inputs.py" <<'PY'
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -120,7 +121,9 @@ with TemporaryDirectory() as directory:
     assert (both_overlay / alias).is_file()
 
     selected = root / "selected.json"
-    (source / cloud / "_remote.repositories").write_text(f"{timestamp.name}>nexus-snapshots=\n")
+    approved_url = "https://nexus.tapdata.net/repository/maven-snapshots/"
+    origin = f"nexus-snapshots-{hashlib.sha1(approved_url.encode()).hexdigest()}"
+    (source / cloud / "_remote.repositories").write_text(f"{timestamp.name}>{origin}=\n")
     metadata_path = source / cloud / "maven-metadata-nexus-snapshots.xml"
     metadata_path.write_text(
         "<metadata><groupId>io.tapstate</groupId><artifactId>cloud-sdk</artifactId>"
@@ -215,7 +218,9 @@ fi
     checkout = root / "checkout"
     scripts = checkout / ".github/scripts"
     scripts.mkdir(parents=True)
-    shutil.copyfile(Path(sys.argv[1]).with_suffix(".py"), scripts / "connector-maven-inputs.py")
+    helper = Path(sys.argv[1])
+    shutil.copyfile(helper.with_suffix(".py"), scripts / "connector-maven-inputs.py")
+    shutil.copyfile(helper.with_name("maven_repository_sources.py"), scripts / "maven_repository_sources.py")
     subprocess.run(["git", "init", "-q", str(checkout)], check=True)
 
     (checkout / "pom.xml").write_text(

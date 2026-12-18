@@ -30,6 +30,10 @@ seal_run() {
   "${helper[@]}" combine "$overlay" "$assembled"
   local files=(connector-maven-inputs.tar.gz)
   if [[ "${CONNECTOR_MAVEN_PUBLIC_INPUTS:-}" == true ]]; then
+    if [[ -z "$(find "$assembled" -name _remote.repositories -type f -print -quit)" ]]; then
+      echo 'Maven preparation produced no verified public dependency files.' >&2
+      return 1
+    fi
     "${helper[@]}" snapshot-lock "$assembled" "$run/snapshots.json"
     printf '%s\n' "${SHARED_MAVEN_CACHE_KEY:-cold}" > "$run/generation"
     files+=(snapshots.json generation)
@@ -58,7 +62,7 @@ case "$1" in
         '.github/scripts/_ci-shards.py' '.github/scripts/_connector-witnesses.py' \
         '.github/workflows/nightly-maven.yml' '.github/workflows/reactor-regression.yml' \
         '.github/workflows/real-connectors.yml' | xargs -0 "${sha256[@]}"
-      "${sha256[@]}" .github/scripts/connector-maven-inputs.{sh,py}
+      "${sha256[@]}" "$(dirname "$0")"/connector-maven-inputs.{sh,py} "$(dirname "$0")/maven_repository_sources.py"
       for file in "${MAVEN_HOME:?}/conf/settings.xml" "$HOME/.m2/settings.xml" "$HOME/.m2/toolchains.xml"; do
         if [[ -f "$file" ]]; then "${sha256[@]}" < "$file"; fi
       done

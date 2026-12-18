@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+from maven_repository_sources import PUBLIC_REPOSITORIES, public_origins
+
 
 def digest(path):
     with path.open("rb") as stream:
@@ -115,13 +117,6 @@ def split_snapshots(directory, origins, reference_versions):
 
 
 
-PUBLIC_REPOSITORIES = {
-    "central": "https://nexus.tapdata.net/repository/maven-central/",
-    "nexus-releases": "https://nexus.tapdata.net/repository/maven-releases/",
-    "nexus-snapshots": "https://nexus.tapdata.net/repository/maven-snapshots/",
-}
-
-
 def remote_files(record):
     origins = defaultdict(set)
     installed = set()
@@ -139,6 +134,7 @@ def remote_files(record):
 
 
 def snapshot_lock(repository, target):
+    allowed = public_origins(include_legacy=True)
     entries = {}
     for record in sorted(repository.rglob("_remote.repositories")):
         directory = record.parent
@@ -152,7 +148,7 @@ def snapshot_lock(repository, target):
         version_pattern = re.compile(re.escape(timestamp_prefix) + r"-[0-9]{8}\.[0-9]{6}-[0-9]+")
         for path in sorted(directory.glob("maven-metadata-*.xml")):
             repo_id = path.name.removeprefix("maven-metadata-").removesuffix(".xml")
-            if repo_id not in PUBLIC_REPOSITORIES:
+            if repo_id not in allowed:
                 continue
             metadata = ET.parse(path).getroot()
             if ((metadata.findtext("groupId"), metadata.findtext("artifactId")) != (group, artifact)
@@ -169,19 +165,22 @@ def snapshot_lock(repository, target):
                     raise ValueError(f"Unresolved Maven SNAPSHOT timestamp in {path}")
                 suffix = (f"-{classifier}" if classifier else "") + f".{extension}"
                 filename = f"{artifact}-{resolved}{suffix}"
-                if repo_id not in origins.get(filename, ()):
+                source_url = allowed[repo_id]
+                if not any(allowed.get(origin) == source_url for origin in origins.get(filename, ())):
                     continue  # Metadata can advertise extensions unused by this build.
                 selected = directory / filename
                 if not selected.is_file() or selected.is_symlink():
                     raise ValueError(f"Missing Maven SNAPSHOT file {filename}")
                 coordinate = ":".join((group, artifact, base_version, extension, classifier))
-                entry = {"source": PUBLIC_REPOSITORIES[repo_id], "version": resolved, "sha256": digest(selected)}
+                entry = {"source": source_url, "version": resolved, "sha256": digest(selected)}
                 if coordinate in entries and entries[coordinate] != entry:
                     raise ValueError(f"Conflicting Maven SNAPSHOT sources for {coordinate}")
                 entries[coordinate] = entry
     target.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n")
 
 def split(repository, stable, overlay):
+    allowed = public_origins(include_legacy=True)
+    public_only = os.environ.get("CONNECTOR_MAVEN_PUBLIC_INPUTS") == "true"
     references = defaultdict(set)
     for group, artifact, version in snapshot_references(repository):
         references[group, artifact].add(version)
@@ -190,8 +189,8 @@ def split(repository, stable, overlay):
         if len(directory.parts) < 3:
             continue
         origins = remote_files(record)
-        if os.environ.get("CONNECTOR_MAVEN_PUBLIC_INPUTS") == "true":
-            origins = {name: ids & PUBLIC_REPOSITORIES.keys() for name, ids in origins.items()}
+        if public_only:
+            origins = {name: ids & allowed.keys() for name, ids in origins.items()}
             origins = {name: ids for name, ids in origins.items() if ids}
         group, artifact, _ = directory.as_posix().rsplit("/", 2)
         downloads, pinned_aliases = split_snapshots(
@@ -205,7 +204,7 @@ def split(repository, stable, overlay):
             entries = [f"{name}>{repo_id}=" for repo_id in sorted(repositories)]
             path = directory / name
             # Resolver materializes this alias from the timestamped file selected by metadata.
-            if os.environ.get("CONNECTOR_MAVEN_PUBLIC_INPUTS") == "true" and dynamic_artifact(path.as_posix()):
+            if public_only and dynamic_artifact(path.as_posix()):
                 continue
             target = overlay if name in downloads or dynamic_artifact(path.as_posix()) else stable
             destination = target / path
@@ -220,7 +219,7 @@ def split(repository, stable, overlay):
                 if source.name == "maven-metadata-local.xml":
                     continue
                 repo_id = source.name.removeprefix("maven-metadata-").removesuffix(".xml")
-                if os.environ.get("CONNECTOR_MAVEN_PUBLIC_INPUTS") != "true" or repo_id in PUBLIC_REPOSITORIES:
+                if not public_only or repo_id in allowed:
                     shutil.copyfile(source, metadata_root / directory / source.name)
 
 

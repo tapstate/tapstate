@@ -111,6 +111,7 @@ jobs:
           sparse-checkout: |
             /.github/scripts/connector-maven-inputs.sh
             /.github/scripts/connector-maven-inputs.py
+            /.github/scripts/maven_repository_sources.py
             /.github/scripts/nightly-test-entry.py
       - uses: actions/download-artifact@v4
         with:

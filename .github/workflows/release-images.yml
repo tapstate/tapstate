@@ -123,6 +123,7 @@ jobs:
           sparse-checkout: |
             /.github/scripts/connector-maven-inputs.sh
             /.github/scripts/connector-maven-inputs.py
+            /.github/scripts/maven_repository_sources.py
             /.github/scripts/setup-ci-maven.sh
       - name: Set up the pinned reactor Maven
         if: inputs.maven-input-id != ''
@@ -333,6 +334,7 @@ jobs:
           sparse-checkout: |
             /.github/scripts/connector-maven-inputs.sh
             /.github/scripts/connector-maven-inputs.py
+            /.github/scripts/maven_repository_sources.py
             /.github/scripts/setup-ci-maven.sh
       - name: Set up the pinned reactor Maven
         if: inputs.maven-input-id != ''
