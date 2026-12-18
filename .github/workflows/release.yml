@@ -883,8 +883,11 @@ jobs:
           test -n "$IMAGE"
           echo "Cloud image: \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
       - name: register the latest published Cloud version
+        id: register
         if: needs.version.outputs.is_latest == 'true'
         env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUD_REGISTRATION_FILE: ${{ runner.temp }}/cloud-registration.json
           CLOUD_RELEASE_API_URL: ${{ vars.CLOUD_RELEASE_API_URL }}
           CLOUD_RELEASE_CODE: ${{ vars.CLOUD_RELEASE_CODE }}
           CLOUD_CLUSTER_VERSION_RELEASE_TOKEN: ${{ secrets.CLOUD_CLUSTER_VERSION_RELEASE_TOKEN_PROD }}
@@ -901,6 +904,14 @@ jobs:
         run: |
           set -euo pipefail
           node cloud-release-tooling/scripts/notify-cloud-release.mjs | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Save registration inputs if GitHub verification failed before the insert
+        if: failure() && steps.register.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-registration-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cloud-registration.json
+          if-no-files-found: ignore
+          retention-days: 7
 
 
   write-back:

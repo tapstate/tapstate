@@ -294,6 +294,19 @@ The helper is loaded from the workflow's commit in a separate sparse checkout,
 so selecting an earlier product commit does not lose the notification tooling.
 The approved image and its source revision still come from the selected release.
 
+The registration step uses the workflow token to read GitHub Latest. It makes
+at most three GET attempts on temporary failures, with a maximum wait of 60
+seconds per retry. A longer server delay or an unexplained 403 stops the check.
+Only a failed GitHub read before the catalog POST produces a recovery artifact.
+
+To recover that failure, first verify the version is absent from the Cloud
+catalog. Within seven days, run **Register a published Cloud version** on
+`main` with the failed Release run ID. The workflow uses the final failed
+attempt's registration inputs and the same publication queue. It verifies
+the tag commit, public image digest, channel and Latest before sending one
+catalog request. Check the registration receipt and the active catalog.
+If the original POST may have reached Cloud, reconcile the entry manually.
+
 ## Cloud cluster dev images
 
 `release.yml` calls `cloud-cluster-dev.yml` after all release gates pass, using
