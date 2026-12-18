@@ -49,6 +49,18 @@ class PdkSinkKeyConstraintsTest {
     }
 
     @Test
+    void manualJoinKeysRequireKnownConstraintsButNoMatchingPhysicalIndex() {
+        var key = List.of("order");
+        var unconstrained = new TargetKeyConstraints(List.of(), true, false, Map.of(), true);
+        var generated = new TargetKeyConstraints(List.of(List.of("_id")), true, true, Map.of(), true);
+        assertThat(PdkJoinWriter.compatible(unconstrained, key)).isTrue();
+        assertThat(PdkJoinWriter.compatible(generated, key)).isTrue();
+        assertThat(PdkJoinWriter.compatible(TargetKeyConstraints.unknown(), key)).isFalse();
+        assertThat(PdkJoinWriter.compatible(new TargetKeyConstraints(List.of(), false, false, Map.of(), true), key))
+                .isFalse();
+    }
+
+    @Test
     void primaryRoutingProofRequiresOnePhysicalIdentityIndexAndAssertsNoCollation() {
         Map<String, Object> primary = Map.of("name", "_id_", "spec", Map.of("name", "_id_", "key", Map.of("_id", 1)));
         Map<String, Object> secondary = Map.of("name", "extra", "spec", Map.of("name", "extra", "key", Map.of("code", 1)));

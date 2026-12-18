@@ -673,6 +673,66 @@ class PdkSinkPortTest {
     }
 
     @Test
+    void deleteReplayComparesNativeKeysAndTypedOwnersWithoutLosingIdentity(@TempDir Path dir) throws Exception {
+        var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
+        var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());
+        var target = new TargetTable("live_orders", List.of(
+                new TargetField("number", "string", true), new TargetField("owner", "binary", false),
+                new TargetField("stamp", "timestamp", false), new TargetField("amount", "decimal", false)),
+                List.of(), null, List.of("number"));
+        var id = new org.bson.types.ObjectId();
+        var stamp = java.time.Instant.parse("2025-03-01T01:02:03.456Z");
+        var bytes = new io.tapstate.core.event.Bytes((byte) 4, new byte[16]);
+        var before = Map.<String, Object>of(
+                "number", new io.tapstate.core.event.ConvertedValue(id.toHexString(), "OBJECT_ID", "TapStringValue", null, null),
+                "owner", new io.tapstate.core.event.ConvertedValue(bytes, "binary", "TapBinaryValue", null, null),
+                "stamp", stamp, "amount", new java.math.BigDecimal("12345678901234567.00"));
+        var replay = Envelope.delete(1L, "orders", before, null).withDeleteOwnerFields(List.of("owner", "stamp", "amount"));
+        var stored = new java.util.LinkedHashMap<String, Object>();
+        stored.put("number", id);
+        stored.put("owner", new org.bson.types.Binary(bytes.tag(), bytes.value()));
+        stored.put("stamp", java.util.Date.from(stamp));
+        stored.put("amount", new java.math.BigDecimal("12345678901234567.0"));
+        var writes = new AtomicInteger();
+        try (var writer = new PdkSinkWriter(connector, (context, events, table, result) -> {
+            writes.incrementAndGet();
+            assertThat(table.primaryKeys(true)).containsExactly("number", "owner", "stamp", "amount");
+            var deletion = (io.tapdata.entity.event.dml.TapDeleteRecordEvent) events.getFirst();
+            assertThat(deletion.getBefore()).containsEntry("number", id);
+            stored.clear();
+            result.accept(new WriteListResult<>(0L, 0L, 1L));
+        }, WriteMode.UPSERT, DdlPolicy.FAIL, Map.of("orders", target))) {
+            connector.codecs().registerFromTapValue(TapStringValue.class,
+                    value -> new org.bson.types.ObjectId(value.getValue()));
+            connector.codecs().registerFromTapValue(io.tapdata.entity.schema.value.TapBinaryValue.class,
+                    value -> value.getValue());
+            connector.codecs().registerToTapValue(org.bson.types.Binary.class, (value, type) -> {
+                var binary = (org.bson.types.Binary) value;
+                return new io.tapdata.entity.schema.value.TapBinaryValue(
+                        new io.tapdata.entity.schema.value.ByteData(binary.getType(), binary.getData()));
+            });
+            connector.functions().supportQueryByAdvanceFilter((context, filter, table, consumer) -> {
+                assertThat(filter.getMatch().get("number")).isEqualTo(id);
+                var response = new io.tapdata.pdk.apis.entity.FilterResults();
+                response.setResults(stored.isEmpty() ? List.of() : List.of(stored));
+                consumer.accept(response);
+            });
+            var changed = Map.<String, Object>of("number", id.toHexString(),
+                    "owner", new org.bson.types.Binary((byte) 0, bytes.value()),
+                    "stamp", java.sql.Timestamp.from(stamp.plusNanos(1)),
+                    "amount", new java.math.BigDecimal("12345678901234568.0"));
+            changed.forEach((field, other) -> {
+                var original = stored.put(field, other);
+                assertThatThrownBy(() -> await(writer, List.of(replay))).hasStackTraceContaining("cannot verify original owner");
+                stored.put(field, original);
+            });
+            assertThat(writes.get()).isZero();
+            assertThat(await(writer, List.of(replay)).acknowledgedRows()).isOne();
+            assertThat(writes.get()).isOne();
+        }
+    }
+
+    @Test
     void deleteReplayChecksOwnershipAndAddsAnAtomicPredicateOnlyForThatWrite(@TempDir Path dir) throws Exception {
         var ref = provisioner(Synthetic.countingSink(dir), "synthetic.CountingSink").resolve("demo");
         var connector = PdkConnector.open("mongodb-atlas", ref, Map.of());

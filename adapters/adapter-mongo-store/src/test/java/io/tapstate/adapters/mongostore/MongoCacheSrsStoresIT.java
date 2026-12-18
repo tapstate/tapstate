@@ -50,6 +50,36 @@ class MongoCacheSrsStoresIT {
         });
     }
 
+    @Test void expirationPreservesAMissingSequenceUntilItsTimestampIsKnown() {
+        withFixture(f -> {
+            f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            stores.chains().requestTables(CHAIN, Set.of("orders"), f.capture);
+            stores.chains().openEpoch(CHAIN, 0, f.capture).orElseThrow();
+            stores.models().publish(f.model(), f.capture);
+            assertThat(stores.chains().publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+            var policy = stores.chains().setRetentionPolicy(CHAIN, 0, Map.of("orders", 1), false, f.capture).orElseThrow();
+            var now = Instant.now();
+            var old = new SrsLogRecord("old", Op.INSERT, 1, null, Map.of("id", 1), 0, f.capture, 1);
+            var log = stores.log();
+            log.store(RING, 0, old);
+            log.store(RING, 2, old);
+            for (int pass = 0; pass < 2; pass++) {
+                log.trimExpired(CHAIN, RING, "orders", policy.revision(), now, f.capture);
+                assertThat(log.bounds(RING).trimmedThrough()).isZero();
+                assertThat(log.load(RING, 2)).isPresent();
+            }
+            log.store(RING, 1, new SrsLogRecord("recent", Op.INSERT, now.toEpochMilli(),
+                    null, Map.of("id", 2), 0, f.capture, 1));
+            log.trimExpired(CHAIN, RING, "orders", policy.revision(), now, f.capture);
+            assertThat(log.load(RING, 1)).isPresent();
+            assertThat(log.load(RING, 2)).isPresent();
+            log.trimExpired(CHAIN, RING, "orders", policy.revision(), now.plus(Duration.ofDays(2)), f.capture);
+            assertThat(log.bounds(RING).trimmedThrough()).isEqualTo(2);
+            assertThat(log.load(RING, 2)).isEmpty();
+        });
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void expirationRechecksPolicyWithoutChasingNewAppends(boolean changePolicy) {
@@ -450,24 +480,63 @@ class MongoCacheSrsStoresIT {
         });
     }
 
+    private static java.util.function.Supplier<MongoJoinResultStore> joinAcquisition(Fixture f, PreparedPipeline pipeline,
+            java.security.KeyPair issuer, JoinTargetAllocation authority) {
+        return () -> {
+            var store = f.domain.joinResults(pipeline.scope(), pipeline.fence(), "join", "physical", authority, ACTIVE);
+            try {
+                var signer = java.security.Signature.getInstance("Ed25519");
+                signer.initSign(issuer.getPrivate());
+                long until = Instant.now().plusSeconds(120).getEpochSecond();
+                signer.update(store.prepare("contract", "grant", until));
+                store.admit(store.challenge(), new JoinTargetAllocation.Receipt("grant", until, signer.sign()),
+                        "contract", Map.of("orders", "chain/1/10"));
+            } catch (java.security.GeneralSecurityException failed) { throw new AssertionError(failed); }
+            return store;
+        };
+    }
+
+    @Test void oneCandidateRevisionCanSpanMultipleReplayWindows() throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            var store = joinAcquisition(f, pipeline, issuer, authority).get();
+            store.startScan();
+            store.beginFact("order");
+            var progress = SystemCollections.CACHE_JOIN_PROGRESS.on(f.database);
+            var sibling = progress.find().first();
+            sibling.get("_id", Document.class).append("destination", "busy");
+            // Leave two slots for the preceding receipt and the next serialized operation.
+            progress.insertOne(sibling.append("items", 16_382L));
+            for (int i = 0; i < 5; i++) {
+                store.stage(new MongoJoinResultStore.Change("order", "line-" + i, new byte[]{(byte) i}, 1, true));
+            }
+            assertThatThrownBy(() -> store.confirmPrivate("order", true)).isInstanceOf(TapstateException.class);
+            var dispatched = new HashSet<String>();
+            for (int i = 0; i < 5; i++) {
+                var change = store.staged().orElseThrow();
+                dispatched.add(change.identity());
+                var effect = store.dispatch(change);
+                store.committed(effect.operation());
+                store.settle(effect.operation());
+                assertThat(store.reclaim()).isOne();
+            }
+            assertThat(dispatched).containsExactlyInAnyOrder("line-0", "line-1", "line-2", "line-3", "line-4");
+            assertThat(store.staged()).isEmpty();
+            assertThat(store.confirmPrivate("order", true).prefix()).isOne();
+            assertThat(store.reclaim()).isZero();
+        });
+    }
+
     @Test void livePeersSurviveAFullWindowAndLostTargetReceipt() throws Exception {
         var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
         withFixture(f -> {
             var pipeline = f.pipeline();
             f.domain.prepareJoinResults(f.scope, ACTIVE);
-            java.util.function.Supplier<MongoJoinResultStore> acquire = () -> {
-                var store = f.domain.joinResults(pipeline.scope(), pipeline.fence(), "join", "physical", authority, ACTIVE);
-                try {
-                    var signer = java.security.Signature.getInstance("Ed25519");
-                    signer.initSign(issuer.getPrivate());
-                    long until = Instant.now().plusSeconds(120).getEpochSecond();
-                    signer.update(store.prepare("contract", "grant", until));
-                    store.admit(store.challenge(), new JoinTargetAllocation.Receipt("grant", until, signer.sign()),
-                            "contract", Map.of("orders", "chain/1/10"));
-                } catch (java.security.GeneralSecurityException failed) { throw new AssertionError(failed); }
-                return store;
-            };
+            var acquire = joinAcquisition(f, pipeline, issuer, authority);
             var first = acquire.get();
             first.startScan();
             for (int i = 0; i < 12; i++) {

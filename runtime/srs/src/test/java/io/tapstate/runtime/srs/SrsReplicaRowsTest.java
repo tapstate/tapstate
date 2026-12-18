@@ -69,6 +69,23 @@ class SrsReplicaRowsTest {
     }
 
     @Test
+    void selectedLookupUsesPhysicalIdentityEvenWithoutASourceId() {
+        var rows = new SrsReplicaRows(TARGET, List.of("order"), ID, PRESERVED);
+        var source = Map.<String, Object>of("order", 7, "name", "picked");
+        var physical = rows.snapshot(Envelope.read(42, "orders", source, null)).after();
+        assertThat(physical).doesNotContainKey(PRESERVED);
+        io.tapstate.spi.store.SrsReplicaLookup store = (id, generation, keyVersion, required, index, equalities) -> {
+            assertThat(index).containsExactly(ID);
+            assertThat(equalities).containsExactly(Map.of(ID, physical.get(ID)));
+            return java.util.Optional.of(List.of(physical));
+        };
+        var id = new io.tapstate.spi.store.SrsReplicaId(new io.tapstate.spi.store.CacheBusinessScope("site", 1, "cache"),
+                "source", "capture", "sales", "", "orders");
+        assertThat(new SrsReplicaLookup(store, rows).selected(id, 1, 1, -1, Map.of("ref", Map.of("order", 7))))
+                .contains(Map.of("ref", source));
+    }
+
+    @Test
     void selectedLookupKeepsObjectIdIdentityAcrossTheStorageBoundary() {
         var rows = new SrsReplicaRows(TARGET, List.of(ID), ID, PRESERVED);
         var hex = "507f1f77bcf86cd799439011";

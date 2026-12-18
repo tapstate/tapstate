@@ -1,6 +1,7 @@
 package io.tapstate.adapters.pdk;
 
 import io.tapstate.core.common.TapstateException;
+import io.tapstate.core.event.Bytes;
 import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
@@ -25,6 +26,7 @@ import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.schema.TapTable;
+import io.tapdata.entity.schema.value.ByteData;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.pdk.apis.entity.FilterResults;
 import io.tapdata.pdk.apis.entity.TapAdvanceFilter;
@@ -602,7 +604,8 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
         var query = connector.functions().getQueryByAdvanceFilterFunction();
         var found = lookupStoredRows(op.lookup(), target.matchFields(), op.before(), query);
         if (found.size() > 1 || !found.isEmpty()
-                && !sameMatchKey(List.copyOf(op.chunk().table().primaryKeys(true)), found.getFirst(), op.before())) {
+                && !op.chunk().table().primaryKeys(true).stream().allMatch(field ->
+                        sameDeleteField(field, found.getFirst().get(field), op.before().get(field)))) {
             throw identityCheckFailed(target, "delete replay cannot verify original owner");
         }
         WriteResult result = writeChunk(op.chunk(), false);
@@ -611,6 +614,34 @@ final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.N
             throw identityCheckFailed(target, "delete replay could not confirm removal");
         }
         return result;
+    }
+
+    // Only compare representations that retain the full owner identity. In particular,
+    // decoding every scalar to its portable payload could equate an ObjectId with text.
+    private boolean sameDeleteField(String field, Object stored, Object encoded) {
+        if (stored == null || encoded == null) return false;
+        if (encoded instanceof ByteData || encoded instanceof Bytes) {
+            var expected = binaryValue(encoded);
+            if (stored instanceof ByteData || stored instanceof Bytes) return expected.equals(binaryValue(stored));
+            var decoded = TapEventCodec.row(Map.of(field, stored), connector.conversions(), PdkRowSchema.EMPTY);
+            return expected.equals(ConvertedValue.unwrap(decoded.get(field)));
+        }
+        if (encoded instanceof java.math.BigDecimal amount && stored instanceof java.math.BigDecimal actual)
+            return amount.compareTo(actual) == 0;
+        return Objects.deepEquals(deleteScalar(stored), deleteScalar(encoded));
+    }
+
+    private static Bytes binaryValue(Object value) {
+        if (value instanceof Bytes bytes) return bytes;
+        var data = (ByteData) value;
+        return new Bytes(data.getType(), data.getValue());
+    }
+
+    private static Object deleteScalar(Object value) {
+        if (value instanceof java.util.Date date
+                && (date.getClass() == java.util.Date.class || date instanceof java.sql.Timestamp))
+            return date.toInstant();
+        return normalizeKeyComponent(value);
     }
 
     private WriteResult executeBatchPlan(List<BatchOp> plan) throws Throwable {
