@@ -59,7 +59,7 @@ final class AlertPlanningRuntime implements AutoCloseable {
         }
     }
     void tick(){tickIdle();}
-    private boolean tickIdle(){if(closed.get())return false;try{boolean idle=planner.runTick();failure.set(null);return idle;}catch(TapstateException refused){
+    private boolean tickIdle(){if(closed.get())return false;try{planner.tick();failure.set(null);return planner.lastTickIdle();}catch(TapstateException refused){
         var previous=failure.get();var current=new Failure(refused.code().code(),Map.of("phase","planning"));failure.set(current);
         if(previous==null||!previous.code().equals(current.code()))LOG.warn("Alert planning is degraded [{}]",current.code());
         return false;

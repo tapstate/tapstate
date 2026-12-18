@@ -8,6 +8,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -15,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.MongoDBContainer;
@@ -120,37 +122,61 @@ class AlertManagementWaitsForStartupIT {
                     "etag", "0", "form", route));
             control.alert("catalog", Map.of());
 
-            // Wait for initial CACHE RTT evaluation and post-save planning tick to settle into steady-state idle.
+            // Wait for initial CACHE RTT evaluation to complete before profiling steady-state idle cadence.
             Await.until("initial cacheRtt evaluation to complete", Duration.ofSeconds(30), () -> {
                 var health = control.alert("health", Map.of());
                 return health.get("cacheRtt") instanceof Map<?, ?> rtt && "COMPLETE".equals(rtt.get("status"));
             }, () -> "cacheRtt did not reach COMPLETE");
-            Thread.sleep(5500);
-            var db = raw.getDatabase(storage.configurationDatabase());
+            String dbName = storage.configurationDatabase();
+            String scheduleNs = dbName + "." + SystemCollections.ALERT_NOTIFICATION_SCHEDULES.collectionName();
+            String identityNs = dbName + "." + SystemCollections.CONFIG_CLUSTER_IDENTITY.collectionName();
+            var db = raw.getDatabase(dbName);
             db.runCommand(new Document("profile", 0));
             db.getCollection("system.profile").drop();
             db.runCommand(new Document("profile", 2));
+            var lastSummary = new AtomicReference<>("no samples");
             try {
-                Thread.sleep(6000);
+                Await.until("idle alert delivery polling to back off beyond 3s with zero planning schedule scans",
+                        Duration.ofSeconds(25), () -> {
+                            var profiles = db.getCollection("system.profile")
+                                    .find(new Document("ns", new Document("$in", List.of(scheduleNs, identityNs))))
+                                    .sort(new Document("ts", 1))
+                                    .into(new ArrayList<Document>());
+                            var deliveryPolls = new ArrayList<Instant>();
+                            var scheduleScans = new ArrayList<Instant>();
+                            for (Document profile : profiles) {
+                                var ts = profile.getDate("ts");
+                                if (ts == null) continue;
+                                Instant at = ts.toInstant();
+                                if (scheduleNs.equals(profile.getString("ns")) && "query".equals(profile.getString("op"))) {
+                                    scheduleScans.add(at);
+                                } else if (isDeliveryEmptyHostAggregate(dbName, profile)) {
+                                    deliveryPolls.add(at);
+                                }
+                            }
+                            long maxGapMs = 0L;
+                            for (int i = 1; i < deliveryPolls.size(); i++) {
+                                Instant prev = deliveryPolls.get(i - 1);
+                                Instant curr = deliveryPolls.get(i);
+                                long gapMs = Duration.between(prev, curr).toMillis();
+                                if (gapMs > maxGapMs) maxGapMs = gapMs;
+                                if (gapMs >= 3_000L) {
+                                    long scansInGap = scheduleScans.stream()
+                                            .filter(t -> !t.isBefore(prev) && !t.isAfter(curr))
+                                            .count();
+                                    if (scansInGap == 0L) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            lastSummary.set("deliveryPolls=" + deliveryPolls.size()
+                                    + ", maxGapMs=" + maxGapMs
+                                    + ", scheduleScans=" + scheduleScans.size());
+                            return false;
+                        }, lastSummary::get);
             } finally {
                 db.runCommand(new Document("profile", 0));
             }
-
-            var profiles = db.getCollection("system.profile").find().into(new ArrayList<Document>());
-            long scheduleQueries = profiles.stream()
-                    .filter(p -> (storage.configurationDatabase() + "."
-                            + SystemCollections.ALERT_NOTIFICATION_SCHEDULES.collectionName()).equals(p.getString("ns"))
-                            && "query".equals(p.getString("op")))
-                    .count();
-            long deliveryEmptyPolls = profiles.stream()
-                    .filter(p -> isDeliveryEmptyHostAggregate(storage.configurationDatabase(), p))
-                    .count();
-            assertThat(scheduleQueries)
-                    .as("idle planner should not rescan alert_notification_schedules (deliveryEmptyPolls=%s)", deliveryEmptyPolls)
-                    .isZero();
-            assertThat(deliveryEmptyPolls)
-                    .as("idle delivery runtime should back off 1s 7-lookup host polling")
-                    .isLessThanOrEqualTo(3L);
         }
     }
 

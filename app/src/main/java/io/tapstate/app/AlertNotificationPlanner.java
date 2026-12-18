@@ -25,6 +25,7 @@ final class AlertNotificationPlanner {
     private int offset;
     private volatile Long noDestinationRevision;
     private volatile AlertStore.PlanVersion idleVersion;
+    private volatile boolean lastTickIdle;
     private volatile Runnable onScheduleCommitted = () -> {};
     private volatile Runnable onIntentCommitted = () -> {};
     record Destination(AlertIntent.Route route, AlertIntent.Target target, String channel, String receiver,
@@ -66,9 +67,7 @@ final class AlertNotificationPlanner {
         return outcome;
     }
     void tick() {
-        runTick();
-    }
-    boolean runTick() {
+        lastTickIdle = false;
         var knownRevision=noDestinationRevision;
         var knownVersion=idleVersion;
         noDestinationRevision=null;
@@ -81,7 +80,8 @@ final class AlertNotificationPlanner {
             noDestinationRevision=knownRevision;
             idleVersion=knownVersion;
             offset=0;
-            return true;
+            lastTickIdle = true;
+            return;
         }
         var initial=observed.orElseThrow();boolean isolated=initial.isolatedRecords(),unavailable=!initial.unavailableRules().isEmpty();var seed=isolated?new Changes(List.of(),List.of()):seed(initial,null);
         if(!seed.schedules().isEmpty()){
@@ -117,15 +117,19 @@ final class AlertNotificationPlanner {
             if(deployment==AlertChannelPolicy.Deployment.ON_PREM
                     &&initial.definitions().stream().noneMatch(value->value instanceof AlertConfiguration.Subscription route&&route.header().active()&&route.enabled())){
                 noDestinationRevision=initial.version().configurationRevision();
-                return true;
+                lastTickIdle = true;
+                return;
             }
             if(deployment==AlertChannelPolicy.Deployment.CLOUD_MANAGED
                     ||deployment==AlertChannelPolicy.Deployment.ON_PREM){
                 idleVersion=initial.version();
-                return true;
+                lastTickIdle = true;
+                return;
             }
         }
-        return false;
+    }
+    boolean lastTickIdle() {
+        return lastTickIdle;
     }
     private Changes seed(AlertStore.Planning view,AlertStateRecord.Head replacement) {
         var heads=new LinkedHashMap<AlarmKey,AlertStateRecord.Head>();
