@@ -680,6 +680,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var node = execution.node().get().orElseThrow(ScopedPipelineCaptureCoordinator::refused);
         if (!node.owner().equals(claim(run.original).owner())) throw refused();
         if (run.retained == null) {
+            if (mode == ReadMode.CDC_ONLY) checkFreshSharedWindows(session, inputs, node);
             prepareSources(session, inputs, node, null);
             startSources(session, pipeline, node, inputs.artifacts(), inputs.authored());
             return null;
@@ -722,6 +723,48 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
     private void requireOpening(Session session) {
         if (hostClosing || sessions.get(session.original) != session) throw refused();
         requireSession(session);
+    }
+
+    // Check every selected reader before any sibling can reserve a shared scope without opening its tail.
+    private void checkFreshSharedWindows(Session session, CaptureInputs inputs, WorkloadClaimFence node) {
+        for (var reference : inputs.pipeline().sources()) {
+            var id = reference.binding();
+            if (!(reference instanceof SourceRef.Spec spec) || !Boolean.TRUE.equals(spec.srs())
+                    || session.inputs.selectedTables().get(id).isEmpty()
+                    || !(readStart(inputs.pipeline(), reference) instanceof StartFrom.At at)
+                    || !at.instant().isBefore(execution.clock().instant())) continue;
+            if (stores.recoveryPinned().test(session.original.scope())) return;
+            if (session.selection.previous(id, PipelineNode.Purpose.CAPTURE) != null) continue;
+            var source = inputs.sources().get(reference.id());
+            if (isFreshSharedCapture(session, inputs, node, reference, source)) {
+                requireSession(session);
+                throw outsideWindow(at, source.srs() == null ? null : source.srs().retention());
+            }
+        }
+    }
+
+    private boolean isFreshSharedCapture(Session session, CaptureInputs inputs, WorkloadClaimFence node,
+            SourceRef reference, SourceResource source) {
+        var binding = session.selection.binding(reference.binding(), PipelineNode.Purpose.CAPTURE);
+        var chain = PipelineSourceConfig.chain(reference, source);
+        CapturePreparationRequest.SharedArtifact artifact = null;
+        if (binding == null) {
+            var resolution = SourceCaptureResolution.forPipeline(inputs.pipeline(), reference, source,
+                    inputs.models().modelForBinding(reference.binding(), source)).orElseThrow().forNativeScope(inputs.pipeline());
+            if (LegacySharedCapture.find(session.original.scope(), resolution,
+                    id -> stores.configuration().read(stores.scope(), id),
+                    () -> stores.sources().srs(stores.scope(), () -> requireSession(session)).consumers()).isPresent()) return false;
+        } else {
+            if (!chain.equals(binding.chainId())) {
+                if (!chain.equals(binding.baseSharedChain())) return false;
+                artifact = new CapturePreparationRequest.SharedArtifact(binding.sha256(), null);
+                chain = SourceCaptureIdentity.versionedSharedChain(chain, binding.sha256(), null);
+            }
+            if (!chain.equals(binding.chainId()) || !SourceCaptureIdentity.sharedCapture(chain).equals(binding.captureId())) return false;
+        }
+        var request = new CapturePreparationRequest(session.original.scope(), claim(session.original),
+                node, reference.binding(), session.inputs, artifact);
+        return stores.configuration().isNewSharedCapture(request, SourceCaptureIdentity.sharedCapture(chain));
     }
 
     private void prepareSources(Session session, CaptureInputs inputs, WorkloadClaimFence node,
@@ -1269,17 +1312,14 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 && !retained.ringDoneThrough().keySet().containsAll(source.selected.tables())
                 && (before.epoch() == 0
                         || !before.servingTables().containsAll(source.selected.tables()))) {
-            throw new TapstateException(
-                    CaptureError.START_FROM_OUTSIDE_WINDOW,
-                    Map.of(
-                            "requested",
-                            at.instant().toString(),
-                            "earliest",
-                            execution.clock().instant().toString(),
-                            "retention",
-                            before.retention() == null ? "unset" : before.retention()),
-                    null);
+            throw outsideWindow(at, before.retention());
         }
+    }
+
+    private TapstateException outsideWindow(StartFrom.At at, String retention) {
+        return new TapstateException(CaptureError.START_FROM_OUTSIDE_WINDOW,
+                Map.of("requested", at.instant().toString(), "earliest", execution.clock().instant().toString(),
+                        "retention", retention == null ? "unset" : retention), null);
     }
 
     private void ensureSharedTail(

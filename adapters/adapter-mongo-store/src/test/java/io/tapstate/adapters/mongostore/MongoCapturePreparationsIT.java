@@ -8,6 +8,7 @@ import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.*;
 import io.tapstate.core.model.*;
 import io.tapstate.core.model.canonical.CanonicalHash;
+import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.spi.store.*;
 import io.tapstate.testsupport.RequiresDocker;
 import java.time.*;
@@ -139,6 +140,106 @@ class MongoCapturePreparationsIT {
             var before=f.snapshot();var rows=f.controls().find().into(new ArrayList<>());
             assertCode(() -> f.configuration.capturePreparations().inspectSharedOrigin(f.scope,source.id(),CanonicalHash.of(source)),IoError.CAPTURE_STATE_REBUILD_REQUIRED);
             assertThat(f.controls().find().into(new ArrayList<>())).isEqualTo(rows);assertThat(f.snapshot()).isEqualTo(before);
+        });
+    }
+
+    @Test void sharedPreflightChecksTheExactCaptureAcrossIncarnationsWithoutReservingIt() {
+        withFixture(CapturePreparation.Mode.SHARED_SRS, f -> {
+            var captures = f.configuration.capturePreparations();
+            var pipeline = new PipelineResource("flow", null, List.of(SourceRef.spec("input", true)),
+                    null, null, null, new Settings(null, null, null, null, ReadMode.CDC_ONLY, AT.toString()), null);
+            f.configuration.artifacts().save(pipeline);
+            var request = new CapturePreparationRequest(f.request.pipeline(), f.request.originalPipeline(), f.node,
+                    "input", f.inputs(Set.of("orders")));
+            var source = (SourceResource) f.configuration.artifacts().get("input").orElseThrow();
+            var chain = PipelineSourceConfig.chain(pipeline, source);
+            var capture = SourceCaptureIdentity.sharedCapture(chain);
+            var before = f.snapshot();
+            assertThat(captures.isNewSharedCapture(request, capture)).isTrue();
+            assertThat(captures.isNewSharedCapture(request, SourceCaptureIdentity.sharedCapture("other"))).isFalse();
+            assertCode(() -> captures.isNewSharedCapture(f.request, capture), IoError.PIPELINE_INTENT_FENCED);
+            assertThat(f.controls().countDocuments()).isZero();
+            assertThat(SystemCollections.PDK_NOTE_SCOPES.on(f.config).countDocuments(new Document("ownerKind", "CHAIN"))).isZero();
+            var previous = new CapturePreparation(new CacheBusinessScope(f.scope.clusterId(), f.scope.bindingVersion(), "old"),
+                    CapturePreparation.Mode.SHARED_SRS, chain, capture, PipelineSourceConfig.physical(pipeline, source),
+                    UUID.randomUUID().toString());
+            f.controls().insertOne(MongoCapturePreparationFacts.row(previous));
+            assertThat(captures.read(f.scope, capture)).isEmpty();
+            assertThat(captures.isNewSharedCapture(request, capture)).isFalse();
+            assertThat(f.snapshot()).isEqualTo(before);
+            assertCode(() -> captures.issueFirstCreate(request), IoError.NOTE_SCOPE_UNAVAILABLE);
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"restart", "missing", "corrupt", "laterExecution", "cacheMarker", "cacheInputs"})
+    void onlyTheFirstSharedStartCanUseAnExactClearingProof(String variant) {
+        withFixture(CapturePreparation.Mode.SHARED_SRS, f -> {
+            var scope = f.request.pipeline();
+            var successor = new PipelineIntentScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation(), "flow", 2);
+            var source = (SourceResource) f.configuration.artifacts().get("input").orElseThrow();
+            var settings = new Settings(null, null, null, null, ReadMode.CDC_ONLY, AT.toString());
+            var before = new PipelineResource("flow", null, List.of(SourceRef.spec("input", true)), null, null, null, settings, null);
+            f.configuration.artifacts().save(before);
+            var intents = f.configuration.intents();
+            assertThat(intents.compareAndSet(scope, intents.load("flow").orElseThrow().intentRevision(),
+                    new DesiredState("flow", PipelineState.STOPPED, CanonicalHash.of(before), true))).isTrue();
+            var prior = f.inputs(Set.of("orders"));
+            var clear = new PipelineRebuildRequest("clear-shared", intents.load("flow").orElseThrow(),
+                    f.request.originalPipeline(), 0, prior);
+            var pending = f.configuration.rebuilds().begin(clear);
+            var receipt = f.domain.pipelineRebuilds(f.scope, ACTIVE).prepare(pending, f.node, TTL, AT);
+            f.configuration.rebuilds().complete(receipt);
+            var mappings = SystemCollections.OPERATOR_GENERATIONS.on(f.config);
+            var id = new Document("_id", "flow");
+            var proof = MongoPipelineStateRebuilds.SHARED_CDC_START;
+            assertThat(mappings.find(id).first().getString(proof)).matches("[0-9a-f]{64}");
+            if (variant.equals("missing")) {
+                mappings.updateOne(id, new Document("$unset", new Document(proof, "")));
+                f.configuration.rebuilds().complete(receipt);
+                assertThat(mappings.find(id).first()).doesNotContainKey(proof);
+            }
+            if (variant.equals("corrupt")) mappings.updateOne(id, new Document("$set", new Document(proof, "0".repeat(64))));
+            var after = new PipelineResource("flow", null, List.of(SourceRef.of("input", true, Map.of(), null, "latest")),
+                    null, null, null, settings, null);
+            f.configuration.artifacts().save(after);
+            var inputs = PipelinePreparationInputs.of(successor, after, Map.of("input", source), prior.selectedTables());
+            var claims = f.claims();
+            var claim = claims.advanceExecution(claims.readPipeline(successor).orElseThrow().claim(), 1, Set.of(OWNER.nodeId())).orElseThrow();
+            if (variant.equals("laterExecution")) claim = claims.advanceExecution(claim, 1, Set.of(OWNER.nodeId())).orElseThrow();
+            var request = new CapturePreparationRequest(successor, WorkloadClaimFence.from(claim), f.node, "input", inputs);
+            try (var reopened = MongoConfigurationDomain.open(f.settings, scope.clusterId())) {
+                var controller = reopened.intents();
+                var stopped = controller.load("flow").orElseThrow();
+                assertThat(controller.compareAndSetExplicitStart(successor, stopped.intentRevision(),
+                        new DesiredState("flow", PipelineState.RUNNING, inputs.pipelineHash(), false))).isTrue();
+                String chain = PipelineSourceConfig.chain(after, source);
+                var owner = new RequiredNoteOwner(scope.bindingVersion(), "pdk.chain." + chain, RequiredNoteOwner.Kind.CHAIN, chain, 0);
+                var binding = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE, source.connector(), "1",
+                        "a".repeat(64), new RequiredNoteScope(owner, 1), SourceCaptureIdentity.sharedCapture(chain), chain, chain);
+                controller.connectorBindings().prepare(controller.load("flow").orElseThrow(), List.of(binding));
+                var captures = reopened.capturePreparations();
+                if (Set.of("missing", "corrupt", "laterExecution").contains(variant)) {
+                    assertCode(() -> captures.issueFirstCreate(request), IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN);
+                    assertThat(f.controls().countDocuments()).isZero();
+                    return;
+                }
+                var grant = ((CaptureCreationResult.Issued) captures.issueFirstCreate(request)).creation();
+                var row = new Document("_id", MongoWorkloadClaimStore.id(claim.key()));
+                var table = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.cache);
+                if (variant.equals("restart")) {
+                    assertThat(f.preparations().createFirst(grant).chain()).isPresent();
+                    assertThat(table.find(row).first().get("pipelineSources")).isEqualTo(MongoPipelineSourcePreparations.encode(prior));
+                } else {
+                    var change = variant.equals("cacheMarker") ? new Document("pipelineRebuild.confirmationHash", "a".repeat(64))
+                            : new Document("pipelineSources", MongoPipelineSourcePreparations.encode(inputs));
+                    table.updateOne(row, new Document("$set", change));
+                    var snapshot = f.snapshot();
+                    assertThatThrownBy(() -> f.preparations().createFirst(grant)).isInstanceOf(TapstateException.class);
+                    assertThat(f.snapshot()).isEqualTo(snapshot);
+                }
+                assertCode(() -> f.preparations().createFirst(grant), IoError.PIPELINE_INTENT_FENCED);
+            }
         });
     }
 

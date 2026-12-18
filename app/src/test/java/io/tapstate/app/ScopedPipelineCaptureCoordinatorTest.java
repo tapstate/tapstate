@@ -1811,6 +1811,50 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void allSelectedWindowsAreCheckedBeforeTheFirstSharedReservation(boolean invalidFirst) {
+        try (var f = new Fixture(List.of("left", "right"), 8, ReadMode.CDC_ONLY)) {
+            var latest = SourceRef.of("left", true, Map.of(), null, "latest");
+            var past = SourceRef.spec("right", true);
+            String requested = Instant.EPOCH.toString();
+            f.memory.artifacts().save(new PipelineResource("flow", null,
+                    invalidFirst ? List.of(past, latest) : List.of(latest, past), null, null, null,
+                    new Settings(null, null, null, null, ReadMode.CDC_ONLY, requested), null));
+            when(f.configuration.isNewSharedCapture(any(), anyString())).thenReturn(true);
+            var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models()))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW);
+                        assertThat(failure.args()).containsEntry("requested", requested).containsEntry("retention", "unset");
+                    });
+            verify(f.configuration).isNewSharedCapture(argThat(request -> request.sourceId().equals("right")),
+                    eq(SourceCaptureIdentity.sharedCapture(SHARED_CHAIN)));
+            verify(f.configuration, never()).issueFirstCreate(any());
+            verify(f.configuration, never()).issueForStartup(any(), anyString());
+            verifyNoInteractions(f.cache);
+            assertThat(f.opened).hasValue(0);
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void pastTimeLeavesLegacyAndHandoffBindingsToTheOriginalLookup(boolean handoff) {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            f.memory.artifacts().save(new PipelineResource("flow", null, List.of(SourceRef.spec("input", true)),
+                    null, null, null, new Settings(null, null, null, null, ReadMode.CDC_ONLY, Instant.EPOCH.toString()), null));
+            var previous = versionedBinding(f, BOUNDED_CHAIN, null);
+            var current = handoff ? versionedBinding(f, SHARED_CHAIN, SHARED_CHAIN) : previous;
+            var executions = mock(PipelineConnectorExecutions.class);
+            when(executions.selection(eq(SCOPE), any())).thenReturn(new PipelineConnectorExecutions.Selection(
+                    2, List.of(current), handoff ? List.of(previous) : List.of()));
+            f.coordinator.withConnectorExecutions(executions);
+            var lookup = new TapstateException(IoError.NOTE_SCOPE_UNAVAILABLE, Map.of(), null);
+            when(f.configuration.read(BUSINESS, current.captureId())).thenThrow(lookup);
+            var run = f.coordinator.forRun(SCOPE, PIPELINE, ORIGINAL);
+            assertThatThrownBy(() -> run.startCapture("flow", f.snapshot(), f.models())).isSameAs(lookup);
+            verify(f.configuration, never()).isNewSharedCapture(any(), anyString());
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void aCurrentVersionedBindingDoesNotProbeLegacyNotesBeforeOpening(boolean reserved) {

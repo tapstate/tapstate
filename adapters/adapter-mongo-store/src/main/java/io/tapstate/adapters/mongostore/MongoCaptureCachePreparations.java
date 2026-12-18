@@ -260,7 +260,16 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
             pipeline.updateState(session,state,new Document(),false);
             var retained = captured == null ? MongoPipelineSourcePreparations.retained(session, database, request.pipeline())
                     : MongoPipelineSourcePreparations.retained(captured.claim(), request.pipeline());
-            if(!retained.equals(request.inputs()))throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());
+            var cleared = original.clearedStart();
+            if (cleared != null) {
+                if (!cleared.matches(retained)) throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());
+                var row = captured == null ? SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)
+                        .find(session, new Document("_id", MongoWorkloadClaimStore.id(request.originalPipeline().key()))).first()
+                        : captured.claim();
+                MongoCachePipelineRebuilds.requireRebuildCoordinates(session, database, request.pipeline(), cleared.coordinates(), row, state);
+            } else if (!retained.equals(request.inputs())) {
+                throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());
+            }
             if (captured == null) identity.admitClaim(session); else identity.admitClaim(session, captured.identity());
             Date now=MongoCachePipelinePreparations.proveNode(session,database,scope,request.originalNode());
             var key=new WorkloadClaimKey(scope.clusterId(),WorkloadClaimType.CAPTURE,preparation.captureId());

@@ -8,6 +8,11 @@ public interface CaptureStatePreparations {
     Optional<CapturePreparation> read(CacheBusinessScope scope,String captureId);
     CaptureCreationResult issueFirstCreate(CapturePreparationRequest original);
 
+    /** Read-only proof of absent shared history across this binding's cache incarnations. Grants no creation right. */
+    default boolean isNewSharedCapture(CapturePreparationRequest original, String captureId) {
+        return false;
+    }
+
     /** The chain is a lookup hint; the store must prove it from the current Source before reuse. */
     default CaptureCreationResult issueForStartup(CapturePreparationRequest original, String canonicalChain) {
         return issueFirstCreate(original);

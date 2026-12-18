@@ -319,8 +319,20 @@ class PipelineDirectPreparationIT {
     }
 
     @Test void freshSharedCaptureRefusesPastTimeBeforeAllocatingAnEpoch() {
+        checkSharedWindow(CLOCK.instant().minusSeconds(1), CLOCK, true);
+    }
+
+    @Test void theOpeningCheckStillRejectsATimestampThatPassesDuringPreparation() {
+        var clock = mock(Clock.class);
+        var now = CLOCK.instant();
+        // Session start and preflight see a future timestamp. Opening sees it in the past.
+        when(clock.instant()).thenReturn(now, now, now.plusSeconds(2));
+        checkSharedWindow(now.plusSeconds(1), clock, false);
+    }
+
+    private static void checkSharedWindow(Instant requested, Clock clock, boolean early) {
         withFixture(f -> {
-            f.configuration.artifacts().save(pipeline("input",true,ReadMode.CDC_ONLY,CLOCK.instant().minusSeconds(1).toString(),null));
+            f.configuration.artifacts().save(pipeline("input",true,ReadMode.CDC_ONLY,requested.toString(),null));
             var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
             f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs());var claims=f.cache.workloadClaims(f.business());
             var fence=WorkloadClaimFence.from(claims.advanceExecution(claims.readPipeline(f.scope).orElseThrow().claim(),1,Set.of(OWNER.nodeId())).orElseThrow());
@@ -329,14 +341,25 @@ class PipelineDirectPreparationIT {
                 var runtime=new NativeSrsCaptureRunUnit(f.business(),stores,member);
                 var coordinator=new ScopedPipelineCaptureCoordinator(new ScopedPipelineCaptureCoordinator.Stores(f.business(),f.cache,f.cache,
                         f.configuration.capturePreparations(),f.cache.capturePreparations(f.business(),ACTIVE),f.configuration.requiredNotes()),
-                        new ScopedPipelineCaptureCoordinator.Execution(() -> Optional.of(f.node),authorization,cacheOwnership(f,OWNER),Duration.ofSeconds(10),ACTIVE,CLOCK),
+                        new ScopedPipelineCaptureCoordinator.Execution(() -> Optional.of(f.node),authorization,cacheOwnership(f,OWNER),Duration.ofSeconds(10),ACTIVE,clock),
                         runtime,new SnapshotBuffer(8),fixtureProvisioner(),(fixed,config,guard,preparation,stream) -> {
                             var port=new NativeSharedPort(config,guard,preparation,stream);ports.add(port);return port;
                         })) {
                 var run=coordinator.forRun(f.scope,fence,new ExecutionFence(f.scope,fence));
-                assertCode(() -> run.startCapture("flow",ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()),models),CaptureError.START_FROM_OUTSIDE_WINDOW);
+                assertThatThrownBy(() -> run.startCapture("flow",ReadOnlyArtifactSnapshot.capture(f.configuration.artifacts()),models))
+                        .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                            assertThat(failure.code()).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW);
+                            assertThat(failure.getCause()).isNull();
+                            assertThat(failure.args()).containsEntry("requested", requested.toString())
+                                    .containsEntry("earliest", clock.instant().toString()).containsEntry("retention", "unset");
+                        });
                 assertThat(ports).isEmpty();
                 assertThat(f.cacheDatabase.getCollection("srs_chains").find().into(new ArrayList<>())).allSatisfy(chain -> assertThat(chain.getLong("epoch")).isZero());
+                var reservations = SystemCollections.CAPTURE_PREPARATIONS.on(f.configDatabase).countDocuments();
+                var scopes = SystemCollections.PDK_NOTE_SCOPES.on(f.configDatabase).countDocuments(new Document("ownerKind", "CHAIN"));
+                var chains = SystemCollections.SRS_CHAINS.on(f.cacheDatabase).countDocuments();
+                if (early) assertThat(List.of(reservations, scopes, chains)).containsExactly(0L, 0L, 0L);
+                else System.out.println("Late rejection: preparations=" + reservations + ", scopes=" + scopes + ", chains=" + chains);
             } finally {member.shutdown();}
         });
     }
