@@ -432,11 +432,36 @@ class RollupFieldsFoldExactlyTest {
                 new RollupElement(List.of(1), row("amount", 2L, "prize", Map.of("value", 5L)), Set.of()),
                 new RollupElement(List.of(2), row("amount", 1L), Set.of("prize")));
         assertThat(RollupFold.apply(List.of(tolerant), missing, "t1")).containsEntry("amount_total", 10L);
+        var validation = new RollupFold.Validation();
+        validation.prepare(tolerant);
+        assertThat(validation.apply(List.of(tolerant), missing, "t1", () -> {}, ignored -> {}))
+                .containsEntry("amount_total", 10L);
 
         RollupSpec columnTested = RollupCompiler.compile("x", RollupField.of(RollupFunction.SUM,
                 "=has(after.prize.value) ? after.amount : 0", null, null, null), scope);
         assertThat(columnTested.references()).as("testing a column of the reference reads the reference")
                 .containsExactly("prize");
+    }
+
+    @Test
+    void validationDistinguishesMalformedReferenceParentsFromMissingReferences() {
+        var scope = new RollupScope(Map.of(), true,
+                Map.of("prize", RollupScope.ofColumns(Map.of("value", ValueType.INT64), true)), Map.of(), Map.of());
+        var spec = RollupCompiler.compile("total", field(RollupFunction.SUM, "=after.prize.value"), scope);
+        var validation = new RollupFold.Validation();
+        validation.prepare(spec);
+        var present = element(1, row("prize", Map.of("value", 5L)));
+        assertThat(validation.apply(List.of(spec), List.of(present, element(2, row("prize", null))),
+                "t1", () -> {}, ignored -> {})).containsEntry("total", 5L);
+        for (Object invalid : List.of("bad", 7L, Map.of("value", "bad"))) {
+            var rows = List.of(present, element(2, row("prize", invalid)));
+            assertThatThrownBy(() -> validation.apply(List.of(spec), rows, "t1", () -> {}, ignored -> {}))
+                    .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                        assertThat(failure.code()).isEqualTo(RollupError.EVALUATION_FAILED);
+                        assertThat(failure.args()).containsEntry("field", "total").containsEntry("root", "t1")
+                                .containsEntry("expression", "after.prize.value");
+                    });
+        }
     }
 
     @Test

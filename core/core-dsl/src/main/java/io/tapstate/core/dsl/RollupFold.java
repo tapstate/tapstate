@@ -117,16 +117,23 @@ public final class RollupFold {
             var prepared = programs.get(new Expression(expression, predicate));
             for (var input : prepared.inputs()) {
                 Object value = row.get(input.path().getFirst());
-                if (input.path().size() == 2) value = value instanceof Map<?, ?> nested ? nested.get(input.path().getLast()) : null;
+                if (input.path().size() == 2 && value != null) {
+                    if (!(value instanceof Map<?, ?> nested)) throw incompatibleInput(spec, expression, root);
+                    value = nested.get(input.path().getLast());
+                }
                 if (value == null) continue;
                 if (input.text() && value instanceof String text) {
                     operations.accept(1L + text.length());
                 } else if (input.text() || !(value instanceof Number) && !(value instanceof Boolean)) {
-                    throw new TapstateException(RollupError.EVALUATION_FAILED, Map.of("field", spec.field(), "root", root,
-                            "expression", expression, "reason", "validation expression input has an incompatible type"), null);
+                    throw incompatibleInput(spec, expression, root);
                 }
             }
             return evaluateProgram(prepared.program(), spec, expression, row, root);
+        }
+
+        private static TapstateException incompatibleInput(RollupSpec spec, String expression, String root) {
+            return new TapstateException(RollupError.EVALUATION_FAILED, Map.of("field", spec.field(), "root", root,
+                    "expression", expression, "reason", "validation expression input has an incompatible type"), null);
         }
     }
 

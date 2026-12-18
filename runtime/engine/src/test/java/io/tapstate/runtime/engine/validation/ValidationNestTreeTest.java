@@ -279,6 +279,25 @@ class ValidationNestTreeTest {
         });
     }
 
+    @Test void objectFiltersRetainMissingReferencesAndDistinguishAbsentFieldsFromFalse() {
+        var fixture = new Fixture();
+        fixture.predicate = "after.customer.tier == 'gold'";
+        fixture.data.put("customer", List.of());
+        var missing = fixture.read(List.of());
+        assertThat(missing.counts()).containsOnlyKeys(Kind.SOURCE_REFERENCE_MISSING);
+        assertThat(missing.notCompared()).isNotEmpty();
+
+        fixture.data.put("customer", List.of(Map.of("id", 9)));
+        var absent = fixture.read(List.of());
+        assertThat(absent.counts()).containsOnlyKeys(Kind.SOURCE_FIELD_MISSING);
+        assertThat(absent.findings().keySet()).singleElement().satisfies(finding ->
+                assertThat(finding.location().fieldPath()).containsExactly("customer", "tier"));
+        assertThatThrownBy(fixture::participates).isInstanceOfSatisfying(TapstateException.class,
+                error -> assertThat(error.code()).isEqualTo(ValidationError.READ_FAILED));
+        fixture.predicate = "has(after.customer.tier)";
+        assertThat(fixture.participates()).isFalse();
+    }
+
     @Test void aGatherExpandedByOrdinalCountsCompleteMembersOnly() {
         var fixture = new Fixture();
         fixture.singleGather = true;
