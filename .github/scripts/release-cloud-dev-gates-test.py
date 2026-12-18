@@ -48,7 +48,7 @@ def simulate_release(workflow, inputs, forced_results=None):
     """Evaluate the release jobs without running their steps or accessing GitHub."""
     jobs = jobs_of(workflow)
     results = {}
-    outputs = {"version": "test-version", "is_latest": "true", "release_sonar": "true"}
+    outputs = {"version": "test-version", "is_latest": "true", "sonar_analysis": "test-analysis"}
     for name in TopologicalSorter({name: prerequisites(body) for name, body in jobs.items()}).static_order():
         condition = job_condition(jobs[name])
         cancelled = "cancelled" in results.values()
@@ -146,6 +146,18 @@ class CloudDevReleaseGatesTest(unittest.TestCase):
                     for name in ("publish", "satellites", "cloud-ghcr", "write-back", "release-sonar"):
                         self.assertEqual("skipped", results[name], name)
                     self.assertEqual("success", results["cleanup"])
+
+    def test_unfreeze_is_independent_of_release_outcome_and_cleanup(self):
+        inputs = {"check-main-ci": True, "check-nightly": True, "build-cloud-dev": True}
+        jobs = jobs_of(self.workflow)
+        self.assertEqual(set(jobs) - {"unfreeze"}, set(prerequisites(jobs["unfreeze"])))
+        for job in jobs.keys() - {"unfreeze"}:
+            for verdict in ("failure", "cancelled"):
+                with self.subTest(job=job, verdict=verdict):
+                    results = simulate_release(self.workflow, inputs, {job: verdict})
+                    self.assertEqual("success", results["unfreeze"])
+                    if job in {"version", "freeze", "approve", "draft"}:
+                        self.assertEqual("skipped", results["publish"])
 
     def test_maintenance_cannot_skip_full_nightly(self):
         inputs = {"maintenance-tag": "v0.9.0", "check-nightly": False, "build-cloud-dev": False}

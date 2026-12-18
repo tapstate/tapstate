@@ -10,10 +10,9 @@ trigger policy or test ownership must retain those regressions.
 Pull requests and pushes to `main` run all discovered unit and architecture
 tests plus the integration methods, examples, and classes in
 [`ci-fast-integration.json`](../ci-fast-integration.json). New integration
-tests join full regression automatically. Release SonarQube dispatches on
-version tags use the same test selection as pushes to `main`. The workflow
-builds coverage at the tagged commit and checks the quality gate for that
-version. Ordinary manual CI runs the full reactor, including on tags.
+tests join full regression automatically. Release reuses the existing main
+analysis. Ordinary manual CI runs the full reactor, including on tags, and
+tag runs leave SonarQube main unchanged.
 Automatic feature-branch testing runs on pull request creation
 and updates.
 This avoids a second suite both when a pull request already exists and when it
@@ -404,6 +403,57 @@ including for a main/main build. It skips dev catalog registration. Use the
 digest reference to update the selected Cluster. It uses the same
 `cloud-ghcr-dev` environment and Public `tapstate-cloud` package, so the branch
 policy of that environment must allow the selected Tapstate ref.
+
+## Release freeze and SonarQube baseline
+
+Before enabling this workflow, configure the following in the target repository.
+
+- Create one disabled branch ruleset named `release-freeze`. Include only
+  `refs/heads/main`, exclude nothing, leave the bypass list empty and select
+  only **Restrict updates**. Store its numeric ID in `RELEASE_FREEZE_RULESET_ID`.
+- Restrict the `release-freeze` environment to the main branch. Set its
+  `RELEASE_FREEZE_APP_ID` and `RELEASE_FREEZE_PRIVATE_KEY` secrets for a
+  dedicated GitHub App installed on this repository with Administration write
+  and Contents read. Recovery must run without waiting for human approval.
+- Restrict the `release-sonar` environment to the main branch and supply
+  `RELEASE_SONAR_TOKEN` with Browse and Administer on the SonarQube project.
+  Ordinary CI keeps the existing scanner token. Verify the project default
+  branch is main and the scanner records the full Git revision.
+
+Wait for main CI before dispatching Release. The workflow freezes main and
+compares its HEAD with the dispatch SHA before pinning anything. A different
+HEAD requires a fresh dispatch. With **Check main CI** enabled, it waits up
+to two hours for the selected push and verifies the required checks. It also
+requires an existing, processed main analysis with an OK gate for the exact
+commit. With the emergency bypass selected, missing analysis evidence leaves
+the baseline unchanged and produces a warning. Never substitute another SHA.
+Older maintenance lines skip the baseline update. A maintenance patch becoming
+Latest needs the same exact main analysis to advance the baseline. If it has
+only maintenance CI, the normal analysis check stops before publication.
+The emergency option leaves the mandatory maintenance branch checks in place.
+
+Main CI uses a rolling `main-SNAPSHOT` version so that subsequent scans preserve
+the published version events. After publication, Release verifies Latest and
+the tag commit, records the version on the captured analysis and sets
+`SPECIFIC_ANALYSIS`. The next ordinary scan measures changes since that
+analysis. No additional CI dispatch or scan runs for this step.
+
+For a failed update, use **Retry the published SonarQube baseline** on main
+with the published tag, full SHA and analysis UUID from the original summary.
+If the emergency bypass had no analysis UUID, supply the tag and SHA after a
+matching successful main analysis becomes available. A missing or expired
+analysis cannot be replaced by a different revision. The retry has no publishing
+steps. Superseded versions do not change the baseline.
+
+The restriction remains through approval and cleanup. The workflow and an
+independent completion listener both release only their own freeze. They
+serialize transitions and store the owner in the active ruleset name
+`release-freeze-<run-id>-<attempt>`. If recovery fails, check that the named
+attempt is terminal and no newer attempt holds the restriction. Under
+**Settings > Rules > Rulesets**, disable that exact ruleset and restore its
+name to `release-freeze`. Verify its ID is absent from the active rules for
+main and that existing branch protections still apply. Never disable other
+rulesets. Use a fresh dispatch for a new attempt before publication.
 
 ## Maintenance releases
 

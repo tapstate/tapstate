@@ -1,7 +1,6 @@
-"""Exercise release SonarQube dispatch, retries and the recorded analysis result offline."""
+"""Exercise the release API boundary without publishing or submitting scans."""
 
-import importlib.util
-import json
+from importlib.util import module_from_spec, spec_from_file_location
 import os
 from pathlib import Path
 import subprocess
@@ -9,203 +8,213 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-
 HERE = Path(__file__).resolve().parent
-SPEC = importlib.util.spec_from_file_location("release_sonar", HERE / "release-sonar.py")
-sonar = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(sonar)
-REPO = "repos/example/tapstate"
-TAG = "v1.2.3"
 SHA = "a" * 40
 
 
-def run(status, conclusion, attempt=1, sha=SHA, run_id=42):
-    return {
-        "id": run_id,
-        "html_url": f"https://example.invalid/runs/{run_id}",
-        "event": "workflow_dispatch",
-        "head_branch": TAG,
-        "head_sha": sha,
-        "path": ".github/workflows/ci.yml",
-        "display_title": f"Release SonarQube {TAG}",
-        "run_attempt": attempt,
-        "status": status,
-        "conclusion": conclusion,
-    }
+def script(name):
+    spec = spec_from_file_location(name, HERE / (name + ".py"))
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-class ReleaseSonarDispatchTest(unittest.TestCase):
+release = script("release-sonar")
+freeze = script("release-freeze")
+
+
+class MainHistory(release.Sonar):
+    def __init__(self):
+        self.project = "fixture"
+        self.rows = []
+        self.baseline = None
+        self.writes = []
+        self.failed = set()
+        self.break_set = False
+        self.break_readback = False
+
+    def scan(self, sha):
+        # Sonar moves the rolling version event to the new main analysis.
+        for row in self.rows:
+            row["events"] = [e for e in row["events"] if e["name"] != "main-SNAPSHOT"]
+        key = str(len(self.rows) + 1)
+        self.rows.insert(0, dict(key=key, revision=sha, projectVersion="main-SNAPSHOT",
+                                 events=[dict(key="event" + key, category="VERSION", name="main-SNAPSHOT")]))
+        return key
+
+    def call(self, path, post=False, **args):
+        if post:
+            self.writes.append(path)
+        if path == "project_analyses/search":
+            assert not post and args["project"] == self.project and args["branch"] == "main"
+            offset = (args["p"] - 1) * args["ps"]
+            return dict(paging=dict(total=len(self.rows)), analyses=[
+                dict(row, manualNewCodePeriodBaseline=row["key"] == self.baseline)
+                for row in self.rows[offset:offset + args["ps"]]])
+        if path == "qualitygates/project_status":
+            assert not post
+            return dict(projectStatus=dict(status="ERROR" if args["analysisId"] in self.failed else "OK"))
+        if path == "new_code_periods/show":
+            assert not post
+            if "branch" not in args:
+                return dict(type="PREVIOUS_VERSION", inherited=True)
+            return dict(branchKey=args["branch"], type="SPECIFIC_ANALYSIS",
+                        value="wrong" if self.break_readback else self.baseline)
+        assert post
+        if path == "project_analyses/update_event":
+            row = next(r for r in self.rows if any(e["key"] == args["event"] for e in r["events"]))
+            row["events"][0]["name"] = row["projectVersion"] = args["name"]
+        elif path == "project_analyses/create_event":
+            row = next(r for r in self.rows if r["key"] == args["analysis"])
+            assert not row["events"] and args["category"] == "VERSION"
+            row["events"].append(dict(key="new", category="VERSION", name=args["name"]))
+            row["projectVersion"] = args["name"]
+        elif path == "new_code_periods/set":
+            assert args["type"] == "SPECIFIC_ANALYSIS" and args["project"] == self.project and args["branch"] == "main"
+            if self.break_set:
+                raise TimeoutError()
+            self.baseline = args["value"]
+        else:
+            raise AssertionError(path)
+
+
+class ReleaseSonarTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.summary = Path(self.temp.name) / "summary"
-        self.calls = []
-        self.latest = TAG
-        self.existing = []
-        self.artifacts = [
-            {"artifacts": [{"name": "ci-snapshot-lock", "expired": False}]},
-            {"artifacts": [{"name": "ci-shard-plan", "expired": False}]},
-        ]
-        self.replies = iter([run("completed", "success")])
-        self.dispatched_id = 42
+        self.server = MainHistory()
+        self.first = self.server.scan(SHA)
 
-    def api(self, endpoint, *options):
-        self.calls.append((endpoint, options))
-        if endpoint == f"{REPO}/releases/latest":
-            return json.dumps({"tag_name": self.latest})
-        if endpoint.startswith(f"{REPO}/actions/workflows/ci.yml/runs?"):
-            return json.dumps({"workflow_runs": self.existing})
-        if endpoint == f"{REPO}/actions/workflows/ci.yml/dispatches":
-            self.assertIn(f"ref={TAG}", options)
-            self.assertIn("inputs[release-sonar]=true", options)
-            return json.dumps({"workflow_run_id": self.dispatched_id,
-                               "html_url": f"https://example.invalid/runs/{self.dispatched_id}"})
-        if endpoint == f"{REPO}/actions/runs/42/artifacts?per_page=100":
-            self.assertEqual(("--paginate", "--slurp"), options)
-            return json.dumps(self.artifacts)
-        if endpoint == f"{REPO}/actions/runs/42/rerun-failed-jobs":
-            return ""
-        if endpoint == f"{REPO}/actions/runs/42":
-            return json.dumps(next(self.replies))
-        if endpoint == f"{REPO}/actions/runs/{self.dispatched_id}":
-            return json.dumps(run("completed", "success", run_id=self.dispatched_id))
-        self.fail(f"Unexpected API call: {endpoint}")
+    def test_two_releases_and_intervening_main(self):
+        s = self.server
+        s.record("v1.0.0", SHA, self.first)
+        s.scan("b" * 40)
+        second = s.scan("c" * 40)
+        self.assertEqual(self.first, s.baseline)
+        s.record("v1.1.0", "c" * 40, second)
+        s.scan("d" * 40)
+        self.assertEqual(second, s.baseline)
+        self.assertEqual(["main-SNAPSHOT", "1.1.0", "1.0.0"],
+                         [event["name"] for row in s.rows for event in row["events"]])
+        self.assertEqual(4, len(s.writes))
 
-    def refresh(self):
-        with patch.object(sonar, "gh_api", side_effect=self.api), patch.object(sonar.time, "sleep"):
-            sonar.refresh(REPO, TAG, SHA, self.summary)
+    def test_expired_wrong_sha_or_red_gate_never_writes(self):
+        s = self.server
+        for sha, key in [(SHA, "expired"), ("c" * 40, self.first)]:
+            with self.assertRaises(ValueError):
+                s.record("v1.0.0", sha, key)
+        s.failed.add(self.first)
+        with self.assertRaises(ValueError):
+            s.resolve(SHA)
+        self.assertFalse(s.writes)
 
-    def test_dispatches_for_the_published_tag(self):
-        self.refresh()
-        self.assertIn("Started SonarQube CI", self.summary.read_text())
-        self.assertIn("SonarQube CI passed", self.summary.read_text())
+    def test_partial_write_retry_and_readback(self):
+        s = self.server
+        s.scan("b" * 40)
+        s.break_set = True
+        with self.assertRaises(TimeoutError):
+            s.record("v1.0.0", SHA, self.first)
+        s.break_set = False
+        s.break_readback = True
+        with self.assertRaises(ValueError):
+            s.record("v1.0.0", SHA, self.first)
+        s.break_readback = False
+        s.record("v1.0.0", SHA, self.first)
+        self.assertEqual(["project_analyses/create_event", "new_code_periods/set", "new_code_periods/set"], s.writes)
+        with self.assertRaisesRegex(ValueError, "historical"):
+            s.record("v1.1.0", SHA, self.first)
 
-    def test_superseded_retry_makes_no_actions_request(self):
-        self.latest = "v1.2.4"
-        self.refresh()
-        self.assertEqual([(f"{REPO}/releases/latest", ())], self.calls)
-        self.assertIn("skipped", self.summary.read_text())
+    def test_superseded_or_moved_tag_cannot_write(self):
+        with patch.object(release, "Sonar") as sonar, patch.object(release, "report"), patch.object(
+                release, "github", side_effect=[dict(tag_name="v2.0.0"), dict(tag_name="v1.0.0"), dict(sha="b"*40)]):
+            release.main("retry", "v1.0.0", SHA)
+            with self.assertRaises(ValueError):
+                release.main("record", "v1.0.0", SHA, self.first)
+            sonar.assert_not_called()
 
-    def test_reuses_active_and_successful_runs(self):
-        for existing in (run("in_progress", None), run("completed", "success")):
-            with self.subTest(existing=existing):
-                self.calls.clear()
-                self.existing = [existing]
-                self.replies = iter([run("completed", "success")])
-                self.refresh()
-                self.assertFalse(any(path.endswith(("dispatches", "rerun-failed-jobs")) for path, _ in self.calls))
-        self.assertIn("Reusing SonarQube CI", self.summary.read_text())
-
-    def test_retry_waits_for_a_new_attempt_of_the_same_run(self):
-        failed = run("completed", "failure")
-        self.existing = [failed]
-        self.replies = iter([failed, run("in_progress", None, 2), run("completed", "success", 2)])
-        self.refresh()
-        self.assertIn((f"{REPO}/actions/runs/42/rerun-failed-jobs", ("-X", "POST")), self.calls)
-        self.assertFalse(any(path.endswith("/dispatches") for path, _ in self.calls))
-        self.assertIn("SonarQube CI passed", self.summary.read_text())
-
-    def test_retry_starts_a_full_run_when_an_input_artifact_is_unavailable(self):
-        failed = run("completed", "failure")
-        self.existing = [failed]
-        self.dispatched_id = 43
-        for artifacts in (
-            [{"name": "ci-shard-plan", "expired": False}],
-            [{"name": "ci-shard-plan", "expired": False}, {"name": "ci-snapshot-lock", "expired": True}],
-        ):
-            with self.subTest(artifacts=artifacts):
-                self.artifacts = [{"artifacts": artifacts}]
-                self.calls.clear()
-                self.replies = iter([run("completed", "failure", 2)])
-                self.summary.unlink(missing_ok=True)
-                self.refresh()
-                self.assertFalse(any(path.endswith("/rerun-failed-jobs") for path, _ in self.calls))
-                self.assertTrue(any(path.endswith("/dispatches") for path, _ in self.calls))
-                self.assertIn("[CI run 43]", self.summary.read_text())
-
-    def test_failed_ci_does_not_report_a_refresh(self):
-        self.replies = iter([run("completed", "failure")])
-        with self.assertRaisesRegex(RuntimeError, "concluded failure"):
-            self.refresh()
-        self.assertNotIn("passed", self.summary.read_text())
-
-    def test_refuses_a_run_at_another_commit(self):
-        self.replies = iter([run("completed", "success", sha="b" * 40)])
-        with self.assertRaisesRegex(RuntimeError, "did not match"):
-            self.refresh()
+    def test_missing_emergency_evidence(self):
+        for required in ("true", "false"):
+            with tempfile.TemporaryDirectory() as d:
+                result = subprocess.run(["python3", str(HERE / "release-sonar.py"), "resolve", "v1.0.0", SHA],
+                                        env={"PATH": os.environ["PATH"], "CHECK_MAIN_CI": required,
+                                             "GITHUB_STEP_SUMMARY": d + "/summary"}, capture_output=True, text=True)
+                self.assertEqual(required == "false", result.returncode == 0)
+                if required == "false":
+                    self.assertIn("::warning::", result.stdout)
 
 
-class SonarVersionTest(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        root = Path(self.temp.name)
-        self.summary = root / "summary"
-        self.output = root / "output"
-        self.env = dict(os.environ, PATH=f"{root}{os.pathsep}{os.environ['PATH']}", RUNNER_TEMP=str(root),
-                        SONAR_HOST_URL="https://sonar.example.invalid", SONAR_TOKEN="fixture",
-                        GITHUB_STEP_SUMMARY=str(self.summary), GITHUB_OUTPUT=str(self.output))
-        curl = root / "curl"
-        curl.write_text("""#!/usr/bin/env bash
-case "$*" in
-  */project_analyses/search*)
-    printf '{"analyses":[{"events":[{"category":"VERSION","name":"%s"}]}]}' "$FIXTURE_VERSION"
-    ;;
-  */ce/task*)
-    printf '{"task":{"status":"SUCCESS","analysisId":"fixture-analysis"}}'
-    ;;
-  */qualitygates/project_status*)
-    printf '{"projectStatus":{"status":"%s"}}' "$FIXTURE_GATE"
-    ;;
+class ReleaseWaitTest(unittest.TestCase):
+    def test_waits_then_verifies_required_checks_on_the_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ["release-wait-checks.sh", "checks-on-commit.sh"]:
+                (root / name).write_bytes((HERE / name).read_bytes())
+            for name, body in {
+                "sleep": "touch polled",
+                "gh": """case "$*" in
+  *actions/workflows/ci.yml/runs*)
+    [[ "$*" == *"event=push"* && "$*" == *"head_sha=$SHA"* ]] || exit 2
+    if [[ "$MODE" == missing ]]; then exit 0; fi
+    if [[ -f polled ]]; then echo completed; else echo queued; fi ;;
+  *rules/branches/main*) echo build ;;
+  *"commits/$SHA/check-runs"*)
+    if [[ "$MODE" != absent ]]; then
+      printf 'build\\tcompleted\\t%s\\t2026-01-01\\n' "$MODE"
+    fi ;;
   *) exit 2 ;;
-esac
-""")
-        curl.chmod(0o755)
-        maven = root / "mvn"
-        maven.write_text("""#!/usr/bin/env bash
-set -e
-[[ " $* " == *' -Dsonar.branch.name=main '* ]]
-[[ " $* " == *' -Dsonar.projectVersion=1.2.3 '* ]]
-[[ " $* " == *" -Dsonar.scm.revision=$FIXTURE_SHA "* ]]
-[[ "$FIXTURE_UPLOAD" = yes ]] || exit 1
-for arg; do
-  if [[ "$arg" == -Dsonar.scanner.metadataFilePath=* ]]; then
-    printf 'ceTaskId=fixture-task\n' > "${arg#*=}"
-  fi
-done
-[[ "$FIXTURE_GATE" = OK ]]
-""")
-        maven.chmod(0o755)
+esac"""
+            }.items():
+                (root / name).write_text("#!/bin/bash\nset -eu\n" + body)
+                (root / name).chmod(0o755)
+            for mode in ("success", "failure", "missing", "absent"):
+                (root / "polled").unlink(missing_ok=True)
+                env = dict(PATH=tmp + os.pathsep + os.environ["PATH"], MODE=mode,
+                           SHA=SHA, GITHUB_REPOSITORY="fixture/repo")
+                run = subprocess.run(["bash", "release-wait-checks.sh", SHA, "main"], cwd=root,
+                                     env=env, capture_output=True, timeout=5, text=True)
+                self.assertEqual(mode == "success", run.returncode == 0, run.stdout + run.stderr)
+                self.assertEqual(mode != "missing", (root / "polled").exists())
 
-    def command(self, *args, upload="yes", gate="OK", version="1.2.3"):
-        environment = dict(self.env, FIXTURE_SHA=SHA, FIXTURE_UPLOAD=upload, FIXTURE_GATE=gate, FIXTURE_VERSION=version)
-        return subprocess.run(["bash", str(HERE / "sonar-version.sh"), *args], env=environment,
-                              text=True, capture_output=True, timeout=15)
 
-    def test_reads_the_recorded_version_for_regular_main_analysis(self):
-        result = self.command("current")
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual("1.2.3", result.stdout.strip())
+class FreezeTest(unittest.TestCase):
+    def setUp(self):
+        self.rule = dict(name="release-freeze", target="branch", enforcement="disabled", bypass_actors=[],
+                         conditions=dict(ref_name=dict(include=["refs/heads/main"], exclude=[])),
+                         rules=[dict(type="update")])
+        self.writes = []
+        def api(path, changes=None):
+            if path == "rulesets/7":
+                if changes:
+                    self.writes.append(changes)
+                    self.rule.update(changes)
+                return self.rule.copy()
+            if path == "rules/branches/main":
+                return [dict(type="update", ruleset_id=7)] if self.rule["enforcement"] == "active" else []
+            if path == "git/ref/heads/main":
+                return dict(object=dict(sha=SHA))
+            raise AssertionError(path)
+        self.api = patch.object(freeze, "github", side_effect=api)
+        self.api.start()
+        self.addCleanup(self.api.stop)
 
-    def test_records_a_published_analysis(self):
-        result = self.command("release", "1.2.3", SHA)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        self.assertIn(f"commit `{SHA}`", self.summary.read_text())
-        self.assertEqual("release-status=recorded\n", self.output.read_text())
+    def test_race_and_recovery(self):
+        with self.assertRaisesRegex(RuntimeError, "Main changed"):
+            freeze.change("freeze", "7", "1-1", "b"*40)
+        freeze.change("unfreeze", "7", "1-1", SHA)
+        freeze.change("freeze", "7", "1-2", SHA)
+        freeze.change("unfreeze", "7", "1-1", SHA)
+        self.assertEqual("active", self.rule["enforcement"])
+        with self.assertRaises(ValueError):
+            freeze.change("freeze", "7", "2-1", SHA)
+        freeze.change("unfreeze", "7", "1-2", SHA)
+        freeze.change("unfreeze", "7", "1-2", SHA)
+        self.assertEqual("disabled", self.rule["enforcement"])
+        self.assertEqual(4, len(self.writes))
 
-    def test_rejects_a_missing_version_event(self):
-        result = self.command("release", "1.2.3", SHA, version="1.2.2")
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn("main version event is missing", result.stdout)
-
-    def test_distinguishes_an_upload_failure_from_a_gate_failure(self):
-        result = self.command("release", "1.2.3", SHA, upload="no")
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn("upload did not complete", result.stdout)
-        result = self.command("release", "1.2.3", SHA, gate="ERROR")
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn("recorded 1.2.3, but the quality gate", result.stdout)
-        self.assertIn("fixture-analysis", self.summary.read_text())
+    def test_preserve_foreign_or_misconfigured_rule(self):
+        for field, value in [("name", "other"), ("enforcement", "active"), ("bypass_actors", [{}]),
+                             ("rules", []), ("conditions", {})]:
+            with patch.dict(self.rule, {field: value}), self.assertRaises(ValueError):
+                freeze.change("freeze", "7", "1-1", SHA)
+        self.assertFalse(self.writes)
 
 
 if __name__ == "__main__":

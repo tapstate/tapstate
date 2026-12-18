@@ -339,7 +339,7 @@ done
 has "and refuses a branch that exists"    version 'already exists'
 
 # The Nightly verdict precedes the production builds, which still verify their own assets.
-has "the pin checks required CI against the exact source SHA" version 'checks-on-commit[.]sh'
+has "the pin checks required CI against the exact source SHA" version 'release-wait-checks[.]sh'
 has "only mainline releases use the optional main CI check" version "if: inputs[.]check-main-ci && inputs[.]maintenance-tag == ''"
 hasnt "the release gates temporarily omit required main CI lookups" gates 'checks-on-commit[.]sh|\-\-from-ruleset|required CI green'
 has "the Nightly gate follows the short pin job" nightly '^    needs: version$'
@@ -436,7 +436,9 @@ while IFS= read -r ref; do
   [ -n "$ref" ] || continue
   from="$(printf '%s' "$ref" | cut -d. -f2)"
   what="$(printf '%s' "$ref" | cut -d. -f4)"
-  if [ "$from" = release-images ]; then
+  if [ "$from" = freeze ]; then
+    outputs="$(sed -n '/^  workflow_call:$/,/^    inputs:$/p' "$here/../workflows/release-freeze.yml")"
+  elif [ "$from" = release-images ]; then
     outputs="$(sed -n '/^    outputs:$/,/^permissions:$/p' "$images")"
   else
     outputs="$(job "$from" | awk '/^    outputs:$/ { inside = 1; next } /^    [a-z]/ { inside = 0 } inside')"
@@ -611,13 +613,16 @@ fi
 has "Sonar refresh follows publication and post-publication work" release-sonar 'needs:.*publish, satellites, cloud-ghcr, write-back'
 has "Sonar refresh requires successful publication" release-sonar "needs[.]publish[.]result == 'success'"
 has "Sonar refresh only runs for the latest release line" release-sonar "needs[.]version[.]outputs[.]is_latest == 'true'"
-has "the pinned commit must support the Sonar release profile" version "grep -q .*release-sonar:.*[.]github/workflows/ci[.]yml"
-has "Sonar refresh leaves legacy CI definitions to the tag push" release-sonar "needs[.]version[.]outputs[.]release_sonar == 'true'"
+has "the pin captures the main analysis" version 'release-sonar[.]py resolve'
+has "the baseline uses the pinned analysis" release-sonar 'release-sonar[.]py record.*ANALYSIS'
+hasnt "the baseline cannot dispatch workflows" release-sonar 'actions: write|workflow run|/dispatches'
+has "freeze precedes pinning" version '^    needs: freeze$'
+has "unfreeze runs even after a skipped cleanup" unfreeze 'if: always[(][)]'
 has "cleanup waits for the Sonar refresh" cleanup 'needs:.*release-sonar'
 if python3 "$here/release-sonar-test.py"; then
-  ok "Sonar refresh dispatch, retry and version handling"
+  ok "Sonar analysis reuse, retry and version handling"
 else
-  bad "Sonar refresh dispatch, retry and version handling" "the offline release SonarQube fixtures failed"
+  bad "Sonar analysis reuse, retry and version handling" "the offline release SonarQube fixtures failed"
 fi
 
 printf '\n%s passed, %s failed\n' "$passed" "$failed"

@@ -29,7 +29,7 @@ def analysis_locks(ci_text, manual):
     assert not re.search(r'^concurrency:', ci_text, re.M), 'Sonar lock must not serialize the entire CI workflow'
     ci_build=block(ci_text,r'^  build:\n',r'^  [\w-]+:')
     lock=block(ci_build,r'^    concurrency:\n',r'^    \S')
-    assert "      group: ${{ format('sonarqube-{0}', inputs.release-sonar && 'refs/heads/main' || github.event.pull_request.number || github.ref) }}" in lock
+    assert "      group: ${{ format('sonarqube-{0}', github.event.pull_request.number || github.ref) }}" in lock
     assert re.search(r'^      cancel-in-progress: false$', lock, re.M), 'in-flight server analysis must finish'
     assert re.search(r'^      queue: max$', lock, re.M), 'multiple pending analyses must not replace each other'
     assert not re.search(r'^concurrency:', manual, re.M), 'manual analysis must lock its analysis job'
@@ -50,7 +50,7 @@ manual=(root/'sonar-pr.yml').read_text()
 analysis_locks(text,manual)
 lock_mutations=0
 for target, original, replacement in [
-    ('ci', "      group: ${{ format('sonarqube-{0}', inputs.release-sonar && 'refs/heads/main' || github.event.pull_request.number || github.ref) }}", '      group: unrelated-analysis'),
+    ('ci', "      group: ${{ format('sonarqube-{0}', github.event.pull_request.number || github.ref) }}", '      group: unrelated-analysis'),
     ('ci', '      cancel-in-progress: false', '      cancel-in-progress: true'),
     ('ci', '      queue: max', '      queue: single'),
     ('ci', 'permissions:', 'concurrency: sonarqube-global\npermissions:'),
@@ -107,9 +107,10 @@ assert len(re.findall(r'ci-aggregate\.sh verify|sonar-inputs\.sh', build))==1, '
 assert build.index('Admit the complete report and coverage set') < build.index('Merge coverage from every declared shard') < build.index('Analyze admitted coverage')
 assert 'mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" sonar:sonar' in analyze
 assert not re.search(r'\bmvn\b[^\n]*\bverify\b',analyze)
-assert 'continue-on-error: ${{ !inputs.release-sonar }}' in analyze
+assert 'continue-on-error: true' in analyze
 assert "steps.guard.outputs.run == 'true'" in analyze
-assert 'sonar-version.sh release "${GITHUB_REF_NAME#v}" "$GITHUB_SHA"' in analyze
+assert 'release-sonar' not in text
+assert '-Dsonar.projectVersion=main-SNAPSHOT' in analyze
 assert 'steps.analyze.outcome' in build and 'steps.guard.outputs.run' in build
 comment=step(build,'Comment quality gate on PR')
 assert "steps.analyze.outcome != 'skipped'" in comment and 'always()' in comment
@@ -437,7 +438,6 @@ with tempfile.TemporaryDirectory(prefix='sonar-revision-') as temporary:
     (repo/'source').write_text('old');git('add','source');git('commit','-m','Old revision');old=git('rev-parse','HEAD')
     (repo/'source').write_text('new');git('commit','-am','New revision');new=git('rev-parse','HEAD')
     scripts = repo / '.github/scripts'; scripts.mkdir(parents=True)
-    (scripts / 'sonar-version.sh').write_text('printf "%s\\n" 1.2.3')
     gh=commands/'gh'
     gh.write_text('''#!/usr/bin/env python3
 import json,os,sys

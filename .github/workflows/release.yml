@@ -67,27 +67,26 @@ concurrency:
   queue: max
 
 jobs:
+  freeze:
+    uses: ./.github/workflows/release-freeze.yml
+    with:
+      operation: freeze
+
   version:
-    # The pin makes the source immutable for all later jobs. Mainline merging may resume when
-    # this job completes. Maintenance refs stay steady until the Nightly source check reads them.
-    #
-    # Everything here is a read plus four ref creations -- the selected commit, the version its
-    # ancestry implies, the documentation follow-ups for the range, and whether the token reaches
-    # the satellites. No build, no test, no image. The full Nightly verdict follows this short freeze.
-    #
-    # An attempt is atomic. What this pins is what the attempt releases or throws away; no branch
-    # outlives the attempt that made it, and nothing is carried by hand from one attempt to the next.
-    # A fresh attempt picks up reviewed fixes from the selected source branch.
-    name: pin (the freeze lasts exactly this long)
+    needs: freeze
+    name: Check and pin release sources
     runs-on: ubuntu-latest
     permissions:
       contents: write   # this repository's own release branch
       checks: read
+      pull-requests: read
+      actions: read
     outputs:
+      attempt: ${{ github.run_attempt }}
       version: ${{ steps.next.outputs.version }}
       tag: ${{ steps.next.outputs.tag }}
       is_latest: ${{ steps.next.outputs.is_latest }}
-      release_sonar: ${{ steps.sonar-profile.outputs.enabled }}
+      sonar_analysis: ${{ steps.sonar.outputs.analysis }}
       sha: ${{ steps.sha.outputs.sha }}
       source_branch: ${{ steps.sha.outputs.source_branch }}
       web_sha: ${{ steps.web-pin.outputs.sha }}
@@ -101,6 +100,11 @@ jobs:
       # take the newest tag in the repository rather than the newest one on this commit's ancestry.
       base: ${{ steps.next.outputs.base }}
     steps:
+      - name: Require this attempt to have acquired the freeze
+        if: github.run_attempt != needs.freeze.outputs.attempt
+        run: |
+          echo "::error::Dispatch a fresh release to acquire a new freeze."
+          exit 1
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.workflow_sha }}
@@ -167,24 +171,25 @@ jobs:
             exit 1
           fi
 
-      - name: Check whether the pinned CI supports release SonarQube
-        id: sonar-profile
-        working-directory: release-source
-        run: |
-          # A release may select a commit with the old tag-triggered CI.
-          if grep -q '^      release-sonar:' .github/workflows/ci.yml; then
-            echo 'enabled=true' >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Check required main CI on the pinned commit
         if: inputs.check-main-ci && inputs.maintenance-tag == ''
         working-directory: release-tooling
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          .github/scripts/checks-on-commit.sh \
-            --sha "${{ steps.sha.outputs.sha }}" \
-            --from-ruleset "${{ github.event.repository.default_branch }}"
+          bash .github/scripts/release-wait-checks.sh "${{ steps.sha.outputs.sha }}" "${{ github.event.repository.default_branch }}"
+
+      - name: Identify the successful main analysis before publication
+        id: sonar
+        if: steps.next.outputs.is_latest == 'true'
+        working-directory: release-tooling
+        env:
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          CHECK_MAIN_CI: ${{ inputs.check-main-ci }}
+          TAG: ${{ steps.next.outputs.tag }}
+          SOURCE_SHA: ${{ steps.sha.outputs.sha }}
+        run: python3 .github/scripts/release-sonar.py resolve "$TAG" "$SOURCE_SHA"
 
       # A patch is cherry-picked onto a line that has been overtaken, and a changeset riding along on
       # one is the failure nothing downstream can see: 0.5.1 takes a database to changeset 8, and
@@ -312,7 +317,7 @@ jobs:
             if [ "${{ inputs.maintenance-tag != '' }}" = true ]; then
               echo "Keep the selected maintenance branches steady until Nightly validates the pinned sources."
             else
-              echo "The pin is complete. Merging to the default branch can resume."
+              echo "Main remains frozen until release cleanup finishes."
             fi
             echo "The remaining jobs use the sources pinned for \`ws/release-${{ steps.next.outputs.version }}\`."
             echo
@@ -483,6 +488,11 @@ jobs:
       # `untagged-<hex>`, after which a lookup by tag misses a release sitting right there.
       id: ${{ steps.create.outputs.id }}
     steps:
+      - name: Require a fresh release attempt with its own freeze
+        if: github.run_attempt != needs.version.outputs.attempt
+        run: |
+          echo "::error::The original freeze has ended. Dispatch a fresh release."
+          exit 1
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.version.outputs.sha }}
@@ -650,6 +660,11 @@ jobs:
       contents: read    # the draft is published with the app token below, never with this one
       packages: write   # push the image to GHCR under the repository's own namespace
     steps:
+      - name: Require a fresh release attempt with its own freeze
+        if: github.run_attempt != needs.version.outputs.attempt
+        run: |
+          echo "::error::The original freeze has ended. Dispatch a fresh release."
+          exit 1
       # Not GITHUB_TOKEN, and that single word is why the install site went stale for two releases.
       # An event caused by GITHUB_TOKEN starts no workflow run -- the same rule the write-back job
       # below already works around for `pull_request`, applied here to `release`. Publishing the draft
@@ -1008,20 +1023,20 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   release-sonar:
-    name: Refresh SonarQube main
+    name: Set the published SonarQube baseline
     needs: [version, publish, satellites, cloud-ghcr, write-back]
     if: >-
       !cancelled()
       && needs.publish.result == 'success'
       && needs.version.outputs.is_latest == 'true'
-      && needs.version.outputs.release_sonar == 'true'
+      && needs.version.outputs.sonar_analysis != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    environment: release-sonar
     concurrency:
-      group: release-sonar-${{ needs.version.outputs.tag }}
+      group: sonarqube-refs/heads/main
       queue: max
+    timeout-minutes: 3
     permissions:
-      actions: write
       contents: read
     steps:
       - uses: actions/checkout@v4
@@ -1030,12 +1045,15 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts/release-sonar.py
           sparse-checkout-cone-mode: false
-      - name: Refresh or retry analysis for the published tag
+      - name: Record and verify the captured analysis
         env:
           GH_TOKEN: ${{ github.token }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.RELEASE_SONAR_TOKEN }}
           TAG: ${{ needs.version.outputs.tag }}
           SOURCE_SHA: ${{ needs.version.outputs.sha }}
-        run: python3 .github/scripts/release-sonar.py "$TAG" "$SOURCE_SHA"
+          ANALYSIS: ${{ needs.version.outputs.sonar_analysis }}
+        run: python3 .github/scripts/release-sonar.py record "$TAG" "$SOURCE_SHA" "$ANALYSIS"
 
   cleanup:
     # However the attempt ended. An attempt is atomic: what it pinned is either released or thrown
@@ -1174,3 +1192,10 @@ jobs:
           else
             echo "${{ github.repository }}  $branch was already gone" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  unfreeze:
+    needs: [freeze, version, nightly, cli-native, release-images, gates, draft, cloud-dev, approve, publish, satellites, cloud-ghcr, write-back, release-sonar, cleanup]
+    if: always()
+    uses: ./.github/workflows/release-freeze.yml
+    with:
+      operation: unfreeze
