@@ -146,6 +146,45 @@ class FirstClearingStopIT {
     }
 
     @Test
+    void aTargetEditAloneAllowsTheFirstSharedStartAfterClearing(@TempDir Path directory) throws Exception {
+        DockerGate.require();
+        var input = Files.createDirectory(directory.resolve("input"));
+        var output = Files.createDirectory(directory.resolve("output"));
+        FileEndpoints.replaceTable(input.resolve(TABLE + ".csv"), "id,seq\n1,1\n");
+        try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
+                var documents = new NativeSrsDocuments(storage)) {
+            var control = login(storage, server);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            var source = Workspaces.cdcSourceYaml("input", input);
+            var target = Workspaces.targetYaml("output", output);
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, Instant.now().minusSeconds(120).toString())));
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+            assertThat(startCdc(control, PIPELINE)).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW.code());
+
+            // Correct the start before clearing so the successor already retains this exact pipeline.
+            var pipeline = sharedCdc(PIPELINE, TABLE, "latest");
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target, PIPELINE + ".tap.yml", pipeline));
+            var pipelineHash = control.contentHash(PIPELINE);
+            var sourceHash = control.contentHash("input");
+            var targetHash = control.contentHash("output");
+            control.stop(PIPELINE, true);
+            Await.until("the failed reader to clear", () -> "CLEARED".equals(control.pipelineStatus(PIPELINE).get("stopState")),
+                    () -> control.pipelineStatus(PIPELINE).toString());
+            assertCleared(control);
+            assertThat(documents.miningChainIds()).isEmpty();
+
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target + "metadata: {description: edited-after-clear}\n",
+                    PIPELINE + ".tap.yml", pipeline));
+            assertThat(control.contentHash(PIPELINE)).isEqualTo(pipelineHash);
+            assertThat(control.contentHash("input")).isEqualTo(sourceHash);
+            assertThat(control.contentHash("output")).isNotEqualTo(targetHash);
+            assertThat(startCdc(control, PIPELINE)).isEqualTo("CDC_READY");
+            assertThat(documents.miningChainIds()).hasSize(1);
+        }
+    }
+
+    @Test
     void clearingDoesNotAuthorizeRemovingNodeSettingsAlongWithTheStartTime(@TempDir Path directory) throws Exception {
         rejectAdditionalEdit(directory, true);
     }

@@ -566,8 +566,14 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
         }
     }
 
+    static final class StartProofMismatch extends TapstateException {
+        StartProofMismatch(PipelineIntentScope scope) {
+            super(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN, Map.of("pipeline", scope.pipelineId()), null);
+        }
+    }
+
     ClearedStart verifyClearedStart(ClientSession session, Document mapping, CapturePreparationRequest request,
-            PipelineResource pipeline, String captureId) {
+            PipelineResource pipeline, String captureId, boolean retainedInputsMatch) {
         var scope = request.pipeline();
         if (!mapping.containsKey("stateRebuild") || !sharedCdc(pipeline)
                 || mapping.containsKey("cacheRecovery") || mapping.containsKey(SHARED_RECOVERY)) return null;
@@ -593,9 +599,13 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
                 || start.candidates().stream().noneMatch(candidate -> request.sourceId().equals(candidate.nodeId())
                         && captureId.equals(candidate.captureId()))) throw fenced();
         var original = coordinates(prepared, annex);
-        if (request.originalPipeline().executionGeneration() != original.originalClaim().executionGeneration() + 1
-                || !startDigest(annex, pipeline, inputs, dependencies).equals(mapping.get(SHARED_CDC_START)))
+        if (request.originalPipeline().executionGeneration() != original.originalClaim().executionGeneration() + 1)
             throw MongoPipelineSourcePreparations.identityUnproven(scope);
+        if (!startDigest(annex, pipeline, inputs, dependencies).equals(mapping.get(SHARED_CDC_START))) {
+            // A dependency edit can change both digests without changing any retained capture input.
+            if (retainedInputsMatch) return null;
+            throw new StartProofMismatch(scope);
+        }
         return new ClearedStart(original, closure, dependencies);
     }
 

@@ -173,6 +173,10 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
     }
 
     @Override public CaptureCreationResult issueFirstCreate(CapturePreparationRequest request) {
+        return issueFirstCreate(request, null);
+    }
+
+    CaptureCreationResult issueFirstCreate(CapturePreparationRequest request, String matchedCacheTarget) {
         Objects.requireNonNull(request,"request");String operation=UUID.randomUUID().toString();
         var issued=transaction(session -> {
             var scope=scopeOf(request.pipeline());
@@ -243,7 +247,9 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
                 if (prior == null && mapping.containsKey("stateRebuild") && readMode == ReadMode.CDC_ONLY
                         && (sharedArtifact == null || sharedArtifact.handoffIntentRevision() == null)) {
                     clearedStart = new MongoPipelineStateRebuilds(client, database, cluster, bindings, artifacts, active)
-                            .verifyClearedStart(session, mapping, request, pipeline, capture);
+                            .verifyClearedStart(session, mapping, request, pipeline, capture,
+                                    matchedCacheTarget != null && matchedCacheTarget.equals(
+                                            MongoStorageBindingStore.targetFingerprint(creation.binding().cache())));
                 }
                 artifacts.configurationNotes().reserveSharedCapture(session,new RequiredNoteOwner(scope.bindingVersion(),
                         "pdk.chain."+chain,RequiredNoteOwner.Kind.CHAIN,chain,0),prior!=null);

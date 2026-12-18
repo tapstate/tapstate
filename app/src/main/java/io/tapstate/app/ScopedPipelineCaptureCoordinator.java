@@ -19,6 +19,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 import java.util.function.*;
 import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope.Phase;
+import io.tapstate.adapters.mongostore.MongoCacheDomain;
 
 /** Native source owners retain the original Pipeline, capture and physical handoff identities. */
 final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinator,AutoCloseable {
@@ -828,8 +829,10 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 node, reference.binding(), session.inputs, artifact);
         CaptureCreationResult issued;
         if (opportunity != null && !switching) issued = new CaptureCreationResult.AlreadyIssued(opportunity);
-        else if (shared && binding == null && stores.sources().supportsAdmittedCaptureStartup())
-            issued = stores.configuration().issueForStartup(request, selected.orElseThrow().chainId().value());
+        else if (shared)
+            issued = MongoCacheDomain.issueSharedCapture(stores.configuration(), stores.preparations(), request,
+                    binding == null && stores.sources().supportsAdmittedCaptureStartup()
+                            ? selected.orElseThrow().chainId().value() : null);
         else issued = stores.configuration().issueFirstCreate(request);
         var fixed = issued instanceof CaptureCreationResult.Issued first
                 ? first.creation().preparation() : ((CaptureCreationResult.AlreadyIssued) issued).preparation();

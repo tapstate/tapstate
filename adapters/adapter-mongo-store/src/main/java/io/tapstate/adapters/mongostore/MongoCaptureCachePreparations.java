@@ -235,6 +235,20 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
             SystemCollections.SRS_MODELS, SystemCollections.SRS_MODEL_CONTEXTS, SystemCollections.SRS_CONSUMERS,
             SystemCollections.CACHE_SRS_CONSUMER_OFFSETS, SystemCollections.SRS_EVENTS);
 
+    String matchingTarget(CapturePreparationRequest request) {
+        var pipeline = request.pipeline();
+        if (!scope.equals(new CacheBusinessScope(pipeline.clusterId(), pipeline.bindingVersion(), pipeline.cacheIncarnation())))
+            throw MongoCapturePreparationFacts.fenced();
+        var access = new MongoCachePipelineAccess(client, database, pipeline, request.originalPipeline(), active);
+        return access.retainedStartRead((session, claim) -> {
+            if (!request.originalPipeline().equals(WorkloadClaimFence.from(MongoWorkloadClaimStore.decodeStrict(claim))))
+                throw MongoCapturePreparationFacts.fenced();
+            if (!request.inputs().equals(MongoPipelineSourcePreparations.retained(claim, pipeline)))
+                throw MongoPipelineSourcePreparations.identityUnproven(pipeline);
+            return targetFingerprint;
+        });
+    }
+
     @Override public CaptureCacheState createFirst(FirstCaptureCreation invocation) {
         var original=MongoCaptureStatePreparations.consumeFirst(invocation,targetFingerprint);
         var preparation=original.preparation();var request=original.request();String ringRetention=original.retention();requireScope(preparation);

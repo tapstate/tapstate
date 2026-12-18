@@ -10,6 +10,10 @@ import io.tapstate.spi.store.WorkloadClaimFence;
 import io.tapstate.spi.store.CacheAuthScope;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.CachePreparation;
+import io.tapstate.spi.store.CaptureCachePreparations;
+import io.tapstate.spi.store.CaptureCreationResult;
+import io.tapstate.spi.store.CapturePreparationRequest;
+import io.tapstate.spi.store.CaptureStatePreparations;
 import io.tapstate.spi.store.WorkloadClaimStore;
 import io.tapstate.spi.store.WorkloadClaimKey;
 import io.tapstate.spi.store.WorkloadClaimType;
@@ -301,6 +305,19 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
         // This view is owned by an admitted HTTP operation. Installation and recovery validate structures;
         // its transaction still reads current identity, schema, revocation and session facts.
         return new MongoCacheCloudSessionStore(facts(scope), connection.database(), budget);
+    }
+
+    /** Check exact CACHE inputs between CONFIG transactions, before reserving a new shared capture. */
+    public static CaptureCreationResult issueSharedCapture(CaptureStatePreparations configuration,
+            CaptureCachePreparations cache, CapturePreparationRequest request, String startupChain) {
+        try {
+            return startupChain == null ? configuration.issueFirstCreate(request)
+                    : configuration.issueForStartup(request, startupChain);
+        } catch (MongoPipelineStateRebuilds.StartProofMismatch mismatch) {
+            if (!(configuration instanceof MongoCaptureStatePreparations config)
+                    || !(cache instanceof MongoCaptureCachePreparations preparations)) throw mismatch;
+            return config.issueFirstCreate(request, preparations.matchingTarget(request));
+        }
     }
 
     /** Verifies a fixed business identity and its schema; individual facets verify their own structures. */
