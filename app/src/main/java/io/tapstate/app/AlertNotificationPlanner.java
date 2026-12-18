@@ -23,7 +23,10 @@ final class AlertNotificationPlanner {
     private final AlertMailLinks links;
     private final Runnable active;
     private int offset;
-    private Long noDestinationRevision;
+    private volatile Long noDestinationRevision;
+    private volatile AlertStore.PlanVersion idleVersion;
+    private volatile Runnable onScheduleCommitted = () -> {};
+    private volatile Runnable onIntentCommitted = () -> {};
     record Destination(AlertIntent.Route route, AlertIntent.Target target, String channel, String receiver,
             String targetId, MessageSettings messages, long settingsRevision, AlertGroupingClock.Policy grouping,
             Set<AlertConfiguration.GroupBy> groupBy, AlertConfiguration.Subscription subscription) { }
@@ -37,8 +40,13 @@ final class AlertNotificationPlanner {
         this.store=Objects.requireNonNull(store);this.clock=Objects.requireNonNull(clock);this.worker=Objects.requireNonNull(worker);
         this.cloudOrigin=cloudOrigin;this.active=Objects.requireNonNull(active);
     }
+    void onWorkCommitted(Runnable scheduleWake, Runnable intentWake) {
+        this.onScheduleCommitted = Objects.requireNonNull(scheduleWake);
+        this.onIntentCommitted = Objects.requireNonNull(intentWake);
+    }
     /** State acceptance registers notification membership in the same commit, without sending or advancing a round. */
     AlertStore.Outcome accept(AlertStore.Commit state) {
+        idleVersion = null;
         active.run();
         if(state.kind()==AlertStore.CommitKind.STATE_AND_PLAN && state.state()!=null
                 && (state.state().after().snapshot().status()==AlertSnapshot.Status.CLEAR
@@ -51,18 +59,41 @@ final class AlertNotificationPlanner {
         var view=store.planning();var changes=seed(view,state.state()==null?null:state.state().after());
         if(state.state()!=null&&state.state().after().binding()!=null&&view.unavailableRules().containsKey(state.state().after().binding().ruleIdentity().id()))throw unavailableRule();
         if(view.isolatedRecords()&&!changes.schedules().isEmpty())throw isolated();
-        return store.commit(new AlertStore.Commit(state.kind(),state.state(),changes.intents(),changes.schedules(),view.version()));
+        var outcome = store.commit(new AlertStore.Commit(state.kind(),state.state(),changes.intents(),changes.schedules(),view.version()));
+        if (outcome == AlertStore.Outcome.STAGED && !changes.schedules().isEmpty()) {
+            onScheduleCommitted.run();
+        }
+        return outcome;
     }
     void tick() {
-        var known=noDestinationRevision;noDestinationRevision=null;active.run();
-        var observed=known==null?Optional.of(store.planning()):store.planningIfConfigurationChanged(known);
-        if(observed.isEmpty()){noDestinationRevision=known;offset=0;return;}
+        runTick();
+    }
+    boolean runTick() {
+        var knownRevision=noDestinationRevision;
+        var knownVersion=idleVersion;
+        noDestinationRevision=null;
+        idleVersion=null;
+        active.run();
+        var observed=knownRevision!=null ? store.planningIfConfigurationChanged(knownRevision)
+                : knownVersion!=null ? store.planningIfVersionChanged(knownVersion)
+                : Optional.of(store.planning());
+        if(observed.isEmpty()){
+            noDestinationRevision=knownRevision;
+            idleVersion=knownVersion;
+            offset=0;
+            return true;
+        }
         var initial=observed.orElseThrow();boolean isolated=initial.isolatedRecords(),unavailable=!initial.unavailableRules().isEmpty();var seed=isolated?new Changes(List.of(),List.of()):seed(initial,null);
-        if(!seed.schedules().isEmpty())require(store.commit(new AlertStore.Commit(AlertStore.CommitKind.PLAN,null,List.of(),seed.schedules(),initial.version())));
+        if(!seed.schedules().isEmpty()){
+            var seeded=store.commit(new AlertStore.Commit(AlertStore.CommitKind.PLAN,null,List.of(),seed.schedules(),initial.version()));
+            require(seeded);
+            if(seeded==AlertStore.Outcome.STAGED)onScheduleCommitted.run();
+        }
         var discovered=seed.schedules().isEmpty()?initial:store.planning();
         var keys=discovered.schedules().stream().map(v->v.value()).filter(v->v.batch()==null&&v.retiredAt()==null).map(AlertSchedule.Record::key).toList();
         int count=Math.min(32,keys.size());
         var retained=discovered;
+        boolean committedIntent=false;
         for(int index=0;index<count;index++){var key=keys.get(Math.floorMod(offset+index,keys.size()));active.run();
             boolean done=false;for(int retry=0;retry<3;retry++){
                 var view=retained==null?store.planning():retained;retained=view;isolated|=view.isolatedRecords();unavailable|=!view.unavailableRules().isEmpty();var row=view.schedules().stream().filter(v->v.value().key().equals(key)).findFirst();if(row.isEmpty()||held(view,row.orElseThrow().value())){done=true;break;}
@@ -70,16 +101,31 @@ final class AlertNotificationPlanner {
                 // Any commit attempt may advance the version or observe a competing write.
                 // No proposal after it may reuse this tick's earlier snapshot.
                 retained=null;
-                if(store.commit(new AlertStore.Commit(AlertStore.CommitKind.PLAN,null,changes.intents(),changes.schedules(),view.version()))!=AlertStore.Outcome.CONFLICT){done=true;break;}
+                var outcome=store.commit(new AlertStore.Commit(AlertStore.CommitKind.PLAN,null,changes.intents(),changes.schedules(),view.version()));
+                if(outcome!=AlertStore.Outcome.CONFLICT){
+                    if(outcome==AlertStore.Outcome.STAGED&&!changes.intents().isEmpty())committedIntent=true;
+                    done=true;break;
+                }
             }if(!done)throw new TapstateException(AlertError.COMMAND_CONFLICT,Map.of(),null);
         }
+        if(committedIntent)onIntentCommitted.run();
         offset=keys.isEmpty()?0:Math.floorMod(offset+count,keys.size());
         if(isolated)throw isolated();
         if(unavailable)throw unavailableRule();
-        if(seed.schedules().isEmpty()&&initial.schedules().isEmpty()&&initial.intents().isEmpty()
-                &&initial.host().deployment()==AlertChannelPolicy.Deployment.ON_PREM
-                &&initial.definitions().stream().noneMatch(value->value instanceof AlertConfiguration.Subscription route&&route.header().active()&&route.enabled()))
-            noDestinationRevision=initial.version().configurationRevision();
+        if(seed.schedules().isEmpty()&&initial.schedules().isEmpty()&&initial.intents().isEmpty()){
+            var deployment=initial.host().deployment();
+            if(deployment==AlertChannelPolicy.Deployment.ON_PREM
+                    &&initial.definitions().stream().noneMatch(value->value instanceof AlertConfiguration.Subscription route&&route.header().active()&&route.enabled())){
+                noDestinationRevision=initial.version().configurationRevision();
+                return true;
+            }
+            if(deployment==AlertChannelPolicy.Deployment.CLOUD_MANAGED
+                    ||deployment==AlertChannelPolicy.Deployment.ON_PREM){
+                idleVersion=initial.version();
+                return true;
+            }
+        }
+        return false;
     }
     private Changes seed(AlertStore.Planning view,AlertStateRecord.Head replacement) {
         var heads=new LinkedHashMap<AlarmKey,AlertStateRecord.Head>();

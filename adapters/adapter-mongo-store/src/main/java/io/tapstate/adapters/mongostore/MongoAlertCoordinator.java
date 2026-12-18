@@ -711,6 +711,16 @@ final class MongoAlertCoordinator implements AlertStore {
         return same ? Optional.empty() : Optional.of(planning());
     }
 
+    @Override public Optional<Planning> planningIfVersionChanged(PlanVersion expected) {
+        Objects.requireNonNull(expected);
+        boolean same = poll((session, version) -> {
+            ConfigurationVersion.validateAlertState(version, true);
+            return version.getLong("revision") == expected.configurationRevision()
+                    && version.getLong(ConfigurationVersion.ALERT_FENCE) == expected.alertFence();
+        });
+        return same ? Optional.empty() : Optional.of(planning());
+    }
+
     private Document planningVersion(ClientSession session){
         var version=SystemCollections.CONFIGURATION_VERSION.on(db).find(session,new Document("_id",ConfigurationVersion.ID)).first();
         ConfigurationVersion.validateAlertState(version,true);return version;
@@ -758,8 +768,14 @@ final class MongoAlertCoordinator implements AlertStore {
         var schedules=new LinkedHashMap<AlertSchedule.Key,Stored<AlertSchedule.Record>>();boolean isolated=false;
         var low=MongoAlertDeliveryCodec.scope(host.scope()).append("subjectKind",new org.bson.types.MinKey());
         var high=MongoAlertDeliveryCodec.scope(host.scope()).append("subjectKind",new org.bson.types.MaxKey());
-        var rows=SystemCollections.ALERT_NOTIFICATION_SCHEDULES.on(db).find(s,new Document("_id",new Document("$gte",low).append("$lte",high))
-                .append("batch",null).append("retiredAt",null)).hintString("_id_").limit(1001);
+        // Unretired schedules always store cleanupAt == null, so alert_cleanup skips retired history in _id order.
+        var rows=SystemCollections.ALERT_NOTIFICATION_SCHEDULES.on(db).find(s,
+                new Document("_id.authorityId",host.scope().authorityId())
+                        .append("_id.clusterId",host.scope().clusterId())
+                        .append("cleanupAt",null)
+                        .append("_id",new Document("$gte",low).append("$lte",high))
+                        .append("batch",null).append("retiredAt",null))
+                .hintString("alert_cleanup").limit(1001);
         int roots=0;try(var iterator=rows.iterator()){while(iterator.hasNext()){var row=iterator.next();if(++roots>1000)throw unreadable("planning-schedules-budget");budget.charge(row);
             try{var id=row.get("_id",Document.class);var key=MongoAlertReads.scheduleKey(id);var v=MongoAlertScheduleCodec.read(key,row);schedules.put(key,new Stored<>(v.recordRevision(),v.value()));}
             catch(TapstateException failure){if(failure.code()!=IoError.DOCUMENT_UNREADABLE)throw failure;isolated=true;}

@@ -111,7 +111,7 @@ final class MongoAlertReads {
         limit(limit);var filter=scopeFilter().append("formatVersion",new Document("$in",List.of(1,2,3,MongoAlertDeliveryCodec.VALIDATION_EVENT_FORMAT))).append("nextCheckAt",new Document("$type","date").append("$lte",Date.from(through)));
         filter=and(filter,MongoAlertEnvelopeSupport.intentFilter());
         if(after!=null){var id=MongoAlertDeliveryCodec.scope(scope).append("purpose",after.purpose()).append("deliveryId",after.deliveryId());filter=and(filter,lexAfter(List.of("nextCheckAt","_id"),List.of(Date.from(after.candidateAt()),id)));}
-        var raw=SystemCollections.ALERT_DELIVERY_INTENTS.on(db).find(s,filter).sort(new Document("nextCheckAt",1).append("_id",1)).limit(limit+1).into(new ArrayList<>());
+        var raw=SystemCollections.ALERT_DELIVERY_INTENTS.on(db).find(s,filter).hintString("alert_query_delivery_due").sort(new Document("nextCheckAt",1).append("_id",1)).limit(limit+1).into(new ArrayList<>());
         boolean more=raw.size()>limit;if(more)raw.removeLast();var values=new ArrayList<Stored<AlertIntent.Record>>();
         for(var row:raw){try{var v=MongoAlertDeliveryCodec.readAny(scope,row);values.add(new Stored<>(v.recordRevision(),v.value()));}catch(IllegalArgumentException ex){throw unreadable("intent-format");}}
         DueCursor next=null;if(more){var r=raw.getLast();var id=r.get("_id",Document.class);next=new DueCursor(r.getDate("nextCheckAt").toInstant(),id.getString("purpose"),id.getString("deliveryId"));}
@@ -120,7 +120,7 @@ final class MongoAlertReads {
     SchedulePage schedules(ClientSession s,Instant through,ScheduleCursor after,int limit){
         limit(limit);var filter=scopeFilter().append("formatVersion",1).append("nextCheckAt",new Document("$type","date").append("$lte",Date.from(through)));
         if(after!=null){if(!scope.equals(after.key().scope()))throw unreadable("schedule-cursor-scope");filter=and(filter,lexAfter(List.of("nextCheckAt","_id"),List.of(Date.from(after.candidateAt()),MongoAlertScheduleCodec.key(after.key()))));}
-        var raw=SystemCollections.ALERT_NOTIFICATION_SCHEDULES.on(db).find(s,filter).sort(new Document("nextCheckAt",1).append("_id",1)).limit(limit+1).into(new ArrayList<>());
+        var raw=SystemCollections.ALERT_NOTIFICATION_SCHEDULES.on(db).find(s,filter).hintString("alert_query_schedule_due").sort(new Document("nextCheckAt",1).append("_id",1)).limit(limit+1).into(new ArrayList<>());
         boolean more=raw.size()>limit;if(more)raw.removeLast();var values=new ArrayList<Stored<AlertSchedule.Record>>();
         for(var row:raw){var v=MongoAlertScheduleCodec.read(scheduleKey(row.get("_id",Document.class)),row);values.add(new Stored<>(v.recordRevision(),v.value()));}
         ScheduleCursor next=more?new ScheduleCursor(raw.getLast().getDate("nextCheckAt").toInstant(),values.getLast().value().key()):null;
@@ -176,12 +176,26 @@ final class MongoAlertReads {
         for(var value:states.loadEnvelopes(s,raw))values.add(value.value());return List.copyOf(values);
     }
     private boolean isolated(ClientSession s,SystemCollections c,Set<Integer> supported,ReadAccess access){
-        var filter=c==SystemCollections.ALERT_DELIVERY_INTENTS?and(scopeFilter(),new Document("$nor",List.of(MongoAlertEnvelopeSupport.intentFilter()))):scopeFilter().append("formatVersion",new Document("$nin",supported.stream().sorted().toList()));
+        if(c==SystemCollections.ALERT_DELIVERY_INTENTS)return isolatedDeliveryIntent(s);
+        var filter=scopeFilter().append("formatVersion",new Document("$nin",supported.stream().sorted().toList()));
         if(access!=null&&!access.allResources()){
             var resources=access.resources().stream().map(r->new Document("_id.resourceKind",r.kind()).append("_id.resourceId",r.id()).append("_id.resourceIncarnation",r.incarnation())).toList();
             filter=and(filter,resources.isEmpty()?new Document("_id",new Document("$exists",false)):new Document("$or",resources));
         }
-        return c.on(db).find(s,filter).projection(new Document("_id",1)).limit(1).first()!=null;
+        var find=c.on(db).find(s,filter);
+        if(c==SystemCollections.ALERT_NOTIFICATION_SCHEDULES)return find.hintString("alert_query_schedule_due").projection(new Document("_id",0).append("formatVersion",1)).limit(1).first()!=null;
+        return find.projection(new Document("_id",1)).limit(1).first()!=null;
+    }
+    private boolean isolatedDeliveryIntent(ClientSession s){
+        // Bound formatVersion via alert_query_delivery_due (matching other collections' $nin checks) so v1/v2 history is skipped;
+        // due() and maintenance still enforce full intentFilter() validation on candidate rows.
+        var table=SystemCollections.ALERT_DELIVERY_INTENTS.on(db);
+        if(table.find(s,scopeFilter().append("formatVersion",new Document("$nin",List.of(1,2,3,MongoAlertDeliveryCodec.VALIDATION_EVENT_FORMAT))))
+                .hintString("alert_query_delivery_due").projection(new Document("_id",0).append("formatVersion",1)).limit(1).first()!=null)return true;
+        if(table.find(s,and(scopeFilter().append("formatVersion",3),new Document("$nor",List.of(MongoAlertEnvelopeSupport.formatThreeIntentFilter()))))
+                .hintString("alert_query_delivery_due").projection(new Document("_id",1)).limit(1).first()!=null)return true;
+        return table.find(s,and(scopeFilter().append("formatVersion",MongoAlertDeliveryCodec.VALIDATION_EVENT_FORMAT),new Document("$nor",List.of(MongoAlertEnvelopeSupport.formatFourIntentFilter()))))
+                .hintString("alert_query_delivery_due").projection(new Document("_id",1)).limit(1).first()!=null;
     }
     private Document scopeFilter(){return new Document("_id.authorityId",scope.authorityId()).append("_id.clusterId",scope.clusterId());}
     private static Document and(Document a,Document b){return new Document("$and",List.of(a,b));}

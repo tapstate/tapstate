@@ -1275,6 +1275,181 @@ class MongoAlertCoordinatorIT {
         });
     }
 
+    @Test void planningUsesAlertCleanupIndexAndSkipsRetiredSchedules() {
+        withStore(f -> {
+            var facts = businessFacts(f);
+            var activeKey = facts.schedule.key();
+            var activeRoot = new AlertSchedule.Record(activeKey, facts.schedule.route(), POLICY, T,
+                    AlertOwnership.unclaimed(), facts.schedule.grouping(), AlertGroupingClock.empty().changed(T),
+                    0, facts.schedule.members(), null, null, List.of(), List.of(), null, false,
+                    facts.schedule.members());
+            assertThat(f.store.commit(new Commit(CommitKind.STATE_AND_PLAN,
+                    new StateChange(0, null, facts.head, List.of(), null), List.of(),
+                    List.of(new ScheduleChange(null, activeRoot))))).isEqualTo(Outcome.STAGED);
+            var retiredRows = new ArrayList<Document>();
+            for (int i = 0; i < 500; i++) {
+                var key = new AlertSchedule.Key(SCOPE, activeKey.kind(), "retired-" + i, activeKey.subjectIncarnation(),
+                        activeKey.routeId(), activeKey.routeIncarnation(), activeKey.channelType(),
+                        activeKey.receiverIncarnation(), activeKey.targetId());
+                var retired = new AlertSchedule.Record(key, facts.schedule.route(), POLICY, T, AlertOwnership.unclaimed(),
+                        facts.schedule.grouping(), facts.schedule.clock(), 0, List.of(), null, null, List.of(),
+                        List.of(), T.plusSeconds(1), true, List.of());
+                retiredRows.add(MongoAlertScheduleCodec.write(retired, 1));
+            }
+            SystemCollections.ALERT_NOTIFICATION_SCHEDULES.on(f.db).insertMany(retiredRows);
+
+            f.db.runCommand(new Document("profile", 0));
+            f.db.getCollection("system.profile").drop();
+            f.db.runCommand(new Document("profile", 2));
+            Planning plan;
+            try {
+                plan = f.store.planning();
+            } finally {
+                f.db.runCommand(new Document("profile", 0));
+            }
+
+            assertThat(plan.isolatedRecords()).isFalse();
+            var scheduleQueries = f.db.getCollection("system.profile")
+                    .find(new Document("ns", f.db.getName() + "." + SystemCollections.ALERT_NOTIFICATION_SCHEDULES.collectionName())
+                            .append("op", "query"))
+                    .into(new ArrayList<>());
+            assertThat(scheduleQueries).isNotEmpty();
+            assertThat(scheduleQueries).allSatisfy(entry ->
+                    assertThat(entry.get("docsExamined", Number.class).longValue()).isLessThanOrEqualTo(2L));
+            var rootScans = scheduleQueries.stream()
+                    .filter(entry -> entry.get("command", Document.class) instanceof Document cmd
+                            && cmd.get("filter", Document.class) instanceof Document filter
+                            && filter.containsKey("retiredAt"))
+                    .toList();
+            assertThat(rootScans).as("scheduleQueries=%s", scheduleQueries).singleElement().satisfies(entry -> {
+                assertThat(entry.get("command", Document.class).getString("hint")).isEqualTo("alert_cleanup");
+                assertThat(entry.getString("planSummary")).contains("cleanupAt: 1");
+            });
+            assertThat(plan.schedules()).singleElement()
+                    .satisfies(row -> assertThat(row.value().key()).isEqualTo(activeKey));
+        });
+    }
+
+    @Test void dueIntentsIsolationUsesDeliveryDueIndexAndSkipsHistoricalV1AndV2Rows() {
+        withStore(f -> {
+            var facts = businessFacts(f);
+            assertThat(accept(f, facts)).isEqualTo(Outcome.STAGED);
+            var intents = SystemCollections.ALERT_DELIVERY_INTENTS.on(f.db);
+            var businessFrozen = facts.intent.frozen();
+            var businessKey = ((AlertIntent.Business) businessFrozen.identity()).key();
+            var historical = new ArrayList<Document>();
+            for (int i = 0; i < 500; i++) {
+                var key = new DeliveryKey(DeliveryKey.NotificationRound.forEpisode(
+                        facts.head.snapshot().rule().key(), i + 2L, businessKey.notification().routeId(),
+                        businessKey.notification().routeIncarnation(), DeliveryKey.Kind.FAULT, 1),
+                        businessKey.channelType(), businessKey.receiverIncarnation(), businessKey.targetId());
+                var copyFrozen = new AlertIntent.Frozen(new AlertIntent.Business(key), businessFrozen.channel(),
+                        businessFrozen.route(), businessFrozen.target(), businessFrozen.content(),
+                        businessFrozen.members(), businessFrozen.retry(), businessFrozen.retention(), T,
+                        businessFrozen.deadline());
+                var stopped = stopIntent(AlertDeliveryFixtures.initial(copyFrozen, PAYLOAD, null), T.plusSeconds(1));
+                historical.add(MongoAlertDeliveryCodec.write(stopped, 1));
+            }
+            var testSample = test(f, "2", email("history@example.test"));
+            historical.add(MongoAlertDeliveryCodec.write(stopIntent(testSample, T.plusSeconds(1)), 1));
+            intents.insertMany(historical);
+
+            f.db.runCommand(new Document("profile", 0));
+            f.db.getCollection("system.profile").drop();
+            f.db.runCommand(new Document("profile", 2));
+            DuePage due;
+            try {
+                due = f.store.dueIntents(T.plusSeconds(1), null, 10);
+            } finally {
+                f.db.runCommand(new Document("profile", 0));
+            }
+
+            assertThat(due.rows()).hasSize(1);
+            assertThat(due.isolatedRecords()).isFalse();
+            var deliveryQueries = f.db.getCollection("system.profile")
+                    .find(new Document("ns", f.db.getName() + "." + SystemCollections.ALERT_DELIVERY_INTENTS.collectionName())
+                            .append("op", "query"))
+                    .into(new ArrayList<>());
+            assertThat(deliveryQueries).isNotEmpty();
+            assertThat(deliveryQueries).allSatisfy(entry ->
+                    assertThat(entry.get("docsExamined", Number.class).longValue()).isLessThanOrEqualTo(2L));
+            for (var entry : deliveryQueries) {
+                var command = entry.get("command", Document.class);
+                assertThat(command.getString("hint")).isEqualTo("alert_query_delivery_due");
+                assertThat(entry.getString("planSummary")).contains("formatVersion: 1");
+            }
+
+            var unknownVersion = new Document(MongoAlertDeliveryCodec.write(facts.intent, 1))
+                    .append("_id", MongoAlertDeliveryCodec.scope(SCOPE).append("purpose", "business").append("deliveryId", "isolated-v999"))
+                    .append("formatVersion", 999);
+            intents.insertOne(unknownVersion);
+            assertThat(f.store.dueIntents(T.plusSeconds(1), null, 10).isolatedRecords()).isTrue();
+            intents.deleteOne(new Document("_id", unknownVersion.get("_id")));
+
+            var badV3 = new Document(MongoAlertDeliveryCodec.write(facts.intent, 1))
+                    .append("_id", MongoAlertDeliveryCodec.scope(SCOPE).append("purpose", "business").append("deliveryId", "isolated-v3"))
+                    .append("formatVersion", 3);
+            intents.insertOne(badV3);
+            assertThat(f.store.dueIntents(T.plusSeconds(1), null, 10).isolatedRecords()).isTrue();
+            intents.deleteOne(new Document("_id", badV3.get("_id")));
+
+            var fields = new AlertIntent.BusinessFields(BuiltinAlarmTypes.VALIDATION_SUCCEEDED,
+                    Map.of("pipelineId", "p", "taskId", "t", "runId", "r"));
+            var event = new AlertIntent.ValidationSuccess("b".repeat(64), T, fields, UUID.fromString(UUID_A));
+            var v4Route = new AlertIntent.SystemRoute("managed", "managed-binding", 1);
+            var v4Target = new AlertIntent.SdkTarget("managed-target", SCOPE.clusterId(), "managed-binding");
+            var v4Key = new DeliveryKey(new DeliveryKey.NotificationRound(SCOPE, event.originalKey(),
+                    "validation-success-v1", v4Route.id(), v4Route.incarnation(), DeliveryKey.Kind.EVENT, 1),
+                    "cloud-sdk", v4Target.incarnation(), v4Target.logicalTargetId());
+            var v4Frozen = new AlertIntent.Frozen(new AlertIntent.Business(v4Key),
+                    new AlertChannelPolicy.Capability("cloud-sdk", 2, AlertChannelPolicy.Family.CLOUD_SDK), v4Route, v4Target,
+                    new AlertIntent.Content("application/json", PAYLOAD.sha256(),
+                            new AlertIntent.Template("validation-success", 1, 1, "en", MessageSettings.empty()), false),
+                    List.of(), ChannelRetryPolicy.singleAttempt(Duration.ofSeconds(300), Duration.ofSeconds(30)),
+                    AlertIntent.Policy.capture(AlertRetentionPolicy.defaults(AlertChannelPolicy.Deployment.CLOUD_MANAGED)),
+                    T, T.plusSeconds(300), null, event);
+            var badV4 = MongoAlertDeliveryCodec.write(AlertDeliveryFixtures.initial(v4Frozen, PAYLOAD, null), 1);
+            badV4.get("_id", Document.class).put("deliveryId", "isolated-v4");
+            badV4.get("frozen", Document.class).get("validationSuccess", Document.class)
+                    .get("fields", Document.class).put("typeId", "validation.failed");
+            intents.insertOne(badV4);
+            assertThat(f.store.dueIntents(T.plusSeconds(1), null, 10).isolatedRecords()).isTrue();
+            intents.deleteOne(new Document("_id", badV4.get("_id")));
+        });
+    }
+
+    private static AlertIntent.Record stopIntent(AlertIntent.Record before, Instant at) {
+        var s = before.state();
+        var retained = s.retained().value(before.frozen()).stop(at, before.frozen().createdAt());
+        return new AlertIntent.Record(before.frozen(), new AlertIntent.State(s.owner(), s.manualCycles(), true,
+                AlertIntent.StopReason.CANCELLED, null, 0, List.of(), s.summary(),
+                AlertIntent.Retained.capture(retained), s.payload(), s.candidate(), null, null, null,
+                at, null, s.cycleStarts(), s.acceptedReceipt()));
+    }
+
+    @Test void planningIfVersionChangedWakesOnAlertFenceOrAuthoringRevisionAndRejectsAuthorityDamage() {
+        withStore(f -> {
+            bindForPolling(f);
+            var versions = SystemCollections.CONFIGURATION_VERSION.on(f.db);
+            var v1 = f.store.planning().version();
+            assertThat(f.store.planningIfVersionChanged(v1)).isEmpty();
+
+            versions.updateOne(new Document("_id", ConfigurationVersion.ID),
+                    new Document("$inc", new Document(ConfigurationVersion.ALERT_FENCE, 1L)));
+            var v2 = f.store.planningIfVersionChanged(v1).orElseThrow().version();
+            assertThat(v2.alertFence()).isEqualTo(v1.alertFence() + 1L);
+            assertThat(f.store.planningIfVersionChanged(v2)).isEmpty();
+
+            versions.updateOne(new Document("_id", ConfigurationVersion.ID),
+                    new Document("$inc", new Document("revision", 1L)));
+            var v3 = f.store.planningIfVersionChanged(v2).orElseThrow().version();
+            assertThat(v3.configurationRevision()).isEqualTo(v2.configurationRevision() + 1L);
+
+            SystemCollections.SCHEMA_MIGRATIONS.on(f.db).deleteOne(new Document("_id", "config"));
+            assertThatThrownBy(() -> f.store.planningIfVersionChanged(v3)).isInstanceOf(TapstateException.class);
+        });
+    }
+
     private static AlertMaintenance.Batch clean(Fixture f,int collection,AlertMaintenance.Cursor cursor) {
         return f.store.maintenance().orElseThrow().maintain(cursor==null?new AlertMaintenance.Cursor(collection,null,null):cursor,200,4L*1024*1024,Duration.ofSeconds(5));
     }

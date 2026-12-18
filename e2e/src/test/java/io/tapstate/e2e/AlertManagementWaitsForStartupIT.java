@@ -8,6 +8,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -95,6 +96,83 @@ class AlertManagementWaitsForStartupIT {
                 admin.runCommand(new Document("configureFailPoint", "failCommand").append("mode", "off"));
             }
         }
+    }
+
+    @Test
+    void idleAlertRuntimesBackOffHostPollingAndSkipRepeatedPlanningScans() throws Exception {
+        try (PreparedNativeStore storage = PreparedNativeStore.createOn(MONGO);
+                var raw = MongoClients.create(storage.configurationUri());
+                var server = InProcessServer.startPrepared(storage)) {
+            var control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            var receiver = Map.of("name", "Idle probe", "enabled", true,
+                    "transport", Map.of("channelType", "email", "host", "smtp.example.test", "port", 465,
+                            "encryption", "IMPLICIT_TLS", "authentication", "NONE",
+                            "from", "alerts@example.test", "recipients", List.of("ops@example.test"),
+                            "trust", "SYSTEM"));
+            control.alert("configuration/save", Map.of("kind", "RECEIVER", "id", "idle-email",
+                    "etag", "0", "form", receiver));
+            var route = Map.of("name", "Idle route", "enabled", true,
+                    "resourceKinds", List.of("pipeline"), "allResources", true, "resources", List.of(),
+                    "channels", List.of(Map.of("channelType", "email", "receivers", List.of("idle-email"))),
+                    "groupBy", List.of("RESOURCE"), "initialWaitSeconds", 0, "inhibition", List.of());
+            control.alert("configuration/save", Map.of("kind", "SUBSCRIPTION", "id", "idle-route",
+                    "etag", "0", "form", route));
+            control.alert("catalog", Map.of());
+
+            // Wait for initial CACHE RTT evaluation and post-save planning tick to settle into steady-state idle.
+            Await.until("initial cacheRtt evaluation to complete", Duration.ofSeconds(30), () -> {
+                var health = control.alert("health", Map.of());
+                return health.get("cacheRtt") instanceof Map<?, ?> rtt && "COMPLETE".equals(rtt.get("status"));
+            }, () -> "cacheRtt did not reach COMPLETE");
+            Thread.sleep(5500);
+            var db = raw.getDatabase(storage.configurationDatabase());
+            db.runCommand(new Document("profile", 0));
+            db.getCollection("system.profile").drop();
+            db.runCommand(new Document("profile", 2));
+            try {
+                Thread.sleep(6000);
+            } finally {
+                db.runCommand(new Document("profile", 0));
+            }
+
+            var profiles = db.getCollection("system.profile").find().into(new ArrayList<Document>());
+            long scheduleQueries = profiles.stream()
+                    .filter(p -> (storage.configurationDatabase() + "."
+                            + SystemCollections.ALERT_NOTIFICATION_SCHEDULES.collectionName()).equals(p.getString("ns"))
+                            && "query".equals(p.getString("op")))
+                    .count();
+            long deliveryEmptyPolls = profiles.stream()
+                    .filter(p -> isDeliveryEmptyHostAggregate(storage.configurationDatabase(), p))
+                    .count();
+            assertThat(scheduleQueries)
+                    .as("idle planner should not rescan alert_notification_schedules (deliveryEmptyPolls=%s)", deliveryEmptyPolls)
+                    .isZero();
+            assertThat(deliveryEmptyPolls)
+                    .as("idle delivery runtime should back off 1s 7-lookup host polling")
+                    .isLessThanOrEqualTo(3L);
+        }
+    }
+
+    private static boolean isDeliveryEmptyHostAggregate(String database, Document profile) {
+        if (!(database + "." + SystemCollections.CONFIG_CLUSTER_IDENTITY.collectionName())
+                .equals(profile.getString("ns")) || !"command".equals(profile.getString("op"))) {
+            return false;
+        }
+        Document command = profile.get("command", Document.class);
+        if (command == null || !SystemCollections.CONFIG_CLUSTER_IDENTITY.collectionName()
+                .equals(command.getString("aggregate"))) {
+            return false;
+        }
+        List<Document> pipeline = command.getList("pipeline", Document.class);
+        if (pipeline == null) return false;
+        boolean hasRecovery = pipeline.stream().anyMatch(stage ->
+                stage.get("$lookup", Document.class) instanceof Document lookup
+                        && "recovery".equals(lookup.getString("as")));
+        boolean hasDelivery = pipeline.stream().anyMatch(stage ->
+                stage.get("$lookup", Document.class) instanceof Document lookup
+                        && "delivery".equals(lookup.getString("as")));
+        return hasRecovery && hasDelivery;
     }
 
     private static boolean catalogHandlerIsWaiting() {
