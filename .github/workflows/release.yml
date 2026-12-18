@@ -69,6 +69,9 @@ concurrency:
 jobs:
   freeze:
     uses: ./.github/workflows/release-freeze.yml
+    secrets:
+      RELEASE_FREEZE_APP_ID: ${{ secrets.RELEASE_FREEZE_APP_ID }}
+      RELEASE_FREEZE_PRIVATE_KEY: ${{ secrets.RELEASE_FREEZE_PRIVATE_KEY }}
     with:
       operation: freeze
 
@@ -1197,5 +1200,8 @@ jobs:
     needs: [freeze, version, nightly, cli-native, release-images, gates, draft, cloud-dev, approve, publish, satellites, cloud-ghcr, write-back, release-sonar, cleanup]
     if: always()
     uses: ./.github/workflows/release-freeze.yml
+    secrets:
+      RELEASE_FREEZE_APP_ID: ${{ secrets.RELEASE_FREEZE_APP_ID }}
+      RELEASE_FREEZE_PRIVATE_KEY: ${{ secrets.RELEASE_FREEZE_PRIVATE_KEY }}
     with:
       operation: unfreeze

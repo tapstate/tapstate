@@ -2,6 +2,11 @@ name: Release freeze and recovery
 
 on:
   workflow_call:
+    secrets:
+      RELEASE_FREEZE_APP_ID:
+        required: true
+      RELEASE_FREEZE_PRIVATE_KEY:
+        required: true
     outputs:
       attempt:
         value: ${{ jobs.change.outputs.attempt }}

@@ -147,6 +147,20 @@ class CloudDevReleaseGatesTest(unittest.TestCase):
                         self.assertEqual("skipped", results[name], name)
                     self.assertEqual("success", results["cleanup"])
 
+    def test_freeze_callers_pass_only_the_two_environment_secrets(self):
+        jobs = jobs_of(self.workflow)
+        reusable = WORKFLOW.with_name("release-freeze.yml").read_text()
+        self.assertIn("    environment: release-freeze", jobs_of(reusable)["change"])
+        expected = {"RELEASE_FREEZE_APP_ID", "RELEASE_FREEZE_PRIVATE_KEY"}
+        for name in ("freeze", "unfreeze"):
+            caller = jobs[name]
+            self.assertNotIn("secrets: inherit", caller)
+            self.assertIn("    secrets:\n", caller)
+            self.assertEqual(expected, set(re.findall(
+                r"^      (RELEASE_FREEZE_\w+): \$\{\{ secrets\.\1 \}\}$", caller, re.M)))
+        for key in expected:
+            self.assertIn(f"      {key}:\n        required: true", reusable)
+
     def test_unfreeze_is_independent_of_release_outcome_and_cleanup(self):
         inputs = {"check-main-ci": True, "check-nightly": True, "build-cloud-dev": True}
         jobs = jobs_of(self.workflow)
