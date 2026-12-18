@@ -1,0 +1,48 @@
+name: Retry the published SonarQube baseline
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published latest tag
+        required: true
+        type: string
+      sha:
+        description: Full commit SHA for the published tag
+        required: true
+        type: string
+      analysis:
+        description: Captured main analysis UUID (leave empty only for missing emergency evidence)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: versioned-release
+  queue: max
+
+jobs:
+  retry:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: release-sonar
+    timeout-minutes: 3
+    concurrency:
+      group: sonarqube-refs/heads/main
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/release-sonar.py
+          sparse-checkout-cone-mode: false
+      - name: Verify the published tag and retry only its baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.RELEASE_SONAR_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          SOURCE_SHA: ${{ inputs.sha }}
+          ANALYSIS: ${{ inputs.analysis }}
+        run: python3 .github/scripts/release-sonar.py retry "$TAG" "$SOURCE_SHA" "$ANALYSIS"
