@@ -498,6 +498,50 @@ class MongoWorkloadGeneratorIT {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void copySlowTargetSourceRateAfterAStall(boolean catchUp) throws Exception {
+        withSource(source -> {
+            String id = "copy.live.slow-target.large";
+            int rate = 90;
+            int seconds = 60;
+            var clock = new AtomicLong();
+            var measuring = new AtomicBoolean();
+            var scored = new AtomicInteger();
+            var started = new AtomicLong();
+            var lastDispatch = new AtomicLong();
+            var observed = observingPhases(source, () -> {}, () -> {
+                if (measuring.get()) {
+                    lastDispatch.set(clock.get());
+                    int millis = scored.incrementAndGet() == 1 ? 6403 : 2;
+                    clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(millis));
+                }
+            });
+            var generator = new MongoWorkloadGenerator(observed,
+                    WorkloadRecipe.fromCatalog(definition(id), Map.of("records", 6000), null),
+                    id, 96, clock::get, clock::addAndGet);
+            if (catchUp) generator.enablePacedBulkCatchUp();
+            else generator.enablePacedBulkWrites();
+            var prepared = generator.prepare(generator.calibrateStringLengths());
+            var run = prepared.inject(new LiveWindow(rate, Duration.ofMillis(200), Duration.ofSeconds(seconds)),
+                    null, null, () -> {
+                        started.set(clock.get());
+                        measuring.set(true);
+                    });
+            var window = run.measured();
+            var records = window.streams().get("records");
+            assertTrue(window.complete(), run::toString);
+            assertEquals(rate * seconds, records.planned().total());
+            assertTrue(records.observed().total() <= records.planned().total());
+            assertEquals(records.observed(), records.acknowledged());
+            assertEquals(records.observed().total(), readHistory(source, "records", records).size());
+            assertTrue(lastDispatch.get() < started.get() + TimeUnit.SECONDS.toNanos(seconds));
+            double actualRate = window.actualAcknowledgedEventsPerSecond();
+            System.out.printf("Copy slow target catch-up %s: %.4f of %d changes/s%n", catchUp, actualRate, rate);
+            assertEquals(catchUp, actualRate >= rate * 0.98);
+        });
+    }
+
     @Test
     void pacedBacklogTraceSeparatesResumeFromBulkPreparation() throws Exception {
         String property = "tapstate.benchmarks.cdc-pacing-trace";

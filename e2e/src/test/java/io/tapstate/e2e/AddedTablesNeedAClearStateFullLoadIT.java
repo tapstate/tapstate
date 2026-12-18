@@ -236,7 +236,11 @@ class AddedTablesNeedAClearStateFullLoadIT {
             var checkpoints = SystemCollections.CACHE_PIPELINE_STATE.on(cache.getDatabase(storage.cacheDatabase()));
             Await.until(PIPELINE + " clear to complete in successor generation " + successor.stateGeneration(), BOUND, () -> {
                 // Release storage after witnessing the retained observation and pending clear.
-                if (interleaving != null) interleaving.observed(control);
+                if (interleaving != null) {
+                    interleaving.observed(control, status -> assertThat(status)
+                            .containsEntry("displayState", "STOPPING").doesNotContainKey("observedState")
+                            .containsEntry("stopState", "CLEARING"));
+                }
                 var before = ClearConfiguration.read(configuration);
                 before.requireOriginalBusinessAndSingleSuccessor(original);
                 last.set("configuration=" + before);
