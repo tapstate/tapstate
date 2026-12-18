@@ -1,17 +1,25 @@
 package io.tapstate.e2e;
 
 import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoDatabase;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.PipelineSourceConfig;
+import io.tapstate.core.model.SourceResource;
+import io.tapstate.core.model.canonical.SourceCaptureIdentity;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelinePreparation;
 import io.tapstate.testsupport.DockerGate;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import org.bson.Document;
@@ -102,6 +110,98 @@ class FirstClearingStopIT {
         }
     }
 
+    @Test
+    void aClearingStopAfterAPreConsumerSharedStartupFailureAllowsDeletion(@TempDir Path directory) throws Exception {
+        DockerGate.require();
+        var source = EndpointAddress.uri(Files.createDirectory(directory.resolve("shared-source")).toString());
+        var target = EndpointAddress.uri(Files.createDirectory(directory.resolve("shared-target")).toString());
+        new FileEndpoints().seed(source, TABLE, SeedRows.generated(1));
+        String sharedConnector = E2eConnectorJar.CONNECTOR_ID;
+        byte[] jar = Files.readAllBytes(E2eConnectorJar.buildInto(directory));
+        var plugins = Files.createDirectory(directory.resolve("shared-plugins"));
+        String sourceYaml = sourceDefinition("shared_pre_source", sharedConnector, source)
+                + "mode: cdc\ntables: [orders]\n";
+        String targetYaml = sourceDefinition("shared_pre_target", sharedConnector, target);
+        String pipelineYaml = """
+                version: tapstate/v1
+                kind: pipeline
+                id: %s
+                source: [ { id: shared_pre_source, srs: true } ]
+                settings: { read_mode: snapshot_and_cdc }
+                serve:
+                  from: orders
+                  sync:
+                    - source: shared_pre_target
+                """.formatted(PIPELINE);
+        var parser = new DslParser();
+        String chain = PipelineSourceConfig.chain(
+                (PipelineResource) parser.parse(pipelineYaml),
+                (SourceResource) parser.parse(sourceYaml));
+        String captureId = SourceCaptureIdentity.sharedCapture(chain);
+
+        try (var storage = PreparedNativeStore.create();
+                var mongo = MongoClients.create(storage.configurationUri());
+                var server = Tiers.IN_PROCESS.launch(storage, plugins)) {
+            var control = login(storage, server);
+            control.registerConnector(sharedConnector, jar);
+            control.discoverSchema("shared_pre_source", sharedConnector, source.settings());
+            control.apply(Map.of(
+                    "shared_pre_source.tap.yml", sourceYaml,
+                    "shared_pre_target.tap.yml", targetYaml,
+                    PIPELINE + ".tap.yml", pipelineYaml));
+
+            // Fail shared capture issuance before any current-incarnation capture, chain or consumer exists,
+            // while connectorBindings.handoff is already PREPARED with the candidate shared chain.
+            var bytes = ByteBuffer.allocate(Math.multiplyExact(captureId.length(), 2));
+            for (int i = 0; i < captureId.length(); i++) bytes.putChar(captureId.charAt(i));
+            String encodedCapture = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes.array());
+            var config = mongo.getDatabase(storage.configurationDatabase());
+            config.getCollection("capture_preparations").insertOne(
+                    new Document("_id", new Document("clusterId", storage.clusterId())
+                            .append("bindingVersion", 1L)
+                            .append("cacheIncarnation", "prior-incarnation")
+                            .append("capture", encodedCapture))
+                            .append("formatVersion", 99));
+
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            Await.until("the shared pipeline startup to enter FAILED before consumer registration",
+                    () -> "FAILED".equals(control.pipelineStatus(PIPELINE).get("state")),
+                    () -> control.pipelineStatus(PIPELINE).toString());
+
+            var failedStatus = control.pipelineStatus(PIPELINE);
+            assertThat(failedStatus.get("failure")).isInstanceOfSatisfying(Map.class, failure -> {
+                assertThat(failure).containsEntry("code", IoError.DOCUMENT_UNREADABLE.code());
+                assertThat(failure.get("params")).isInstanceOfSatisfying(Map.class, params ->
+                        assertThat(params)
+                                .containsEntry("id", "capture-preparation")
+                                .containsEntry("field", "original-facts"));
+            });
+            assertThat(connectorBindings(config, PIPELINE))
+                    .isNotNull()
+                    .extracting(bindings -> bindings.get("handoff"))
+                    .isNull();
+
+            var cache = mongo.getDatabase(storage.cacheDatabase());
+            assertThat(SystemCollections.SRS_CHAINS.on(cache).countDocuments()).isZero();
+            assertThat(SystemCollections.SRS_CONSUMERS.on(cache).countDocuments()).isZero();
+
+            control.stop(PIPELINE, true);
+            Await.until("the clearing stop to settle to STOPPED/CLEARED", Duration.ofSeconds(20),
+                    () -> {
+                        var status = control.pipelineStatus(PIPELINE);
+                        return "STOPPED".equals(status.get("state"))
+                                && "STOPPED".equals(status.get("displayState"))
+                                && "CLEARED".equals(status.get("stopState"))
+                                && !status.containsKey("failure");
+                    },
+                    () -> control.pipelineStatus(PIPELINE).toString());
+            assertCleared(control);
+            assertThat(connectorHandoff(config, PIPELINE)).isNull();
+            control.deleteArtifact(PIPELINE, control.contentHash(PIPELINE));
+            assertThat(control.artifact(PIPELINE)).isEmpty();
+        }
+    }
+
     private static RejectedFirstStart rejectFirstStart(PreparedNativeStore storage, Path directory) throws Exception {
         var source = EndpointAddress.uri(Files.createDirectory(directory.resolve("source")).toString());
         var target = EndpointAddress.uri(Files.createDirectory(directory.resolve("target")).toString());
@@ -152,6 +252,17 @@ class FirstClearingStopIT {
                 .findFirst().orElseThrow();
         assertThat(item.get("status")).isInstanceOfSatisfying(Map.class, status ->
                 assertThat(status).containsEntry("displayState", "STOPPED").containsEntry("stopState", "CLEARED"));
+    }
+
+    private static Document connectorBindings(MongoDatabase config, String pipelineId) {
+        var generation = config.getCollection("operator_generations").find(new Document("_id", pipelineId)).first();
+        assertThat(generation).isNotNull();
+        return generation.get("connectorBindings", Document.class);
+    }
+
+    private static Object connectorHandoff(MongoDatabase config, String pipelineId) {
+        var bindings = connectorBindings(config, pipelineId);
+        return bindings == null ? null : bindings.get("handoff");
     }
 
     private static ControlPlane login(PreparedNativeStore storage, ServerHandle server) {

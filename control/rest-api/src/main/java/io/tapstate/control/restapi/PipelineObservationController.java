@@ -51,7 +51,10 @@ class PipelineObservationController {
             PipelineCatalogItem pipeline = item.orElseThrow();
             var result = observations.findStatusWithPlan(pipeline)
                     .map(status -> PipelineStatusResponse.of(pipeline, catalog, status, locale))
-                    .orElseGet(() -> PipelineStatusResponse.of(pipeline, catalog, java.time.Clock.systemUTC(), locale));
+                    .orElseGet(() -> {
+                        var response = PipelineStatusResponse.of(pipeline, catalog, java.time.Clock.systemUTC(), locale);
+                        return observations.findClearingPlan(pipeline).map(response::withClearingPlan).orElse(response);
+                    });
             return connectorVersions(result, id);
         }
         return connectorVersions(PipelineStatusResponse.of(observations.status(id), catalog, java.time.Clock.systemUTC(), locale), id);

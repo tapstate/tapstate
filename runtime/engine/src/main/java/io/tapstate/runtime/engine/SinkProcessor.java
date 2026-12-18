@@ -198,7 +198,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
     private java.util.function.Consumer<List<SinkLaneAcks.Ticket>> laneAcknowledgments;
     private Held<List<SinkLaneAcks.Ticket>> queuedFence;
 
-    private record QueuedMove(long order, List<Envelope> rows, List<SinkLaneAcks.Ticket> replies, QueueWait waiting) {}
+    private record QueuedMove(long order, List<Envelope> rows, List<SinkLaneAcks.Ticket> replies, QueueWait waiting,
+            NestDeleteWrite deletion) {}
 
     // The number the next row taken in gets. A word or a bound taken in waits for every row numbered below it.
     private long nextOrder;
@@ -495,6 +496,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             ack = sinkAck.forWriter(writerId(writerOf, totalOne ? 0 : context.globalProcessorIndex()));
         }
         HazelcastInstance instance = context.hazelcastInstance();
+        deleteMember = instance;
         // A hand-driven processor can lack the member or cluster normally supplied by Jet.
         var memberContext = java.util.Optional.ofNullable(instance);
         memberContext.ifPresent(member -> {
@@ -589,7 +591,11 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
                     holdWord(settled.positions());
                 }
             } else {
-                enqueue((Envelope) item);
+                if (item instanceof NestDeleteWrite guarded) {
+                    queuedMove = new QueuedMove(nextOrder++, List.of(guarded.row()), List.of(), null, guarded);
+                } else {
+                    enqueue((Envelope) item);
+                }
             }
         }
         if (frontier != null) {
@@ -619,9 +625,9 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         var target = nativeTargets.get(row.src());
         // The router only releases disjoint reservations together. Take adjacent inserts or
         // deletes already here, stopping at every fence, bound, stream change or actual move.
-        if (target == null || !target.explicitMatchFields() || (row.op() != Op.INSERT && row.op() != Op.DELETE)
+        if (move.deletion() != null || target == null || !target.explicitMatchFields() || (row.op() != Op.INSERT && row.op() != Op.DELETE)
                 || !(inbox.peek() instanceof SinkLaneCommand.Move)) {
-            queuedMove = new QueuedMove(nextOrder++, List.of(row), List.of(move.reply()), wait);
+            queuedMove = new QueuedMove(nextOrder++, List.of(row), List.of(move.reply()), wait, move.deletion());
             return;
         }
         var rows = new ArrayList<Envelope>();
@@ -629,14 +635,14 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         rows.add(row);
         replies.add(move.reply());
         while (queuedRows + rows.size() < maxBatchSize && inbox.peek() instanceof SinkLaneCommand.Move next
-                && next.row().op() == row.op() && next.row().src().equals(row.src())
+                && next.deletion() == null && next.row().op() == row.op() && next.row().src().equals(row.src())
                 && move.reply().sameOwner(next.reply())) {
             inbox.poll();
             if (wait != null) wait.add(next.row(), nanoClock.getAsLong());
             rows.add(next.row());
             replies.add(next.reply());
         }
-        queuedMove = new QueuedMove(nextOrder, rows, replies, wait);
+        queuedMove = new QueuedMove(nextOrder, rows, replies, wait, null);
         nextOrder += rows.size();
     }
 
@@ -658,7 +664,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             // require its acceptance before an old-key replacement can enter the target.
             var wait = newQueueWait();
             if (wait != null) wait.add(row, queuedAt);
-            queuedMove = new QueuedMove(nextOrder++, List.of(row), List.of(), wait);
+            queuedMove = new QueuedMove(nextOrder++, List.of(row), List.of(), wait, null);
             return;
         }
         ArrayDeque<Queued> queue = queued.get(row.src());
@@ -733,7 +739,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
                 if (!inFlight.isEmpty()) return wrote;
                 var batch = queuedMove.rows();
                 inFlight.add(dispatch(batch, positionsOf(batch), DeliveredRows.of(batch, sourceByChain), queuedMove.order(),
-                        queuedMove.replies(), EngineError.KEY_MOVE_WRITE_UNCONFIRMED, queuedMove.waiting()));
+                        queuedMove.replies(), EngineError.KEY_MOVE_WRITE_UNCONFIRMED, queuedMove.waiting(), queuedMove.deletion()));
                 queuedMove = null;
                 return true;
             }
@@ -767,7 +773,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         var positions = positionsOf(batch);
         var delivered = DeliveredRows.of(batch, sourceByChain);
         return dispatch(batch, positions, delivered, firstOrder, List.of(),
-                laneCoordination ? EngineError.KEY_MOVE_WRITE_UNCONFIRMED : EngineError.SINK_WRITE_UNCONFIRMED, wait);
+                laneCoordination ? EngineError.KEY_MOVE_WRITE_UNCONFIRMED : EngineError.SINK_WRITE_UNCONFIRMED, wait, null);
     }
 
     private boolean canDispatchMove() {
@@ -1162,7 +1168,8 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
      * rows rather than riding in a batch, so an external target is never handed an empty call for one.
      */
     private InFlightBatch dispatch(List<Envelope> batch, List<ChainEntry> positions, DeliveredRows delivered,
-            long firstOrder, List<SinkLaneAcks.Ticket> replies, EngineError receiptError, QueueWait wait) {
+            long firstOrder, List<SinkLaneAcks.Ticket> replies, EngineError receiptError, QueueWait wait,
+            NestDeleteWrite deletion) {
         NodeMinuteTimer measured = acknowledgementTiming.get();
         long dispatchedMillis = wait == null || wait.count == 0 ? 0 : clock.getAsLong();
         long dispatchedNanos = measured == null ? 0 : nanoClock.getAsLong();
@@ -1171,7 +1178,7 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
         if (stamp != null) nodeObservedWrites.incrementAndGet();
         boolean submitted = false;
         try {
-            var response = writer.write(batch).toCompletableFuture();
+            var response = (deletion == null ? writer.write(batch) : guardedDelete(deletion)).toCompletableFuture();
             settlement = stamp == null ? response.thenApply(result -> new SettledWrite(result, clock.getAsLong()))
                     : response.whenComplete((result, failure) -> markCompletion(stamp))
                             .thenApply(result -> new SettledWrite(result, stamp.completedMillis));
@@ -1186,6 +1193,27 @@ public final class SinkProcessor extends AbstractProcessor implements Staged, Dy
             }
         }
         return new InFlightBatch(settlement, positions, delivered, firstOrder, replies, receiptError, stamp);
+    }
+
+    private HazelcastInstance deleteMember;
+
+    private java.util.concurrent.CompletionStage<WriteResult> guardedDelete(NestDeleteWrite deletion) {
+        if (!(writer instanceof io.tapstate.spi.sink.internal.NestDeleteWriter guarded) || deleteMember == null) {
+            return java.util.concurrent.CompletableFuture.failedFuture(new TapstateException(
+                    io.tapstate.runtime.engine.nest.NestError.ROOT_DELETE_UNPROVEN,
+                    Map.of("node", writerOf), null));
+        }
+        var namespace = deletion.namespace();
+        var store = OperatorMapBindings.resolve(deleteMember, true).nest(namespace, null);
+        return guarded.deleteNestRoot(deletion.row(), deletion.replay(), deletion.ownerFields(),
+                new io.tapstate.spi.sink.internal.NestDeleteWriter.Receipt() {
+                    @Override public java.util.Optional<byte[]> load(String node) {
+                        return store.load(namespace, io.tapstate.core.common.NestDeleteReceiptKey.of(deletion.root(), node));
+                    }
+                    @Override public void save(String node, byte[] bytes) {
+                        store.save(namespace, io.tapstate.core.common.NestDeleteReceiptKey.of(deletion.root(), node), bytes);
+                    }
+                });
     }
 
     private void markCompletion(WriteStamp stamp) {

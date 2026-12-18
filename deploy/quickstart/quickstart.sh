@@ -364,10 +364,10 @@ print_next_steps() {
     # printing `rm -rf` on it puts a command that destroys unrelated work in front of someone who has
     # been told, correctly, that everything above was safe to copy.
     if [ "${demo_dir_is_ours:-no}" = yes ]; then
-        removal_line="  cd .. && rm -rf $demo_dir  remove this directory (CLI, jars, workspace, agent configuration)"
+        removal_line="  cd .. && rm -rf $demo_dir  remove this directory (CLI, jars, workspace, agent configuration, .env signing key)"
     else
         removal_line="  this directory is yours, so nothing here removes it. What the quickstart added:
-    tapstate tap versions/ mysql-init/ postgres-init/ work/ docker-compose.yml tapstate-mcp.json"
+    tapstate tap versions/ mysql-init/ postgres-init/ work/ docker-compose.yml tapstate-mcp.json .env"
     fi
     # The agent block names the file only when there is one; otherwise it says why there is not, so the
     # option is never advertised over a configuration that was never written.
@@ -548,10 +548,19 @@ read_hidden() {
     return "$hidden_read"
 }
 
+# $@ = the entries to wait for. TAPSTATE_QUICKSTART_WAIT_POLLS bounds the wait (default 300 polls, ten
+# minutes at the default 2s): storage activation on a first start with cold disks has been measured at
+# several minutes on a small VM, and a wait shorter than that fails a stack that is merely slow.
 await_entry() {
+    wait_polls="${TAPSTATE_QUICKSTART_WAIT_POLLS:-300}"
+    case "$wait_polls" in
+        ''|*[!0-9]*|0) die "TAPSTATE_QUICKSTART_WAIT_POLLS must be a whole number above zero." ;;
+    esac
     i=0
+    startup=
+    entry=
     waiting_for_business=no
-    while [ "$i" -lt 90 ]; do
+    while [ "$i" -lt "$wait_polls" ]; do
         if [ -n "$local_op_deadline" ] && [ "$(date +%s)" -ge "$local_op_deadline" ]; then
             die "The installation did not reach $* before the startup deadline."
         fi
@@ -582,21 +591,65 @@ await_entry() {
     die "the installation did not reach $* (last state: ${entry:-unavailable}). $recovery"
 }
 
+server_uses_gateway_network() {
+    _compose_file="${local_op_base:-./docker-compose.yml}"
+    [ -f "$_compose_file" ] || return 1
+    awk '
+        /^  server:[ \t]*$/ { in_server = 1; next }
+        /^[^ \t#]/ || /^  [^ \t#]/ { in_server = 0 }
+        in_server && /^[ \t]*network_mode:[ \t]*["'\'']?service:browser-gateway["'\'']?([ \t]*(#.*)?)?$/ { found = 1 }
+        END { exit(found ? 0 : 1) }
+    ' "$_compose_file"
+}
+
 recover_browser_gateway() {
     gateway_id="$(quickstart_compose ps -q browser-gateway 2>/dev/null)" || return 0
     [ -n "$gateway_id" ] || return 0
     server_id="$(quickstart_compose ps -q server 2>/dev/null)" || return 0
     [ -n "$server_id" ] || return 0
-    gateway_mode="$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$gateway_id" 2>/dev/null)" || return 0
-    [ "$gateway_mode" = "container:$server_id" ] || return 0
+    server_mode="$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$server_id" 2>/dev/null)" || return 0
+    recovery_service=""
+    recovery_action=restart
+    case "$server_mode" in
+        "container:$gateway_id")
+            recovery_service=server ;;
+        container:*)
+            recovery_service=server
+            recovery_action=recreate ;;
+        *)
+            gateway_mode="$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$gateway_id" 2>/dev/null)" || return 0
+            case "$gateway_mode" in
+                "container:$server_id")
+                    recovery_service=browser-gateway ;;
+                container:*)
+                    recovery_service=browser-gateway
+                    recovery_action=recreate ;;
+                *)
+                    return 0 ;;
+            esac ;;
+    esac
 
-    # Starting a killed server can leave its running gateway in the old network namespace.
-    server_net="$(quickstart_docker exec "$server_id" readlink /proc/1/ns/net 2>/dev/null)" || return 0
-    gateway_net="$(quickstart_docker exec "$gateway_id" readlink /proc/1/ns/net 2>/dev/null)" || return 0
-    [ "$server_net" != "$gateway_net" ] || return 0
-    quickstart_compose restart --no-deps browser-gateway || return 0
+    if [ "$recovery_action" = restart ]; then
+        # Restarting whichever container owns the shared network namespace leaves its peer in the old one.
+        server_net="$(quickstart_docker exec "$server_id" readlink /proc/1/ns/net 2>/dev/null)" || return 0
+        gateway_net="$(quickstart_docker exec "$gateway_id" readlink /proc/1/ns/net 2>/dev/null)" || return 0
+        [ "$server_net" != "$gateway_net" ] || return 0
+        quickstart_compose restart --no-deps "$recovery_service" || return 0
+    elif [ -n "$local_op_context" ]; then
+        # Recreating the owning container changes its ID, so the joining peer must be recreated to re-bind.
+        quickstart_compose up -d --wait --no-deps --no-build --pull never --force-recreate "$recovery_service" || return 0
+    else
+        quickstart_compose up -d --no-deps --force-recreate "$recovery_service" || return 0
+    fi
+    if [ "$recovery_service" = server ]; then
+        if [ "$recovery_action" = recreate ]; then
+            server_id="$(quickstart_compose ps -q server 2>/dev/null)" || return 0
+            [ -n "$server_id" ] || return 0
+        fi
+        await_entry LOGIN
+    fi
 
-    # Wait for nginx to proxy requests in the new namespace. The CLI still checks the host endpoint.
+    # Wait for nginx to proxy requests in the shared namespace. The CLI still checks the host endpoint.
     gateway_attempt=1
     until quickstart_docker exec "$server_id" curl --noproxy 127.0.0.1 -fsS --max-time 2 \
         http://127.0.0.1:18080/healthz >/dev/null 2>&1; do
@@ -608,7 +661,7 @@ recover_browser_gateway() {
 
 setup_post() {
     # The product's installation listener is reachable only inside the server container.
-    response="$(quickstart_compose exec -T server curl -sS --max-time 90 -w '\n%{http_code}' \
+    response="$(quickstart_compose exec -T server curl -sS --max-time "${3:-90}" -w '\n%{http_code}' \
         -H 'Content-Type: application/json' --data-binary @- "$management_url$1")" || return 1
     status="${response##*
 }"
@@ -681,13 +734,108 @@ configure_storage() {
         *) die "CACHE storage test returned an unknown result" ;;
     esac
     stamp="$(printf '%s' "$test_result" | jq -er .testStamp)" || die "CACHE storage test returned no proof"
+    # The commit waits on the store, and on a first start the store is the database initialising its files
+    # beside two others doing the same: ten minutes, not ninety seconds. Local-op gives it whatever is left
+    # of its own startup deadline.
+    commit_max_time=600
+    if [ -n "$local_op_context" ] && [ -n "${local_op_deadline:-}" ]; then
+        commit_max_time=$((local_op_deadline - $(date +%s)))
+        [ "$commit_max_time" -gt 0 ] || die "The installation did not reach storage setup before the startup deadline."
+    fi
     printf '%s' "$setup" | jq -c --arg stamp "$stamp" --argjson confirmed "$confirmed" \
         '. + {testStamps: {CACHE: $stamp}} | if $confirmed then . + {confirmSlowCache: true} else . end' \
-        | setup_post /api/storage/setup/commit >/dev/null \
+        | setup_post /api/storage/setup/commit '' "$commit_max_time" >/dev/null \
         || die "could not save the storage configuration"
 }
 
+# The key the server signs session tokens with. Without one it makes up a new key at every start, and
+# every browser session ends with each restart. Generated once into .env beside the stack, where Compose
+# reads it; a re-run keeps a key that is there. The file is held owner-only whether it is new or not,
+# since a mode set at creation does not tighten a file that already existed.
+ensure_session_signing_key() {
+    if [ ! -e .env ]; then
+        (umask 077 && : > .env) || die "could not create .env"
+    fi
+    # Group and other lose access; the owner's own bits are left alone, so a .env the user made read-only
+    # stays read-only, and a re-run that only reads it still works.
+    chmod go-rwx .env || die "could not make .env readable by this user alone"
+    # Compose decides what the server receives -- its own .env syntax, quoting and comments -- so ask
+    # Compose for the saved value rather than parse .env a second way here. A failed lookup stops the run;
+    # it is never read as a blank key, so it cannot cause a saved key to be replaced.
+    saved_compose="$(saved_compose_config)" || die "could not read the Compose configuration in this directory"
+    signing_key="$(printf '%s' "$saved_compose" | jq -r "$signing_key_path // empty")" \
+        || die "could not read the Compose configuration in this directory"
+    if [ -z "$(printf '%s' "$signing_key" | tr -d '[:space:]')" ]; then
+        signing_key="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+        [ "${#signing_key}" -eq 64 ] || die "could not generate the session signing key"
+        # Rewritten rather than appended: every earlier assignment, however spaced, is dropped instead of
+        # left beside the new one, and grep ends an unterminated last line, so the line before the key keeps
+        # its value. The copy is a fresh file from mktemp, owner-only from the start; grep's 1 means no other
+        # lines, anything above it a read that failed.
+        env_tmp="$(mktemp .env.XXXXXX)" || die "could not save the session signing key"
+        env_rc=0
+        grep -v '^[[:space:]]*TAPSTATE_QUICKSTART_JWT_SECRET[[:space:]]*=' .env > "$env_tmp" || env_rc=$?
+        if [ "$env_rc" -gt 1 ] || ! printf 'TAPSTATE_QUICKSTART_JWT_SECRET=%s\n' "$signing_key" >> "$env_tmp"; then
+            rm -f "$env_tmp"
+            die "could not save the session signing key"
+        fi
+        # Dropping lines cannot rewrite every form Compose accepts: a quoted value spread over several lines
+        # keeps its closing line, and a line inside another variable's multi-line value is that value's
+        # text, not an assignment. So the copy replaces .env only if Compose reads it back with the new key
+        # and every other setting exactly as before; otherwise .env is left as it was.
+        if ! candidate_compose="$(saved_compose_config --env-file "$env_tmp" 2>/dev/null)" \
+            || [ "$(printf '%s' "$candidate_compose" | jq -r "$signing_key_path // empty")" != "$signing_key" ] \
+            || [ "$(printf '%s' "$candidate_compose" | jq -S "del($signing_key_path)")" \
+                != "$(printf '%s' "$saved_compose" | jq -S "del($signing_key_path)")" ]; then
+            rm -f "$env_tmp"
+            die "could not add the session signing key to .env, which holds an assignment of TAPSTATE_QUICKSTART_JWT_SECRET this script cannot rewrite; remove it from .env and run again"
+        fi
+        mv -f "$env_tmp" .env || { rm -f "$env_tmp"; die "could not save the session signing key"; }
+    fi
+    # A TAPSTATE_QUICKSTART_JWT_SECRET exported in this shell outranks .env, even when blank. The saved key
+    # is kept either way; the run says the server will not be started with it.
+    if [ -n "${TAPSTATE_QUICKSTART_JWT_SECRET+set}" ] && [ "$TAPSTATE_QUICKSTART_JWT_SECRET" != "$signing_key" ]; then
+        printf '%s\n' "quickstart: TAPSTATE_QUICKSTART_JWT_SECRET is set in this shell and overrides the key in .env;" \
+            "            unset it so browser sessions survive a restart." >&2
+    fi
+}
+
+signing_key_path='.services.server.environment.TAPSTATE_CONTROL_AUTH_JWTSECRET'
+
+# The Compose configuration as the saved files alone make it, without this shell's own
+# TAPSTATE_QUICKSTART_JWT_SECRET; arguments go to Compose.
+saved_compose_config() {
+    (unset TAPSTATE_QUICKSTART_JWT_SECRET; docker compose "$@" config --format json)
+}
+
+stop_legacy_server_for_gateway_migration() {
+    legacy_server_id="$(quickstart_compose ps -q server 2>/dev/null)" || return 0
+    [ -n "$legacy_server_id" ] || return 0
+    legacy_server_json="$(quickstart_docker inspect "$legacy_server_id" 2>/dev/null)" || return 0
+    if printf '%s' "$legacy_server_json" | jq -e '
+        (.[0] // .) | .State.Running and (
+            any(.NetworkSettings.Ports["18080/tcp"][]?; .HostPort != null)
+            or any(.HostConfig.PortBindings["18080/tcp"][]?; .HostPort != null)
+        )' >/dev/null 2>&1; then
+        quickstart_compose stop browser-gateway server \
+            || die "could not stop legacy server containers before starting the browser gateway"
+    fi
+}
+
 initialize_installation() {
+    if server_uses_gateway_network; then
+        # Server joins browser-gateway's network namespace, so the gateway container must exist
+        # before a one-off `compose run --no-deps server` starts. Stop any running legacy server
+        # that still owns the published 18080/tcp port so browser-gateway can bind it cleanly.
+        if [ -n "$local_op_context" ]; then
+            quickstart_compose up -d --wait --no-deps --no-build --pull never browser-gateway \
+                || die "could not start the browser gateway before initialization"
+        else
+            stop_legacy_server_for_gateway_migration
+            quickstart_compose up -d --no-deps browser-gateway \
+                || die "could not start the browser gateway before initialization"
+        fi
+    fi
     # The volume path is read from the container environment.
     # shellcheck disable=SC2016
     quickstart_compose run --rm --no-deps -T --entrypoint sh server -ec '
@@ -736,8 +884,11 @@ quickstart_compose() {
     if [ -z "$local_op_context" ]; then
         docker compose "$@"
     else
-        quickstart_docker compose --env-file /dev/null --project-directory "$TAPSTATE_LOCAL_OP_CHECKOUT" \
-            -p tapstate-local-op -f "$local_op_base" -f "$local_op_overlay" "$@"
+        # The demo's session signing key is the demo's alone: one exported in this shell for it is not
+        # handed to the local OP server, which the empty env file already keeps from reading .env.
+        (unset TAPSTATE_QUICKSTART_JWT_SECRET
+         quickstart_docker compose --env-file /dev/null --project-directory "$TAPSTATE_LOCAL_OP_CHECKOUT" \
+            -p tapstate-local-op -f "$local_op_base" -f "$local_op_overlay" "$@")
     fi
 }
 
@@ -844,12 +995,24 @@ local_op_storage_status() {
 
 local_op_gateway_ready() {
     local_op_gateway_id=$(quickstart_compose ps -q browser-gateway)
-    local_op_binding=$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$local_op_gateway_id")
-    if [ "$local_op_binding" != "container:$local_op_server_id" ]; then
-        quickstart_compose up -d --wait --no-deps --no-build --pull never --force-recreate browser-gateway
-        local_op_gateway_id=$(quickstart_compose ps -q browser-gateway)
-        [ "$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$local_op_gateway_id")" = "container:$local_op_server_id" ] ||
-            die "Browser gateway is attached to a different server."
+    [ -n "$local_op_gateway_id" ] || die "Browser gateway is not running."
+    if server_uses_gateway_network; then
+        local_op_binding=$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$local_op_server_id")
+        if [ "$local_op_binding" != "container:$local_op_gateway_id" ]; then
+            quickstart_compose up -d --wait --no-deps --no-build --pull never --force-recreate server
+            local_op_server_id=$(quickstart_compose ps -q server)
+            [ "$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$local_op_server_id")" = "container:$local_op_gateway_id" ] ||
+                die "Server is attached to a different browser gateway."
+            await_entry LOGIN
+        fi
+    else
+        local_op_binding=$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$local_op_gateway_id")
+        if [ "$local_op_binding" != "container:$local_op_server_id" ]; then
+            quickstart_compose up -d --wait --no-deps --no-build --pull never --force-recreate browser-gateway
+            local_op_gateway_id=$(quickstart_compose ps -q browser-gateway)
+            [ "$(quickstart_docker inspect --format '{{.HostConfig.NetworkMode}}' "$local_op_gateway_id")" = "container:$local_op_server_id" ] ||
+                die "Browser gateway is attached to a different server."
+        fi
     fi
     recover_browser_gateway
     local_op_server_net=$(quickstart_docker exec "$local_op_server_id" readlink /proc/1/ns/net)
@@ -929,11 +1092,12 @@ local_op_main() {
         stop|logs)
             [ -n "$local_op_previous_id" ] || die "No identifiable server in tapstate-local-op."
             local_op_stage=$local_op_verb
-            # Allow the server's 30s grace period and the two dependent stops.
+            # Compose stops these in dependency order, so the grace periods add up: the server's 30s first,
+            # then the gateway and MongoDB's 30s, with room left for the client itself.
             if [ "$local_op_verb" = stop ]; then
-                local_op_deadline=$(( $(date +%s) + 60 ))
+                local_op_deadline=$(( $(date +%s) + 90 ))
             fi
-            quickstart_compose "$local_op_verb" browser-gateway server mongo
+            quickstart_compose "$local_op_verb" server browser-gateway mongo
             return ;;
     esac
 
@@ -943,8 +1107,12 @@ local_op_main() {
             die "Select the existing source image explicitly or use start --published."
     fi
     command -v nc >/dev/null || die "nc is required to check the loopback port."
-    if ! printf '%s' "$local_op_server" | jq -e '.State.Running and
-        any(.NetworkSettings.Ports["18080/tcp"][]?; .HostIp == "127.0.0.1" and .HostPort == "8080")' >/dev/null &&
+    if ! printf '%s' "$local_op_containers" | jq -e 'any(.[];
+        .State.Running
+        and .Config.Labels["com.docker.compose.oneoff"] == "False"
+        and (.Config.Labels["com.docker.compose.service"] == "server"
+             or .Config.Labels["com.docker.compose.service"] == "browser-gateway")
+        and any(.NetworkSettings.Ports["18080/tcp"][]?; .HostIp == "127.0.0.1" and .HostPort == "8080"))' >/dev/null &&
         local_op_run nc -z -w 1 127.0.0.1 8080 >/dev/null 2>&1; then
         die "127.0.0.1:8080 is occupied by another listener."
     fi
@@ -990,21 +1158,21 @@ local_op_main() {
             die "The original installation stage is unavailable. Preserve its volume."
         if [ "$local_op_previous_id" != "$local_op_selected_id" ]; then
             switching=yes
-            local_op_stage='stopping the gateway for server image replacement'
-            quickstart_compose stop browser-gateway
+        fi
+        if server_uses_gateway_network && printf '%s' "$local_op_server" | jq -e '
+            .State.Running and (
+                any(.NetworkSettings.Ports["18080/tcp"][]?; .HostPort != null)
+                or any(.HostConfig.PortBindings["18080/tcp"][]?; .HostPort != null)
+            )' >/dev/null; then
+            local_op_stage='stopping legacy containers before gateway migration'
+            quickstart_compose stop browser-gateway server
         fi
     fi
     local_op_stage='starting MongoDB and server'
-    quickstart_compose up -d --wait --no-build --pull never mongo server
+    quickstart_compose up -d --wait --no-build --pull never mongo browser-gateway server
     local_op_server_id=$(quickstart_compose ps -q server)
     [ -n "$local_op_server_id" ] && [ "$(quickstart_docker inspect --format '{{.Image}}' "$local_op_server_id")" = "$local_op_selected_id" ] ||
         die "The running server image does not match $local_op_selected_id."
-    local_op_stage='starting the browser gateway'
-    if [ "$switching" = yes ]; then
-        quickstart_compose up -d --wait --no-deps --no-build --pull never --force-recreate browser-gateway
-    else
-        quickstart_compose up -d --wait --no-deps --no-build --pull never browser-gateway
-    fi
 
     local_op_stage='checking the original installation state'
     if [ "$local_op_selection" = source ] || [ "$switching" = yes ]; then
@@ -1080,6 +1248,13 @@ main() {
         exit 1   # install.sh already said why (musl / Windows / unknown), pointing to WSL or source
     fi
 
+    # After the platform gate, so an unsupported platform hears that first, and before the downloads: a
+    # run with no terminal and no credentials in the environment cannot finish, and saying so now costs
+    # nothing, where saying so after the CLI and the images has cost the user minutes.
+    if [ -z "${TAPSTATE_QUICKSTART_PREPARE_ONLY:-}" ]; then
+        require_admin_credentials_source
+    fi
+
     # Fetch the stack into this directory, each asset only if absent, so a re-run neither re-downloads a
     # verified asset nor overwrites an edit the user made to it.
     #
@@ -1150,7 +1325,15 @@ main() {
     grep -q 'TAPSTATE_INSTALLATION_DIRECTORY:' docker-compose.yml \
         || die "this directory has an older demo Compose file. Run the installer from a new directory."
 
-    require_admin_credentials_source
+    # A Compose file is never rewritten, so one from before the key was passed to the server keeps working
+    # but signs every browser out at each restart. Say so rather than replace the user's file, and write
+    # no key that it would not read.
+    if grep -q 'TAPSTATE_CONTROL_AUTH_JWTSECRET:' docker-compose.yml; then
+        ensure_session_signing_key
+    else
+        printf '%s\n' "quickstart: this directory's Compose file does not pass the session signing key to the server," \
+            "            so browser sessions end at each restart. For sessions that survive a restart, run the installer from a new directory." >&2
+    fi
     initialize_installation
     docker compose up -d
 
