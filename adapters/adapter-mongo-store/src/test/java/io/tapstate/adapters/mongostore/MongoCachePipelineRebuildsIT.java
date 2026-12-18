@@ -405,6 +405,30 @@ class MongoCachePipelineRebuildsIT {
         });
     }
 
+    @Test void keepingStopCanRetainOnlyTheOriginalUnpublishedSharedPin() {
+        withFixture(true, f -> {
+            var shared = preparedSharedFull(f);
+            var claim = shared.run.originalClaim();
+            var member = shared.consumers.find(shared.run.context().key()).orElseThrow();
+            String captureId = shared.capture.key().resourceId();
+            assertThat(shared.consumers.retainsUnpublishedSnapshot(member, captureId, claim)).isFalse();
+
+            var frozen = shared.consumers.inspectFreshFull(shared.full, shared.run, 0, f.node, shared.capture);
+            frozen.publish(2, "fixed-new-cut", Map.of("orders", table("orders", true), "quiet", table("quiet", false)), AT);
+            var pinned = shared.consumers.progress(member.context()).orElseThrow();
+            assertThat(pinned.snapshot()).isNotNull();
+            assertThat(shared.consumers.retainsUnpublishedSnapshot(member, captureId, claim)).isTrue();
+            assertCode(() -> shared.consumers.retainsUnpublishedSnapshot(member, "another-capture", claim),
+                    IoError.WORKLOAD_CLAIM_FENCED);
+            assertThat(shared.consumers.progress(member.context())).contains(pinned);
+
+            assertThat(shared.consumers.beginWriterRun(member.context(), member.revision(), "writer-run",
+                    Map.of("orders", List.of("sink"), "quiet", List.of("sink")), claim)).isTrue();
+            assertCode(() -> shared.consumers.retainsUnpublishedSnapshot(member, captureId, claim),
+                    IoError.SRS_FULL_PREPARATION_UNPROVEN);
+        });
+    }
+
     @Test void anExplicitSuccessorFullCanRetireTheProtectedPinWithoutReauthorizingTheOldFull() {
         withFixture(true,f -> {
             var shared=preparedSharedFull(f);var frozen=shared.consumers.inspectFreshFull(shared.full,shared.run,0,f.node,shared.capture);

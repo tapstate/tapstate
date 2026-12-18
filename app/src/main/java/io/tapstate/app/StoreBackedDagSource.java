@@ -390,7 +390,8 @@ final class StoreBackedDagSource implements DagSource {
                 source.connector(), PipelineSourceConfig.settings(reference, source),
                 shared ? selection.forNativeScope(pipeline).chainId().value() : null, reference.nodeConfig(),
                 shared ? selection.config().directCoordinate() : null,
-                shared ? PipelineSourceConfig.chain(io.tapstate.core.model.SourceRef.bare(source.id()), source) : null, source.id());
+                shared ? PipelineSourceConfig.chain(io.tapstate.core.model.SourceRef.bare(source.id()), source) : null,
+                source.id(), Set.copyOf(selection.tables()));
     }
 
     StoreBackedDagSource withRuntimeBindings(PipelineConnectorExecutions executions, String defaultSourceId) {
