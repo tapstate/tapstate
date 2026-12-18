@@ -240,6 +240,9 @@ def check_shared_maven(maven, prewarm, nightly, reactor):
     assert "fail-on-cache-miss: true" in publisher and "maven-cache-state.py promote" in publisher
     assert publisher.index("id: readback") < publisher.index("maven-cache-state.py promote")
     assert "if: failure() && !cancelled()" in publisher and "shared-maven-progress-" in publisher
+    assert "if: inputs.mode == 'resume' || inputs.mode == 'pilot'" in publisher
+    assert "needs.source.outputs.progress-sha" in publisher
+    assert publisher.index("id: pilot") < publisher.index("\n  prepare:")
 
 def check(text):
     # Conventional top-level job blocks; comments cannot supply an executable gate.

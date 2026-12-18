@@ -27,6 +27,10 @@ on:
         type: choice
         options: [refresh, clean, resume, rollback, pilot]
         default: refresh
+      pilot-progress-source:
+        description: Earlier main commit whose retained downloads may seed the pilot
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -43,6 +47,7 @@ jobs:
     outputs:
       sha: ${{ steps.source.outputs.sha }}
       head: ${{ steps.state.outputs.head }}
+      progress-sha: ${{ steps.pilot.outputs.progress-sha || steps.source.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,10 +63,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/maven-cache-state.py read
-      - name: Require a direct manual first publication for the pilot
+      - name: Admit the pilot and check the retained-download source
+        id: pilot
         if: inputs.mode == 'pilot'
         env:
           STATE_HEAD: ${{ steps.state.outputs.head }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          PROGRESS_SHA: ${{ inputs.pilot-progress-source || steps.source.outputs.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ||
                 "$GITHUB_WORKFLOW_REF" != "$GITHUB_REPOSITORY/.github/workflows/maven-dependency-cache.yml@$GITHUB_REF" ||
@@ -69,6 +78,18 @@ jobs:
             echo '::error::The Maven cache pilot requires a direct manual dispatch before the state ref exists.'
             exit 1
           fi
+          if [[ ! "$PROGRESS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::The retained-download source must be a full commit SHA.'
+            exit 1
+          fi
+          if [[ "$PROGRESS_SHA" != "$SOURCE_SHA" ]]; then
+            relation=$(gh api "repos/$GITHUB_REPOSITORY/compare/$PROGRESS_SHA...$SOURCE_SHA" --jq .status)
+            if [[ "$relation" != ahead ]]; then
+              echo '::error::The retained-download source must be an ancestor of the source pinned on main.'
+              exit 1
+            fi
+          fi
+          echo "progress-sha=$PROGRESS_SHA" >> "$GITHUB_OUTPUT"
 
   prepare:
     if: inputs.mode != 'rollback'
@@ -94,11 +115,11 @@ jobs:
         with:
           token: ${{ github.token }}
       - name: Restore interrupted downloads
-        if: inputs.mode == 'resume'
+        if: inputs.mode == 'resume' || inputs.mode == 'pilot'
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/connector-maven/progress
-          key: shared-maven-progress-${{ runner.arch }}-${{ needs.source.outputs.sha }}-
+          key: shared-maven-progress-${{ runner.arch }}-${{ needs.source.outputs.progress-sha }}-
       - name: Resolve and verify the actual Maven entry points
         env:
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
@@ -113,6 +134,8 @@ jobs:
       - name: Retain checked downloads after failure
         if: failure() && !cancelled()
         id: progress
+        env:
+          CONNECTOR_MAVEN_PUBLIC_INPUTS: 'true'
         run: bash .github/scripts/connector-maven-inputs.sh retain-progress
       - uses: actions/cache/save@v4
         if: failure() && !cancelled() && steps.progress.outputs.saved == 'true'

@@ -38,8 +38,11 @@ this reference.
 For an initial cache measurement before the ruleset is active, manually run
 **Publish shared Maven dependencies** on the default branch with mode **pilot**.
 The verified generation is published only by creating a state reference that
-does not yet exist. Keep the reference intact while collecting evidence. Enable
-the ruleset before publishing another generation or rolling back.
+does not yet exist. The optional `pilot-progress-source` accepts the SHA of a
+previous main commit with retained stable downloads. The publisher resolves
+the current SNAPSHOT inputs and runs the full validation for the pinned source.
+Keep the reference intact during the measurement. Enable the ruleset before
+publishing another generation or rolling back.
 
 CI and Nightly seal their resolved inputs for each run. Re-running a consumer
 uses that original artifact. Start a new run if the artifact has expired.
