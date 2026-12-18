@@ -4,14 +4,19 @@ import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.core.model.canonical.SourceCaptureIdentity;
+import io.tapstate.runtime.srs.CaptureError;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelinePreparation;
+import io.tapstate.spi.store.RequiredNoteOwner;
 import io.tapstate.testsupport.DockerGate;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import org.bson.Document;
@@ -27,6 +32,88 @@ class FirstClearingStopIT {
     private static final String CONNECTOR = E2eConnectorJar.BROWSABLE_CONNECTOR_ID;
 
     private record RejectedFirstStart(Path plugins, EndpointAddress target, byte[] jar, PipelineIntentScope scope) {}
+
+    @Test
+    void aRejectedFirstSharedStartDoesNotBlockFreshCdcReaders(@TempDir Path directory) throws Exception {
+        DockerGate.require();
+        var input = Files.createDirectory(directory.resolve("input"));
+        var output = Files.createDirectory(directory.resolve("output"));
+        for (var table : List.of(TABLE, "items")) {
+            FileEndpoints.replaceTable(input.resolve(table + ".csv"), "id,seq\n1,1\n");
+        }
+        try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
+                var documents = new NativeSrsDocuments(storage); var configuration = openConfiguration(storage)) {
+            var control = login(storage, server);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            var source = Workspaces.cdcSourceYaml("input", input, List.of(TABLE, "items"), Map.of());
+            var target = Workspaces.targetYaml("output", output);
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, Instant.now().minusSeconds(120).toString())));
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+            assertThat(documents.miningChainIds()).isEmpty();
+            assertThat(startCdc(control, PIPELINE)).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW.code());
+            observeCapture(configuration, documents, "rejected");
+            control.stop(PIPELINE, true);
+            Await.until("the failed reader to clear", () -> "CLEARED".equals(control.pipelineStatus(PIPELINE).get("stopState")),
+                    () -> control.pipelineStatus(PIPELINE).toString());
+            assertCleared(control);
+            observeCapture(configuration, documents, "cleared");
+
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, "latest")));
+            var retry = startCdc(control, PIPELINE);
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    "peer.tap.yml", sharedCdc("peer", "items", "latest")));
+            var peer = startCdc(control, "peer");
+            observeCapture(configuration, documents, "after both starts");
+            assertThat(List.of(retry, peer)).as("CDC after first shared window rejection: retry, new reader")
+                    .containsExactly("CDC_READY", "CDC_READY");
+        }
+    }
+
+    private static String sharedCdc(String pipeline, String table, String start) {
+        return Workspaces.pipelineYaml(pipeline, "input", "output", table)
+                .replace("source: input", "source: [{id: input, srs: true}]")
+                .replace("snapshot_and_cdc", "cdc_only, start_from: '" + start + "'");
+    }
+
+    private static String startCdc(ControlPlane control, String id) {
+        var began = Instant.now();
+        var waiting = new java.util.concurrent.atomic.AtomicBoolean();
+        control.lifecycle(id, LifecycleVerb.START);
+        var outcome = Await.answered("CDC readiness or a reported failure for " + id, Duration.ofSeconds(90), () -> {
+            var status = control.pipelineStatus(id);
+            if ("FAILED".equals(status.get("displayState")) && status.get("failure") instanceof Map<?, ?> failure)
+                return java.util.Optional.of((String) failure.get("code"));
+            var progress = cdcProgress(control, id);
+            if (progress.get("active") instanceof List<?> active && active.stream()
+                    .anyMatch(row -> "WAITING_FOR_CAPTURE".equals(((Map<?, ?>) row).get("stage")))
+                    && waiting.compareAndSet(false, true)) System.out.println(id + " waiting " + progress);
+            if (progress.get("milestones") instanceof List<?> entries && entries.stream()
+                    .anyMatch(row -> "CDC_READY".equals(((Map<?, ?>) row).get("stage"))))
+                return java.util.Optional.of("CDC_READY");
+            return java.util.Optional.empty();
+        });
+        System.out.println(id + " " + outcome + " " + Duration.between(began, Instant.now()) + " " + cdcProgress(control, id));
+        return outcome;
+    }
+
+    private static Map<?, ?> cdcProgress(ControlPlane control, String id) {
+        return (Map<?, ?>) JsonReader.parse(control.sourceRequest("GET", "/api/pipelines/" + id + "/run-progress",
+                null, null, 200).body());
+    }
+
+    private static void observeCapture(MongoConfigurationDomain configuration, NativeSrsDocuments documents, String phase) {
+        for (var chain : documents.miningChainIds()) {
+            var prepared = configuration.capturePreparations().read(documents.scope(), SourceCaptureIdentity.sharedCapture(chain));
+            var notes = configuration.requiredNotes();
+            var token = notes.open(new RequiredNoteOwner(documents.scope().bindingVersion(), "pdk.chain." + chain,
+                    RequiredNoteOwner.Kind.CHAIN, chain, 0));
+            System.out.println(phase + " " + prepared + " epoch=" + documents.chain(chain).get("epoch")
+                    + " consumers=" + documents.consumersOf(chain) + " generation=" + token.generation()
+                    + " origin=" + notes.originIfPresent(token).isPresent());
+        }
+    }
 
     @Test
     void aClearingStopAfterARejectedFirstStartAllowsTheNextStart(@TempDir Path directory) throws Exception {
