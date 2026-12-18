@@ -1,0 +1,63 @@
+name: Register a published Cloud version
+
+on:
+  workflow_dispatch:
+    inputs:
+      release-run:
+        description: Failed Release run ID with a pre-insert registration artifact
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  register:
+    if: github.repository == 'tapstate/tapstate' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: cloud-ghcr-release
+    concurrency:
+      group: tapstate-cloud-release-publication
+      queue: max
+      cancel-in-progress: false
+    env:
+      RELEASE_RUN_ID: ${{ inputs.release-run }}
+    steps:
+      - name: Require a failed Release run from this repository's main branch
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RELEASE_RUN_ID" |
+            jq -er --arg repo "$GITHUB_REPOSITORY" '
+              select(.head_repository.full_name == $repo and .head_branch == "main"
+                and .path == ".github/workflows/release.yml" and .event == "workflow_dispatch"
+                and .status == "completed" and .conclusion == "failure")
+              | "attempt=\(.run_attempt)"' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.release-run }}
+          name: cloud-registration-${{ steps.source.outputs.attempt }}
+          path: ${{ runner.temp }}/registration
+      - name: Verify the published tag and image and register the current release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUD_RELEASE_API_URL: ${{ vars.CLOUD_RELEASE_API_URL }}
+          CLOUD_RELEASE_CODE: ${{ vars.CLOUD_RELEASE_CODE }}
+          CLOUD_CLUSTER_VERSION_RELEASE_TOKEN: ${{ secrets.CLOUD_CLUSTER_VERSION_RELEASE_TOKEN_PROD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/recover-cloud-registration.mjs "$RUNNER_TEMP/registration/cloud-registration.json" | tee -a "$GITHUB_STEP_SUMMARY"
