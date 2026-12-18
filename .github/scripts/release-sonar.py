@@ -96,8 +96,8 @@ def main(operation, tag, sha, key=""):
         raise ValueError("Expected a formal version tag and exact commit SHA.")
     if operation in ("record", "retry"):
         host = urlsplit(os.environ.get("SONAR_HOST_URL", ""))
-        if host.scheme != "https" and host.hostname not in ("localhost", "127.0.0.1", "::1"):
-            raise ValueError("Release SonarQube administration requires HTTPS.")
+        if host.scheme not in ("http", "https") or not host.hostname:
+            raise ValueError("SONAR_HOST_URL must be an HTTP or HTTPS URL with a host.")
         if github("releases/latest")["tag_name"] != tag:
             report(f"Skipped {tag}. It is no longer the latest release.")
             return
