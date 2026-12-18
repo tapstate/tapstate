@@ -26,6 +26,25 @@ finish. A newer PR update can therefore wait for the active run.
 Fork pull requests retain the same tests and explicit missing-secret Sonar
 notice; manual trusted Sonar analysis remains a separate maintainer action.
 
+## Shared Maven dependencies
+
+The default-branch publisher verifies the public Maven repository and the two
+Linux runner architectures. It advances `ci/maven-dependency-cache` only after
+the exact Actions cache generation can be restored and verified. Give this
+branch an active ruleset preventing deletion and non-fast-forward updates.
+The publisher needs ordinary GitHub Actions write access to this reference.
+
+CI and Nightly seal their resolved inputs for each run. Re-running a consumer
+uses that original artifact. Start a new run if the artifact has expired.
+Download receipts and the Maven preparation job report the restored generation.
+
+Use **Publish shared Maven dependencies** on the default branch to refresh,
+resume validated downloads, build from empty, or roll back to the previous
+verified generation. A failed preparation leaves the serving generation active.
+GitHub cache eviction can remove either generation. In that case use a clean
+rebuild to restore the dependency cache. During migration, verify the key and
+SNAPSHOT manifest in PR CI, image smoke, and Nightly before comparing wall time.
+
 ## Prose-only pull requests
 
 The planner uses the classifier and its controls from the event's base commit to

@@ -59,7 +59,7 @@ def check(workflows, contexts, inputs):
         'contract, test, build and image jobs must use the same Java version'
     maven_setup = 'run: bash .github/scripts/setup-ci-maven.sh'
     first_maven_steps = {
-        'snapshot-lock': 'name: Resolve the reactor',
+        'snapshot-lock': 'name: Resolve and seal this run',
         'test-shards': 'name: Build the reactor without running tests',
         'build': 'name: Prepare local artifacts for report generation',
         'image-smoke': 'bash deploy/docker/image-smoke.sh --build',
@@ -72,22 +72,25 @@ def check(workflows, contexts, inputs):
     for role in ('snapshot-lock', 'test-shards', 'build'):
         assert 'Verify exact Java build' in ci[role] and 'java.runtime.version' in ci[role], \
             'each receipt producer must verify the resolved Java build'
-    assert 'mvn -B -T 2 -Dmaven.repo.local="$RUNNER_TEMP/snapshot-m2" -DskipTests install' in ci['snapshot-lock'], \
-        'snapshot inputs must come from a complete reactor preparation'
     lock = ci['snapshot-lock']
-    assert 'ci-maven-cache.sh seed-stable' in lock and 'ci-snapshot-lock.py capture' in lock, \
-        'one fresh dependency resolution must be captured before the workers'
+    assert 'cache-mode: read' in lock and 'uses: ./.github/actions/restore-maven-dependencies' in lock
+    assert 'connector-maven-inputs.sh prepare-ci' in lock and 'connector-maven-inputs.sh verify' in lock
+    assert 'github.run_attempt == 1' in lock and 'overwrite: true' not in lock
     assert 'needs: [shard-plan, snapshot-lock]' in ci['test-shards'], \
-        'workers must wait for the frozen snapshots'
+        'workers must wait for the frozen inputs'
+    for role in ('test-shards', 'build', 'image-smoke'):
+        block = ci[role]
+        assert 'artifact-id: ${{ needs.snapshot-lock.outputs.artifact-id }}' in block
+        assert 'name: ci-snapshot-lock' in block and 'connector-maven-inputs.sh restore' in block, \
+            'every producer must restore the exact input artifact'
+        assert 'MAVEN_ARGS=-nsu --settings' in block
+        assert 'cache: maven' not in block and 'actions/cache/save' not in block
+    assert 'export MAVEN_ARGS="$MAVEN_ARGS -nsu --settings' in ci['test-shards'], \
+        'the test step must retain the snapshot lock and repository policy when it sets test arguments'
     for role in ('test-shards', 'build'):
         block = ci[role]
-        assert 'name: ci-snapshot-lock' in block and 'ci-snapshot-lock.py restore' in block, \
-            'every producer must restore the same snapshot artifact'
-        assert "echo 'MAVEN_ARGS=-nsu'" in block, 'snapshot updates must be suppressed after restore'
-        assert 0 <= block.find('ci-snapshot-lock.py restore') < block.find('ci-build-observation.sh'), \
-            'the lock must be restored before each producer builds'
-    assert 'export MAVEN_ARGS="$MAVEN_ARGS -nsu"' in ci['test-shards'], \
-        'the test step must retain the snapshot lock when it sets test arguments'
+        assert 0 <= block.find('connector-maven-inputs.sh restore') < block.find('ci-build-observation.sh')
+        assert 'cmp "$RUNNER_TEMP/connector-maven/run/snapshots.json"' in block
     assert 'python3 .github/scripts/ci-snapshot-lock-smoke.py' in ci['catalog-scripts'], \
         'snapshot lock controls must run in CI'
     assert not re.search(r'^\s+matrix:', build, re.M), 'build must not be a matrix'
@@ -103,7 +106,9 @@ def check(workflows, contexts, inputs):
         if not re.search(r'^        uses: actions/upload-artifact@v4$|^      - uses: actions/upload-artifact@v4$', step[0], re.M):
             continue
         settings = dict(re.findall(r'^          ([\w-]+): (.+)$', step[0], re.M))
-        if settings.get('name', '').startswith('ci-'):
+        if settings.get('name') == 'ci-snapshot-lock':
+            assert settings.get('overwrite') is None, 'the dependency input must survive every attempt unchanged'
+        elif settings.get('name', '').startswith('ci-'):
             assert settings.get('overwrite') == 'true', 'same-run retries must replace only their named role artifact'
     shards = ci.get('test-shards', '')
     assert 'matrix: ${{ fromJSON(needs.shard-plan.outputs.matrix) }}' in shards, \
@@ -198,16 +203,10 @@ def check(workflows, contexts, inputs):
         and 'run_image_maven mvn -pl app -am -DskipTests package' in inputs['deploy/docker/image-smoke.sh'], \
         'image-smoke must build the actual application through Maven dependency resolution'
     image_smoke = ci['image-smoke']
-    restore = image_smoke.split('uses: actions/cache/restore@v4', 1)
-    save = image_smoke.split('uses: actions/cache/save@v4', 1)
-    assert len(restore) == len(save) == 2, 'image smoke must restore and save its dependency cache'
-    smoke = 'bash deploy/docker/image-smoke.sh --build'
-    assert smoke in restore[1] and smoke in save[0], 'save only after the image checks have passed'
-    path = 'path: ${{ runner.temp }}/image-smoke-m2'
-    assert path in restore[1].split(smoke, 1)[0] and path in save[1], 'restore and save must use the same repository'
-    assert 'key: image-smoke-maven-v1-' in restore[1].split(smoke, 1)[0]
-    assert 'key: ${{ steps.image-maven-cache.outputs.cache-primary-key }}' in save[1]
-    assert 'TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY="$RUNNER_TEMP/image-smoke-m2"' in image_smoke
+    assert 'needs: [shard-plan, snapshot-lock]' in image_smoke
+    assert image_smoke.index('connector-maven-inputs.sh restore') < image_smoke.index('bash deploy/docker/image-smoke.sh')
+    assert 'TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY: ${{ runner.temp }}/m2' in image_smoke
+    assert 'TAPSTATE_IMAGE_SMOKE_SNAPSHOT_LOCK:' in image_smoke
     assert '-Dmaven.repo.local="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:?' in inputs['deploy/docker/image-smoke.sh']
     cloud_context_test = 'io.tapstate.app.CloudClusterContextCarriesTheCurrentEgressAddressIT'
     assert cloud_context_test in shards, 'the Cloud context e2e shard must prepare its release inputs'
@@ -284,16 +283,15 @@ assert contexts, 'required context list is empty'
 check(workflows, contexts, inputs)
 mutations = 0
 for original, replacement in [
-    ('ci-maven-cache.sh seed-stable', 'ci-maven-cache.sh seed'),
-    ('ci-snapshot-lock.py capture', 'echo capture-removed'),
+    ('uses: ./.github/actions/restore-maven-dependencies', 'uses: actions/cache@v4'),
+    ('connector-maven-inputs.sh prepare-ci', 'echo capture-removed'),
     ('needs: [shard-plan, snapshot-lock]', 'needs: [shard-plan]'),
-    ('ci-snapshot-lock.py restore', 'echo restore-removed'),
-    ("echo 'MAVEN_ARGS=-nsu'", 'echo updates-not-suppressed'),
-    ('export MAVEN_ARGS="$MAVEN_ARGS -nsu"', 'echo test-updates-not-suppressed'),
+    ('connector-maven-inputs.sh restore', 'echo restore-removed'),
+    ('MAVEN_ARGS=-nsu --settings', 'MAVEN_ARGS=--settings'),
+    ('export MAVEN_ARGS="$MAVEN_ARGS -nsu --settings', 'export MAVEN_ARGS="$MAVEN_ARGS --settings'),
     ('python3 .github/scripts/ci-snapshot-lock-smoke.py', 'echo snapshot-smoke-removed'),
+    ('artifact-id: ${{ needs.snapshot-lock.outputs.artifact-id }}', 'artifact-id: unrelated'),
     ("java-version: '21.0.13+9.0.LTS'", "java-version: '21.0.12+8.0.LTS'"),
-    ("java-version: '21.0.13+9.0.LTS'\n          cache: maven",
-     "java-version: '21.0.12+8.0.LTS'\n          cache: maven"),
     ('Verify exact Java build', 'Missing exact Java build'),
     ('bash .github/scripts/setup-ci-maven.sh', 'echo missing-maven-setup'),
     (MAVEN_ARGS, ''),

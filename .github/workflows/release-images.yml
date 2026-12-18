@@ -3,6 +3,10 @@ name: Build and smoke release images
 on:
   workflow_call:
     inputs:
+      maven-input-id:
+        description: Exact Maven inputs sealed by the enclosing Nightly suite
+        type: string
+        default: ''
       source-sha:
         required: true
         type: string
@@ -103,11 +107,42 @@ jobs:
         with:
           distribution: temurin
           java-version: "21.0.13+9.0.LTS"
-          cache: maven
+          cache: ${{ inputs.maven-input-id == '' && 'maven' || '' }}
       - name: Verify exact Java build
         shell: bash
         run: |
           java -XshowSettings:properties -version 2>&1 | grep -Fx '    java.runtime.version = 21.0.13+9-LTS'
+      - name: Use the Maven input reader from the active workflow
+        if: inputs.maven-input-id != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-maven-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/connector-maven-inputs.sh
+            /.github/scripts/connector-maven-inputs.py
+            /.github/scripts/setup-ci-maven.sh
+      - name: Set up the pinned reactor Maven
+        if: inputs.maven-input-id != ''
+        run: bash .release-maven-tools/.github/scripts/setup-ci-maven.sh
+      - uses: actions/download-artifact@v4
+        if: inputs.maven-input-id != ''
+        with:
+          artifact-ids: ${{ inputs.maven-input-id }}
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/connector-maven/run
+      - name: Restore the Nightly Maven repository
+        if: inputs.maven-input-id != ''
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          NIGHTLY_MAVEN_USE_PROXY: 'true'
+        run: |
+          bash .release-maven-tools/.github/scripts/connector-maven-inputs.sh restore
+          echo "MAVEN_ARGS=-o --settings $RUNNER_TEMP/connector-maven/mirror-settings.xml -Dmaven.repo.local=$RUNNER_TEMP/m2" >> "$GITHUB_ENV"
       - name: build the boot jar the image ships
         run: mvn -B -pl app -am -DskipTests package
       - name: read the staged Web provenance
@@ -227,6 +262,9 @@ jobs:
       cloud_console_url: ${{ steps.web-provenance.outputs.cloud-console-url }}
       boot_jar_sha256: ${{ steps.web-provenance.outputs.boot-jar-sha256 }}
       sealed_context: ${{ steps.seal.outputs.context }}
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -279,11 +317,42 @@ jobs:
         with:
           distribution: temurin
           java-version: "21.0.13+9.0.LTS"
-          cache: maven
+          cache: ${{ inputs.maven-input-id == '' && 'maven' || '' }}
       - name: Verify exact Java build
         shell: bash
         run: |
           java -XshowSettings:properties -version 2>&1 | grep -Fx '    java.runtime.version = 21.0.13+9-LTS'
+      - name: Use the Maven input reader from the active workflow
+        if: inputs.maven-input-id != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-maven-tools
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/scripts/connector-maven-inputs.sh
+            /.github/scripts/connector-maven-inputs.py
+            /.github/scripts/setup-ci-maven.sh
+      - name: Set up the pinned reactor Maven
+        if: inputs.maven-input-id != ''
+        run: bash .release-maven-tools/.github/scripts/setup-ci-maven.sh
+      - uses: actions/download-artifact@v4
+        if: inputs.maven-input-id != ''
+        with:
+          artifact-ids: ${{ inputs.maven-input-id }}
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/connector-maven/run
+      - name: Restore the Nightly Maven repository
+        if: inputs.maven-input-id != ''
+        env:
+          SOURCE_SHA: ${{ inputs.source-sha }}
+          NIGHTLY_MAVEN_USE_PROXY: 'true'
+        run: |
+          bash .release-maven-tools/.github/scripts/connector-maven-inputs.sh restore
+          echo "MAVEN_ARGS=-o --settings $RUNNER_TEMP/connector-maven/mirror-settings.xml -Dmaven.repo.local=$RUNNER_TEMP/m2" >> "$GITHUB_ENV"
       - name: build the Cloud Web-bearing Boot JAR
         run: mvn -B -pl app -am -DskipTests package
       - name: read the staged Cloud Web provenance

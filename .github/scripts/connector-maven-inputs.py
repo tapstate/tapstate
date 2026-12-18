@@ -114,6 +114,73 @@ def split_snapshots(directory, origins, reference_versions):
     return downloads, aliases
 
 
+
+PUBLIC_REPOSITORIES = {
+    "central": "https://nexus.tapdata.net/repository/maven-central/",
+    "nexus-releases": "https://nexus.tapdata.net/repository/maven-releases/",
+    "nexus-snapshots": "https://nexus.tapdata.net/repository/maven-snapshots/",
+}
+
+
+def remote_files(record):
+    origins = defaultdict(set)
+    installed = set()
+    for line in record.read_text().splitlines():
+        name, separator, origin = line.partition(">")
+        if line.startswith("#") or not separator or not origin.endswith("="):
+            continue
+        if name in {"", ".", ".."} or Path(name).name != name or "\\" in name:
+            raise ValueError(f"Invalid Maven origin entry in {record}")
+        if origin == "=":
+            installed.add(name)
+        else:
+            origins[name].add(origin[:-1])
+    return {name: ids for name, ids in origins.items() if name not in installed}
+
+
+def snapshot_lock(repository, target):
+    entries = {}
+    for record in sorted(repository.rglob("_remote.repositories")):
+        directory = record.parent
+        base_version = directory.name
+        if not base_version.endswith("-SNAPSHOT"):
+            continue
+        group, artifact, _ = directory.relative_to(repository).as_posix().rsplit("/", 2)
+        group = group.replace("/", ".")
+        origins = remote_files(record)
+        timestamp_prefix = base_version.removesuffix("-SNAPSHOT")
+        version_pattern = re.compile(re.escape(timestamp_prefix) + r"-[0-9]{8}\.[0-9]{6}-[0-9]+")
+        for path in sorted(directory.glob("maven-metadata-*.xml")):
+            repo_id = path.name.removeprefix("maven-metadata-").removesuffix(".xml")
+            if repo_id not in PUBLIC_REPOSITORIES:
+                continue
+            metadata = ET.parse(path).getroot()
+            if ((metadata.findtext("groupId"), metadata.findtext("artifactId")) != (group, artifact)
+                    or metadata.findtext("version") not in (None, base_version)):
+                raise ValueError(f"Unexpected Maven SNAPSHOT metadata identity in {path}")
+            values = metadata.findall("versioning/snapshotVersions/snapshotVersion")
+            for value in values:
+                extension = value.findtext("extension") or ""
+                classifier = value.findtext("classifier") or ""
+                resolved = value.findtext("value") or ""
+                if not all(re.fullmatch(r"[A-Za-z0-9_.-]*", item) for item in (classifier, extension)):
+                    raise ValueError(f"Invalid Maven SNAPSHOT metadata in {path}")
+                if not extension or not version_pattern.fullmatch(resolved):
+                    raise ValueError(f"Unresolved Maven SNAPSHOT timestamp in {path}")
+                suffix = (f"-{classifier}" if classifier else "") + f".{extension}"
+                filename = f"{artifact}-{resolved}{suffix}"
+                if repo_id not in origins.get(filename, ()):
+                    continue  # Metadata can advertise extensions unused by this build.
+                selected = directory / filename
+                if not selected.is_file() or selected.is_symlink():
+                    raise ValueError(f"Missing Maven SNAPSHOT file {filename}")
+                coordinate = ":".join((group, artifact, base_version, extension, classifier))
+                entry = {"source": PUBLIC_REPOSITORIES[repo_id], "version": resolved, "sha256": digest(selected)}
+                if coordinate in entries and entries[coordinate] != entry:
+                    raise ValueError(f"Conflicting Maven SNAPSHOT sources for {coordinate}")
+                entries[coordinate] = entry
+    target.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n")
+
 def split(repository, stable, overlay):
     references = defaultdict(set)
     for group, artifact, version in snapshot_references(repository):
@@ -122,40 +189,39 @@ def split(repository, stable, overlay):
         directory = record.parent.relative_to(repository)
         if len(directory.parts) < 3:
             continue
-        origins = {}
-        installed = set()
-        for line in record.read_text().splitlines():
-            if not line.startswith("#") and ">" in line:
-                name, origin = line.split(">", 1)
-                if origin == "=":
-                    installed.add(name)
-                elif origin.endswith("="):
-                    origins.setdefault(name, []).append(line)
+        origins = remote_files(record)
+        if os.environ.get("CONNECTOR_MAVEN_PUBLIC_INPUTS") == "true":
+            origins = {name: ids & PUBLIC_REPOSITORIES.keys() for name, ids in origins.items()}
+            origins = {name: ids for name, ids in origins.items() if ids}
         group, artifact, _ = directory.as_posix().rsplit("/", 2)
         downloads, pinned_aliases = split_snapshots(
-            record.parent, origins.keys() - installed, references[group.replace("/", "."), artifact]
+            record.parent, origins.keys(), references[group.replace("/", "."), artifact]
         )
         records = {}
-        for name, entries in origins.items():
+        for name, repositories in origins.items():
             source = record.parent / name
-            if name in installed or name in pinned_aliases or not source.is_file():
+            if name in pinned_aliases or not source.is_file() or source.is_symlink():
                 continue
+            entries = [f"{name}>{repo_id}=" for repo_id in sorted(repositories)]
             path = directory / name
+            # Resolver materializes this alias from the timestamped file selected by metadata.
+            if os.environ.get("CONNECTOR_MAVEN_PUBLIC_INPUTS") == "true" and dynamic_artifact(path.as_posix()):
+                continue
             target = overlay if name in downloads or dynamic_artifact(path.as_posix()) else stable
             destination = target / path
             destination.parent.mkdir(parents=True, exist_ok=True)
             os.link(source, destination)
             records.setdefault(target, []).extend(entries)
-        if stable in records and not directory.name.endswith("-SNAPSHOT"):
-            for source in record.parent.glob("maven-metadata-*.xml"):
-                if source.name != "maven-metadata-local.xml":
-                    shutil.copyfile(source, stable / directory / source.name)
         for target, entries in records.items():
             (target / directory / record.name).write_text("\n".join(sorted(entries)) + "\n")
-        if overlay in records:
+        if records:
+            metadata_root = overlay if overlay in records else stable
             for source in record.parent.glob("maven-metadata-*.xml"):
-                if source.name != "maven-metadata-local.xml":
-                    shutil.copyfile(source, overlay / directory / source.name)
+                if source.name == "maven-metadata-local.xml":
+                    continue
+                repo_id = source.name.removeprefix("maven-metadata-").removesuffix(".xml")
+                if os.environ.get("CONNECTOR_MAVEN_PUBLIC_INPUTS") != "true" or repo_id in PUBLIC_REPOSITORIES:
+                    shutil.copyfile(source, metadata_root / directory / source.name)
 
 
 def model(overlay):
@@ -196,7 +262,6 @@ def discard_untracked(repository):
 
 
 def mirror_settings(source, target):
-    url = "https://nexus.tapdata.net/repository/maven-central/"
     root = ET.parse(source).getroot() if source.is_file() else ET.Element("settings")
     namespace = root.tag.removesuffix("settings")
     if namespace:
@@ -205,13 +270,14 @@ def mirror_settings(source, target):
     if mirrors is None:
         mirrors = ET.SubElement(root, f"{namespace}mirrors")
     for mirror in list(mirrors):
-        if mirror.findtext(f"{namespace}id") == "central" or mirror.findtext(f"{namespace}mirrorOf") == "central":
+        if (mirror.findtext(f"{namespace}id") in PUBLIC_REPOSITORIES
+                or mirror.findtext(f"{namespace}mirrorOf") in PUBLIC_REPOSITORIES):
             mirrors.remove(mirror)
-    mirror = ET.Element(f"{namespace}mirror")
-    # Maven Resolver tracks both the repository ID and the mirror URL.
-    for name, value in (("id", "central"), ("mirrorOf", "central"), ("url", url)):
-        ET.SubElement(mirror, f"{namespace}{name}").text = value
-    mirrors.insert(0, mirror)
+    for index, (repo_id, url) in enumerate(PUBLIC_REPOSITORIES.items()):
+        mirror = ET.Element(f"{namespace}mirror")
+        for name, value in (("id", repo_id), ("mirrorOf", repo_id), ("url", url)):
+            ET.SubElement(mirror, f"{namespace}{name}").text = value
+        mirrors.insert(index, mirror)
     ET.ElementTree(root).write(target, encoding="utf-8", xml_declaration=True)
 
 
@@ -222,6 +288,8 @@ def main():
         discard_untracked(*paths)
     elif command == "mirror-settings":
         mirror_settings(*paths)
+    elif command == "snapshot-lock":
+        snapshot_lock(*paths)
     elif command == "split":
         split(*paths)
     elif command == "seal":

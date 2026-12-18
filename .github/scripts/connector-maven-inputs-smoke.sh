@@ -119,6 +119,21 @@ with TemporaryDirectory() as directory:
     assert (both_stable / pinned_timestamp).is_file()
     assert (both_overlay / alias).is_file()
 
+    selected = root / "selected.json"
+    (source / cloud / "_remote.repositories").write_text(f"{timestamp.name}>nexus-snapshots=\n")
+    metadata_path = source / cloud / "maven-metadata-nexus-snapshots.xml"
+    metadata_path.write_text(
+        "<metadata><groupId>io.tapstate</groupId><artifactId>cloud-sdk</artifactId>"
+        "<versioning><snapshotVersions><snapshotVersion><extension>pom</extension>"
+        "<value>1-20261125.033402-1</value></snapshotVersion></snapshotVersions></versioning></metadata>"
+    )
+    call("snapshot-lock", source, selected)
+    before = json.loads(selected.read_text())
+    assert before["io.tapstate:cloud-sdk:1-SNAPSHOT:pom:"]["version"] == "1-20261125.033402-1"
+    (source / timestamp).write_text("different remote bytes")
+    call("snapshot-lock", source, selected)
+    assert json.loads(selected.read_text()) != before
+
 print("connector Maven input smoke: timestamp coexistence, repository provenance, model drift and missing dependency passed")
 PY
 python3 -B - "$here/connector-maven-inputs.sh" <<'PY'

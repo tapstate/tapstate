@@ -6,7 +6,7 @@ sha256=(sha256sum)
 if ! command -v sha256sum >/dev/null; then
   sha256=(shasum -a 256)
 fi
-work="$RUNNER_TEMP/connector-maven"
+work="${CONNECTOR_MAVEN_WORK:-$RUNNER_TEMP/connector-maven}"
 cache="$work/cache"
 run="$work/run"
 repo="$work/resolve"
@@ -17,12 +17,40 @@ mkdir -p "$work"
 export MAVEN_OPTS="${MAVEN_OPTS:-} -Djava.io.tmpdir=$RUNNER_TEMP"
 
 settings=
-if [[ "${NIGHTLY_MAVEN_USE_PROXY:-}" == true && ( "$1" == prepare || "$1" == restore ) ]]; then
+if [[ "${NIGHTLY_MAVEN_USE_PROXY:-}" == true && ( "$1" == prepare || "$1" == prepare-ci || "$1" == prepare-image || "$1" == restore || "$1" == seal || "$1" == verify || "$1" == settings ) ]]; then
   settings="$work/mirror-settings.xml"
   "${helper[@]}" mirror-settings "$HOME/.m2/settings.xml" "$settings"
 fi
 
+seal_run() {
+  local assembled="$work/assembled"
+  mkdir -p "$run"
+  mkdir "$assembled"
+  "${helper[@]}" combine "$stable" "$assembled"
+  "${helper[@]}" combine "$overlay" "$assembled"
+  local files=(connector-maven-inputs.tar.gz)
+  if [[ "${CONNECTOR_MAVEN_PUBLIC_INPUTS:-}" == true ]]; then
+    "${helper[@]}" snapshot-lock "$assembled" "$run/snapshots.json"
+    printf '%s\n' "${SHARED_MAVEN_CACHE_KEY:-cold}" > "$run/generation"
+    files+=(snapshots.json generation)
+  fi
+  tar -cf - -C "$assembled" . | gzip -1 > "$run/connector-maven-inputs.tar.gz"
+  printf '%s:%s\n' "$SOURCE_SHA" "$GITHUB_RUN_ID" > "$run/identity"
+  (cd "$run" && "${sha256[@]}" "${files[@]}" > connector-maven-inputs.tar.gz.sha256)
+  rm -rf "$assembled"
+}
+
 case "$1" in
+  settings)
+    test -n "$settings"
+    printf '%s\n' "$settings"
+    exit
+    ;;
+  seal)
+    "${helper[@]}" split "$2" "$stable" "$overlay"
+    seal_run
+    exit
+    ;;
   key)
     {
       git ls-files -z -- '**/pom.xml' pom.xml '.mvn/**' '.github/maven-settings*' \
@@ -45,9 +73,13 @@ case "$1" in
     cd "$run"
     test "$(cat identity)" = "$SOURCE_SHA:$GITHUB_RUN_ID"
     "${sha256[@]}" -c connector-maven-inputs.tar.gz.sha256
+    if [[ -f generation ]]; then
+      printf 'Sealed Maven inputs seeded from %s\n' "$(cat generation)"
+    fi
     if [[ "$1" == restore ]]; then
-      mkdir "$RUNNER_TEMP/m2"
-      tar -xzf connector-maven-inputs.tar.gz -C "$RUNNER_TEMP/m2"
+      destination=${CONNECTOR_MAVEN_DESTINATION:-$RUNNER_TEMP/m2}
+      mkdir "$destination"
+      tar -xzf connector-maven-inputs.tar.gz -C "$destination"
     fi
     exit
     ;;
@@ -57,15 +89,20 @@ case "$1" in
     mkdir -p "$progress/repository"
     if [[ -d "$repo" ]]; then
       "${helper[@]}" split "$repo" "$progress/repository" "$work/progress-overlay"
-    else
+    elif [[ -d "$stable" ]]; then
       cp -a "$stable/." "$progress/repository/"
+    elif [[ -d "$cache/repository" ]]; then
+      cp -a "$cache/repository/." "$progress/repository/"
+    else
+      echo 'No completed Maven downloads are available to retain.'
+      exit 0
     fi
     "${helper[@]}" seal "$progress/repository" "$work/no-overlay" "$progress/manifest.json"
     touch "$progress/retained"
     echo 'saved=true' >> "$GITHUB_OUTPUT"
     exit
     ;;
-  prepare) ;;
+  prepare|prepare-ci|prepare-image) ;;
   *) exit 2 ;;
 esac
 
@@ -93,7 +130,11 @@ run_maven() {
     if LANGUAGE=C timeout --verbose --kill-after=10s "${remaining}s" \
          mvn -B -Dstyle.color=never "$@" > "$work/maven.log" 2>&1; then
       cat "$work/maven.log"
-      return
+      if grep -Ei 'Could not transfer metadata|metadata .*failed to transfer' "$work/maven.log"; then
+        echo "Could not establish current Maven SNAPSHOT metadata." >&2
+        return 1
+      fi
+      return 0
     else
       status=$?
     fi
@@ -143,7 +184,12 @@ PY
 prepare_goals() {
   local tests=e2e/src/test/java/io/tapstate/e2e
   local it_args=()
-  run_maven "$@" -DskipTests clean install || return
+  if [[ "$1" == -o ]]; then
+    run_maven "$@" -DskipTests clean install || return
+  else
+    run_maven "$@" -U -DskipTests clean install || return
+    set -- "$@" -nsu
+  fi
   if [[ -f "$tests/CliOfflineHelpIT.java" ]]; then
     it_args=('-Dit.test=CliOfflineHelpIT#nonHelpArgumentsStillResolveTheServer')
   elif [[ -f "$tests/CliArtifactApplyDeadlineIT.java" ]]; then
@@ -166,6 +212,10 @@ dependency_plugin=$(sed -n 's/.*<plugin.dependency.version>\(.*\)<\/plugin.depen
 failsafe_plugin=$(sed -n 's/.*<plugin.failsafe.version>\(.*\)<\/plugin.failsafe.version>.*/\1/p' pom.xml)
 
 mkdir -p "$repo" "$stable" "$overlay" "$run"
+shared_repository=${CONNECTOR_MAVEN_SHARED_REPOSITORY:-$RUNNER_TEMP/shared-maven-cache/repository}
+if [[ -d "$shared_repository" ]]; then
+  cp -a "$shared_repository/." "$repo/"
+fi
 warm=false
 # Clean rebuilds establish a new baseline once verified. Ignore a progress
 # checkpoint when a newer verified cache has already superseded it.
@@ -185,10 +235,26 @@ elif [[ -f "$cache/manifest.json" ]]; then
   fi
 fi
 
+if [[ "$1" == prepare-ci ]]; then
+  run_maven -U -C -T 2 "-Dmaven.repo.local=$repo" -DskipTests install
+  run_maven -nsu -C -N "-Dmaven.repo.local=$repo" \
+    "org.apache.maven.plugins:maven-dependency-plugin:$dependency_plugin:get" \
+    "-Dartifact=org.apache.maven.surefire:surefire-junit-platform:$failsafe_plugin"
+  exec bash "$0" seal "$repo"
+fi
+if [[ "$1" == prepare-image ]]; then
+  run_maven -U -C "-Dmaven.repo.local=$repo" -pl app -am -DskipTests clean package
+  "${helper[@]}" split "$repo" "$stable" "$overlay"
+  seal_run
+  bash "$0" restore
+  run_maven -o "-Dmaven.repo.local=$RUNNER_TEMP/m2" -pl app -am -DskipTests clean package
+  exit
+fi
+
 if [[ "$warm" == true ]]; then
   while IFS= read -r coordinate; do
     [[ -n "$coordinate" ]] || continue
-    run_maven -C -N "-Dmaven.repo.local=$repo" \
+    run_maven -U -C -N "-Dmaven.repo.local=$repo" \
       "org.apache.maven.plugins:maven-dependency-plugin:$dependency_plugin:get" \
       "-Dartifact=$coordinate" -Dtransitive=false
   done <<< "$coordinates"
@@ -206,14 +272,8 @@ if [[ "$warm" == false ]]; then
   "${helper[@]}" split "$repo" "$stable" "$overlay"
 fi
 
-assembled="$work/assembled"
-mkdir "$assembled"
-"${helper[@]}" combine "$stable" "$assembled"
-"${helper[@]}" combine "$overlay" "$assembled"
-tar -cf - -C "$assembled" . | gzip -1 > "$run/connector-maven-inputs.tar.gz"
-rm -rf "$assembled" "$repo"
-printf '%s:%s\n' "$SOURCE_SHA" "$GITHUB_RUN_ID" > "$run/identity"
-(cd "$run" && "${sha256[@]}" connector-maven-inputs.tar.gz > connector-maven-inputs.tar.gz.sha256)
+seal_run
+rm -rf "$repo"
 
 if [[ "$warm" == false ]]; then
   # Verify the exact shard input in a fresh Maven repository, without reactor artifacts.

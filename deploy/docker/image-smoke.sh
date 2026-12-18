@@ -182,6 +182,11 @@ COMPILER
       --release-version "$RELEASE_VERSION" \
       --output app/target/generated-resources/tapstate-web )
   ( cd "$REPO_ROOT" && run_image_maven mvn -pl app -am -DskipTests package )
+  if [[ -n ${TAPSTATE_IMAGE_SMOKE_SNAPSHOT_LOCK:-} ]]; then
+    python3 "$REPO_ROOT/.github/scripts/connector-maven-inputs.py" snapshot-lock \
+      "$TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY" "$WORK/snapshots-used.json"
+    cmp "$TAPSTATE_IMAGE_SMOKE_SNAPSHOT_LOCK" "$WORK/snapshots-used.json"
+  fi
   bold "building image $IMAGE (docker build -f $DOCKERFILE)…"
   FILES_SHA256="$(sed -n 's/^files.sha256=//p' "$REPO_ROOT/app/target/generated-resources/tapstate-web/META-INF/tapstate-web.properties")"
   ( cd "$REPO_ROOT" && docker build -f "$DOCKERFILE" -t "$IMAGE" \
