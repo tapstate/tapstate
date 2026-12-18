@@ -406,25 +406,39 @@ policy of that environment must allow the selected Tapstate ref.
 
 ## Release freeze and SonarQube baseline
 
-Before enabling this workflow, configure the following in the target repository.
+Before enabling Release, install a dedicated GitHub App on exactly the three
+repositories below. Give it Administration write and Contents read. In each
+repository create a disabled branch ruleset named `release-freeze` with only
+**Restrict updates** on `refs/heads/main`, no exclusions and no bypass actors.
 
-- Create one disabled branch ruleset named `release-freeze`. Include only
-  `refs/heads/main`, exclude nothing, leave the bypass list empty and select
-  only **Restrict updates**. Store its numeric ID in `RELEASE_FREEZE_RULESET_ID`.
-- Restrict the `release-freeze` environment to the main branch. Set its
-  `RELEASE_FREEZE_APP_ID` and `RELEASE_FREEZE_PRIVATE_KEY` secrets for a
-  dedicated GitHub App installed on this repository with Administration write
-  and Contents read. Recovery must run without waiting for human approval.
+Store all three numeric IDs as environment variables in the **release-freeze**
+environment of **tapstate/tapstate**.
+
+| Ruleset repository | Environment variable |
+| --- | --- |
+| tapstate/tapstate | `RELEASE_FREEZE_RULESET_ID` |
+| tapstate/tapstate-web | `RELEASE_FREEZE_WEB_RULESET_ID` |
+| tapstate/tapstate-skills | `RELEASE_FREEZE_SKILLS_RULESET_ID` |
+
+- Restrict that environment to the main branch. Set `RELEASE_FREEZE_APP_ID`
+  and `RELEASE_FREEZE_PRIVATE_KEY` as environment secrets there only. Recovery
+  must run without waiting for human approval.
 - Restrict the `release-sonar` environment to the main branch and supply
   `RELEASE_SONAR_TOKEN` with Browse and Administer on the SonarQube project.
-  Use an HTTPS `SONAR_HOST_URL` in that environment. Only loopback test
-  servers may use HTTP for administration. Ordinary CI keeps the scanner token.
+  Both baseline updates and retries use the HTTP or HTTPS URL configured in
+  `SONAR_HOST_URL`. Prefer HTTPS. HTTP exposes the administrative token in
+  transit unless the transport is protected separately. Ordinary CI keeps
+  the scanner token.
   Verify the project default branch is main and the scanner records the full
   Git revision.
 
-Wait for main CI before dispatching Release. The workflow freezes main and
-compares its HEAD with the dispatch SHA before pinning anything. A different
-HEAD requires a fresh dispatch. With **Check main CI** enabled, it waits up
+Wait for main CI before dispatching Release. The workflow reads the Web and
+Skills main heads, then freezes main in all three repositories before pinning.
+Runtime must match the dispatch SHA. Web and Skills must match their initial
+reads. If a check fails, Release attempts to undo its own restrictions in
+reverse order and stops. A changed head requires a fresh dispatch. Mainline
+releases use the verified commits. Maintenance source selection is unchanged.
+With **Check main CI** enabled, it waits up
 to two hours for the selected push and verifies the required checks. It also
 requires an existing, processed main analysis with an OK gate for the exact
 commit. With the emergency bypass selected, missing analysis evidence leaves
@@ -455,15 +469,22 @@ or use a verified successful analysis of the same SHA for recovery. If neither
 is available, leave the preceding baseline in place and report the gap.
 A retry never scans an older tag or substitutes another revision.
 
+Before reverting the three-repository freeze workflow or removing App access,
+wait for active releases and completion listeners to finish. Verify all three
+rulesets are disabled and absent from the effective rules for main. An older
+Runtime-only listener cannot recover a Web or Skills restriction. If a freeze
+remains, follow the recovery procedure below before changing the installation.
+
 During rollback, retain the rolling main scanner version and the explicit
 baseline. Before restoring a legacy scanner, pause main analysis and reconcile
 the release events and baseline against the published revisions. Reusing a
 release version on a later scan can move its event away from the release SHA.
 
-The restriction remains through approval and cleanup. The workflow and an
+All three restrictions remain through approval and cleanup. The workflow and an
 independent completion listener both release only their own freeze. They
 serialize transitions and store the owner in the active ruleset name
-`release-freeze-<run-id>-<attempt>`. If recovery fails, check that the named
+`release-freeze-<run-id>-<attempt>`. Recovery tries every repository even if
+another is unreachable. In each affected repository, check that the named
 attempt is terminal and no newer attempt holds the restriction. Under
 **Settings > Rules > Rulesets**, disable that exact ruleset and restore its
 name to `release-freeze`. Verify its ID is absent from the active rules for
