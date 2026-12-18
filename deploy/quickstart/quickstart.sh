@@ -772,20 +772,30 @@ ensure_session_signing_key() {
     env_tmp="$(mktemp .env.XXXXXX)" || die "could not save the session signing key"
     env_rc=0
     grep -v '^[[:space:]]*TAPSTATE_QUICKSTART_JWT_SECRET[[:space:]]*=' .env > "$env_tmp" || env_rc=$?
-    if [ "$env_rc" -gt 1 ] || ! printf 'TAPSTATE_QUICKSTART_JWT_SECRET=%s\n' "$secret" >> "$env_tmp" \
-        || ! mv -f "$env_tmp" .env; then
+    if [ "$env_rc" -gt 1 ] || ! printf 'TAPSTATE_QUICKSTART_JWT_SECRET=%s\n' "$secret" >> "$env_tmp"; then
         rm -f "$env_tmp"
         die "could not save the session signing key"
     fi
+    # Only a copy Compose reads back with the new key replaces .env. Dropping lines cannot rewrite every
+    # form Compose accepts -- a quoted value spread over several lines keeps its closing line -- so a copy
+    # it no longer parses, or reads differently, is discarded and .env is left exactly as it was.
+    # Read without this shell's own TAPSTATE_QUICKSTART_JWT_SECRET, which would outrank the copy.
+    if [ "$(unset TAPSTATE_QUICKSTART_JWT_SECRET; session_signing_key --env-file "$env_tmp" 2>/dev/null)" != "$secret" ]; then
+        rm -f "$env_tmp"
+        die "could not add the session signing key to .env, which holds an assignment of TAPSTATE_QUICKSTART_JWT_SECRET this script cannot rewrite; remove it from .env and run again"
+    fi
+    mv -f "$env_tmp" .env || { rm -f "$env_tmp"; die "could not save the session signing key"; }
     # A blank TAPSTATE_QUICKSTART_JWT_SECRET exported in this shell outranks .env.
     [ "$(session_signing_key)" = "$secret" ] \
         || printf '%s\n' "quickstart: TAPSTATE_QUICKSTART_JWT_SECRET is set in this shell and overrides the key in .env;" \
             "            unset it so browser sessions survive a restart." >&2
 }
 
-# The signing key the server would be started with, as Compose resolves it.
+# The signing key the server would be started with, as Compose resolves it; arguments go to Compose.
+# A failed lookup fails here rather than reading as a blank key, so it can never cause a saved key to be replaced.
 session_signing_key() {
-    docker compose config --format json | jq -r '.services.server.environment.TAPSTATE_CONTROL_AUTH_JWTSECRET // empty'
+    compose_json="$(docker compose "$@" config --format json)" || return 1
+    printf '%s' "$compose_json" | jq -r '.services.server.environment.TAPSTATE_CONTROL_AUTH_JWTSECRET // empty'
 }
 
 stop_legacy_server_for_gateway_migration() {

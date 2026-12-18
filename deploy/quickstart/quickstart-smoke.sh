@@ -400,10 +400,19 @@ case "$*" in
   'compose ps -q browser-gateway')
     [ -z "${FAKE_GATEWAY:-}" ] || echo gateway-id
     exit 0 ;;
-  'compose config --format json')
-    # Compose's own reading of the key, reduced to the forms these cases write.
-    key="$(sed -n 's/^[[:space:]]*TAPSTATE_QUICKSTART_JWT_SECRET[[:space:]]*=//p' .env 2>/dev/null | tail -n 1 \
-      | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/')"
+  'compose config --format json'|'compose --env-file '*' config --format json')
+    [ "${FAKE_COMPOSE_CONFIG:-ok}" = ok ] || { echo 'yaml: line 1: did not find expected key' >&2; exit 1; }
+    env_file=.env
+    [ "$2" != --env-file ] || env_file="$3"
+    # Compose refuses a lone quote that closes nothing, as the closing line of a value left behind reads;
+    # after an opening quote with no close on its line, the same quote ends that value instead.
+    awk "/^[A-Z_]+=['\"]\$/ { open = 1; next } /^['\"]\$/ { if (!open) bad = 1; open = 0 } END { exit bad }" \
+      "$env_file" 2>/dev/null || { echo "failed to read $env_file: unexpected character" >&2; exit 1; }
+    # Compose's own reading of the key, reduced to the forms these cases write: an opening quote with no
+    # close on its line is a value that runs on, and here holds nothing but the line break.
+    key="$(sed -n 's/^[[:space:]]*TAPSTATE_QUICKSTART_JWT_SECRET[[:space:]]*=//p' "$env_file" 2>/dev/null | tail -n 1 \
+      | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'$//")"
+    if [ -n "${TAPSTATE_QUICKSTART_JWT_SECRET+set}" ]; then key="$TAPSTATE_QUICKSTART_JWT_SECRET"; fi
     if grep -q 'TAPSTATE_CONTROL_AUTH_JWTSECRET:' docker-compose.yml; then
       jq -n --arg key "$key" '{services: {server: {environment: {TAPSTATE_CONTROL_AUTH_JWTSECRET: $key}}}}'
     else
@@ -1250,6 +1259,30 @@ if [ "$RUN_RC" -eq 0 ] && grep -Eqx 'TAPSTATE_QUICKSTART_JWT_SECRET=[0-9a-f]{64}
   ok "a quoted blank signing key is replaced"
 else
   bad "a quoted blank signing key was kept (rc=$RUN_RC): $(sed 's/=[0-9a-f]\{64\}$/=<key>/' "$RUN/.env" 2>/dev/null)"
+fi
+
+# A blank written as a quoted value over two lines is one Compose reads, but dropping its first line would
+# leave the closing quote behind and a file Compose refuses. The run stops instead and .env is untouched.
+printf "COMPOSE_PROJECT_NAME=demo\nTAPSTATE_QUICKSTART_JWT_SECRET='\n'\n" > "$RUN/.env"
+env_before="$(cat "$RUN/.env")"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -ne 0 ] && [ "$(cat "$RUN/.env")" = "$env_before" ] \
+   && printf '%s' "$RUN_OUT" | grep -q 'remove it from .env and run again' && ! ls "$RUN"/.env.?* >/dev/null 2>&1; then
+  ok "a signing key assignment that cannot be rewritten stops the run and leaves .env as it was"
+else
+  bad "a multi-line blank signing key was not refused cleanly (rc=$RUN_RC): $(cat "$RUN/.env")"
+fi
+printf 'TAPSTATE_QUICKSTART_JWT_SECRET=""\n' > "$RUN/.env"
+RUN_REUSE="$RUN" run_phase_fakes
+
+# A Compose file Compose cannot read is not a blank key: the saved key stays, and the run stops.
+key_before="$(cat "$RUN/.env")"
+FAKE_COMPOSE_CONFIG=broken RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -ne 0 ] && [ "$(cat "$RUN/.env")" = "$key_before" ] \
+   && printf '%s' "$RUN_OUT" | grep -q 'could not read the Compose configuration'; then
+  ok "a Compose configuration that fails to load leaves the saved signing key alone"
+else
+  bad "a failed Compose configuration lookup changed .env or did not stop the run (rc=$RUN_RC)"
 fi
 
 # A read-only .env that already holds a key is only read: the re-run succeeds and the file stays read-only.
