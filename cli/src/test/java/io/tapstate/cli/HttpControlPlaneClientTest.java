@@ -1960,7 +1960,22 @@ class HttpControlPlaneClientTest {
         try {
             assertThat(new HttpControlPlaneClient().status(baseOf(server), "tok", "pl1"))
                     .isEqualTo(new StatusOutcome.NoObservation(new StatusOutcome.StopDetails(
-                            "CLEARING", "io.clear-result-test", "Check the original scope", Map.of("pipeline", "pl1"))));
+                            "CLEARING", "FAILED", "io.clear-result-test", "Check the original scope", Map.of("pipeline", "pl1"))));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void aClearingStopCarriesTheDisplayStateSeparatelyFromTheObservedState() throws Exception {
+        HttpServer server = apiServer("/api/pipelines/pl1/status", 200, """
+                {"pipelineId":"pl1","state":"RUNNING","displayState":"STOPPING","desiredState":"STOPPED",
+                 "observedState":"RUNNING","stopState":"CLEARING"}
+                """, new AtomicReference<>());
+        try {
+            assertThat(new HttpControlPlaneClient().status(baseOf(server), "tok", "pl1"))
+                    .isEqualTo(new StatusOutcome.Found(
+                            "pl1", "RUNNING", null, null, null, Map.of(), Map.of(), "CLEARING", "STOPPING"));
         } finally {
             server.stop(0);
         }
