@@ -111,7 +111,7 @@ def require_main_ancestor(repository, base, tip, error):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('command', choices=['read', 'promote', 'rollback', 'verify'])
+    parser.add_argument('command', choices=['read', 'promote', 'pilot', 'rollback', 'verify'])
     parser.add_argument('--head', default='')
     parser.add_argument('--key')
     parser.add_argument('--digest')
@@ -134,15 +134,20 @@ def main():
         outputs(values)
         return
     metadata = chain.api(repository, '')
-    if os.environ.get('GITHUB_REF') != f"refs/heads/{metadata['default_branch']}" or os.environ.get('GITHUB_EVENT_NAME') not in ('push', 'schedule', 'workflow_dispatch'):
+    default_ref = f"refs/heads/{metadata['default_branch']}"
+    event = os.environ.get('GITHUB_EVENT_NAME')
+    if os.environ.get('GITHUB_REF') != default_ref or event not in ('push', 'schedule', 'workflow_dispatch'):
         raise ValueError('Maven publication requires a trusted default-branch trigger')
-    allowed_workflows = ('maven-dependency-cache.yml', 'nightly-maven-prewarm.yml')
-    allowed_refs = {f"{repository}/.github/workflows/{name}@refs/heads/{metadata['default_branch']}" for name in allowed_workflows}
-    if os.environ.get('GITHUB_WORKFLOW_REF') not in allowed_refs:
+    workflow = os.environ.get('GITHUB_WORKFLOW_REF')
+    publisher = f"{repository}/.github/workflows/maven-dependency-cache.yml@{default_ref}"
+    prewarm = f"{repository}/.github/workflows/nightly-maven-prewarm.yml@{default_ref}"
+    if workflow not in (publisher, prewarm):
         raise ValueError('Maven publication requires the dedicated publisher workflow')
     if head != args.head:
         raise ValueError('Maven publication state advanced')
-    if args.command == 'promote':
+    if args.command == 'pilot' and (event != 'workflow_dispatch' or workflow != publisher or head):
+        raise ValueError('A Maven cache pilot requires a direct manual dispatch before the state ref exists')
+    if args.command in ('promote', 'pilot'):
         item = generation({'key': args.key, 'digest': args.digest, 'source_sha': args.source_sha})
         if not SHA.fullmatch(args.source_sha or '') or args.digest in state['withdrawn']:
             raise ValueError('Invalid or withdrawn Maven candidate')
@@ -163,7 +168,8 @@ def main():
             raise ValueError('Rollback requires the verified previous generation')
         state['withdrawn'] = sorted(set(state['withdrawn'] + [state['current']['digest']]))
         state['current'], state['previous'] = previous, None
-    require_protected_ref(repository)
+    if args.command != 'pilot':
+        require_protected_ref(repository)
     write(repository, args.head, state)
 
 

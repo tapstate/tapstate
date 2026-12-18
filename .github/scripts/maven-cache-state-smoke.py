@@ -60,6 +60,86 @@ class StateTest(unittest.TestCase):
                 state.require_protected_ref('owner/repo')
             state.require_protected_ref('owner/repo')
 
+    def test_manual_pilot_creates_the_first_reference(self):
+        source = 'a' * 40
+        new_head = 'd' * 40
+        key = 'maven-dependencies-v1-pilot'
+        digest = 'b' * 64
+        empty = {'schema': 1, 'current': None, 'previous': None, 'withdrawn': []}
+        verified = {**empty, 'current': {'key': key, 'digest': digest, 'source_sha': source}}
+        environment = {
+            'GITHUB_REPOSITORY': 'owner/repo',
+            'GITHUB_REF': 'refs/heads/main',
+            'GITHUB_EVENT_NAME': 'workflow_dispatch',
+            'GITHUB_WORKFLOW_REF': 'owner/repo/.github/workflows/maven-dependency-cache.yml@refs/heads/main',
+        }
+        args = ['state.py', 'pilot', '--key', key, '--digest', digest, '--source-sha', source]
+        with (
+            patch.dict(os.environ, environment),
+            patch.object(state, 'read', side_effect=[('', copy.deepcopy(empty)), ('', empty), (new_head, verified)]),
+            patch.object(state.chain, 'api', side_effect=[{'default_branch': 'main'}, {'object': {'sha': source}}]),
+            patch.object(state.chain, 'write_api', side_effect=[{'sha': source}, {'sha': source}, {'sha': new_head}]) as write,
+            patch.object(state, 'require_protected_ref') as protection,
+            patch.object(state.subprocess, 'run') as update,
+            patch.object(state, 'outputs') as result,
+            patch('sys.argv', args),
+        ):
+            state.main()
+
+        protection.assert_not_called()
+        self.assertEqual(write.call_args.args[2]['parents'], [])
+        self.assertEqual(update.call_args.args[0], ['gh', 'api', '--method', 'POST', 'repos/owner/repo/git/refs', '--input', '-'])
+        self.assertEqual(json.loads(update.call_args.kwargs['input']), {'ref': f'refs/{state.REF}', 'sha': new_head})
+        result.assert_called_once_with({'head': new_head})
+
+    def test_pilot_refuses_automatic_reusable_and_existing_reference(self):
+        publisher = 'owner/repo/.github/workflows/maven-dependency-cache.yml@refs/heads/main'
+        prewarm = 'owner/repo/.github/workflows/nightly-maven-prewarm.yml@refs/heads/main'
+        for event, workflow, head in (
+            ('push', publisher, ''),
+            ('schedule', publisher, ''),
+            ('workflow_dispatch', prewarm, ''),
+            ('workflow_dispatch', publisher, 'a' * 40),
+        ):
+            environment = {
+                'GITHUB_REPOSITORY': 'owner/repo',
+                'GITHUB_REF': 'refs/heads/main',
+                'GITHUB_EVENT_NAME': event,
+                'GITHUB_WORKFLOW_REF': workflow,
+            }
+            with (
+                self.subTest(event=event, workflow=workflow, head=head),
+                patch.dict(os.environ, environment),
+                patch.object(state, 'read', return_value=(head, {})),
+                patch.object(state.chain, 'api', return_value={'default_branch': 'main'}),
+                patch.object(state, 'write') as write,
+                patch('sys.argv', ['state.py', 'pilot', '--head', head]),
+            ):
+                with self.assertRaisesRegex(ValueError, 'direct manual dispatch before the state ref exists'):
+                    state.main()
+                write.assert_not_called()
+
+    def test_normal_initial_publication_still_checks_protection(self):
+        source = 'a' * 40
+        empty = {'schema': 1, 'current': None, 'previous': None, 'withdrawn': []}
+        environment = {
+            'GITHUB_REPOSITORY': 'owner/repo',
+            'GITHUB_REF': 'refs/heads/main',
+            'GITHUB_EVENT_NAME': 'push',
+            'GITHUB_WORKFLOW_REF': 'owner/repo/.github/workflows/maven-dependency-cache.yml@refs/heads/main',
+        }
+        args = ['state.py', 'promote', '--key', 'maven-dependencies-v1-a', '--digest', 'a' * 64, '--source-sha', source]
+        with (
+            patch.dict(os.environ, environment),
+            patch.object(state, 'read', return_value=('', empty)),
+            patch.object(state.chain, 'api', side_effect=[{'default_branch': 'main'}, {'object': {'sha': source}}, []]),
+            patch.object(state, 'write') as write,
+            patch('sys.argv', args),
+        ):
+            with self.assertRaisesRegex(ValueError, 'Protect ci/'):
+                state.main()
+            write.assert_not_called()
+
     def test_rollback_withdraws_current_and_promote_refuses_it(self):
         a = {'key': 'maven-dependencies-v1-a', 'digest': 'a' * 64}
         b = {'key': 'maven-dependencies-v1-b', 'digest': 'b' * 64}
