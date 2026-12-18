@@ -14,9 +14,11 @@ release=(root/'.github/workflows/release.yml').read_text()
 maven=(root/'.github/workflows/nightly-maven.yml').read_text()
 prewarm=(root/'.github/workflows/nightly-maven-prewarm.yml').read_text()
 reactor=(root/'.github/workflows/reactor-regression.yml').read_text()
+publisher=(root/'.github/workflows/maven-dependency-cache.yml').read_text()
 
 def unscoped_artifacts(text):
-    return (text.replace('${{ env.MAVEN_ARTIFACT_PREFIX }}', '')
+    return (text.replace("${{ inputs.maven-input-id == '' && format('{0}connector-maven-inputs', env.MAVEN_ARTIFACT_PREFIX) || '' }}", 'connector-maven-inputs')
+                .replace('${{ env.MAVEN_ARTIFACT_PREFIX }}', '')
                 .replace('${{ env.NIGHTLY_ARTIFACT_PREFIX }}', '')
                 .replace('${{ needs.plan.outputs.artifact-prefix }}', '')
                 .replace('${{ needs.connector-plan.outputs.artifact-prefix }}', '')
@@ -27,7 +29,7 @@ def check_artifact_names(text):
     assert names
     for name in names:
         if 'connector-maven-inputs' in name:
-            prefixes = ('${{ env.MAVEN_ARTIFACT_PREFIX }}',)
+            prefixes = ('${{ env.MAVEN_ARTIFACT_PREFIX }}', "${{ inputs.maven-input-id == '' && format('{0}connector-maven-inputs', env.MAVEN_ARTIFACT_PREFIX) || '' }}")
         elif 'connector-results-*' in name:
             assert name == "${{ inputs.artifact-lane == '' && 'connector-results-*' || '' }}", name
             continue
@@ -222,21 +224,22 @@ maven, reactor, workflow = map(unscoped_artifacts, (maven, reactor, workflow))
 
 def check_shared_maven(maven, prewarm, nightly, reactor):
     assert "options: [resume, clean]" in prewarm and "default: resume" in prewarm
-    assert "GITHUB_REF" in prewarm and "github.event.repository.default_branch" in prewarm
-    assert "uses: ./.github/workflows/nightly-maven.yml" in prewarm and "uses: ./.github/workflows/nightly-maven.yml" in nightly
+    assert "github.event.repository.default_branch" in prewarm
+    assert "uses: ./.github/workflows/maven-dependency-cache.yml" in prewarm
+    assert "uses: ./.github/workflows/nightly-maven.yml" in nightly
     assert "mode: ${{ inputs.mode }}" in prewarm and "mode: ${{ inputs.mode }}" not in nightly
     assert "needs: [source, maven-inputs]" in nightly and "needs: [prepare, maven-inputs]" in nightly
     assert "github.run_attempt != 1" in maven and "github.run_attempt == 1" in maven
-    assert "if: inputs.mode != 'clean' &&" in maven
-    assert "if: inputs.mode == 'resume'" in maven
-    assert "nightly-reactor-v1-verified-" in maven and "nightly-reactor-v1-progress-" in maven
     assert "name: connector-maven-inputs" in maven and "name: connector-maven-inputs" in reactor
-    assert maven.index("actions/cache/restore@v4") < maven.index("connector-maven-inputs.sh prepare")
-    assert maven.index("connector-maven-inputs.sh prepare") < maven.index("actions/cache/save@v4")
-    assert "if: steps.maven-inputs.outputs.refreshed == 'true'" in maven
-    assert "&& inputs.mode != 'nightly' && steps.maven-inputs.outcome == 'failure'" in maven
+    assert maven.index("restore-maven-dependencies") < maven.index("connector-maven-inputs.sh prepare")
+    assert "cache-mode: read" in maven and "actions/cache/save@" not in maven
+    assert "artifact-ids: ${{ inputs.maven-input-id }}" in reactor
     assert 'connector-maven-inputs.sh restore' in reactor and 'mvn -B -T 2 -o' in reactor
     assert 'MAVEN_ARGS="-o ' in reactor and 'cache: maven' not in reactor
+    assert "group: shared-maven-dependency-publisher" in publisher and "queue: max" in publisher
+    assert "fail-on-cache-miss: true" in publisher and "maven-cache-state.py promote" in publisher
+    assert publisher.index("id: readback") < publisher.index("maven-cache-state.py promote")
+    assert "if: failure() && !cancelled()" in publisher and "shared-maven-progress-" in publisher
 
 def check(text):
     # Conventional top-level job blocks; comments cannot supply an executable gate.
@@ -333,9 +336,7 @@ def check(text):
     assert '-Dit.test=' not in text  # No second selector list can drift from source inventory.
 check(workflow)
 check_shared_maven(maven, prewarm, nightly, reactor)
-for guarded in ("if: inputs.mode != 'clean' &&", "if: inputs.mode == 'resume'",
-                "&& inputs.mode != 'nightly' && steps.maven-inputs.outcome == 'failure'",
-                "if: steps.maven-inputs.outputs.refreshed == 'true'"):
+for guarded in ("github.run_attempt != 1", "github.run_attempt == 1", "cache-mode: read"):
     try:
         check_shared_maven(maven.replace(guarded, "if: always()"), prewarm, nightly, reactor)
     except AssertionError:

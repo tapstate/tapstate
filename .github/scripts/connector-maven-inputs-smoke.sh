@@ -2,6 +2,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 python3 -B - "$here/connector-maven-inputs.py" <<'PY'
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -119,6 +120,23 @@ with TemporaryDirectory() as directory:
     assert (both_stable / pinned_timestamp).is_file()
     assert (both_overlay / alias).is_file()
 
+    selected = root / "selected.json"
+    approved_url = "https://nexus.tapdata.net/repository/maven-snapshots/"
+    origin = f"nexus-snapshots-{hashlib.sha1(approved_url.encode()).hexdigest()}"
+    (source / cloud / "_remote.repositories").write_text(f"{timestamp.name}>{origin}=\n")
+    metadata_path = source / cloud / "maven-metadata-nexus-snapshots.xml"
+    metadata_path.write_text(
+        "<metadata><groupId>io.tapstate</groupId><artifactId>cloud-sdk</artifactId>"
+        "<versioning><snapshotVersions><snapshotVersion><extension>pom</extension>"
+        "<value>1-20261125.033402-1</value></snapshotVersion></snapshotVersions></versioning></metadata>"
+    )
+    call("snapshot-lock", source, selected)
+    before = json.loads(selected.read_text())
+    assert before["io.tapstate:cloud-sdk:1-SNAPSHOT:pom:"]["version"] == "1-20261125.033402-1"
+    (source / timestamp).write_text("different remote bytes")
+    call("snapshot-lock", source, selected)
+    assert json.loads(selected.read_text()) != before
+
 print("connector Maven input smoke: timestamp coexistence, repository provenance, model drift and missing dependency passed")
 PY
 python3 -B - "$here/connector-maven-inputs.sh" <<'PY'
@@ -171,6 +189,10 @@ if [ "$MODE" = transient ] && [ "$(wc -l < "$TEST_LOG" | tr -d ' ')" = 1 ]; then
   echo '[ERROR] Could not transfer artifact from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429'
   exit 1
 fi
+if [ "$MODE" = truncated ] && [ "$(wc -l < "$TEST_LOG" | tr -d ' ')" -eq 1 ]; then
+  echo '[ERROR] Could not transfer artifact from/to central (https://repo.maven.apache.org/maven2): Premature end of Content-Length'
+  exit 1
+fi
 for argument; do
   case "$argument" in
     -Dmaven.repo.local=*) repo=${argument#*=} ;;
@@ -200,7 +222,9 @@ fi
     checkout = root / "checkout"
     scripts = checkout / ".github/scripts"
     scripts.mkdir(parents=True)
-    shutil.copyfile(Path(sys.argv[1]).with_suffix(".py"), scripts / "connector-maven-inputs.py")
+    helper = Path(sys.argv[1])
+    shutil.copyfile(helper.with_suffix(".py"), scripts / "connector-maven-inputs.py")
+    shutil.copyfile(helper.with_name("maven_repository_sources.py"), scripts / "maven_repository_sources.py")
     subprocess.run(["git", "init", "-q", str(checkout)], check=True)
 
     (checkout / "pom.xml").write_text(
@@ -241,6 +265,11 @@ fi
         assert result.returncode == 0, result.stdout + result.stderr
         assert "Retrying with the same repository." in result.stdout
         assert len((run / "calls").read_text().splitlines()) == 7
+
+    truncated, _, result = prepare("truncated", "truncated")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Transient Central transfer failure" in result.stdout
+    assert len((truncated / "calls").read_text().splitlines()) == 7
 
     cold, env, result = prepare("cold", "transient")
     assert result.returncode == 0, result.stdout + result.stderr
