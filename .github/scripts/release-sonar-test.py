@@ -131,12 +131,29 @@ class ReleaseSonarTest(unittest.TestCase):
                 release.main("verify", "v1.0.0", SHA, self.first)
             self.assertFalse(self.server.writes)
 
-    @patch.dict(os.environ, SONAR_HOST_URL="http://example.invalid")
-    def test_administration_refuses_plain_http(self):
-        with patch.object(release, "Sonar") as sonar, patch.object(release, "github") as github:
+    @patch.dict(os.environ, SONAR_TOKEN="fixture")
+    def test_administration_uses_configured_http_or_https(self):
+        for scheme in ("http", "https"):
             for operation in ("record", "retry"):
-                with self.assertRaisesRegex(ValueError, "HTTPS"):
-                    release.main(operation, "v1.0.0", SHA, self.first)
+                host = f"{scheme}://sonar.example.invalid:9000/sonar"
+                with (
+                    self.subTest(operation=operation, scheme=scheme),
+                    patch.dict(os.environ, SONAR_HOST_URL=host),
+                    patch.object(release, "github", side_effect=[dict(tag_name="v1.0.0"), dict(sha=SHA)]),
+                    patch.object(release, "build_opener") as opener,
+                ):
+                    # Stop at the first API request without contacting any server.
+                    opener.return_value.open.side_effect = TimeoutError()
+                    with self.assertRaises(TimeoutError):
+                        release.main(operation, "v1.0.0", SHA, self.first)
+                    request = opener.return_value.open.call_args.args[0]
+                    self.assertEqual(request.full_url.split("?")[0], host + "/api/project_analyses/search")
+
+    def test_administration_rejects_invalid_urls_before_access(self):
+        with patch.object(release, "Sonar") as sonar, patch.object(release, "github") as github:
+            for host in ("ftp://localhost", "https:///missing-host", "sonar.example.invalid"):
+                with patch.dict(os.environ, SONAR_HOST_URL=host), self.assertRaises(ValueError):
+                    release.main("record", "v1.0.0", SHA, self.first)
             sonar.assert_not_called()
             github.assert_not_called()
 

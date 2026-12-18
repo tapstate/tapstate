@@ -425,8 +425,10 @@ environment of **tapstate/tapstate**.
   must run without waiting for human approval.
 - Restrict the `release-sonar` environment to the main branch and supply
   `RELEASE_SONAR_TOKEN` with Browse and Administer on the SonarQube project.
-  Use an HTTPS `SONAR_HOST_URL` in that environment. Only loopback test
-  servers may use HTTP for administration. Ordinary CI keeps the scanner token.
+  Both baseline updates and retries use the HTTP or HTTPS URL configured in
+  `SONAR_HOST_URL`. Prefer HTTPS. HTTP exposes the administrative token in
+  transit unless the transport is protected separately. Ordinary CI keeps
+  the scanner token.
   Verify the project default branch is main and the scanner records the full
   Git revision.
 
