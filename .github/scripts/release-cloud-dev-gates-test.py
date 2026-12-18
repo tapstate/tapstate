@@ -49,11 +49,11 @@ def ancestors(jobs, name, visiting=()):
     return result
 
 
-def simulate_release(workflow, inputs, forced_results=None):
+def simulate_release(workflow, inputs, forced_results=None, *, attempt="1"):
     """Evaluate the release jobs without running their steps or accessing GitHub."""
     jobs = jobs_of(workflow)
     results = {}
-    outputs = {"version": "test-version", "is_latest": "true", "sonar_analysis": "test-analysis"}
+    outputs = {"attempt": "1", "version": "test-version", "is_latest": "true", "sonar_analysis": "test-analysis"}
     for name in TopologicalSorter({name: prerequisites(body) for name, body in jobs.items()}).static_order():
         condition = job_condition(jobs[name])
         cancelled = "cancelled" in results.values()
@@ -63,6 +63,7 @@ def simulate_release(workflow, inputs, forced_results=None):
                 results[name] = "skipped"
                 continue
         expression = condition.replace("always()", "True").replace("cancelled()", str(cancelled))
+        expression = expression.replace("github.run_attempt", repr(attempt))
         expression = re.sub(r"needs\.([\w-]+)\.result", lambda match: repr(results[match[1]]), expression)
         expression = re.sub(r"needs\.version\.outputs\.([\w-]+)", lambda match: repr(outputs[match[1]]), expression)
         expression = re.sub(r"inputs\.([\w-]+)", lambda match: repr(inputs.get(match[1], "")), expression)
@@ -151,6 +152,20 @@ class CloudDevReleaseGatesTest(unittest.TestCase):
                     for name in ("publish", "satellites", "cloud-ghcr", "write-back", "release-sonar"):
                         self.assertEqual("skipped", results[name], name)
                     self.assertEqual("success", results["cleanup"])
+
+    def test_a_refused_publish_rerun_cannot_retire_the_original_pins(self):
+        inputs = {"check-nightly": True, "build-cloud-dev": True}
+        partial = simulate_release(self.workflow, inputs, {"satellites": "failure"})
+        self.assertEqual("success", partial["publish"])
+        self.assertEqual("skipped", partial["cleanup"])
+        # A rejected rerun reuses successful version outputs from attempt 1.
+        retry = simulate_release(self.workflow, inputs, {"publish": "failure"}, attempt="2")
+        self.assertEqual("skipped", retry["cleanup"])
+        self.assertEqual("success", retry["unfreeze"])
+        completed = simulate_release(self.workflow, inputs, attempt="2")
+        self.assertEqual("success", completed["cleanup"])
+        failed = simulate_release(self.workflow, inputs, {"publish": "failure"})
+        self.assertEqual("success", failed["cleanup"])
 
     def test_cleanup_preserves_images_on_rejected_reruns_and_after_publication(self):
         cleanup = jobs_of(self.workflow)["cleanup"]

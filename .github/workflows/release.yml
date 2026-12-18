@@ -1086,8 +1086,9 @@ jobs:
     # before a draft existed, and the cleanup was conditional on a draft having been assembled, so it
     # never started; three branches in three repositories were deleted by hand both times.
     #
-    # The condition carries the one exception rather than leaving it to a reader. A release that
-    # published while its satellites were not finished being tagged still owes them those tags, and
+    # A failed rerun cannot dispose of an earlier attempt's resources. A
+    # successful satellite retry may finish cleanup for its published release.
+    # A release published before its satellites finished still owes them those tags, and
     # their branches are the only remaining record of what the tags were meant to point at. Deleting
     # them there turns a half-finished release into one nobody can finish.
     #
@@ -1098,6 +1099,7 @@ jobs:
     if: >-
       always()
       && needs.version.outputs.version != ''
+      && (github.run_attempt == needs.version.outputs.attempt || needs.publish.result == 'success')
       && !(needs.publish.result == 'success' && needs.satellites.result != 'success')
     runs-on: ubuntu-latest
     permissions:
