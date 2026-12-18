@@ -134,7 +134,9 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
             if(needed>envelope.bytes())allocation.growTo(new ValidationLocalBudget.Amount(needed,envelope.workers(),
                     envelope.connections(),envelope.reads()),1);
             try(var lease=allocation.budget().reserve(new ValidationLocalBudget.Amount(bytes,2*refs.size(),refs.size(),refs.size()))){
-                try{
+                var failure = new ValidationFailureLatch();
+                long count = 0;
+                try {
                     for(var ref:refs){
                         active.run();
                         var table=ref.table();
@@ -149,15 +151,47 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                         unionReaders.add(handle);
                         inputs.add(new ValidationUnionRows.Input(table,key,handle,filter));
                     }
-                    return ValidationUnionRows.count(inputs,mode,active);
-                }finally{
-                    for(var reader:unionReaders)reader.close();
-                    for(var reader:unionReaders)java.util.concurrent.CompletableFuture.allOf(reader.workersExited().toCompletableFuture(),
-                            reader.rowsReleased().toCompletableFuture(),PdkValidationReads.cleanupCompleted(reader).toCompletableFuture()).join();
-                    unionReaders.clear();
+                    count = ValidationUnionRows.count(inputs, mode, active);
+                } catch (RuntimeException | Error failed) {
+                    failure.record(failed);
+                } finally {
+                    drainUnionReaders(failure, inputs.size() < refs.size());
                 }
+                if (failure.get() instanceof Error fatal) throw fatal;
+                if (failure.get() instanceof RuntimeException failed) throw failed;
+                if (failure.get() != null) throw new java.util.concurrent.CompletionException(failure.get());
+                return count;
             }
         }
+
+        private void drainUnionReaders(ValidationFailureLatch failure, boolean incompleteSetup) {
+            try {
+                // A complete set transfers to ValidationUnionRows.count, which closes every input.
+                if (incompleteSetup) {
+                    for (var reader : unionReaders) {
+                        try { reader.close(); }
+                        catch (RuntimeException | Error cleanup) { recordCleanup(failure, cleanup); }
+                    }
+                }
+                for (var reader : unionReaders) {
+                    try {
+                        java.util.concurrent.CompletableFuture.allOf(reader.workersExited().toCompletableFuture(),
+                                reader.rowsReleased().toCompletableFuture(), PdkValidationReads.cleanupCompleted(reader).toCompletableFuture()).join();
+                    } catch (RuntimeException | Error cleanup) {
+                        recordCleanup(failure, cleanup);
+                    }
+                }
+            } finally {
+                unionReaders.clear();
+            }
+        }
+
+        private static void recordCleanup(ValidationFailureLatch failure, Throwable cleanup) {
+            var cause = cleanup instanceof java.util.concurrent.CompletionException && cleanup.getCause() != null
+                    ? cleanup.getCause() : cleanup;
+            if (!failure.record(cause)) ValidationFailureLatch.addContext(failure.get(), cause);
+        }
+
         private ValidationCountScan.Scalar readSingle(int index,boolean source,Runnable guard,ValidationTaskSpec.Table branch){
             require();guard.run();
             if(!reading.compareAndSet(false,true))throw invalid("concurrentRead");
@@ -258,8 +292,7 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                         java.util.concurrent.CompletableFuture.allOf(handle.workersExited().toCompletableFuture(),
                                 handle.rowsReleased().toCompletableFuture(), PdkValidationReads.cleanupCompleted(handle).toCompletableFuture()).join();
                     } catch (java.util.concurrent.CompletionException cleanup) {
-                        var cause = cleanup.getCause() == null ? cleanup : cleanup.getCause();
-                        if (!failure.record(cause)) ValidationFailureLatch.addContext(failure.get(), cause);
+                        recordCleanup(failure, cleanup);
                     } finally {
                         scan.compareAndSet(handle, null);
                     }

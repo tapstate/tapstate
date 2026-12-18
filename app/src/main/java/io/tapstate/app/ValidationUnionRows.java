@@ -31,14 +31,25 @@ final class ValidationUnionRows implements ValidationRowCursor {
     }
 
     static long count(List<Input> inputs,io.tapstate.core.model.WriteMode mode,Runnable guard) {
-        try(var rows=new ValidationUnionRows(inputs,mode!=io.tapstate.core.model.WriteMode.APPEND,guard)){
-            long count=0;
-            while(true){
-                var next=rows.next();
-                if(next.isEmpty())return count;
-                try(var row=next.orElseThrow()){count=ValidationOperatorScan.add(count,1);}
+        var failure = new ValidationFailureLatch();
+        long count = 0;
+        try (var rows = new ValidationUnionRows(inputs, mode != io.tapstate.core.model.WriteMode.APPEND, guard)) {
+            try {
+                while (true) {
+                    var next = rows.next();
+                    if (next.isEmpty()) break;
+                    try (var row = next.orElseThrow()) { count = ValidationOperatorScan.add(count, 1); }
+                }
+            } catch (RuntimeException | Error read) {
+                // Record before close so a fatal cleanup error can supersede an ordinary read failure.
+                failure.record(read);
             }
+        } catch (RuntimeException | Error cleanup) {
+            if (!failure.record(cleanup)) ValidationFailureLatch.addContext(failure.get(), cleanup);
         }
+        if (failure.get() instanceof Error fatal) throw fatal;
+        if (failure.get() instanceof RuntimeException failed) throw failed;
+        return count;
     }
 
     /** Transfer all branches together. Failed group admission must release the cursor immediately. */
@@ -105,7 +116,9 @@ final class ValidationUnionRows implements ValidationRowCursor {
         if(closed)return;
         closed=true;
         var failures=new ValidationFailureLatch();
-        for(var input:inputs)try{input.cursor().close();}catch(RuntimeException|Error failure){failures.record(failure);}
+        for(var input:inputs)try{input.cursor().close();}catch(RuntimeException|Error failure){
+            if (!failures.record(failure)) ValidationFailureLatch.addContext(failures.get(), failure);
+        }
         if(failures.get() instanceof Error fatal)throw fatal;
         if(failures.get() instanceof RuntimeException failure)throw failure;
     }

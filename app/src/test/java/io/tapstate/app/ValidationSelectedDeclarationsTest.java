@@ -1143,27 +1143,80 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void unionCountDrainsBothBranchesAndKeepsTheOriginalReadFailure() {
+        var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                transforms: [{id: merged, type: union, from: [input.orders, input.items]}]
+                serve: {from: merged, sync: [{id: out, source: target, write_mode: upsert, rename: {map: {items: orders}}}]}
+                """, false), List.of(choice("orders")));
+        var id = selected.operatorMappings().getFirst().mappingId();
+        var scope = Mockito.mock(NativeValidationMetadata.Scope.class);
+        Mockito.when(scope.method()).thenReturn(ValidationMethod.COUNT);
+        Mockito.when(scope.declarations()).thenReturn(selected);
+        var hash = "a".repeat(64);
+        var indexes = List.of(new ValidationEvaluation.Index(List.of("id"), true));
+        Mockito.when(scope.operatorModel(any())).thenAnswer(call -> {
+            ValidationTaskSpec.Table table = call.getArgument(0);
+            var field = new io.tapstate.spi.store.SourceField("id", "BIGINT", io.tapstate.core.common.TapstateType.INT64);
+            var model = new io.tapstate.spi.store.SourceTable(table.table(), List.of(field), List.of("id"), List.of());
+            return new NativeValidationMetadata.Side(new PdkValidationReads.Metadata(model,
+                    new PdkValidationReads.Binding("current", "codec")), null, hash);
+        });
+        Mockito.when(scope.inputs(id)).thenReturn(List.of(
+                new ValidationEvaluation.Input("SOURCE", "input", "source_db", "source_schema", "orders",
+                        hash, true, true, false, false, true, true, indexes, "ORDERED_SCAN"),
+                new ValidationEvaluation.Input("DEPENDENCY", "input", "source_db", "source_schema", "items",
+                        hash, true, true, false, false, true, true, indexes, "LOOKUP"),
+                new ValidationEvaluation.Input("TARGET", "target", "target_db", null, "orders",
+                        hash, true, true, false, false, true, true, indexes, "NATIVE_COUNT")));
+        var comparison = ValidationOperatorCompiler.compile(scope, Map.of(), null, List.of(id)).comparison();
+        for (String fault : List.of("receipt", "close", "fatal", "opening")) {
+            var artifact = Mockito.mock(ConnectorRef.class);
+            var plan = countPlan(selected, comparison, null, artifact);
+            var first = Mockito.mock(ValidationReadHandle.class);
+            var second = Mockito.mock(ValidationReadHandle.class);
+            var primary = new TapstateException(ValidationError.READ_FAILED, Map.of("table", "orders"), null);
+            Throwable cleanup = fault.equals("fatal") ? new AssertionError("branch cleanup")
+                    : new IllegalStateException("branch cleanup");
+            Mockito.when(first.next()).thenThrow(primary);
+            try (var reads = Mockito.mockStatic(PdkValidationReads.class)) {
+                for (var cursor : List.of(first, second)) {
+                    if (!fault.equals("receipt")) Mockito.doThrow(cleanup).doNothing().when(cursor).close();
+                    Mockito.when(cursor.workersExited()).thenReturn(CompletableFuture.completedFuture(null));
+                    Mockito.when(cursor.rowsReleased()).thenReturn(CompletableFuture.completedFuture(null));
+                    reads.when(() -> PdkValidationReads.cleanupCompleted(cursor)).thenReturn(fault.equals("receipt")
+                            ? CompletableFuture.failedFuture(cleanup) : CompletableFuture.completedFuture(null));
+                }
+                var scans = reads.<ValidationReadHandle>when(() -> PdkValidationReads.scan(any(), eq(artifact), anyString(),
+                        anyString(), any(), anyList(), eq(false), any(), any(), any(), anyInt(), any(), anyInt(), eq(true)));
+                if (fault.equals("opening")) scans.thenReturn(first).thenThrow(primary);
+                else scans.thenReturn(first, second);
+                var error = catchThrowable(() -> plan.counts().getFirst().source().read(() -> {}));
+                boolean fatal = fault.equals("fatal");
+                assertThat(error).isSameAs(fatal ? cleanup : primary);
+                assertThat(error.getSuppressed()).contains(fatal ? primary : cleanup);
+                for (var cursor : fault.equals("opening") ? List.of(first) : List.of(first, second)) {
+                    Mockito.verify(cursor).close();
+                    Mockito.verify(cursor).workersExited();
+                    Mockito.verify(cursor).rowsReleased();
+                    reads.verify(() -> PdkValidationReads.cleanupCompleted(cursor));
+                }
+            } finally {
+                plan.close();
+            }
+            assertThat(plan.drained()).isTrue();
+        }
+    }
+
     private static void verifyOrderedRootCount(ValidationSelectedDeclarations selected, ValidationTaskSpec comparison,
             io.tapstate.core.sql.JoinPlan join) {
-        var saved = savedCount(selected, comparison);
-        var mapping = comparison.mappings().getFirst();
-        if (join != null) saved.bindJoins(Map.of(mapping.mappingId(), join));
-        var reservation = Mockito.mock(NativeValidationOwnerReservations.Reservation.class, Mockito.RETURNS_DEEP_STUBS);
-        reservation.declarations = saved;
-        Mockito.when(reservation.spec()).thenReturn(new ValidationRunSpec(comparison, ValidationMode.FULL, ValidationMethod.COUNT));
-        Mockito.when(reservation.resources().budget().identity().owner().nodeId()).thenReturn("node");
-        Mockito.when(reservation.resources().budget().envelope().bytes()).thenReturn(64L * 1024 * 1024);
-        // Both fixture resources use the same connector and therefore the same retained artifact.
         var artifact = Mockito.mock(ConnectorRef.class);
-        Mockito.when(artifact.className()).thenReturn("fixture");
-        Mockito.when(artifact.contentHash()).thenReturn(mapping.operator().source().artifactHash());
         var row = Mockito.mock(ValidationRowCursor.Row.class);
         Mockito.when(row.values()).thenReturn(ValidationValues.ownRow(Map.of("id", 7L), ValidationOperatorProgram.ROW));
         var cursor = Mockito.mock(ValidationReadHandle.class);
         Mockito.when(cursor.next()).thenReturn(Optional.of(row)).thenReturn(Optional.empty());
         Mockito.when(cursor.workersExited()).thenReturn(CompletableFuture.completedFuture(null));
         Mockito.when(cursor.rowsReleased()).thenReturn(CompletableFuture.completedFuture(null));
-        var plan = new NativeValidationPdkPlans(ignored -> artifact, java.time.Clock.systemUTC()).prepare(reservation);
+        var plan = countPlan(selected, comparison, join, artifact);
         try (var reads = Mockito.mockStatic(PdkValidationReads.class)) {
             reads.when(() -> PdkValidationReads.scan(any(), eq(artifact), anyString(), eq("orders"), any(), anyList(),
                     eq(false), any(), any(), any(), anyInt(), any())).thenReturn(cursor);
@@ -1180,6 +1233,22 @@ class ValidationSelectedDeclarationsTest {
             plan.close();
         }
         assertThat(plan.drained()).isTrue();
+    }
+
+    private static NativeValidationFullJob.Plan countPlan(ValidationSelectedDeclarations selected,
+            ValidationTaskSpec comparison, io.tapstate.core.sql.JoinPlan join, ConnectorRef artifact) {
+        var saved = savedCount(selected, comparison);
+        var mapping = comparison.mappings().getFirst();
+        if (join != null) saved.bindJoins(Map.of(mapping.mappingId(), join));
+        var reservation = Mockito.mock(NativeValidationOwnerReservations.Reservation.class, Mockito.RETURNS_DEEP_STUBS);
+        reservation.declarations = saved;
+        Mockito.when(reservation.spec()).thenReturn(new ValidationRunSpec(comparison, ValidationMode.FULL, ValidationMethod.COUNT));
+        Mockito.when(reservation.resources().budget().identity().owner().nodeId()).thenReturn("node");
+        Mockito.when(reservation.resources().budget().envelope().bytes()).thenReturn(64L * 1024 * 1024);
+        // Both fixture resources use the same connector and therefore the same retained artifact.
+        Mockito.when(artifact.className()).thenReturn("fixture");
+        Mockito.when(artifact.contentHash()).thenReturn(mapping.operator().source().artifactHash());
+        return new NativeValidationPdkPlans(ignored -> artifact, java.time.Clock.systemUTC()).prepare(reservation);
     }
 
     private static ValidationSavedDeclarations savedCount(ValidationSelectedDeclarations selected, ValidationTaskSpec comparison) {
