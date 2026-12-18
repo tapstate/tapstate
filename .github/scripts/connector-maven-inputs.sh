@@ -2,6 +2,7 @@
 set -euo pipefail
 
 helper=(python3 "$(dirname "$0")/connector-maven-inputs.py")
+transfer_retry=(python3 "$(dirname "$0")/maven-transfer-retry.py")
 sha256=(sha256sum)
 if ! command -v sha256sum >/dev/null; then
   sha256=(shasum -a 256)
@@ -132,7 +133,12 @@ run_maven() {
       remaining=$limit
     fi
     if LANGUAGE=C timeout --verbose --kill-after=10s "${remaining}s" \
-         mvn -B -Dstyle.color=never "$@" > "$work/maven.log" 2>&1; then
+         mvn -B -Dstyle.color=never \
+           -Daether.transport.http.connectTimeout=10000 \
+           -Daether.transport.http.requestTimeout=60000 \
+           -Daether.transport.http.retryHandler.count.central=2 \
+           -Daether.transport.http.retryHandler.intervalMax.central=30000 \
+           "$@" > "$work/maven.log" 2>&1; then
       cat "$work/maven.log"
       if grep -Ei 'Could not transfer metadata|metadata .*failed to transfer' "$work/maven.log"; then
         echo "Could not establish current Maven SNAPSHOT metadata." >&2
@@ -155,22 +161,11 @@ run_maven() {
     if [[ "$attempt" == 3 ]]; then
       return "$status"
     fi
-    if grep -Eq '^\[ERROR\].*from/to central \([^)]*\).*429' "$work/maven.log"; then
-      # Preserve resolved artifacts, including SNAPSHOT selections; expire only failed Central transfers.
-      python3 - "$repo" "$work/maven.log" <<'PY'
-from pathlib import Path
-import re
-import sys
-
-repository, log = map(Path, sys.argv[1:])
-central = {url.replace(":", r"\:") for url in re.findall(
-    r"from/to central \(([^)]*)\).*429", log.read_text())}
-for marker in repository.rglob("*.lastUpdated"):
-    lines = marker.read_text().splitlines(keepends=True)
-    if any("429" in line and any(url in line for url in central) for line in lines):
-        marker.write_text("".join(line for line in lines
-                                  if not any(url in line for url in central)))
-PY
+    if [[ "$offline" == false ]] && "${transfer_retry[@]}" retryable "$work/maven.log"; then
+      if ! "${transfer_retry[@]}" clear "$repo" "$work/maven.log"; then
+        echo 'Warning: could not clear all failed Central markers.' >&2
+      fi
+      echo 'Transient Central transfer failure. Retrying with the same repository.'
       sleep "$((attempt * 5))"
     elif [[ "$timed_out" == true && "$offline" == false ]] &&
          grep -Fq '[INFO] Downloaded from ' "$work/maven.log"; then

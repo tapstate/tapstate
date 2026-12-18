@@ -189,6 +189,10 @@ if [ "$MODE" = transient ] && [ "$(wc -l < "$TEST_LOG" | tr -d ' ')" = 1 ]; then
   echo '[ERROR] Could not transfer artifact from/to central (https://repo.maven.apache.org/maven2): HTTP Status: 429'
   exit 1
 fi
+if [ "$MODE" = truncated ] && [ "$(wc -l < "$TEST_LOG" | tr -d ' ')" -eq 1 ]; then
+  echo '[ERROR] Could not transfer artifact from/to central (https://repo.maven.apache.org/maven2): Premature end of Content-Length'
+  exit 1
+fi
 for argument; do
   case "$argument" in
     -Dmaven.repo.local=*) repo=${argument#*=} ;;
@@ -261,6 +265,11 @@ fi
         assert result.returncode == 0, result.stdout + result.stderr
         assert "Retrying with the same repository." in result.stdout
         assert len((run / "calls").read_text().splitlines()) == 7
+
+    truncated, _, result = prepare("truncated", "truncated")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Transient Central transfer failure" in result.stdout
+    assert len((truncated / "calls").read_text().splitlines()) == 7
 
     cold, env, result = prepare("cold", "transient")
     assert result.returncode == 0, result.stdout + result.stderr

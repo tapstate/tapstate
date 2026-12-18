@@ -203,7 +203,7 @@ def check(workflows, contexts, inputs):
         and 'run_image_maven mvn -pl app -am -DskipTests package' in inputs['deploy/docker/image-smoke.sh'], \
         'image-smoke must build the actual application through Maven dependency resolution'
     image_smoke = ci['image-smoke']
-    assert 'needs: [shard-plan, snapshot-lock]' in image_smoke
+    assert 'needs: [shard-plan, snapshot-lock]' in image_smoke and 'hashFiles(' not in image_smoke
     assert image_smoke.index('connector-maven-inputs.sh restore') < image_smoke.index('bash deploy/docker/image-smoke.sh')
     assert 'TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY: ${{ runner.temp }}/m2' in image_smoke
     assert 'TAPSTATE_IMAGE_SMOKE_SNAPSHOT_LOCK:' in image_smoke
