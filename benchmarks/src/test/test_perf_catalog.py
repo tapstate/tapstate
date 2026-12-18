@@ -26,6 +26,7 @@ SPECIAL_CASES = {
     "join.live.hot-update.standard",
     "nest.live.child-update.standard",
     "nest.live.customer360.sustained",
+    "nest.live.player360.step",
     "nest.snapshot.banking.deep",
     "nest.snapshot.fanout.wide",
     "join.live.hot-update.wide",
@@ -45,8 +46,9 @@ class PerfCatalogTest(unittest.TestCase):
         code = """
 import actions_run, catalog, report, runner, workloads
 cases = catalog.build_catalog()["cases"]
-paused = catalog.read_json(actions_run.SCHEDULED_PAUSES)
-selected = [case for case in cases if f"{case['id']}@{case['case_version']}" not in paused]
+flags, paused = actions_run.scheduled_selection()
+assert all(flag == "--id" for flag in flags[::2]), flags
+selected = runner.select(cases, flags[1::2], [], "all")
 entries, unavailable = workloads.resolve(selected, catalog.read_json(catalog.BENCHMARKS / "cases/formal-workloads.json"),
                             runner.LOAD_DEFAULTS.keys())
 assert not unavailable, unavailable
@@ -56,8 +58,13 @@ manifest = {"batches": [{"index": 0, "entries": entries}], "unallocated": [],
 manifest["manifest_sha256"] = catalog.digest(manifest)
 result = report.reconcile(manifest, [])
 snapshots, cdc = result["snapshot_coverage"], result["cdc_coverage"]
-assert (len(snapshots), len(cdc), len(snapshots.keys() & cdc.keys())) == (37, 29, 0)
-assert "join.snapshot.basic.wide@2" in paused and "join.snapshot.basic.wide" not in snapshots
+primary_counts = len(snapshots), len(cdc), len(snapshots.keys() & cdc.keys())
+assert primary_counts == (38, 29, 0), primary_counts
+assert "join.snapshot.basic.wide" in snapshots
+assert {(case["id"], case["version"]) for case in paused} == {
+    ("join.snapshot.basic.small", 2), ("join.snapshot.basic.standard", 2),
+    ("nest.live.player360.step", 1),
+}
 assert "join.lifecycle.release.standard" in cdc
 """
         subprocess.run([sys.executable, "-B", "-c", code], cwd=BENCHMARKS, check=True)
@@ -92,7 +99,8 @@ assert "join.lifecycle.release.standard" in cdc
         self.assertEqual(nest_related, nest_only)
         filter_only = {case["id"] for case in self.cases.values() if case["group"] == "filter"}
         filter_related = {case["id"] for case in self.cases.values() if "filter" in case["operators"]}
-        self.assertEqual(filter_related - filter_only, {"mixed.snapshot.double-map.standard"})
+        self.assertEqual(filter_related - filter_only,
+                         {"mixed.snapshot.double-map.standard", "nest.live.player360.step"})
         self.assertEqual(
             self.cases["mixed.snapshot.double-map.standard"]["operators"], ["map", "filter", "js"]
         )
@@ -153,7 +161,7 @@ assert "join.lifecycle.release.standard" in cdc
         self.assertIn("Group children independently", description)
         self.assertIn("Both all inputs are consumed", description)
         self.assertIn(self.cases[case_id]["definition_sha256"], description)
-        self.assertIn("69 registered cases", catalog_tool.render_markdown(self.catalog))
+        self.assertIn("70 registered cases", catalog_tool.render_markdown(self.catalog))
         invalid = subprocess.run(
             [sys.executable, str(CATALOG), "--case", "missing-case"],
             text=True, capture_output=True, check=False,

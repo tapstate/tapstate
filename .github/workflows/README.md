@@ -10,10 +10,9 @@ trigger policy or test ownership must retain those regressions.
 Pull requests and pushes to `main` run all discovered unit and architecture
 tests plus the integration methods, examples, and classes in
 [`ci-fast-integration.json`](../ci-fast-integration.json). New integration
-tests join full regression automatically. Release SonarQube dispatches on
-version tags use the same test selection as pushes to `main`. The workflow
-builds coverage at the tagged commit and checks the quality gate for that
-version. Ordinary manual CI runs the full reactor, including on tags.
+tests join full regression automatically. Release reuses the existing main
+analysis. Ordinary manual CI runs the full reactor, including on tags, and
+tag runs leave SonarQube main unchanged.
 Automatic feature-branch testing runs on pull request creation
 and updates.
 This avoids a second suite both when a pull request already exists and when it
@@ -146,8 +145,8 @@ workflow, which validates the pinned backend, Web commit and patch version.
 Release still builds and checks the pinned
 CLI/MCP, OP/Cloud and distribution artifacts.
 
-Release temporarily omits the separate required-main-CI status lookups in its
-pin and gates jobs. The complete Nightly evidence gate must pass before release builds start.
+Release checks required main CI during pinning when enabled. The selected
+Nightly evidence gate must pass before release builds start.
 
 For a pre-merge OP candidate, select the Runtime work branch and pass the
 matching full Web commit SHA as `candidate-op-web-sha` in Nightly Feature Test. It runs the same
@@ -294,6 +293,19 @@ The helper is loaded from the workflow's commit in a separate sparse checkout,
 so selecting an earlier product commit does not lose the notification tooling.
 The approved image and its source revision still come from the selected release.
 
+The registration step uses the workflow token to read GitHub Latest. It makes
+at most three GET attempts on temporary failures, with a maximum wait of 60
+seconds per retry. A longer server delay or an unexplained 403 stops the check.
+Only a failed GitHub read before the catalog POST produces a recovery artifact.
+
+To recover that failure, first verify the version is absent from the Cloud
+catalog. Within seven days, run **Register a published Cloud version** on
+`main` with the failed Release run ID. The workflow uses the final failed
+attempt's registration inputs and the same publication queue. It verifies
+the tag commit, public image digest, channel and Latest before sending one
+catalog request. Check the registration receipt and the active catalog.
+If the original POST may have reached Cloud, reconcile the entry manually.
+
 ## Cloud cluster dev images
 
 `release.yml` calls `cloud-cluster-dev.yml` after all release gates pass, using
@@ -392,6 +404,72 @@ digest reference to update the selected Cluster. It uses the same
 `cloud-ghcr-dev` environment and Public `tapstate-cloud` package, so the branch
 policy of that environment must allow the selected Tapstate ref.
 
+## Release freeze and SonarQube baseline
+
+Before enabling this workflow, configure the following in the target repository.
+
+- Create one disabled branch ruleset named `release-freeze`. Include only
+  `refs/heads/main`, exclude nothing, leave the bypass list empty and select
+  only **Restrict updates**. Store its numeric ID in `RELEASE_FREEZE_RULESET_ID`.
+- Restrict the `release-freeze` environment to the main branch. Set its
+  `RELEASE_FREEZE_APP_ID` and `RELEASE_FREEZE_PRIVATE_KEY` secrets for a
+  dedicated GitHub App installed on this repository with Administration write
+  and Contents read. Recovery must run without waiting for human approval.
+- Restrict the `release-sonar` environment to the main branch and supply
+  `RELEASE_SONAR_TOKEN` with Browse and Administer on the SonarQube project.
+  Use an HTTPS `SONAR_HOST_URL` in that environment. Only loopback test
+  servers may use HTTP for administration. Ordinary CI keeps the scanner token.
+  Verify the project default branch is main and the scanner records the full
+  Git revision.
+
+Wait for main CI before dispatching Release. The workflow freezes main and
+compares its HEAD with the dispatch SHA before pinning anything. A different
+HEAD requires a fresh dispatch. With **Check main CI** enabled, it waits up
+to two hours for the selected push and verifies the required checks. It also
+requires an existing, processed main analysis with an OK gate for the exact
+commit. With the emergency bypass selected, missing analysis evidence leaves
+the baseline unchanged and produces a warning. Never substitute another SHA.
+Older maintenance lines skip the baseline update. A maintenance patch becoming
+Latest needs the same exact main analysis to advance the baseline. If it has
+only maintenance CI, the normal analysis check stops before publication.
+The emergency option leaves the mandatory maintenance branch checks in place.
+
+Main CI uses a rolling `main-SNAPSHOT` version so that subsequent scans preserve
+the published version events. After publication, Release verifies Latest and
+the tag commit, records the version on the captured analysis and sets
+`SPECIFIC_ANALYSIS`. The next ordinary scan measures changes since that
+analysis. No additional CI dispatch or scan runs for this step.
+
+For a failed update, use **Retry the published SonarQube baseline** on main
+with the published tag, full SHA and analysis UUID from the original summary.
+If the emergency bypass had no analysis UUID, supply the tag and SHA after a
+matching successful main analysis becomes available. A missing or expired
+analysis cannot be replaced by a different revision. The retry has no publishing
+steps. Superseded versions do not change the baseline.
+
+Keep the captured analysis available through approval and recovery. Release
+rechecks the UUID and gate after approval, before pushing the image. If the
+analysis has expired, stop and obtain fresh main CI evidence before dispatch.
+After publication, restore the original analysis from retained SonarQube data
+or use a verified successful analysis of the same SHA for recovery. If neither
+is available, leave the preceding baseline in place and report the gap.
+A retry never scans an older tag or substitutes another revision.
+
+During rollback, retain the rolling main scanner version and the explicit
+baseline. Before restoring a legacy scanner, pause main analysis and reconcile
+the release events and baseline against the published revisions. Reusing a
+release version on a later scan can move its event away from the release SHA.
+
+The restriction remains through approval and cleanup. The workflow and an
+independent completion listener both release only their own freeze. They
+serialize transitions and store the owner in the active ruleset name
+`release-freeze-<run-id>-<attempt>`. If recovery fails, check that the named
+attempt is terminal and no newer attempt holds the restriction. Under
+**Settings > Rules > Rulesets**, disable that exact ruleset and restore its
+name to `release-freeze`. Verify its ID is absent from the active rules for
+main and that existing branch protections still apply. Never disable other
+rulesets. Use a fresh dispatch for a new attempt before publication.
+
 ## Maintenance releases
 
 Prepare the maintenance branch first. After the reviewed backports have landed
@@ -428,6 +506,21 @@ leaves **Maintenance tag** empty and selects the bump.
   write-back PR updates the pins. Once the tag is an ancestor of `main`, a
   mainline `patch` counts up from it. For example, bringing `v0.9.2` into
   `main` lets the next mainline patch use `v0.9.3`.
+
+## Nightly shared delivery
+
+When a pull request also delivers independently tracked Nightly issues, list
+the member issues in the pull request description using `Refs #123`. The
+Development primary follows the normal pull request process. After merge,
+reconcile the registered members in Nightly using the exact merge commit and
+the original target inventory. A passing ordinary PR check does not close
+those members.
+
+Maintainers can manually dispatch Shared delivery verification from the
+published PR branch to inspect JUnit reports for a previously approved target
+scope. This optional evidence workflow does not feed docs-impact or the normal
+merge checks. Its review artifact includes per-issue advisory results and a
+legacy-format draft for the corresponding candidate when all cases pass.
 
 ## Test placement
 

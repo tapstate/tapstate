@@ -717,6 +717,20 @@
       },
       "version": 2
     },
+    "nest.live.player360.step@1": {
+      "definition_sha256": "d93de031f34e7b6c71afa791a3326fa951da1e01879934b87e9a3ad9c9c87b42",
+      "load": {
+        "backlog_events": 6000,
+        "measurement_seconds": 70,
+        "mix": null,
+        "rate": 25,
+        "repeats": 3,
+        "rows": 28000,
+        "timeout_seconds": 900,
+        "warmup_seconds": 10
+      },
+      "version": 1
+    },
     "nest.snapshot.banking.deep@2": {
       "definition_sha256": "5534bb5bdb1548c46878d064d2e8b08c78bdc957c4c2e2a53e6b44951bc45886",
       "load": {

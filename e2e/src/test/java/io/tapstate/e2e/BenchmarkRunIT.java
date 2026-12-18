@@ -98,7 +98,7 @@ class BenchmarkRunIT {
             var entry = value.asDocument();
             var definition = entry.getDocument("case");
             var required = new java.util.LinkedHashSet<>(List.of(text(definition, "source")));
-            if (RelationalNestBenchmark.applies(definition)) {
+            if (RelationalNestBenchmark.applies(definition) || Player360Benchmark.applies(definition)) {
                 required.add("mongodb");
                 var scenario = definition.getDocument("workload_spec").getDocument("scenario");
                 scenario.getArray("additional_source_connectors").forEach(
@@ -144,10 +144,13 @@ class BenchmarkRunIT {
             String scenario = definition.getString("spec").getValue();
             boolean slowTarget = scenario.equals("specs/copy-slow-target.json");
             boolean relational = RelationalNestBenchmark.applies(definition);
-            BenchmarkOperators operators = relational || text(definition, "group").equals("copy")
+            boolean player360 = Player360Benchmark.applies(definition);
+            BenchmarkOperators operators = relational || player360 || text(definition, "group").equals("copy")
                     ? null : new BenchmarkOperators(definition, number(entry, "rows"), false);
             if (relational) {
                 RelationalNestBenchmark.run(entry, artifacts, folder, evidence);
+            } else if (player360) {
+                Player360Benchmark.run(entry, artifacts, folder, evidence);
             } else if (connector.equals("dummy")) {
                 evidence.stage = "snapshot";
                 runDummy(entry, artifact, folder, evidence, false);
@@ -511,9 +514,11 @@ class BenchmarkRunIT {
             evidence.result.put("effective_input_rows", rowCounts);
             String caseId = text(definition, "id");
             boolean pacedBulk = text(entry, "scale").equals("formal") && PACED_BULK_CASES.contains(caseId);
+            boolean catchUp = pacedBulk && SLOW_TARGET.equals(caseId);
             int batchSize = pacedBulk && LARGE_SOURCE_BATCH_CASES.contains(caseId) ? 96 : 32;
             var generator = new MongoWorkloadGenerator(sourceDb, recipe, text(evidence.request, "run_id"), batchSize);
-            if (pacedBulk) generator.enablePacedBulkWrites();
+            if (catchUp) generator.enablePacedBulkCatchUp();
+            else if (pacedBulk) generator.enablePacedBulkWrites();
             if (Boolean.getBoolean("tapstate.benchmarks.cdc-pacing-trace")) {
                 evidence.result.put("source_pacing_trace", generator.pacingTrace());
             }
@@ -527,7 +532,10 @@ class BenchmarkRunIT {
                     "replica_set", settings.replicaSet(), "write_concern", settings.writeConcern(),
                     "pre_images", settings.preImages(), "batch_size", settings.batchSize(),
                     "string_base_lengths", settings.stringBaseLengths()));
-            if (pacedBulk) databaseConditions.put("source_pacing_protocol", MongoWorkloadGenerator.PACED_BULK_PROTOCOL);
+            if (pacedBulk) {
+                databaseConditions.put("source_pacing_protocol", catchUp
+                        ? MongoWorkloadGenerator.PACED_BULK_CATCH_UP_PROTOCOL : MongoWorkloadGenerator.PACED_BULK_PROTOCOL);
+            }
             evidence.result.put("database_conditions", databaseConditions);
             evidence.phase("prepare", preparing);
             var source = sourceDb.getCollection(RECORDS, BsonDocument.class);
@@ -1538,7 +1546,9 @@ class BenchmarkRunIT {
                     });
         }
         Map<String, BsonDocument> nestInitial = nestLatency ? operators.expected(source) : Map.of();
-        var nestCounterStart = nestLatency ? BenchmarkNestLiveLatency.counter(control, PIPELINE) : null;
+        var nestCounterStart = nestLatency
+                ? awaitInitialNestCounter(entry, Instant.now(), () -> BenchmarkNestLiveLatency.counter(control, PIPELINE))
+                : null;
         var nestWarmBoundary = new BenchmarkNestLiveLatency.CountBoundary[1];
         if (nestLatency) {
             evidence.result.put("nest_live_initial_roots",
@@ -1928,6 +1938,17 @@ class BenchmarkRunIT {
         var values = entry.getArray("mix");
         return new WorkloadRecipe.Mix(values.get(0).asInt32().getValue(), values.get(1).asInt32().getValue(),
                 values.get(2).asInt32().getValue());
+    }
+
+    static BenchmarkNestLiveLatency.Counter awaitInitialNestCounter(BsonDocument entry, Instant readyAt,
+            Supplier<BenchmarkNestLiveLatency.Counter> sample) {
+        var initial = new BenchmarkNestLiveLatency.Counter[1];
+        // A stored sample from before the confirmed readiness readback can omit its last target write.
+        waitFor(entry, "timestamped Nest counter after readiness", () -> {
+            initial[0] = sample.get();
+            return !initial[0].observedAt().isBefore(readyAt);
+        });
+        return initial[0];
     }
 
     private static BenchmarkNestLiveLatency.CountBoundary reconcileNestCount(BsonDocument entry, ControlPlane control,

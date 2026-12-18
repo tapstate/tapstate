@@ -32,9 +32,11 @@ final class DraftModelWorker implements AutoCloseable {
     private boolean lastWasRetry;
     private volatile boolean closed;
     private final DraftSourceDependencies sources = new DraftSourceDependencies();
+    private final java.util.Set<String> basePipelines = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private Thread watcher;
     private Thread discoveries;
     private Thread definitions;
+    private Thread pipelines;
     private Thread worker;
     private Thread expiry;
 
@@ -50,6 +52,8 @@ final class DraftModelWorker implements AutoCloseable {
                 watch("source discoveries", retry -> followSources(store.schemas().watchPublications(), retry)));
         definitions = Thread.ofVirtual().name("draft-source-definitions").start(() ->
                 watch("source definitions", retry -> followSources(store.drafts().watchSourceDefinitions(), retry)));
+        pipelines = Thread.ofVirtual().name("draft-pipeline-definitions").start(() ->
+                watch("pipeline definitions", retry -> followPipelines(store.drafts().watchPipelineDefinitions(), retry)));
         worker = Thread.ofVirtual().name("draft-model-derive").start(this::work);
         expiry = Thread.ofVirtual().name("draft-model-expiry").start(this::expire);
     }
@@ -122,6 +126,27 @@ final class DraftModelWorker implements AutoCloseable {
         }
     }
 
+    private void followPipelines(io.tapstate.spi.store.SchemaStore.PublicationFeed feed, FeedRetry retry)
+            throws InterruptedException {
+        try (feed) {
+            retry.connected(System.nanoTime());
+            for (var id : List.copyOf(basePipelines)) enqueue(id);
+            while (!closed) {
+                for (var id : feed.poll()) {
+                    if (basePipelines.contains(id)) enqueue(id);
+                }
+            }
+        }
+    }
+
+    private void updateBasePipeline(String id, PipelineDraft draft) {
+        if (draft != null && draft.baseArtifactHash() != null) {
+            basePipelines.add(id);
+        } else {
+            basePipelines.remove(id);
+        }
+    }
+
     private void enqueue(String id) throws InterruptedException {
         synchronized (inbox) {
             while (!closed && !inbox.contains(id) && inbox.size() >= CAPACITY) inbox.wait();
@@ -178,6 +203,7 @@ final class DraftModelWorker implements AutoCloseable {
                 try {
                     var draft = store.drafts().get(id);
                     sources.update(id, draft.orElse(null));
+                    updateBasePipeline(id, draft.orElse(null));
                     if (draft.isPresent()) {
                         retry = new DraftModelRefresh(store.draftModels(), planner, clock).refresh(draft.get());
                         pruning.add(id);
@@ -246,6 +272,7 @@ final class DraftModelWorker implements AutoCloseable {
         if (watcher != null) watcher.interrupt();
         if (discoveries != null) discoveries.interrupt();
         if (definitions != null) definitions.interrupt();
+        if (pipelines != null) pipelines.interrupt();
         if (worker != null) worker.interrupt();
         if (expiry != null) expiry.interrupt();
         synchronized (inbox) { inbox.notifyAll(); }
