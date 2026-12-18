@@ -517,9 +517,11 @@ class BenchmarkRunIT {
             evidence.result.put("effective_input_rows", rowCounts);
             String caseId = text(definition, "id");
             boolean pacedBulk = text(entry, "scale").equals("formal") && PACED_BULK_CASES.contains(caseId);
+            boolean catchUp = pacedBulk && SLOW_TARGET.equals(caseId);
             int batchSize = pacedBulk && LARGE_SOURCE_BATCH_CASES.contains(caseId) ? 96 : 32;
             var generator = new MongoWorkloadGenerator(sourceDb, recipe, text(evidence.request, "run_id"), batchSize);
-            if (pacedBulk) generator.enablePacedBulkWrites();
+            if (catchUp) generator.enablePacedBulkCatchUp();
+            else if (pacedBulk) generator.enablePacedBulkWrites();
             if (Boolean.getBoolean("tapstate.benchmarks.cdc-pacing-trace")) {
                 evidence.result.put("source_pacing_trace", generator.pacingTrace());
             }
@@ -533,7 +535,10 @@ class BenchmarkRunIT {
                     "replica_set", settings.replicaSet(), "write_concern", settings.writeConcern(),
                     "pre_images", settings.preImages(), "batch_size", settings.batchSize(),
                     "string_base_lengths", settings.stringBaseLengths()));
-            if (pacedBulk) databaseConditions.put("source_pacing_protocol", MongoWorkloadGenerator.PACED_BULK_PROTOCOL);
+            if (pacedBulk) {
+                databaseConditions.put("source_pacing_protocol", catchUp
+                        ? MongoWorkloadGenerator.PACED_BULK_CATCH_UP_PROTOCOL : MongoWorkloadGenerator.PACED_BULK_PROTOCOL);
+            }
             evidence.result.put("database_conditions", databaseConditions);
             evidence.phase("prepare", preparing);
             var source = sourceDb.getCollection(RECORDS, BsonDocument.class);

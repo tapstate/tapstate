@@ -119,6 +119,13 @@ record PipelineStatusResponse(
                 LastIncrementalEventResponse.of(status.lastIncrementalEvent()));
     }
 
+    PipelineStatusResponse withClearingPlan(io.tapstate.control.core.PipelineObservationQueryService.ClearingPlan clearing) {
+        return new PipelineStatusResponse(pipelineId, state, displayState, failure, observedAt, observedAgeMillis,
+                desiredState, observedState, hasArtifact, ExecutionPlanResponse.of(clearing.plan()),
+                clearing.awaitingRebalance().isEmpty() ? null : clearing.awaitingRebalance(),
+                intentReadFailure, connectorVersions, stopState, lastIncrementalEvent);
+    }
+
     PipelineStatusResponse withConnectorVersions(List<ConnectorUsageQuery.Version> versions) {
         return new PipelineStatusResponse(pipelineId, state, displayState, failure, observedAt, observedAgeMillis,
                 desiredState, observedState, hasArtifact, plan, awaitingRebalance, intentReadFailure,

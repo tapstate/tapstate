@@ -164,9 +164,13 @@ class VerificationDraft(unittest.TestCase):
 
     def render(self, candidate):
         self.output = Path(self.evidence.parent) / f"review-{len(list(self.evidence.parent.glob('review-*')))}"
+        target = dict(module="app", kind="it", **{"class": "io.tapstate.ExampleIT"},
+                      name="verify(boolean)[1]", method="verify")
         with patch.object(self.verifier, "snapshot", return_value=candidate), \
+             patch.object(self.verifier, "resolve_targets", return_value={self.target: target}), \
+             patch.object(self.verifier.subprocess, "check_output", return_value=HEAD), \
              patch.dict(os.environ, dict(GITHUB_RUN_ID="100", GITHUB_RUN_ATTEMPT="2")):
-            self.verifier.report(self.plan, self.evidence, self.output)
+            self.verifier.report(self.plan, self.evidence.parent, self.evidence, self.output)
 
     def test_rendered_receipt_reuses_exact_instance_across_issues(self):
         self.record([("verify(boolean)[1]", ""), ("verify(boolean)[2]", "")])
@@ -176,6 +180,27 @@ class VerificationDraft(unittest.TestCase):
         self.assertEqual(draft["results"]["11"], draft["results"]["12"])
         self.assertEqual(set(draft["results"]["11"]), {self.target})
         self.assertTrue(draft["results"]["11"][self.target]["evidence"].endswith("/100/attempts/1"))
+
+    def test_candidate_input_cannot_remap_the_approved_junit_instance(self):
+        self.record([("verify(boolean)[2]", "")])
+        path = self.evidence / "targets.json"
+        targets = self.verifier.load(path)
+        targets[self.target]["name"] = "verify(boolean)[2]"
+        self.verifier.dump(path, targets)
+        with self.assertRaisesRegex(ValueError, "inventory differs"):
+            self.render(self.plan)
+        self.assertFalse((self.output / "verification-draft.json").exists())
+        self.assertEqual(self.verifier.load(self.output / "acceptance.json")["status"], "execution_error")
+
+    def test_advisory_report_has_exact_per_issue_results(self):
+        self.record([("verify(boolean)[1]", "")])
+        self.render(self.plan)
+        result = self.verifier.load(self.output / "acceptance.json")
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["candidate"], self.plan)
+        self.assertEqual(result["attempt"], 1)
+        self.assertEqual(result["issues"]["11"], dict(primary=True, targets={self.target: "passed"}))
+        self.assertEqual(result["issues"]["12"], dict(primary=False, targets={self.target: "passed"}))
 
     def test_refuses_missing_skipped_failed_and_duplicate_instances(self):
         examples = {
@@ -199,7 +224,8 @@ class VerificationDraft(unittest.TestCase):
         (self.evidence / "execution.json").unlink()
         with self.assertRaises(FileNotFoundError):
             self.render(self.plan)
-        self.assertEqual(list(self.output.iterdir()), [])
+        self.assertEqual(list(self.output.iterdir()), [self.output / "acceptance.json"])
+        self.assertEqual(self.verifier.load(self.output / "acceptance.json")["status"], "execution_error")
 
     def test_stale_candidate_or_scope_never_produces_draft(self):
         self.record([("verify(boolean)[1]", "")])
@@ -226,9 +252,9 @@ class VerificationDraft(unittest.TestCase):
             return state if path.endswith(f"/pulls/{PR}") else [[]]
 
         with patch.dict(self.verifier.GATE, gh=github):
-            self.assertIsNone(self.verifier.snapshot(REPO, PR))
+            self.assertEqual(self.verifier.candidate(REPO, PR), ("ordinary", None))
             state["body"] = gate.INTENT
-            self.assertIsNone(self.verifier.snapshot(REPO, PR))
+            self.assertEqual(self.verifier.candidate(REPO, PR), ("missing_scope", None))
 
     def test_manual_dispatch_requires_the_published_pull_request_branch(self):
         state = dict(state="open", body="", user=dict(login="maintainer"),

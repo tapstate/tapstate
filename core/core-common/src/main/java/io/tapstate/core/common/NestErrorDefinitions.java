@@ -101,6 +101,9 @@ public final class NestErrorDefinitions {
     public static final ProductErrorDefinition LEAF_DEPARTURE_LIMIT_EXCEEDED =
             DEFINITIONS.define(40, Severity.ERROR, Set.of("namespace", "key", "departures", "limit"));
 
+    public static final ProductErrorDefinition ROOT_DELETE_UNPROVEN =
+            DEFINITIONS.define(41, Severity.ERROR, Set.of("node"));
+
     private NestErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {
