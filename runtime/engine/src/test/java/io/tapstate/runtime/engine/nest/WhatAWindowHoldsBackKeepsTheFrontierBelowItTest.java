@@ -12,6 +12,7 @@ import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.model.EmbedAs;
 import io.tapstate.core.model.TransformBody;
@@ -117,11 +118,11 @@ class WhatAWindowHoldsBackKeepsTheFrontierBelowItTest {
                         Map.of(POLICIES, new ChainPosition(at(seq), null))), seq);
     }
 
-    private void feed(AssemblerProcessor processor, int ordinal, Object... items) {
+    private List<Object> feed(AssemblerProcessor processor, int ordinal, Object... items) {
         TestInbox inbox = new TestInbox();
         inbox.queue().addAll(Arrays.asList(items));
         processor.process(ordinal, inbox);
-        drained();
+        return drained();
     }
 
     /** What this level promises on the policies chain after a bound far above it arrives on that edge. */
@@ -144,6 +145,79 @@ class WhatAWindowHoldsBackKeepsTheFrontierBelowItTest {
         List<Object> out = new ArrayList<>();
         outbox.drainQueueAndReset(0, out, false);
         return out;
+    }
+
+    @Test
+    void replayedRootDeletionMustReachTheBusinessKeyBeforeItsBound() throws Exception {
+        var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of());
+        var first = throttled().withOutputTargets(List.of(target));
+        var key = List.of("C1");
+        var deletion = Envelope.delete(1, CUSTOMERS, row("customer_id", "C1"), null)
+                .withPosition(new ChainPosition(at(1), "delete"));
+        feed(first, ROOT_ROWS, customer(0, "C1").withSrcPos("insert"));
+        assertThat(store.load(key).outputHistory().outputs().get(target).values()).isEqualTo(Map.of("name", "Ada"));
+        var sent = feed(first, ROOT_ROWS, deletion);
+        assertThat(sent).singleElement().isInstanceOfSatisfying(Envelope.class, event -> {
+            assertThat(event.op()).isEqualTo(Op.DELETE);
+            assertThat(event.before()).isEqualTo(Map.of("name", "Ada"));
+            assertThat(event.positions()).isEqualTo(deletion.positions());
+        });
+
+        // Lose the first output before the target sees it. Only the persisted root survives.
+        var bytes = StateWaveSize.encode(store.load(key));
+        var restored = (RootAssembly) NestStateMapStore.decodeState("doc", bytes);
+        store.save(key, restored);
+        var restarted = throttled().withOutputTargets(List.of(target));
+        var inbox = new TestInbox(List.of(deletion));
+        restarted.process(ROOT_ROWS, inbox);
+        assertThat(inbox).isEmpty();
+        var bound = new Watermark(FrontierOrders.pack(CUSTOMERS, at(1)), AXES.axisOf(CUSTOMERS));
+        assertThat(restarted.tryProcessWatermark(ROOT_ROWS, bound)).isTrue();
+        assertThat(drained()).as("Unconfirmed root delete lost before its replay bound")
+                .containsSubsequence(sent.getFirst(), bound);
+    }
+
+    @Test
+    void aLegacyInvisibleRootCannotProveWhetherItsDeletionWasWritten() throws Exception {
+        var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of());
+        byte[] bytes;
+        try (var fixture = getClass().getResourceAsStream("/nest-v1-invisible-root.golden")) {
+            bytes = java.util.Base64.getMimeDecoder().decode(fixture.readAllBytes());
+        }
+        var root = (RootAssembly) NestStateMapStore.decodeState("doc", bytes);
+        assertThat(root.rootDeletion()).isNull();
+        assertThat(root.outputHistory().outputs().get(target).values()).isEmpty();
+        var decodedBeforeReplay = StateWaveSize.encode(root);
+        store.save(List.of("C1"), root);
+        var restarted = throttled().withOutputTargets(List.of(target));
+        var deletion = Envelope.delete(1, CUSTOMERS, row("customer_id", "C1"), null)
+                .withPosition(new ChainPosition(at(1), "delete"));
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> feed(restarted, ROOT_ROWS, deletion))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
+                        error -> assertThat(error.code()).isEqualTo(NestError.ROOT_DELETE_UNPROVEN));
+        assertThat(drained()).isEmpty();
+        assertThat(StateWaveSize.encode(store.load(List.of("C1")))).isEqualTo(decodedBeforeReplay);
+    }
+
+    @Test
+    void aRootThatWasNeverVisibleCanSettleItsReplayedDeletionWithoutWriting() throws Exception {
+        var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of());
+        var filter = new NestBinding.OutputStage("hidden", () -> ignored -> List.of());
+        var first = throttled().withOutputTargets(List.of(target)).withOutputStages(List.of(filter));
+        var key = List.of("C1");
+        var deletion = Envelope.delete(1, CUSTOMERS, row("customer_id", "C1"), null)
+                .withPosition(new ChainPosition(at(1), "delete"));
+        feed(first, ROOT_ROWS, customer(0, "C1").withSrcPos("insert"));
+        assertThat(feed(first, ROOT_ROWS, deletion)).noneMatch(Envelope.class::isInstance);
+        var bytes = StateWaveSize.encode(store.load(key));
+        store.save(key, (RootAssembly) NestStateMapStore.decodeState("doc", bytes));
+        var restarted = throttled().withOutputTargets(List.of(target)).withOutputStages(List.of(filter));
+        var replay = feed(restarted, ROOT_ROWS, deletion);
+        var bound = new Watermark(FrontierOrders.pack(CUSTOMERS, at(1)), AXES.axisOf(CUSTOMERS));
+        assertThat(restarted.tryProcessWatermark(ROOT_ROWS, bound)).isTrue();
+        replay.addAll(drained());
+        assertThat(replay).noneMatch(Envelope.class::isInstance).contains(bound);
     }
 
     @Test
