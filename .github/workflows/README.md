@@ -467,6 +467,12 @@ or use a verified successful analysis of the same SHA for recovery. If neither
 is available, leave the preceding baseline in place and report the gap.
 A retry never scans an older tag or substitutes another revision.
 
+Before reverting the three-repository freeze workflow or removing App access,
+wait for active releases and completion listeners to finish. Verify all three
+rulesets are disabled and absent from the effective rules for main. An older
+Runtime-only listener cannot recover a Web or Skills restriction. If a freeze
+remains, follow the recovery procedure below before changing the installation.
+
 During rollback, retain the rolling main scanner version and the explicit
 baseline. Before restoring a legacy scanner, pause main analysis and reconcile
 the release events and baseline against the published revisions. Reusing a

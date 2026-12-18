@@ -41,7 +41,9 @@ jobs:
       attempt: ${{ github.run_attempt }}
       web_sha: ${{ steps.transition.outputs.web_sha }}
       skills_sha: ${{ steps.transition.outputs.skills_sha }}
-    timeout-minutes: 5
+    # Allow for 17 acquisition calls and 12 rollback calls at 15 seconds each,
+    # plus checkout, token creation and runner overhead.
+    timeout-minutes: 10
     concurrency:
       group: release-freeze-transitions
       queue: max
