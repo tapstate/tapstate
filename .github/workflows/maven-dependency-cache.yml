@@ -23,9 +23,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Refresh dependencies, rebuild from empty, resume downloads, or roll back
+        description: Refresh, rebuild, resume, roll back, or publish the first generation for a pilot
         type: choice
-        options: [refresh, clean, resume, rollback]
+        options: [refresh, clean, resume, rollback, pilot]
         default: refresh
 
 permissions:
@@ -52,12 +52,23 @@ jobs:
         env:
           MODE: ${{ inputs.mode || 'refresh' }}
         run: |
-          case "$MODE" in refresh|clean|resume|rollback) ;; *) exit 2 ;; esac
+          case "$MODE" in refresh|clean|resume|rollback|pilot) ;; *) exit 2 ;; esac
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - id: state
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/maven-cache-state.py read
+      - name: Require a direct manual first publication for the pilot
+        if: inputs.mode == 'pilot'
+        env:
+          STATE_HEAD: ${{ steps.state.outputs.head }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ||
+                "$GITHUB_WORKFLOW_REF" != "$GITHUB_REPOSITORY/.github/workflows/maven-dependency-cache.yml@$GITHUB_REF" ||
+                -n "$STATE_HEAD" ]]; then
+            echo '::error::The Maven cache pilot requires a direct manual dispatch before the state ref exists.'
+            exit 1
+          fi
 
   prepare:
     if: inputs.mode != 'rollback'
@@ -211,5 +222,10 @@ jobs:
             test "$PREVIOUS_HIT" = true
             python3 .github/scripts/maven-cache-state.py rollback --head "$EXPECTED_HEAD" --verified-key "$PREVIOUS_KEY" --verified-digest "$PREVIOUS_DIGEST"
           else
-            python3 .github/scripts/maven-cache-state.py promote --head "$EXPECTED_HEAD" --key "$KEY" --digest "$DIGEST" --source-sha "$SOURCE_SHA"
+            promotion_args=(--head "$EXPECTED_HEAD" --key "$KEY" --digest "$DIGEST" --source-sha "$SOURCE_SHA")
+            if [[ "$MODE" == pilot ]]; then
+              python3 .github/scripts/maven-cache-state.py pilot "${promotion_args[@]}"
+            else
+              python3 .github/scripts/maven-cache-state.py promote "${promotion_args[@]}"
+            fi
           fi

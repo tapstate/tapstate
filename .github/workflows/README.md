@@ -30,9 +30,16 @@ notice; manual trusted Sonar analysis remains a separate maintainer action.
 
 The default-branch publisher verifies the public Maven repository and the two
 Linux runner architectures. It advances `ci/maven-dependency-cache` only after
-the exact Actions cache generation can be restored and verified. Give this
-branch an active ruleset preventing deletion and non-fast-forward updates.
-The publisher needs ordinary GitHub Actions write access to this reference.
+the exact Actions cache generation can be restored and verified. Recurring
+publication and rollback require an active ruleset preventing deletion and
+non-fast-forward updates. The publisher needs GitHub Actions write access to
+this reference.
+
+For an initial cache measurement before the ruleset is active, manually run
+**Publish shared Maven dependencies** on the default branch with mode **pilot**.
+The verified generation is published only by creating a state reference that
+does not yet exist. Keep the reference intact while collecting evidence. Enable
+the ruleset before publishing another generation or rolling back.
 
 CI and Nightly seal their resolved inputs for each run. Re-running a consumer
 uses that original artifact. Start a new run if the artifact has expired.
