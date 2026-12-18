@@ -131,6 +131,45 @@ class MongoCacheSchemaStoreIT {
         });
     }
 
+    @Test void exactObservationJoinsOnlyTheRequestedTablesPublishedRequiredKeys() {
+        withFixture(f -> {
+            var key = List.of("tenant", "number");
+            var table = new SourceTable("orders",
+                    key.stream().map(name -> new SourceField(name, "bigint", TapstateType.INT64)).toList(),
+                    List.of(), List.of(new SourceIndex("uq_order", key, true)), null, List.of(key));
+            var peer = new SourceTable("returns", table.fields(), List.of(), table.indexes());
+            var source = new DiscoveredSourceModel("src", "mysql", 1L, new SourceModel(List.of(peer, table)));
+            var store = f.store();
+            var provenance = new SchemaStore.Provenance("a".repeat(64), "b".repeat(64));
+            var version = "pdk-validation-model-v1:" + "c".repeat(64);
+            store.save(source, provenance, Map.of("orders", version));
+            var timeout = Duration.ofSeconds(3);
+            SchemaStore.TableObservation observed;
+            f.database.runCommand(new Document("profile", 2));
+            try {
+                observed = store.observedTable("src", "orders", provenance, timeout).orElseThrow();
+            } finally {
+                f.database.runCommand(new Document("profile", 0));
+            }
+            var reads = f.database.getCollection("system.profile")
+                    .find(new Document("ns", f.database.getName() + ".source_schemas"))
+                    .into(new ArrayList<>()).stream().filter(row -> row.containsKey("docsExamined")).toList();
+            assertThat(reads).extracting(row -> ((Number) row.get("docsExamined")).intValue())
+                    .containsExactlyInAnyOrder(1, 1, 2);
+            assertThat(observed.modelVersion()).isEqualTo(version);
+            assertThat(observed.table()).isEqualTo(table);
+            assertThat(store.observedTable("src", "returns", provenance, timeout).orElseThrow().table()).isEqualTo(peer);
+            var evidence = new Document("_id", ".src." + observed.generation() + ".1");
+            f.rows().updateOne(evidence, new Document("$set", new Document("name", "returns")));
+            assertUnreadable(() -> store.observedTable("src", "orders", provenance, timeout));
+            f.rows().updateOne(evidence, new Document("$set", new Document("name", "orders")
+                    .append("requiredUniqueKeys", List.of(List.of("x".repeat(64 * 1024))))));
+            assertThat(store.observedTable("src", "orders", provenance, timeout)).isEmpty();
+            f.rows().deleteOne(evidence);
+            assertThat(store.observedTable("src", "orders", provenance, timeout).orElseThrow().table().requiredUniqueKeys()).isEmpty();
+        });
+    }
+
     @Test void oldNativeReadersSeeCanonicalTablesAndNewReadersJoinOnlyTheirPublishedEvidence() {
         withFixture(f -> {
             var key = List.of("tenant", "number");

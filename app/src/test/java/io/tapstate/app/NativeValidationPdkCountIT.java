@@ -1530,7 +1530,12 @@ class NativeValidationPdkCountIT {
         verify(mysql, method, stringIdentifiers, RangeFixture.NONE);
     }
 
-    private enum RangeFixture { NONE, FILTER, FILTER_THEN_NEST }
+    private enum RangeFixture { NONE, FILTER, FILTER_THEN_NEST, UNIQUE_FILTER }
+
+    @Test @Timeout(180)
+    void aRequiredMysqlUniqueIndexCanProveAnIntegerRangeBeyondThePrimaryKey() throws Exception {
+        verify(true, ValidationMethod.COUNT, false, RangeFixture.UNIQUE_FILTER);
+    }
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"true,FILTER", "false,FILTER", "false,FILTER_THEN_NEST"})
@@ -1549,8 +1554,12 @@ class NativeValidationPdkCountIT {
             else sql.withEnv("POSTGRES_PASSWORD",PASSWORD).withEnv("POSTGRES_USER","validation").withEnv("POSTGRES_DB",DB)
                     .waitingFor(Wait.forLogMessage(".*database system is ready to accept connections.*\\n",2));
             sql.start();
+            var rangeOrders = range == RangeFixture.UNIQUE_FILTER
+                    ? "CREATE TABLE orders (id BIGINT PRIMARY KEY, amount BIGINT NOT NULL, UNIQUE KEY by_amount(amount));"
+                        + " INSERT INTO orders VALUES (1,9),(2,10),(3,11);"
+                    : "CREATE TABLE orders (amount BIGINT PRIMARY KEY); INSERT INTO orders VALUES (9),(10),(11);";
             var statement = range != RangeFixture.NONE
-                    ? "CREATE TABLE orders (amount BIGINT PRIMARY KEY); INSERT INTO orders VALUES (9),(10),(11);"
+                    ? rangeOrders
                         + "CREATE TABLE items (id BIGINT PRIMARY KEY, parent BIGINT NOT NULL); INSERT INTO items VALUES (1,10),(2,10);"
                     : count
                     ?"CREATE TABLE orders (id BIGINT PRIMARY KEY); CREATE TABLE empty_orders (id BIGINT PRIMARY KEY); CREATE TABLE items (id BIGINT PRIMARY KEY); INSERT INTO orders VALUES (1),(2),(3); INSERT INTO items VALUES(9);"

@@ -137,6 +137,24 @@ class NativeValidationMetadataTest {
         return ValidationSavedDeclarations.inspect(new ValidationTaskStore.Inputs(snapshot, 1, canonical), "target");
     }
 
+    @Test void uniqueKeyEvidenceNeedsTheCurrentCompleteIndexInTheSameOrder() {
+        var key = List.of("tenant", "id");
+        var fields = key.stream().map(name -> new SourceField(name, "bigint", TapstateType.INT64)).toList();
+        var indexes = List.of(new SourceIndex("uk", key, true));
+        var table = new SourceTable("orders", fields, List.of(), indexes, null, List.of(key));
+        var plain = new SourceTable("orders", fields, List.of(), indexes);
+        var provenance = new SchemaStore.Provenance("a".repeat(64), "b".repeat(64));
+        var observed = new SchemaStore.TableObservation(table, "generation", provenance, "version");
+        var unknown = new SchemaStore.TableObservation(plain, "generation", provenance, "version");
+        var current = List.of(new ValidationEvaluation.Index(key, false));
+        assertThat(NativeValidationMetadata.withCurrentIndexes(observed, current)).isEqualTo(observed);
+        assertThat(NativeValidationMetadata.withCurrentIndexes(unknown, current)).isEqualTo(unknown);
+        assertThat(NativeValidationMetadata.withCurrentIndexes(observed, List.of())).isEqualTo(unknown);
+        assertThat(NativeValidationMetadata.withCurrentIndexes(observed,
+                List.of(new ValidationEvaluation.Index(key.reversed(), false)))).isEqualTo(unknown);
+        assertThat(NativeValidationMetadata.modelBytes(table)).isGreaterThan(NativeValidationMetadata.modelBytes(plain));
+    }
+
     @Test void numericMetadataChargesOwnedPrecisionRatherThanAFixedGuess(){
         var bound=new BigDecimal(BigInteger.ONE.shiftLeft(8*1024*1024));
         var numeric=new NumericType(null,true,false,null,bound.negate(),bound,null,null);

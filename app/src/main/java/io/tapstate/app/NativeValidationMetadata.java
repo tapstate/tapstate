@@ -198,6 +198,7 @@ final class NativeValidationMetadata {
                 nestContributions = new HashMap<>();
         io.tapstate.core.sql.JoinPlan join(String id) { return joins.get(id); }
         private final Map<ValidationTaskSpec.Table,Optional<SchemaStore.TableObservation>> cachedModels = new HashMap<>();
+        private final Map<ValidationTaskSpec.Table, List<ValidationEvaluation.Index>> currentIndexes = new HashMap<>();
         private final Map<String,List<ValidationEvaluation.Input>> operatorInputs = new HashMap<>();
         List<ValidationEvaluation.Input> inputs(String id) { require(); return operatorInputs.getOrDefault(id,List.of()); }
         private long artifactBytes,modelBytes,relationshipBytes;private boolean closed,returned;
@@ -326,6 +327,7 @@ final class NativeValidationMetadata {
                     var item = facts.tables().get(table.table());
                     var resource = StoredArtifacts.requireSource(artifactStore,table.sourceId());
                     var keys = item.declaredKeys().stream().map(index -> new ValidationEvaluation.Index(index.fields(),index.primary())).toList();
+                    currentIndexes.put(table, keys);
                     String role = inputs.size() == entry.getValue().size()-1 ? "TARGET" : inputs.isEmpty() ? "SOURCE" : "DEPENDENCY";
                     for (var index : keys) for (var field : index.fields()) bytes += 128L + 2L*field.length();
                     if (bytes > 8L * 1024 * 1024) throw limit("operatorInputs");
@@ -477,7 +479,7 @@ final class NativeValidationMetadata {
                 var found = schemas.get().observedTable(key.sourceId(), key.table(), expected, remaining);
                 require();
                 found.ifPresent(value -> charge(value.table()));
-                return found;
+                return found.map(value -> withCurrentIndexes(value, currentIndexes.getOrDefault(key, List.of())));
             });
         }
         private Map<String,Side> observations(Map<String,ValidationTaskSpec.Table> inputs,Map<ValidationTaskSpec.Table,Side> shared){
@@ -560,10 +562,22 @@ final class NativeValidationMetadata {
             retiring.forEach(ValidationMemberResources.Probe::close);releaseIfDone();
         }
         private void releaseIfDone(){
-            boolean release;synchronized(this){release=closed&&!returned&&active.isEmpty();if(release){returned=true;selected=null;artifactStore=null;projections=Map.of();artifacts.clear();results.clear();relations.clear();cachedModels.clear();operatorInputs.clear();}}
+            boolean release;synchronized(this){release=closed&&!returned&&active.isEmpty();if(release){returned=true;selected=null;artifactStore=null;projections=Map.of();artifacts.clear();results.clear();relations.clear();cachedModels.clear();currentIndexes.clear();operatorInputs.clear();}}
             if(release){frame.close();var failed=failure.get();if(failed==null)released.complete(null);else released.completeExceptionally(failed);}
         }
     }
+    static SchemaStore.TableObservation withCurrentIndexes(SchemaStore.TableObservation observed,
+            List<ValidationEvaluation.Index> indexes) {
+        var table = observed.table();
+        if (table.requiredUniqueKeys().isEmpty()) return observed;
+        var current = table.requiredUniqueKeys().stream()
+                .filter(key -> indexes.stream().anyMatch(index -> index.fields().equals(key))).toList();
+        if (current.size() == table.requiredUniqueKeys().size()) return observed;
+        var filtered = new SourceTable(table.name(), table.fields(), table.primaryKey(), table.indexes(),
+                table.approximateRowCount(), current);
+        return new SchemaStore.TableObservation(filtered, observed.generation(), observed.provenance(), observed.modelVersion());
+    }
+
     static long modelBytes(SourceTable model){
         long bytes=256L+2L*model.name().length();
         if(model.fields().size()>4096||model.primaryKey().size()>4096||model.indexes().size()>128)throw limit("modelMetadata");
@@ -579,6 +593,10 @@ final class NativeValidationMetadata {
         for(var index:model.indexes()){
             if(index.fields().size()>4096)throw limit("modelMetadata");bytes+=128L+2L*index.name().length();modelBound(bytes);
             for(var field:index.fields()){bytes+=64L+2L*field.length();modelBound(bytes);}
+        }
+        for (var key : model.requiredUniqueKeys()) {
+            bytes += 64L;
+            for (var field : key) bytes += 64L + 2L * field.length();
         }
         modelBound(bytes);return bytes;
     }

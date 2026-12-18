@@ -10,6 +10,7 @@ import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.DiscoveredSourceModel;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SchemaStore;
+import io.tapstate.spi.store.SourceTable;
 import org.bson.Document;
 
 import java.util.ArrayList;
@@ -181,19 +182,23 @@ final class MongoCacheSchemaStore implements SchemaStore {
             var order = ordinals.getInteger(hash);
             if (order == -1) return Optional.empty();
             if (order < 0 || order >= envelope.getInteger("tableCount")) throw unreadable(id);
-            var filter = scoped(new Document("_id", tableKey(id, generation, order)).append(GENERATION, generation)
-                    .append("order", order).append("name", name));
+            String key = tableKey(id, generation, order);
+            // Read the exact pair in one snapshot and keep the original aggregate response bound.
+            var filter = scoped(new Document("_id", new Document("$in", List.of(key, "." + key))));
             var captured = rows.aggregate(session, List.of(new Document("$match", filter),
-                    new Document("$project", capturedRow()))).first();
+                    new Document("$project", capturedRow().append("bytes", new Document("$bsonSize", "$$ROOT"))),
+                    new Document("$group", new Document("_id", null).append("bytes", new Document("$sum", "$bytes"))
+                            .append("tables", new Document("$push", "$value"))),
+                    new Document("$project", new Document("tables", new Document("$cond", List.of(
+                            new Document("$lte", List.of("$bytes", 64 * 1024)), "$tables", List.of())))))).first();
             if (captured == null) throw unreadable(id);
-            if (captured.getBoolean("large").booleanValue()) return Optional.empty();
-            var row = captured.get("value", Document.class);
-            var table = access.payload(row);
-            table.remove("_id"); table.remove(GENERATION); table.remove("order");
-            if (table.containsKey(REQUIRED_KEYS)) throw unreadable(id);
-            // A cached observation supplies structure. A current unique index needs independent verification.
-            var decoded = MongoSchemaStore.toTable(table, id);
-            if (!MongoSchemaStore.tableDocument(decoded).equals(table)) throw unreadable(id);
+            var tables = captured.getList("tables", Document.class);
+            if (tables.isEmpty()) return Optional.empty();
+            sortGenerationRows(id, tables);
+            var pair = tables.iterator();
+            var row = tableRow(id, generation, order, pair);
+            if (pair.hasNext() || !name.equals(row.get("name"))) throw unreadable(id);
+            var decoded = decodeTable(id, row);
             var version = projected.get("validationModels") instanceof Document versions ? versions.getString(hash) : null;
             return Optional.of(new TableObservation(decoded, generation, expected, version));
         });
@@ -417,33 +422,45 @@ final class MongoCacheSchemaStore implements SchemaStore {
         String generation = envelope.getString(GENERATION);
         var tables = new ArrayList<Document>();
         while (rows.hasNext()) {
-            Document row = rows.next();
-            int order = tables.size();
-            String key = tableKey(id, generation, order);
-            if (("." + key).equals(row.get("_id"))) {
-                Document evidence = row;
-                if (!access.inScope(evidence, id) || !generation.equals(evidence.get(GENERATION))
-                        || !Integer.valueOf(order).equals(evidence.get(ORDER))
-                        || !Integer.valueOf(1).equals(evidence.get(EVIDENCE_VERSION))
-                        || !evidence.keySet().equals(Set.of("_id", GENERATION, ORDER, EVIDENCE_VERSION,
-                                "name", REQUIRED_KEYS, "cacheScope")) || !rows.hasNext()) throw unreadable(id);
-                row = rows.next();
-                if (!Objects.equals(evidence.get("name"), row.get("name"))) throw unreadable(id);
-                if (row.containsKey(REQUIRED_KEYS)) throw unreadable(id);
-                row = new Document(row).append(REQUIRED_KEYS, evidence.get(REQUIRED_KEYS));
-            } else if (row.containsKey(REQUIRED_KEYS)) throw unreadable(id);
-            if (!access.inScope(row, id) || !Integer.valueOf(order).equals(row.get(ORDER))
-                    || !generation.equals(row.get(GENERATION)) || !key.equals(row.get("_id"))) throw unreadable(id);
-            Document payload = access.payload(row);
-            payload.remove("_id"); payload.remove(GENERATION); payload.remove(ORDER);
-            try {
-                if (!payload.equals(MongoSchemaStore.tableDocument(MongoSchemaStore.toTable(payload, id)))) throw unreadable(id);
-            } catch (TapstateException | IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(id); }
+            var row = tableRow(id, generation, tables.size(), rows);
+            decodeTable(id, row);
             tables.add(row);
         }
         if (tables.size() != envelope.getInteger("tableCount")) throw unreadable(id);
         try { return Optional.of(MongoSchemaStore.toDiscovered(envelope, tables)); }
         catch (TapstateException | IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(id); }
+    }
+
+    private Document tableRow(String id, String generation, int order, java.util.Iterator<Document> rows) {
+        Document row = rows.next();
+        String key = tableKey(id, generation, order);
+        if (("." + key).equals(row.get("_id"))) {
+            Document evidence = row;
+            if (!access.inScope(evidence, id) || !generation.equals(evidence.get(GENERATION))
+                    || !Integer.valueOf(order).equals(evidence.get(ORDER))
+                    || !Integer.valueOf(1).equals(evidence.get(EVIDENCE_VERSION))
+                    || !evidence.keySet().equals(Set.of("_id", GENERATION, ORDER, EVIDENCE_VERSION,
+                            "name", REQUIRED_KEYS, "cacheScope")) || !rows.hasNext()) throw unreadable(id);
+            row = rows.next();
+            if (!Objects.equals(evidence.get("name"), row.get("name"))) throw unreadable(id);
+            if (row.containsKey(REQUIRED_KEYS)) throw unreadable(id);
+            row = new Document(row).append(REQUIRED_KEYS, evidence.get(REQUIRED_KEYS));
+        } else if (row.containsKey(REQUIRED_KEYS)) throw unreadable(id);
+        if (!access.inScope(row, id) || !Integer.valueOf(order).equals(row.get(ORDER))
+                || !generation.equals(row.get(GENERATION)) || !key.equals(row.get("_id"))) throw unreadable(id);
+        return row;
+    }
+
+    private SourceTable decodeTable(String id, Document row) {
+        Document payload = access.payload(row);
+        payload.remove("_id"); payload.remove(GENERATION); payload.remove(ORDER);
+        try {
+            var table = MongoSchemaStore.toTable(payload, id);
+            if (!payload.equals(MongoSchemaStore.tableDocument(table))) throw unreadable(id);
+            return table;
+        } catch (TapstateException | IllegalArgumentException | NullPointerException | ClassCastException invalid) {
+            throw unreadable(id);
+        }
     }
 
     private void reclaim(String id) {
