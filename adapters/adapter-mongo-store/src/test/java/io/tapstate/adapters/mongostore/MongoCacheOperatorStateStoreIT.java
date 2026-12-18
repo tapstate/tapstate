@@ -362,6 +362,26 @@ class MongoCacheOperatorStateStoreIT {
         });
     }
 
+    @Test void binaryDeleteReceiptsShareTheRootPlacementWithoutBecomingRoots() {
+        withFixture(f -> {
+            var at = f.at(OperatorPlacement.Resource.NEST_STATE);
+            var writer = f.writer(at);
+            String namespace = at.mapName();
+            String receipt = io.tapstate.core.common.NestDeleteReceiptKey.of("root", "sink");
+            var value = "v1/identity".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+            writer.save(namespace, receipt, value);
+            writer.save(namespace, "root", nestState(1));
+            assertThat(f.writer(at).load(namespace, receipt).orElseThrow()).isEqualTo(value);
+            assertThat(f.writer(at).load(namespace, "root").orElseThrow()).isEqualTo(nestState(1));
+            f.stop(7);
+            f.domain.startCheckpoint(SCOPE, ACTIVE, true);
+            assertThat(f.inspect(7, (placement, key, bytes, release) -> {
+                assertThat(key).isEqualTo("root");
+                assertThat(bytes).isEqualTo(nestState(1));
+            })).isEqualTo(Map.of(at, 1L));
+        });
+    }
+
     @Test void stoppedNestRejectsSameSizeWritesAndNewCheckpointDuringLastBatch() {
         withFixture(f -> {
             var at = f.at(OperatorPlacement.Resource.NEST_STATE);

@@ -562,6 +562,23 @@ public final class Synthetic {
         return SyntheticJar.compileToJar(dir, "synthetic.RetryingSnapshotSource", source("RetryingSnapshotSource", "", register));
     }
 
+    static Path resumeVerificationSource(Path dir, String channel) {
+        String register = """
+                functions.supportExecuteCommandFunction((c, command, consumer) -> {
+                    var query = (java.util.function.Function<String, List<Map<Object, Object>>>)
+                            System.getProperties().get("%s");
+                    var result = query.apply((String) command.getParams().get("sql"));
+                    consumer.accept(new io.tapdata.pdk.apis.entity.ExecuteResult<>().result(result));
+                });
+                functions.supportStreamRead((c, tables, offset, count, consumer) -> {
+                    consumer.accept(List.of(TapInsertRecordEvent.create().table("t1").referenceTime(1L)
+                            .after(Map.of("id", 1))), offset);
+                });
+                """.formatted(channel);
+        return SyntheticJar.compileToJar(dir, "synthetic.ResumeVerificationSource",
+                source("ResumeVerificationSource", "", register));
+    }
+
     static Path asyncFailingStreamSource(Path dir, String channel, boolean interruptDuringDelivery) {
         String register = "functions.supportTimestampToStreamOffset((context, time) -> 0L);"
                 + "functions.supportStreamRead((context, tables, offset, size, consumer) -> {"

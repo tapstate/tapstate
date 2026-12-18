@@ -3,6 +3,7 @@ package io.tapstate.control.core;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.Observation;
+import io.tapstate.core.lifecycle.ObservationFailure;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.Metadata;
 import io.tapstate.core.model.PipelineResource;
@@ -177,34 +178,64 @@ public final class PipelineCatalogService {
 
     private PipelineCatalogItem.Status statusOf(String id, boolean hasArtifact, PipelineCatalogState stateFacts,
             PipelineState engineState, PipelineStatus observation) {
-        boolean needsRecovery = stateFacts == null && hasArtifact && recoveryRequired.test(id);
         PipelineState observed = observation == null ? null : observation.observedState();
         PipelineState checkpoint = stateFacts == null ? null : stateFacts.checkpoint();
         PipelineState effective = effectiveState(engineState, observation, stateFacts, checkpoint);
         var intent = readIntent(id, hasArtifact, stateFacts);
         PipelineState target = intent.desired() == null ? null : intent.desired().targetState();
-        // Deferred preparation can be stopped before it creates any runtime state to converge.
-        boolean stoppedBeforeFirstRun = target == PipelineState.STOPPED && !intent.desired().purgeState()
-                && stateFacts != null && stateFacts.scope() == null && checkpoint == PipelineState.NEW
-                && observation == null;
-        boolean recoveryAtRest = needsRecovery
-                && (observed == null || observed == PipelineState.NEW || observed == PipelineState.STOPPED);
-        PipelineCatalogItem.DisplayState state = recoveryAtRest ? asDisplayState(observed)
-                : displayState(target, effective, intent.failure() == null);
+        boolean recoveryAtRest = stateFacts == null && hasArtifact && recoveryRequired.test(id) && isAtRest(observed);
         var startRefusal = stateFacts == null ? null : stateFacts.startAdmissionFailure();
         var commandFailure = startRefusal != null || stateFacts == null ? startRefusal : stateFacts.stopClearFailure();
-        if (commandFailure != null) state = PipelineCatalogItem.DisplayState.FAILED;
-        else if (stoppedBeforeFirstRun) state = stateFacts.completedStopClear()
-                ? PipelineCatalogItem.DisplayState.STOPPED : PipelineCatalogItem.DisplayState.NEW;
+        var state = catalogDisplayState(intent, target, effective, stateFacts, observation, recoveryAtRest, commandFailure);
+        var stop = stopState(intent.desired(), stateFacts, state, recoveryAtRest);
 
+        boolean pendingReplacement = stop == PipelineCatalogItem.StopState.CLEARING
+                && state == PipelineCatalogItem.DisplayState.STOPPED;
+        // The retained stop can still be observable before the clear reserves its replacement.
+        boolean retainedStopObservation = pendingReplacement && observed == PipelineState.STOPPED;
+        var currentObservation = retainedStopObservation ? null : observation;
         return new PipelineCatalogItem.Status(
                 runtimeState(engineState, observation, stateFacts, checkpoint, effective, state),
-                recoveryAtRest ? PipelineCatalogItem.UiState.RECOVERY_REQUIRED
-                        : PipelineCatalogItem.UiState.of(state, hasArtifact),
-                target, observed, commandFailure != null ? commandFailure : observation == null ? null : observation.failure(),
-                observation == null ? null : observation.observedAt(),
-                intent.failure(), stopState(intent.desired(), stateFacts, state, recoveryAtRest), startRefusal,
+                uiState(state, hasArtifact, recoveryAtRest, pendingReplacement),
+                target, retainedStopObservation ? null : observed, projectedFailure(commandFailure, currentObservation),
+                currentObservation == null ? null : currentObservation.observedAt(),
+                intent.failure(), stop, startRefusal,
+                // The last confirmed event remains useful across a completed clear and is not a lifecycle sample.
                 observation == null ? null : observation.lastIncrementalEvent());
+    }
+
+    private static boolean isAtRest(PipelineState observed) {
+        return observed == null || observed == PipelineState.NEW || observed == PipelineState.STOPPED;
+    }
+
+    private static PipelineCatalogItem.DisplayState catalogDisplayState(CatalogIntent intent, PipelineState target,
+            PipelineState effective, PipelineCatalogState facts, PipelineStatus observation, boolean recoveryAtRest,
+            ObservationFailure commandFailure) {
+        if (commandFailure != null) return PipelineCatalogItem.DisplayState.FAILED;
+        if (recoveryAtRest) {
+            return observation == null ? null : asDisplayState(observation.observedState());
+        }
+        // Deferred preparation can be stopped before it creates any runtime state to converge.
+        if (target == PipelineState.STOPPED && !intent.desired().purgeState()
+                && facts != null && facts.scope() == null && facts.checkpoint() == PipelineState.NEW
+                && observation == null) {
+            return facts.completedStopClear() ? PipelineCatalogItem.DisplayState.STOPPED : PipelineCatalogItem.DisplayState.NEW;
+        }
+        return displayState(target, effective, intent.failure() == null);
+    }
+
+    private static PipelineCatalogItem.UiState uiState(PipelineCatalogItem.DisplayState state, boolean hasArtifact,
+            boolean recovering, boolean pendingReplacement) {
+        if (recovering) return PipelineCatalogItem.UiState.RECOVERY_REQUIRED;
+        if (pendingReplacement) {
+            return PipelineCatalogItem.UiState.of(PipelineCatalogItem.DisplayState.STOPPING, hasArtifact);
+        }
+        return PipelineCatalogItem.UiState.of(state, hasArtifact);
+    }
+
+    private static ObservationFailure projectedFailure(ObservationFailure commandFailure, PipelineStatus observation) {
+        if (commandFailure != null) return commandFailure;
+        return observation == null ? null : observation.failure();
     }
 
     private static PipelineCatalogItem.Status retiringStatus(boolean hasArtifact, CatalogIntent intent) {

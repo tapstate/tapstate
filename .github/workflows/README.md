@@ -294,6 +294,19 @@ The helper is loaded from the workflow's commit in a separate sparse checkout,
 so selecting an earlier product commit does not lose the notification tooling.
 The approved image and its source revision still come from the selected release.
 
+The registration step uses the workflow token to read GitHub Latest. It makes
+at most three GET attempts on temporary failures, with a maximum wait of 60
+seconds per retry. A longer server delay or an unexplained 403 stops the check.
+Only a failed GitHub read before the catalog POST produces a recovery artifact.
+
+To recover that failure, first verify the version is absent from the Cloud
+catalog. Within seven days, run **Register a published Cloud version** on
+`main` with the failed Release run ID. The workflow uses the final failed
+attempt's registration inputs and the same publication queue. It verifies
+the tag commit, public image digest, channel and Latest before sending one
+catalog request. Check the registration receipt and the active catalog.
+If the original POST may have reached Cloud, reconcile the entry manually.
+
 ## Cloud cluster dev images
 
 `release.yml` calls `cloud-cluster-dev.yml` after all release gates pass, using
@@ -429,27 +442,20 @@ leaves **Maintenance tag** empty and selects the bump.
   mainline `patch` counts up from it. For example, bringing `v0.9.2` into
   `main` lets the next mainline patch use `v0.9.3`.
 
-## Shared delivery verification
+## Nightly shared delivery
 
-The Shared delivery verification workflow prepares evidence for the approved
-scope of a same-repository PR to main. It starts on a PR update and can also be
-dispatched from the published PR branch with a PR number and the current full
-head SHA. The branch ref scopes preparation away from the main Nightly queue
-and its cache writes. It runs selected Maven test methods and matches
-approved targets against exact JUnit case names, including parameter instances.
-Case IDs use `Class#method` or `Class#method(types)[index]`; qualify ambiguous
-class names with the Java package. Targets requiring another execution mode
-still need their original evidence.
+When a pull request also delivers independently tracked Nightly issues, list
+the member issues in the pull request description using `Refs #123`. The
+Development primary follows the normal pull request process. After merge,
+reconcile the registered members in Nightly using the exact merge commit and
+the original target inventory. A passing ordinary PR check does not close
+those members.
 
-Review the attempt-specific raw artifact, generated summary, and run logs alongside the candidate's
-test, build, and fixture changes. The JUnit was produced by the candidate;
-verify the cases independently when those changes make its evidence inconclusive.
-A newer update lets an active run retain its evidence, while the final scope and
-commit check withholds stale drafts.
-An all-passing, current run includes an unsigned draft for the maintainer to
-publish. Use the existing Ready procedure after publishing the draft. A failed,
-skipped, duplicate, or missing target, unsuccessful Maven invocation, or changed
-scope or candidate produces no draft. The normal checks and review still run.
+Maintainers can manually dispatch Shared delivery verification from the
+published PR branch to inspect JUnit reports for a previously approved target
+scope. This optional evidence workflow does not feed docs-impact or the normal
+merge checks. Its review artifact includes per-issue advisory results and a
+legacy-format draft for the corresponding candidate when all cases pass.
 
 ## Test placement
 

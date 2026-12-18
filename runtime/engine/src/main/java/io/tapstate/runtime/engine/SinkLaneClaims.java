@@ -42,7 +42,11 @@ final class SinkLaneClaims implements java.io.Serializable {
         }
     }
     record Row(Envelope event, String table, Set<Key> keys, List<String> fences, String destination,
-            boolean reserved, boolean tableOrdered) {}
+            boolean reserved, boolean tableOrdered, NestDeleteWrite deletion) {
+        Row withDeletion(NestDeleteWrite protectedDelete) {
+            return new Row(event, table, keys, fences, destination, reserved, tableOrdered, protectedDelete);
+        }
+    }
 
     private final String node;
     private final SinkTarget target;
@@ -260,7 +264,7 @@ final class SinkLaneClaims implements java.io.Serializable {
         if (e.op() == Op.UPDATE && (hasId(e.before()) || hasId(e.after()))
                 && !java.util.Objects.equals(e.before().get("_id"), e.after().get("_id"))) throw unsupported(e);
         return new Row(e, table(), keys, List.copyOf(fences), RoutingKeys.writerLane(node, target, e, last),
-                reserved, tableOrdered);
+                reserved, tableOrdered, null);
     }
 
     private Collection<Map<String, Object>> images(Envelope e) {

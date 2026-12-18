@@ -105,6 +105,22 @@ class NestStateEncodingDiagnosticsTest {
         assertThat((int[]) restored.get("array")).containsExactly(9, 2);
     }
 
+    @Test void aStreamProofWithoutAnExplicitRootRemainsUnboundAfterColdStorage() {
+        var root = new RootAssembly();
+        var at = new SourceOrder(1, 2);
+        var positions = Map.of("customer", new io.tapstate.core.event.ChainPosition(at, "delete-2"));
+        var target = new NestBinding.OutputTarget("sink", "customers", "origin", List.of("name"), List.of());
+        var previous = NestOutputHistory.initialized(Map.of(target,
+                new NestOutputHistory.Last(true, Map.of("name", "first"), Map.of())));
+        root.outputHistory(NestOutputHistory.initialized(Map.of(target,
+                new NestOutputHistory.Last(false, Map.of(), positions))));
+        root.deleteRoot(at, positions);
+        root.retainRootDeletion(previous, positions, positions, null);
+        var restored = (RootAssembly) NestStateEncoding.decode("root", NestStateEncoding.encode(root));
+        assertThat(restored.rootDeletion()).isEqualTo(root.rootDeletion());
+        assertThat(restored.rootDeletion().root()).isNull();
+    }
+
     @Test void parkedChangesRetainOrderAndTheirHandoverAndTargetHistory() {
         var order = new SourceOrder(1, 17);
         var position = new io.tapstate.core.event.ChainPosition(order, "the original token");

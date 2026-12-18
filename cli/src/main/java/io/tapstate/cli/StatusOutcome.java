@@ -14,11 +14,24 @@ import java.util.Map;
 sealed interface StatusOutcome {
 
     /** Clearing Stop can have a result or diagnostic before there is a runtime observation. */
-    record StopDetails(String state, String failureCode, String failureMessage, Map<String, Object> failureParams) {
-        static final StopDetails UNKNOWN = new StopDetails(null, null, null, Map.of());
+    record StopDetails(String state, String displayState, String failureCode, String failureMessage,
+            Map<String, Object> failureParams) {
+        static final StopDetails UNKNOWN = new StopDetails(null, null, null, null, Map.of());
+
+        StopDetails(String state, String failureCode, String failureMessage, Map<String, Object> failureParams) {
+            this(state, null, failureCode, failureMessage, failureParams);
+        }
 
         public StopDetails {
             failureParams = java.util.Collections.unmodifiableMap(new java.util.LinkedHashMap<>(failureParams));
+        }
+
+        String clearingDisplay() {
+            if (!"CLEARING".equals(state)) return null;
+            return switch (displayState) {
+                case "STOPPING", "FAILED" -> displayState;
+                case null, default -> null;
+            };
         }
     }
 
@@ -44,7 +57,7 @@ sealed interface StatusOutcome {
      */
     record Found(String pipelineId, String state, String failureCode, String failureMessage,
             Long observedAgeMillis, java.util.Map<String, Object> failureParams,
-            java.util.Map<String, Object> diagnostic, String stopState) implements StatusOutcome {
+            java.util.Map<String, Object> diagnostic, String stopState, String clearingDisplayState) implements StatusOutcome {
         public Found {
             failureParams = failureParams == null ? java.util.Map.of()
                     : java.util.Collections.unmodifiableMap(new java.util.LinkedHashMap<>(failureParams));
@@ -53,12 +66,12 @@ sealed interface StatusOutcome {
 
         Found(String pipelineId, String state, String failureCode, String failureMessage,
                 Long observedAgeMillis, Map<String, Object> failureParams, Map<String, Object> diagnostic) {
-            this(pipelineId, state, failureCode, failureMessage, observedAgeMillis, failureParams, diagnostic, null);
+            this(pipelineId, state, failureCode, failureMessage, observedAgeMillis, failureParams, diagnostic, null, null);
         }
 
         @Override
         public StopDetails stopDetails() {
-            return new StopDetails(stopState, failureCode, failureMessage, failureParams);
+            return new StopDetails(stopState, clearingDisplayState, failureCode, failureMessage, failureParams);
         }
 
         Found(String pipelineId, String state, String failureCode, String failureMessage, Long observedAgeMillis) {

@@ -1,7 +1,12 @@
 package io.tapstate.adapters.pdk;
 
 import io.tapdata.pdk.apis.entity.ExecuteResult;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
+import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.SourceOrder;
+import io.tapstate.core.model.PipelineNode;
 import io.tapstate.spi.capture.SourceOperationObserver;
 import io.tapstate.spi.sink.OnFullLoad;
 import io.tapstate.spi.sink.TargetKeyConstraints;
@@ -12,12 +17,16 @@ import io.tapstate.spi.sink.TargetIndex;
 import io.tapstate.spi.sink.TargetKeyConstraints;
 import io.tapstate.spi.sink.TargetTable;
 import io.tapstate.spi.sink.WriteMode;
+import io.tapstate.spi.sink.WriteResult;
+import io.tapstate.spi.sink.internal.NestDeleteWriter.Receipt;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -494,6 +503,189 @@ class PdkSinkKeyConstraintsTest {
                 List.of(), null, List.of("amount"), "origin-hash", true, false);
         var evidence = new PdkIdentityIndexes.Evidence(List.of(List.of("amount")), false, Set.of());
         assertThat(PdkSinkKeyConstraints.relational(evidence, badFieldTarget).exactScalarEquality()).isFalse();
+    }
+
+    @Test
+    void rootDeleteOwnershipRequiresReadsFromThePrimary() {
+        assertThat(PdkNestDelete.readsPrimary(Map.of("readPreference", "primary"))).isTrue();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("readPreference", "secondary"))).isFalse();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", "mongodb://localhost/orders"))).isTrue();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", "mongodb://localhost/orders?readPreference=primary"))).isTrue();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", "mongodb://localhost/orders?readPreference=secondary"))).isFalse();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", "mongodb://localhost/orders?read%50reference=nearest"))).isFalse();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", "mongodb://localhost/orders?readPreference"))).isFalse();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", "mongodb://localhost/orders?replicaSet=rs0"))).isTrue();
+        String ipv6 = "mongodb://[2001:db8::1]:27017,[2001:db8::2]:27017/orders";
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", ipv6))).isTrue();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", ipv6 + "?replicaSet=rs0"))).isTrue();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", ipv6 + "?replicaSet=rs0&readPreference=primary"))).isTrue();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", ipv6 + "?replicaSet=rs0&readPreference=secondary"))).isFalse();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", ipv6 + "?replicaSet=rs0;read%50reference=nearest"))).isFalse();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", "  "))).isTrue();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("host", "localhost", "additionalString", "readPreference=secondaryPreferred"))).isFalse();
+    }
+
+    @Test
+    void rootDeletePersistsTheOriginalIdBeforeWritingAndReusesItAfterALostResponse(@TempDir Path directory)
+            throws Throwable {
+        var target = new TargetTable("orders", TARGET.fields(), TARGET.indexes(), null, List.of("owner"));
+        var row = io.tapstate.core.event.Envelope.delete(1, "stream", Map.of("owner", "Ada", "id", 51L), null)
+                .withPosition(new io.tapstate.core.event.ChainPosition(new io.tapstate.core.event.SourceOrder(1, 1), "delete"));
+        String original = "0123456789abcdef01234567";
+        var persisted = new java.util.concurrent.atomic.AtomicReference<byte[]>();
+        var receipt = new io.tapstate.spi.sink.internal.NestDeleteWriter.Receipt() {
+            @Override public java.util.Optional<byte[]> load(String node) {
+                return java.util.Optional.ofNullable(persisted.get());
+            }
+            @Override public void save(String node, byte[] bytes) {
+                assertThat(node).isEqualTo("orders");
+                assertThat(persisted.compareAndSet(null, bytes)).isTrue();
+            }
+        };
+        try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(directory), Map.of())) {
+            var delete = new PdkNestDelete(connector, target, "orders");
+            var commands = new ArrayList<String>();
+            var expectLostResponse = new java.util.concurrent.atomic.AtomicBoolean(true);
+            connector.functions().supportExecuteCommandFunction((context, command, out) -> {
+                commands.add(command.getCommand());
+                if (command.getCommand().equals("aggregate")) {
+                    if (expectLostResponse.get()) {
+                        out.accept(new ExecuteResult<>().result(List.of(Map.of("hits",
+                                List.of(Map.of("nativeType", "objectId", "identity", original))))));
+                    } else {
+                        out.accept(new ExecuteResult<>().result(List.of(Map.of("hits", List.of()))));
+                    }
+                    return;
+                }
+                assertThat(persisted.get()).isNotNull();
+                assertThat(command.getParams()).containsEntry("op", "delete").containsEntry("collection", "orders");
+                assertThat(command.getParams()).containsEntry("filter", Map.of("$and", List.of(
+                        Map.of("_id", Map.of("$oid", original)), Map.of("$expr", Map.of("$and", List.of(
+                                Map.of("$eq", List.of("$owner", Map.of("$literal", "Ada"))),
+                                Map.of("$eq", List.of("$id", Map.of("$literal", Map.of("$numberLong", "51"))))))))));
+                if (expectLostResponse.get()) throw new IllegalStateException("lost response");
+                out.accept(new ExecuteResult<Long>().result(0L));
+            });
+            assertThatThrownBy(() -> delete.execute(row, row.before(), false, List.of("id"), receipt))
+                    .hasMessage("lost response");
+            assertThat(commands).containsExactly("aggregate", "execute");
+            commands.clear();
+            expectLostResponse.set(false);
+            assertThat(delete.execute(row, row.before(), true, List.of("id"), receipt))
+                    .isEqualTo(new io.tapstate.spi.sink.WriteResult(0, 1));
+            assertThat(commands).containsExactly("execute", "aggregate");
+
+            commands.clear();
+            persisted.set(null);
+            assertThatThrownBy(() -> delete.execute(row, row.before(), true, List.of("id"), receipt))
+                    .isInstanceOf(PdkNestDelete.Unproven.class);
+            assertThat(commands).isEmpty();
+        }
+    }
+
+    @Test
+    void rootDeleteDoesNotWriteWhenTheLookupCannotProveOneNativeId(@TempDir Path directory) {
+        var target = new TargetTable("orders", TARGET.fields(), TARGET.indexes(), null, List.of("owner"));
+        var row = Envelope.delete(1, "stream", Map.of("owner", "Ada"), null)
+                .withPosition(new ChainPosition(new SourceOrder(1, 1), "delete"));
+        var candidate = Map.of("nativeType", "objectId", "identity", "0123456789abcdef01234567");
+        List<List<Map<String, Object>>> replies = List.of(List.of(), List.of(Map.of("hits", "missing array")),
+                List.of(Map.of("hits", List.of())), List.of(Map.of("hits", List.of(candidate, candidate))),
+                List.of(Map.of("hits", List.of("not a document"))),
+                List.of(Map.of("hits", List.of(Map.of("nativeType", "string", "identity", candidate.get("identity"))))),
+                List.of(Map.of("hits", List.of(Map.of("nativeType", "objectId", "identity", 1)))),
+                List.of(Map.of("hits", List.of(Map.of("nativeType", "objectId", "identity", "truncated")))));
+        Receipt receipt = new Receipt() {
+            @Override public Optional<byte[]> load(String node) { return Optional.empty(); }
+            @Override public void save(String node, byte[] bytes) {
+                throw new AssertionError("An unproven identity must not be recorded");
+            }
+        };
+        try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(directory), Map.of())) {
+            var delete = new PdkNestDelete(connector, target, "sink");
+            for (var reply : replies) {
+                connector.functions().supportExecuteCommandFunction((context, command, out) -> {
+                    assertThat(command.getCommand()).isEqualTo("aggregate");
+                    out.accept(new ExecuteResult<>().result(reply));
+                });
+                assertThatThrownBy(() -> delete.execute(row, row.before(), false, List.of("owner"), receipt))
+                        .as("lookup reply %s", reply).isInstanceOf(PdkNestDelete.Unproven.class);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "mongodb://[2001:db8::1]:27017,[2001:db8::2]:27017/orders?replicaSet=rs0"})
+    void rootDeleteWriterRefusesReplayWhenTheOriginalIdStillExistsUnderDifferentOwnership(String uri, @TempDir Path directory)
+            throws Exception {
+        var target = new TargetTable("orders", TARGET.fields(), TARGET.indexes(), null, List.of("owner"));
+        var config = new SinkConfig("mongodb", uri.isEmpty() ? Map.of() : Map.of("uri", uri), WriteMode.UPSERT, DdlPolicy.FAIL, target,
+                new PipelineNode("flow", "orders-sink"));
+        var row = Envelope.delete(1, "stream", Map.of("owner", "Ada", "id", 51), null)
+                .withPosition(new ChainPosition(new SourceOrder(1, 1), "delete"));
+        var nativeId = "0123456789abcdef01234567";
+        var saved = new AtomicReference<byte[]>();
+        Receipt receipt = new Receipt() {
+            @Override public Optional<byte[]> load(String node) { return Optional.ofNullable(saved.get()); }
+            @Override public void save(String node, byte[] bytes) {
+                assertThat(node).isEqualTo("orders-sink");
+                assertThat(saved.compareAndSet(null, bytes)).isTrue();
+            }
+        };
+        var commands = new ArrayList<String>();
+        try (var connector = PdkConnector.open("mongodb", IdentityConnectorFixture.ref(directory), Map.of());
+                var writer = new PdkSinkWriter(connector, (context, events, table, reply) -> {
+                    throw new AssertionError("A guarded delete must not use an ordinary target write");
+                }, config, Map.of(row.src(), target), null, true)) {
+            connector.functions().supportExecuteCommandFunction((context, command, out) -> {
+                commands.add(command.getCommand());
+                if ("aggregate".equals(command.getCommand())) {
+                    out.accept(new ExecuteResult<>().result(List.of(Map.of("hits",
+                            List.of(Map.of("nativeType", "objectId", "identity", nativeId))))));
+                } else {
+                    assertThat(saved.get()).isNotNull();
+                    out.accept(new ExecuteResult<Long>().result(commands.getFirst().equals("aggregate") ? 1L : 0L));
+                }
+            });
+            assertThat(writer.deleteNestRoot(row, false, List.of("id"), receipt).toCompletableFuture().join())
+                    .isEqualTo(new WriteResult(1, 1));
+            assertThat(commands).containsExactly("aggregate", "execute");
+            commands.clear();
+            assertThatThrownBy(() -> writer.deleteNestRoot(row, true, List.of("id"), receipt).toCompletableFuture().join())
+                    .cause().isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                        assertThat(error.args().get("detail").toString()).contains("different ownership fields");
+                    });
+            assertThat(commands).containsExactly("execute", "aggregate");
+            commands.clear();
+            assertThatThrownBy(() -> writer.deleteNestRoot(row, true, List.of(), receipt).toCompletableFuture().join())
+                    .cause().isInstanceOfSatisfying(TapstateException.class,
+                            error -> assertThat(error.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED));
+            assertThat(commands).isEmpty();
+
+            var disconnect = new IllegalStateException("target disconnected");
+            connector.functions().supportExecuteCommandFunction((context, command, out) -> {
+                assertThat(command.getCommand()).isEqualTo("execute");
+                out.accept(new ExecuteResult<>().error(disconnect));
+            });
+            assertThatThrownBy(() -> writer.deleteNestRoot(row, true, List.of("id"), receipt).toCompletableFuture().join())
+                    .cause().isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(ConnectorError.WRITE_FAILED);
+                        assertThat(error).hasCause(disconnect);
+                    });
+            for (Object count : List.of(-1L, 2L, "unknown count")) {
+                connector.functions().supportExecuteCommandFunction((context, command, out) -> {
+                    assertThat(command.getCommand()).isEqualTo("execute");
+                    out.accept(null);
+                    out.accept(new ExecuteResult<>().result(count));
+                });
+                assertThatThrownBy(() -> writer.deleteNestRoot(row, true, List.of("id"), receipt).toCompletableFuture().join())
+                        .cause().isInstanceOfSatisfying(TapstateException.class, error -> {
+                            assertThat(error.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED);
+                            assertThat(error.args().get("detail").toString()).contains("conditional delete was not confirmed");
+                        });
+            }
+        }
     }
 
     private static final class CodedServerFailure extends RuntimeException {

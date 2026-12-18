@@ -169,7 +169,7 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
         }
     }
 
-    private static final class FencedSinkWriter implements SinkWriter {
+    private static final class FencedSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.NestDeleteWriter {
 
         private final SinkWriter delegate;
         private final ExecutionFence fence;
@@ -206,6 +206,23 @@ final class FencedSinkWriterFactory implements io.tapstate.runtime.engine.Indexe
                     if (result != null && result.acknowledgedRows() == expected) confirm.run();
                     return result;
                 });
+            } catch (RuntimeException failure) {
+                fileIfTheSinks(failure);
+                throw failure;
+            }
+        }
+
+        @Override
+        public CompletionStage<WriteResult> deleteNestRoot(Envelope row, boolean replay, List<String> ownerFields,
+                io.tapstate.spi.sink.internal.NestDeleteWriter.Receipt receipt) {
+            if (checkBatch) authorization.require(fence);
+            if (!(delegate instanceof io.tapstate.spi.sink.internal.NestDeleteWriter guarded)) {
+                throw new TapstateException(io.tapstate.runtime.engine.nest.NestError.ROOT_DELETE_UNPROVEN,
+                        java.util.Map.of("node", row.src()), null);
+            }
+            try {
+                return guarded.deleteNestRoot(row, replay, ownerFields, receipt)
+                        .whenComplete((ignored, failure) -> fileIfTheSinks(failure));
             } catch (RuntimeException failure) {
                 fileIfTheSinks(failure);
                 throw failure;

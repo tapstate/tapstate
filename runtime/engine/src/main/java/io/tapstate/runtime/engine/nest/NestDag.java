@@ -757,6 +757,9 @@ public final class NestDag {
         @Override
         public Collection<? extends Processor> get(int count) {
             List<Processor> processors = new ArrayList<>(count);
+            String receipts = spec.isAssembler() && !outputs.isEmpty() ? bound.rootDeleteNamespace(spec) : null;
+            var receiptStore = receipts == null ? null
+                    : io.tapstate.runtime.engine.OperatorMapBindings.resolve(member, true).nest(receipts, null);
             for (int i = 0; i < count; i++) {
                 processors.add(spec.isAssembler()
                         ? new AssemblerProcessor(spec, slots, bound.forAssembler(spec), outputStream,
@@ -765,6 +768,7 @@ public final class NestDag {
                                 settleMissingReferencesOnComplete, lookupSnapshots).withOutputTargets(outputs)
                                 .withOutputStages(stages).withReplicaLookups(readers)
                                 .withReplicaSnapshotRows(snapshotRows).withRootHandoverTransport(member).withLogicalNode(nodeId)
+                                .withRootDeleteReceipts(receipts, receiptStore)
                         : new ResolverProcessor(spec, bound.forResolver(spec), boundDeadLetter, axes,
                                 chainsByOrdinal, floor, clock, settings, bound.forParking(spec)).withSnapshotTransport(member));
             }

@@ -172,7 +172,7 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
                 .satisfies(event -> assertThat(event.before()).containsEntry("name", "101"));
         var bytes = NestStateEncoding.encode(store.load(key));
         var restored = (RootAssembly) NestStateEncoding.decode("root", bytes);
-        assertThat(restored.pendingDelete().root()).isEqualTo(key);
+        assertThat(restored.rootDeletion().root()).isEqualTo(key);
         store.save(key, restored);
         var resumed = throttled(0).withOutputTargets(List.of(target));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> feed(resumed, ROOT_ROWS, deletion))
@@ -194,7 +194,8 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         var encoded = NestStateEncoding.encode(store.load(key));
         var restored = (RootAssembly) NestStateEncoding.decode("root", encoded);
         try (var in = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(StateWaveSize.encode(restored)))) {
-            assertThat(((RootAssembly) in.readObject()).pendingDelete()).isEqualTo(restored.pendingDelete());
+            assertThat(restored.rootDeletion()).isNotNull();
+            assertThat(((RootAssembly) in.readObject()).rootDeletion()).isEqualTo(restored.rootDeletion());
         }
         assertThat(restored.outputHistory().outputs().get(target).visible()).isFalse();
         store.save(key, restored);
@@ -212,6 +213,7 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
                 .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
                         failure -> assertThat(failure.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
         assertThat(outbox.queue(0)).isEmpty();
+        assertThat(store.load(key).rootDeletion()).isNull();
         assertThat(store.load(key).pendingDelete()).isNull();
         assertThat(store.load(key).outputHistory().outputs().get(target).values()).containsEntry("name", "102");
     }
@@ -231,14 +233,20 @@ class ADocumentGoesOutAtOnceAndThenOnceAWindowTest {
         assertThat(feed(acknowledged, ROOT_ROWS, deletion)).isEmpty();
         var cold = new java.util.LinkedHashMap<>(original.coldState());
         var legacy = new java.util.LinkedHashMap<>(cold);
-        legacy.remove("pendingDelete");
-        for (var image : List.of(legacy, cold)) {
-            var event = image == legacy ? deletion : deletion.withSrcPos("another-token");
+        legacy.remove("rootDeletion");
+        var oldReceipt = RootAssembly.fromColdState(NestStateEncoding.fields(legacy));
+        oldReceipt.rememberDelete(List.of("C1"), Map.of("customer_id", "C1", "name", "101"), deletion.positions());
+        var oldBytes = NestStateEncoding.encode(oldReceipt);
+        var restored = (RootAssembly) NestStateMapStore.decodeState("doc", oldBytes);
+        assertThat(restored.pendingDelete()).isEqualTo(oldReceipt.pendingDelete());
+        assertThat(restored.rootDeletion()).isNull();
+        for (var image : List.of(legacy, restored.coldState(), cold)) {
+            var event = image == cold ? deletion.withSrcPos("another-token") : deletion;
             store.save(key, RootAssembly.fromColdState(NestStateEncoding.fields(image)));
             var resumed = throttled(0).withOutputTargets(List.of(target));
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> feed(resumed, ROOT_ROWS, event))
                     .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class,
-                            failure -> assertThat(failure.code()).isEqualTo(NestError.ROOT_HANDOVER_UNCONFIRMED));
+                            failure -> assertThat(failure.code()).isEqualTo(NestError.ROOT_DELETE_UNPROVEN));
             assertThat(outbox.queue(0)).isEmpty();
         }
     }

@@ -625,6 +625,26 @@ reads to the new target. Check consumers that store MongoDB document IDs
 because rebuilt documents can receive new IDs. Keep the original target and
 pipeline state until reconciliation and cutover are complete.
 
+### Recover after a Nest root deletion loses its acknowledgement
+
+A coordinated Nest with an explicit unique destination key can replay an
+ordinary MongoDB root deletion when the original writer recorded the
+document's native ObjectId before issuing the delete. Recovery uses the
+historical destination key and the original ObjectId in one conditional
+delete. A document with another ObjectId can reuse the key without being
+removed. The target must confirm the operation before the source checkpoint
+passes it.
+
+If Tapstate reports missing root deletion evidence (`TS0490041`) or a
+target identity check failure for this deletion (`TS0060003`), keep the
+original target, pipeline state, and checkpoint. Compare the target
+with the source at the retained position before choosing whether to continue
+or rebuild. An older tombstone can lack the historical keys, and a stop
+before the original writer recorded the ObjectId can lack a target receipt.
+The currently matching document cannot supply the missing original identity.
+For data already left behind after an earlier checkpoint advanced, reconcile
+the affected target separately.
+
 ## Periodic observation pressure
 
 Regular observations of running Pipelines collect and write in bounded background

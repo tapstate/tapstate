@@ -1577,11 +1577,15 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
             CdcCapabilitiesObserver observer) {
         var interrupted = new AtomicReference<Throwable>();
         var captured = new AtomicReference<PdkConnector.CapturedReadFailure>();
+        var verification = new ReplayVerification(listener, delivery);
         try {
             Map<String, TapTable> tables = connector.underLoader(
                     () -> prepareStreamForRead(connector, config, delivery, interrupted, captured));
             if (!prepareStreamHost(config, tables, delivery, preflight) || delivery.closed) return;
+            // The metadata deadline does not govern binlog verification or its retry interval.
             if (preflight != null) preflight.complete(null);
+            Object replay = verifiedReplay(connector, resumeAt, verification, interrupted, captured);
+            if (!verification.canContinue()) return;
             Throwable downstreamFailure = connector.underLoader(() -> {
                 if (delivery.closed) return null;
                 // streamRead is handed only stream names, so the connector reads each changed table's
@@ -1590,11 +1594,10 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                 // snapshot read does, and derive a current stream position, or the tail cannot decode a
                 // change (null table map) or even position (a null offset drives a schema-only recovery
                 // that has no stored offset to recover from).
-                // Resuming uses the position the caller recorded; every other start asks the connector to
-                // name one, which also keeps a null offset out of the connector -- that drives a
-                // schema-only recovery with no stored offset to recover from. Which position it names is
-                // the instant it is handed: none for the present, the caller's for an instant start.
-                Object startOffset = resumeAt != null ? resumeAt : startOffset(connector, startAt);
+                // Resuming uses the verified replay position and reports the original durable anchor.
+                // Every other start asks the connector to name a position for the present or the given
+                // instant, keeping a null offset out of schema-only recovery.
+                Object startOffset = replay != null ? replay : startOffset(connector, startAt);
                 if (delivery.closed) return null;
                 notifyStreamStarted(connector, listener, resumePosition, startOffset);
                 Map<String, PdkRowSchema> declared = declaredTypes(tables);
@@ -1607,23 +1610,135 @@ public final class PdkCapturePort implements CapturePort, SnapshotSession.Prepar
                     observer.beforeRead(probe);
                 }
                 if (delivery.closed || !recovery.beginInvocation()) return null;
-                try { stream.streamRead(connector.context(), config.streams(), readerOffset, BATCH_SIZE, consumer); }
-                catch (Throwable failure) {
-                    // Stop the observation timer before operation reporting or PDK retry classification can block.
-                    recovery.finishInvocation();
-                    Throwable deliveryFailure = callbackFailure.get();
-                    if (deliveryFailure != null) return deliveryFailure;
+                return invokeStream(() -> {
+                    stream.streamRead(connector.context(), config.streams(), readerOffset, BATCH_SIZE, consumer);
+                    return null;
+                }, recovery, callbackFailure, failure -> {
                     recordStreamFailureFact(connector, delivery, captured, failure);
                     recordStreamReadFailure(connector, config, tables, delivery, interrupted, failure);
-                    throw failure;
-                } finally { recovery.finishInvocation(); }
-                // A connector can return normally after its delivery worker throws.
-                return callbackFailure.get();
+                });
             });
             if (downstreamFailure != null) throw downstreamFailure;
         } catch (Throwable failure) {
-            reportStreamFailure(connector, listener, preflight, delivery, recovery, interrupted, captured.get(), failure);
+            verification.reportFailure(connector, preflight, recovery, interrupted, captured.get(), failure);
         }
+    }
+
+    private Object verifiedReplay(PdkConnector connector, Object resumeAt, ReplayVerification verification,
+            AtomicReference<Throwable> interrupted,
+            AtomicReference<PdkConnector.CapturedReadFailure> captured) throws Throwable {
+        if (resumeAt == null || !MysqlTransactionResume.TYPE.equals(resumeAt.getClass().getName())) return resumeAt;
+        return connector.underLoader(() -> {
+            try {
+                return replayWithRetry(connector, resumeAt, verification);
+            } catch (TapstateException failure) {
+                if (verification.expired()) throw failure;
+                recordStreamFailureFact(connector, verification.delivery, captured, failure);
+                if (failure.code() == ConnectorError.CAPTURE_FAILED
+                        && !verification.delivery.closed && streamReopening.getAsBoolean()
+                        && retryableStream(connector, failure.getCause())) {
+                    interrupted.set(failure);
+                }
+                throw failure;
+            }
+        });
+    }
+
+    private Object replayWithRetry(PdkConnector connector, Object resumeAt, ReplayVerification verification) throws Throwable {
+        RetryWindow.Operation<Object> verify = () -> verification.attempt(connector, resumeAt);
+        // A running recovery episode owns its own retry budget. Initial preflight has no such owner yet.
+        if (streamReopening.getAsBoolean()) return verify.attempt();
+        return RetryWindow.execute(() -> readRetries.apply(RetrySettingsStore.STREAM_READ),
+                failure -> !verification.expired() && failure instanceof TapstateException coded
+                        && coded.code() == ConnectorError.CAPTURE_FAILED ? PdkReadRetry.prepare(connector, PDKMethod.SOURCE_STREAM_READ, coded.getCause())
+                        : Optional.empty(),
+                () -> {
+                    if (verification.delivery.closed || verification.expired() || Thread.currentThread().isInterrupted()) {
+                        throw new CancellationException("the capture was closed during checkpoint verification");
+                    }
+                    connector.requireActive();
+                }, verify);
+    }
+
+    private enum ReplayAttemptState { FINISHED, EXPIRED }
+
+    /** Bounds each log inspection independently of the source retry interval. */
+    private final class ReplayVerification {
+        private final CaptureListener listener;
+        private final CdcDelivery delivery;
+        private final AtomicReference<Object> state = new AtomicReference<>(ReplayAttemptState.FINISHED);
+
+        private ReplayVerification(CaptureListener listener, CdcDelivery delivery) {
+            this.listener = listener;
+            this.delivery = delivery;
+        }
+
+        private boolean canContinue() {
+            return !delivery.closed && !expired();
+        }
+
+        private void reportFailure(PdkConnector connector, CompletableFuture<Void> preflight, StreamRecovery recovery,
+                AtomicReference<Throwable> interrupted, PdkConnector.CapturedReadFailure captured, Throwable failure) {
+            if (!expired() || failure instanceof VirtualMachineError) {
+                reportStreamFailure(connector, listener, preflight, delivery, recovery, interrupted, captured, failure);
+            }
+        }
+
+        private boolean expired() {
+            return state.get() == ReplayAttemptState.EXPIRED;
+        }
+
+        private Object attempt(PdkConnector connector, Object resumeAt) throws Throwable {
+            // Each timer can expire only the attempt that installed it.
+            Object attempt = new Object();
+            state.set(attempt);
+            Thread worker = Thread.currentThread();
+            long deadline = streamRecoveryScheduler.nanoTime() + preflightTimeout.toNanos();
+            Runnable cancel = streamRecoveryScheduler.scheduleAt(deadline, () -> {
+                if (state.compareAndSet(attempt, ReplayAttemptState.EXPIRED) && !delivery.closed) {
+                    worker.interrupt();
+                    reportTimeout(connector.connectorId());
+                }
+            });
+            try {
+                return MysqlTransactionResume.forReplay(connector.connectorId(), resumeAt,
+                        PdkJsonProvider.parser(), sql -> PdkMysqlRetention.read(connector, sql));
+            } finally {
+                if (state.compareAndSet(attempt, ReplayAttemptState.FINISHED)) cancel.run();
+            }
+        }
+
+        private void reportTimeout(String connectorId) {
+            String detail = "MySQL checkpoint verification timed out";
+            var failure = new TapstateException(ConnectorError.POSITION_UNREADABLE,
+                    Map.of(CONNECTOR, connectorId, DETAIL, detail), null);
+            var publicFailure = new FailureFact.PublicFailure(failure.code().code(),
+                    Map.of(CONNECTOR, connectorId, DETAIL, detail));
+            try {
+                delivery.accept(() -> listener.onFailure(new FailureFact(failure, Map.of(), publicFailure)));
+            } catch (CancellationException cancelled) {
+                // A closed capture neither owns this timeout nor accepts a new callback.
+            }
+        }
+    }
+
+    private static Throwable invokeStream(PdkConnector.Action<Void> read, StreamRecovery recovery,
+            AtomicReference<Throwable> callbackFailure, java.util.function.Consumer<Throwable> reportFailure)
+            throws Throwable {
+        try {
+            read.run();
+        } catch (Throwable failure) {
+            // Stop observation before reporting or PDK retry classification can block.
+            recovery.finishInvocation();
+            Throwable deliveryFailure = callbackFailure.get();
+            if (deliveryFailure != null) return deliveryFailure;
+            reportFailure.accept(failure);
+            throw failure;
+        } finally {
+            recovery.finishInvocation();
+        }
+        // A connector can return normally after its delivery worker throws.
+        return callbackFailure.get();
     }
 
     private record CdcProbeInput(String offset, String connection, String node,

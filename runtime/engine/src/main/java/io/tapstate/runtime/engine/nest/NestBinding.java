@@ -269,6 +269,8 @@ public record NestBinding(
         default boolean hasTypedPlacements() { return false; }
         default boolean hasReleaseRecovery() { return false; }
 
+        default String rootDeleteNamespace(NestVertex vertex) { return null; }
+
         /** Only explicitly marked unfinished handoffs are discoverable; ordinary state remains lazy. */
         default java.util.List<io.tapstate.spi.store.NestReleaseStore.PendingKey> pendingReleaseKeys(
                 NestVertex vertex, String afterKey) {
@@ -397,6 +399,10 @@ public record NestBinding(
         }
         @Override public boolean hasTypedPlacements() { return original != null; }
         @Override public boolean hasReleaseRecovery() { return original != null; }
+
+        @Override public String rootDeleteNamespace(NestVertex vertex) {
+            return original == null ? null : name(vertex.pathId(), NestMap.STATE, null, vertex.mapName());
+        }
         @Override public java.util.List<io.tapstate.spi.store.NestReleaseStore.PendingKey> pendingReleaseKeys(
                 NestVertex vertex, String afterKey) {
             if (member == null || original == null) throw new IllegalStateException("recovery store is not bound");

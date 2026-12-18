@@ -356,6 +356,151 @@ class DefaultKeyMoveRecoveryIT {
         verifyRecovery(Crash.SHARED_NEST_CONFIRMED, true);
     }
 
+    private enum RootDeleteWindow { BEFORE_TARGET, AFTER_TARGET_WITH_REPLACEMENT, UNINTERRUPTED }
+
+    @ParameterizedTest
+    @EnumSource(RootDeleteWindow.class)
+    void aRootDeleteAfterMoveRetirementUsesItsOriginalTargetDocument(RootDeleteWindow window) throws Exception {
+        DockerGate.require();
+        RealConnectorGate.require("mysql", "mongodb-atlas");
+        String database = "root_delete_" + UUID.randomUUID().toString().replace("-", "");
+        String application = "root-delete-" + database;
+        var mysql = SharedMySql.settings(database);
+        try (var connection = SharedMySql.connect(mysql); var sql = connection.createStatement();
+                var faultServer = NetworkedMongo.startForHostWithTestCommands();
+                var storage = PreparedNativeStore.createOn(faultServer).retainingConnectorDirectory()) {
+            String uri = faultServer.uriForThisHost(database) + "&appName=" + application;
+            try (var targetClient = MongoClients.create(uri);
+                    var configClient = MongoClients.create(storage.configurationUri());
+                    var cacheClient = MongoClients.create(storage.cacheUri())) {
+                var target = targetClient.getDatabase(database);
+                var cache = cacheClient.getDatabase(storage.cacheDatabase());
+                var rows = target.getCollection(TABLE);
+                var admin = targetClient.getDatabase("admin");
+                var windows = configClient.getDatabase(storage.configurationDatabase())
+                        .getCollection("pipeline_key_move_windows");
+                prepareBusinessIndexes(target);
+                target.runCommand(new Document("profile", 2));
+                sql.execute("CREATE TABLE MOVE_RECOVERY (ID INT NOT NULL UNIQUE, VAL INT, ROW_ID INT PRIMARY KEY)");
+                sql.execute("INSERT INTO MOVE_RECOVERY VALUES (101,20,41),(102,30,42)");
+                sql.execute("CREATE TABLE MOVE_ITEMS (ITEM_ID INT PRIMARY KEY, PARENT_ID INT NOT NULL)");
+                sql.execute("INSERT INTO MOVE_ITEMS VALUES (7,41),(8,42)");
+                Document consumer;
+                Document peer;
+                Document original;
+                String boot;
+                try (var first = (RealProcessServer) Tiers.REAL_PROCESS.launch(storage)) {
+                    var control = new ControlPlane(first.baseUrl());
+                    storage.loginAndAwaitBusiness(control);
+                    control.registerConnector("mysql", ConnectorJars.bytesFor("mysql"));
+                    control.registerConnector("mongodb-atlas", ConnectorJars.bytesFor("mongodb-atlas"));
+                    var definitions = new java.util.LinkedHashMap<>(workspace(mysql, uri, PIPELINE, "recovery-mongo",
+                            "mongodb-atlas", Crash.SHARED_NEST_CONFIRMED));
+                    definitions.compute("pipeline.tap.yml", (name, pipeline) ->
+                            pipeline.replace("key: [ROW_ID]\n", "key: [ROW_ID]\n      trackKeyChanges: true\n"));
+                    control.apply(Map.of("source.tap.yml", definitions.get("source.tap.yml"),
+                            "target.tap.yml", definitions.get("target.tap.yml")));
+                    control.discoverSchema("recovery-mysql", "mysql", mysql);
+                    control.apply(definitions);
+                    control.lifecycle(PIPELINE, LifecycleVerb.START);
+                    Await.until("both complete Nest documents", BOUND,
+                            () -> rows.countDocuments(new Document("items.0", new Document("$exists", true))) == 2
+                                    && !control.snapshotTables(PIPELINE).isEmpty()
+                                    && control.snapshotTables(PIPELINE).values().stream().allMatch(table -> table.landed()),
+                            () -> control.pipelineStatus(PIPELINE).toString());
+                    var initialId = rows.find(new Document("ID", 101)).first().getObjectId("_id");
+                    assertThat(sql.executeUpdate("UPDATE MOVE_RECOVERY SET ROW_ID=51, VAL=21 WHERE ROW_ID=41")).isOne();
+                    try (var log = new NativeSrsDocuments(storage)) {
+                        consumer = log.pipelineMembership(PIPELINE, "recovery-mysql").get("_id", Document.class);
+                        Await.until("the move to land at its original identity and retire", BOUND, () ->
+                                rows.countDocuments(new Document("_id", initialId).append("ROW_ID", 51).append("VAL", 21)) == 1
+                                        && rootProgress(log, consumer) == 0
+                                        && windows.countDocuments(new Document("_id", PIPELINE)) == 0,
+                                () -> control.pipelineStatus(PIPELINE) + ", root position " + rootProgress(log, consumer));
+                    }
+                    original = rows.find(new Document("ID", 101)).first();
+                    peer = rows.find(new Document("ID", 102)).first();
+                    if (window == RootDeleteWindow.UNINTERRUPTED) {
+                        assertThat(sql.executeUpdate("DELETE FROM MOVE_RECOVERY WHERE ROW_ID=51")).isOne();
+                        assertRootDeleteLanded(storage, control, consumer, rows, peer, null);
+                        assertThat(profiledRootDeletes(target, application, original)).isPositive();
+                        return;
+                    }
+                    boolean before = window == RootDeleteWindow.BEFORE_TARGET;
+                    String point = before ? "failCommand" : HOLD;
+                    String namespace = database + "." + TABLE;
+                    var rule = before
+                            ? new Document("failCommands", List.of("delete")).append("namespace", namespace)
+                                    .append("blockConnection", true).append("blockTimeMS", 30000).append("errorCode", 13)
+                            : new Document("commands", List.of("delete")).append("ns", namespace);
+                    var start = admin.runCommand(new Document("configureFailPoint", point)
+                            .append("mode", "alwaysOn").append("data", rule));
+                    try {
+                        assertThat(sql.executeUpdate("DELETE FROM MOVE_RECOVERY WHERE ROW_ID=51")).isOne();
+                        admin.runCommand(new Document("waitForFailPoint", point)
+                                .append("timesEntered", start.get("count", Number.class).longValue() + 1)
+                                .append("maxTimeMS", BOUND.toMillis()));
+                        assertThat(rows.find(new Document("ID", 101)).first()).isEqualTo(before ? original : null);
+                        assertThat(rows.find(new Document("ID", 102)).first()).isEqualTo(peer);
+                        try (var log = new NativeSrsDocuments(storage)) {
+                            assertThat(rootProgress(log, consumer)).isZero();
+                            assertThat(log.largestSequence(consumer.getString("chain"), TABLE)).isEqualTo(1);
+                        }
+                        assertThat(SystemCollections.CACHE_NEST_STATE.on(cache).find().into(new ArrayList<>()))
+                                .anySatisfy(state -> assertThat(new String(state.get("state", org.bson.types.Binary.class)
+                                        .getData(), java.nio.charset.StandardCharsets.US_ASCII))
+                                        .endsWith("/" + original.getObjectId("_id").toHexString()));
+                        boot = originalBoot(storage, cache);
+                        first.kill();
+                    } finally {
+                        admin.runCommand(new Document("configureFailPoint", point).append("mode", "off"));
+                    }
+                }
+                awaitOriginalBootExpired(storage, cache, boot);
+                Document replacement = null;
+                if (window == RootDeleteWindow.AFTER_TARGET_WITH_REPLACEMENT) {
+                    replacement = new Document(original);
+                    replacement.put("_id", new org.bson.types.ObjectId());
+                    rows.insertOne(replacement);
+                }
+                long previousDeletes = profiledRootDeletes(target, application, original);
+                try (var restarted = Tiers.REAL_PROCESS.launch(storage)) {
+                    var control = new ControlPlane(restarted.baseUrl());
+                    storage.loginAndAwaitBusiness(control);
+                    assertRootDeleteLanded(storage, control, consumer, rows, peer, replacement);
+                    assertThat(profiledRootDeletes(target, application, original)).isGreaterThan(previousDeletes);
+                }
+            }
+        }
+    }
+
+    private static long rootProgress(NativeSrsDocuments log, Document consumer) {
+        var offset = log.consumerOffset(consumer.getString("chain"), consumer.getString("consumer"));
+        if (offset == null) return -1;
+        return offset.getList("ringDoneThrough", Document.class).stream()
+                .filter(table -> TABLE.equals(table.getString("table")))
+                .mapToLong(table -> table.getLong("sequence")).findFirst().orElse(-1);
+    }
+
+    private static void assertRootDeleteLanded(PreparedNativeStore storage, ControlPlane control, Document consumer,
+            MongoCollection<Document> rows, Document peer, Document replacement) {
+        try (var log = new NativeSrsDocuments(storage)) {
+            Await.until("target confirmation to release the original deletion", BOUND,
+                    () -> rootProgress(log, consumer) >= 1,
+                    () -> control.pipelineStatus(PIPELINE) + ", root position " + rootProgress(log, consumer));
+            assertThat(control.failure(PIPELINE)).isEmpty();
+            assertThat(rows.find().sort(new Document("ID", 1)).into(new ArrayList<>()))
+                    .containsExactlyElementsOf(replacement == null ? List.of(peer) : List.of(replacement, peer));
+        }
+    }
+
+    private static long profiledRootDeletes(MongoDatabase target, String application, Document original) {
+        return target.getCollection("system.profile")
+                .find(new Document("appName", application).append("ns", target.getName() + "." + TABLE)
+                        .append("op", "remove")).into(new ArrayList<>()).stream()
+                .filter(profile -> profile.toJson().contains(original.getObjectId("_id").toHexString())).count();
+    }
+
     private static void verifyRecovery(Crash crash) throws Exception {
         verifyRecovery(crash, false);
     }
