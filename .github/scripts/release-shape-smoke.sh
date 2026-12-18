@@ -315,10 +315,7 @@ else
   bad "image cleanup requires a failed or cancelled publication job" "missing the attempt guard"
 fi
 
-# --- one dispatch: the pin is this workflow's own first job ----------------------------------------
-# There is no separate workflow to dispatch first. The freeze lasts exactly as long as this job, which
-# is why it builds nothing; a person watching the run sees a job go green rather than having to watch
-# a step list inside a long one.
+# --- one dispatch: freeze main before checking and pinning the sources -----------------------------
 has "the release pins its own commit"     version 'git/refs'
 has "and pins every satellite"            version 'satellites[.]sh branch'
 has "and asks the documentation site"     version 'docs-release[.]sh open'
@@ -616,6 +613,9 @@ has "Sonar refresh only runs for the latest release line" release-sonar "needs[.
 has "the pin captures the main analysis" version 'release-sonar[.]py resolve'
 has "the baseline uses the pinned analysis" release-sonar 'release-sonar[.]py record.*ANALYSIS'
 hasnt "the baseline cannot dispatch workflows" release-sonar 'actions: write|workflow run|/dispatches'
+has "approval rechecks the pinned analysis" publish 'release-sonar[.]py verify.*ANALYSIS'
+has "image cleanup receives the verified push output" cleanup 'IMAGE_DIGEST:.*needs[.]publish[.]outputs[.]image_digest'
+has "image cleanup verifies draft retirement" cleanup 'DRAFT_DELETED:.*steps[.]discard-draft[.]outputs[.]deleted'
 has "freeze precedes pinning" version '^    needs: freeze$'
 has "unfreeze runs even after a skipped cleanup" unfreeze 'if: always[(][)]'
 has "cleanup waits for the Sonar refresh" cleanup 'needs:.*release-sonar'

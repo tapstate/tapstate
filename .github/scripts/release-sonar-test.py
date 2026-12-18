@@ -122,6 +122,25 @@ class ReleaseSonarTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "historical"):
             s.record("v1.1.0", SHA, self.first)
 
+    def test_approval_must_recheck_the_original_analysis(self):
+        with patch.object(release, "Sonar", return_value=self.server):
+            release.main("verify", "v1.0.0", SHA, self.first)
+            self.server.scan(SHA)
+            self.server.rows.pop()
+            with self.assertRaises(ValueError):
+                release.main("verify", "v1.0.0", SHA, self.first)
+            self.assertFalse(self.server.writes)
+
+    @patch.dict(os.environ, SONAR_HOST_URL="http://example.invalid")
+    def test_administration_refuses_plain_http(self):
+        with patch.object(release, "Sonar") as sonar, patch.object(release, "github") as github:
+            for operation in ("record", "retry"):
+                with self.assertRaisesRegex(ValueError, "HTTPS"):
+                    release.main(operation, "v1.0.0", SHA, self.first)
+            sonar.assert_not_called()
+            github.assert_not_called()
+
+    @patch.dict(os.environ, SONAR_HOST_URL="https://example.invalid")
     def test_superseded_or_moved_tag_cannot_write(self):
         with patch.object(release, "Sonar") as sonar, patch.object(release, "report"), patch.object(
                 release, "github", side_effect=[dict(tag_name="v2.0.0"), dict(tag_name="v1.0.0"), dict(sha="b"*40)]):

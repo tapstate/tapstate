@@ -662,12 +662,31 @@ jobs:
     permissions:
       contents: read    # the draft is published with the app token below, never with this one
       packages: write   # push the image to GHCR under the repository's own namespace
+    outputs:
+      image_digest: ${{ steps.push-image.outputs.digest }}
     steps:
       - name: Require a fresh release attempt with its own freeze
         if: github.run_attempt != needs.version.outputs.attempt
         run: |
           echo "::error::The original freeze has ended. Dispatch a fresh release."
           exit 1
+      - uses: actions/checkout@v4
+        if: needs.version.outputs.sonar_analysis != ''
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-tooling
+          persist-credentials: false
+          sparse-checkout: .github/scripts/release-sonar.py
+          sparse-checkout-cone-mode: false
+      - name: Recheck the pinned analysis after approval
+        if: needs.version.outputs.sonar_analysis != ''
+        env:
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+          SOURCE_SHA: ${{ needs.version.outputs.sha }}
+          ANALYSIS: ${{ needs.version.outputs.sonar_analysis }}
+        run: python3 release-tooling/.github/scripts/release-sonar.py verify "$TAG" "$SOURCE_SHA" "$ANALYSIS"
       # Not GITHUB_TOKEN, and that single word is why the install site went stale for two releases.
       # An event caused by GITHUB_TOKEN starts no workflow run -- the same rule the write-back job
       # below already works around for `pull_request`, applied here to `release`. Publishing the draft
@@ -704,6 +723,7 @@ jobs:
       # something no check has looked at, and the whole point of the archive is that what ships is what
       # was checked.
       - name: push the server image that was built and checked
+        id: push-image
         shell: bash
         run: |
           mkdir -p image/layout
@@ -712,6 +732,7 @@ jobs:
           docker buildx imagetools create \
             --tag "ghcr.io/${{ github.repository }}:${{ needs.version.outputs.version }}" \
             "oci-layout://$(pwd)/image/layout@${digest}"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: confirm the published registry digest matches the checked archive
         shell: bash
         run: |
@@ -1086,6 +1107,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: delete the draft that was not published
+        id: discard-draft
         if: needs.publish.result != 'success'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1107,6 +1129,7 @@ jobs:
             exit 0
           fi
           gh api -X DELETE "repos/${{ github.repository }}/releases/${{ needs.draft.outputs.id }}"
+          echo "deleted=true" >> "$GITHUB_OUTPUT"
           echo "Deleted the unpublished draft ${{ needs.version.outputs.tag }}. Dev validation artifacts are retained." >> "$GITHUB_STEP_SUMMARY"
 
       # The third thing an abandoned attempt leaves behind, and the one nothing used to collect. The
@@ -1124,22 +1147,26 @@ jobs:
         if: needs.publish.result == 'failure' || needs.publish.result == 'cancelled'
         env:
           GH_TOKEN: ${{ github.token }}
+          PIN_ATTEMPT: ${{ needs.version.outputs.attempt }}
+          DRAFT_DELETED: ${{ steps.discard-draft.outputs.deleted }}
+          IMAGE_DIGEST: ${{ needs.publish.outputs.image_digest }}
         run: |
+          # A refused rerun can inherit the old version and draft outputs.
+          if [[ "$PIN_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" || "$DRAFT_DELETED" != true || -z "$IMAGE_DIGEST" ]]; then
+            echo "No confirmed orphan from this attempt. Keeping the registry unchanged." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           version="${{ needs.version.outputs.version }}"
           image="ghcr.io/${{ github.repository }}:$version"
           pkg="${GITHUB_REPOSITORY#*/}"
           # `gh`'s own errors are left on stderr rather than redirected away. The other step in this
           # job that hid them reported success while doing nothing at all, and the only way anyone
           # found out was by opening the thing it claimed to have retired.
-          id="$(gh api --paginate \
-                  "/orgs/${{ github.repository_owner }}/packages/container/$pkg/versions" \
-                  --jq ".[] | select(.metadata.container.tags[]? == \"$version\") | .id" | head -1)"
-          if [ -z "$id" ]; then
-            # Nothing to do is the normal case: most attempts end before the push. It is reported
-            # rather than passed over silently, because "never pushed" and "could not look" arrive
-            # here as the same empty string.
-            echo "::warning::found no image version tagged $version. If $image exists, delete it by hand."
-            echo "$image  no version found to delete" >> "$GITHUB_STEP_SUMMARY"
+          id="$(gh api --paginate "/orgs/${{ github.repository_owner }}/packages/container/$pkg/versions" |
+            jq -r --arg digest "$IMAGE_DIGEST" --arg version "$version" '
+              .[] | select(.name == $digest and .metadata.container.tags == [$version]) | .id')"
+          if ! [[ "$id" =~ ^[0-9]+$ ]]; then
+            echo "::warning::Could not confirm an exclusive package version for $image. Keeping it."
             exit 0
           fi
           # Not allowed to fail the run: the image is already pushed either way, and a red cleanup

@@ -145,8 +145,8 @@ workflow, which validates the pinned backend, Web commit and patch version.
 Release still builds and checks the pinned
 CLI/MCP, OP/Cloud and distribution artifacts.
 
-Release temporarily omits the separate required-main-CI status lookups in its
-pin and gates jobs. The complete Nightly evidence gate must pass before release builds start.
+Release checks required main CI during pinning when enabled. The selected
+Nightly evidence gate must pass before release builds start.
 
 For a pre-merge OP candidate, select the Runtime work branch and pass the
 matching full Web commit SHA as `candidate-op-web-sha` in Nightly Feature Test. It runs the same
@@ -417,8 +417,10 @@ Before enabling this workflow, configure the following in the target repository.
   and Contents read. Recovery must run without waiting for human approval.
 - Restrict the `release-sonar` environment to the main branch and supply
   `RELEASE_SONAR_TOKEN` with Browse and Administer on the SonarQube project.
-  Ordinary CI keeps the existing scanner token. Verify the project default
-  branch is main and the scanner records the full Git revision.
+  Use an HTTPS `SONAR_HOST_URL` in that environment. Only loopback test
+  servers may use HTTP for administration. Ordinary CI keeps the scanner token.
+  Verify the project default branch is main and the scanner records the full
+  Git revision.
 
 Wait for main CI before dispatching Release. The workflow freezes main and
 compares its HEAD with the dispatch SHA before pinning anything. A different
@@ -444,6 +446,19 @@ If the emergency bypass had no analysis UUID, supply the tag and SHA after a
 matching successful main analysis becomes available. A missing or expired
 analysis cannot be replaced by a different revision. The retry has no publishing
 steps. Superseded versions do not change the baseline.
+
+Keep the captured analysis available through approval and recovery. Release
+rechecks the UUID and gate after approval, before pushing the image. If the
+analysis has expired, stop and obtain fresh main CI evidence before dispatch.
+After publication, restore the original analysis from retained SonarQube data
+or use a verified successful analysis of the same SHA for recovery. If neither
+is available, leave the preceding baseline in place and report the gap.
+A retry never scans an older tag or substitutes another revision.
+
+During rollback, retain the rolling main scanner version and the explicit
+baseline. Before restoring a legacy scanner, pause main analysis and reconcile
+the release events and baseline against the published revisions. Reusing a
+release version on a later scan can move its event away from the release SHA.
 
 The restriction remains through approval and cleanup. The workflow and an
 independent completion listener both release only their own freeze. They

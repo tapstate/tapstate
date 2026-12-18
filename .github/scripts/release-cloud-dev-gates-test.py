@@ -1,10 +1,15 @@
 """Verify release prerequisites and the behavior of optional jobs."""
 
 import ast
+import json
 from graphlib import TopologicalSorter
 from itertools import product
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
+import textwrap
 import unittest
 
 
@@ -146,6 +151,46 @@ class CloudDevReleaseGatesTest(unittest.TestCase):
                     for name in ("publish", "satellites", "cloud-ghcr", "write-back", "release-sonar"):
                         self.assertEqual("skipped", results[name], name)
                     self.assertEqual("success", results["cleanup"])
+
+    def test_cleanup_preserves_images_on_rejected_reruns_and_after_publication(self):
+        cleanup = jobs_of(self.workflow)["cleanup"]
+        step = cleanup.split("- name: retire the image this attempt pushed\n", 1)[1].split("\n      - ", 1)[0]
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        script = re.sub(r"\$\{\{ needs.version.outputs.version \}\}", "1.2.3", script)
+        script = re.sub(r"\$\{\{ github.repository_owner \}\}", "fixture", script)
+        script = re.sub(r"\$\{\{ github.repository \}\}", "fixture/project", script)
+        # No network client or credentials are in this fixture's PATH.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for tool in ("head", "jq"):
+                (root / tool).symlink_to(shutil.which(tool))
+            stub = root / "gh"
+            stub.write_text("""#!/bin/bash
+case "$*" in
+  *DELETE*) echo "$*" >> deleted ;;
+  *versions*)
+    if [[ "$*" == *--jq* ]]; then echo 42; else echo "$PACKAGES"; fi ;;
+  *) exit 1 ;;
+esac
+""")
+            stub.chmod(0o755)
+            digest = "sha256:" + "a" * 64
+            for scenario, attempt, discarded, pushed, actual, tags, delete in [
+                ("stale attempt", "2", "true", digest, digest, ["1.2.3"], False),
+                ("already public", "1", "", digest, digest, ["1.2.3"], False),
+                ("never pushed", "1", "true", "", digest, ["1.2.3"], False),
+                ("other digest", "1", "true", digest, "other", ["1.2.3"], False),
+                ("shared", "1", "true", digest, digest, ["1.2.3", "latest"], False),
+                ("owned orphan", "1", "true", digest, digest, ["1.2.3"], True),
+            ]:
+                with self.subTest(scenario=scenario):
+                    (root / "deleted").unlink(missing_ok=True)
+                    packages = [{"name": actual, "id": 42, "metadata": {"container": {"tags": tags}}}]
+                    env = dict(PATH=tmp, GITHUB_REPOSITORY="fixture/project", GITHUB_STEP_SUMMARY="summary",
+                               GITHUB_RUN_ATTEMPT=attempt, PIN_ATTEMPT="1", DRAFT_DELETED=discarded,
+                               IMAGE_DIGEST=pushed, PACKAGES=json.dumps(packages))
+                    subprocess.run(["/bin/bash", "-eo", "pipefail", "-c", script], cwd=root, env=env, check=True)
+                    self.assertEqual(delete, (root / "deleted").exists())
 
     def test_freeze_callers_pass_only_the_two_environment_secrets(self):
         jobs = jobs_of(self.workflow)

@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 from urllib.error import URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -95,12 +95,20 @@ def main(operation, tag, sha, key=""):
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("Expected a formal version tag and exact commit SHA.")
     if operation in ("record", "retry"):
+        host = urlsplit(os.environ.get("SONAR_HOST_URL", ""))
+        if host.scheme != "https" and host.hostname not in ("localhost", "127.0.0.1", "::1"):
+            raise ValueError("Release SonarQube administration requires HTTPS.")
         if github("releases/latest")["tag_name"] != tag:
             report(f"Skipped {tag}. It is no longer the latest release.")
             return
         if github(f"commits/{tag}")["sha"] != sha:
             raise ValueError("Published tag and requested revision differ.")
     sonar = Sonar(os.environ.get("SONAR_HOST_URL"), os.environ.get("SONAR_TOKEN"))
+    if operation == "verify":
+        if not key:
+            raise ValueError("Missing the pinned SonarQube analysis.")
+        sonar.resolve(sha, key)
+        return
     if operation == "resolve":
         key = sonar.resolve(sha)["key"]
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
