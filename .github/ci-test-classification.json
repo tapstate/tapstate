@@ -2746,6 +2746,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.KeepingStopAfterPartialSharedSnapshotIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: A keeping Stop from FAILED must settle and survive restart when an earlier shared source pinned its replacement snapshot before a later source rejected its changed model."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.KeylessTableIsRefusedAtApplyIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Covers implicit upsert keys, explicit selections after real index removal, and the discovery-to-publication contract. droppingOnlyTheSelectedUniqueIndexWithdrawsTheSavedCandidateAndRefusesPublication, aKeylessTableIsRefusedForUpsertAndAcceptedForAppend, aTableKeyedOnlyByAUniqueIndexIsRefusedForNow"

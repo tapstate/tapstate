@@ -16,6 +16,7 @@ import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.ConnectorRunBindings;
 import io.tapstate.spi.store.RequiredNoteOwner;
+import io.tapstate.spi.store.RequiredNoteOrigin;
 import io.tapstate.spi.store.RequiredNoteScope;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.spi.store.PipelineIntentScope;
@@ -457,6 +458,53 @@ class MongoPipelineIntentStoreIT {
             try (var reopened = MongoConfigurationDomain.open(settings(database), "cluster-a")) {
                 assertThat(reopened.intents().connectorBindings().load(scope)).isEqualTo(bindings.load(scope));
             }
+        });
+    }
+
+    @Test
+    void aKeepingStopCarriesOnlyRetainedBindingsToItsDirectRetry() {
+        withConfiguration((domain, database, scope) -> {
+            var store = domain.intents();
+            var bindings = store.connectorBindings();
+            assertThat(store.compareAndSetExplicitStart(scope, 0, intent(PipelineState.RUNNING, false, false, null))).isTrue();
+            var original = store.load("flow").orElseThrow();
+            String chain = "mcp-pinned";
+            var notes = domain.requiredNotes();
+            var token = notes.initialize(new RequiredNoteOwner(scope.bindingVersion(), "pdk.chain." + chain,
+                    RequiredNoteOwner.Kind.CHAIN, chain, 0));
+            var noteOrigin = new RequiredNoteOrigin("mongodb", "a".repeat(64), new byte[]{1});
+            notes.prepareOrigin(token, noteOrigin);
+            notes.markLocalArtifactReady(token, noteOrigin);
+            var pinned = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE, "mongodb", "1.0",
+                    noteOrigin.artifactHash(), token, "capture-pinned", chain);
+            var prepared = bindings.prepare(original, List.of(pinned));
+            assertThat(store.compareAndSet(scope, 1, intent(PipelineState.STOPPED, false, false, null))).isTrue();
+            var stopped = store.load("flow").orElseThrow();
+            assertThatThrownBy(() -> store.compareAndSetExplicitStart(scope, 2,
+                    intent(PipelineState.RUNNING, false, false, null))).satisfies(MongoPipelineIntentStoreIT::fenced);
+
+            bindings.retainForRetry(stopped, prepared.handoff(), List.of(pinned));
+            var saved = bindings.load(scope).orElseThrow();
+            bindings.retainForRetry(stopped, saved.handoff(), List.of(pinned));
+            assertThat(saved.effective()).isEmpty();
+            assertThat(saved.handoff().intentRevision()).isEqualTo(2);
+            assertThat(saved.handoff().candidates()).containsExactly(pinned);
+            assertThat(store.executionBindings(scope).orElseThrow().bindings().handoff()).isNull();
+
+            assertThat(store.compareAndSetExplicitStart(scope, 2, intent(PipelineState.RUNNING, false, true, 0L))).isTrue();
+            var retry = store.load("flow").orElseThrow();
+            assertThat(bindings.load(scope)).contains(saved);
+            var execution = store.executionBindings(scope).orElseThrow().bindings().handoff();
+            assertThat(execution.phase()).isEqualTo(ConnectorRunBindings.Phase.REQUESTED);
+            assertThat(execution.intentRevision()).isEqualTo(retry.intentRevision());
+            assertThatThrownBy(() -> bindings.retainForRetry(stopped, saved.handoff(), List.of(pinned)))
+                    .satisfies(MongoPipelineIntentStoreIT::fenced);
+            assertThatThrownBy(() -> bindings.prepare(retry, List.of())).satisfies(MongoPipelineIntentStoreIT::fenced);
+
+            var retried = bindings.prepare(retry, List.of(pinned));
+            assertThat(retried.handoff().intentRevision()).isEqualTo(retry.intentRevision());
+            assertThat(retried.effective()).isEmpty();
+            assertThat(bindings.publish(retry).effective()).containsExactly(pinned);
         });
     }
 

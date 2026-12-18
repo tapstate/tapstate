@@ -174,7 +174,7 @@
           "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
-          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
+          "source_pacing_protocol": "mongo-source-paced-bulk-catch-up-v1",
           "string_base_lengths": {
             "records": 319
           },
@@ -186,15 +186,15 @@
         },
         "environment": "ubuntu-24.04-x64-op"
       },
-      "lag_events_per_input": 8352,
-      "recovery_ms": 10757,
+      "lag_events_per_input": 960,
+      "recovery_ms": 12715,
       "reference": {
-        "code_sha": "29ad848d21f4a5f01a184057306deb57cf8477cc",
+        "code_sha": "a1eeb41ac4e51232f55c5b8f982d27444c8027c3",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 48517469950
+          "run_id": 50026558590
         },
-        "manifest_sha256": "f092a2f8d74a161763e9c5d6f86b6ce0d096c5a0c78b70b5ba806dbe9b6ea471"
+        "manifest_sha256": "0e2f95175a87b2a8b7aa327ed32a781817c8859bfcca8bb93683049f8b32d14c"
       }
     },
     "copy.live.slow-target.large@3/unlimited/1181eb6ba670af13b5637225b6e14337cc43925a7be5326eeed91b1caa65ff47": {
@@ -207,7 +207,7 @@
           "mongo_version": "7.0.50",
           "pre_images": true,
           "replica_set": "docker-rs",
-          "source_pacing_protocol": "mongo-source-paced-bulk-v1",
+          "source_pacing_protocol": "mongo-source-paced-bulk-catch-up-v1",
           "string_base_lengths": {
             "records": 319
           },
@@ -220,14 +220,14 @@
         "environment": "ubuntu-24.04-x64-op"
       },
       "lag_events_per_input": 864,
-      "recovery_ms": 1085,
+      "recovery_ms": 4692,
       "reference": {
-        "code_sha": "29ad848d21f4a5f01a184057306deb57cf8477cc",
+        "code_sha": "a1eeb41ac4e51232f55c5b8f982d27444c8027c3",
         "github_attempt": {
           "attempt": 1,
-          "run_id": 48517469950
+          "run_id": 50026558590
         },
-        "manifest_sha256": "f092a2f8d74a161763e9c5d6f86b6ce0d096c5a0c78b70b5ba806dbe9b6ea471"
+        "manifest_sha256": "0e2f95175a87b2a8b7aa327ed32a781817c8859bfcca8bb93683049f8b32d14c"
       }
     },
     "filter.backlog.basic.standard@2/single/a1313795088185673eb1a5e78f81c7004b7bb9d5f116ec9b3a3423711aed5b7a": {

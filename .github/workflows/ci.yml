@@ -1,5 +1,5 @@
 # Sharded tests and their merge-blocking aggregate build gate.
-# PRs, main and maintenance pushes, and release SonarQube runs use all unit tests
+# PRs, main and maintenance pushes use all unit tests
 # and selected integration tests. Ordinary manual runs verify the full reactor.
 # Docs frontmatter validation (gen-index --check) lives with the docs in the
 # separate private repo and is not run here. The zero-agent-footprint gate is a
@@ -13,7 +13,6 @@
 # The catalog's own consistency gates are PDK-free and run in the build above; the shell that drives
 # the refresh has its cases in the catalog-scripts job below.
 name: CI
-run-name: ${{ inputs.release-sonar && format('Release SonarQube {0}', github.ref_name) || '' }}
 
 # PR events own automatic feature-branch tests. A branch push before or during a
 # PR must not execute another suite. Use workflow_dispatch for pre-PR validation.
@@ -28,14 +27,10 @@ on:
       - "maintenance/*"
 
   workflow_dispatch:
-    inputs:
-      release-sonar:
-        description: "Measure SonarQube main for the latest published release tag."
-        type: boolean
-        default: false
 
 permissions:
   contents: read
+  actions: read
   pull-requests: write
 
 jobs:
@@ -95,15 +90,11 @@ jobs:
       - name: Derive the test selection from the current reactor
         if: steps.scope.outputs.docs-only != 'true'
         id: plan
-        env:
-          RELEASE_SONAR: ${{ inputs.release-sonar }}
         run: |
           selection=()
           if [[ "$GITHUB_EVENT_NAME" == pull_request ||
                 ( "$GITHUB_EVENT_NAME" == push &&
-                  ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/maintenance/* ) ) ||
-                ( "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/tags/v* &&
-                  "$RELEASE_SONAR" == true ) ]]; then
+                  ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/maintenance/* ) ) ]]; then
             selection+=(--fast)
           fi
           .github/scripts/ci-shard.sh plan --root . --durations .github/ci-test-durations.json "${selection[@]}" --output "$RUNNER_TEMP/shards.json"
@@ -132,39 +123,55 @@ jobs:
 
   snapshot-lock:
     needs: shard-plan
-    # Resolve mutable dependencies once, before any independent producer starts.
+    # Resolve dependencies once before any independent producer starts.
     runs-on: ubuntu-22.04
+    cache-mode: read
+    outputs:
+      artifact-id: ${{ steps.publish.outputs.artifact-id || steps.retry.outputs.artifact-id }}
+      seed-hit: ${{ steps.retry.outputs.artifact-id != '' || steps.seed.outputs.cache-hit == 'true' }}
+    env:
+      SOURCE_SHA: ${{ github.sha }}
+      NIGHTLY_MAVEN_USE_PROXY: 'true'
+      CONNECTOR_MAVEN_PUBLIC_INPUTS: 'true'
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v6
-        if: needs.shard-plan.outputs.docs-only != 'true'
         with:
-          python-version: '3.12'
+          persist-credentials: false
+      - uses: ./.github/actions/download-maven-inputs
+        id: retry
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt != 1) }}
+        with:
+          name: ci-snapshot-lock
+      - name: Verify dependencies from the original attempt
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt != 1) }}
+        run: bash .github/scripts/connector-maven-inputs.sh verify
       - uses: actions/setup-java@v4
-        if: needs.shard-plan.outputs.docs-only != 'true'
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         with:
           distribution: temurin
           java-version: '21.0.13+9.0.LTS'
-          cache: maven
       - name: Verify exact Java build
-        if: needs.shard-plan.outputs.docs-only != 'true'
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         run: java -XshowSettings:properties -version 2>&1 | grep -Fx '    java.runtime.version = 21.0.13+9-LTS'
       - name: Set up pinned Maven
-        if: needs.shard-plan.outputs.docs-only != 'true'
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         run: bash .github/scripts/setup-ci-maven.sh
-      - name: Resolve the reactor's snapshot inputs
-        if: needs.shard-plan.outputs.docs-only != 'true'
-        run: |
-          .github/scripts/ci-maven-cache.sh seed-stable "$HOME/.m2/repository" "$RUNNER_TEMP/snapshot-m2"
-          mvn -B -T 2 -Dmaven.repo.local="$RUNNER_TEMP/snapshot-m2" -DskipTests install
-          python3 .github/scripts/ci-snapshot-lock.py capture "$RUNNER_TEMP/snapshot-m2" "$RUNNER_TEMP/ci-snapshot-lock"
+      - uses: ./.github/actions/restore-maven-dependencies
+        id: seed
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
+        with:
+          token: ${{ github.token }}
+      - name: Resolve and seal this run's dependencies
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
+        run: bash .github/scripts/connector-maven-inputs.sh prepare-ci
       - uses: actions/upload-artifact@v4
-        if: needs.shard-plan.outputs.docs-only != 'true'
+        id: publish
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         with:
           name: ci-snapshot-lock
-          overwrite: true
-          path: ${{ runner.temp }}/ci-snapshot-lock/
+          path: ${{ runner.temp }}/connector-maven/run/
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7
 
   test-shards:
@@ -199,7 +206,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '21.0.13+9.0.LTS'
-          cache: maven
       - name: Verify exact Java build
         if: needs.shard-plan.outputs.docs-only != 'true'
         shell: bash
@@ -213,21 +219,19 @@ jobs:
         with:
           name: ci-shard-plan
           path: ${{ runner.temp }}
-      # Only third-party dependencies are copied from the shared cache. This job's
-      # install outputs live in its temporary repository and never enter that cache.
-      - name: Seed an isolated dependency repository
-        if: needs.shard-plan.outputs.docs-only != 'true'
-        run: .github/scripts/ci-maven-cache.sh seed "$HOME/.m2/repository" "$RUNNER_TEMP/m2"
-      - uses: actions/download-artifact@v4
+      - uses: ./.github/actions/download-maven-inputs
         if: needs.shard-plan.outputs.docs-only != 'true'
         with:
           name: ci-snapshot-lock
-          path: ${{ runner.temp }}/ci-snapshot-lock
-      - name: Restore frozen snapshot inputs
+          artifact-id: ${{ needs.snapshot-lock.outputs.artifact-id }}
+      - name: Restore frozen Maven inputs
         if: needs.shard-plan.outputs.docs-only != 'true'
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          NIGHTLY_MAVEN_USE_PROXY: 'true'
         run: |
-          python3 .github/scripts/ci-snapshot-lock.py restore "$RUNNER_TEMP/ci-snapshot-lock" "$RUNNER_TEMP/m2"
-          echo 'MAVEN_ARGS=-nsu' >> "$GITHUB_ENV"
+          bash .github/scripts/connector-maven-inputs.sh restore
+          echo "MAVEN_ARGS=-nsu --settings $RUNNER_TEMP/connector-maven/mirror-settings.xml" >> "$GITHUB_ENV"
       - name: Build the reactor without running tests
         if: needs.shard-plan.outputs.docs-only != 'true'
         env:
@@ -294,7 +298,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$RUNNER_TEMP/test-tmp"
-          export MAVEN_ARGS="$MAVEN_ARGS -nsu"
+          export MAVEN_ARGS="$MAVEN_ARGS -nsu --settings $RUNNER_TEMP/connector-maven/mirror-settings.xml"
           case "$SHARD" in
             app-1|app-2|rest|rest-2)
               export MAVEN_ARGS="$MAVEN_ARGS -DforkCount=2"
@@ -350,9 +354,11 @@ jobs:
           if ! du -sh "$RUNNER_TEMP/m2" "$GITHUB_WORKSPACE" /tmp; then
             echo '::warning::Some test storage could not be measured.'
           fi
-      - name: Preserve downloaded dependencies
-        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (always()) }}
-        run: .github/scripts/ci-maven-cache.sh collect "$HOME/.m2/repository" "$RUNNER_TEMP/m2"
+      - name: Confirm Maven used the frozen SNAPSHOT selection
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        run: |
+          python3 .github/scripts/connector-maven-inputs.py snapshot-lock "$RUNNER_TEMP/m2" "$RUNNER_TEMP/snapshots-used.json"
+          cmp "$RUNNER_TEMP/connector-maven/run/snapshots.json" "$RUNNER_TEMP/snapshots-used.json"
       - name: Validate and package this shard's evidence
         if: needs.shard-plan.outputs.docs-only != 'true'
         env:
@@ -393,15 +399,14 @@ jobs:
     # Only this job contacts Sonar; tests for later updates can proceed independently.
     # Match the manual analysis group and retain pending analyses while one runs.
     concurrency:
-      group: ${{ format('sonarqube-{0}', inputs.release-sonar && 'refs/heads/main' || github.event.pull_request.number || github.ref) }}
+      group: ${{ format('sonarqube-{0}', github.event.pull_request.number || github.ref) }}
       cancel-in-progress: false
       queue: max
     outputs:
       docs-only: ${{ needs.shard-plan.outputs.docs-only }}
       sonar-enabled: ${{ steps.guard.outputs.run }}
       sonar-outcome: ${{ steps.analyze.outcome }}
-      sonar-release-status: ${{ steps.analyze.outputs.release-status }}
-    needs: [shard-plan, test-shards]
+    needs: [shard-plan, snapshot-lock, test-shards]
     if: ${{ always() }}
     # Match test-shards so toolchain and ABI evidence remain comparable.
     runs-on: ubuntu-22.04
@@ -427,7 +432,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '21.0.13+9.0.LTS'
-          cache: maven
       - name: Verify exact Java build
         if: needs.shard-plan.outputs.docs-only != 'true'
         shell: bash
@@ -442,13 +446,12 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
-          RELEASE_SONAR: ${{ inputs.release-sonar }}
           IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF_TYPE:-}" = tag ] && [ "${RELEASE_SONAR:-}" != true ]; then
+          if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
-            echo '::notice::Release SonarQube analysis is started by the release workflow.'
+            echo '::notice::Release reuses the existing main analysis.'
             exit 0
           fi
           if [[ "${GITHUB_REF:-}" == refs/heads/maintenance/* ]]; then
@@ -489,19 +492,19 @@ jobs:
             printf 'produce; the quality gate itself is measured once the change reaches `main`.\n'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Seed an isolated dependency repository
-        if: needs.shard-plan.outputs.docs-only != 'true'
-        run: .github/scripts/ci-maven-cache.sh seed "$HOME/.m2/repository" "$RUNNER_TEMP/m2"
-      - uses: actions/download-artifact@v4
+      - uses: ./.github/actions/download-maven-inputs
         if: needs.shard-plan.outputs.docs-only != 'true'
         with:
           name: ci-snapshot-lock
-          path: ${{ runner.temp }}/ci-snapshot-lock
-      - name: Restore frozen snapshot inputs
+          artifact-id: ${{ needs.snapshot-lock.outputs.artifact-id }}
+      - name: Restore frozen Maven inputs
         if: needs.shard-plan.outputs.docs-only != 'true'
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          NIGHTLY_MAVEN_USE_PROXY: 'true'
         run: |
-          python3 .github/scripts/ci-snapshot-lock.py restore "$RUNNER_TEMP/ci-snapshot-lock" "$RUNNER_TEMP/m2"
-          echo 'MAVEN_ARGS=-nsu' >> "$GITHUB_ENV"
+          bash .github/scripts/connector-maven-inputs.sh restore
+          echo "MAVEN_ARGS=-nsu --settings $RUNNER_TEMP/connector-maven/mirror-settings.xml" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         if: needs.shard-plan.outputs.docs-only != 'true'
         with:
@@ -578,13 +581,12 @@ jobs:
           mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" jacoco:report@jacoco-report-reactor
       - name: Analyze admitted coverage
         id: analyze
-        continue-on-error: ${{ !inputs.release-sonar }}
+        continue-on-error: true
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (steps.guard.outputs.run == 'true') }}
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
           GH_TOKEN: ${{ github.token }}
-          RELEASE_SONAR: ${{ inputs.release-sonar }}
         run: |
           set -euo pipefail
           # The analysis lock orders arrivals, not revisions. A slower old main
@@ -601,27 +603,6 @@ jobs:
               exit 1
             fi
           fi
-          if [ "${RELEASE_SONAR:-}" = true ]; then
-            if [ "$GITHUB_REF_TYPE" != tag ] || ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-               [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
-              echo '::error::Release analysis requires the exact published version tag and checkout.'
-              exit 1
-            fi
-            latest="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
-            if ! [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo '::error::Could not confirm the latest formal release.'
-              exit 1
-            fi
-            if [ "$latest" != "$GITHUB_REF_NAME" ]; then
-              echo 'release-status=superseded' >> "$GITHUB_OUTPUT"
-              echo "Skipped release analysis for $GITHUB_REF_NAME because $latest is now latest." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            unset GH_TOKEN GITHUB_TOKEN
-            bash .github/scripts/sonar-version.sh release "${GITHUB_REF_NAME#v}" "$GITHUB_SHA"
-            exit
-          fi
-
           unset GH_TOKEN GITHUB_TOKEN
           args=(
             -Dsonar.projectKey=tapstate
@@ -631,10 +612,9 @@ jobs:
             -Dsonar.qualitygate.timeout=1800
           )
           if [ "${GITHUB_REF:-}" = refs/heads/main ] && [ "${GITHUB_EVENT_NAME:-}" != pull_request ]; then
-            version="$(bash .github/scripts/sonar-version.sh current)"
-            if [ -n "$version" ]; then
-              args+=("-Dsonar.projectVersion=$version")
-            fi
+            # Sonar moves an event to the latest scan with the same version.
+            # Only the rolling development marker may move between releases.
+            args+=("-Dsonar.projectVersion=main-SNAPSHOT")
           fi
           if [ "${GITHUB_EVENT_NAME:-}" = pull_request ]; then
             rm -f target/sonar/report-task.txt
@@ -841,9 +821,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      - name: Preserve downloaded dependencies
-        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (always()) }}
-        run: .github/scripts/ci-maven-cache.sh collect "$HOME/.m2/repository" "$RUNNER_TEMP/m2"
+      - name: Confirm Maven used the frozen SNAPSHOT selection
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        run: |
+          python3 .github/scripts/connector-maven-inputs.py snapshot-lock "$RUNNER_TEMP/m2" "$RUNNER_TEMP/snapshots-used.json"
+          cmp "$RUNNER_TEMP/connector-maven/run/snapshots.json" "$RUNNER_TEMP/snapshots-used.json"
       - name: Diff coverage
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.event_name == 'pull_request') }}
         continue-on-error: true
@@ -880,23 +862,8 @@ jobs:
           BUILD_RESULT: ${{ needs.build.result }}
           SONAR_ENABLED: ${{ needs.build.outputs.sonar-enabled }}
           SONAR_OUTCOME: ${{ needs.build.outputs.sonar-outcome }}
-          RELEASE_SONAR: ${{ inputs.release-sonar }}
-          RELEASE_STATUS: ${{ needs.build.outputs.sonar-release-status }}
         run: |
           set -euo pipefail
-          if [ "${RELEASE_SONAR:-}" = true ]; then
-            if [ "$RELEASE_STATUS" = superseded ]; then
-              echo 'Release SonarQube update skipped because a newer release is published.' >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            if [ "$SONAR_OUTCOME" = skipped ]; then
-              echo '::error::Release SonarQube analysis did not run. Check the build, coverage and scanner credentials.'
-            fi
-            test "$BUILD_RESULT" = success
-            test "$SONAR_ENABLED" = true
-            test "$SONAR_OUTCOME" = success
-            test "$RELEASE_STATUS" = recorded
-          fi
           test "$BUILD_RESULT" = success
           if [ "$DOCS_ONLY" = true ]; then
             echo 'SonarQube: not evaluated for documentation-only changes.' >> "$GITHUB_STEP_SUMMARY"
@@ -917,7 +884,6 @@ jobs:
 
   installer:
     needs: shard-plan
-    if: ${{ !inputs.release-sonar }}
     # The install and quickstart scripts are shell, not Java: shellcheck them (ubuntu-latest ships
     # shellcheck) and run their smokes. Both drive platform detection, the unsupported-platform refusals,
     # checksum verification, credential handling and idempotency against local file:// / loopback stubs —
@@ -1046,7 +1012,6 @@ jobs:
 
   catalog-scripts:
     needs: shard-plan
-    if: ${{ !inputs.release-sonar }}
     # The catalog refresh driver and the connector build it calls are shell, and the driver is a gate:
     # its whole job is turning "this step did not run" into a non-zero exit, because every step of a
     # refresh is a JUnit test that skips - rather than fails - when its inputs are absent. A gate that
@@ -1132,6 +1097,7 @@ jobs:
           bash .github/scripts/connector-witnesses-smoke.sh
           bash .github/scripts/connector-cache-smoke.sh
           bash .github/scripts/connector-workflow-smoke.sh
+          python3 -B .github/scripts/maven-cache-state-smoke.py
           bash .github/scripts/ci-shard-smoke.sh
           bash .github/scripts/ci-aggregate-smoke.sh
           bash .github/scripts/ci-shape-smoke.sh
@@ -1283,8 +1249,8 @@ jobs:
         run: python3 -m unittest discover -s .github/actions/issue-triage
 
   image-smoke:
-    needs: shard-plan
-    if: ${{ !inputs.release-sonar }}
+    needs: [shard-plan, snapshot-lock]
+    cache-mode: read
     # Build the server image for the runner's native architecture and smoke it as a black box: it boots
     # against a throwaway replica set until the image's built-in healthcheck reaches healthy (running as
     # the unprivileged uid), `docker stop` yields an orderly exit 0 (not 137/143), and an unsupported
@@ -1310,13 +1276,6 @@ jobs:
         with:
           distribution: temurin
           java-version: "21.0.13+9.0.LTS"
-          cache: ${{ matrix.arch == 'arm64' && 'maven' || '' }}
-      - uses: actions/cache/restore@v4
-        id: image-maven-cache
-        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (matrix.arch == 'amd64') }}
-        with:
-          path: ${{ runner.temp }}/image-smoke-m2
-          key: image-smoke-maven-v1-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('**/pom.xml', '.mvn/**', '.github/scripts/connector-maven-inputs.py', '.github/workflows/ci.yml') }}
       - name: Verify exact Java build
         if: needs.shard-plan.outputs.docs-only != 'true'
         shell: bash
@@ -1325,22 +1284,27 @@ jobs:
       - name: Set up pinned Maven
         if: needs.shard-plan.outputs.docs-only != 'true'
         run: bash .github/scripts/setup-ci-maven.sh
+      - uses: ./.github/actions/download-maven-inputs
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        with:
+          name: ci-snapshot-lock
+          artifact-id: ${{ needs.snapshot-lock.outputs.artifact-id }}
+      - name: Restore frozen Maven inputs
+        if: needs.shard-plan.outputs.docs-only != 'true'
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          NIGHTLY_MAVEN_USE_PROXY: 'true'
+        run: |
+          bash .github/scripts/connector-maven-inputs.sh restore
+          echo "MAVEN_ARGS=-nsu --settings $RUNNER_TEMP/connector-maven/mirror-settings.xml" >> "$GITHUB_ENV"
       - name: image smoke (builds the boot jar + image, then runs the black-box checks)
         if: needs.shard-plan.outputs.docs-only != 'true'
         env:
           TAPSTATE_TEST_CLOUD_RELEASE_DIR: ${{ runner.temp }}/image-test-release
-          TAPSTATE_IMAGE_SMOKE_MAVEN_CACHE_HIT: ${{ steps.image-maven-cache.outputs.cache-hit }}
+          TAPSTATE_IMAGE_SMOKE_MAVEN_CACHE_HIT: ${{ needs.snapshot-lock.outputs.seed-hit }}
+          TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS: ${{ runner.temp }}/connector-maven/mirror-settings.xml
+          TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY: ${{ runner.temp }}/m2
+          TAPSTATE_IMAGE_SMOKE_SNAPSHOT_LOCK: ${{ runner.temp }}/connector-maven/run/snapshots.json
         run: |
-          if [[ "$RUNNER_ARCH" == X64 ]]; then
-            settings="$RUNNER_TEMP/image-smoke-maven-settings.xml"
-            python3 .github/scripts/connector-maven-inputs.py mirror-settings "$HOME/.m2/settings.xml" "$settings"
-            export TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS="$settings"
-            export TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY="$RUNNER_TEMP/image-smoke-m2"
-          fi
           python3 deploy/cloud/prepare-test-inputs.py --output "$TAPSTATE_TEST_CLOUD_RELEASE_DIR"
           bash deploy/docker/image-smoke.sh --build
-      - uses: actions/cache/save@v4
-        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (matrix.arch == 'amd64' && steps.image-maven-cache.outputs.cache-hit != 'true') }}
-        with:
-          path: ${{ runner.temp }}/image-smoke-m2
-          key: ${{ steps.image-maven-cache.outputs.cache-primary-key }}

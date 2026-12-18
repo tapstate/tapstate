@@ -97,6 +97,7 @@ with tempfile.TemporaryDirectory() as directory:
 
 # Additional predicates already used by full CI; the route guard must always apply to the whole condition.
 FULL_CI_WRAPPERS = (
+    "github.run_attempt == 1", "github.run_attempt != 1",
     "startsWith(matrix.shard, 'e2e-')", 'always()', 'failure()', "github.event_name == 'pull_request'",
     "steps.guard.outputs.run == 'true'",
     "steps.guard.outputs.run == 'true' && steps.sonar-cache-key.outcome == 'success'",
@@ -114,7 +115,7 @@ def workflow_contract(text):
     for role in ('shard-plan', 'snapshot-lock', 'test-shards', 'build', 'installer', 'catalog-scripts', 'image-smoke'):
         block = jobs[role]
         selector = 'steps.scope.outputs.docs-only' if role == 'shard-plan' else 'needs.shard-plan.outputs.docs-only'
-        if role == 'test-shards':
+        if role in ('test-shards', 'image-smoke'):
             assert 'needs: [shard-plan, snapshot-lock]' in block, role
         elif role not in ('shard-plan', 'build'):
             assert 'needs: shard-plan' in block, role
@@ -134,12 +135,6 @@ def workflow_contract(text):
                 assert conditions == [f"{selector} == 'true'"], (role, header, conditions)
                 if role == 'installer':
                     assert 'Installer checks were not evaluated' in step and '$GITHUB_STEP_SUMMARY' in step
-                continue
-            if role == 'image-smoke' and header.startswith('- uses: actions/cache/'):
-                architecture = "matrix.arch == 'amd64'"
-                if header == '- uses: actions/cache/save@v4':
-                    architecture += " && steps.image-maven-cache.outputs.cache-hit != 'true'"
-                assert conditions == ["${{ " + required + " && (" + architecture + ") }}"], (role, header, conditions)
                 continue
             assert len(conditions) == 1 and conditions[0] in accepted, (role, header, conditions)
     assert '- name: Documentation-only CI' in jobs['installer']
