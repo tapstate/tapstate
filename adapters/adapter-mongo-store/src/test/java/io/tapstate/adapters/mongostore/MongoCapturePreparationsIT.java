@@ -189,6 +189,14 @@ class MongoCapturePreparationsIT {
         checkClearingProof("direct");
     }
 
+    @Test void aChangedViewCanReuseExactCaptureInputsAfterClearing() {
+        checkClearingProof("view");
+    }
+
+    @Test void aChangedViewAndStartAreRejectedBeforeReservation() {
+        checkClearingProof("viewAndStart");
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"missing", "corrupt", "laterExecution", "cacheMarker", "cacheInputs"})
     void onlyTheFirstSharedStartCanUseAnExactClearingProof(String variant) {
@@ -204,7 +212,11 @@ class MongoCapturePreparationsIT {
             boolean direct = variant.equals("direct");
             var shared = SourceRef.spec("input", true);
             List<SourceRef> refs = direct ? List.of(SourceRef.of("input", false, Map.of(), "private"), shared) : List.of(shared);
-            var before = new PipelineResource("flow", null, refs, null, null, null, settings, null);
+            boolean changeView = variant.equals("view") || variant.equals("viewAndStart");
+            var view = new ViewResource("order_view", null, "id", null, null);
+            var use = changeView ? new ViewBlock.Use("materialized", view.id(), FromRef.literal("orders")) : null;
+            if (changeView) f.configuration.artifacts().create(view);
+            var before = new PipelineResource("flow", null, refs, null, use, null, settings, null);
             f.configuration.artifacts().save(before);
             var intents = f.configuration.intents();
             assertThat(intents.compareAndSet(scope, intents.load("flow").orElseThrow().intentRevision(),
@@ -213,7 +225,7 @@ class MongoCapturePreparationsIT {
             var prior = direct ? PipelinePreparationInputs.of(scope, before, Map.of("input", source),
                     Map.of("input", Set.of("orders"), "private", Set.of())) : f.inputs(Set.of("orders"));
             var clear = new PipelineRebuildRequest("clear-shared", intents.load("flow").orElseThrow(),
-                    f.request.originalPipeline(), 0, prior);
+                    f.request.originalPipeline(), 0, prior, changeView ? Map.of(view.id(), CanonicalHash.of(view)) : Map.of());
             var pending = f.configuration.rebuilds().begin(clear);
             var receipt = f.domain.pipelineRebuilds(f.scope, ACTIVE).prepare(pending, f.node, TTL, AT);
             f.configuration.rebuilds().complete(receipt);
@@ -227,11 +239,18 @@ class MongoCapturePreparationsIT {
                 assertThat(mappings.find(id).first()).doesNotContainKey(proof);
             }
             if (variant.equals("corrupt")) mappings.updateOne(id, new Document("$set", new Document(proof, "0".repeat(64))));
-            var after = direct
-                    ? new PipelineResource("flow", null, refs, null, null, null,
-                            new Settings(null, null, null, null, ReadMode.CDC_ONLY, "latest"), null)
-                    : new PipelineResource("flow", null, List.of(SourceRef.of("input", true, Map.of(), null, "latest")),
-                            null, null, null, settings, null);
+            if (changeView) {
+                var edited = new ViewResource(view.id(), null, "order_id", null, null);
+                assertThat(f.configuration.artifacts().replace(view.id(), CanonicalHash.of(view), edited))
+                        .isEqualTo(ArtifactMutation.REPLACED);
+            }
+            var after = switch (variant) {
+                case "view" -> before;
+                case "direct" -> new PipelineResource("flow", null, refs, null, null, null,
+                        new Settings(null, null, null, null, ReadMode.CDC_ONLY, "latest"), null);
+                default -> new PipelineResource("flow", null, List.of(SourceRef.of("input", true, Map.of(), null, "latest")),
+                        null, use, null, settings, null);
+            };
             f.configuration.artifacts().save(after);
             var inputs = PipelinePreparationInputs.of(successor, after, Map.of("input", source), prior.selectedTables());
             var claims = f.claims();
@@ -249,17 +268,28 @@ class MongoCapturePreparationsIT {
                         "a".repeat(64), new RequiredNoteScope(owner, 1), SourceCaptureIdentity.sharedCapture(chain), chain, chain);
                 controller.connectorBindings().prepare(controller.load("flow").orElseThrow(), List.of(binding));
                 var captures = reopened.capturePreparations();
+                if (variant.equals("viewAndStart")) {
+                    var snapshot = f.snapshot();
+                    assertCode(() -> MongoCacheDomain.issueSharedCapture(captures, f.preparations(), request, chain),
+                            IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN);
+                    assertThat(f.controls().countDocuments()).isZero();
+                    assertThat(f.snapshot()).isEqualTo(snapshot);
+                    return;
+                }
                 if (Set.of("missing", "corrupt", "laterExecution", "direct").contains(variant)) {
                     assertCode(() -> captures.issueFirstCreate(request), IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN);
                     assertThat(f.controls().countDocuments()).isZero();
                     return;
                 }
-                var grant = ((CaptureCreationResult.Issued) captures.issueFirstCreate(request)).creation();
+                var preparations = f.preparations();
+                var issued = changeView ? MongoCacheDomain.issueSharedCapture(captures, preparations, request, chain)
+                        : captures.issueFirstCreate(request);
+                var grant = ((CaptureCreationResult.Issued) issued).creation();
                 var row = new Document("_id", MongoWorkloadClaimStore.id(claim.key()));
                 var table = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.cache);
-                var preparations = f.preparations();
-                if (variant.equals("restart")) {
+                if (variant.equals("restart") || variant.equals("view")) {
                     assertThat(preparations.createFirst(grant).chain()).isPresent();
+                    assertThat(f.controls().countDocuments()).isOne();
                     assertThat(table.find(row).first()).containsEntry("pipelineSources", MongoPipelineSourcePreparations.encode(prior));
                 } else {
                     var change = variant.equals("cacheMarker") ? new Document("pipelineRebuild.confirmationHash", "a".repeat(64))
