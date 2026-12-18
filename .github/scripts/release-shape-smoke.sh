@@ -554,7 +554,8 @@ for suite in "$basic" "$feature"; do
 done
 workflow="$here/../workflows/nightly-batch.yml"
 for lane in basic feature; do
-  has "Batch starts $lane without waiting for the other suite" "$lane" '^    needs: source$'
+  has "Batch waits for Maven and starts $lane independently" "$lane" '^    needs: \[source, maven-inputs\]$'
+  has "Batch gives $lane the same sealed Maven input" "$lane" 'batch-maven-input-id:.*needs[.]maven-inputs[.]outputs[.]artifact-id'
   has "Batch gives $lane the same pinned source" "$lane" 'batch-source:.*needs[.]source[.]outputs[.]sha'
   has "Batch delegates $lane to its existing suite" "$lane" "uses: .*nightly-$lane-test[.]yml"
 done
