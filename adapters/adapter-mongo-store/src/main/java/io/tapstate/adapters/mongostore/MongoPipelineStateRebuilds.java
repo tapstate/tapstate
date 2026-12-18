@@ -575,23 +575,27 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
     ClearedStart verifyClearedStart(ClientSession session, Document mapping, CapturePreparationRequest request,
             PipelineResource pipeline, String captureId, boolean retainedInputsMatch) {
         var scope = request.pipeline();
-        if (!mapping.containsKey("stateRebuild") || !sharedCdc(pipeline)
-                || mapping.containsKey("cacheRecovery") || mapping.containsKey(SHARED_RECOVERY)) return null;
+        if (!mapping.containsKey("stateRebuild") || !sharedCdc(pipeline)) return null;
+        if (mapping.containsKey("cacheRecovery") || mapping.containsKey(SHARED_RECOVERY))
+            return requireRetainedInputs(scope, retainedInputsMatch);
         var prepared = MongoPipelinePreparationFacts.decode(scope.pipelineId(), mapping, clusterId);
         requireCompletedPrior(mapping, prepared);
         var annex = mapping.get("stateRebuild", Document.class);
-        if (!scope.equals(prepared.scope()) || annexVersion(annex, true) != 2) return null;
+        if (!scope.equals(prepared.scope()) || annexVersion(annex, true) != 2)
+            return requireRetainedInputs(scope, retainedInputsMatch);
         var bindings = MongoPipelineStateMappings.connectorBindings(mapping).orElse(null);
-        // A cleared reader can already have a seeded sink binding before its first capture.
-        if (bindings == null || !scope.equals(bindings.scope()) || bindings.handoff() == null
-                || bindings.find(request.sourceId(), io.tapstate.core.model.PipelineNode.Purpose.CAPTURE).isPresent()) return null;
-        var start = bindings.handoff();
-        if (start.phase() != ConnectorRunBindings.Phase.PREPARED
-                || start.intentRevision() != annex.get(RESULT_FIELD, Document.class).getLong(INTENT_REVISION) + 1) return null;
         var inputs = request.inputs();
         var dependencies = dependencyHashes(session, pipeline, inputs, Set.of());
         String closure = annex.getString("inputClosureHash");
         if (closure.equals(inputClosureHash(inputs, dependencies))) return null;
+        // A cleared reader can already have a seeded sink binding before its first capture.
+        if (bindings == null || !scope.equals(bindings.scope()) || bindings.handoff() == null
+                || bindings.find(request.sourceId(), io.tapstate.core.model.PipelineNode.Purpose.CAPTURE).isPresent())
+            return requireRetainedInputs(scope, retainedInputsMatch);
+        var start = bindings.handoff();
+        if (start.phase() != ConnectorRunBindings.Phase.PREPARED
+                || start.intentRevision() != annex.get(RESULT_FIELD, Document.class).getLong(INTENT_REVISION) + 1)
+            return requireRetainedInputs(scope, retainedInputsMatch);
         var intent = intents.loadInTransaction(session, scope.pipelineId()).orElseThrow(MongoPipelineStateRebuilds::fenced);
         if (!scope.equals(intent.scope()) || intent.intentRevision() != start.intentRevision() || intent.deleted()
                 || intent.desired().targetState() != PipelineState.RUNNING || intent.desired().purgeState()
@@ -601,12 +605,16 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
         var original = coordinates(prepared, annex);
         if (request.originalPipeline().executionGeneration() != original.originalClaim().executionGeneration() + 1)
             throw MongoPipelineSourcePreparations.identityUnproven(scope);
-        if (!startDigest(annex, pipeline, inputs, dependencies).equals(mapping.get(SHARED_CDC_START))) {
-            // A dependency edit can change both digests without changing any retained capture input.
-            if (retainedInputsMatch) return null;
-            throw new StartProofMismatch(scope);
-        }
+        if (!startDigest(annex, pipeline, inputs, dependencies).equals(mapping.get(SHARED_CDC_START)))
+            return requireRetainedInputs(scope, retainedInputsMatch);
         return new ClearedStart(original, closure, dependencies);
+    }
+
+    // Without a start override, prove exact CACHE inputs before CONFIG reserves the chain.
+    // A dependency-only edit can change the closure while leaving those inputs intact.
+    private static ClearedStart requireRetainedInputs(PipelineIntentScope scope, boolean retainedInputsMatch) {
+        if (!retainedInputsMatch) throw new StartProofMismatch(scope);
+        return null;
     }
 
     private Pending retained(PipelineRebuildRequest original, String hash, Document mapping) {

@@ -228,12 +228,30 @@ class FirstClearingStopIT {
             assertThat(control.contentHash("input")).isEqualTo(sourceHash);
             if (!removeNodeSetting) assertThat(control.contentHash("output")).isNotEqualTo(targetHash);
             assertThat(startCdc(control, PIPELINE)).isEqualTo(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
-            assertThat(documents.miningChainIds()).isEmpty();
-            try (var mongo = MongoClients.create(storage.configurationUri())) {
-                var config = mongo.getDatabase(storage.configurationDatabase());
-                assertThat(SystemCollections.CAPTURE_PREPARATIONS.on(config).countDocuments()).isZero();
-                assertThat(SystemCollections.PDK_NOTE_SCOPES.on(config).countDocuments(new Document("ownerKind", "CHAIN"))).isZero();
+            assertNoSharedReservation(storage, documents);
+            if (removeNodeSetting) {
+                control.stop(PIPELINE, false);
+                Await.until("the failed reader to stop without clearing",
+                        () -> "STOPPED".equals(control.pipelineStatus(PIPELINE).get("displayState")),
+                        () -> control.pipelineStatus(PIPELINE).toString());
+                // Restoring the node setting leaves only the start edit, but the first intent is spent.
+                var retry = sharedCdc(PIPELINE, TABLE, "latest").replace("srs: true", "srs: true, nodeConfig: {fail_cdc: false}");
+                control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target, PIPELINE + ".tap.yml", retry));
+                assertThat(startCdc(control, PIPELINE)).isEqualTo(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
+                assertNoSharedReservation(storage, documents);
+                control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target, "peer.tap.yml",
+                        retry.replace(PIPELINE, "peer")));
+                assertThat(startCdc(control, "peer")).isEqualTo("CDC_READY");
             }
+        }
+    }
+
+    private static void assertNoSharedReservation(PreparedNativeStore storage, NativeSrsDocuments documents) {
+        assertThat(documents.miningChainIds()).isEmpty();
+        try (var mongo = MongoClients.create(storage.configurationUri())) {
+            var config = mongo.getDatabase(storage.configurationDatabase());
+            assertThat(SystemCollections.CAPTURE_PREPARATIONS.on(config).countDocuments()).isZero();
+            assertThat(SystemCollections.PDK_NOTE_SCOPES.on(config).countDocuments(new Document("ownerKind", "CHAIN"))).isZero();
         }
     }
 

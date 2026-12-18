@@ -198,7 +198,8 @@ class MongoCapturePreparationsIT {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"missing", "corrupt", "laterExecution", "cacheMarker", "cacheInputs"})
+    @ValueSource(strings = {"missing", "corrupt", "laterExecution", "cacheMarker", "cacheInputs",
+            "requested", "requestedExact", "requestedView"})
     void onlyTheFirstSharedStartCanUseAnExactClearingProof(String variant) {
         checkClearingProof(variant);
     }
@@ -212,7 +213,7 @@ class MongoCapturePreparationsIT {
             boolean direct = variant.equals("direct");
             var shared = SourceRef.spec("input", true);
             List<SourceRef> refs = direct ? List.of(SourceRef.of("input", false, Map.of(), "private"), shared) : List.of(shared);
-            boolean changeView = variant.equals("view") || variant.equals("viewAndStart");
+            boolean changeView = Set.of("view", "viewAndStart", "requestedView").contains(variant);
             var view = new ViewResource("order_view", null, "id", null, null);
             var use = changeView ? new ViewBlock.Use("materialized", view.id(), FromRef.literal("orders")) : null;
             if (changeView) f.configuration.artifacts().create(view);
@@ -245,7 +246,7 @@ class MongoCapturePreparationsIT {
                         .isEqualTo(ArtifactMutation.REPLACED);
             }
             var after = switch (variant) {
-                case "view" -> before;
+                case "view", "requestedExact", "requestedView" -> before;
                 case "direct" -> new PipelineResource("flow", null, refs, null, null, null,
                         new Settings(null, null, null, null, ReadMode.CDC_ONLY, "latest"), null);
                 default -> new PipelineResource("flow", null, List.of(SourceRef.of("input", true, Map.of(), null, "latest")),
@@ -266,13 +267,15 @@ class MongoCapturePreparationsIT {
                 var owner = new RequiredNoteOwner(scope.bindingVersion(), "pdk.chain." + chain, RequiredNoteOwner.Kind.CHAIN, chain, 0);
                 var binding = new ConnectorRunBindings.Binding("input", PipelineNode.Purpose.CAPTURE, source.connector(), "1",
                         "a".repeat(64), new RequiredNoteScope(owner, 1), SourceCaptureIdentity.sharedCapture(chain), chain, chain);
-                controller.connectorBindings().prepare(controller.load("flow").orElseThrow(), List.of(binding));
+                if (!variant.startsWith("requested"))
+                    controller.connectorBindings().prepare(controller.load("flow").orElseThrow(), List.of(binding));
                 var captures = reopened.capturePreparations();
-                if (variant.equals("viewAndStart")) {
+                if (variant.equals("viewAndStart") || variant.equals("requested")) {
                     var snapshot = f.snapshot();
                     assertCode(() -> MongoCacheDomain.issueSharedCapture(captures, f.preparations(), request, chain),
                             IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN);
                     assertThat(f.controls().countDocuments()).isZero();
+                    assertThat(SystemCollections.PDK_NOTE_SCOPES.on(f.config).countDocuments(new Document("ownerKind", "CHAIN"))).isZero();
                     assertThat(f.snapshot()).isEqualTo(snapshot);
                     return;
                 }
@@ -287,7 +290,7 @@ class MongoCapturePreparationsIT {
                 var grant = ((CaptureCreationResult.Issued) issued).creation();
                 var row = new Document("_id", MongoWorkloadClaimStore.id(claim.key()));
                 var table = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.cache);
-                if (variant.equals("restart") || variant.equals("view")) {
+                if (variant.equals("restart") || after.equals(before)) {
                     assertThat(preparations.createFirst(grant).chain()).isPresent();
                     assertThat(f.controls().countDocuments()).isOne();
                     assertThat(table.find(row).first()).containsEntry("pipelineSources", MongoPipelineSourcePreparations.encode(prior));
