@@ -1590,6 +1590,46 @@ class ValidationSelectedDeclarationsTest {
         return memberInspection("as: array, path: items, arrayKey: [id]", predicate, method, keys).evidence().findings();
     }
 
+    @Test void nestPrefixPreservesThePhysicalKeyEvenWhenTheRootUsesAnotherUniqueKey() {
+        for (var source : List.of("id", "amount")) {
+            var original = inputs("""
+                    transforms:
+                      - {id: prep, from: input.orders, type: map, fields: {label: $%s}}
+                      - id: assembled
+                        type: nest
+                        from: {o: prep, i: input.items}
+                        root: {from: o, key: [uid], embed: [{from: i, on: {owner: uid}, as: array, path: items, arrayKey: [id]}]}
+                    view: {id: out, from: assembled, primary_key: %s}
+                    """.formatted(source, source.equals("id") ? "label" : "id"), false);
+            var bound = new ValidationTaskStore.DeclarationInputs(original.selection(), original.configurationRevision(),
+                    original.dependencyHashes(), original.canonicalResources(), original.parentGeneration(), "target");
+            var selected = ValidationSelectedDeclarations.preflight(bound, List.of(choice("orders")));
+            var draft = selected.operatorMappings().getFirst();
+            var declaration = ValidationNestPreflight.declare(selected.mapping(draft.mappingId()), draft, selected.artifacts()).orElseThrow();
+            var models = new LinkedHashMap<String, NativeValidationMetadata.Side>();
+            declaration.inputs().forEach((alias, table) -> {
+                boolean root = alias.equals("o");
+                var names = root ? List.of("id", "uid", "amount") : List.of("id", "owner");
+                var fields = names.stream().map(name -> new io.tapstate.spi.store.SourceField(name, "BIGINT",
+                        io.tapstate.core.common.TapstateType.INT64)).toList();
+                var unique = new io.tapstate.spi.store.SourceIndex("unique_uid", List.of("uid"), true);
+                var model = new io.tapstate.spi.store.SourceTable(table.table(), fields, List.of("id"),
+                        root ? List.of(unique) : List.of(), null, root ? List.of(unique.fields()) : List.of());
+                var metadata = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
+                        new io.tapstate.adapters.pdk.PdkValidationReads.Binding("current", "codec"));
+                models.put(alias, new NativeValidationMetadata.Side(metadata, null, "a".repeat(64)));
+            });
+            assertThat(ValidationNestPreflight.inspect(declaration, models, ValidationMethod.COUNT, List.of())
+                    .evidence().findings()).isEmpty();
+            for (var method : List.of(ValidationMethod.UNIQUE_KEY, ValidationMethod.FULL_COLUMN)) {
+                var findings = ValidationNestPreflight.inspect(declaration, models, method, List.of()).evidence().findings();
+                if (source.equals("id")) assertThat(findings).singleElement().satisfies(finding ->
+                        assertThat(finding.params()).containsEntry("field", "nest.rootProjection"));
+                else assertThat(findings).isEmpty();
+            }
+        }
+    }
+
     @Test void flatIdentityIsBoundOnlyWhenTheChildKeyIsObservableOnTheTarget() {
         for (boolean visible : List.of(true, false)) {
             var selected = ValidationSelectedDeclarations.preflight(inputs("""

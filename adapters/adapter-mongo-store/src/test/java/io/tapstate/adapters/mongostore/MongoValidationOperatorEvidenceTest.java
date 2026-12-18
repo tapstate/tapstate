@@ -161,6 +161,54 @@ class MongoValidationOperatorEvidenceTest {
     }
 
     @Test
+    void objectSampleRequiresItsDeclaredPathTableAndPhysicalKey() throws IOException {
+        var direct = MongoValidationTaskCodec.snapshot(legacyTask(), "cluster").comparison();
+        var example = comparison(direct, ValidationOperatorBinding.Origin.FIELD);
+        var mapping = example.mappings().getFirst();
+        var operator = mapping.operator();
+        var key = operator.source().physicalKey();
+        var child = new ValidationTaskSpec.Table("detail", "input", "source", null, "details", "model", "codec");
+        var relation = new ValidationOperatorBinding.Relation("detail", null, List.of("profile.detail"),
+                ValidationOperatorBinding.Shape.OBJECT, child, key, key, List.of(), List.of(), HASH, HASH, key);
+        var binding = new ValidationOperatorBinding(operator.source(), operator.target(), operator.comparisonKey(),
+                List.of(relation), operator.rules());
+        var spec = new ValidationRunSpec(new ValidationTaskSpec(example.pipelineId(), example.dependencyHashes(),
+                example.mappingRevision(), example.comparisonRulesVersion(),
+                List.of(new ValidationTaskSpec.Mapping(mapping.mappingId(), mapping.outputKind(), mapping.outputId(),
+                        mapping.source(), mapping.target(), null, binding))), ValidationMode.FULL, ValidationMethod.FULL_COLUMN);
+        var row = legacy("validation_differences");
+        var root = row.get("root", Document.class);
+        var payload = row.get("payload", Document.class);
+        var finding = payload.getList("findings", Document.class).getFirst();
+        var location = finding.get("location", Document.class);
+        location.put("fieldPath", List.of("profile", "detail", "amount"));
+        var reference = new Document(finding);
+        reference.remove("count");
+        var sample = payload.getList("samples", Document.class).getFirst();
+        sample.put("finding", reference);
+        var source = sample.get("source", Document.class);
+        var physical = source.get("identity", Document.class);
+        physical.put("table", "details");
+        var actual = new ValidationKey(List.of(ValidationKey.Part.number(111)));
+        physical.put("actualKey", MongoValidationObservationCodec.root(new ValidationRoot("mapping", "out", actual, List.of())).get("key"));
+        source.put("row", MongoValidationObservationCodec.value(Map.of("id", 111L), 0));
+        var operand = new Document("finding", reference).append("ruleStepId", "transform")
+                .append("source", unavailable("SAMPLE_NOT_RETAINED")).append("target", unavailable("SAMPLE_NOT_RETAINED"));
+        payload.append("evidenceVersion", 2).append("noSourceRow", false).append("sourceExhausted", false)
+                .append("operands", List.of(operand)).append("unboundMembers", List.of());
+        assertThat(MongoValidationStoredObservation.validate(root, copy(payload), spec).mappingId()).isEqualTo("mapping");
+
+        physical.put("table", mapping.source().table());
+        unreadable(() -> MongoValidationStoredObservation.validate(root, payload, spec));
+        physical.put("table", "details");
+        location.put("fieldPath", List.of("profile", "other", "amount"));
+        unreadable(() -> MongoValidationStoredObservation.validate(root, payload, spec));
+        location.put("fieldPath", List.of("profile", "detail", "amount"));
+        source.put("row", MongoValidationObservationCodec.value(Map.of("id", 112L), 0));
+        unreadable(() -> MongoValidationStoredObservation.validate(root, payload, spec));
+    }
+
+    @Test
     void memberSamplesCannotUseAnotherMembersPhysicalKey() throws IOException {
         verifyMemberEvidence(false);
     }

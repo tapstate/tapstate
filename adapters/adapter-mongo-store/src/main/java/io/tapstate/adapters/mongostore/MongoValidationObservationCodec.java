@@ -100,7 +100,7 @@ final class MongoValidationObservationCodec {
         return match;
     }
 
-    private static List<String> outputPath(ValidationOperatorBinding.Relation relation) {
+    static List<String> outputPath(ValidationOperatorBinding.Relation relation) {
         return relation.path().stream().flatMap(segment -> Arrays.stream(segment.split("\\.", -1))).toList();
     }
 

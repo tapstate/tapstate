@@ -58,8 +58,10 @@ final class ValidationJoinProgram {
                 }
                 reads.add(new ValidationCheckEvent.ReadBoundary(UUID.randomUUID().toString(),"join-equality-v1",started,clock.instant()));
             } else if (((ValidationKeyBinding.Invalid)key).problems().stream().anyMatch(problem ->
-                    problem.kind()!=ValidationKeyBinding.ProblemKind.NULL_COMPONENT)) throw invalid("parentKey");
-            if (matches>1 && conflict==null) { conflict=alias; occurrences=matches; }
+                    problem.kind() != ValidationKeyBinding.ProblemKind.NULL_COMPONENT
+                            && problem.kind() != ValidationKeyBinding.ProblemKind.MISSING_FIELD)) throw invalid("parentKey");
+            // COUNT needs only existence after exhausting the lookup. A fact can contribute at most one root.
+            if (project && matches>1 && conflict==null) { conflict=alias; occurrences=matches; }
             if (matches==0 && kinds.get(alias)==JoinKind.INNER) included=false;
             if (only!=null && project) {
                 bytes+=only.accountedBytes();

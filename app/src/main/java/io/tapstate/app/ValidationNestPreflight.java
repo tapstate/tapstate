@@ -156,7 +156,10 @@ final class ValidationNestPreflight {
         var relations = new ArrayList<ValidationEvaluation.Relation>();
         var root = models.get(plan.rootAlias());
         if (plan.rootKey().isEmpty() || !hasIdentity(root, plan.rootKey().orElseThrow())) findings.add(unverified(node, "root.key"));
-        if (!declaration.prefix().isEmpty() && !supportsPrefix(node, declaration.prefix(), plan))
+        boolean scansRoot = method != ValidationMethod.COUNT || !declaration.filters().isEmpty()
+                || declaration.prefix().stream().anyMatch(step -> step.body() instanceof TransformBody.Filter);
+        if (!declaration.prefix().isEmpty() && !supportsPrefix(node, declaration.prefix(), plan,
+                scansRoot ? root.primaryKey() : List.of()))
             findings.add(unverified(node, "nest.rootProjection"));
         var branches = declaration.branches();
         if (!branches.parts().isEmpty()) {
@@ -238,9 +241,12 @@ final class ValidationNestPreflight {
         return needed;
     }
 
-    private static boolean supportsPrefix(String output, List<Step.Inline> prefix, ValidationNestRelations.Plan plan) {
+    private static boolean supportsPrefix(String output, List<Step.Inline> prefix,
+            ValidationNestRelations.Plan plan, List<String> physicalKey) {
         if (plan.rootKey().isEmpty()) return false;
         var required = new LinkedHashSet<>(plan.rootKey().orElseThrow());
+        // A row scan rechecks the physical identity after projecting the root.
+        required.addAll(physicalKey);
         for (var relation : plan.children()) {
             relation.join().forEach(pair -> required.add(pair.parent()));
             relation.outputPath().ifPresent(path -> required.add(path.split("\\.", -1)[0]));

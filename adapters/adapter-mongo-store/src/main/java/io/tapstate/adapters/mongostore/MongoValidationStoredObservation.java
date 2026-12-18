@@ -75,6 +75,7 @@ final class MongoValidationStoredObservation {
                 var relation = relation(scope, binding);
                 if (row.get("source") != null) {
                     if (relation == null && Boolean.TRUE.equals(payload.get("noSourceRow"))) throw unreadable();
+                    relation = sourceOwner(finding, binding, relation);
                     boolean tagged = relation!=null && MongoValidationObservationCodec.tagged(binding,relation);
                     if (tagged) {
                         var ancestor = scope.ancestors().getLast();
@@ -102,7 +103,10 @@ final class MongoValidationStoredObservation {
                     }
                     var identity = sample(sample,ValidationRootCheck.Side.SOURCE,reads,table,key);
                     if(relation==null && !binding.branches().isEmpty() && !identity.identity().actualKey().equals(root.rootKey()))throw unreadable();
-                    if (relation != null) {
+                    if (relation != null && relation.shape() == ValidationOperatorBinding.Shape.OBJECT) {
+                        requireRowKey(ValidationValues.ownRow(identity.fields(), SAMPLE_LIMITS),
+                                relation.sourcePhysicalKey(), identity.identity().actualKey());
+                    } else if (relation != null) {
                         var member = scope.ancestors().getLast().key();
                         if (relation.hasDistinctPhysicalKey()) {
                             var retained = ValidationValues.ownRow(identity.fields(), SAMPLE_LIMITS);
@@ -137,6 +141,35 @@ final class MongoValidationStoredObservation {
             parent = found.id();
         }
         return found;
+    }
+
+    /** Arrays supply keyed ancestors. Object children contribute only visible path segments. */
+    private static ValidationOperatorBinding.Relation sourceOwner(ValidationRootCheck.Finding finding,
+            ValidationOperatorBinding binding, ValidationOperatorBinding.Relation owner) {
+        var path = finding.location().fieldPath();
+        int offset = 0;
+        while (offset < path.size()) {
+            String parent = owner == null ? null : owner.id();
+            ValidationOperatorBinding.Relation child = null;
+            int end = offset;
+            for (var candidate : binding.relations()) {
+                if (candidate.shape() != ValidationOperatorBinding.Shape.OBJECT
+                        || !Objects.equals(parent, candidate.parentId())) continue;
+                var segments = MongoValidationObservationCodec.outputPath(candidate);
+                int next = offset + segments.size();
+                if (next > path.size() || !segments.equals(path.subList(offset, next))) continue;
+                if (child != null) throw unreadable();
+                child = candidate;
+                end = next;
+            }
+            if (child == null) break;
+            // A missing reference or occupied embed path is evidenced by the enclosing row.
+            if (end == path.size() && (finding.kind() == ValidationRootCheck.Kind.SOURCE_REFERENCE_MISSING
+                    || finding.kind() == ValidationRootCheck.Kind.SOURCE_FIELD_CONFLICT)) break;
+            owner = child;
+            offset = end;
+        }
+        return owner;
     }
 
     private static void requireKeyDomains(ValidationKey key, List<ValidationKeyBinding.Component> fields) {

@@ -315,8 +315,33 @@ class NativeValidationPdkCountIT {
         }
     }
 
+    @Test @Timeout(180)
+    void sparseFactKeepsTheLeftRootWithNullProjection() throws Exception {
+        verifyOperators(ValidationMethod.FULL_COLUMN, false, "SPARSE_LEFT");
+    }
+
+    @Test @Timeout(180)
+    void sparseFactDoesNotParticipateInAnInnerCount() throws Exception {
+        verifyOperators(ValidationMethod.COUNT, false, "SPARSE_INNER");
+    }
+
+    @Test @Timeout(180)
+    void objectValueUnderAnArrayRetainsItsOwnPhysicalSample() throws Exception {
+        verifyOperators(ValidationMethod.FULL_COLUMN, true, null, NestFault.MEMBER_OBJECT_VALUE);
+    }
+
+    @Test @Timeout(180)
+    void repeatedDimensionKeysStillCountEachMatchingFactOnce() throws Exception {
+        verifyOperators(ValidationMethod.COUNT, false, "REPEATED_INNER");
+    }
+
+    @Test @Timeout(180)
+    void repeatedDimensionKeysRemainAnExactSourceProblem() throws Exception {
+        verifyOperators(ValidationMethod.FULL_COLUMN, false, "REPEATED_LEFT");
+    }
+
     enum NestFault {
-        OBJECT_MEMBER_MISSING_KEY, OBJECT_MEMBER_VALUE,
+        OBJECT_MEMBER_MISSING_KEY, OBJECT_MEMBER_VALUE, MEMBER_OBJECT_VALUE,
         NONE, CHILD_CODEC, MISSING_MEMBER_KEY, WRONG_PARENT, NEST_MAP, TWO_NESTS_MAP, NEST_PREFIX, ROLLUP, ARRAY_ROLLUP, DESCENDANT_ROLLUP, REFERENCE_ROLLUP, FLAT, ROLLUP_OVERFLOW,
         FILTER, FILTER_MEMBER_OBJECT, FILTER_MISSING_MEMBER_VALUE, FILTER_DUPLICATE_MEMBER, FLAT_NESTED, FLAT_NESTED_MISSING_KEY, FLAT_NESTED_OBJECT
     }
@@ -342,7 +367,8 @@ class NativeValidationPdkCountIT {
         boolean overflow = nestFault == NestFault.ROLLUP_OVERFLOW;
         boolean filterMissingValue = nestFault == NestFault.FILTER_MISSING_MEMBER_VALUE;
         boolean filterDuplicate = nestFault == NestFault.FILTER_DUPLICATE_MEMBER;
-        boolean filterMemberObject = nestFault == NestFault.FILTER_MEMBER_OBJECT;
+        boolean objectValue = nestFault == NestFault.MEMBER_OBJECT_VALUE;
+        boolean filterMemberObject = nestFault == NestFault.FILTER_MEMBER_OBJECT || objectValue;
         boolean nestFilter = nestFault == NestFault.FILTER || filterMemberObject || filterMissingValue || filterDuplicate;
         boolean rollup = arrayRollup || nestFault == NestFault.ROLLUP || overflow;
         var firstItems = List.of(new Document("_id", 11L).append("order_id", 101L)
@@ -369,7 +395,10 @@ class NativeValidationPdkCountIT {
         boolean gathered = elementGather || duplicateMember || defaultGather || "GATHER_COUNT".equals(join);
         boolean renameExpand = "EXPAND_RENAME".equals(join);
         boolean expand = renameExpand || "EXPAND".equals(join);
-        boolean left="LEFT".equals(join);
+        boolean sparse = "SPARSE_LEFT".equals(join) || "SPARSE_INNER".equals(join);
+        boolean twoDimensions = "REPEATED_INNER".equals(join);
+        boolean repeated = twoDimensions || "REPEATED_LEFT".equals(join);
+        boolean left = "LEFT".equals(join) || "SPARSE_LEFT".equals(join) || "REPEATED_LEFT".equals(join);
         boolean filteredUnion = "UNION_FILTER".equals(join) || "UNION_FILTER_FULL".equals(join);
         boolean fullUnion = "UNION_FULL".equals(join) || "UNION_ADMISSION".equals(join) || "UNION_FILTER_FULL".equals(join);
         boolean appendUnion = "UNION_APPEND".equals(join);
@@ -391,7 +420,8 @@ class NativeValidationPdkCountIT {
             assertThat(f.configuration.operatorValidationWritesEnabled()).isFalse();
             var sourceDb = "linear_src_" + f.suffix;
             var input = new SourceResource("input",null,"mongodb",Map.of("uri",MONGO.getReplicaSetUrl(sourceDb),"isUri",true),
-                    SourceMode.SNAPSHOT,join!=null?List.of(TableRef.literal("orders"),TableRef.literal("items")):nested ? List.of(TableRef.literal("orders"),TableRef.literal("items"),TableRef.literal("parts"),
+                    SourceMode.SNAPSHOT, twoDimensions ? List.of(TableRef.literal("orders"), TableRef.literal("items"), TableRef.literal("parts"))
+                            : join!=null?List.of(TableRef.literal("orders"),TableRef.literal("items")):nested ? List.of(TableRef.literal("orders"),TableRef.literal("items"),TableRef.literal("parts"),
                             TableRef.literal("tags")) : List.of(TableRef.literal("orders")),null,null);
             var sourceRows = f.raw.getDatabase(sourceDb).getCollection("orders");
             if (gathered) {
@@ -432,8 +462,16 @@ class NativeValidationPdkCountIT {
                     items.insertOne(new Document("_id", 5L).append("active", false));
                 }
             } else if (join!=null) {
-                sourceRows.insertMany(List.of(new Document("_id",1L).append("item_id",11L),new Document("_id",2L).append("item_id",12L)));
-                f.raw.getDatabase(sourceDb).getCollection("items").insertOne(new Document("_id",11L).append("amount",349L));
+                var second = new Document("_id", 2L);
+                if (!sparse) second.append("item_id", twoDimensions ? 11L : 12L);
+                // Both facts match two items. Only the first also matches the other INNER dimension.
+                if (twoDimensions) f.raw.getDatabase(sourceDb).getCollection("parts").insertOne(new Document("_id", 1L));
+                sourceRows.insertMany(List.of(new Document("_id", 1L).append("item_id", 11L), second));
+                var dimension = f.raw.getDatabase(sourceDb).getCollection("items");
+                var item = new Document("_id", 11L).append("amount", 349L);
+                if (repeated) dimension.insertMany(List.of(item.append("code", 11L),
+                        new Document("_id", 22L).append("code", 11L).append("amount", 399L)));
+                else dimension.insertOne(item);
             } else if (nestFilter) {
                 sourceRows.insertMany(List.of(new Document("_id", 101L), new Document("_id", 102L),
                         new Document("_id", 103L), new Document("_id", 104L)));
@@ -447,6 +485,8 @@ class NativeValidationPdkCountIT {
                         new Document("_id", 112L).append("item_id", 12L).append("score", 2L),
                         new Document("_id", 113L).append("item_id", 13L).append("score", 1L),
                         new Document("_id", 114L).append("item_id", 14L).append("score", 7L)));
+                if (objectValue) f.raw.getDatabase(sourceDb).getCollection("items").updateOne(
+                        new Document("_id", 12L), new Document("$set", new Document("detail", "occupied")));
                 if (filterDuplicate) f.raw.getDatabase(sourceDb).getCollection("items")
                         .insertOne(new Document("_id", 16L).append("order_id", 101L).append("amount", 1L).append("slot", 11L));
                 if (filterMissingValue) f.raw.getDatabase(sourceDb).getCollection("items")
@@ -549,7 +589,7 @@ class NativeValidationPdkCountIT {
                 var second = new Document("_id", 12L).append("order_id", 101L).append("amount", 2L).append("slot", 11L);
                 var extra = new Document("_id", 13L).append("order_id", 102L).append("amount", 1L).append("slot", 13L);
                 if (filterMemberObject) {
-                    first.append("detail", new Document("_id", 111L).append("item_id", 11L).append("score", 5L));
+                    first.append("detail", new Document("_id", 111L).append("item_id", 11L).append("score", objectValue ? 9L : 5L));
                     second.append("detail", new Document("_id", 112L).append("item_id", 12L).append("score", 2L));
                     extra.append("detail", new Document("_id", 113L).append("item_id", 13L).append("score", 1L));
                 }
@@ -715,10 +755,11 @@ class NativeValidationPdkCountIT {
                       - id: assembled
                         type: join
                         engine: builtin
-                        from: { o: input.orders, i: input.items }
-                        sql: 'SELECT o._id, i.amount AS price FROM o %s JOIN i ON o.item_id = i._id'
+                        from: { o: input.orders, i: input.items%s }
+                        sql: 'SELECT o._id, i.amount AS price FROM o %s JOIN i ON o.item_id = i.%s%s'
                     serve: { from: assembled, sync: [{ id: out, source: dest }] }
-                    """.formatted(join) : nestFilter ? """
+                    """.formatted(twoDimensions ? ", p: input.parts" : "", left ? "LEFT" : "INNER", repeated ? "code" : "_id",
+                            twoDimensions ? " INNER JOIN p ON o._id = p._id" : "") : nestFilter ? """
                     version: tapstate/v1
                     kind: pipeline
                     id: flow
@@ -1061,6 +1102,14 @@ class NativeValidationPdkCountIT {
                     for (var summary:roots.items())assertThat(access.reports().root(reference,summary.id()).orElseThrow().root()).isEqualTo(summary.root());
                     var differences=f.raw.getDatabase(f.configName).getCollection("validation_differences").find().into(new ArrayList<>());
                     assertThat(differences).hasSize((int)report.rootCount());
+                    if (repeated) {
+                        var payload = root(differences, "orders", 1).get("payload", Document.class);
+                        assertThat(payload.get("counts", Document.class)).containsOnlyKeys("SOURCE_CARDINALITY");
+                        assertThat(payload.getList("findings", Document.class)).singleElement().satisfies(issue ->
+                                assertThat(issue.get("multiplicity", Document.class))
+                                        .containsEntry("occurrences", 2L).containsEntry("exact", true));
+                        assertThat(payload.getList("notCompared", Document.class)).isNotEmpty();
+                    }
                     boolean sawValue=false;
                     if (renameExpand) {
                         assertThat(expandedRoot(differences, 1, 2).getEmbedded(List.of("payload", "counts"), Document.class))
@@ -1211,6 +1260,26 @@ class NativeValidationPdkCountIT {
                             } else if (prefixNest) {
                                 assertThat(difference).isEqualTo(root(differences, "orders", 101));
                                 assertComposedValue(payload.getList("operands", Document.class), "price", List.of(), List.of(), "5", "999");
+                            } else if (objectValue) {
+                                assertThat(difference).isEqualTo(root(differences, "orders", 101));
+                                assertThat(payload.getList("samples", Document.class)).anySatisfy(sample -> {
+                                    assertThat(sample.get("finding", Document.class).getString("kind")).isEqualTo("SOURCE_FIELD_CONFLICT");
+                                    var parent = sample.getEmbedded(List.of("source", "identity"), Document.class);
+                                    assertThat(parent.getString("table")).isEqualTo("items");
+                                    assertThat(parent.getList("actualKey", Document.class).getFirst()
+                                            .getEmbedded(List.of("value", "unscaled"), String.class)).isEqualTo("12");
+                                }).anySatisfy(sample -> {
+                                    assertThat(sample.get("finding", Document.class).getString("kind")).isEqualTo("TARGET_VALUE");
+                                    var sampleIdentity = sample.getEmbedded(List.of("source", "identity"), Document.class);
+                                    assertThat(sampleIdentity.getString("table")).isEqualTo("parts");
+                                    assertThat(sampleIdentity.getList("actualKey", Document.class).getFirst()
+                                            .getEmbedded(List.of("value", "unscaled"), String.class)).isEqualTo("111");
+                                    var location = sample.getEmbedded(List.of("finding", "location"), Document.class);
+                                    assertThat(location.getList("fieldPath", String.class)).containsExactly("detail", "score");
+                                    assertThat(location.get("scope", Document.class).getList("ancestors", Document.class))
+                                            .singleElement().satisfies(member -> assertThat(member.getList("fieldPath", String.class))
+                                                    .containsExactly("items"));
+                                });
                             } else if (nestFilter) {
                                 assertThat(difference).isEqualTo(root(differences, "orders", 101));
                                 assertThat(comparisonValue.get("source", Document.class).toJson()).contains("5");
@@ -1241,7 +1310,7 @@ class NativeValidationPdkCountIT {
                             }
                         }
                     }
-                    assertThat(sawValue).isEqualTo(method==ValidationMethod.FULL_COLUMN && !missingKey && !wrongParent && !flatMissingKey);
+                    assertThat(sawValue).isEqualTo(method==ValidationMethod.FULL_COLUMN && !missingKey && !wrongParent && !flatMissingKey && !repeated);
                 }
                 }
                 NativeValidationFullJobIT.await(()->f.resources.snapshot().metadataFrames()==0&&f.resources.snapshot().processReserved().isEmpty());
