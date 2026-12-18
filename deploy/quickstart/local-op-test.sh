@@ -8,6 +8,8 @@ cd "$tmp"
 export PATH="$tmp:$PATH" FIXTURE_DIR="$here"
 export TAPSTATE_ADMIN_USER=owner TAPSTATE_ADMIN_PASSWORD=fixture-password
 export COMPOSE_PROJECT_NAME=other COMPOSE_FILE=unrelated.yml
+# A demo signing key exported in the shell belongs to the demo, never to the local OP server.
+export TAPSTATE_QUICKSTART_JWT_SECRET=demo-signing-key
 export SOURCE_ID RELEASE_ID
 SOURCE_ID="sha256:$(printf '%064d' 2)"
 RELEASE_ID="sha256:$(printf '%064d' 1)"
@@ -168,6 +170,7 @@ case "$1" in
         [[ "$*" == "--env-file /dev/null --project-directory $FIXTURE_DIR -p tapstate-local-op -f $FIXTURE_DIR/docker-compose.yml -f $FIXTURE_DIR/docker-compose.local-op.yml "* ]]
         shift 10
         echo "$*" >> calls
+        [[ -z ${TAPSTATE_QUICKSTART_JWT_SECRET+set} ]] || echo "$*" >> key-leaks
         case "$*" in
             'config --format json')
                 echo '{"services":{"mongo":{"image":"mongo@sha256:aaa"},"browser-gateway":{"image":"nginx@sha256:bbb"}}}' ;;
@@ -466,4 +469,5 @@ if grep -Eq '^ps -q|storage-entry' calls; then fail 'continued after timeout'; f
 prepare stalled
 invoke 'did not become ready' start
 grep -q 'ps -a' output || fail 'missing diagnostic'
+leaks=$(cat "$tmp"/*/key-leaks 2>/dev/null | head -n 1 || true); [[ -z $leaks ]] || fail "the demo signing key reached local OP Compose: $leaks"
 echo "$count local OP checks passed"

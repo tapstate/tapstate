@@ -884,8 +884,11 @@ quickstart_compose() {
     if [ -z "$local_op_context" ]; then
         docker compose "$@"
     else
-        quickstart_docker compose --env-file /dev/null --project-directory "$TAPSTATE_LOCAL_OP_CHECKOUT" \
-            -p tapstate-local-op -f "$local_op_base" -f "$local_op_overlay" "$@"
+        # The demo's session signing key is the demo's alone: one exported in this shell for it is not
+        # handed to the local OP server, which the empty env file already keeps from reading .env.
+        (unset TAPSTATE_QUICKSTART_JWT_SECRET
+         quickstart_docker compose --env-file /dev/null --project-directory "$TAPSTATE_LOCAL_OP_CHECKOUT" \
+            -p tapstate-local-op -f "$local_op_base" -f "$local_op_overlay" "$@")
     fi
 }
 
