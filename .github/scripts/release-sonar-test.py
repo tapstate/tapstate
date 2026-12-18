@@ -195,44 +195,92 @@ esac"""
 
 class FreezeTest(unittest.TestCase):
     def setUp(self):
-        self.rule = dict(name="release-freeze", target="branch", enforcement="disabled", bypass_actors=[],
-                         conditions=dict(ref_name=dict(include=["refs/heads/main"], exclude=[])),
-                         rules=[dict(type="update")])
+        self.ids = {"org/tapstate": "7", "org/tapstate-web": "8", "org/tapstate-skills": "9"}
+        self.heads = dict(zip(self.ids, [SHA, "b" * 40, "c" * 40]))
+        self.rules = {repo: dict(name="release-freeze", target="branch", enforcement="disabled",
+                                 bypass_actors=[], rules=[dict(type="update")],
+                                 conditions=dict(ref_name=dict(include=["refs/heads/main"], exclude=[])))
+                      for repo in self.ids}
         self.writes = []
-        def api(path, changes=None):
-            if path == "rulesets/7":
-                if changes:
-                    self.writes.append(changes)
-                    self.rule.update(changes)
-                return self.rule.copy()
-            if path == "rules/branches/main":
-                return [dict(type="update", ruleset_id=7)] if self.rule["enforcement"] == "active" else []
-            if path == "git/ref/heads/main":
-                return dict(object=dict(sha=SHA))
-            raise AssertionError(path)
-        self.api = patch.object(freeze, "github", side_effect=api)
-        self.api.start()
-        self.addCleanup(self.api.stop)
+        self.offline = None
+        self.lost_reply = None
+        self.moved = None
+        api = patch.object(freeze, "github", side_effect=self.api)
+        api.start()
+        self.addCleanup(api.stop)
 
-    def test_race_and_recovery(self):
-        with self.assertRaisesRegex(RuntimeError, "Main changed"):
-            freeze.change("freeze", "7", "1-1", "b"*40)
-        freeze.change("unfreeze", "7", "1-1", SHA)
-        freeze.change("freeze", "7", "1-2", SHA)
-        freeze.change("unfreeze", "7", "1-1", SHA)
-        self.assertEqual("active", self.rule["enforcement"])
-        with self.assertRaises(ValueError):
-            freeze.change("freeze", "7", "2-1", SHA)
-        freeze.change("unfreeze", "7", "1-2", SHA)
-        freeze.change("unfreeze", "7", "1-2", SHA)
-        self.assertEqual("disabled", self.rule["enforcement"])
+    def api(self, repo, path, changes=None):
+        rule = self.rules[repo]
+        if repo == self.offline:
+            raise subprocess.CalledProcessError(1, "gh")
+        if path == "rulesets/" + self.ids[repo]:
+            if changes:
+                self.writes.append((repo, changes["enforcement"]))
+                rule.update(changes)
+                if repo == self.moved:
+                    self.heads[repo] = "d" * 40
+                if repo == self.lost_reply and changes["enforcement"] == "active":
+                    raise subprocess.TimeoutExpired("gh", 15)
+            return rule.copy()
+        if path == "rules/branches/main":
+            return [dict(type="update", ruleset_id=int(self.ids[repo]))] if rule["enforcement"] == "active" else []
+        if path == "git/ref/heads/main":
+            return dict(object=dict(sha=self.heads[repo]))
+        raise AssertionError(path)
+
+    def active(self):
+        return {repo for repo, rule in self.rules.items() if rule["enforcement"] == "active"}
+
+    def test_all_three_heads_and_stale_recovery(self):
+        self.assertEqual(("b" * 40, "c" * 40), freeze.acquire_all(self.ids, "1-2", SHA))
+        freeze.release_all(self.ids, "1-1")
+        self.assertEqual(set(self.ids), self.active())
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            freeze.acquire_all(self.ids, "2-1", SHA)
+        self.assertEqual(set(self.ids), self.active())
+        freeze.release_all(self.ids, "1-2")
+        freeze.release_all(self.ids, "1-2")
+        self.assertFalse(self.active())
+        self.assertEqual(6, len(self.writes))
+
+    def test_changed_head_aborts_and_releases_the_attempt(self):
+        for self.moved in self.ids:
+            with self.subTest(repo=self.moved), self.assertRaisesRegex(RuntimeError, "Main changed"):
+                freeze.acquire_all(self.ids, "1-1", SHA)
+            self.assertFalse(self.active())
+            self.heads["org/tapstate"] = SHA
+
+    def test_partial_failure_does_not_release_a_foreign_freeze(self):
+        self.rules["org/tapstate-skills"].update(name="release-freeze-9-1", enforcement="active")
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            freeze.acquire_all(self.ids, "1-1", SHA)
+        self.assertEqual({"org/tapstate-skills"}, self.active())
         self.assertEqual(4, len(self.writes))
+
+    def test_lost_put_reply_still_rolls_back(self):
+        self.lost_reply = "org/tapstate-web"
+        with self.assertRaisesRegex(RuntimeError, "tapstate-web"):
+            freeze.acquire_all(self.ids, "1-1", SHA)
+        self.assertFalse(self.active())
+        self.assertEqual(4, len(self.writes))
+
+    def test_failed_unlock_does_not_strand_other_repositories(self):
+        freeze.acquire_all(self.ids, "1-1", SHA)
+        self.offline = "org/tapstate-skills"
+        with self.assertRaisesRegex(RuntimeError, "tapstate-skills"):
+            freeze.release_all(self.ids, "1-1")
+        self.assertEqual({self.offline}, self.active())
+        self.offline = None
+        freeze.release_all(self.ids, "1-1")
+        self.assertFalse(self.active())
 
     def test_preserve_foreign_or_misconfigured_rule(self):
         for field, value in [("name", "other"), ("enforcement", "active"), ("bypass_actors", [{}]),
                              ("rules", []), ("conditions", {})]:
-            with patch.dict(self.rule, {field: value}), self.assertRaises(ValueError):
-                freeze.change("freeze", "7", "1-1", SHA)
+            with patch.dict(self.rules["org/tapstate"], {field: value}), self.assertRaises(RuntimeError):
+                freeze.acquire_all(self.ids, "1-1", SHA)
+        with patch.dict(self.ids, {"org/tapstate-web": ""}), self.assertRaises(ValueError):
+            freeze.acquire_all(self.ids, "1-1", SHA)
         self.assertFalse(self.writes)
 
 
