@@ -64,7 +64,7 @@ import java.util.function.Supplier;
  * <p>Writes run off the caller's thread so the call does not block; how many writes are in flight and
  * the backpressure that bounds them belong to the runtime, not this writer.
  */
-final class PdkSinkWriter implements SinkWriter {
+final class PdkSinkWriter implements SinkWriter, io.tapstate.spi.sink.internal.NestDeleteWriter {
 
     // PDK alternatives and target transactions can be keyed by thread name on a shared connector.
     private static final ThreadFactory WRITER_THREADS =
@@ -251,6 +251,42 @@ final class PdkSinkWriter implements SinkWriter {
         // A cancelled stage releases the caller's batch even while its interrupted callback unwinds.
         List<Envelope> batch = List.copyOf(records);
         return submit(() -> deliver(batch));
+    }
+
+    @Override
+    public CompletionStage<WriteResult> deleteNestRoot(Envelope row, boolean replay, List<String> ownerFields,
+            io.tapstate.spi.sink.internal.NestDeleteWriter.Receipt receipt) {
+        return submit(() -> {
+            var target = projectedTarget(row.src(), targets.get(row.src()));
+            if (!PdkNestDelete.supported(connector, target, ownerFields) || identityConfig == null
+                    || identityConfig.node() == null || !PdkNestDelete.readsPrimary(identityConfig.settings())) {
+                if (!replay) return deliver(List.of(row));
+                throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                        Map.of(PARAM_CONNECTOR, connector.connectorId(), PARAM_TABLE,
+                                target == null ? row.src() : target.name(), PARAM_DETAIL,
+                                "Root delete replay needs original document ownership. Preserve the checkpoint and reconcile the target."),
+                        null);
+            }
+            try {
+                var result = connector.underLoader(() -> {
+                    var encoded = (TapDeleteRecordEvent) encode(row, target);
+                    return new PdkNestDelete(connector, target, identityConfig.node().nodeId())
+                            .execute(row, encoded.getBefore(), replay, ownerFields, receipt);
+                });
+                operation(target.name(), null);
+                return result;
+            } catch (TapstateException coded) {
+                operation(target.name(), coded);
+                throw coded;
+            } catch (PdkNestDelete.Unproven unproven) {
+                operation(target.name(), unproven);
+                throw identityCheckFailed(target, "Root delete could not confirm ownership. Preserve the checkpoint "
+                        + "and reconcile the target. " + unproven.getMessage());
+            } catch (Throwable failure) {
+                operation(target.name(), failure);
+                throw writeFailed(connector.connectorId(), failure);
+            }
+        });
     }
 
     private <T> CompletableFuture<T> submit(Supplier<T> delivery) {

@@ -1,5 +1,5 @@
 # Sharded tests and their merge-blocking aggregate build gate.
-# PRs, main and maintenance pushes, and release SonarQube runs use all unit tests
+# PRs, main and maintenance pushes use all unit tests
 # and selected integration tests. Ordinary manual runs verify the full reactor.
 # Docs frontmatter validation (gen-index --check) lives with the docs in the
 # separate private repo and is not run here. The zero-agent-footprint gate is a
@@ -13,7 +13,6 @@
 # The catalog's own consistency gates are PDK-free and run in the build above; the shell that drives
 # the refresh has its cases in the catalog-scripts job below.
 name: CI
-run-name: ${{ inputs.release-sonar && format('Release SonarQube {0}', github.ref_name) || '' }}
 
 # PR events own automatic feature-branch tests. A branch push before or during a
 # PR must not execute another suite. Use workflow_dispatch for pre-PR validation.
@@ -28,11 +27,6 @@ on:
       - "maintenance/*"
 
   workflow_dispatch:
-    inputs:
-      release-sonar:
-        description: "Measure SonarQube main for the latest published release tag."
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -95,15 +89,11 @@ jobs:
       - name: Derive the test selection from the current reactor
         if: steps.scope.outputs.docs-only != 'true'
         id: plan
-        env:
-          RELEASE_SONAR: ${{ inputs.release-sonar }}
         run: |
           selection=()
           if [[ "$GITHUB_EVENT_NAME" == pull_request ||
                 ( "$GITHUB_EVENT_NAME" == push &&
-                  ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/maintenance/* ) ) ||
-                ( "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/tags/v* &&
-                  "$RELEASE_SONAR" == true ) ]]; then
+                  ( "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/maintenance/* ) ) ]]; then
             selection+=(--fast)
           fi
           .github/scripts/ci-shard.sh plan --root . --durations .github/ci-test-durations.json "${selection[@]}" --output "$RUNNER_TEMP/shards.json"
@@ -393,14 +383,13 @@ jobs:
     # Only this job contacts Sonar; tests for later updates can proceed independently.
     # Match the manual analysis group and retain pending analyses while one runs.
     concurrency:
-      group: ${{ format('sonarqube-{0}', inputs.release-sonar && 'refs/heads/main' || github.event.pull_request.number || github.ref) }}
+      group: ${{ format('sonarqube-{0}', github.event.pull_request.number || github.ref) }}
       cancel-in-progress: false
       queue: max
     outputs:
       docs-only: ${{ needs.shard-plan.outputs.docs-only }}
       sonar-enabled: ${{ steps.guard.outputs.run }}
       sonar-outcome: ${{ steps.analyze.outcome }}
-      sonar-release-status: ${{ steps.analyze.outputs.release-status }}
     needs: [shard-plan, test-shards]
     if: ${{ always() }}
     # Match test-shards so toolchain and ABI evidence remain comparable.
@@ -442,13 +431,12 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
-          RELEASE_SONAR: ${{ inputs.release-sonar }}
           IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF_TYPE:-}" = tag ] && [ "${RELEASE_SONAR:-}" != true ]; then
+          if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
-            echo '::notice::Release SonarQube analysis is started by the release workflow.'
+            echo '::notice::Release reuses the existing main analysis.'
             exit 0
           fi
           if [[ "${GITHUB_REF:-}" == refs/heads/maintenance/* ]]; then
@@ -578,13 +566,12 @@ jobs:
           mvn -B -Dmaven.repo.local="$RUNNER_TEMP/m2" jacoco:report@jacoco-report-reactor
       - name: Analyze admitted coverage
         id: analyze
-        continue-on-error: ${{ !inputs.release-sonar }}
+        continue-on-error: true
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (steps.guard.outputs.run == 'true') }}
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
           GH_TOKEN: ${{ github.token }}
-          RELEASE_SONAR: ${{ inputs.release-sonar }}
         run: |
           set -euo pipefail
           # The analysis lock orders arrivals, not revisions. A slower old main
@@ -601,27 +588,6 @@ jobs:
               exit 1
             fi
           fi
-          if [ "${RELEASE_SONAR:-}" = true ]; then
-            if [ "$GITHUB_REF_TYPE" != tag ] || ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-               [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
-              echo '::error::Release analysis requires the exact published version tag and checkout.'
-              exit 1
-            fi
-            latest="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
-            if ! [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo '::error::Could not confirm the latest formal release.'
-              exit 1
-            fi
-            if [ "$latest" != "$GITHUB_REF_NAME" ]; then
-              echo 'release-status=superseded' >> "$GITHUB_OUTPUT"
-              echo "Skipped release analysis for $GITHUB_REF_NAME because $latest is now latest." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            unset GH_TOKEN GITHUB_TOKEN
-            bash .github/scripts/sonar-version.sh release "${GITHUB_REF_NAME#v}" "$GITHUB_SHA"
-            exit
-          fi
-
           unset GH_TOKEN GITHUB_TOKEN
           args=(
             -Dsonar.projectKey=tapstate
@@ -631,10 +597,9 @@ jobs:
             -Dsonar.qualitygate.timeout=1800
           )
           if [ "${GITHUB_REF:-}" = refs/heads/main ] && [ "${GITHUB_EVENT_NAME:-}" != pull_request ]; then
-            version="$(bash .github/scripts/sonar-version.sh current)"
-            if [ -n "$version" ]; then
-              args+=("-Dsonar.projectVersion=$version")
-            fi
+            # Sonar moves an event to the latest scan with the same version.
+            # Only the rolling development marker may move between releases.
+            args+=("-Dsonar.projectVersion=main-SNAPSHOT")
           fi
           if [ "${GITHUB_EVENT_NAME:-}" = pull_request ]; then
             rm -f target/sonar/report-task.txt
@@ -880,23 +845,8 @@ jobs:
           BUILD_RESULT: ${{ needs.build.result }}
           SONAR_ENABLED: ${{ needs.build.outputs.sonar-enabled }}
           SONAR_OUTCOME: ${{ needs.build.outputs.sonar-outcome }}
-          RELEASE_SONAR: ${{ inputs.release-sonar }}
-          RELEASE_STATUS: ${{ needs.build.outputs.sonar-release-status }}
         run: |
           set -euo pipefail
-          if [ "${RELEASE_SONAR:-}" = true ]; then
-            if [ "$RELEASE_STATUS" = superseded ]; then
-              echo 'Release SonarQube update skipped because a newer release is published.' >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            if [ "$SONAR_OUTCOME" = skipped ]; then
-              echo '::error::Release SonarQube analysis did not run. Check the build, coverage and scanner credentials.'
-            fi
-            test "$BUILD_RESULT" = success
-            test "$SONAR_ENABLED" = true
-            test "$SONAR_OUTCOME" = success
-            test "$RELEASE_STATUS" = recorded
-          fi
           test "$BUILD_RESULT" = success
           if [ "$DOCS_ONLY" = true ]; then
             echo 'SonarQube: not evaluated for documentation-only changes.' >> "$GITHUB_STEP_SUMMARY"
@@ -917,7 +867,6 @@ jobs:
 
   installer:
     needs: shard-plan
-    if: ${{ !inputs.release-sonar }}
     # The install and quickstart scripts are shell, not Java: shellcheck them (ubuntu-latest ships
     # shellcheck) and run their smokes. Both drive platform detection, the unsupported-platform refusals,
     # checksum verification, credential handling and idempotency against local file:// / loopback stubs —
@@ -1046,7 +995,6 @@ jobs:
 
   catalog-scripts:
     needs: shard-plan
-    if: ${{ !inputs.release-sonar }}
     # The catalog refresh driver and the connector build it calls are shell, and the driver is a gate:
     # its whole job is turning "this step did not run" into a non-zero exit, because every step of a
     # refresh is a JUnit test that skips - rather than fails - when its inputs are absent. A gate that
@@ -1284,7 +1232,6 @@ jobs:
 
   image-smoke:
     needs: shard-plan
-    if: ${{ !inputs.release-sonar }}
     # Build the server image for the runner's native architecture and smoke it as a black box: it boots
     # against a throwaway replica set until the image's built-in healthcheck reaches healthy (running as
     # the unprivileged uid), `docker stop` yields an orderly exit 0 (not 137/143), and an unsupported

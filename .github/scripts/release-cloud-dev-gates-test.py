@@ -1,10 +1,15 @@
 """Verify release prerequisites and the behavior of optional jobs."""
 
 import ast
+import json
 from graphlib import TopologicalSorter
 from itertools import product
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
+import textwrap
 import unittest
 
 
@@ -44,11 +49,11 @@ def ancestors(jobs, name, visiting=()):
     return result
 
 
-def simulate_release(workflow, inputs, forced_results=None):
+def simulate_release(workflow, inputs, forced_results=None, *, attempt="1"):
     """Evaluate the release jobs without running their steps or accessing GitHub."""
     jobs = jobs_of(workflow)
     results = {}
-    outputs = {"version": "test-version", "is_latest": "true", "release_sonar": "true"}
+    outputs = {"attempt": "1", "version": "test-version", "is_latest": "true", "sonar_analysis": "test-analysis"}
     for name in TopologicalSorter({name: prerequisites(body) for name, body in jobs.items()}).static_order():
         condition = job_condition(jobs[name])
         cancelled = "cancelled" in results.values()
@@ -58,6 +63,7 @@ def simulate_release(workflow, inputs, forced_results=None):
                 results[name] = "skipped"
                 continue
         expression = condition.replace("always()", "True").replace("cancelled()", str(cancelled))
+        expression = expression.replace("github.run_attempt", repr(attempt))
         expression = re.sub(r"needs\.([\w-]+)\.result", lambda match: repr(results[match[1]]), expression)
         expression = re.sub(r"needs\.version\.outputs\.([\w-]+)", lambda match: repr(outputs[match[1]]), expression)
         expression = re.sub(r"inputs\.([\w-]+)", lambda match: repr(inputs.get(match[1], "")), expression)
@@ -146,6 +152,86 @@ class CloudDevReleaseGatesTest(unittest.TestCase):
                     for name in ("publish", "satellites", "cloud-ghcr", "write-back", "release-sonar"):
                         self.assertEqual("skipped", results[name], name)
                     self.assertEqual("success", results["cleanup"])
+
+    def test_a_refused_publish_rerun_cannot_retire_the_original_pins(self):
+        inputs = {"check-nightly": True, "build-cloud-dev": True}
+        partial = simulate_release(self.workflow, inputs, {"satellites": "failure"})
+        self.assertEqual("success", partial["publish"])
+        self.assertEqual("skipped", partial["cleanup"])
+        # A rejected rerun reuses successful version outputs from attempt 1.
+        retry = simulate_release(self.workflow, inputs, {"publish": "failure"}, attempt="2")
+        self.assertEqual("skipped", retry["cleanup"])
+        self.assertEqual("success", retry["unfreeze"])
+        completed = simulate_release(self.workflow, inputs, attempt="2")
+        self.assertEqual("success", completed["cleanup"])
+        failed = simulate_release(self.workflow, inputs, {"publish": "failure"})
+        self.assertEqual("success", failed["cleanup"])
+
+    def test_cleanup_preserves_images_on_rejected_reruns_and_after_publication(self):
+        cleanup = jobs_of(self.workflow)["cleanup"]
+        step = cleanup.split("- name: retire the image this attempt pushed\n", 1)[1].split("\n      - ", 1)[0]
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        script = re.sub(r"\$\{\{ needs.version.outputs.version \}\}", "1.2.3", script)
+        script = re.sub(r"\$\{\{ github.repository_owner \}\}", "fixture", script)
+        script = re.sub(r"\$\{\{ github.repository \}\}", "fixture/project", script)
+        # No network client or credentials are in this fixture's PATH.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for tool in ("head", "jq"):
+                (root / tool).symlink_to(shutil.which(tool))
+            stub = root / "gh"
+            stub.write_text("""#!/bin/bash
+case "$*" in
+  *DELETE*) echo "$*" >> deleted ;;
+  *versions*)
+    if [[ "$*" == *--jq* ]]; then echo 42; else echo "$PACKAGES"; fi ;;
+  *) exit 1 ;;
+esac
+""")
+            stub.chmod(0o755)
+            digest = "sha256:" + "a" * 64
+            for scenario, attempt, discarded, pushed, actual, tags, delete in [
+                ("stale attempt", "2", "true", digest, digest, ["1.2.3"], False),
+                ("already public", "1", "", digest, digest, ["1.2.3"], False),
+                ("never pushed", "1", "true", "", digest, ["1.2.3"], False),
+                ("other digest", "1", "true", digest, "other", ["1.2.3"], False),
+                ("shared", "1", "true", digest, digest, ["1.2.3", "latest"], False),
+                ("owned orphan", "1", "true", digest, digest, ["1.2.3"], True),
+            ]:
+                with self.subTest(scenario=scenario):
+                    (root / "deleted").unlink(missing_ok=True)
+                    packages = [{"name": actual, "id": 42, "metadata": {"container": {"tags": tags}}}]
+                    env = dict(PATH=tmp, GITHUB_REPOSITORY="fixture/project", GITHUB_STEP_SUMMARY="summary",
+                               GITHUB_RUN_ATTEMPT=attempt, PIN_ATTEMPT="1", DRAFT_DELETED=discarded,
+                               IMAGE_DIGEST=pushed, PACKAGES=json.dumps(packages))
+                    subprocess.run(["/bin/bash", "-eo", "pipefail", "-c", script], cwd=root, env=env, check=True)
+                    self.assertEqual(delete, (root / "deleted").exists())
+
+    def test_freeze_callers_pass_only_the_two_environment_secrets(self):
+        jobs = jobs_of(self.workflow)
+        reusable = WORKFLOW.with_name("release-freeze.yml").read_text()
+        self.assertIn("    environment: release-freeze", jobs_of(reusable)["change"])
+        expected = {"RELEASE_FREEZE_APP_ID", "RELEASE_FREEZE_PRIVATE_KEY"}
+        for name in ("freeze", "unfreeze"):
+            caller = jobs[name]
+            self.assertNotIn("secrets: inherit", caller)
+            self.assertIn("    secrets:\n", caller)
+            self.assertEqual(expected, set(re.findall(
+                r"^      (RELEASE_FREEZE_\w+): \$\{\{ secrets\.\1 \}\}$", caller, re.M)))
+        for key in expected:
+            self.assertIn(f"      {key}:\n        required: true", reusable)
+
+    def test_unfreeze_is_independent_of_release_outcome_and_cleanup(self):
+        inputs = {"check-main-ci": True, "check-nightly": True, "build-cloud-dev": True}
+        jobs = jobs_of(self.workflow)
+        self.assertEqual(set(jobs) - {"unfreeze"}, set(prerequisites(jobs["unfreeze"])))
+        for job in jobs.keys() - {"unfreeze"}:
+            for verdict in ("failure", "cancelled"):
+                with self.subTest(job=job, verdict=verdict):
+                    results = simulate_release(self.workflow, inputs, {job: verdict})
+                    self.assertEqual("success", results["unfreeze"])
+                    if job in {"version", "freeze", "approve", "draft"}:
+                        self.assertEqual("skipped", results["publish"])
 
     def test_maintenance_cannot_skip_full_nightly(self):
         inputs = {"maintenance-tag": "v0.9.0", "check-nightly": False, "build-cloud-dev": False}
