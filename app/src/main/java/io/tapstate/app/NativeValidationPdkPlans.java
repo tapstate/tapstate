@@ -173,8 +173,7 @@ final class NativeValidationPdkPlans implements NativeValidationFullJob.Factory 
                 if (side != null) {
                     if (side.strategy()==ValidationOperatorBinding.Strategy.ORDERED_SCAN)
                         return scan(resource,artifact,table,side,source?declared.mapping():null,source?replays.get(declared.mapping().mappingId()):null,source?programs.get(declared.mapping().mappingId()):null,
-                                source && saved.join(declared.mapping().mappingId())!=null ?
-                                        new ValidationJoinProgram(saved.join(declared.mapping().mappingId()),op):null,
+                                source ? ValidationJoinProgram.forCount(saved.join(declared.mapping().mappingId()), op) : null,
                                 source ? nests.get(declared.mapping().mappingId()) : null, guard);
                 }
                 var connection = new ConnectionConfig(resource.id(), resource.connector(), resource.config());

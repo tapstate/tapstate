@@ -13,11 +13,20 @@ import io.tapstate.spi.store.ValidationReportAdmission;
 import io.tapstate.core.validation.ValidationTaskSpec;
 import io.tapstate.adapters.pdk.ConnectorRef;
 import io.tapstate.adapters.pdk.PdkValidationCounts;
+import io.tapstate.adapters.pdk.PdkValidationReads;
+import io.tapstate.spi.store.ValidationReadHandle;
+import io.tapstate.spi.store.ValidationRowCursor;
+import io.tapstate.core.validation.ValidationRunSpec;
+import io.tapstate.core.validation.ValidationMode;
+import io.tapstate.core.validation.ValidationValues;
+import java.util.concurrent.CompletableFuture;
+import org.mockito.Mockito;
 import io.tapstate.runtime.probe.ValidationEvaluation;
 import io.tapstate.spi.store.ValidationTaskStore;
 import java.util.*;
 import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
 
 class ValidationSelectedDeclarationsTest {
     @Test void prefixedGatherCannotFallBackToCountingParents() {
@@ -573,7 +582,18 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
+    @Test void orderedLeftCountNeedsNoDimensionButAnInnerCountCannotLoseItsLookup() {
+        var left = countJoin("LEFT", true, true, false, false);
+        assertThat(left.readiness()).isEqualTo(ValidationEvaluation.Readiness.AVAILABLE);
+        assertThat(left.inputs().getFirst().readCandidate()).isEqualTo("ORDERED_SCAN");
+    }
+
     private static ValidationEvaluation.Mapping countJoin(String kind, boolean current, Boolean present, boolean batch) {
+        return countJoin(kind, current, present, batch, true);
+    }
+
+    private static ValidationEvaluation.Mapping countJoin(String kind, boolean current, Boolean present, boolean batch,
+            boolean nativeSource) {
         var declaration = inputs("""
                 transforms: [{id: assembled, from: {o: input.orders, i: input.items}, type: join, engine: builtin,
                               sql: 'SELECT o.id FROM o %s JOIN i ON o.id = i.order_id'}]
@@ -607,9 +627,9 @@ class ValidationSelectedDeclarationsTest {
         var dependency = new ValidationEvaluation.Input("DEPENDENCY", "input", "source_db", "source_schema", "items",
                 "a".repeat(64), present, true, true, batch, false, true, List.of(), null);
         var source = new ValidationEvaluation.Input("SOURCE", "input", "source_db", "source_schema", "orders",
-                "a".repeat(64), true, true, true, true, true, true, List.of(primary), "ORDERED_SCAN");
+                "a".repeat(64), true, nativeSource, true, true, true, true, List.of(primary), "ORDERED_SCAN");
         var target = new ValidationEvaluation.Input("TARGET", "target", "target_db", null, "orders",
-                "b".repeat(64), true, true, true, true, true, true, List.of(), "NATIVE_COUNT");
+                (nativeSource ? "b" : "a").repeat(64), true, true, true, true, true, true, List.of(), "NATIVE_COUNT");
         org.mockito.Mockito.when(scope.inputs(draft.mappingId())).thenReturn(List.of(source, dependency, target));
         var reader = org.mockito.Mockito.mock(NativeValidationMetadata.class);
         var deadline = java.time.Instant.now().plusSeconds(5);
@@ -619,6 +639,19 @@ class ValidationSelectedDeclarationsTest {
         var request = new ValidationEvaluation.Request(declaration.selection(), List.of(selection), ValidationMethod.COUNT,
                 Map.of(), null, deadline);
         try (var evaluated = new NativeValidationEvaluation(reader).evaluate(request)) {
+            if (!nativeSource) {
+                var binding = evaluated.comparison().orElseThrow().mappings().getFirst().operator();
+                assertThat(binding.relations()).isEmpty();
+                verifyOrderedRootCount(selected, evaluated.comparison().orElseThrow(), scope.join(draft.mappingId()));
+                var inner = Step.inline(step.id(), step.from(), new TransformBody.Join(JoinEngine.BUILTIN,
+                        "SELECT o.id FROM o INNER JOIN i ON o.id = i.order_id"), null);
+                var plans = new ArrayList<io.tapstate.core.sql.JoinPlan>();
+                ValidationJoinPreflight.inspect(inner, draft, tables, observed, plans::add);
+                var innerPlan = plans.getFirst();
+                assertThatThrownBy(() -> ValidationJoinProgram.forCount(innerPlan, binding))
+                        .isInstanceOfSatisfying(TapstateException.class, failure ->
+                                assertThat(failure.args()).containsEntry("field", "join.relations"));
+            }
             return evaluated.view().mappings().getFirst();
         }
     }
@@ -1110,14 +1143,57 @@ class ValidationSelectedDeclarationsTest {
         }
     }
 
-    private static void verifySavedCountArtifacts(ValidationSelectedDeclarations selected, ValidationTaskSpec comparison) {
+    private static void verifyOrderedRootCount(ValidationSelectedDeclarations selected, ValidationTaskSpec comparison,
+            io.tapstate.core.sql.JoinPlan join) {
+        var saved = savedCount(selected, comparison);
+        var mapping = comparison.mappings().getFirst();
+        if (join != null) saved.bindJoins(Map.of(mapping.mappingId(), join));
+        var reservation = Mockito.mock(NativeValidationOwnerReservations.Reservation.class, Mockito.RETURNS_DEEP_STUBS);
+        reservation.declarations = saved;
+        Mockito.when(reservation.spec()).thenReturn(new ValidationRunSpec(comparison, ValidationMode.FULL, ValidationMethod.COUNT));
+        Mockito.when(reservation.resources().budget().identity().owner().nodeId()).thenReturn("node");
+        Mockito.when(reservation.resources().budget().envelope().bytes()).thenReturn(64L * 1024 * 1024);
+        // Both fixture resources use the same connector and therefore the same retained artifact.
+        var artifact = Mockito.mock(ConnectorRef.class);
+        Mockito.when(artifact.className()).thenReturn("fixture");
+        Mockito.when(artifact.contentHash()).thenReturn(mapping.operator().source().artifactHash());
+        var row = Mockito.mock(ValidationRowCursor.Row.class);
+        Mockito.when(row.values()).thenReturn(ValidationValues.ownRow(Map.of("id", 7L), ValidationOperatorProgram.ROW));
+        var cursor = Mockito.mock(ValidationReadHandle.class);
+        Mockito.when(cursor.next()).thenReturn(Optional.of(row)).thenReturn(Optional.empty());
+        Mockito.when(cursor.workersExited()).thenReturn(CompletableFuture.completedFuture(null));
+        Mockito.when(cursor.rowsReleased()).thenReturn(CompletableFuture.completedFuture(null));
+        var plan = new NativeValidationPdkPlans(ignored -> artifact, java.time.Clock.systemUTC()).prepare(reservation);
+        try (var reads = Mockito.mockStatic(PdkValidationReads.class)) {
+            reads.when(() -> PdkValidationReads.scan(any(), eq(artifact), anyString(), eq("orders"), any(), anyList(),
+                    eq(false), any(), any(), any(), anyInt(), any())).thenReturn(cursor);
+            reads.when(() -> PdkValidationReads.cleanupCompleted(cursor)).thenReturn(CompletableFuture.completedFuture(null));
+            var count = plan.counts().getFirst().source().read(() -> {});
+            assertThat(count.count()).isOne();
+            assertThat(count.read().contractVersion()).isEqualTo("pdk-ordered-count-v1");
+            reads.verify(() -> PdkValidationReads.relation(any(), any(), any(), any(), any(), any(), any(),
+                    any(), any(), any(), any(), anyInt(), any()), Mockito.never());
+            Mockito.verify(cursor, Mockito.times(2)).next();
+            Mockito.verify(row).close();
+            Mockito.verify(cursor).close();
+        } finally {
+            plan.close();
+        }
+        assertThat(plan.drained()).isTrue();
+    }
+
+    private static ValidationSavedDeclarations savedCount(ValidationSelectedDeclarations selected, ValidationTaskSpec comparison) {
         var task = new ValidationReportAdmission.Task("cluster", "flow", "task", UUID.randomUUID());
         var command = UUID.randomUUID();
         var snapshot = new ValidationTaskStore.Snapshot(task, 1, command, comparison,
                 ValidationTaskStore.Settings.defaults(ValidationMethod.COUNT, 0), 1, command, false,
                 new ValidationTaskStore.Mode(1, null), new ValidationTaskStore.Mode(1, null));
-        var saved = ValidationSavedDeclarations.inspect(new ValidationTaskStore.Inputs(snapshot,
+        return ValidationSavedDeclarations.inspect(new ValidationTaskStore.Inputs(snapshot,
                 selected.original().configurationRevision(), selected.original().canonicalResources()), "target");
+    }
+
+    private static void verifySavedCountArtifacts(ValidationSelectedDeclarations selected, ValidationTaskSpec comparison) {
+        var saved = savedCount(selected, comparison);
         var original = org.mockito.Mockito.mock(ConnectorRef.class);
         var target = org.mockito.Mockito.mock(ConnectorRef.class);
         org.mockito.Mockito.when(original.contentHash()).thenReturn("a".repeat(64));
@@ -1648,8 +1724,22 @@ class ValidationSelectedDeclarationsTest {
         assertThat(flatPlan(ValidationMethod.UNIQUE_KEY, true, false, "out")).isNull();
     }
 
+    @Test void parentCountsCanRebuildAnOrderedNestScanWithoutChildReads() {
+        for (boolean nativeSource : List.of(true, false)) {
+            var compiled = flatPlan(ValidationMethod.COUNT, false, false, nativeSource, null);
+            var operator = compiled.comparison().mappings().getFirst().operator();
+            assertThat(operator.source().strategy().name()).isEqualTo(nativeSource ? "NATIVE_COUNT" : "ORDERED_SCAN");
+            assertThat(operator.relations()).isEmpty();
+        }
+    }
+
     private static ValidationTaskCompiler.Compiled flatPlan(ValidationMethod method, boolean visible,
             boolean filtered, String missing) {
+        return flatPlan(method, visible, filtered, true, missing);
+    }
+
+    private static ValidationTaskCompiler.Compiled flatPlan(ValidationMethod method, boolean visible,
+            boolean filtered, boolean nativeSource, String missing) {
         var selected = ValidationSelectedDeclarations.preflight(inputs("""
                 transforms:
                   - id: assembled
@@ -1682,21 +1772,26 @@ class ValidationSelectedDeclarationsTest {
             var model = new io.tapstate.spi.store.SourceTable(table.table(), fields, primary, List.of());
             var metadata = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
                     new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound", "codec"));
-            var side = new NativeValidationMetadata.Side(metadata, null, (target ? "b" : "a").repeat(64));
+            var side = new NativeValidationMetadata.Side(metadata, null, (target && nativeSource ? "b" : "a").repeat(64));
             if (!target) models.put(alias, side);
             if (!alias.equals(missing)) org.mockito.Mockito.when(scope.operatorModel(table)).thenReturn(side);
             if (alias.equals("o")) org.mockito.Mockito.when(scope.operatorModel(draft.source())).thenReturn(side);
             inputs.add(new ValidationEvaluation.Input(target ? "TARGET" : child ? "DEPENDENCY" : "SOURCE",
                     table.sourceId(), table.database(), table.schema(), table.table(), side.artifactHash(),
-                    true, true, true, false, true, true, List.of(new ValidationEvaluation.Index(primary, true)), "ORDERED_SCAN"));
+                    true, target || nativeSource, true, false, true, true, List.of(new ValidationEvaluation.Index(primary, true)), "ORDERED_SCAN"));
         }
         var inspected = ValidationNestPreflight.inspect(declaration, models, method, inputs);
         assertThat(inspected.evidence().findings()).isEmpty();
         org.mockito.Mockito.when(scope.inputs(id)).thenReturn(inputs);
         org.mockito.Mockito.when(scope.relations(id)).thenReturn(inspected.evidence());
         var confirmed = new ValidationTaskCompiler.Confirmation(UUID.randomUUID(), List.of(new ValidationTaskCompiler.Pair("id", "id")));
-        return ValidationOperatorCompiler.compile(scope,
+        var compiled = ValidationOperatorCompiler.compile(scope,
                 method == ValidationMethod.COUNT ? Map.of() : Map.of(id, confirmed), null, List.of(id));
+        if (method == ValidationMethod.COUNT && !filtered && compiled != null) {
+            if (nativeSource) verifySavedCountArtifacts(selected, compiled.comparison());
+            else verifyOrderedRootCount(selected, compiled.comparison(), null);
+        }
+        return compiled;
     }
 
     @Test void liftedFilterRequiresOneOwnerAndOnlyTheRollupsItUses() {

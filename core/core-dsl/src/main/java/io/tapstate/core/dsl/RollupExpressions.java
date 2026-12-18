@@ -131,7 +131,8 @@ public final class RollupExpressions {
                     : scope.referenceObjects().containsKey(path.getFirst())
                             ? scope.referenceObjects().get(path.getFirst()).columns().get(path.getLast()) : null;
             boolean bare = node.expr().equals(ast.getExpr()) && path.size() == 1 && !node.expr().select().testOnly();
-            boolean text = textEquality(node);
+            boolean text = textEquality(node) || node.expr().select().testOnly()
+                    && type != null && type.type() == TapstateType.STRING;
             if (type == null || text && type.type() != TapstateType.STRING
                     || !text && !bare && !type.numeric() && type.type() != TapstateType.BOOLEAN)
                 throw validationUnsupported(field);

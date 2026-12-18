@@ -17,6 +17,16 @@ final class ValidationJoinProgram {
     private final List<ValidationOperatorBinding.Relation> relations;
     private final Map<String,JoinKind> kinds=new HashMap<>();
 
+    /** A pure LEFT count with no lookups needs only the ordered fact stream. */
+    static ValidationJoinProgram forCount(JoinPlan plan, ValidationOperatorBinding binding) {
+        if (plan == null) return null;
+        if (!binding.relations().isEmpty()) return new ValidationJoinProgram(plan, binding);
+        for (var tree = plan.from(); tree instanceof JoinTree.Join join; tree = join.left()) {
+            if (join.kind() != JoinKind.LEFT || !(join.right() instanceof JoinTree.Source)) throw invalid("relations");
+        }
+        return null;
+    }
+
     ValidationJoinProgram(JoinPlan plan, ValidationOperatorBinding binding) {
         this.plan=Objects.requireNonNull(plan);
         relations=binding.relations();

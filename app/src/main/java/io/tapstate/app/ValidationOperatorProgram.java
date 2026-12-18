@@ -234,7 +234,11 @@ final class ValidationOperatorProgram {
                         throw invalid("nestOrdinalCount");
                 } else if (!nest.isEmpty() && nest.stream().noneMatch(step -> step.body() instanceof TransformBody.Filter)
                         && saved.original().task().settings().full().method() == ValidationMethod.COUNT
-                        && binding.source().strategy() != NATIVE_COUNT) throw invalid("nestCount");
+                        && binding.source().strategy() != NATIVE_COUNT) {
+                    // A root-preserving Sync can count its verified physical stream without materializing children.
+                    if (output.sync() == null || binding.source().strategy() != ORDERED_SCAN
+                            || !binding.relations().isEmpty()) throw invalid("nestCount");
+                }
                 continue;
             }
             if (!binding.relations().isEmpty()) throw invalid("unexpectedRelations");

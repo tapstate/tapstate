@@ -484,6 +484,28 @@ class RollupFieldsFoldExactlyTest {
     }
 
     @Test
+    void validationPresenceTestsUseTheSameStringFieldsAsThePublishedFold() {
+        var fields = Map.of("email", ValueType.of(TapstateType.STRING), "qty", ValueType.INT64);
+        var scope = new RollupScope(fields, true, Map.of("ref", RollupScope.ofColumns(fields, true)), Map.of(), Map.of());
+        var rows = List.of(element(1, row("qty", 7L, "email", "", "ref", Map.of("email", "present"))),
+                element(2, row("qty", 15L, "ref", Map.of("qty", 1L))));
+        for (var path : List.of(List.of("email"), List.of("ref", "email"))) {
+            var predicate = "=has(after." + String.join(".", path) + ")";
+            var spec = RollupCompiler.compile("n", RollupField.of(RollupFunction.SUM, "$qty", predicate, null, null), scope);
+            var expected = RollupFold.apply(List.of(spec), rows, "root");
+            assertThat(expected).containsEntry("n", 7L);
+            assertThat(RollupExpressions.validationInputs("n", spec.filter(), true, scope)).containsExactly(path);
+            var run = new RollupFold.Validation();
+            run.prepare(spec);
+            assertThat(run.apply(List.of(spec), rows, "root", () -> {}, ignored -> {})).isEqualTo(expected);
+        }
+        for (var invalid : List.of("has(after.unknown)", "has(after.ref.unknown)", "after.email > 1"))
+            assertThatThrownBy(() -> RollupExpressions.validationInputs("n", invalid, true, scope))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED));
+    }
+
+    @Test
     void validationRollupRefusesUnboundedExpressionShapesAtBinding() {
         assertThatThrownBy(() -> RollupExpressions.validationInputs("total", "after.qty" + " + 1".repeat(40), false, ITEMS))
                 .satisfies(error -> assertThat(((TapstateException) error).code()).isEqualTo(ValidationError.VALUE_LIMIT_EXCEEDED));
