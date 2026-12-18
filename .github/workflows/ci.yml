@@ -139,34 +139,34 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/download-maven-inputs
         id: retry
-        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && github.run_attempt != 1 }}
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt != 1) }}
         with:
           name: ci-snapshot-lock
       - name: Verify dependencies from the original attempt
-        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && github.run_attempt != 1 }}
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt != 1) }}
         run: bash .github/scripts/connector-maven-inputs.sh verify
       - uses: actions/setup-java@v4
-        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && github.run_attempt == 1 }}
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         with:
           distribution: temurin
           java-version: '21.0.13+9.0.LTS'
       - name: Verify exact Java build
-        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && github.run_attempt == 1 }}
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         run: java -XshowSettings:properties -version 2>&1 | grep -Fx '    java.runtime.version = 21.0.13+9-LTS'
       - name: Set up pinned Maven
-        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && github.run_attempt == 1 }}
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         run: bash .github/scripts/setup-ci-maven.sh
       - uses: ./.github/actions/restore-maven-dependencies
         id: seed
-        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && github.run_attempt == 1 }}
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         with:
           token: ${{ github.token }}
       - name: Resolve and seal this run's dependencies
-        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && github.run_attempt == 1 }}
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         run: bash .github/scripts/connector-maven-inputs.sh prepare-ci
       - uses: actions/upload-artifact@v4
         id: publish
-        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && github.run_attempt == 1 }}
+        if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (github.run_attempt == 1) }}
         with:
           name: ci-snapshot-lock
           path: ${{ runner.temp }}/connector-maven/run/
