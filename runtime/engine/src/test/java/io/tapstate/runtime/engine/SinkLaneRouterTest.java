@@ -11,15 +11,19 @@ import com.hazelcast.jet.core.Watermark;
 import com.hazelcast.jet.core.test.TestInbox;
 import com.hazelcast.jet.core.test.TestOutbox;
 import com.hazelcast.jet.core.test.TestProcessorContext;
+import io.tapstate.core.common.NestDeleteReceiptKey;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.common.TapstateType;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
+import io.tapstate.runtime.engine.nest.HeapKeyedStateStore;
 import io.tapstate.spi.sink.SinkWriter;
 import io.tapstate.spi.sink.TargetKeyConstraints;
 import io.tapstate.spi.sink.WriteResult;
+import io.tapstate.spi.sink.internal.NestDeleteWriter;
+import io.tapstate.spi.store.PipelineIntentScope;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -803,6 +807,70 @@ class SinkLaneRouterTest {
             }
             assertThat(pending).isEmpty();
             assertThat(executor.getLocalExecutorStats().getStartedTaskCount() - started).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void aGuardedDeleteReusesItsReceiptWhenReplayRoutesThroughAReservedLane() throws Exception {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var placement = OperatorMapCoordinates.nest(scope, "cache", "nest", List.of(),
+                OperatorMapCoordinates.NestMap.STATE, null);
+        var binding = new OperatorMapBinding(placement, "attempt", "1".repeat(64));
+        var state = new HeapKeyedStateStore();
+        var row = Envelope.delete(1, "orders", Map.of("id", 2), null);
+        var original = new NestDeleteWrite(row, binding.mapName(), "root-2", false, List.of("id"));
+        var replay = new NestDeleteWrite(row, binding.mapName(), "root-2", true, List.of("id"));
+        var key = NestDeleteReceiptKey.of("root-2", "sink");
+        byte[] identity = {1, 2, 3};
+        var calls = new ArrayList<Boolean>();
+        class GuardedWriter implements SinkWriter, NestDeleteWriter {
+            @Override public CompletableFuture<WriteResult> write(List<Envelope> rows) {
+                throw new AssertionError("A guarded delete must reach the guarded writer");
+            }
+            @Override public CompletableFuture<WriteResult> deleteNestRoot(
+                    Envelope received, boolean retry, List<String> ownerFields, Receipt receipt) {
+                assertThat(received).isEqualTo(row);
+                assertThat(ownerFields).containsExactly("id");
+                calls.add(retry);
+                if (retry) {
+                    assertThat(receipt.load("sink").orElseThrow()).containsExactly(identity);
+                    return CompletableFuture.completedFuture(new WriteResult(0, 1));
+                }
+                assertThat(receipt.load("sink")).isEmpty();
+                receipt.save("sink", identity);
+                return CompletableFuture.completedFuture(new WriteResult(1, 1));
+            }
+            @Override public void close() {}
+        }
+        try (var bindings = OperatorMapBindings.bindTo(first, (ignored, active) -> state);
+                var router = fixture(false, 16)) {
+            bindings.install(List.of(binding));
+            var sink = new SinkProcessor(new GuardedWriter(), 1, 16).withLaneCoordination()
+                    .withLaneAcknowledgments(tickets -> SinkLaneAcks.acknowledge(first, tickets));
+            sink.init(new TestOutbox(new int[] {}, 16), new TestProcessorContext().setHazelcastInstance(first));
+            // The hand-driven processor uses the member's store outside a Jet metrics thread.
+            var timer = SinkProcessor.class.getDeclaredField("timer");
+            timer.setAccessible(true);
+            timer.set(sink, StageTimer.none(sink.stage()));
+            try {
+                sink.process(0, new TestInbox(List.of(original)));
+                assertThat(sink.tryProcess()).isTrue();
+                assertThat(state.load(placement.mapName(), key).orElseThrow()).containsExactly(identity);
+                var byKey = RoutingKeys.forSink("copy", Map.of("orders", TARGET), false);
+                assertThat(byKey.apply(replay)).isEqualTo(byKey.apply(row));
+                router.router.process(0, new TestInbox(List.of(replay)));
+                var fences = router.drain(SinkRouter.BY_KEY);
+                assertThat(fences).isNotEmpty().allMatch(SinkLaneCommand.Fence.class::isInstance);
+                sink.process(0, new TestInbox(fences));
+                assertThat(sink.tryProcess()).isTrue();
+                var move = router.awaitMove();
+                assertThat(move.deletion()).isSameAs(replay);
+                sink.process(0, new TestInbox(List.of(move)));
+                assertThat(sink.tryProcess()).isTrue();
+                assertThat(calls).containsExactly(false, true);
+            } finally {
+                sink.close();
+            }
         }
     }
 
