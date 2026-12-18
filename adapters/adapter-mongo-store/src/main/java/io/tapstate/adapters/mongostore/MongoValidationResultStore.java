@@ -136,7 +136,9 @@ final class MongoValidationResultStore implements ValidationResultStore,Validati
                 if (!command.generatedRootIds().isEmpty() && !retained.equals(command.generatedRootIds()))
                     throw invalid("report.conflictingGeneratedRootIds");
                 next.put(GENERATED_ROOT_IDS, previous.get(GENERATED_ROOT_IDS));
-            } else if (previous == null && !command.generatedRootIds().isEmpty() && MongoValidationTaskCodec.canWrite(database)) {
+            } else if (!command.generatedRootIds().isEmpty() && MongoValidationTaskCodec.canWrite(database)
+                    && (previous == null || command.window() != null)) {
+                // History can mirror status first. Only the original reader supplies its window and observed mappings.
                 var spec = known.run().snapshot();
                 var mappings = spec.task().mappings();
                 var bits = new java.util.BitSet(mappings.size());

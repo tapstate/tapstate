@@ -162,6 +162,43 @@ class MongoValidationReportsIT {
         }
     }
 
+    @Test void theOriginalReaderCanSupplyGeneratedIdEvidenceAfterHistoryMirrorsTheStatus() throws Exception {
+        try (var f = new MongoValidationTaskStoreIT.Fixture()) {
+            var proposal = f.create(rowComparison(f));
+            var create = new ValidationTaskStore.Create(proposal.task(), proposal.comparison(),
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), proposal.commandId());
+            assertThat(f.tasks.create(create)).isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var mappings = Set.of(create.comparison().mappings().getFirst().mappingId());
+            var window = new ValidationReportMetadata.Window(Instant.EPOCH, Instant.EPOCH.plusSeconds(1));
+            for (boolean isolated : List.of(false, true)) {
+                var original = open(f, create.task(), isolated ? "isolated" : "ordinary");
+                var known = retire(original, ValidationRunState.COMPLETED);
+                var reports = original.reservation().access().reports();
+                var ref = reference(original.reservation().start());
+                var history = new ValidationReports.TerminalMirror(known, Instant.EPOCH.plusSeconds(2), null, null);
+                var reader = new ValidationReports.TerminalMirror(known, Instant.EPOCH.plusSeconds(3), window, null, mappings);
+                try (var permission = isolated ? f.configuration.permitOperatorValidation(f.cache) : null) {
+                    assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.APPLIED);
+                    assertThat(reports.find(ref).orElseThrow().generatedRootIds()).isEmpty();
+                    if (isolated) {
+                        var unknown = new ValidationReports.TerminalMirror(known, reader.knownAt(), window, null, Set.of("other"));
+                        assertThatThrownBy(() -> reports.mirror(unknown)).isInstanceOfSatisfying(
+                                io.tapstate.core.common.TapstateException.class,
+                                failure -> assertThat(failure.args()).containsEntry("field", "report.generatedRootIds"));
+                        assertThat(reports.find(ref).orElseThrow().generatedRootIds()).isEmpty();
+                    }
+                    assertThat(reports.mirror(reader)).isEqualTo(ValidationReports.Mirror.APPLIED);
+                    assertThat(reports.mirror(history)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+                    assertThat(reports.mirror(reader)).isEqualTo(ValidationReports.Mirror.DUPLICATE);
+                    var snapshot = reports.find(ref).orElseThrow();
+                    assertThat(snapshot.terminalKnownAt()).isEqualTo(history.knownAt());
+                    assertThat(snapshot.window()).isEqualTo(window);
+                    assertThat(snapshot.generatedRootIds()).isEqualTo(isolated ? mappings : Set.of());
+                }
+            }
+        }
+    }
+
     @Test void typedReportQueriesKeepExactEpochsValuesAndKnownTerminalDiagnostics(){
         try(var f=new MongoValidationTaskStoreIT.Fixture()){
             var proposal=f.create(rowComparison(f));
