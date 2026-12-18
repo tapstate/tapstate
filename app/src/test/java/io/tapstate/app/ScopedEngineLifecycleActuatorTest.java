@@ -1771,4 +1771,99 @@ class ScopedEngineLifecycleActuatorTest {
         verify(engine, never()).submitRun(anyString(), any(DAG.class), anyMap(), any(NestSettings.class), any(OperatorRunManifest.class));
     }
 
+    @Test void failedStartBeforeConsumerRegistrationAbandonsPreparedHandoffWithoutSuppressedConsumerError() {
+        String chain = "mck-pre-consumer";
+        String hash = "a".repeat(64);
+        var sourceNode = new PipelineConnectorExecutions.Node("input", io.tapstate.core.model.PipelineNode.Purpose.CAPTURE,
+                "postgres", Map.of("database", "orders"), chain);
+        var candidate = new ConnectorRunBindings.Binding(sourceNode.id(), sourceNode.purpose(), sourceNode.connectorId(),
+                "1.0", hash, new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1),
+                io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain), chain, chain);
+        var requested = new ConnectorRunBindings(SCOPE, 0, List.of(),
+                new ConnectorRunBindings.Handoff(1, ConnectorRunBindings.Phase.REQUESTED, List.of(), List.of()));
+        var preparedBindings = new ConnectorRunBindings(SCOPE, 0, List.of(),
+                new ConnectorRunBindings.Handoff(1, ConnectorRunBindings.Phase.PREPARED, List.of(candidate), List.of()));
+
+        var intentStore = mock(PipelineIntentStore.class);
+        var bindings = mock(ConnectorBindingStore.class);
+        var captureStore = mock(CaptureStatePreparations.class);
+        var noteStore = mock(RequiredNoteStore.class);
+        var srsViews = mock(SrsStoreViews.class);
+        var srsStores = mock(SrsStores.class);
+        var consumers = mock(SrsConsumerStore.class);
+        var localConnectors = mock(io.tapstate.adapters.pdk.LocalConnectorArtifacts.class);
+        when(intentStore.guardedBy(any())).thenReturn(intentStore);
+        when(intentStore.connectorBindings()).thenReturn(bindings);
+        when(captureStore.guardedBy(any())).thenReturn(captureStore);
+        when(captureStore.read(any(), anyString())).thenReturn(Optional.empty());
+        when(noteStore.guardedBy(any())).thenReturn(noteStore);
+        when(srsViews.srs(eq(PipelineConnectorExecutions.business(SCOPE)), any())).thenReturn(srsStores);
+        when(srsStores.consumers()).thenReturn(consumers);
+        when(localConnectors.withArtifactRetention(any())).thenCallRealMethod();
+        when(localConnectors.resolve("postgres")).thenReturn(
+                new io.tapstate.adapters.pdk.ConnectorRef(List.of(), "unused", "1.0", null, null, hash, false));
+        when(localConnectors.artifactVersion("postgres", hash)).thenReturn(Optional.of("1.0"));
+        when(bindings.load(SCOPE)).thenReturn(Optional.of(requested), Optional.of(preparedBindings));
+        when(bindings.prepare(pass.intent(), List.of(candidate))).thenReturn(preparedBindings);
+        var consumerKey = new SrsConsumerKey(chain, SCOPE.pipelineId(), sourceNode.id());
+        when(consumers.findMembership(consumerKey)).thenReturn(Optional.empty());
+        when(consumers.find(consumerKey)).thenThrow(
+                new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", chain), null));
+
+        var executions = new PipelineConnectorExecutions(intentStore, captureStore, noteStore, srsViews,
+                localConnectors, ignored -> false, Duration.ofSeconds(30));
+        preparation = new DagSource.StartPreparation(preparation.capacity(), preparation.stateLocations(),
+                preparation.artifactSnapshot(), preparation.planner(), preparation.sinkConnectors(),
+                preparation.sourceModels(), preparation.operatorPlan(), preparation.connectorHashes(), List.of(sourceNode));
+        var startFailure = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+        doThrow(startFailure).when(fixedCapture).startCapture(eq("p"), any(ArtifactStore.class), any(SourceModelSnapshot.class));
+
+        var actor = new ScopedEngineLifecycleActuator(pass, engine, dags, captures, ownership, "cache",
+                ConnectorReadiness.NONE, Clock.systemUTC(), ports(executions), submissions);
+
+        assertThatThrownBy(() -> actor.start("p")).isSameAs(startFailure)
+                .satisfies(thrown -> assertThat(thrown.getSuppressed()).isEmpty());
+        verify(bindings).prepare(pass.intent(), List.of(candidate));
+        verify(consumers).findMembership(consumerKey);
+        verify(consumers, never()).find(consumerKey);
+        verify(bindings).abort(SCOPE, 1);
+    }
+
+    @Test void closeForStopConvergesWithAStalePreparedHandoffLackingConsumerRegistration() {
+        String chain = "mck-stale-pre-consumer";
+        String hash = "b".repeat(64);
+        var candidate = new ConnectorRunBindings.Binding("input", io.tapstate.core.model.PipelineNode.Purpose.CAPTURE,
+                "postgres", "1.0", hash, new RequiredNoteScope(PipelineConnectorExecutions.chainOwner(SCOPE, chain), 1),
+                io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(chain), chain, chain);
+        var stalePrepared = new ConnectorRunBindings(SCOPE, 0, List.of(),
+                new ConnectorRunBindings.Handoff(1, ConnectorRunBindings.Phase.PREPARED, List.of(candidate), List.of()));
+
+        var intentStore = mock(PipelineIntentStore.class);
+        var bindings = mock(ConnectorBindingStore.class);
+        var srsViews = mock(SrsStoreViews.class);
+        var srsStores = mock(SrsStores.class);
+        var consumers = mock(SrsConsumerStore.class);
+        var localConnectors = mock(io.tapstate.adapters.pdk.LocalConnectorArtifacts.class);
+        when(intentStore.guardedBy(any())).thenReturn(intentStore);
+        when(intentStore.connectorBindings()).thenReturn(bindings);
+        when(bindings.load(SCOPE)).thenReturn(Optional.of(stalePrepared));
+        when(srsViews.srs(eq(PipelineConnectorExecutions.business(SCOPE)), any())).thenReturn(srsStores);
+        when(srsStores.consumers()).thenReturn(consumers);
+        var consumerKey = new SrsConsumerKey(chain, SCOPE.pipelineId(), "input");
+        when(consumers.findMembership(consumerKey)).thenReturn(Optional.empty());
+        when(consumers.find(consumerKey)).thenThrow(
+                new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", chain), null));
+
+        var executions = new PipelineConnectorExecutions(intentStore, mock(CaptureStatePreparations.class),
+                mock(RequiredNoteStore.class), srsViews, localConnectors, ignored -> false, Duration.ofSeconds(30));
+        when(engine.captureRun("p")).thenReturn(Optional.empty());
+
+        var actor = stopActuator(ports(executions));
+        assertThat(actor.closeForStop("p", false)).isTrue();
+        verify(consumers).findMembership(consumerKey);
+        verify(consumers, never()).find(consumerKey);
+        verify(consumers, never()).detach(any(), anyLong(), any());
+        verify(bindings).abort(SCOPE, 1);
+    }
+
 }

@@ -3,6 +3,7 @@
 
 import argparse
 from collections import defaultdict
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -38,7 +39,7 @@ def load(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def snapshot(repo, number, dispatch_branch=""):
+def candidate(repo, number, dispatch_branch=""):
     require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) and number > 0,
             "An exact repository and pull request number are required.")
     gh = GATE["gh"]
@@ -47,7 +48,7 @@ def snapshot(repo, number, dispatch_branch=""):
     if (pr["state"] != "open" or pr["base"]["ref"] != "main"
             or (pr["base"].get("repo") or {}).get("full_name") != repo
             or (pr["head"].get("repo") or {}).get("full_name") != repo):
-        return None
+        return "ineligible", None
     require(not dispatch_branch or dispatch_branch == pr["head"]["ref"] != "main",
             "Dispatch verification from the published pull request branch.")
     pages = gh(f"{path}/issues/{number}/comments?per_page=100", "--paginate", "--slurp")
@@ -55,15 +56,23 @@ def snapshot(repo, number, dispatch_branch=""):
         pr, (comment for page in pages for comment in page),
         lambda login: gh(f"{path}/collaborators/{login}/permission")["permission"],
     )
-    if not shared or not groups["scope"]:
-        return None
-    _, scope, _, issues = GATE["approved_scope"](groups)
+    if not shared:
+        return "ordinary", None
+    if not groups["scope"]:
+        return "missing_scope", None
+    _, scope, primary, issues = GATE["approved_scope"](groups)
     head, base = pr["head"]["sha"], pr["base"]["sha"]
     require(all(GATE["OID"].fullmatch(sha) for sha in (head, base)), "Invalid candidate commit.")
     now = gh(f"{path}/git/ref/heads/main")["object"]["sha"]
     if now != base:
-        return None
-    return dict(repo=repo, pr=number, scope=scope, issues=issues, head=head, base=base)
+        return "stale", None
+    return "selected", dict(repo=repo, pr=number, scope=scope, primary=primary,
+                            scope_digest=GATE["sha256"](groups["scope"][-1][2]),
+                            issues=issues, head=head, base=base)
+
+
+def snapshot(repo, number, dispatch_branch=""):
+    return candidate(repo, number, dispatch_branch)[1]
 
 
 def target_keys(plan):
@@ -76,24 +85,33 @@ def make_plan(path):
     dispatch_branch = os.environ.get("DISPATCH_BRANCH", "")
     require(os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or dispatch_branch,
             "Dispatch verification from the published pull request branch.")
-    state = snapshot(os.environ["GITHUB_REPOSITORY"], int(number), dispatch_branch)
+    outcome, state = candidate(os.environ["GITHUB_REPOSITORY"], int(number), dispatch_branch)
+    def record_selection(status):
+        dump(path.with_name("selection.json"), dict(status=status, pr=int(number),
+             repo=os.environ["GITHUB_REPOSITORY"], head=os.environ.get("EVENT_HEAD", "")))
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
         if state is None:
             outputs.write("enabled=false\n")
-            print("No approved same-repository shared delivery scope.")
+            record_selection(outcome)
+            print(f"Shared verification selection: {outcome}.")
             return
         commit = os.environ.get("EVENT_HEAD", "")
-        require(GATE["OID"].fullmatch(commit) and state["head"] == commit,
-                "The selected candidate was superseded or its full SHA was not supplied.")
+        if not GATE["OID"].fullmatch(commit) or state["head"] != commit:
+            record_selection("stale")
+            raise ValueError("The selected candidate was superseded or its full SHA was not supplied.")
         path_prefix = f'repos/{state["repo"]}'
         base, head = state["base"], state["head"]
         comparison = GATE["gh"](f"{path_prefix}/compare/{base}...{head}?per_page=1")
         if comparison["merge_base_commit"]["sha"] != base:
             outputs.write("enabled=false\n")
+            record_selection("stale")
             print("The candidate is behind main. Wait for the next synchronized head.")
             return
         for target in target_keys(state):
-            require(TARGET.fullmatch(target), f"Manual evidence required for unsupported target: {target!r}")
+            if not TARGET.fullmatch(target):
+                record_selection("unsupported")
+                raise ValueError(f"Manual evidence required for unsupported target: {target!r}")
+        record_selection(outcome)
         dump(path, state)
         outputs.write(f'enabled=true\nhead={state["head"]}\ncloud=true\n')
 
@@ -175,12 +193,24 @@ def collect_results(targets, evidence):
     return results, unrelated_failures
 
 
-def report(plan, evidence, output):
+def report(plan, source, evidence, output):
     output.mkdir()
+    try:
+        return write_report(plan, source, evidence, output)
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError, ET.ParseError):
+        verdict = output / "acceptance.json"
+        if not verdict.exists():
+            dump(verdict, dict(schema=1, status="execution_error", candidate=plan))
+        raise
+
+
+def write_report(plan, source, evidence, output):
+    source_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    require(source_head == plan["head"], "Report test inventory requires the exact candidate tree.")
     execution = load(evidence / "execution.json")
     require(all(execution.get(key) == plan[key] for key in ("head", "base")), "Run identity changed.")
     targets = load(evidence / "targets.json")
-    require(set(targets) == set(target_keys(plan)), "Executed target inventory differs from approval.")
+    require(targets == resolve_targets(plan, source), "Executed target inventory differs from approval or source.")
     results, unrelated = collect_results(targets, evidence)
     current = snapshot(plan["repo"], plan["pr"])
     run, attempt = execution.get("run"), execution.get("attempt")
@@ -200,6 +230,19 @@ def report(plan, evidence, output):
     can_draft = current_candidate and execution["exit_code"] == 0 and all(
         result == "passed" for result in results.values()
     )
+    status = ("stale" if not current_candidate else
+              "execution_error" if execution["exit_code"] else
+              "passed" if can_draft else "incomplete")
+    junit = evidence / "junit"
+    report_digests = {path.relative_to(junit).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                      for path in sorted(junit.rglob("TEST-*.xml"))}
+    dump(output / "acceptance.json", dict(
+        schema=1, status=status, candidate=plan, evidence=link, attempt=int(attempt),
+        maven_exit_code=execution["exit_code"], unrelated_failures=unrelated, junit_sha256=report_digests,
+        issues={issue: {"primary": int(issue) == plan["primary"],
+                        "targets": {target: results[target] for target in approved}}
+                for issue, approved in plan["issues"].items()},
+    ))
     if can_draft:
         draft = dict(scope=plan["scope"], head=plan["head"], base=plan["base"], results={
             issue: {target: dict(verdict="passed", evidence=link) for target in approved}
@@ -235,6 +278,7 @@ def main():
     run_parser.add_argument("maven_options", nargs=argparse.REMAINDER)
     report_parser = commands.add_parser("report")
     report_parser.add_argument("plan", type=Path)
+    report_parser.add_argument("source", type=Path)
     report_parser.add_argument("evidence", type=Path)
     report_parser.add_argument("output", type=Path)
     args = parser.parse_args()
@@ -243,7 +287,7 @@ def main():
     elif args.command == "run":
         sys.exit(execute(load(args.plan), args.source.resolve(), args.evidence.resolve(), args.maven_options))
     else:
-        report(load(args.plan), args.evidence, args.output)
+        report(load(args.plan), args.source.resolve(), args.evidence, args.output)
 
 
 if __name__ == "__main__":

@@ -437,7 +437,11 @@ final class PipelineConnectorExecutions {
             var replacement = find(retained, old.nodeId(), old.purpose());
             if (replacement != null && old.chainId().equals(replacement.chainId())) continue;
             var context = consumerContext(scope, old);
-            var member = consumers.find(context.key()).orElse(null);
+            // A prepared candidate may fail before its shared chain or consumer exists in CACHE.
+            // Any existing membership (active or detached) still goes through find() to validate chain relations.
+            var member = consumers.findMembership(context.key())
+                    .flatMap(candidate -> consumers.find(context.key()))
+                    .orElse(null);
             if (member == null || member.detached()) continue;
             if (retainOrDetach(consumers, context, member, old, claim, keepUnpublishedPins)) {
                 pinned.add(old);
