@@ -14,7 +14,7 @@ BASIC_TITLE = re.compile(r'Full Nightly Basic Test @ ([0-9a-f]{40}) \| Feature (
 
 
 def api(repository, suffix):
-    path = f'repos/{repository}/{suffix}'
+    path = f'repos/{repository}' + (f'/{suffix}' if suffix else '')
     command = ['gh', 'api', path]
     if os.environ.get('PERFORMANCE_GITHUB_READ_RETRY') == 'true':
         from baseline import get_bytes

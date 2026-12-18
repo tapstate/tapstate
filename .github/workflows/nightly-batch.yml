@@ -63,15 +63,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B .github/scripts/nightly_batch_control.py admit
 
+  maven-inputs:
+    needs: source
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/nightly-maven.yml
+    with:
+      artifact-lane: batch
+      source-sha: ${{ needs.source.outputs.sha }}
+
   basic:
     if: inputs.scope == 'both' || inputs.scope == 'basic'
-    needs: source
+    needs: [source, maven-inputs]
     permissions:
       actions: read
       contents: read
     uses: ./.github/workflows/nightly-basic-test.yml
     with:
       batch-source: ${{ needs.source.outputs.sha }}
+      batch-maven-input-id: ${{ needs.maven-inputs.outputs.artifact-id }}
     secrets:
       ENTERPRISE_CONNECTORS_READ_TOKEN: ${{ secrets.ENTERPRISE_CONNECTORS_READ_TOKEN }}
       TAPSTATE_ATLAS_TEST_URI: ${{ secrets.TAPSTATE_ATLAS_TEST_URI }}
@@ -79,13 +90,14 @@ jobs:
 
   feature:
     if: inputs.scope == 'both' || inputs.scope == 'feature'
-    needs: source
+    needs: [source, maven-inputs]
     permissions:
       actions: write
       contents: read
     uses: ./.github/workflows/nightly-feature-test.yml
     with:
       batch-source: ${{ needs.source.outputs.sha }}
+      batch-maven-input-id: ${{ needs.maven-inputs.outputs.artifact-id }}
     secrets:
       ENTERPRISE_CONNECTORS_READ_TOKEN: ${{ secrets.ENTERPRISE_CONNECTORS_READ_TOKEN }}
       TAPSTATE_ATLAS_TEST_URI: ${{ secrets.TAPSTATE_ATLAS_TEST_URI }}
