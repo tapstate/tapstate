@@ -226,6 +226,7 @@ final class ValidationOperatorCompiler {
                     var child=side(scope,table,facts,false,relation.physicalIdentity(),false,tagged ? TextKeys.ALL : TextKeys.NONE);
                     if (child==null) return null;
                     var parent=scope.operatorModel(tables.get(relation.parentAlias()));
+                    if (parent == null) return null;
                     var parentFields=ValidationKeyMetadata.describe(parent.model().model()).fields();
                     var childFields=ValidationKeyMetadata.describe(scope.operatorModel(table).model().model()).fields();
                     var member = relation.memberIdentity().stream().map(field ->
@@ -235,6 +236,7 @@ final class ValidationOperatorCompiler {
                     var targetMember = member;
                     if (shape == ValidationOperatorBinding.Shape.FLAT) {
                         var observed = scope.operatorModel(draft.target());
+                        if (observed == null) return null;
                         var targetFields = ValidationKeyMetadata.describe(observed.model().model()).fields();
                         var flatKey = relation.physicalIdentity().stream().map(targetFields::get).toList();
                         var sourceKey = relation.physicalIdentity().stream().map(childFields::get).toList();

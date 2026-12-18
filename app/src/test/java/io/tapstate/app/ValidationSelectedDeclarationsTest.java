@@ -1632,56 +1632,71 @@ class ValidationSelectedDeclarationsTest {
 
     @Test void flatIdentityIsBoundOnlyWhenTheChildKeyIsObservableOnTheTarget() {
         for (boolean visible : List.of(true, false)) {
-            var selected = ValidationSelectedDeclarations.preflight(inputs("""
-                    transforms:
-                      - id: assembled
-                        type: nest
-                        from: {o: input.orders, i: input.items}
-                        root:
-                          from: o
-                          key: [id]
-                          embed: [{from: i, key: [item_id], on: {owner: id}, as: flat}]
-                    serve: {from: assembled, sync: [{id: out, source: target}]}
-                    """, false), List.of(choice("orders")));
-            var draft = selected.operatorMappings().getFirst();
-            var id = draft.mappingId();
-            var declaration = ValidationNestPreflight.declare(selected.mapping(id), draft, selected.artifacts()).orElseThrow();
-            var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
-            org.mockito.Mockito.when(scope.method()).thenReturn(ValidationMethod.UNIQUE_KEY);
-            org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
-            var models = new LinkedHashMap<String, NativeValidationMetadata.Side>();
-            var inputs = new ArrayList<ValidationEvaluation.Input>();
-            for (var alias : List.of("o", "i", "out")) {
-                boolean target = alias.equals("out");
-                boolean child = alias.equals("i");
-                var table = target ? draft.target() : declaration.inputs().get(alias);
-                var primary = List.of(child ? "item_id" : "id");
-                var columns = child ? List.of("item_id", "owner") : target && visible ? List.of("id", "item_id") : primary;
-                var fields = columns.stream().map(name -> new io.tapstate.spi.store.SourceField(name, "BIGINT",
-                        io.tapstate.core.common.TapstateType.INT64)).toList();
-                var model = new io.tapstate.spi.store.SourceTable(table.table(), fields, primary, List.of());
-                var metadata = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
-                        new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound", "codec"));
-                var side = new NativeValidationMetadata.Side(metadata, null, (target ? "b" : "a").repeat(64));
-                if (!target) models.put(alias, side);
-                org.mockito.Mockito.when(scope.operatorModel(table)).thenReturn(side);
-                if (alias.equals("o")) org.mockito.Mockito.when(scope.operatorModel(draft.source())).thenReturn(side);
-                inputs.add(new ValidationEvaluation.Input(target ? "TARGET" : child ? "DEPENDENCY" : "SOURCE",
-                        table.sourceId(), table.database(), table.schema(), table.table(), side.artifactHash(),
-                        true, true, true, false, true, true, List.of(new ValidationEvaluation.Index(primary, true)), "ORDERED_SCAN"));
-            }
-            var inspected = ValidationNestPreflight.inspect(declaration, models, ValidationMethod.UNIQUE_KEY, inputs);
-            assertThat(inspected.evidence().findings()).isEmpty();
-            org.mockito.Mockito.when(scope.inputs(id)).thenReturn(inputs);
-            org.mockito.Mockito.when(scope.relations(id)).thenReturn(inspected.evidence());
-            var confirmed = new ValidationTaskCompiler.Confirmation(UUID.randomUUID(), List.of(new ValidationTaskCompiler.Pair("id", "id")));
-            var compiled = ValidationOperatorCompiler.compile(scope, Map.of(id, confirmed), null, List.of(id));
+            var compiled = flatPlan(ValidationMethod.UNIQUE_KEY, visible, false, null);
             var mapping = compiled.comparison().mappings().getFirst();
             var relation = mapping.operator().relations().getFirst();
             assertThat(relation.sourceMemberKey()).isEqualTo(relation.targetMemberKey());
             assertThat(relation.targetMemberKey().stream().map(part -> part.path()).toList())
                     .isEqualTo(visible ? List.of(List.of("item_id")) : List.of());
         }
+    }
+
+    @Test void flatPlansRequireObservedParentAndTargetModelsWhenBindingRelations() {
+        assertThat(flatPlan(ValidationMethod.COUNT, true, true, null)).isNotNull();
+        assertThat(flatPlan(ValidationMethod.COUNT, true, true, "out")).isNull();
+        assertThat(flatPlan(ValidationMethod.UNIQUE_KEY, true, false, "o")).isNull();
+        assertThat(flatPlan(ValidationMethod.UNIQUE_KEY, true, false, "out")).isNull();
+    }
+
+    private static ValidationTaskCompiler.Compiled flatPlan(ValidationMethod method, boolean visible,
+            boolean filtered, String missing) {
+        var selected = ValidationSelectedDeclarations.preflight(inputs("""
+                transforms:
+                  - id: assembled
+                    type: nest
+                    from: {o: input.orders, i: input.items}
+                    root:
+                      from: o
+                      key: [id]
+                      embed: [{from: i, key: [item_id], on: {owner: id}, as: flat}]
+                %s
+                """.formatted(filtered ? "  - {id: chosen, from: assembled, type: filter, expr: 'after.item_id >= 1'}\n"
+                        + "serve: {from: chosen, sync: [{id: out, source: target}]}"
+                        : "serve: {from: assembled, sync: [{id: out, source: target}]}"), false), List.of(choice("orders")));
+        var draft = selected.operatorMappings().getFirst();
+        var id = draft.mappingId();
+        var declaration = ValidationNestPreflight.declare(selected.mapping(id), draft, selected.artifacts()).orElseThrow();
+        var scope = org.mockito.Mockito.mock(NativeValidationMetadata.Scope.class);
+        org.mockito.Mockito.when(scope.method()).thenReturn(method);
+        org.mockito.Mockito.when(scope.declarations()).thenReturn(selected);
+        var models = new LinkedHashMap<String, NativeValidationMetadata.Side>();
+        var inputs = new ArrayList<ValidationEvaluation.Input>();
+        for (var alias : List.of("o", "i", "out")) {
+            boolean target = alias.equals("out");
+            boolean child = alias.equals("i");
+            var table = target ? draft.target() : declaration.inputs().get(alias);
+            var primary = List.of(child ? "item_id" : "id");
+            var columns = child ? List.of("item_id", "owner") : target && visible ? List.of("id", "item_id") : primary;
+            var fields = columns.stream().map(name -> new io.tapstate.spi.store.SourceField(name, "BIGINT",
+                    io.tapstate.core.common.TapstateType.INT64)).toList();
+            var model = new io.tapstate.spi.store.SourceTable(table.table(), fields, primary, List.of());
+            var metadata = new io.tapstate.adapters.pdk.PdkValidationReads.Metadata(model,
+                    new io.tapstate.adapters.pdk.PdkValidationReads.Binding("bound", "codec"));
+            var side = new NativeValidationMetadata.Side(metadata, null, (target ? "b" : "a").repeat(64));
+            if (!target) models.put(alias, side);
+            if (!alias.equals(missing)) org.mockito.Mockito.when(scope.operatorModel(table)).thenReturn(side);
+            if (alias.equals("o")) org.mockito.Mockito.when(scope.operatorModel(draft.source())).thenReturn(side);
+            inputs.add(new ValidationEvaluation.Input(target ? "TARGET" : child ? "DEPENDENCY" : "SOURCE",
+                    table.sourceId(), table.database(), table.schema(), table.table(), side.artifactHash(),
+                    true, true, true, false, true, true, List.of(new ValidationEvaluation.Index(primary, true)), "ORDERED_SCAN"));
+        }
+        var inspected = ValidationNestPreflight.inspect(declaration, models, method, inputs);
+        assertThat(inspected.evidence().findings()).isEmpty();
+        org.mockito.Mockito.when(scope.inputs(id)).thenReturn(inputs);
+        org.mockito.Mockito.when(scope.relations(id)).thenReturn(inspected.evidence());
+        var confirmed = new ValidationTaskCompiler.Confirmation(UUID.randomUUID(), List.of(new ValidationTaskCompiler.Pair("id", "id")));
+        return ValidationOperatorCompiler.compile(scope,
+                method == ValidationMethod.COUNT ? Map.of() : Map.of(id, confirmed), null, List.of(id));
     }
 
     @Test void liftedFilterRequiresOneOwnerAndOnlyTheRollupsItUses() {
