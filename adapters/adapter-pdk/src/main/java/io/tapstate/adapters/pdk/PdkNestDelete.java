@@ -44,8 +44,9 @@ final class PdkNestDelete {
                 && !primaryOptions(options.trim().replaceFirst("^\\?", ""))) return false;
         if (Boolean.FALSE.equals(settings.get("isUri"))) return true;
         if (!(settings.get("uri") instanceof String uri) || uri.isBlank()) return true;
-        String query = java.net.URI.create(uri).getRawQuery();
-        return query == null || primaryOptions(query);
+        // MongoDB allows comma-separated hosts, including bracketed IPv6 addresses.
+        int query = uri.indexOf('?');
+        return query < 0 || primaryOptions(uri.substring(query + 1));
     }
 
     private static boolean primaryOptions(String query) {

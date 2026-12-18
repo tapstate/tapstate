@@ -491,6 +491,12 @@ class PdkSinkKeyConstraintsTest {
         assertThat(PdkNestDelete.readsPrimary(Map.of("uri", "mongodb://localhost/orders?read%50reference=nearest"))).isFalse();
         assertThat(PdkNestDelete.readsPrimary(Map.of("uri", "mongodb://localhost/orders?readPreference"))).isFalse();
         assertThat(PdkNestDelete.readsPrimary(Map.of("uri", "mongodb://localhost/orders?replicaSet=rs0"))).isTrue();
+        String ipv6 = "mongodb://[2001:db8::1]:27017,[2001:db8::2]:27017/orders";
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", ipv6))).isTrue();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", ipv6 + "?replicaSet=rs0"))).isTrue();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", ipv6 + "?replicaSet=rs0&readPreference=primary"))).isTrue();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", ipv6 + "?replicaSet=rs0&readPreference=secondary"))).isFalse();
+        assertThat(PdkNestDelete.readsPrimary(Map.of("uri", ipv6 + "?replicaSet=rs0;read%50reference=nearest"))).isFalse();
         assertThat(PdkNestDelete.readsPrimary(Map.of("uri", "  "))).isTrue();
         assertThat(PdkNestDelete.readsPrimary(Map.of("host", "localhost", "additionalString", "readPreference=secondaryPreferred"))).isFalse();
     }
@@ -584,11 +590,12 @@ class PdkSinkKeyConstraintsTest {
         }
     }
 
-    @Test
-    void rootDeleteWriterRefusesReplayWhenTheOriginalIdStillExistsUnderDifferentOwnership(@TempDir Path directory)
+    @ParameterizedTest
+    @ValueSource(strings = {"", "mongodb://[2001:db8::1]:27017,[2001:db8::2]:27017/orders?replicaSet=rs0"})
+    void rootDeleteWriterRefusesReplayWhenTheOriginalIdStillExistsUnderDifferentOwnership(String uri, @TempDir Path directory)
             throws Exception {
         var target = new TargetTable("orders", TARGET.fields(), TARGET.indexes(), null, List.of("owner"));
-        var config = new SinkConfig("mongodb", Map.of(), WriteMode.UPSERT, DdlPolicy.FAIL, target,
+        var config = new SinkConfig("mongodb", uri.isEmpty() ? Map.of() : Map.of("uri", uri), WriteMode.UPSERT, DdlPolicy.FAIL, target,
                 new PipelineNode("flow", "orders-sink"));
         var row = Envelope.delete(1, "stream", Map.of("owner", "Ada", "id", 51), null)
                 .withPosition(new ChainPosition(new SourceOrder(1, 1), "delete"));
