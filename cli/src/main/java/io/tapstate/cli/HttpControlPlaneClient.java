@@ -66,6 +66,7 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
 
     /** A conservative floor upload rate (~1 MB/s); below it even a healthy server is presumed too slow. */
     private static final long REGISTER_FLOOR_BYTES_PER_SECOND = 1_000_000;
+    private static final String DISPLAY_STATE = "displayState";
 
     private final Duration probeTimeout;
     private final Duration heavyTimeout;
@@ -1957,39 +1958,53 @@ final class HttpControlPlaneClient implements ControlPlaneClient {
      * when that field is absent. A malformed failure block is a contract error, not a healthy pipeline.
      */
     private static StatusOutcome statusFound(String body) {
-        if (!(JsonReader.parse(body) instanceof Map<?, ?> m) || !(m.get("pipelineId") instanceof String id)) {
+        if (!(JsonReader.parse(body) instanceof Map<?, ?> payload)
+                || !(payload.get("pipelineId") instanceof String id)) {
             return null;
         }
-        String stopState = stringOrNull(m.get("stopState"));
-        String failureCode = null;
-        String failureMessage = null;
-        var params = new LinkedHashMap<String, Object>();
-        Map<String, Object> diagnostic = Map.of();
-        Object rawFailure = m.get("failure");
-        if (rawFailure != null) {
-            if (!(rawFailure instanceof Map<?, ?> failure) || !(failure.get("code") instanceof String code)) {
-                return null;
-            }
-            failureCode = code;
-            failureMessage = failure.get("message") instanceof String rendered ? rendered : code;
-            if (failure.get("params") instanceof Map<?, ?> supplied) {
-                supplied.forEach((key, value) -> { if (key instanceof String name) params.put(name, value); });
-            }
-            diagnostic = io.tapstate.core.common.RuntimeDiagnosticProjection.read(failure.get("diagnostic"));
-        }
-        boolean aggregate = m.containsKey("observedState") || m.containsKey("desiredState") || m.containsKey("displayState");
-        Object state = m.get("state");
-        if (aggregate && (state instanceof String || state == null && (m.containsKey("displayState") || m.containsKey("desiredState")))) {
-            Object observed = m.get("observedState");
+        var failure = readStatusFailure(payload.get("failure"));
+        if (failure == null) return null;
+
+        String stopState = stringOrNull(payload.get("stopState"));
+        String clearingDisplayState = "CLEARING".equals(stopState) ? stringOrNull(payload.get(DISPLAY_STATE)) : null;
+        var state = payload.get("state");
+        return projectStatus(id, payload, state, stopState, clearingDisplayState, failure);
+    }
+
+    private static StatusOutcome projectStatus(String id, Map<?, ?> payload, Object state, String stopState,
+            String clearingDisplayState, StatusFailure failure) {
+        boolean hasProjection = payload.containsKey("desiredState") || payload.containsKey(DISPLAY_STATE);
+        boolean aggregate = hasProjection || payload.containsKey("observedState");
+        if (aggregate && (state instanceof String || state == null && hasProjection)) {
+            Object observed = payload.get("observedState");
             if (observed == null) {
-                return new StatusOutcome.NoObservation(new StatusOutcome.StopDetails(stopState, failureCode, failureMessage, params));
+                return new StatusOutcome.NoObservation(new StatusOutcome.StopDetails(
+                        stopState, clearingDisplayState, failure.code(), failure.message(), failure.params()));
             }
             if (state instanceof String) state = observed;
         }
         if (!(state instanceof String observedState)) return null;
-        Long ageMillis = m.get("observedAgeMillis") instanceof Number age ? age.longValue() : null;
-        return new StatusOutcome.Found(id, observedState, failureCode, failureMessage, ageMillis, params, diagnostic, stopState);
+        Long ageMillis = payload.get("observedAgeMillis") instanceof Number age ? age.longValue() : null;
+        return new StatusOutcome.Found(id, observedState, failure.code(), failure.message(), ageMillis, failure.params(),
+                failure.diagnostic(), stopState, clearingDisplayState);
     }
+
+    private static StatusFailure readStatusFailure(Object rawFailure) {
+        if (rawFailure == null) return new StatusFailure(null, null, Map.of(), Map.of());
+        if (!(rawFailure instanceof Map<?, ?> failure) || !(failure.get("code") instanceof String code)) {
+            return null;
+        }
+        String message = failure.get("message") instanceof String rendered ? rendered : code;
+        var params = new LinkedHashMap<String, Object>();
+        if (failure.get("params") instanceof Map<?, ?> supplied) {
+            supplied.forEach((key, value) -> { if (key instanceof String name) params.put(name, value); });
+        }
+        var diagnostic = io.tapstate.core.common.RuntimeDiagnosticProjection.read(failure.get("diagnostic"));
+        return new StatusFailure(code, message, params, diagnostic);
+    }
+
+    private record StatusFailure(String code, String message, Map<String, Object> params,
+            Map<String, Object> diagnostic) { }
 
     /**
      * The metrics decoded from a 200 body's {@code metrics} object, or {@code null} unless the body carries a

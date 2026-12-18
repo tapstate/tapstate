@@ -309,6 +309,25 @@ class PipelineObservationQueryServiceTest {
     }
 
     @Test
+    void aClearingStoppedCheckpointKeepsItsPlanWithoutPublishingTheRetainedObservation() {
+        var plan = new ExecutionPlan("orders_sync", 3L, 7L, 11L, List.of("m1"), List.of(), TAKEN);
+        var plans = new ReadCountingPlans(Map.of("orders_sync", plan));
+        var service = new PipelineObservationQueryService(artifactsWith("orders_sync"), storeWith(),
+                plans, () -> List.of("m1", "m2"));
+        var status = new PipelineCatalogItem.Status(PipelineCatalogItem.DisplayState.STOPPED,
+                PipelineCatalogItem.UiState.STOPPING, PipelineState.STOPPED, null, null, null,
+                null, PipelineCatalogItem.StopState.CLEARING);
+        var item = new PipelineCatalogItem("orders_sync", "orders_sync", null, null, null, null, null, true, status);
+
+        assertThat(service.findStatusWithPlan(item)).isEmpty();
+        var result = service.findClearingPlan(item).orElseThrow();
+
+        assertThat(result.plan()).isEqualTo(plan);
+        assertThat(result.awaitingRebalance()).containsExactly("m2");
+        assertThat(plans.reads).containsExactly(List.of("orders_sync"));
+    }
+
+    @Test
     void findsNoStatusAndDoesNotReadPlansBeforeTheFirstObservation() {
         ReadCountingPlans plans = new ReadCountingPlans(Map.of());
         var service = new PipelineObservationQueryService(artifactsWith("orders_sync"), storeWith(), plans);
