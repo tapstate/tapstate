@@ -1,0 +1,43 @@
+name: Download this run's Maven inputs
+description: Retrieve the uniquely sealed input from the original workflow run
+inputs:
+  name:
+    description: Stable artifact name for this lane
+    required: true
+  artifact-id:
+    description: Immutable artifact ID, when supplied by the preparation job
+    required: false
+    default: ''
+outputs:
+  artifact-id:
+    description: Matched artifact ID from the original run
+    value: ${{ steps.identity.outputs.id }}
+runs:
+  using: composite
+  steps:
+    - name: Identify the sealed artifact
+      id: identity
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ORIGINAL_ID: ${{ inputs.artifact-id }}
+        ARTIFACT_NAME: ${{ inputs.name }}
+      run: |
+        set -euo pipefail
+        id="$ORIGINAL_ID"
+        if [[ -z "$id" ]]; then
+          id="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" \
+            -f name="$ARTIFACT_NAME" --jq '.artifacts[] | select(.expired == false) | .id')"
+        fi
+        if [[ ! "$id" =~ ^[1-9][0-9]*$ ]]; then
+          echo "::error::The original run has no unique sealed Maven input. Start a new run to resolve fresh inputs."
+          exit 1
+        fi
+        echo "id=$id" >> "$GITHUB_OUTPUT"
+    - uses: actions/download-artifact@v4
+      with:
+        artifact-ids: ${{ steps.identity.outputs.id }}
+        github-token: ${{ github.token }}
+        run-id: ${{ github.run_id }}
+        merge-multiple: true
+        path: ${{ runner.temp }}/connector-maven/run
