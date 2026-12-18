@@ -34,6 +34,17 @@ class SinkLaneCommandTest {
                 assertThat(read.row()).isEqualTo(row);
                 assertThat(read.reply()).isEqualTo(ticket);
             }
+            var deletion = new NestDeleteWrite(rows.getLast(), "nest-state", "root-2", true, List.of("id"));
+            var command = new SinkLaneCommand.Move("orders/old", deletion.row(), ticket, deletion);
+            SinkLaneCommand.Move decoded = serialization.toObject(serialization.toData(command));
+            assertThat(decoded.row()).isEqualTo(deletion.row());
+            assertThat(decoded.lane()).isEqualTo(command.lane());
+            assertThat(decoded.reply()).isEqualTo(ticket);
+            assertThat(decoded.deletion()).isNotNull();
+            assertThat(decoded.deletion().namespace()).isEqualTo("nest-state");
+            assertThat(decoded.deletion().root()).isEqualTo("root-2");
+            assertThat(decoded.deletion().replay()).isTrue();
+            assertThat(decoded.deletion().ownerFields()).containsExactly("id");
             var fence = new SinkLaneCommand.Fence("orders/old", ticket);
             Object read = serialization.toObject(serialization.toData(fence));
             assertThat(read).isEqualTo(fence);
