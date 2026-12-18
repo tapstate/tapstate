@@ -1,0 +1,73 @@
+name: Release freeze and recovery
+
+on:
+  workflow_call:
+    secrets:
+      RELEASE_FREEZE_APP_ID:
+        required: true
+      RELEASE_FREEZE_PRIVATE_KEY:
+        required: true
+    outputs:
+      attempt:
+        value: ${{ jobs.change.outputs.attempt }}
+      web_sha:
+        value: ${{ jobs.change.outputs.web_sha }}
+      skills_sha:
+        value: ${{ jobs.change.outputs.skills_sha }}
+    inputs:
+      operation:
+        required: true
+        type: string
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  change:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.path == '.github/workflows/release.yml' &&
+        github.event.workflow_run.event == 'workflow_dispatch' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    environment: release-freeze
+    outputs:
+      attempt: ${{ github.run_attempt }}
+      web_sha: ${{ steps.transition.outputs.web_sha }}
+      skills_sha: ${{ steps.transition.outputs.skills_sha }}
+    # Allow for 17 acquisition calls and 12 rollback calls at 15 seconds each,
+    # plus checkout, token creation and runner overhead.
+    timeout-minutes: 10
+    concurrency:
+      group: release-freeze-transitions
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/release-freeze.py
+          sparse-checkout-cone-mode: false
+      - id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          # The dedicated installation selects only the three release repositories.
+          # Owner scope still permits recovery if one repository loses access.
+          owner: ${{ github.repository_owner }}
+          app-id: ${{ secrets.RELEASE_FREEZE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_FREEZE_PRIVATE_KEY }}
+      - name: Verify the release freeze transition
+        id: transition
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          RULESET_ID: ${{ vars.RELEASE_FREEZE_RULESET_ID }}
+          WEB_RULESET_ID: ${{ vars.RELEASE_FREEZE_WEB_RULESET_ID }}
+          SKILLS_RULESET_ID: ${{ vars.RELEASE_FREEZE_SKILLS_RULESET_ID }}
+          OPERATION: ${{ github.event_name == 'workflow_run' && 'unfreeze' || inputs.operation }}
+          OWNER: ${{ github.event_name == 'workflow_run' && format('{0}-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) || format('{0}-{1}', github.run_id, github.run_attempt) }}
+        run: python3 .github/scripts/release-freeze.py

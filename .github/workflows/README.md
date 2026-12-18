@@ -10,10 +10,9 @@ trigger policy or test ownership must retain those regressions.
 Pull requests and pushes to `main` run all discovered unit and architecture
 tests plus the integration methods, examples, and classes in
 [`ci-fast-integration.json`](../ci-fast-integration.json). New integration
-tests join full regression automatically. Release SonarQube dispatches on
-version tags use the same test selection as pushes to `main`. The workflow
-builds coverage at the tagged commit and checks the quality gate for that
-version. Ordinary manual CI runs the full reactor, including on tags.
+tests join full regression automatically. Release reuses the existing main
+analysis. Ordinary manual CI runs the full reactor, including on tags, and
+tag runs leave SonarQube main unchanged.
 Automatic feature-branch testing runs on pull request creation
 and updates.
 This avoids a second suite both when a pull request already exists and when it
@@ -26,6 +25,35 @@ Sonar concurrency group with cancellation disabled so in-flight server analyses
 finish. A newer PR update can therefore wait for the active run.
 Fork pull requests retain the same tests and explicit missing-secret Sonar
 notice; manual trusted Sonar analysis remains a separate maintainer action.
+
+## Shared Maven dependencies
+
+The default-branch publisher verifies the public Maven repository and the two
+Linux runner architectures. It advances `ci/maven-dependency-cache` only after
+the exact Actions cache generation can be restored and verified. Recurring
+publication and rollback require an active ruleset preventing deletion and
+non-fast-forward updates. The publisher needs GitHub Actions write access to
+this reference.
+
+For an initial cache measurement before the ruleset is active, manually run
+**Publish shared Maven dependencies** on the default branch with mode **pilot**.
+The verified generation is published only by creating a state reference that
+does not yet exist. The optional `pilot-progress-source` accepts the SHA of a
+previous main commit with retained stable downloads. The publisher resolves
+the current SNAPSHOT inputs and runs the full validation for the pinned source.
+Keep the reference intact during the measurement. Enable the ruleset before
+publishing another generation or rolling back.
+
+CI and Nightly seal their resolved inputs for each run. Re-running a consumer
+uses that original artifact. Start a new run if the artifact has expired.
+Download receipts and the Maven preparation job report the restored generation.
+
+Use **Publish shared Maven dependencies** on the default branch to refresh,
+resume validated downloads, build from empty, or roll back to the previous
+verified generation. A failed preparation leaves the serving generation active.
+GitHub cache eviction can remove either generation. In that case use a clean
+rebuild to restore the dependency cache. During migration, verify the key and
+SNAPSHOT manifest in PR CI, image smoke, and Nightly before comparing wall time.
 
 ## Prose-only pull requests
 
@@ -146,8 +174,8 @@ workflow, which validates the pinned backend, Web commit and patch version.
 Release still builds and checks the pinned
 CLI/MCP, OP/Cloud and distribution artifacts.
 
-Release temporarily omits the separate required-main-CI status lookups in its
-pin and gates jobs. The complete Nightly evidence gate must pass before release builds start.
+Release checks required main CI during pinning when enabled. The selected
+Nightly evidence gate must pass before release builds start.
 
 For a pre-merge OP candidate, select the Runtime work branch and pass the
 matching full Web commit SHA as `candidate-op-web-sha` in Nightly Feature Test. It runs the same
@@ -294,6 +322,19 @@ The helper is loaded from the workflow's commit in a separate sparse checkout,
 so selecting an earlier product commit does not lose the notification tooling.
 The approved image and its source revision still come from the selected release.
 
+The registration step uses the workflow token to read GitHub Latest. It makes
+at most three GET attempts on temporary failures, with a maximum wait of 60
+seconds per retry. A longer server delay or an unexplained 403 stops the check.
+Only a failed GitHub read before the catalog POST produces a recovery artifact.
+
+To recover that failure, first verify the version is absent from the Cloud
+catalog. Within seven days, run **Register a published Cloud version** on
+`main` with the failed Release run ID. The workflow uses the final failed
+attempt's registration inputs and the same publication queue. It verifies
+the tag commit, public image digest, channel and Latest before sending one
+catalog request. Check the registration receipt and the active catalog.
+If the original POST may have reached Cloud, reconcile the entry manually.
+
 ## Cloud cluster dev images
 
 `release.yml` calls `cloud-cluster-dev.yml` after all release gates pass, using
@@ -391,6 +432,93 @@ including for a main/main build. It skips dev catalog registration. Use the
 digest reference to update the selected Cluster. It uses the same
 `cloud-ghcr-dev` environment and Public `tapstate-cloud` package, so the branch
 policy of that environment must allow the selected Tapstate ref.
+
+## Release freeze and SonarQube baseline
+
+Before enabling Release, install a dedicated GitHub App on exactly the three
+repositories below. Give it Administration write and Contents read. In each
+repository create a disabled branch ruleset named `release-freeze` with only
+**Restrict updates** on `refs/heads/main`, no exclusions and no bypass actors.
+
+Store all three numeric IDs as environment variables in the **release-freeze**
+environment of **tapstate/tapstate**.
+
+| Ruleset repository | Environment variable |
+| --- | --- |
+| tapstate/tapstate | `RELEASE_FREEZE_RULESET_ID` |
+| tapstate/tapstate-web | `RELEASE_FREEZE_WEB_RULESET_ID` |
+| tapstate/tapstate-skills | `RELEASE_FREEZE_SKILLS_RULESET_ID` |
+
+- Restrict that environment to the main branch. Set `RELEASE_FREEZE_APP_ID`
+  and `RELEASE_FREEZE_PRIVATE_KEY` as environment secrets there only. Recovery
+  must run without waiting for human approval.
+- Restrict the `release-sonar` environment to the main branch and supply
+  `RELEASE_SONAR_TOKEN` with Browse and Administer on the SonarQube project.
+  Both baseline updates and retries use the HTTP or HTTPS URL configured in
+  `SONAR_HOST_URL`. Prefer HTTPS. HTTP exposes the administrative token in
+  transit unless the transport is protected separately. Ordinary CI keeps
+  the scanner token.
+  Verify the project default branch is main and the scanner records the full
+  Git revision.
+
+Wait for main CI before dispatching Release. The workflow reads the Web and
+Skills main heads, then freezes main in all three repositories before pinning.
+Runtime must match the dispatch SHA. Web and Skills must match their initial
+reads. If a check fails, Release attempts to undo its own restrictions in
+reverse order and stops. A changed head requires a fresh dispatch. Mainline
+releases use the verified commits. Maintenance source selection is unchanged.
+With **Check main CI** enabled, it waits up
+to two hours for the selected push and verifies the required checks. It also
+requires an existing, processed main analysis with an OK gate for the exact
+commit. With the emergency bypass selected, missing analysis evidence leaves
+the baseline unchanged and produces a warning. Never substitute another SHA.
+Older maintenance lines skip the baseline update. A maintenance patch becoming
+Latest needs the same exact main analysis to advance the baseline. If it has
+only maintenance CI, the normal analysis check stops before publication.
+The emergency option leaves the mandatory maintenance branch checks in place.
+
+Main CI uses a rolling `main-SNAPSHOT` version so that subsequent scans preserve
+the published version events. After publication, Release verifies Latest and
+the tag commit, records the version on the captured analysis and sets
+`SPECIFIC_ANALYSIS`. The next ordinary scan measures changes since that
+analysis. No additional CI dispatch or scan runs for this step.
+
+For a failed update, use **Retry the published SonarQube baseline** on main
+with the published tag, full SHA and analysis UUID from the original summary.
+If the emergency bypass had no analysis UUID, supply the tag and SHA after a
+matching successful main analysis becomes available. A missing or expired
+analysis cannot be replaced by a different revision. The retry has no publishing
+steps. Superseded versions do not change the baseline.
+
+Keep the captured analysis available through approval and recovery. Release
+rechecks the UUID and gate after approval, before pushing the image. If the
+analysis has expired, stop and obtain fresh main CI evidence before dispatch.
+After publication, restore the original analysis from retained SonarQube data
+or use a verified successful analysis of the same SHA for recovery. If neither
+is available, leave the preceding baseline in place and report the gap.
+A retry never scans an older tag or substitutes another revision.
+
+Before reverting the three-repository freeze workflow or removing App access,
+wait for active releases and completion listeners to finish. Verify all three
+rulesets are disabled and absent from the effective rules for main. An older
+Runtime-only listener cannot recover a Web or Skills restriction. If a freeze
+remains, follow the recovery procedure below before changing the installation.
+
+During rollback, retain the rolling main scanner version and the explicit
+baseline. Before restoring a legacy scanner, pause main analysis and reconcile
+the release events and baseline against the published revisions. Reusing a
+release version on a later scan can move its event away from the release SHA.
+
+All three restrictions remain through approval and cleanup. The workflow and an
+independent completion listener both release only their own freeze. They
+serialize transitions and store the owner in the active ruleset name
+`release-freeze-<run-id>-<attempt>`. Recovery tries every repository even if
+another is unreachable. In each affected repository, check that the named
+attempt is terminal and no newer attempt holds the restriction. Under
+**Settings > Rules > Rulesets**, disable that exact ruleset and restore its
+name to `release-freeze`. Verify its ID is absent from the active rules for
+main and that existing branch protections still apply. Never disable other
+rulesets. Use a fresh dispatch for a new attempt before publication.
 
 ## Maintenance releases
 

@@ -247,7 +247,7 @@ jobs:
             mkdir -p "$RUNNER_TEMP/assets/install" "$RUNNER_TEMP/assets/deploy"
             cp "$GITHUB_WORKSPACE/install/install.sh" "$RUNNER_TEMP/assets/install/"
             cp -R "$GITHUB_WORKSPACE/deploy/quickstart" "$RUNNER_TEMP/assets/deploy/"
-            sed -i '/^  server:$/a\    extra_hosts:\n      raw.githubusercontent.com: 127.0.0.1\n      nexus.tapdata.net: 127.0.0.1' \
+            sed -i '/^  browser-gateway:$/a\    extra_hosts:\n      raw.githubusercontent.com: 127.0.0.1\n      nexus.tapdata.net: 127.0.0.1' \
               "$RUNNER_TEMP/assets/deploy/quickstart/docker-compose.yml"
             export TAPSTATE_QUICKSTART_BASE_URL="file://$RUNNER_TEMP/assets"
             export TAPSTATE_BASE_URL="file://$RUNNER_TEMP/cli-assets"
@@ -520,6 +520,56 @@ jobs:
             docker compose exec -T mysql mysql -uroot -psecret appdb -e "DELETE FROM orders WHERE id=6;"
             await delete '!db.order_state.countDocuments({id:6})'
           fi
+
+      - name: Host access survives a server-only restart
+        if: matrix.server == 'from-source'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/tapstate-demo"
+          gateway_before="$(docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$(docker compose ps -q browser-gateway)")"
+          docker compose restart server
+          server_id="$(docker compose ps -q server)"
+          i=0
+          while [ "$i" -lt 90 ]; do
+            health="$(docker inspect --format '{{.State.Health.Status}}' "$server_id" 2>/dev/null || true)"
+            startup="$(docker compose exec -T server curl -fsS --max-time 5 http://127.0.0.1:8080/auth/storage-entry 2>/dev/null \
+              | jq -r '[.entry // "UNAVAILABLE", (.businessReady == true)] | join(":")' || true)"
+            if [ "$health" = healthy ] && [ "$startup" = LOGIN:true ]; then
+              break
+            fi
+            i=$((i + 1))
+            sleep 2
+          done
+          [ "$health" = healthy ] && [ "$startup" = LOGIN:true ] || {
+            echo "server did not become healthy and ready after restart (health=${health:-unknown}, startup=${startup:-unknown})" >&2
+            exit 1
+          }
+          gateway_after="$(docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$(docker compose ps -q browser-gateway)")"
+          [ "$gateway_before" = "$gateway_after" ] || {
+            echo "browser-gateway changed across server restart: before=$gateway_before after=$gateway_after" >&2
+            exit 1
+          }
+          healthz="$(curl --silent --show-error --max-time 5 http://127.0.0.1:8080/healthz)"
+          test "$healthz" = ok
+          body="$(jq -nc --arg username "$TAPSTATE_ADMIN_USER" --arg password "$TAPSTATE_ADMIN_PASSWORD" '{username:$username,password:$password}')"
+          rm -f "$RUNNER_TEMP/browser-post-restart.cookies"
+          code="$(curl --silent --show-error --cookie-jar "$RUNNER_TEMP/browser-post-restart.cookies" --output /dev/null --write-out '%{http_code}' \
+            -H 'Origin: http://127.0.0.1:8080' -H 'X-Tapstate-Browser-Request: 1' \
+            -H 'Content-Type: application/json' --data "$body" http://127.0.0.1:8080/auth/browser/login)"
+          test "$code" = 200
+          code="$(curl --silent --show-error --cookie "$RUNNER_TEMP/browser-post-restart.cookies" --output /dev/null --write-out '%{http_code}' \
+            -H 'Origin: http://127.0.0.1:8080' -H 'X-Tapstate-Browser-Request: 1' \
+            -X POST http://127.0.0.1:8080/auth/browser/session)"
+          test "$code" = 200
+          # Compose peers remain rejected after the server restarts in the shared gateway namespace.
+          docker compose exec -T mongo mongosh --nodb --quiet --eval '
+            const http = require("http");
+            const req = http.get({host:"server",port:18080,path:"/healthz",headers:{Host:"127.0.0.1:8080"}}, res => {
+              res.resume(); process.exit(res.statusCode === 403 ? 0 : 1);
+            });
+            req.on("error", () => process.exit(1));
+            req.setTimeout(10000, () => { req.destroy(); process.exit(1); });
+          '
 
       - name: Server log on failure
         if: failure()

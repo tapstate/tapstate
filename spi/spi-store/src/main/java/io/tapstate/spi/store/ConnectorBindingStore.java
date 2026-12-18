@@ -30,4 +30,8 @@ public interface ConnectorBindingStore {
 
     /** Removes an unpublished handoff only after its candidate resources have been released. */
     void abort(PipelineIntentScope scope, long startIntentRevision);
+
+    /** Settles an unpublished handoff on the exact keeping Stop, retaining only proved shared pins. */
+    void retainForRetry(PipelineIntentSnapshot stop, ConnectorRunBindings.Handoff original,
+            List<ConnectorRunBindings.Binding> retained);
 }

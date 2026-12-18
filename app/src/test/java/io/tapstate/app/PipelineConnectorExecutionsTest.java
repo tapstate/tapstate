@@ -143,6 +143,75 @@ class PipelineConnectorExecutionsTest {
     }
 
     @Test
+    void keepingStopReleasesUnpinnedCandidatesAndRetainsTheOriginalSharedCoordinates() {
+        var f = new Fixture();
+        var pinned = shared(SOURCE, "mcv-pinned", OLD_HASH);
+        var later = new PipelineConnectorExecutions.Node("later", SOURCE.purpose(), CONNECTOR, SOURCE.settings(), "other");
+        var unpinned = shared(later, "mcv-unpinned", NEW_HASH);
+        var pending = new Handoff(2, Phase.PREPARED, List.of(pinned, unpinned), List.of());
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(privateBinding(TARGET, OLD_HASH)), pending)));
+        var member = f.member(pinned.chainId());
+        var other = f.member(later.id(), unpinned.chainId());
+        when(f.consumers.retainsUnpublishedSnapshot(member, pinned.captureId(), CLAIM)).thenReturn(true);
+
+        f.executions.stopped(STOPPED, CLAIM, ACTIVE);
+
+        var order = inOrder(f.consumers, f.bindings);
+        order.verify(f.consumers).detach(other.context(), other.revision(), CLAIM);
+        order.verify(f.bindings).retainForRetry(STOPPED, pending, List.of(pinned));
+        verify(f.consumers, never()).detach(member.context(), member.revision(), CLAIM);
+        verify(f.bindings, never()).abort(any(), anyLong());
+        verify(f.bindings, never()).publish(any());
+    }
+
+    @Test
+    void clearingStopLeavesAnUnpublishedRosterToTheRebuild() {
+        var f = new Fixture();
+        var clearing = new PipelineIntentSnapshot(SCOPE, STOPPED.intentRevision(),
+                new DesiredState(SCOPE.pipelineId(), PipelineState.STOPPED, "pinned", true, null, false));
+        var pending = new Handoff(2, Phase.PREPARED, List.of(shared(SOURCE, CHAIN, OLD_HASH)), List.of());
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(), pending)));
+
+        f.executions.stopped(clearing, CLAIM, ACTIVE);
+
+        verifyNoInteractions(f.consumers);
+        verify(f.bindings, never()).abort(any(), anyLong());
+        verify(f.bindings, never()).retainForRetry(any(), any(), any());
+    }
+
+    @Test
+    void aRetryUsesThePinnedArtifactEvenWhenTheDefaultArtifactHasChanged() {
+        var f = new Fixture();
+        var source = new PipelineConnectorExecutions.Node(SOURCE.id(), SOURCE.purpose(), SOURCE.connectorId(),
+                SOURCE.settings(), CHAIN, null, null, CHAIN, SOURCE.id(), Set.of("orders"));
+        var pinned = shared(source, "mcv-pinned", OLD_HASH);
+        var member = f.member(pinned.chainId());
+        var retained = new Handoff(3, Phase.PREPARED, List.of(pinned), List.of());
+        var retry = intent(SCOPE, 4, PipelineState.RUNNING);
+        when(f.bindings.load(SCOPE)).thenReturn(Optional.of(state(1, List.of(), retained)));
+        when(f.notes.origin(pinned.notes())).thenReturn(origin(source, OLD_HASH));
+        when(f.consumers.retainsUnpublishedSnapshot(member, pinned.captureId(), CLAIM)).thenReturn(true);
+        when(f.bindings.prepare(retry, List.of(pinned))).thenReturn(
+                state(1, List.of(), new Handoff(4, Phase.PREPARED, List.of(pinned), List.of())));
+
+        f.executions.stopped(retry, CLAIM, ACTIVE);
+        f.executions.prepare(retry, List.of(source), CLAIM, ACTIVE);
+
+        verify(f.connectors).resolveRetained(f.notes, pinned.notes(), origin(source, OLD_HASH));
+        verify(f.connectors, never()).resolve(CONNECTOR);
+        verify(f.bindings).prepare(retry, List.of(pinned));
+        verify(f.bindings, never()).abort(any(), anyLong());
+        verify(f.consumers, never()).detach(any(), anyLong(), any());
+
+        var changed = new PipelineConnectorExecutions.Node(source.id(), source.purpose(), source.connectorId(),
+                source.settings(), CHAIN, null, null, CHAIN, source.id(), Set.of("orders", "new_table"));
+        assertThatThrownBy(() -> f.executions.prepare(retry, List.of(changed), CLAIM, ACTIVE))
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_STATE_REBUILD_REQUIRED));
+        verify(f.bindings, times(1)).prepare(any(), any());
+    }
+
+    @Test
     void stoppingAfterPublicationFinishesTheOldHandoffUsingItsRevision() {
         var f = new Fixture();
         var old = List.of(shared(SOURCE, CHAIN, OLD_HASH));
@@ -154,6 +223,124 @@ class PipelineConnectorExecutionsTest {
         verify(f.consumers).detach(retired.context(), retired.revision(), CLAIM);
         verify(f.bindings).complete(SCOPE, 2);
         verify(f.bindings, never()).abort(any(), anyLong());
+    }
+
+    @Test
+    void abandonAndStoppedAbortAPreparedHandoffWhenNoConsumerMembershipExists() {
+        for (boolean stopPath : List.of(false, true)) {
+            var f = new Fixture();
+            var staged = List.of(shared(SOURCE, CHAIN, NEW_HASH));
+            var prepared = state(0, List.of(), new Handoff(2, Phase.PREPARED, staged, List.of()));
+            when(f.bindings.load(SCOPE)).thenReturn(Optional.of(prepared));
+            when(f.consumers.findMembership(key(CHAIN))).thenReturn(Optional.empty());
+            when(f.consumers.find(key(CHAIN))).thenThrow(
+                    new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", CHAIN), null));
+
+            if (stopPath) f.executions.stopped(STOPPED, CLAIM, ACTIVE);
+            else f.executions.abandon(START, CLAIM, ACTIVE);
+
+            verify(f.consumers).findMembership(key(CHAIN));
+            verify(f.consumers, never()).find(key(CHAIN));
+            verify(f.consumers, never()).detach(any(), anyLong(), any());
+            verify(f.bindings).abort(SCOPE, 2);
+        }
+    }
+
+    @Test
+    void abandonAndStoppedPropagateConsumerUnavailableWhenAnActiveMembershipHasNoVerifiableChain() {
+        for (boolean stopPath : List.of(false, true)) {
+            var f = new Fixture();
+            var staged = List.of(shared(SOURCE, CHAIN, NEW_HASH));
+            var prepared = state(0, List.of(), new Handoff(2, Phase.PREPARED, staged, List.of()));
+            when(f.bindings.load(SCOPE)).thenReturn(Optional.of(prepared));
+            var active = new SrsConsumerMembership(
+                    new SrsConsumerContext(key(CHAIN), SCOPE.stateGeneration()), 4, false, Set.of("orders"), CLAIM);
+            when(f.consumers.findMembership(key(CHAIN))).thenReturn(Optional.of(active));
+            when(f.consumers.find(key(CHAIN))).thenThrow(
+                    new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", CHAIN), null));
+
+            assertThatThrownBy(() -> {
+                if (stopPath) f.executions.stopped(STOPPED, CLAIM, ACTIVE);
+                else f.executions.abandon(START, CLAIM, ACTIVE);
+            }).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
+
+            verify(f.consumers).findMembership(key(CHAIN));
+            verify(f.consumers).find(key(CHAIN));
+            verify(f.consumers, never()).detach(any(), anyLong(), any());
+            verify(f.bindings, never()).abort(any(), anyLong());
+        }
+    }
+
+    @Test
+    void abandonAndStoppedPropagateConsumerUnavailableWhenMembershipLookupDetectsOrphanProgress() {
+        for (boolean stopPath : List.of(false, true)) {
+            var f = new Fixture();
+            var staged = List.of(shared(SOURCE, CHAIN, NEW_HASH));
+            var prepared = state(0, List.of(), new Handoff(2, Phase.PREPARED, staged, List.of()));
+            when(f.bindings.load(SCOPE)).thenReturn(Optional.of(prepared));
+            when(f.consumers.findMembership(key(CHAIN))).thenThrow(
+                    new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", CHAIN), null));
+
+            assertThatThrownBy(() -> {
+                if (stopPath) f.executions.stopped(STOPPED, CLAIM, ACTIVE);
+                else f.executions.abandon(START, CLAIM, ACTIVE);
+            }).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
+
+            verify(f.consumers).findMembership(key(CHAIN));
+            verify(f.consumers, never()).find(key(CHAIN));
+            verify(f.consumers, never()).detach(any(), anyLong(), any());
+            verify(f.bindings, never()).abort(any(), anyLong());
+        }
+    }
+
+    @Test
+    void abandonAndStoppedValidateChainRelationsWhenTheCandidateMembershipIsAlreadyDetached() {
+        for (boolean stopPath : List.of(false, true)) {
+            var f = new Fixture();
+            var staged = List.of(shared(SOURCE, CHAIN, NEW_HASH));
+            var prepared = state(0, List.of(), new Handoff(2, Phase.PREPARED, staged, List.of()));
+            when(f.bindings.load(SCOPE)).thenReturn(Optional.of(prepared));
+            var detached = new SrsConsumerMembership(
+                    new SrsConsumerContext(key(CHAIN), SCOPE.stateGeneration()), 5, true, Set.of(), CLAIM);
+            when(f.consumers.findMembership(key(CHAIN))).thenReturn(Optional.of(detached));
+            when(f.consumers.find(key(CHAIN))).thenReturn(Optional.of(detached));
+
+            if (stopPath) f.executions.stopped(STOPPED, CLAIM, ACTIVE);
+            else f.executions.abandon(START, CLAIM, ACTIVE);
+
+            verify(f.consumers).findMembership(key(CHAIN));
+            verify(f.consumers).find(key(CHAIN));
+            verify(f.consumers, never()).detach(any(), anyLong(), any());
+            verify(f.bindings).abort(SCOPE, 2);
+        }
+    }
+
+    @Test
+    void abandonAndStoppedPropagateConsumerUnavailableWhenADetachedMembershipHasInconsistentChainRelations() {
+        for (boolean stopPath : List.of(false, true)) {
+            var f = new Fixture();
+            var staged = List.of(shared(SOURCE, CHAIN, NEW_HASH));
+            var prepared = state(0, List.of(), new Handoff(2, Phase.PREPARED, staged, List.of()));
+            when(f.bindings.load(SCOPE)).thenReturn(Optional.of(prepared));
+            var detached = new SrsConsumerMembership(
+                    new SrsConsumerContext(key(CHAIN), SCOPE.stateGeneration()), 5, true, Set.of(), CLAIM);
+            when(f.consumers.findMembership(key(CHAIN))).thenReturn(Optional.of(detached));
+            when(f.consumers.find(key(CHAIN))).thenThrow(
+                    new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE, Map.of("chain", CHAIN), null));
+
+            assertThatThrownBy(() -> {
+                if (stopPath) f.executions.stopped(STOPPED, CLAIM, ACTIVE);
+                else f.executions.abandon(START, CLAIM, ACTIVE);
+            }).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(IoError.SRS_CONSUMER_UNAVAILABLE));
+
+            verify(f.consumers).findMembership(key(CHAIN));
+            verify(f.consumers).find(key(CHAIN));
+            verify(f.consumers, never()).detach(any(), anyLong(), any());
+            verify(f.bindings, never()).abort(any(), anyLong());
+        }
     }
 
     @Test
@@ -648,7 +835,11 @@ class PipelineConnectorExecutionsTest {
         }
 
         SrsConsumerMembership member(String chain) {
-            var context = new SrsConsumerContext(key(chain), SCOPE.stateGeneration());
+            return member(SOURCE.id(), chain);
+        }
+
+        SrsConsumerMembership member(String node, String chain) {
+            var context = new SrsConsumerContext(new SrsConsumerKey(chain, SCOPE.pipelineId(), node), SCOPE.stateGeneration());
             var membership = new SrsConsumerMembership(context, 4, false, Set.of("orders"), CLAIM);
             when(consumers.findMembership(context.key())).thenReturn(Optional.of(membership));
             when(consumers.find(context.key())).thenReturn(Optional.of(membership));

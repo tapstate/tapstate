@@ -45,6 +45,7 @@ import org.bson.BsonTimestamp;
 /** Generates source data only. The caller owns the isolated source database and its cleanup. */
 public final class MongoWorkloadGenerator {
     public static final String PACED_BULK_PROTOCOL = "mongo-source-paced-bulk-v1";
+    public static final String PACED_BULK_CATCH_UP_PROTOCOL = "mongo-source-paced-bulk-catch-up-v1";
     private static final Duration IO_TIMEOUT = Duration.ofSeconds(10);
     private static final String HISTORY_MARKERS = "benchmark_source_history";
 
@@ -55,6 +56,7 @@ public final class MongoWorkloadGenerator {
 
     private PressureObserver pressureObserver;
     private boolean pacedBulkWrites;
+    private boolean pacedBulkCatchUp;
     private final List<Map<String, Object>> pacingTrace = new ArrayList<>();
     private String pacingPhase = "paced";
 
@@ -65,6 +67,11 @@ public final class MongoWorkloadGenerator {
 
     public void enablePacedBulkWrites() {
         pacedBulkWrites = true;
+    }
+
+    public void enablePacedBulkCatchUp() {
+        enablePacedBulkWrites();
+        pacedBulkCatchUp = true;
     }
 
     public void observePressure(PressureObserver observer) {
@@ -512,6 +519,8 @@ public final class MongoWorkloadGenerator {
         long total = states.stream().mapToLong(state -> state.stream.requested.total()).sum();
         long deadline = start + windowNanos;
         long next = start;
+        long nominalNext = start;
+        boolean catchUp = pacedBulkCatchUp && "measurement".equals(pacingPhase);
         boolean late = false;
         pacing:
         for (long sent = 0; sent < total;) {
@@ -581,8 +590,14 @@ public final class MongoWorkloadGenerator {
                             submitted > 0, written, false);
                     if (!written || late || Thread.currentThread().isInterrupted()) break pacing;
                     sent += submitted;
-                    // All inputs spend the same rate slots. Slow writes create no extra slots.
-                    next = now + submitted * interval;
+                    long batchInterval = submitted * interval;
+                    if (catchUp) {
+                        // Preserve the original slots. A recovering batch waits at least 80% of its normal interval.
+                        nominalNext += batchInterval;
+                        next = Math.max(nominalNext, now + Math.ceilDiv(4 * batchInterval, 5));
+                    } else {
+                        next = now + batchInterval;
+                    }
                     continue;
                 }
                 var event = state.stream.next();

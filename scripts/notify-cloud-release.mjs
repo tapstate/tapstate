@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { writeFile } from 'node:fs/promises';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 function required(env, name) {
@@ -7,7 +9,50 @@ function required(env, name) {
   return value;
 }
 
-export async function notifyCloudRelease(env = process.env, fetchImpl = fetch) {
+function readDelay(response, attempt) {
+  const { status, headers } = response;
+  const retryAfter = headers.get('retry-after');
+  const exhausted = headers.get('x-ratelimit-remaining') === '0';
+  if (status === 403 && !retryAfter && !exhausted) return null;
+  if (![403, 429, 500, 502, 503, 504].includes(status)) return null;
+
+  let seconds = status === 429 ? 60 : 2 ** attempt;
+  if (retryAfter !== null) seconds = Number(retryAfter);
+  if (exhausted) {
+    const reset = headers.get('x-ratelimit-reset');
+    if (!reset) return null;
+    seconds = Math.max(seconds, Number(reset) - Math.floor(Date.now() / 1000));
+  }
+  return seconds >= 0 && seconds <= 60 ? seconds * 1000 : null;
+}
+
+async function latestRelease(token, fetchImpl, wait) {
+  for (let attempt = 0; ; attempt++) {
+    let response;
+    try {
+      response = await fetchImpl('https://api.github.com/repos/tapstate/tapstate/releases/latest', {
+        headers: { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}` },
+        redirect: 'error', signal: AbortSignal.timeout(30_000),
+      });
+    } catch {
+      if (attempt === 2) throw new Error('Could not reach GitHub to verify the current release');
+      await wait(1000 * 2 ** attempt);
+      continue;
+    }
+    if (response.status === 200) return response;
+    const delay = readDelay(response, attempt);
+    if (attempt === 2 || delay === null) {
+      const details = ['x-github-request-id', 'x-ratelimit-remaining', 'x-ratelimit-reset', 'retry-after']
+        .filter(name => response.headers.has(name))
+        .map(name => `${name}=${response.headers.get(name)}`);
+      throw new Error(`Could not verify the current release (HTTP ${response.status}) ${details.join(' ')}`.trim());
+    }
+    await wait(delay);
+  }
+}
+
+export async function notifyCloudRelease(env = process.env, fetchImpl = fetch, wait = sleep) {
+  const githubToken = required(env, 'GITHUB_TOKEN');
   const version = required(env, 'RELEASE_VERSION');
   const tag = required(env, 'RELEASE_TAG');
   const commitId = required(env, 'RELEASE_SHA');
@@ -65,11 +110,18 @@ export async function notifyCloudRelease(env = process.env, fetchImpl = fetch) {
   }
 
   // A newer release can overtake this run while its checked Cloud archive is being published.
-  const latest = await request('https://api.github.com/repos/tapstate/tapstate/releases/latest', {
-    headers: { Accept: 'application/vnd.github+json' },
-  });
-  if (latest.status !== 200) throw new Error(`Could not verify the current release (HTTP ${latest.status})`);
-  const published = await json(latest);
+  let published;
+  try {
+    published = await json(await latestRelease(githubToken, fetchImpl, wait));
+  } catch (error) {
+    // Save only verified publication inputs, and only before the first catalog write.
+    if (env.CLOUD_REGISTRATION_FILE) {
+      await writeFile(env.CLOUD_REGISTRATION_FILE, JSON.stringify({
+        version, commitId, branch, imageDigest, managedBedrock, releaseCode,
+      }));
+    }
+    throw error;
+  }
   if (!/^v\d+\.\d+\.\d+$/.test(published?.tag_name) || published.draft || published.prerelease) {
     throw new Error('GitHub did not return a published numeric release');
   }

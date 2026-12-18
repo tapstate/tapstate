@@ -106,28 +106,63 @@ health_of() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{e
 is_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || echo false)" = "true" ]; }
 
 run_image_maven() {
-  local remaining
-  if [[ -z ${TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS:-} ]]; then
-    "$@" -q
-    return
+  local remaining attempt=1 max_attempts=3 status=0 delay=0 log_file="$WORK/image-smoke-maven.log"
+  local maven_repo="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:-$HOME/.m2/repository}"
+  local -a maven_cmd=(
+    "$@" -B -ntp
+    -Daether.transport.http.connectTimeout=10000
+    -Daether.transport.http.requestTimeout=60000
+    -Daether.transport.http.retryHandler.count.central=2
+    -Daether.transport.http.retryHandler.intervalMax.central=30000
+  )
+  if [[ -n ${TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS:-} ]]; then
+    maven_cmd+=(
+      --settings "$TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS"
+      -Dmaven.repo.local="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:?Maven dependency cache path is required}"
+    )
   fi
 
-  remaining=$(( maven_deadline - SECONDS ))
-  if (( remaining <= 0 )); then
-    red "Image smoke Maven build exceeded its ${maven_budget_minutes}-minute budget" >&2
-    return 124
-  fi
-  # Give active transfers time to finish while bounding stalled requests and server backoff.
-  local started=$SECONDS
-  bold "Running Maven ${!#} (${remaining}s left in the Maven budget)"
-  timeout --verbose --kill-after=10s "${remaining}s" "$@" -B -ntp \
-    --settings "$TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS" \
-    -Dmaven.repo.local="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:?Maven dependency cache path is required}" \
-    -Daether.transport.http.connectTimeout=10000 \
-    -Daether.transport.http.requestTimeout=60000 \
-    -Daether.transport.http.retryHandler.count.central=2 \
-    -Daether.transport.http.retryHandler.intervalMax.central=30000 || return
-  bold "Maven ${!#} completed in $(( SECONDS - started ))s"
+  while true; do
+    remaining=$(( maven_deadline - SECONDS ))
+    if (( remaining <= 0 )); then
+      red "Image smoke Maven build exceeded its ${maven_budget_minutes}-minute budget" >&2
+      return 124
+    fi
+    # Give active transfers time to finish while bounding stalled requests and server backoff.
+    local started=$SECONDS
+    bold "Running Maven ${!#} (attempt ${attempt}/${max_attempts}, ${remaining}s left in the Maven budget)"
+    set +e
+    if [[ -n ${TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS:-} ]] || command -v timeout >/dev/null 2>&1; then
+      timeout --verbose --kill-after=10s "${remaining}s" "${maven_cmd[@]}" 2>&1 | tee "$log_file"
+    else
+      "${maven_cmd[@]}" 2>&1 | tee "$log_file"
+    fi
+    status=${PIPESTATUS[0]}
+    set -e
+    if (( status == 0 )); then
+      bold "Maven ${!#} completed in $(( SECONDS - started ))s"
+      return 0
+    fi
+    if (( status == 124 || attempt >= max_attempts )) || {
+      (( status == 137 )) && grep -Eq '^g?timeout: sending signal KILL to command ' "$log_file"
+    }; then
+      return "$status"
+    fi
+    if ! python3 "$REPO_ROOT/.github/scripts/maven-transfer-retry.py" retryable "$log_file"; then
+      return "$status"
+    fi
+    delay=$(( attempt * 5 ))
+    remaining=$(( maven_deadline - SECONDS ))
+    if (( remaining <= delay )); then
+      return "$status"
+    fi
+    if ! python3 "$REPO_ROOT/.github/scripts/maven-transfer-retry.py" clear "$maven_repo" "$log_file"; then
+      red "Warning: failed to clear some Central retry markers; continuing retry" >&2
+    fi
+    bold "Transient Central transfer failure on Maven ${!#}; retrying in ${delay}s (attempt $((attempt + 1))/${max_attempts})"
+    sleep "$delay"
+    attempt=$(( attempt + 1 ))
+  done
 }
 
 if [[ $DO_BUILD -eq 1 ]]; then
@@ -182,6 +217,11 @@ COMPILER
       --release-version "$RELEASE_VERSION" \
       --output app/target/generated-resources/tapstate-web )
   ( cd "$REPO_ROOT" && run_image_maven mvn -pl app -am -DskipTests package )
+  if [[ -n ${TAPSTATE_IMAGE_SMOKE_SNAPSHOT_LOCK:-} ]]; then
+    python3 "$REPO_ROOT/.github/scripts/connector-maven-inputs.py" snapshot-lock \
+      "$TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY" "$WORK/snapshots-used.json"
+    cmp "$TAPSTATE_IMAGE_SMOKE_SNAPSHOT_LOCK" "$WORK/snapshots-used.json"
+  fi
   bold "building image $IMAGE (docker build -f $DOCKERFILE)…"
   FILES_SHA256="$(sed -n 's/^files.sha256=//p' "$REPO_ROOT/app/target/generated-resources/tapstate-web/META-INF/tapstate-web.properties")"
   ( cd "$REPO_ROOT" && docker build -f "$DOCKERFILE" -t "$IMAGE" \
