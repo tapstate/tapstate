@@ -116,6 +116,17 @@ has "the installer is run a second time, piped like the first" "$rerun_step" 'ca
 has "and its exit status is the step's" "$rerun_step" 'pipefail'
 has "and it is held to reaching the end of setup" "$rerun_step" 'pipeline started\. The stack is running\.'
 
+# --- host access survives a server-only restart --------------------------------------------------
+restart_step="$(step 'Host access survives a server-only restart')"
+has "the server-only restart step is gated to the from-source leg" "$restart_step" \
+  "if:[[:space:]]*matrix\\.server == 'from-source'"
+has "the server-only restart step restarts only server" "$restart_step" 'docker compose restart server'
+has "and proves browser-gateway was not restarted" "$restart_step" 'gateway_before.*gateway_after'
+has "and verifies host healthz after the restart" "$restart_step" 'http://127\.0\.0\.1:8080/healthz'
+has "and verifies host browser login after the restart" "$restart_step" '/auth/browser/login'
+has "and verifies host browser session after the restart" "$restart_step" '/auth/browser/session'
+has "and keeps peer isolation on the Compose network" "$restart_step" 'statusCode === 403'
+
 # --- the connector inputs ------------------------------------------------------------------------
 jars_step="$(step "Verify the demo's connector inputs")"
 has "the candidate checks image JAR hashes" "$jars_step" 'sha256sum -c'
