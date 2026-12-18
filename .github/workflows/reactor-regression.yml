@@ -7,6 +7,10 @@ on:
         description: Namespace for artifacts when multiple suites share one run
         type: string
         default: ''
+      maven-input-id:
+        description: Exact artifact produced by Maven preparation
+        type: string
+        default: ''
       source-sha:
         description: Exact application commit to test
         required: true
@@ -107,6 +111,7 @@ jobs:
           sparse-checkout: |
             /.github/scripts/connector-maven-inputs.sh
             /.github/scripts/connector-maven-inputs.py
+            /.github/scripts/maven_repository_sources.py
             /.github/scripts/nightly-test-entry.py
       - uses: actions/download-artifact@v4
         with:
@@ -114,9 +119,11 @@ jobs:
           path: ${{ runner.temp }}
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ env.MAVEN_ARTIFACT_PREFIX }}connector-maven-inputs
+          artifact-ids: ${{ inputs.maven-input-id }}
+          name: ${{ inputs.maven-input-id == '' && format('{0}connector-maven-inputs', env.MAVEN_ARTIFACT_PREFIX) || '' }}
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
+          merge-multiple: true
           path: ${{ runner.temp }}/connector-maven/run
       - uses: actions/download-artifact@v4
         if: startsWith(matrix.shard, 'e2e-')

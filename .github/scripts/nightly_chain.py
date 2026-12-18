@@ -29,7 +29,7 @@ def read_deadline(deadline):
 
 
 def api(repository, suffix):
-    path = f'repos/{repository}/{suffix}'
+    path = f'repos/{repository}' + (f'/{suffix}' if suffix else '')
     command = ['gh', 'api', path]
     deadline = READ_DEADLINE.get()
     if deadline is None and os.environ.get('PERFORMANCE_GITHUB_READ_RETRY') == 'true':
