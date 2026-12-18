@@ -1275,6 +1275,17 @@ fi
 printf 'TAPSTATE_QUICKSTART_JWT_SECRET=""\n' > "$RUN/.env"
 RUN_REUSE="$RUN" run_phase_fakes
 
+# A blank TAPSTATE_QUICKSTART_JWT_SECRET exported in the shell outranks .env, but it is not the saved key:
+# that key stays, and the run says the server will not be started with it.
+key_before="$(cat "$RUN/.env")"
+TAPSTATE_QUICKSTART_JWT_SECRET='' RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && [ "$(cat "$RUN/.env")" = "$key_before" ] \
+   && printf '%s' "$RUN_OUT" | grep -q 'is set in this shell and overrides the key in .env'; then
+  ok "a blank signing key exported in the shell keeps the saved key and is reported"
+else
+  bad "a blank exported signing key replaced the saved key or went unreported (rc=$RUN_RC)"
+fi
+
 # A Compose file Compose cannot read is not a blank key: the saved key stays, and the run stops.
 key_before="$(cat "$RUN/.env")"
 FAKE_COMPOSE_CONFIG=broken RUN_REUSE="$RUN" run_phase_fakes
