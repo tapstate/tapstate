@@ -34,6 +34,9 @@ services:
       # A named volume, so registered connectors and applied artifacts outlive `down`. Only `down -v`
       # discards them, which then costs a full re-registration of every connector jar.
       - tapstate-quickstart-mongo:/data/db
+    # A clean stop, not a kill: Docker's default 10s grace is shorter than a database flushing its
+    # files can need, and a database stopped by SIGKILL comes back through crash recovery.
+    stop_grace_period: 30s
 
   mysql:
     # The demo's source database, seeded and ready so the stack has something real to read. It is a
@@ -68,6 +71,9 @@ services:
       # the demo's rows persist across a restart, the same as the store.
       - tapstate-quickstart-mysql:/var/lib/mysql
       - ./mysql-init:/docker-entrypoint-initdb.d:ro
+    # A clean stop, not a kill: Docker's default 10s grace is shorter than a database flushing its
+    # files can need, and a database stopped by SIGKILL comes back through crash recovery.
+    stop_grace_period: 30s
 
   postgres:
     # The demo's second source database, on a different engine from the first. That is the whole point
@@ -115,6 +121,9 @@ services:
       # means it seeds once and the demo's rows survive a restart.
       - tapstate-quickstart-postgres:/var/lib/postgresql/data
       - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    # A clean stop, not a kill: Docker's default 10s grace is shorter than a database flushing its
+    # files can need, and a database stopped by SIGKILL comes back through crash recovery.
+    stop_grace_period: 30s
 
   # Docker forwards host traffic from the bridge gateway, not from loopback.
   # Keep the published loopback port and network namespace on this lightweight gateway so restarting
@@ -157,6 +166,11 @@ services:
     environment:
       TAPSTATE_INSTALLATION_DIRECTORY: /var/lib/tapstate/installation
       TAPSTATE_BROWSER_AUTH_ALLOW_INSECURE_LOOPBACK: "true"
+      # The session signing key, generated once into .env by the quickstart. Unset or blank, the server
+      # makes up a new key at every start and every browser session ends with each restart.
+      # Named for this demo alone, so a cluster's TAPSTATE_JWT_SECRET exported in the shell is not handed
+      # to the demo container in place of its own key.
+      TAPSTATE_CONTROL_AUTH_JWTSECRET: ${TAPSTATE_QUICKSTART_JWT_SECRET:-}
     volumes:
       - tapstate-quickstart-installation:/var/lib/tapstate
     # The orderly stop closes the cluster member and the store client before halting. Docker's

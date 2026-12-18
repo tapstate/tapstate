@@ -400,6 +400,25 @@ case "$*" in
   'compose ps -q browser-gateway')
     [ -z "${FAKE_GATEWAY:-}" ] || echo gateway-id
     exit 0 ;;
+  'compose config --format json'|'compose --env-file '*' config --format json')
+    [ "${FAKE_COMPOSE_CONFIG:-ok}" = ok ] || { echo 'yaml: line 1: did not find expected key' >&2; exit 1; }
+    env_file=.env
+    [ "$2" != --env-file ] || env_file="$3"
+    # Compose refuses a lone quote that closes nothing, as the closing line of a value left behind reads;
+    # after an opening quote with no close on its line, the same quote ends that value instead.
+    awk "/^[A-Z_]+=['\"]\$/ { open = 1; next } /^['\"]\$/ { if (!open) bad = 1; open = 0 } END { exit bad }" \
+      "$env_file" 2>/dev/null || { echo "failed to read $env_file: unexpected character" >&2; exit 1; }
+    # Compose's own reading of the key, reduced to the forms these cases write: an opening quote with no
+    # close on its line is a value that runs on, and here holds nothing but the line break.
+    key="$(sed -n 's/^[[:space:]]*TAPSTATE_QUICKSTART_JWT_SECRET[[:space:]]*=//p' "$env_file" 2>/dev/null | tail -n 1 \
+      | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'$//")"
+    if [ -n "${TAPSTATE_QUICKSTART_JWT_SECRET+set}" ]; then key="$TAPSTATE_QUICKSTART_JWT_SECRET"; fi
+    if grep -q 'TAPSTATE_CONTROL_AUTH_JWTSECRET:' docker-compose.yml; then
+      jq -n --arg key "$key" '{services: {server: {environment: {TAPSTATE_CONTROL_AUTH_JWTSECRET: $key}}}}'
+    else
+      echo '{"services": {"server": {"environment": {}}}}'
+    fi
+    exit 0 ;;
   'compose ps -q server')
     if [ -e .server-recreated ]; then
       echo server-id-recreated
@@ -763,10 +782,17 @@ fi
 run_phase_fakes
 if [ "$RUN_RC" -eq 0 ] && grep -Fq -- '-u smoke-owner' "$RUN/.cli-argv" \
    && ! grep -Fq "$RUN_PW" "$RUN/.cli-argv" && grep -Fqx "$RUN_PW" "$RUN/.login-env" \
-   && ! grep -Fq "$RUN_PW" "$RUN/.cli-stdin" && [ ! -e "$RUN/.env" ]; then
+   && ! grep -Fq "$RUN_PW" "$RUN/.cli-stdin" && ! grep -Fqs "$RUN_PW" "$RUN/.env"; then
   ok "the supplied administrator credentials reach the CLI without saving or printing the password"
 else
   bad "the CLI did not receive the administrator credentials as expected"
+fi
+# .env holds the session signing key and nothing else: one line, 64 hex characters, owner-only.
+if [ "$(grep -c '' "$RUN/.env" 2>/dev/null)" = 1 ] && grep -Eqx 'TAPSTATE_QUICKSTART_JWT_SECRET=[0-9a-f]{64}' "$RUN/.env" \
+   && [ -n "$(find "$RUN/.env" -perm 600)" ]; then
+  ok "the session signing key is generated once into an owner-only .env"
+else
+  bad "the session signing key was not written as one owner-only line in .env"
 fi
 
 redacted_stdin() { cat "$RUN/.cli-stdin"; }
@@ -1179,6 +1205,116 @@ if [ "$kept" = 1 ] && grep -q '"TAPSTATE_TOKEN": "tsk_second"' "$config"; then
   ok "a re-run keeps an accepted agent token and replaces a rejected one"
 else
   bad "agent token re-run handling (kept=$kept): $(sed 's/"TAPSTATE_TOKEN": "[^"]*"/<token>/' "$config" 2>/dev/null)"
+fi
+
+# A re-run keeps the session signing key: a new one would sign every browser out.
+key_before="$(cat "$RUN/.env" 2>/dev/null)"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && [ -n "$key_before" ] && [ "$(cat "$RUN/.env")" = "$key_before" ]; then
+  ok "a re-run keeps the session signing key"
+else
+  bad "a re-run changed or lost the session signing key (rc=$RUN_RC)"
+fi
+
+# An .env the user edited: world-readable, the key left blank, and a last line with no newline. The
+# blank key is replaced (the server would otherwise sign with a new key each start), the other setting
+# keeps its value instead of swallowing the key, and the file ends owner-only.
+chmod 644 "$RUN/.env"
+printf 'TAPSTATE_QUICKSTART_JWT_SECRET=\nCOMPOSE_PROJECT_NAME=demo' > "$RUN/.env"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && grep -qx 'COMPOSE_PROJECT_NAME=demo' "$RUN/.env" \
+   && [ "$(grep -c '^TAPSTATE_QUICKSTART_JWT_SECRET=' "$RUN/.env")" = 1 ] \
+   && grep -Eqx 'TAPSTATE_QUICKSTART_JWT_SECRET=[0-9a-f]{64}' "$RUN/.env" \
+   && [ -n "$(find "$RUN/.env" -perm 600)" ]; then
+  ok "a blank signing key is replaced, the line before it kept, and .env made owner-only"
+else
+  bad "an edited .env was not repaired (rc=$RUN_RC): $(sed 's/=[0-9a-f]\{64\}$/=<key>/' "$RUN/.env" 2>/dev/null)"
+fi
+
+# Compose reads `KEY= value` as the value, so a key written with a space after the = is kept, not replaced.
+printf 'TAPSTATE_QUICKSTART_JWT_SECRET= user-chosen-key\n' > "$RUN/.env"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && [ "$(cat "$RUN/.env")" = 'TAPSTATE_QUICKSTART_JWT_SECRET= user-chosen-key' ]; then
+  ok "a signing key with a space after the = is kept"
+else
+  bad "a signing key with a space after the = was replaced (rc=$RUN_RC)"
+fi
+
+# A Compose file from before the key was passed to the server: the rerun still succeeds, and says that
+# sessions will not survive a restart there, without touching the user's file.
+sed -i.bak '/TAPSTATE_CONTROL_AUTH_JWTSECRET:/d' "$RUN/docker-compose.yml"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && grep -q 'does not pass the session signing key' <<<"$RUN_OUT" \
+   && ! grep -q 'TAPSTATE_CONTROL_AUTH_JWTSECRET:' "$RUN/docker-compose.yml"; then
+  ok "an older Compose file that drops the signing key is reported, not rewritten"
+else
+  bad "an older Compose file without the signing key was not reported (rc=$RUN_RC)"
+fi
+mv "$RUN/docker-compose.yml.bak" "$RUN/docker-compose.yml"
+
+# A quoted blank is a blank to Compose, so it is replaced like a bare one.
+printf 'TAPSTATE_QUICKSTART_JWT_SECRET=""\n' > "$RUN/.env"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && grep -Eqx 'TAPSTATE_QUICKSTART_JWT_SECRET=[0-9a-f]{64}' "$RUN/.env"; then
+  ok "a quoted blank signing key is replaced"
+else
+  bad "a quoted blank signing key was kept (rc=$RUN_RC): $(sed 's/=[0-9a-f]\{64\}$/=<key>/' "$RUN/.env" 2>/dev/null)"
+fi
+
+# A blank written as a quoted value over two lines is one Compose reads, but dropping its first line would
+# leave the closing quote behind and a file Compose refuses. The run stops instead and .env is untouched.
+printf "COMPOSE_PROJECT_NAME=demo\nTAPSTATE_QUICKSTART_JWT_SECRET='\n'\n" > "$RUN/.env"
+env_before="$(cat "$RUN/.env")"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -ne 0 ] && [ "$(cat "$RUN/.env")" = "$env_before" ] \
+   && printf '%s' "$RUN_OUT" | grep -q 'remove it from .env and run again' && ! ls "$RUN"/.env.?* >/dev/null 2>&1; then
+  ok "a signing key assignment that cannot be rewritten stops the run and leaves .env as it was"
+else
+  bad "a multi-line blank signing key was not refused cleanly (rc=$RUN_RC): $(cat "$RUN/.env")"
+fi
+printf 'TAPSTATE_QUICKSTART_JWT_SECRET=""\n' > "$RUN/.env"
+RUN_REUSE="$RUN" run_phase_fakes
+
+# A blank TAPSTATE_QUICKSTART_JWT_SECRET exported in the shell outranks .env, but it is not the saved key:
+# that key stays, and the run says the server will not be started with it.
+key_before="$(cat "$RUN/.env")"
+TAPSTATE_QUICKSTART_JWT_SECRET='' RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && [ "$(cat "$RUN/.env")" = "$key_before" ] \
+   && printf '%s' "$RUN_OUT" | grep -q 'is set in this shell and overrides the key in .env'; then
+  ok "a blank signing key exported in the shell keeps the saved key and is reported"
+else
+  bad "a blank exported signing key replaced the saved key or went unreported (rc=$RUN_RC)"
+fi
+
+# A Compose file Compose cannot read is not a blank key: the saved key stays, and the run stops.
+key_before="$(cat "$RUN/.env")"
+FAKE_COMPOSE_CONFIG=broken RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -ne 0 ] && [ "$(cat "$RUN/.env")" = "$key_before" ] \
+   && printf '%s' "$RUN_OUT" | grep -q 'could not read the Compose configuration'; then
+  ok "a Compose configuration that fails to load leaves the saved signing key alone"
+else
+  bad "a failed Compose configuration lookup changed .env or did not stop the run (rc=$RUN_RC)"
+fi
+
+# A read-only .env that already holds a key is only read: the re-run succeeds and the file stays read-only.
+chmod 400 "$RUN/.env"
+key_before="$(cat "$RUN/.env")"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && [ "$(cat "$RUN/.env")" = "$key_before" ] && [ -n "$(find "$RUN/.env" -perm 400)" ]; then
+  ok "a read-only .env holding a key is read, not rewritten"
+else
+  bad "a read-only .env holding a key broke the re-run (rc=$RUN_RC): $RUN_OUT"
+fi
+chmod 600 "$RUN/.env"
+
+# A key that is already there is kept even when the file was world-readable; only the mode changes.
+chmod 644 "$RUN/.env"
+key_before="$(cat "$RUN/.env")"
+RUN_REUSE="$RUN" run_phase_fakes
+if [ "$RUN_RC" -eq 0 ] && [ "$(cat "$RUN/.env")" = "$key_before" ] && [ -n "$(find "$RUN/.env" -perm 600)" ]; then
+  ok "an existing signing key is kept and its world-readable .env made owner-only"
+else
+  bad "an existing world-readable .env was not tightened or lost its key (rc=$RUN_RC)"
 fi
 
 # The agent path is extra. A server that issues no token still ends in the demo's success, with the

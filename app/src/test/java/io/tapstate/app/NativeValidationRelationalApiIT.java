@@ -66,16 +66,7 @@ class NativeValidationRelationalApiIT {
                     "oldVersionTimezone", false, "addtionalString", "useSSL=false&allowPublicKeyRetrieval=true");
             var storage = NativeAppStorage.createOnPremWithAdmin(MONGO, "customer_balance", "admin", PASSWORD);
             try (var raw = MongoClients.create(storage.configurationUri())) {
-                try (var schema = io.tapstate.adapters.mongostore.MongoConfigurationDomain.prepareValidationSchema(
-                        new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5)),
-                        storage.clusterId(), UUID.randomUUID());
-                        var cache = io.tapstate.adapters.mongostore.MongoCacheDomain.connect(
-                                new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
-                                        storage.cacheUri(), storage.cacheDatabase(), null),
-                                Duration.ofSeconds(5), "customer-balance-fixture")) {
-                    schema.prepareCache(cache);
-                    while (!schema.advance(20).ready()) {}
-                }
+                prepareValidationStorage(storage, "customer-balance-fixture");
                 var collection = raw.getDatabase(storage.masterDatabase()).getCollection(table);
                 try (var app = new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated()).run(
                         "--server.address=127.0.0.1", "--server.port=0", "--logging.level.root=ERROR",
@@ -276,11 +267,7 @@ class NativeValidationRelationalApiIT {
             assertThat(seed.getExitCode()).as(seed.getStderr()).isZero();
             var connection=Map.<String,Object>of("host",sql.getHost(),"port",sql.getMappedPort(5432),"database",DB,"schema","public","user","validation","password",PASSWORD);
             var storage=NativeAppStorage.createOnPremWithAdmin(MONGO,"postgres_pair_http","admin",PASSWORD);
-            try(var schema=io.tapstate.adapters.mongostore.MongoConfigurationDomain.prepareValidationSchema(
-                    new io.tapstate.adapters.mongostore.MongoConnectionSettings(storage.configurationUri(),null,Duration.ofSeconds(5)),storage.clusterId(),UUID.randomUUID());
-                    var cache=io.tapstate.adapters.mongostore.MongoCacheDomain.connect(new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,storage.cacheUri(),storage.cacheDatabase(),null),Duration.ofSeconds(5),"postgres-pair-fixture")){
-                schema.prepareCache(cache);while(!schema.advance(20).ready()){}
-            }
+            prepareValidationStorage(storage, "postgres-pair-fixture");
             try(var app=new SpringApplicationBuilder(Bootstrap.class).environment(CloudFixtureEnvironment.isolated()).run(
                     "--server.address=127.0.0.1","--server.port=0","--logging.level.root=ERROR","--logging.level.io.tapstate.app.NativeValidationOwnerReservations=WARN","--tapstate.hz.member-port=0","--tapstate.hz.jet.cooperative-thread-count=2",
                     "--tapstate.store.mongo.uri="+storage.configurationUri(),"--tapstate.connectors.seed-dir="+seeds,
@@ -421,15 +408,7 @@ class NativeValidationRelationalApiIT {
 
     private void exercise(String kind,Map<String,Object> source,boolean textOnly,boolean wide,boolean smallerCap,boolean duplicatePages,String nested,GenericContainer sql)throws Exception{
         var storage=NativeAppStorage.createOnPremWithAdmin(MONGO,"relational_http","admin",PASSWORD);
-        var configuration = new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
-        try(var schema=MongoConfigurationDomain.prepareValidationSchema(configuration,storage.clusterId(),UUID.randomUUID());
-                var cache=io.tapstate.adapters.mongostore.MongoCacheDomain.connect(new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,storage.cacheUri(),storage.cacheDatabase(),null),Duration.ofSeconds(5),"relational-http-fixture")){
-            schema.prepareCache(cache);while(!schema.advance(20).ready()){}
-        }
-        if ("json".equals(nested)) {
-            assertThat(MongoConfigurationDomain.prepareValidationAlerts(configuration, storage.clusterId(),
-                    "fixture-installation", StorageBinding.Mode.OP, UUID.randomUUID()).ready()).isTrue();
-        }
+        prepareValidationStorage(storage, "relational-http-fixture");
         var targetName="relational_http_"+UUID.randomUUID().toString().replace("-","");
         try(var observer=MongoClients.create(storage.configurationUri())){
             var target=observer.getDatabase(targetName);
@@ -697,6 +676,21 @@ class NativeValidationRelationalApiIT {
         }
     }
     private static Document item(long id,long secondary,String payload){return new Document("id",id).append("secondary",secondary).append("alias_id",id).append("alias_secondary",secondary).append("payload",payload);}
+    private static void prepareValidationStorage(NativeAppStorage storage, String applicationName) {
+        var configuration = new MongoConnectionSettings(storage.configurationUri(), null, Duration.ofSeconds(5));
+        var binding = new StorageBinding.Connection(StorageBinding.Connection.Kind.MONGODB,
+                storage.cacheUri(), storage.cacheDatabase(), null);
+        try (var schema = MongoConfigurationDomain.prepareValidationSchema(configuration, storage.clusterId(), UUID.randomUUID());
+                var cache = io.tapstate.adapters.mongostore.MongoCacheDomain.connect(binding, Duration.ofSeconds(5), applicationName)) {
+            schema.prepareCache(cache);
+            while (!schema.advance(20).ready()) {
+                // Advance the fixture's schema migration in bounded batches.
+            }
+        }
+        assertThat(MongoConfigurationDomain.prepareValidationAlerts(configuration, storage.clusterId(),
+                "fixture-installation", StorageBinding.Mode.OP, UUID.randomUUID()).ready()).isTrue();
+    }
+
     private static Path artifact(String kind){return Path.of(Objects.requireNonNull(System.getProperty("tapstate.pdk.it."+kind+"-jar")));}
     private static Map<String,Object> selection(String task,String method){
         Map<String,Object> confirmations=method.equals("COUNT")?Map.of():Map.of("orders",Map.of("id",UUID.randomUUID().toString(),"fields",List.of(Map.of("source","id","target","id"))),
