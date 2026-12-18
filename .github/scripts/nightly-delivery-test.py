@@ -2,6 +2,7 @@
 
 from collections import Counter
 import copy
+from hashlib import sha256
 from datetime import datetime, timedelta
 import json
 from argparse import Namespace
@@ -11,11 +12,13 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from time import monotonic
 import unittest
 import zipfile
 from unittest.mock import patch
 
 import nightly_basic_card as basic_card
+import nightly_basic_counts as counts
 import nightly_notification_intent as notifier
 
 
@@ -406,7 +409,7 @@ class TransportTest(DeliveryFixture):
 
     def test_group_recovery_scans_old_unaccepted_slots_without_repeating_recent_receipts(self):
         sha = self.context['tested_sha']
-        run = {'id': 3, 'status': 'completed', 'tested_sha': sha, 'display_title': 'daily/2'}
+        run = {'id': 3, 'status': 'completed', 'tested_sha': sha, 'display_title': 'daily/2', 'scope': 'both'}
         group = self.planned()[0]
         today = datetime.fromisoformat('2026-12-07T08:00:00+08:00')
         accepted = {(today - timedelta(days=offset)).date().isoformat() for offset in range(3)}
@@ -417,7 +420,7 @@ class TransportTest(DeliveryFixture):
                 patch.object(notifier, 'message_plan', return_value=[group]), \
                 patch.object(notifier, 'send_group') as send:
             notifier.reconcile_group('o/r', {'repository': repository}, 'webhook', self.destinations, today)
-        track.assert_called_once_with('o/r', repository, '2026-12-04')
+        track.assert_called_once_with('o/r', repository, '2026-12-04', retain_basic_jobs=True)
         send.assert_called_once_with('o/r', group, sha, 'webhook')
 
     def test_multi_run_window_checks_that_paginated_evidence_is_complete(self):
@@ -445,79 +448,78 @@ class TransportTest(DeliveryFixture):
 
 
 class BasicGroupCardTest(DeliveryFixture):
-    def archive(self, report_type, cases):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, 'w') as reports:
-            report = f'<testsuite tests="{len(cases)}">' + ''.join(
-                f'<testcase>{case}</testcase>' for case in cases) + '</testsuite>'
-            reports.writestr(f'app/target/{report_type}-reports/TEST-Example.xml', report)
-        return archive.getvalue()
+    def terminal(self, jobs=()):
+        return {'run_started_at': '2026-12-03T17:20:00Z', 'updated_at': '2026-12-03T17:45:00Z',
+                'jobs': jobs, 'attempt_status': 'in_progress'}
 
-    def terminal(self):
-        return {'run_started_at': '2026-12-03T17:20:00Z', 'updated_at': '2026-12-03T17:45:00Z'}
-
-    def test_card_reads_only_original_basic_shards_and_keeps_absent_counts_unknown(self):
-        catalog = [
-            {'id': number, 'name': name, 'expired': False, 'size_in_bytes': 200}
-            for number, name in enumerate((
-                'basic-1-reactor-regression-failure-app-2',
-                'basic-2-reactor-regression-results-app-2',
-                'feature-1-reactor-regression-results-app-2',
-                'basic-1-connector-results-shard-1',
-                'basic-1-connector-aggregate',
-            ), 1)
-        ]
-        archives = {1: self.archive('failsafe', ['<failure/>', '<error/>', '<skipped/>', '']),
-                    4: self.archive('failsafe', [''])}
-        jobs = [{'name': 'basic / reactor-regression / test-shards (app-2)', 'conclusion': 'failure'},
-                {'name': 'basic / real-connectors / connector-witnesses (shard-1)', 'conclusion': 'success'}]
-        with patch.object(basic_card, 'list_artifacts', return_value=catalog), \
-                patch.object(basic_card, 'download', side_effect=lambda _, ID: archives[ID]) as download:
-            counts, gaps = basic_card.collect('o/r', 3, jobs)
-        self.assertEqual({1, 4}, {call.args[1] for call in download.call_args_list})
-        self.assertEqual({'integration': {'failed': 2, 'skipped': 1, 'passed': 1}, 'connector': {'passed': 1}}, counts)
-        self.assertEqual({'reactor-regression'}, gaps)
+    def test_incomplete_evidence_suppresses_numeric_rows(self):
         result = dict(self.results['basic'], conclusion='failure')
-        card = basic_card.card('o/r', result, self.terminal(), counts, gaps)
-        headline, table, timing, link = card['body']['elements']
+        card = basic_card.card('o/r', result, self.terminal(), {'connector': Counter(passed=8)}, {'reactor-regression'})
+        headline, timing, link = card['body']['elements']
         self.assertEqual('red', card['header']['template'])
-        self.assertIn('Tapstate Nightly', card['header']['title']['content'])
-        self.assertIn(f'{basic_card.FAILED} **2**', headline['content'])
-        self.assertEqual('-', table['rows'][0]['passed'])
-        self.assertEqual('1', table['rows'][2]['passed'])
+        self.assertIn(basic_card.UNAVAILABLE, headline['content'])
+        self.assertNotIn('**8**', headline['content'])
         self.assertTrue(timing['content'].endswith(basic_card.REGRESSION_PARTIAL))
         self.assertTrue(link['content'].endswith('/actions/runs/3/attempts/1)'))
 
-    def test_report_transport_errors_defer_group_card_until_artifacts_can_be_read(self):
+    def test_reconciliation_defers_without_projection_until_exact_report_finishes(self):
         group = self.planned()[0]
-        job = {'name': 'basic / real-connectors / connector-witnesses (shard-1)', 'conclusion': 'success'}
-        artifact = {'name': 'basic-1-connector-results-shard-1', 'id': 9,
-                    'expired': False, 'size_in_bytes': 200}
-        archive = self.archive('failsafe', ['', '<skipped/>'])
-        with patch.object(notifier.batch, 'record', return_value=None), \
-                patch.object(notifier.batch, 'jobs', return_value=[job]), \
-                patch.object(basic_card, 'list_artifacts', side_effect=[
-                    subprocess.TimeoutExpired('listing', 30), [artifact], [artifact]]), \
-                patch.object(basic_card, 'download', side_effect=[
-                    subprocess.TimeoutExpired('download', 75), archive]):
-            for phase in ('listing', 'download'):
-                with self.subTest(phase=phase), self.assertRaisesRegex(subprocess.TimeoutExpired, phase):
-                    notifier.prepare_group('o/r', group, self.terminal())
-            recovered = notifier.prepare_group('o/r', group, self.terminal())
-        table = recovered['card']['body']['elements'][1]
-        self.assertEqual({'category': basic_card.CONNECTOR, 'passed': '1', 'failed': '0', 'skipped': '1'},
-                         table['rows'][2])
+        report = {'name': 'report-basic', 'status': 'in_progress'}
+        scope = {'run_id': 3}
+        with patch.object(notifier, 'group_reservation', return_value=None), \
+                patch.object(counts, 'retained_projection', return_value=None) as retained, \
+                patch.object(notifier, 'sleep'):
+            self.assertIsNone(notifier.prepare_group('o/r', group, self.terminal(),
+                                                     scope, reconcile=True, deadline=monotonic() + 45))
+            retained.assert_not_called()
+            self.assertIsNone(notifier.prepare_group('o/r', group, self.terminal([report]),
+                                                     scope, reconcile=True, deadline=monotonic() + 45))
+            retained.assert_called_once()
+            report['status'] = 'completed'
+            result = notifier.prepare_group('o/r', group, self.terminal([report]),
+                                            scope, reconcile=True, deadline=monotonic() + 45)
+        self.assertIn(basic_card.UNAVAILABLE, result['text'])
+        self.assertEqual(3, retained.call_count)
 
-    def test_successful_shard_with_a_zero_case_report_is_not_a_missing_report(self):
-        name = 'basic / reactor-regression / test-shards (e2e-1)'
-        job = {'name': name, 'conclusion': 'success'}
-        artifact = {'id': 7, 'name': 'basic-1-reactor-regression-results-e2e-1',
-                    'expired': False, 'size_in_bytes': 200}
-        with patch.object(basic_card, 'list_artifacts', return_value=[artifact]), \
-                patch.object(basic_card, 'download', return_value=self.archive('failsafe', [])):
-            counts, gaps = basic_card.collect('o/r', 3, [job])
-        self.assertEqual(Counter(), counts['integration'])
-        self.assertEqual({'connector'}, gaps)
+    def test_projection_can_reserve_while_report_is_still_running(self):
+        group = self.planned()[0]
+        report = {'name': 'report-basic', 'status': 'in_progress'}
+        scope = {'run_id': 3}
+        with patch.object(notifier, 'group_reservation', return_value=None), \
+                patch.object(counts, 'retained_projection', return_value={'scope': scope}), \
+                patch.object(counts, 'projection_counts', return_value=({'connector': Counter(passed=80)}, set())):
+            proposed = notifier.prepare_group('o/r', group, self.terminal([report]), scope,
+                                              reconcile=True, deadline=monotonic() + 45)
+        self.assertIn('**80**', proposed['text'])
+
+    def test_local_projection_survives_artifact_upload_failure(self):
+        group = self.planned()[0]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'basic-counts.json'
+            path.write_text('{}')
+            with patch.object(notifier, 'group_reservation', return_value=None), \
+                    patch.object(counts, 'projection_counts', return_value=({'connector': Counter(passed=7)}, set())), \
+                    patch.object(counts, 'retained_projection') as retained:
+                proposed = notifier.prepare_group('o/r', group, self.terminal(), {}, counts_path=path)
+            retained.assert_not_called()
+        self.assertIn('**7**', proposed['text'])
+
+    def test_reservation_race_returns_winners_card_without_sending(self):
+        group = self.planned()[0]
+        result = group['results']['basic']
+        sha = result['tested_sha']
+        candidate = notifier.with_group_card(group, basic_card.card('o/r', result, self.terminal(), {}, set()))
+        winner = notifier.with_group_card(group, basic_card.card('o/r', result, self.terminal(),
+                                                                  {'connector': Counter(passed=7)}, set()))
+        record = ({'card': winner['card'], 'run_id': 3, 'text_sha256': winner['text_sha256']}, sha)
+        for existing in (None, record):
+            with self.subTest(reservation_already_visible=existing is not None), \
+                    patch.object(notifier.batch, 'record', return_value=existing), \
+                    patch.object(notifier.batch, 'publish', return_value=record), \
+                    patch.object(notifier, 'urlopen') as send:
+                actual = notifier.send_group('o/r', candidate, sha, 'https://example.test/webhook')
+            self.assertEqual(winner, actual)
+            send.assert_not_called()
 
     def test_unreserved_card_is_deferred_until_sender_fixes_the_payload(self):
         group = self.planned()[0]
@@ -619,23 +621,11 @@ class BasicGroupCardTest(DeliveryFixture):
         event = {'repository': repo, 'inputs': {'daily-slot': slot, 'generation': '1', 'scope': 'both'}}
         with patch.object(notifier.chain, 'api', return_value=run), \
                 patch.object(notifier.batch, 'record', return_value=({'run': 3}, sha)), \
-                patch.object(notifier.batch, 'jobs', return_value=jobs) as read_jobs, \
+                patch.object(counts, 'inventory', return_value=jobs) as read_jobs, \
                 patch.object(notifier, 'prepare_group') as prepare:
             self.assertEqual([], notifier.message_plan('o/r', event, 3, sha, 'basic', self.destinations))
-        read_jobs.assert_called_once_with('o/r', 3)
+        read_jobs.assert_called_once_with('o/r', 'actions/runs/3/attempts/1/jobs', 'jobs', float('inf'))
         prepare.assert_not_called()
-
-    def test_connector_failure_archive_counts_reports_at_the_upload_common_root(self):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, 'w') as reports:
-            reports.writestr('failsafe-reports/TEST-Connector.xml',
-                             '<testsuite tests="1"><testcase><failure/></testcase></testsuite>')
-        counts, complete = basic_card.shard_reports(archive.getvalue(), connector=True)
-        self.assertEqual({'connector': {'failed': 1}}, counts)
-        self.assertTrue(complete)
-        counts, complete = basic_card.shard_reports(archive.getvalue(), connector=False)
-        self.assertEqual({}, counts)
-        self.assertFalse(complete)
 
     def test_interrupted_basic_uses_its_own_completion_without_feature_or_skipped_jobs(self):
         self.results['basic']['conclusion'] = 'cancelled'
@@ -648,11 +638,9 @@ class BasicGroupCardTest(DeliveryFixture):
             {'name': 'feature / verify-full-feature', 'conclusion': 'failure',
              'completed_at': '2026-12-03T17:45:00Z'},
         ]
-        with patch.object(notifier.batch, 'record', return_value=None), \
-                patch.object(notifier.batch, 'jobs', side_effect=[jobs, jobs[1:]]), \
-                patch.object(basic_card, 'collect', return_value=({}, set())):
-            card = notifier.prepare_group('o/r', group, self.terminal())
-            unknown_time = notifier.prepare_group('o/r', group, self.terminal())
+        with patch.object(notifier.batch, 'record', return_value=None):
+            card = notifier.prepare_group('o/r', group, self.terminal(jobs), {})
+            unknown_time = notifier.prepare_group('o/r', group, self.terminal(jobs[1:]), {})
         self.assertIn('01:28', card['text'])
         self.assertNotIn('01:30', card['text'])
         self.assertNotIn('01:45', card['text'])
@@ -671,24 +659,81 @@ class BasicGroupCardTest(DeliveryFixture):
         webhook = 'https://example.test/webhook'
         with patch.object(notifier.batch, 'record', side_effect=record), \
                 patch.object(notifier.batch, 'publish', side_effect=publish), \
-                patch.object(notifier.batch, 'jobs', return_value=[]), \
-                patch.object(basic_card, 'collect', return_value=({}, set())) as collect, \
                 patch.object(notifier, 'urlopen', side_effect=[
                     io.StringIO('{"code":19024}'), io.StringIO('{"code":0}')]) as send:
-            prepared = notifier.prepare_group('o/r', group, self.terminal())
+            prepared = notifier.prepare_group('o/r', group, self.terminal(), {})
             with self.assertRaisesRegex(ValueError, 'Feishu rejected'):
                 notifier.send_group('o/r', prepared, sha, webhook)
-            retry = notifier.prepare_group('o/r', group, {})
+            retry = notifier.prepare_group('o/r', group, {}, {})
             self.assertEqual(prepared, retry)
             notifier.send_group('o/r', retry, sha, webhook)
             first, second = [call.args[0].data for call in send.call_args_list]
             self.assertEqual(first, second)
             self.assertEqual({'msg_type': 'interactive', 'card': prepared['card']}, json.loads(first))
-            collect.assert_called_once()
             records.clear()
             records[f"nightly-control/delivery/{group['key']}"] = ({'text_sha256': group['text_sha256'], 'run_id': result['run_id']}, sha)
-            self.assertEqual(group, notifier.prepare_group('o/r', group, {}))
-            collect.assert_called_once()
+            self.assertEqual(group, notifier.prepare_group('o/r', group, {}, {}))
+
+
+class BasicCountProjectionTest(unittest.TestCase):
+    def setUp(self):
+        self.sha = 'a' * 40
+        self.scope = {'tested_sha': self.sha, 'run_id': 3}
+        self.cohort = 'c' * 64
+        self.tests = [{'module': 'app', 'kind': 'unit', 'class': 'Suite'},
+                      {'module': 'app', 'kind': 'unit', 'class': 'Zero'}]
+
+    def archive(self, directory, *, another_attempt=False, other_report=False):
+        binding = dict(shard_id='rest', source_sha=self.sha, cohort_hash=self.cohort)
+        marker = 'app/target/invocation.json'
+        provenance = dict(binding, invocation_id='1' * 32, execution='github-actions', status='success',
+                          run_id='3', run_attempt=2 if another_attempt else 1)
+        files = {marker: json.dumps(provenance).encode(), 'app/target/jacoco.exec': bytes(32 * counts.MIB)}
+        for name, cases in [('Suite', ''), ('Suite$Nested', '<testcase/>'), ('Zero', '')]:
+            path = f'app/target/surefire-reports/TEST-{name}.xml'
+            files[path] = f'<testsuite name="{name}" tests="{int(bool(cases))}">{cases}</testsuite>'.encode()
+        manifest = dict(binding, schema=2, tests=self.tests, provenance=provenance, provenance_path=marker,
+                        report_classes=['Suite', 'Suite$Nested', 'Zero'],
+                        statistics=dict(reported_classes=3, tests=1, skipped=0, zero_case_classes=2),
+                        files={name: sha256(data).hexdigest() for name, data in files.items()})
+        if other_report:
+            name = 'app/target/surefire-reports/TEST-Suite$Nested.xml'
+            files[name] = files[name].replace(b'<testcase/>', b'<testcase name="other"/>')
+        path = Path(directory) / 'rest.zip'
+        with zipfile.ZipFile(path, 'w') as archive:
+            archive.writestr('rest/manifest.json', json.dumps(manifest))
+            for name, data in files.items():
+                archive.writestr('rest/files/' + name, data)
+        return path
+
+    def test_counts_junit_in_zip_above_old_cutoff_without_reading_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.archive(directory)
+            self.assertGreater(path.stat().st_size, 32 * counts.MIB)
+            read = counts.member
+            with patch.object(counts, 'member', side_effect=read) as member:
+                row = counts.count_result(path, 'reactor-regression', 'rest', self.tests,
+                                          self.scope, self.cohort, monotonic() + 30)
+        self.assertEqual({'regression': dict(passed=1, failure=0, error=0, skipped=0)}, row['counts'])
+        self.assertEqual((3, 2, 1), (row['reports'], row['zero_reports'], row['zero_classes']))
+        self.assertFalse(any('jacoco' in call.args[1] for call in member.call_args_list))
+
+    def test_rejects_cross_attempt_unpack_and_report_swap(self):
+        for settings, diagnostic in (({'another_attempt': True}, 'first attempt'),
+                                     ({'other_report': True}, 'manifest digest')):
+            with self.subTest(settings=settings), tempfile.TemporaryDirectory() as directory:
+                path = self.archive(directory, **settings)
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    counts.count_result(path, 'reactor-regression', 'rest', self.tests, self.scope,
+                                        self.cohort, monotonic() + 30)
+
+    def test_distinguishes_errors_failures_and_skips_in_report_contract(self):
+        raw = (b'<testsuite name="Suite" tests="4" failures="1" errors="1" skipped="1">'
+               b'<testcase><error/></testcase><testcase><failure/></testcase>'
+               b'<testcase><skipped/></testcase><testcase/></testsuite>')
+        self.assertEqual(dict(passed=1, failure=1, error=1, skipped=1), counts.parse_report(raw, 'Suite'))
+        with self.assertRaisesRegex(ValueError, 'outcome count'):
+            counts.parse_report(raw.replace(b'errors="1"', b'errors="0"'), 'Suite')
 
 
 if __name__ == '__main__':
