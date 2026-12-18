@@ -9,6 +9,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.concurrent.*;
 import io.tapstate.spi.store.*;
+import io.tapstate.runtime.probe.ValidationEvaluation;
 import java.math.*;
 import java.util.*;
 import org.junit.jupiter.api.Test;
@@ -58,7 +59,49 @@ class NativeValidationMetadataTest {
         }
     }
 
+    @Test void malformedOperatorConfirmationsAreRejectedBeforeMetadataAccess() {
+        var hash = "a".repeat(64);
+        var id = UUID.randomUUID();
+        var reader = org.mockito.Mockito.mock(NativeValidationMetadata.class);
+        var metadata = new NativeValidationMetadata(org.mockito.Mockito.mock(io.tapstate.adapters.mongostore.MongoConfigurationDomain.class),
+                org.mockito.Mockito.mock(ValidationMemberResources.Member.class), ignored -> null, Clock.systemUTC());
+        var method = ValidationMethod.FULL_COLUMN;
+        var choice = new ValidationEvaluation.Choice("orders", "out", "input", "orders");
+        var key = new ValidationEvaluation.Confirmation(id, List.of(new ValidationEvaluation.Pair("id", "id")));
+        for (var rules : List.of(List.<ValidationOperatorBinding.Rule>of(),
+                List.of(new ValidationOperatorBinding.Rule("keep", "filter", id.toString(), hash)),
+                List.of(new ValidationOperatorBinding.Rule("keep", "confirmed-key", "linear-v1", hash)),
+                List.of(new ValidationOperatorBinding.Rule("keep", "confirmed-key", "1-1-1-1-1", hash)))) {
+            var saved = savedForProbe(method, false, "fixture", hash, rules);
+            var request = new ValidationEvaluation.Request(new ValidationTaskStore.Selection("flow", List.of("out")),
+                    List.of(choice), method, Map.of("orders", key), saved.original().task().comparison(),
+                    java.time.Instant.now().plusSeconds(5), false, method, true);
+            for (var operation : List.<Runnable>of(() -> new NativeValidationEvaluation(reader).evaluate(request),
+                    () -> metadata.requireSavedFull(saved, method, null, null),
+                    () -> ValidationOperatorProgram.compile(saved, Map.of()))) {
+                assertThatThrownBy(operation::run).isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ValidationError.INVALID_CONTRACT);
+                    assertThat(failure.args()).containsEntry("field", "operator.confirmation");
+                });
+            }
+        }
+        org.mockito.Mockito.verifyNoInteractions(reader);
+        assertThatThrownBy(() -> ValidationOperatorProgram.confirmed(List.of(), id))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> {
+                    assertThat(failure.code()).isEqualTo(ValidationError.INVALID_CONTRACT);
+                    assertThat(failure.args()).containsEntry("field", "operator.rules");
+                });
+        assertThat(ValidationOperatorProgram.confirmed(List.of(), null)).isEmpty();
+    }
+
     private static ValidationSavedDeclarations savedForProbe(ValidationMethod method, boolean direct, String gate, String hash) {
+        return savedForProbe(method, direct, gate, hash, List.of(method == ValidationMethod.COUNT
+                ? new ValidationOperatorBinding.Rule("keep", "filter", "linear-v1", hash)
+                : new ValidationOperatorBinding.Rule("keep", "confirmed-key", UUID.randomUUID().toString(), hash)));
+    }
+
+    private static ValidationSavedDeclarations savedForProbe(ValidationMethod method, boolean direct, String gate, String hash,
+            List<ValidationOperatorBinding.Rule> rules) {
         boolean count = method == ValidationMethod.COUNT;
         var source = new SourceResource("input", null, "fixture", Map.of("gateKey", gate),
                 SourceMode.SNAPSHOT, List.of(TableRef.literal("orders")), null, null);
@@ -81,9 +124,7 @@ class NativeValidationMetadataTest {
         var field = new ValidationKeyBinding.Component(List.of("id"), ValidationKey.Kind.EXACT_NUMBER, Set.of("exact-number"));
         var scan = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN, List.of(field), hash, hash);
         var binding = new ValidationOperatorBinding(scan, scan, count ? List.of() : List.of(new ValidationOperatorBinding.Component(
-                ValidationOperatorBinding.Origin.FIELD, null, field)), List.of(), List.of(
-                count ? new ValidationOperatorBinding.Rule("keep", "filter", "linear-v1", hash)
-                        : new ValidationOperatorBinding.Rule("keep", "confirmed-key", UUID.randomUUID().toString(), hash)));
+                ValidationOperatorBinding.Origin.FIELD, null, field)), List.of(), rules);
         var mapping = new ValidationTaskSpec.Mapping("orders", ValidationTaskSpec.OutputKind.SYNC, "out",
                 new ValidationTaskSpec.Table("input","input",null,null,"orders",direct ? null : "model",direct ? null : "codec"),
                 new ValidationTaskSpec.Table("out","target",null,null,"orders",direct ? null : "model",direct ? null : "codec"),

@@ -240,7 +240,7 @@ final class NativeValidationEvaluation implements ValidationEvaluationProbe {
             var confirmed=request.confirmations().get(mapping.mappingId());
             if(confirmed==null)return false;
             var keys=ValidationOperatorProgram.keys(mapping);
-            String id=mapping.operator()==null?keys.confirmationId():mapping.operator().rules().getFirst().version();
+            String id=mapping.operator()==null?keys.confirmationId():ValidationOperatorProgram.confirmation(mapping.operator()).toString();
             if(!confirmed.id().toString().equals(id) || confirmed.fields().size()!=keys.sourcePaths().size())return false;
             for(int part=0;part<confirmed.fields().size();part++){
                 var pair=confirmed.fields().get(part);

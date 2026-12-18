@@ -121,7 +121,7 @@ final class NativeValidationMetadata {
             for (int i=0;i<keys.sourcePaths().size();i++)
                 pairs.add(new ValidationTaskCompiler.Pair(keys.sourcePaths().get(i).getFirst(),keys.targetPaths().get(i).getFirst()));
             var id = mapping.operator()==null ? UUID.fromString(keys.confirmationId())
-                    : UUID.fromString(mapping.operator().rules().getFirst().version());
+                    : ValidationOperatorProgram.confirmation(mapping.operator());
             confirmations.put(mapping.mappingId(),new ValidationTaskCompiler.Confirmation(id,pairs));
         }
         var selection = new ValidationTaskStore.Selection(comparison.pipelineId(),selections.stream()

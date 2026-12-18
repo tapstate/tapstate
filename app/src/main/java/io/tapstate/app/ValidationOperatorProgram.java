@@ -130,10 +130,26 @@ final class ValidationOperatorProgram {
                 CanonicalHash.ofText(definition + "/" + step.id()))).toList();
     }
 
+    private static final String CONFIRMED_KEY = "confirmed-key";
+
+    static UUID confirmation(ValidationOperatorBinding binding) {
+        if (binding.rules().isEmpty()) throw invalid("confirmation");
+        var rule = binding.rules().getFirst();
+        if (!CONFIRMED_KEY.equals(rule.kind())) throw invalid("confirmation");
+        try {
+            var id = UUID.fromString(rule.version());
+            if (!id.toString().equals(rule.version())) throw invalid("confirmation");
+            return id;
+        } catch (IllegalArgumentException malformed) {
+            throw new TapstateException(ValidationError.INVALID_CONTRACT, Map.of("field", "operator.confirmation"), malformed);
+        }
+    }
+
     static List<ValidationOperatorBinding.Rule> confirmed(List<ValidationOperatorBinding.Rule> rules, UUID confirmation) {
         if (confirmation==null) return rules;
+        if (rules.isEmpty()) throw invalid("rules");
         var result=new ArrayList<ValidationOperatorBinding.Rule>();
-        result.add(new ValidationOperatorBinding.Rule(rules.getFirst().stepId(),"confirmed-key",confirmation.toString(),
+        result.add(new ValidationOperatorBinding.Rule(rules.getFirst().stepId(),CONFIRMED_KEY,confirmation.toString(),
                 CanonicalHash.ofText("confirmed-key-v1/"+confirmation)));
         result.addAll(rules);
         return List.copyOf(result);
@@ -173,7 +189,7 @@ final class ValidationOperatorProgram {
             }
             var expected = rules(output, task.dependencyHashes().get(task.pipelineId()), jsonExpansions(binding));
             if(saved.original().task().settings().full().method()!=ValidationMethod.COUNT)
-                expected=confirmed(expected,UUID.fromString(binding.rules().getFirst().version()));
+                expected=confirmed(expected,confirmation(binding));
             requireSide(mapping.source(), binding.source(), artifacts);
             requireSide(mapping.target(), binding.target(), artifacts);
             if (!binding.rules().isEmpty() && RANGE_VERSION.equals(binding.rules().getFirst().version())) {
