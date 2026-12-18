@@ -165,7 +165,8 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                         && record.phase() == SrsReplicaControl.Phase.RESERVED;
                 boolean replayPhase = record.phase() == SrsReplicaControl.Phase.CATCHING_UP
                         || record.phase() == SrsReplicaControl.Phase.READY;
-                boolean expired = replayPhase && (!live || failure != null)
+                // A live Job may have already handed back this table or released its grant.
+                boolean expired = replayPhase && (!live || failure != null || record.handoffPending() || record.writer() == null)
                         && record.nextSequence() <= runtimeStores.log().bounds(
                                 io.tapstate.runtime.srs.SrsRingbuffer.ringName(capture.chainId(), id.table())).trimmedThrough();
                 boolean replace = record.keyVersion() != setting.keyVersion() || expired;
@@ -173,7 +174,8 @@ final class NativeSrsReplicaCoordinator implements AutoCloseable {
                         && !record.handoffPending();
                 boolean interruptedBuild = record.phase() == SrsReplicaControl.Phase.CLEARING
                         || record.phase() == SrsReplicaControl.Phase.BUILDING;
-                if (canFencePrevious && (interruptedBuild || replace && replayPhase)) {
+                boolean revokeGrant = replace && record.handoffPending() && record.pendingWrite() == null;
+                if (revokeGrant || canFencePrevious && (interruptedBuild || replace && replayPhase)) {
                     // A competing write intent and the revocation both use the same control CAS.
                     requireSource.run();
                     var drained = record.release(record.writer());

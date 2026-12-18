@@ -751,8 +751,9 @@ public final class MongoSrsLogStore implements SrsLogStore {
                 var row = rows.next();
                 long sequence = splitSequence(row);
                 Object time = row.get("ts");
+                // Only legacy zero times can expire without a positive timestamp, at the prefix head.
                 if (expiredAt != null && (sequence != next || !(time instanceof Long value)
-                        || value > 0 && value > expiredAt)) break;
+                        || value < 0 || value > 0 && value > expiredAt)) break;
                 complete &= sequence == next && time instanceof Long value && value > 0;
                 if (time instanceof Long value) maxTime = Math.max(maxTime, value);
                 next = sequence + 1;

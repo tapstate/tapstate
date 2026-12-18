@@ -257,6 +257,38 @@ class NativeSrsReplicaCoordinatorTest {
         verify(live, never()).cancel();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void anUnclaimedHandoffCanBeSupersededByARebuild(boolean keyChange) {
+        var f = new Fixture();
+        var prior = new SrsReplicaControl(ID, ID.shortName(0), 4, 1, 1, SrsReplicaControl.Phase.READY,
+                "rebuild", null, ANCHOR, 0L, 2, new SrsReplicaControl.Placement(HOME.homeJob(), "b".repeat(64)));
+        var grant = prior.transfer("rebuild", "handoff:home", 2);
+        f.held(grant);
+        if (keyChange) {
+            var saved = f.settings.configured(SOURCE, CAPTURE).getFirst();
+            when(f.settings.configured(SOURCE, CAPTURE)).thenReturn(List.of(
+                    new SrsReplicaSettingsStore.Settings(saved.identity(), true, saved.rowKey(), 2)));
+        }
+        when(f.log.bounds(anyString())).thenReturn(new SrsLogBounds(8, keyChange ? -1 : 3));
+        var drained = grant.release(grant.writer());
+        var live = mock(com.hazelcast.jet.Job.class);
+        var previous = f.runningJob();
+        when(previous.job()).thenReturn(live);
+        when(live.getFuture()).thenReturn(new java.util.concurrent.CompletableFuture<>());
+        when(f.controls.replace(grant, drained)).thenReturn(true);
+        when(f.controls.replace(eq(drained), any())).thenReturn(true);
+        f.reconcile();
+        var ordered = inOrder(f.controls, f.chains);
+        ordered.verify(f.controls).replace(grant, drained);
+        ordered.verify(f.controls).replace(eq(drained), argThat(assigned -> assigned.placement().rebuilding()
+                && assigned.placement().homeJob().equals(HOME.homeJob()) && assigned.writer() == null
+                && assigned.acknowledgedThrough() == 2 && assigned.generation() == grant.generation()));
+        ordered.verify(f.chains).load(CHAIN);
+        verify(live, never()).cancel();
+        verifyNoInteractions(f.member);
+    }
+
     @Test
     void aFailedFactoryReleasesOnlyTheNewWriterWithoutMovingItsAck() {
         var fixture = new Fixture();
@@ -334,10 +366,15 @@ class NativeSrsReplicaCoordinatorTest {
             recordJobFailure(failure);
         }
 
-        @SuppressWarnings("unchecked")
         io.tapstate.runtime.srs.SrsReplicaJob recordJobFailure(Throwable failure) {
-            var job = mock(io.tapstate.runtime.srs.SrsReplicaJob.class);
+            var job = runningJob();
             when(job.failure(TABLE)).thenReturn(java.util.Optional.of(failure));
+            return job;
+        }
+
+        @SuppressWarnings("unchecked")
+        io.tapstate.runtime.srs.SrsReplicaJob runningJob() {
+            var job = mock(io.tapstate.runtime.srs.SrsReplicaJob.class);
             var running = (Map<SrsReplicaId, io.tapstate.runtime.srs.SrsReplicaJob>)
                     org.springframework.test.util.ReflectionTestUtils.getField(coordinator, "running");
             running.put(ID, job);

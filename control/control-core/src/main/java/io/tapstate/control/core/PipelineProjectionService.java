@@ -92,7 +92,8 @@ public final class PipelineProjectionService {
             SourceRef prior = before.sources().get(index);
             SourceRef next = after.sources().get(index);
             if (!prior.id().equals(next.id()) || !Objects.equals(prior.alias(), next.alias())
-                    || !prior.nodeConfig().equals(next.nodeConfig())) return List.of();
+                    || !prior.nodeConfig().equals(next.nodeConfig())
+                    || !Objects.equals(prior.startFrom(), next.startFrom())) return List.of();
             Boolean previous = prior instanceof SourceRef.Spec spec ? spec.srs() : null;
             Boolean requested = next instanceof SourceRef.Spec spec ? spec.srs() : null;
             if (!Objects.equals(previous, requested)) {

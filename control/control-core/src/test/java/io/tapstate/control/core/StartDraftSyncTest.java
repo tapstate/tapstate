@@ -117,6 +117,29 @@ class StartDraftSyncTest {
     }
 
     @Test
+    void changingTheSourceStartAlongsideItsReadModeLeavesTheOldDraftBehind() {
+        String before = publish(draft(1));
+        var held = drafts.get("pl").orElseThrow();
+        var artifacts = new ArtifactQueryService(bench.artifacts);
+        var representation = new PipelineRepresentation();
+        var views = new PipelineViewService(artifacts, representation);
+        var writer = new DraftSyncingDefinitionWriter(bench.apply, drafts, bench.auditGate, StartChecksBench.CLOCK);
+        var projection = new PipelineProjectionService(bench.apply, artifacts, representation, views, writer);
+        var prior = views.get("pl");
+        var source = Map.<String, Object>of("id", "src", "srs", false, "start_from", "latest");
+        var request = new PipelineInput(prior.id(), prior.metadata(), List.of(source),
+                prior.transforms() == null ? List.of() : prior.transforms(), prior.view(), prior.serve(),
+                prior.settings(), prior.experimental());
+        var updated = projection.replace("alice", "pl", before, request);
+        assertThat(updated.sources().getFirst().srs()).isFalse();
+        assertThat(updated.sources().getFirst().startFrom()).isEqualTo("latest");
+        assertThat(drafts.get("pl")).contains(held);
+        assertThat(drafts.service(bench).publish("pl", held.revision(), before, "alice").mutation())
+                .isEqualTo(PipelineDraftMutation.ARTIFACT_CONFLICT);
+        assertThat(bench.stored("pl").sources().getFirst().startFrom()).isEqualTo("latest");
+    }
+
+    @Test
     void aPipelineWithNoDraftHasOnlyItsDefinitionChanged() {
         bench.artifacts.put(StartChecksBench.pipeline(null));
         bench.holding("warehouse/orders", new TargetProbe.TargetRows(false, 5L, false));

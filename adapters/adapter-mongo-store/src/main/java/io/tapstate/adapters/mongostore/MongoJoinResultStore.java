@@ -728,6 +728,7 @@ public final class MongoJoinResultStore {
         }
     }
 
+    /** Append sinks insert the before-image for each removal, including a fact's last occurrence. */
     public History history(String operation, String factStream) {
         return access.metadataTransaction(CACHE_JOIN_RESULTS, false, session -> {
             requireWriter(session);

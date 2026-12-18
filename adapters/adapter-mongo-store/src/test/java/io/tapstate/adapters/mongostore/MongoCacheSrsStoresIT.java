@@ -315,6 +315,8 @@ class MongoCacheSrsStoresIT {
             assertThat(work.handoffPending()).isTrue();
             var accepted = work.acceptHandoff("original-job-writer");
             assertThat(reopened.replace(work, accepted)).isTrue();
+            assertThat(store.replace(grant, grant.release(grant.writer()))).isFalse();
+            assertThat(store.load(id)).contains(accepted);
             assertThat(accepted.nextSequence()).isEqualTo(replacementWriter.acknowledgedThrough() + 1);
             assertThat(accepted.collection()).isEqualTo(upgraded.collection());
             assertThat(accepted.placement()).isEqualTo(placement);
@@ -688,6 +690,8 @@ class MongoCacheSrsStoresIT {
             second.beginFact(absent);
             var retract = second.dispatch(second.stale().orElseThrow());
             assertThat(retract.desired()).isOne();
+            // Append history records one before-image for each removed occurrence.
+            assertThat(second.history(retract.operation(), "orders")).isEqualTo(new MongoJoinResultStore.History(row, 2));
             second.committed(retract.operation());
             second.settle(retract.operation());
             assertThat(second.confirmPrivate(absent, false).prefix()).isEqualTo(4);
@@ -704,6 +708,8 @@ class MongoCacheSrsStoresIT {
             second.restartFact("41@2");
             var staleKey = second.dispatch(second.stale().orElseThrow());
             assertThat(staleKey.desired()).isZero();
+            assertThat(second.history(staleKey.operation(), "orders"))
+                    .isEqualTo(new MongoJoinResultStore.History(new byte[]{3}, 1));
             second.committed(staleKey.operation());
             second.settle(staleKey.operation());
             second.confirmPrivate("41@2", true);
@@ -741,6 +747,7 @@ class MongoCacheSrsStoresIT {
             assertThat(third.beginEvent(dimension, 20)).isTrue();
             third.beginFact("41@2", row);
             var refreshed = third.dispatch(new MongoJoinResultStore.Change("41@2", "same", row, 1, false));
+            assertThat(third.history(refreshed.operation(), "orders").occurrences()).isZero();
             third.committed(refreshed.operation());
             third.settle(refreshed.operation());
             third.confirmPrivate("41@2", true);
@@ -759,6 +766,29 @@ class MongoCacheSrsStoresIT {
                 third.finishEvent(update);
             }
             assertThat(third.reclaim()).isZero();
+            for (long sequence = 22; sequence <= 23; sequence++) {
+                var resize = new MongoJoinResultStore.Event("customers", 2, sequence);
+                assertThat(third.beginEvent(resize, 20)).isTrue();
+                third.beginFact("41@2", row);
+                long count = sequence == 22 ? 3 : 1;
+                var resized = third.dispatch(new MongoJoinResultStore.Change("41@2", "same", row, count, false));
+                assertThat(resized.desired()).isEqualTo(count + 1);
+                assertThat(third.history(resized.operation(), "orders").occurrences()).isEqualTo(2);
+                third.committed(resized.operation());
+                third.settle(resized.operation());
+                third.confirmPrivate("41@2", true);
+                third.finishEvent(resize);
+            }
+            var deletion = new MongoJoinResultStore.Event("orders", 2, 14);
+            assertThat(third.beginEvent(deletion, 10)).isTrue();
+            third.beginFact("41@2");
+            var deleted = third.dispatch(third.stale().orElseThrow());
+            assertThat(deleted.desired()).as("one other fact still contributes").isOne();
+            assertThat(third.history(deleted.operation(), "orders")).isEqualTo(new MongoJoinResultStore.History(row, 1));
+            third.committed(deleted.operation());
+            third.settle(deleted.operation());
+            third.confirmPrivate("41@2", false);
+            third.finishEvent(deletion);
             f.domain.joinTrust(id -> issuer.getPublic());
             code(() -> f.domain.requireJoinRetirement(scope, ACTIVE), IoError.JOIN_TARGET_UNPROVEN);
             var retire = open.get();
@@ -1305,6 +1335,30 @@ class MongoCacheSrsStoresIT {
                     new Document("checkpointAt", true))).getModifiedCount()).isOne();
             assertThatThrownBy(() -> stores.chains().statuses(Set.of(CHAIN, "unused-chain")))
                     .isInstanceOf(TapstateException.class);
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void expirationStopsAtInvalidTimes(boolean missing) {
+        withFixture(f -> {
+            f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            stores.chains().requestTables(CHAIN, Set.of("orders"), f.capture);
+            stores.chains().openEpoch(CHAIN, 0, f.capture).orElseThrow();
+            stores.models().publish(f.model(), f.capture);
+            assertThat(stores.chains().publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+            var policy = stores.chains().setRetentionPolicy(CHAIN, 0, Map.of("orders", 1), false, f.capture).orElseThrow();
+            var old = new SrsLogRecord("old", Op.INSERT, 1, null, Map.of("id", 1), 0, f.capture, 1);
+            stores.log().storeAll(RING, 0, Collections.nCopies(3, old));
+            var rows = SystemCollections.SRS_EVENTS.on(f.database);
+            var key = new Document("_id", MongoSrsLogStore.key(RING, 1L));
+            var invalid = new Document(missing ? "$unset" : "$set", new Document("ts", -1L));
+            assertThat(rows.updateOne(key, invalid).getModifiedCount()).isOne();
+            stores.log().trimExpired(CHAIN, RING, "orders", policy.revision(), Instant.now(), f.capture);
+            assertThat(stores.log().bounds(RING).trimmedThrough()).isZero();
+            assertThat(rows.countDocuments(key)).isOne();
+            assertThat(stores.log().load(RING, 2)).isPresent();
         });
     }
 
