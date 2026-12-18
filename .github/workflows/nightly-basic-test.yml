@@ -15,6 +15,10 @@ on:
         description: Commit pinned by the full-run Nightly entry
         required: true
         type: string
+      batch-maven-input-id:
+        description: Exact Maven input published by the Nightly batch
+        type: string
+        default: ''
     secrets:
       ENTERPRISE_CONNECTORS_READ_TOKEN:
         required: false
@@ -86,6 +90,7 @@ jobs:
     with:
       artifact-lane: ${{ inputs.batch-source && 'basic' || '' }}
       source-sha: ${{ needs.source.outputs.sha }}
+      existing-artifact-id: ${{ inputs.batch-maven-input-id }}
 
   reactor-regression:
     if: ${{ needs.source.outputs.eligible == 'true' }}
@@ -95,6 +100,7 @@ jobs:
       actions: read
     uses: ./.github/workflows/reactor-regression.yml
     with:
+      maven-input-id: ${{ needs.maven-inputs.outputs.artifact-id }}
       max-parallel: ${{ inputs.batch-source && 2 || 256 }}
       artifact-lane: ${{ inputs.batch-source && 'basic' || '' }}
       source-sha: ${{ needs.source.outputs.sha }}
@@ -117,6 +123,7 @@ jobs:
       actions: read
     uses: ./.github/workflows/real-connectors.yml
     with:
+      maven-input-id: ${{ needs.maven-inputs.outputs.artifact-id }}
       artifact-lane: ${{ inputs.batch-source && 'basic' || '' }}
       source-sha: ${{ needs.prepare.outputs.source-sha }}
       connector-inputs: ${{ inputs.connector-inputs || 'upstream' }}
