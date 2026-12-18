@@ -189,6 +189,29 @@ class PipelineStatusResponseTest {
     }
 
     @Test
+    void clearingStatusCarriesThePlanWithoutRepublishingObservedStateOrTime() {
+        var status = new PipelineCatalogItem.Status(PipelineCatalogItem.DisplayState.STOPPED,
+                PipelineCatalogItem.UiState.STOPPING, PipelineState.STOPPED, null, null, null,
+                null, PipelineCatalogItem.StopState.CLEARING);
+        var item = new PipelineCatalogItem("orders", "Orders", null, "cdc", null, OBSERVED_AT,
+                "content-hash", true, status);
+        var plan = new io.tapstate.core.lifecycle.ExecutionPlan(
+                "orders", 3L, 7L, 11L, java.util.List.of("m1"), java.util.List.of(), OBSERVED_AT);
+        var detail = new io.tapstate.control.core.PipelineObservationQueryService.ClearingPlan(
+                plan, java.util.List.of("m2"));
+
+        var response = PipelineStatusResponse.of(item, catalog).withClearingPlan(detail);
+
+        assertThat(response.state()).isEqualTo(PipelineState.STOPPED);
+        assertThat(response.displayState()).isEqualTo(PipelineCatalogItem.UiState.STOPPING);
+        assertThat(response.stopState()).isEqualTo(PipelineCatalogItem.StopState.CLEARING);
+        assertThat(response.observedState()).isNull();
+        assertThat(response.observedAt()).isNull();
+        assertThat(response.plan()).isEqualTo(ExecutionPlanResponse.of(plan));
+        assertThat(response.awaitingRebalance()).containsExactly("m2");
+    }
+
+    @Test
     void projectsRetiringStoppedStatusWithoutInventingAnObservation() {
         var status = new PipelineCatalogItem.Status(PipelineCatalogItem.DisplayState.STOPPED,
                 PipelineCatalogItem.UiState.STOPPED, PipelineState.STOPPED, null, null, null, null, null);
