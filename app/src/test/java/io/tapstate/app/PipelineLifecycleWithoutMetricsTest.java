@@ -7,6 +7,7 @@ import io.tapstate.control.core.*;
 import io.tapstate.core.lifecycle.*;
 import io.tapstate.core.model.*;
 import io.tapstate.spi.store.*;
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
@@ -78,12 +79,22 @@ class PipelineLifecycleWithoutMetricsTest {
         assertThat(listed).extracting(item -> item.status().stopState())
                 .containsExactly(PipelineCatalogItem.StopState.CLEARED, PipelineCatalogItem.StopState.CLEARING,
                         null, PipelineCatalogItem.StopState.RETAINED);
+        var clearing = catalog.find("clearing").orElseThrow().status();
+        assertThat(clearing.displayState()).isEqualTo(PipelineCatalogItem.UiState.STOPPING);
+        assertThat(clearing.failure()).isNull();
+        assertThat(clearing.observedState()).isNull();
+        assertThat(clearing.observedAt()).isNull();
+        assertThat(clearing.lastIncrementalEvent()).isEqualTo(new LastIncrementalEvent(Instant.EPOCH,
+                Map.of("input", Instant.EPOCH)));
         verifyNoInteractions(fallback);
     }
 
     private static StorePort.PipelineCatalogState stopFacts(
             String id, PipelineState checkpoint, boolean purge, boolean cleared) {
-        var observation = new Observation(id, checkpoint, Map.of(), Map.of(), Map.of(), null, null);
+        var priorFailure = purge ? new ObservationFailure(IoError.PIPELINE_INTENT_FENCED.code(),
+                Map.of("pipeline", id)) : null;
+        var observation = new Observation(id, checkpoint, Map.of(), Map.of(), Map.of(), priorFailure,
+                Instant.EPOCH, List.of(), null, new LastIncrementalEvent(Instant.EPOCH, Map.of("input", Instant.EPOCH)));
         return new StorePort.PipelineCatalogState(Optional.of(observation),
                 Optional.of(new DesiredState(id, PipelineState.STOPPED, "hash", purge)),
                 Optional.empty(), false, checkpoint, null, cleared);
