@@ -12,8 +12,10 @@ import io.tapstate.runtime.engine.EngineError;
 import io.tapstate.runtime.engine.PreparesTargets;
 import io.tapstate.runtime.engine.SinkAck;
 import io.tapstate.runtime.engine.SinkAckFactory;
+import io.tapstate.runtime.engine.nest.NestError;
 import io.tapstate.spi.sink.SinkWriter;
 import io.tapstate.spi.sink.WriteResult;
+import io.tapstate.spi.sink.internal.NestDeleteWriter;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.ClusterMembership;
 import io.tapstate.spi.store.DeadlineWorkloadClaimStore;
@@ -54,6 +56,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 /**
  * What a member is allowed to send outside the cluster on a run's behalf, answered from that member's own
@@ -382,6 +385,38 @@ class ExecutionAuthorizationTest {
 
         assertThat(target.batches).hasValue(2);
         assertThat(acked).hasValue(1);
+    }
+
+    @Test
+    void aGuardedRootDeleteNeedsBothTheCurrentExecutionAndAGuardedTarget() throws Exception {
+        var fence = submittedRun();
+        var authorization = guard(claims);
+        var row = Envelope.delete(1, "orders", Map.of("id", 1), null);
+        var owners = List.of("id");
+        var receipt = mock(NestDeleteWriter.Receipt.class);
+        var target = mock(SinkWriter.class, withSettings().extraInterfaces(NestDeleteWriter.class));
+        var guardedTarget = (NestDeleteWriter) target;
+        var accepted = new WriteResult(0, 1);
+        when(guardedTarget.deleteNestRoot(row, true, owners, receipt))
+                .thenReturn(CompletableFuture.completedFuture(accepted));
+        try (var writer = FencedSinkWriterFactory.guarded(target, fence, authorization);
+                var ordinary = FencedSinkWriterFactory.guarded(new CountingWriter(), fence, authorization)) {
+            assertThat(((NestDeleteWriter) writer).deleteNestRoot(row, true, owners, receipt).toCompletableFuture().join())
+                    .isEqualTo(accepted);
+            assertThatThrownBy(() -> ((NestDeleteWriter) ordinary).deleteNestRoot(row, true, owners, receipt))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(NestError.ROOT_DELETE_UNPROVEN));
+
+            claims.elapse(TTL.plusSeconds(1));
+            var newOwner = ownership(NODE_B);
+            assertThat(newOwner.permit("orders").granted()).isTrue();
+            assertThat(newOwner.beginExecution("orders").allowed()).isTrue();
+            nanos.addAndGet(WINDOW.toNanos());
+            assertThatThrownBy(() -> ((NestDeleteWriter) writer).deleteNestRoot(row, true, owners, receipt))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(EngineError.EXECUTION_NOT_AUTHORIZED));
+            verify(guardedTarget).deleteNestRoot(row, true, owners, receipt);
+        }
     }
 
     @Test
