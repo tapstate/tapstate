@@ -1019,9 +1019,17 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     /** Verifies the retained selection without loading cursor or batch data. */
     public void verifyRetainedTableSelection(io.tapstate.spi.store.PipelineIntentScope scope,
             io.tapstate.spi.store.PipelinePreparationInputs expected, Runnable requireActive) {
+        verifyRetainedTableSelection(scope, expected, null, false, requireActive);
+    }
+
+    /** Verifies retained selection with the target read mode and optional strict source-hash check. */
+    public void verifyRetainedTableSelection(io.tapstate.spi.store.PipelineIntentScope scope,
+            io.tapstate.spi.store.PipelinePreparationInputs expected, io.tapstate.core.model.ReadMode expectedMode,
+            boolean requireUnchangedSources, Runnable requireActive) {
         pipelineAccess(scope, null, requireActive).transaction(session -> {
             var retained = MongoPipelineSourcePreparations.retained(session, database, scope);
-            MongoCachePipelinePreparations.verifyTableSelection(scope, expected, retained);
+            MongoCachePipelinePreparations.verifyTableSelection(
+                    scope, expected, retained, expectedMode, requireUnchangedSources);
             return null;
         });
     }

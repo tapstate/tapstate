@@ -54,6 +54,118 @@ class AddedTablesNeedAClearStateFullLoadIT {
     }
 
     @Test
+    void editingClearedSnapshotOnlyPipelineBeforeStartRebuildsAndDeliversWithoutFencingOrder(@TempDir Path temporary)
+            throws Exception {
+        Path sourceOne = Files.createDirectory(temporary.resolve("source_one"));
+        Path sourceTwo = Files.createDirectory(temporary.resolve("source_two"));
+        Path target = Files.createDirectory(temporary.resolve("target"));
+        FileEndpoints.replaceTable(sourceOne.resolve(ORDERS + ".csv"), "id,priority\n1,from-one\n");
+        FileEndpoints.replaceTable(sourceTwo.resolve(CUSTOMERS + ".csv"), "id,priority\n1,from-two\n");
+        byte[] connector = CdcRecoveryFixture.connectorJar(E2eConnectorJar.buildInto(
+                Files.createDirectory(temporary.resolve("connectors"))));
+        String secondSource = SOURCE + "_two";
+        try (PreparedNativeStore storage = PreparedNativeStore.create();
+                ServerHandle server = Tiers.IN_PROCESS.launch(storage);
+                var configuration = MongoConfigurationDomain.openExisting(new MongoConnectionSettings(
+                        storage.configurationUri(), null, Duration.ofSeconds(5)))) {
+            ControlPlane control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
+            control.apply(snapshotTwoSourceResources(sourceOne, sourceTwo, secondSource, target, true));
+            control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", sourceOne.toString()));
+            control.discoverSchema(secondSource, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", sourceTwo.toString()));
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            awaitState(control, PipelineState.COMPLETED);
+            awaitPriority(control, target, ORDERS, "1", "from-one");
+
+            control.stop(PIPELINE, true);
+            Await.until("clearing stop to settle as CLEARED", BOUND,
+                    () -> "CLEARED".equals(control.pipelineStatus(PIPELINE).get("stopState")),
+                    () -> control.pipelineStatus(PIPELINE).toString());
+            assertThat(configuration.pipelineStates().read(PIPELINE).orElseThrow().stateGeneration()).isEqualTo(2);
+
+            // While CLEARED, remove the second source and rename the target table before clicking Start.
+            control.apply(snapshotRenamedSingleSourceResources(sourceOne, target, ORDERS, "renamed_"));
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            awaitState(control, PipelineState.COMPLETED);
+            awaitPriority(control, target, "renamed_" + ORDERS, "1", "from-one");
+            assertThat(control.failureCode(PIPELINE)).isEmpty();
+            assertThat(configuration.pipelineStates().read(PIPELINE).orElseThrow().stateGeneration()).isEqualTo(3);
+        }
+    }
+
+    @Test
+    void retainedSnapshotOnlyStartRefusesRemovedTableBeforeStartingRuntimeOrder(@TempDir Path temporary) throws Exception {
+        Path source = Files.createDirectory(temporary.resolve("source"));
+        Path target = Files.createDirectory(temporary.resolve("target"));
+        FileEndpoints.replaceTable(source.resolve(ORDERS + ".csv"), "id,priority\n1,initial\n");
+        FileEndpoints.replaceTable(source.resolve(CUSTOMERS + ".csv"), "id,priority\n1,cust\n");
+        byte[] connector = CdcRecoveryFixture.connectorJar(E2eConnectorJar.buildInto(
+                Files.createDirectory(temporary.resolve("connectors"))));
+        try (PreparedNativeStore storage = PreparedNativeStore.create();
+                ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+            ControlPlane control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
+            control.apply(snapshotSingleSourceResources(source, target, ORDERS + ", " + CUSTOMERS));
+            control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            awaitState(control, PipelineState.COMPLETED);
+
+            control.stop(PIPELINE, false);
+            awaitState(control, PipelineState.STOPPED);
+
+            control.apply(snapshotSingleSourceResources(source, target, ORDERS));
+            control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+            PipelineIntentSnapshot retainedIntent = intent(storage);
+            var response = postLifecycle(server, control, LifecycleVerb.START);
+            assertThat(response.statusCode()).as("the retained selection refusal: %s", response.body()).isEqualTo(500);
+            var refusal = (Map<?, ?>) JsonReader.parse(response.body());
+            assertThat(refusal.get("code")).isEqualTo(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
+            assertThat(intent(storage)).isEqualTo(retainedIntent);
+        }
+    }
+
+    @Test
+    void editingSourceTablesWhileClearedWithoutChangingPipelineHashRebuildsCleanlyOnStart(@TempDir Path temporary)
+            throws Exception {
+        Path source = Files.createDirectory(temporary.resolve("source"));
+        Path target = Files.createDirectory(temporary.resolve("target"));
+        FileEndpoints.replaceTable(source.resolve(ORDERS + ".csv"), "id,priority\n1,v1\n");
+        FileEndpoints.replaceTable(source.resolve(CUSTOMERS + ".csv"), "id,priority\n1,c1\n");
+        byte[] connector = CdcRecoveryFixture.connectorJar(E2eConnectorJar.buildInto(
+                Files.createDirectory(temporary.resolve("connectors"))));
+        try (PreparedNativeStore storage = PreparedNativeStore.create();
+                ServerHandle server = Tiers.IN_PROCESS.launch(storage);
+                var configuration = MongoConfigurationDomain.openExisting(new MongoConnectionSettings(
+                        storage.configurationUri(), null, Duration.ofSeconds(5)))) {
+            ControlPlane control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
+            control.apply(snapshotSingleSourceResources(source, target, ORDERS + ", " + CUSTOMERS));
+            control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            awaitState(control, PipelineState.COMPLETED);
+
+            control.stop(PIPELINE, true);
+            Await.until("clearing stop to settle as CLEARED", BOUND,
+                    () -> "CLEARED".equals(control.pipelineStatus(PIPELINE).get("stopState")),
+                    () -> control.pipelineStatus(PIPELINE).toString());
+            assertThat(configuration.pipelineStates().read(PIPELINE).orElseThrow().stateGeneration()).isEqualTo(2);
+
+            FileEndpoints.replaceTable(source.resolve(ORDERS + ".csv"), "id,priority\n1,v2\n");
+            // Edit only SourceResource.tables (pipeline.tap.yml stays identical) while CLEARED.
+            control.apply(snapshotSingleSourceResources(source, target, ORDERS));
+            control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            awaitState(control, PipelineState.COMPLETED);
+            awaitPriority(control, target, ORDERS, "1", "v2");
+            assertThat(control.failureCode(PIPELINE)).isEmpty();
+            assertThat(configuration.pipelineStates().read(PIPELINE).orElseThrow().stateGeneration()).isEqualTo(3);
+        }
+    }
+
+    @Test
     void clearingARunningPipelineReservesTheRevisionBeforeValidation(@TempDir Path temporary) throws Exception {
         Path source = Files.createDirectory(temporary.resolve("source"));
         Path target = Files.createDirectory(temporary.resolve("target"));
@@ -126,10 +238,7 @@ class AddedTablesNeedAClearStateFullLoadIT {
             control.apply(resources(source, target, shared, ORDERS + ", " + CUSTOMERS));
             control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
             PipelineIntentSnapshot originalIntent = intent(storage);
-            var response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(server.baseUrl().resolve(
-                            "/api/pipelines/" + PIPELINE + ":" + verb.id()))
-                    .timeout(Duration.ofSeconds(10)).header("Authorization", "Bearer " + control.credential())
-                    .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+            var response = postLifecycle(server, control, verb);
             assertThat(response.statusCode()).as("the retained selection refusal: %s", response.body()).isEqualTo(shared ? 409 : 500);
             var refusal = (Map<?, ?>) JsonReader.parse(response.body());
             assertThat(refusal.get("code")).isEqualTo(shared ? IoError.PIPELINE_TABLE_SELECTION_REBUILD_REQUIRED.code()
@@ -315,6 +424,72 @@ class AddedTablesNeedAClearStateFullLoadIT {
                   sync: [{source: %s}]
                 """.formatted(PIPELINE, SOURCE, shared, TARGET));
         return resources;
+    }
+
+    private static HttpResponse<String> postLifecycle(ServerHandle server, ControlPlane control, LifecycleVerb verb)
+            throws Exception {
+        return HttpClient.newHttpClient().send(HttpRequest.newBuilder(server.baseUrl().resolve(
+                        "/api/pipelines/" + PIPELINE + ":" + verb.id()))
+                .timeout(Duration.ofSeconds(10)).header("Authorization", "Bearer " + control.credential())
+                .POST(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static String cdcSourceYaml(String id, Path source, String tables) {
+        return """
+                version: tapstate/v1
+                kind: source
+                id: %s
+                connector: e2e_file
+                config: {uri: "%s"}
+                mode: cdc
+                tables: [%s]
+                """.formatted(id, source, tables);
+    }
+
+    private static Map<String, String> snapshotTwoSourceResources(Path sourceOne, Path sourceTwo, String secondSource,
+            Path target, boolean shared) {
+        var resources = new LinkedHashMap<String, String>();
+        resources.put(SOURCE + ".tap.yml", cdcSourceYaml(SOURCE, sourceOne, ORDERS));
+        resources.put(secondSource + ".tap.yml", cdcSourceYaml(secondSource, sourceTwo, CUSTOMERS));
+        resources.put(TARGET + ".tap.yml", Workspaces.targetYaml(TARGET, target));
+        resources.put(PIPELINE + ".tap.yml", snapshotPipelineYaml(
+                "[{id: %s, srs: %s}, {id: %s, srs: %s}]".formatted(SOURCE, shared, secondSource, shared),
+                "[{source: %s}]".formatted(TARGET)));
+        return resources;
+    }
+
+    private static Map<String, String> snapshotRenamedSingleSourceResources(Path source, Path target, String tables,
+            String prefix) {
+        return snapshotSingleSourceResources(source, target, tables,
+                "[{source: %s, rename: {prefix: \"%s\"}}]".formatted(TARGET, prefix));
+    }
+
+    private static Map<String, String> snapshotSingleSourceResources(Path source, Path target, String tables) {
+        return snapshotSingleSourceResources(source, target, tables, "[{source: %s}]".formatted(TARGET));
+    }
+
+    private static Map<String, String> snapshotSingleSourceResources(Path source, Path target, String tables,
+            String syncBlock) {
+        var resources = new LinkedHashMap<String, String>();
+        resources.put(SOURCE + ".tap.yml", cdcSourceYaml(SOURCE, source, tables));
+        resources.put(TARGET + ".tap.yml", Workspaces.targetYaml(TARGET, target));
+        resources.put(PIPELINE + ".tap.yml", snapshotPipelineYaml("[{id: %s, srs: true}]".formatted(SOURCE), syncBlock));
+        return resources;
+    }
+
+    private static String snapshotPipelineYaml(String sourceList, String syncBlock) {
+        return """
+                version: tapstate/v1
+                kind: pipeline
+                id: %s
+                source: %s
+                settings: {read_mode: snapshot_only}
+                transforms:
+                  - {id: all_rows, from: [/^(orders|customers)$/], type: filter, expr: "true"}
+                serve:
+                  from: all_rows
+                  sync: %s
+                """.formatted(PIPELINE, sourceList, syncBlock);
     }
 
     private static String priority(Path target, String table, String id) {

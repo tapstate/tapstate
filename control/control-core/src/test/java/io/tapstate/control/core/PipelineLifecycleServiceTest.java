@@ -397,6 +397,60 @@ class PipelineLifecycleServiceTest {
     }
 
     @Test
+    void startAfterCompletedClearAndPipelineEditRebuildsWithLatestAssembly() {
+        artifacts.save(PIPELINE_V1);
+        checkpoint = Optional.of(new CheckpointDoc("pl1", "STOPPED", 9L, FIXED));
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "pl1", 2);
+        var clearedStop = new DesiredState("pl1", PipelineState.STOPPED, revisionOf(PIPELINE_V1),
+                false, assemblyOf(PIPELINE_V1), false);
+        desired.save(clearedStop);
+        artifacts.save(PIPELINE_V2);
+        desired.startEntry = Optional.of(new DesiredStore.StartEntry(
+                (io.tapstate.core.model.PipelineResource) artifacts.get("pl1").orElseThrow(),
+                new DesiredStore.StartIntent(Optional.of(clearedStop), Optional.of(scope), 5L, true),
+                checkpoint));
+
+        var startable = service.startable("pl1");
+        DesiredState written = service.start("alice", "pl1", revisionOf(PIPELINE_V2), Map.of(),
+                startable, new StartPlan(io.tapstate.spi.store.StartLoad.FULL_LOAD, List.of()), null);
+
+        assertThat(written.targetState()).isEqualTo(PipelineState.RUNNING);
+        assertThat(written.revision()).isEqualTo(revisionOf(PIPELINE_V2));
+        assertThat(written.assemblyRevision()).isEqualTo(assemblyOf(PIPELINE_V2));
+        assertThat(written.purgeState()).isTrue();
+        assertThat(written.reassemble()).isTrue();
+        assertThat(written.rebuiltAtStateEpoch()).isEqualTo(9L);
+    }
+
+    @Test
+    void startAfterCompletedClearPromotesToClearingRebuildWhenRetainedSourceSelectionChanged() {
+        artifacts.save(PIPELINE_V1);
+        checkpoint = Optional.of(new CheckpointDoc("pl1", "STOPPED", 9L, FIXED));
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "pl1", 2);
+        var clearedStop = new DesiredState("pl1", PipelineState.STOPPED, revisionOf(PIPELINE_V1),
+                false, assemblyOf(PIPELINE_V1), false);
+        desired.save(clearedStop);
+        desired.startEntry = Optional.of(new DesiredStore.StartEntry(
+                (io.tapstate.core.model.PipelineResource) artifacts.get("pl1").orElseThrow(),
+                new DesiredStore.StartIntent(Optional.of(clearedStop), Optional.of(scope), 5L, true),
+                checkpoint));
+        desired.retainedFailure = new TapstateException(io.tapstate.spi.store.IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN,
+                Map.of("pipeline", "pl1"), null);
+        var inputs = new io.tapstate.spi.store.PipelinePreparationInputs(
+                revisionOf(PIPELINE_V1), Map.of(), Map.of(), List.of());
+        var plan = new StartPlan(io.tapstate.spi.store.StartLoad.FULL_LOAD, List.of(),
+                () -> Optional.of(new DesiredStore.StartPreparation(scope, inputs)));
+
+        var startable = service.startable("pl1");
+        DesiredState written = service.start("alice", "pl1", revisionOf(PIPELINE_V1), Map.of(),
+                startable, plan, null);
+
+        assertThat(written.purgeState()).isTrue();
+        assertThat(written.reassemble()).isTrue();
+        assertThat(written.assemblyRevision()).isEqualTo(assemblyOf(PIPELINE_V1));
+    }
+
+    @Test
     void aPlainStartIsNotStampedAndSoIsNotCarriedOutTwice() {
         artifacts.save(PIPELINE_V1);
 
@@ -645,6 +699,21 @@ class PipelineLifecycleServiceTest {
     private static final class FakeDesiredStore implements DesiredStore {
         private final Map<String, DesiredState> byId = new HashMap<>();
         private boolean prepared;
+        private Optional<StartEntry> startEntry = Optional.empty();
+        private TapstateException retainedFailure;
+
+        @Override
+        public Optional<StartEntry> startEntry(String pipelineId) {
+            return startEntry;
+        }
+
+        @Override
+        public boolean commitRetainedStart(DesiredState desired, StartIntent original, StartPreparation preparation) {
+            if (retainedFailure != null) {
+                throw retainedFailure;
+            }
+            return false;
+        }
 
         @Override
         public ClearingStopIntent readForClearingStop(String pipelineId) {

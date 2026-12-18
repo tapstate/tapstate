@@ -406,6 +406,35 @@ class ThreeLayerClearingStartTest {
         assertFenced(() -> store.commitClearingStop(clearingStop, clearingIntent, true));
     }
 
+    @org.junit.jupiter.api.Test
+    void clearingStartAfterCompletedStopClearDefersPreparationAcrossRevisionEdits() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var mappings = mock(PipelineStateMappings.class);
+        var intents = mock(PipelineIntentStore.class);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 2);
+        when(bound.preparation()).thenReturn(new CachePreparation("setup",
+                new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1)));
+        when(configuration.pipelineStates()).thenReturn(mappings);
+        when(mappings.read("pipeline")).thenReturn(Optional.of(
+                new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.ACTIVE, null)));
+        when(configuration.intents()).thenReturn(intents);
+        when(intents.guardedBy(any())).thenReturn(intents);
+        String oldHash = "a".repeat(64);
+        String newHash = "b".repeat(64);
+        var previous = new DesiredState("pipeline", PipelineState.STOPPED, oldHash, false);
+        var rebuilt = new DesiredState("pipeline", PipelineState.RUNNING, newHash, true, null, true, 1L);
+        var intent = new DesiredStore.StartIntent(Optional.of(previous), Optional.of(scope), 6L, true);
+        when(intents.compareAndSet(scope, 6L, rebuilt)).thenReturn(true);
+        var failure = new TapstateException(IoError.PIPELINE_INTENT_FENCED, Map.of(), null);
+        var port = new ThreeLayerStorePort(configuration, bound, original -> { throw failure; },
+                (original, captured) -> { throw failure; }, true);
+        var store = port.desired();
+
+        store.saveStart(rebuilt, intent, Optional.empty());
+        verify(intents).compareAndSet(scope, 6L, rebuilt);
+    }
+
     private static void assertFenced(org.assertj.core.api.ThrowableAssert.ThrowingCallable action) {
         assertThatThrownBy(action).isInstanceOfSatisfying(TapstateException.class,
                 failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));

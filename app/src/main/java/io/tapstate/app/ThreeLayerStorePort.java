@@ -520,8 +520,18 @@ final class ThreeLayerStorePort implements StorePort {
             var intents = configuration.intents().guardedBy(ThreeLayerStorePort.this::active);
             var previous = intents.load(desired.pipelineId());
             if (previous.isPresent() && !previous.orElseThrow().scope().equals(original)) throw refused();
-            submit(desired, original, previous.map(PipelineIntentSnapshot::desired),
-                    previous.map(PipelineIntentSnapshot::intentRevision).orElse(0L), Optional.empty(), false, analytics);
+            var previousDesired = previous.filter(value -> !value.deleted()).map(PipelineIntentSnapshot::desired);
+            boolean cleared = deferFirstStart && desired.targetState() == PipelineState.RUNNING
+                    && desired.purgeState() && desired.reassemble()
+                    && previousDesired.filter(value -> value.targetState() == PipelineState.STOPPED
+                            && !value.purgeState()).isPresent()
+                    && configuration.startSnapshot(desired.pipelineId())
+                            .filter(snapshot -> snapshot.completedStopClear()
+                                    && snapshot.intent().equals(previous))
+                            .isPresent();
+            submit(desired, original, previousDesired,
+                    previous.map(PipelineIntentSnapshot::intentRevision).orElse(0L), Optional.empty(), false,
+                    cleared, analytics);
         }
         @Override public Optional<StartEntry> startEntry(String pipeline) {
             if (!deferFirstStart) return Optional.empty();
@@ -536,13 +546,28 @@ final class ThreeLayerStorePort implements StorePort {
             var original = activeScope(pipeline, value.mapping());
             if (current.isPresent() && !current.orElseThrow().scope().equals(original)) throw refused();
             var desired = current.filter(valueAtStart -> !valueAtStart.deleted()).map(PipelineIntentSnapshot::desired);
-            var intent = new StartIntent(desired, Optional.of(original), current.map(PipelineIntentSnapshot::intentRevision).orElse(0L));
+            var intent = new StartIntent(desired, Optional.of(original), current.map(PipelineIntentSnapshot::intentRevision).orElse(0L),
+                    value.completedStopClear());
             var checkpoint = desired.isPresent() && value.preparation().phase() == PipelinePreparation.Phase.COMPLETE
                     ? Optional.of(bound.cache().startCheckpoint(original, ThreeLayerStorePort.this::active)) : Optional.<CheckpointDoc>empty();
             active();
             return new StartEntry(value.pipeline(), intent, checkpoint);
         }
         @Override public StartIntent readForStart(String pipeline) {
+            if (deferFirstStart) {
+                var snapshot = configuration.startSnapshot(pipeline);
+                if (snapshot.isPresent()) {
+                    var value = snapshot.orElseThrow();
+                    var current = value.intent();
+                    rejectClearingRebuild(pipeline, pipeline, value.mapping(), current);
+                    var original = activeScope(pipeline, value.mapping());
+                    if (current.isPresent() && !current.orElseThrow().scope().equals(original)) throw refused();
+                    var desired = current.filter(entry -> !entry.deleted()).map(PipelineIntentSnapshot::desired);
+                    return new StartIntent(desired, Optional.of(original),
+                            current.map(PipelineIntentSnapshot::intentRevision).orElse(0L),
+                            value.completedStopClear());
+                }
+            }
             var original = resolveActiveScope(pipeline, pipeline);
             var current = configuration.intents().load(pipeline);
             if (current.isPresent() && !current.orElseThrow().scope().equals(original)) throw refused();
@@ -559,7 +584,7 @@ final class ThreeLayerStorePort implements StorePort {
             active();
             var scope = original.scope().orElseThrow(ThreeLayerStorePort::refused);
             if (!scope.pipelineId().equals(desired.pipelineId())) throw refused();
-            submit(desired, scope, original.desired(), original.revision(), Optional.empty(), false,
+            submit(desired, scope, original.desired(), original.revision(), Optional.empty(), false, false,
                     new PipelineIntentStore.RunAnalytics(null, trackRunAttempts && stoppedAfterFailure));
             return true;
         }
@@ -617,7 +642,8 @@ final class ThreeLayerStorePort implements StorePort {
                 throw refused();
             return switch (configuration.commitRetainedStart(scope, original.revision(), desired, captured.inputs(),
                     ThreeLayerStorePort.this::active,
-                    () -> bound.cache().verifyRetainedTableSelection(scope, captured.inputs(), ThreeLayerStorePort.this::active),
+                    () -> bound.cache().verifyRetainedTableSelection(scope, captured.inputs(), captured.readMode(),
+                            original.cleared(), ThreeLayerStorePort.this::active),
                     startAnalytics(Optional.of(captured), captured.analyticsActorId()))) {
                 case SAVED -> true;
                 case FALLBACK -> false;
@@ -649,21 +675,25 @@ final class ThreeLayerStorePort implements StorePort {
                                 startAnalytics(captured, analyticsActorId))) throw refused();
                 return;
             }
-            submit(desired, scope, original.desired(), original.revision(), captured, true,
+            submit(desired, scope, original.desired(), original.revision(), captured, true, original.cleared(),
                     startAnalytics(captured, analyticsActorId));
         }
         private void submit(DesiredState desired, PipelineIntentScope original, Optional<DesiredState> previous,
-                long revision, Optional<StartPreparation> captured, boolean explicitStart,
+                long revision, Optional<StartPreparation> captured, boolean explicitStart, boolean cleared,
                 PipelineIntentStore.RunAnalytics analytics) {
             // An immediate start may supersede an explicitly clearing stop before convergence.
             // That same fenced intent must finish replacement before preparing the new selection.
-            boolean clearsFirst = desired.purgeState() && desired.reassemble()
+            boolean supersedingClear = desired.purgeState() && desired.reassemble()
                     && previous.filter(value -> value.targetState() == PipelineState.STOPPED
                             && value.purgeState()).isPresent();
-            if (clearsFirst && !previous.orElseThrow().revision().equals(desired.revision())) {
+            if (supersedingClear && !previous.orElseThrow().revision().equals(desired.revision())) {
                 throw new TapstateException(io.tapstate.control.core.PipelineError.VERSION_CONFLICT,
                         Map.of("id", desired.pipelineId()), null);
             }
+            boolean clearsFirst = supersedingClear
+                    || (cleared && desired.purgeState() && desired.reassemble()
+                            && previous.filter(value -> value.targetState() == PipelineState.STOPPED
+                                    && !value.purgeState()).isPresent());
             if (desired.targetState() == PipelineState.RUNNING && !clearsFirst) {
                 prepareForStart(original, revision, desired, captured);
             }
