@@ -199,10 +199,16 @@ public record ValidationOperatorBinding(Side source, Side target, List<Component
         text(output, side.capabilityHash());
     }
 
+    public static boolean compatibleKey(ValidationKeyBinding.Component left, ValidationKeyBinding.Component right) {
+        if (left.domain() != right.domain() || left.numericPolicy() != right.numericPolicy()) return false;
+        return left.logicalTypes().equals(right.logicalTypes())
+                || !left.logicalTypes().contains("object-id") && !right.logicalTypes().contains("object-id");
+    }
+
     private static void compatible(List<ValidationKeyBinding.Component> left, List<ValidationKeyBinding.Component> right) {
         if (left.size() != right.size()) throw ValidationError.invalid("spec.operator.keyArity");
         for (int i = 0; i < left.size(); i++)
-            if (left.get(i).domain() != right.get(i).domain() || left.get(i).numericPolicy() != right.get(i).numericPolicy())
+            if (!compatibleKey(left.get(i), right.get(i)))
                 throw ValidationError.invalid("spec.operator.keyDomain");
     }
 

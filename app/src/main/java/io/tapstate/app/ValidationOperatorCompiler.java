@@ -180,7 +180,7 @@ final class ValidationOperatorCompiler {
                 var left = source.binding.physicalKey();
                 var right = target.binding.physicalKey();
                 for (int i = 0; i < left.size(); i++)
-                    if (left.get(i).domain() != right.get(i).domain()) return null;
+                    if (!ValidationOperatorBinding.compatibleKey(left.get(i), right.get(i))) return null;
             }
             if(replay && source.binding.strategy()!=ORDERED_SCAN)return null;
             var rules = ValidationOperatorProgram.confirmed(ValidationOperatorProgram.rules(output,hashes.get(pipeline),jsonExpansions),
