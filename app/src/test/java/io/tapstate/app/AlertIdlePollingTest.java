@@ -99,38 +99,36 @@ class AlertIdlePollingTest {
         var host=new AlertStore.Host(SCOPE,new StorageSetupScope("cluster","installation","setup",1),AlertChannelPolicy.Deployment.CLOUD_MANAGED,ACTIVE);
         var version=new AlertStore.PlanVersion(1,1);
         var idlePlan=new AlertStore.Planning(version,host,List.of(),List.of(),List.of(),Map.of(),Map.of(),Map.of(),Set.of(),false);
-        var planPolls=new java.util.concurrent.atomic.AtomicInteger();
+        var planTimes=new java.util.concurrent.CopyOnWriteArrayList<Long>();
         var planWakeLatch=new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch>();
         var planStore=mock(AlertStore.class);
         when(planStore.planning()).thenReturn(idlePlan);
         when(planStore.planningIfVersionChanged(version)).thenAnswer(call->{
-            planPolls.incrementAndGet();
+            planTimes.add(System.nanoTime());
             var latch=planWakeLatch.get();
             if(latch!=null)latch.countDown();
             return Optional.empty();
         });
 
-        var deliveryPolls=new java.util.concurrent.atomic.AtomicInteger();
+        var deliveryTimes=new java.util.concurrent.CopyOnWriteArrayList<Long>();
         var deliveryWakeLatch=new java.util.concurrent.atomic.AtomicReference<java.util.concurrent.CountDownLatch>();
         var deliveryStore=mock(AlertStore.class);
         when(deliveryStore.deliveryIntentsEmpty()).thenAnswer(call->{
-            deliveryPolls.incrementAndGet();
+            deliveryTimes.add(System.nanoTime());
             var latch=deliveryWakeLatch.get();
             if(latch!=null)latch.countDown();
             return true;
         });
 
         var planner=new AlertNotificationPlanner(planStore,Clock.systemUTC(),"worker",null,ACTIVE);
-        try(var planning=new AlertPlanningRuntime(planner,30L,240L);
-                var delivery=new AlertDeliveryRuntime(deliveryStore,Clock.systemUTC(),"worker",ACTIVE,mock(AlertDeliveryRuntime.Channels.class),a->null,30L,240L)){
+        var cadence=new AdaptiveIdleScheduler.Cadence(25L,200L);
+        try(var planning=new AlertPlanningRuntime(planner,cadence);
+                var delivery=new AlertDeliveryRuntime(deliveryStore,Clock.systemUTC(),"worker",ACTIVE,mock(AlertDeliveryRuntime.Channels.class),a->null,cadence)){
             planning.start();delivery.start();
-            // Step past 30ms -> 60ms -> 120ms -> 240ms backoff before measuring the backed-off window.
-            Thread.sleep(360);
-            int planBefore=planPolls.get(),deliveryBefore=deliveryPolls.get();
-            Thread.sleep(320);
-            int planDelta=planPolls.get()-planBefore,deliveryDelta=deliveryPolls.get()-deliveryBefore;
-            assertThat(planDelta).isLessThanOrEqualTo(3);
-            assertThat(deliveryDelta).isLessThanOrEqualTo(3);
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(4)).untilAsserted(()->{
+                assertThat(maxGapMillis(planTimes)).isGreaterThanOrEqualTo(90L);
+                assertThat(maxGapMillis(deliveryTimes)).isGreaterThanOrEqualTo(90L);
+            });
 
             var planWoken=new java.util.concurrent.CountDownLatch(1);
             var deliveryWoken=new java.util.concurrent.CountDownLatch(1);
@@ -142,5 +140,88 @@ class AlertIdlePollingTest {
             planning.awaitStopped(System.nanoTime()+Duration.ofSeconds(2).toNanos());
             delivery.awaitStopped(System.nanoTime()+Duration.ofSeconds(2).toNanos());
         }
+    }
+
+    @Test void adaptiveIdleSchedulerCoversBoundsActiveResetWakeInFlightAndClose()throws Exception{
+        assertThatThrownBy(()->new AdaptiveIdleScheduler.Cadence(0L,100L)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(()->new AdaptiveIdleScheduler.Cadence(100L,50L)).isInstanceOf(IllegalArgumentException.class);
+
+        var count=new java.util.concurrent.atomic.AtomicInteger();
+        var secondEntered=new java.util.concurrent.CountDownLatch(1);
+        var secondRelease=new java.util.concurrent.CountDownLatch(1);
+        var thirdRan=new java.util.concurrent.CountDownLatch(1);
+        try(var scheduler=new AdaptiveIdleScheduler("test-idle",new AdaptiveIdleScheduler.Cadence(25L,100L),()->{
+            int n=count.incrementAndGet();
+            if(n==1)return false;
+            if(n==2){
+                secondEntered.countDown();
+                try{if(!secondRelease.await(2,java.util.concurrent.TimeUnit.SECONDS))throw new AssertionError("blocked tick not released");}
+                catch(InterruptedException e){Thread.currentThread().interrupt();return false;}
+                return true;
+            }
+            thirdRan.countDown();
+            return true;
+        })){
+            scheduler.wake();
+            scheduler.start();
+            scheduler.start();
+            assertThat(secondEntered.await(2,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            scheduler.wake();
+            secondRelease.countDown();
+            assertThat(thirdRan.await(1,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            scheduler.close();
+            scheduler.close();
+            scheduler.start();
+            scheduler.wake();
+            assertThat(scheduler.isClosed()).isTrue();
+            scheduler.awaitStopped(System.nanoTime()+Duration.ofSeconds(2).toNanos());
+        }
+    }
+
+    @Test void planningAndDeliveryRuntimesCoverFailureDirectTickClosedAndCommitCallbacks(){
+        var store=mock(AlertStore.class);
+        var host=new AlertStore.Host(SCOPE,new StorageSetupScope("cluster","installation","setup",1),AlertChannelPolicy.Deployment.ON_PREM,ACTIVE);
+        var version=new AlertStore.PlanVersion(2,3);
+        var emptyPlan=new AlertStore.Planning(version,host,List.of(),List.of(),List.of(),Map.of(),Map.of(),Map.of(),Set.of(),false);
+        when(store.planning()).thenReturn(emptyPlan);
+        when(store.planningIfVersionChanged(version)).thenCallRealMethod();
+        assertThat(store.planningIfVersionChanged(version)).contains(emptyPlan);
+
+        var failingPlanner=mock(AlertNotificationPlanner.class);
+        doThrow(new TapstateException(IoError.STORE_UNAVAILABLE,Map.of(),null))
+                .doThrow(new TapstateException(IoError.STORE_UNAVAILABLE,Map.of(),null))
+                .doThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE,Map.of(),null))
+                .doNothing()
+                .when(failingPlanner).tick();
+        when(failingPlanner.lastTickIdle()).thenReturn(false);
+        var runtime=new AlertPlanningRuntime(failingPlanner);
+        runtime.tick();
+        assertThat(runtime.failure()).isNotNull();
+        runtime.tick();
+        runtime.tick();
+        assertThat(runtime.failure().code()).isEqualTo(IoError.DOCUMENT_UNREADABLE.code());
+        runtime.tick();
+        assertThat(runtime.failure()).isNull();
+        runtime.close();
+        runtime.tick();
+
+        var deliveryStore=mock(AlertStore.class);
+        when(deliveryStore.deliveryIntentsEmpty()).thenReturn(false);
+        when(deliveryStore.dueIntents(any(),isNull(),eq(32))).thenReturn(new AlertStore.DuePage(List.of(),null,false));
+        var delivery=new AlertDeliveryRuntime(deliveryStore,Clock.systemUTC(),"worker",ACTIVE,mock(AlertDeliveryRuntime.Channels.class),a->null);
+        delivery.tick();
+        assertThat(delivery.failure()).isNull();
+        delivery.close();
+        delivery.tick();
+        assertThat(delivery.supportsForManagement(mock(AlertIntent.Frozen.class))).isFalse();
+    }
+
+    private static long maxGapMillis(List<Long> nanoStamps){
+        long max=0L;
+        for(int i=1;i<nanoStamps.size();i++){
+            long gap=java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(nanoStamps.get(i)-nanoStamps.get(i-1));
+            if(gap>max)max=gap;
+        }
+        return max;
     }
 }

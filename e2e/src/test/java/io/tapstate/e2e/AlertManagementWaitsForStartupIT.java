@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
@@ -135,6 +136,7 @@ class AlertManagementWaitsForStartupIT {
             db.getCollection("system.profile").drop();
             db.runCommand(new Document("profile", 2));
             var lastSummary = new AtomicReference<>("no samples");
+            var observedGapMs = new AtomicLong();
             try {
                 Await.until("idle alert delivery polling to back off beyond 3s with zero planning schedule scans",
                         Duration.ofSeconds(25), () -> {
@@ -165,6 +167,7 @@ class AlertManagementWaitsForStartupIT {
                                             .filter(t -> !t.isBefore(prev) && !t.isAfter(curr))
                                             .count();
                                     if (scansInGap == 0L) {
+                                        observedGapMs.set(gapMs);
                                         return true;
                                     }
                                 }
@@ -177,6 +180,7 @@ class AlertManagementWaitsForStartupIT {
             } finally {
                 db.runCommand(new Document("profile", 0));
             }
+            assertThat(observedGapMs.get()).isGreaterThanOrEqualTo(3_000L);
         }
     }
 

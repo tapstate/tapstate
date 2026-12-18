@@ -17,6 +17,7 @@ import org.bson.Document;
 final class MongoAlertCoordinator implements AlertStore {
     private static final int MAX_DEFINITIONS = 1000;
     private static final String CLUSTER_NODE_KIND = "cluster-node";
+    private static final String REVISION_FIELD = "revision";
     private final MongoConfigurationDomain domain;private final MongoDatabase db;private final SourceConfigCipherProvider keys;
     private final MongoConfigurationArtifactStore artifacts;private final MongoConfigurationSecurityStores security;
     private final MongoStorageBindingStore bindings;private final Host host;private final Clock clock;private final AlarmTypeCatalog catalog;
@@ -127,7 +128,7 @@ final class MongoAlertCoordinator implements AlertStore {
             // Callback retries obtain a new preimage; accepted writes keep the original CAS.
             Document preimage = planned == null ? null : ConfigurationVersion.alertWritePreimage(
                     session, SystemCollections.CONFIGURATION_VERSION.on(db));
-            if (preimage != null && (!Long.valueOf(planned.configurationRevision()).equals(preimage.get("revision"))
+            if (preimage != null && (!Long.valueOf(planned.configurationRevision()).equals(preimage.get(REVISION_FIELD))
                     || !Long.valueOf(planned.alertFence()).equals(preimage.get(ConfigurationVersion.ALERT_FENCE)))) throw new Conflict();
             var hostReading=currentHost(session,write,false,preimage,runtimeWrite,request);
             domain.requireVerifiedAlertSchema(hostReading.marker());if(access!=null){currentActor(session,access.actor(),access);if(write&&access.actor()==null&&!Set.of("WRITE","ADMIN").contains(access.cloudGrantedScope()))throw stale("cloud-write-permission");}
@@ -441,7 +442,7 @@ final class MongoAlertCoordinator implements AlertStore {
             boolean changed=false;
             if(c.version()!=null&&access!=null){
                 var version=SystemCollections.CONFIGURATION_VERSION.on(db).find(s,new Document("_id",ConfigurationVersion.ID)).first();
-                if(version==null||!Long.valueOf(c.version().configurationRevision()).equals(version.get("revision"))
+                if(version==null||!Long.valueOf(c.version().configurationRevision()).equals(version.get(REVISION_FIELD))
                         ||!Long.valueOf(Math.incrementExact(c.version().alertFence())).equals(version.get(ConfigurationVersion.ALERT_FENCE)))throw new Conflict();
             }
             if(c.state()!=null){var v=c.state();
@@ -706,7 +707,7 @@ final class MongoAlertCoordinator implements AlertStore {
     @Override public Optional<Planning> planningIfConfigurationChanged(long revision) {
         boolean same = poll((session, version) -> {
             ConfigurationVersion.validateAlertState(version, true);
-            return version.getLong("revision") == revision;
+            return version.getLong(REVISION_FIELD) == revision;
         });
         return same ? Optional.empty() : Optional.of(planning());
     }
@@ -715,7 +716,7 @@ final class MongoAlertCoordinator implements AlertStore {
         Objects.requireNonNull(expected);
         boolean same = poll((session, version) -> {
             ConfigurationVersion.validateAlertState(version, true);
-            return version.getLong("revision") == expected.configurationRevision()
+            return version.getLong(REVISION_FIELD) == expected.configurationRevision()
                     && version.getLong(ConfigurationVersion.ALERT_FENCE) == expected.alertFence();
         });
         return same ? Optional.empty() : Optional.of(planning());
@@ -806,7 +807,7 @@ final class MongoAlertCoordinator implements AlertStore {
             if(++pairs>10000)throw unreadable("planning-dependency-budget");
             if(dependency(s,root.rule().key(),dependent.rule().key(),false))dependencies.add(new Dependency(root.rule().key(),dependent.rule().key()));
         }
-        return new Planning(new PlanVersion(version.getLong("revision"),version.getLong(ConfigurationVersion.ALERT_FENCE)),host,defs,heads,List.copyOf(schedules.values()),intents,episodes,limits,dependencies,isolated,unavailable);
+        return new Planning(new PlanVersion(version.getLong(REVISION_FIELD),version.getLong(ConfigurationVersion.ALERT_FENCE)),host,defs,heads,List.copyOf(schedules.values()),intents,episodes,limits,dependencies,isolated,unavailable);
     }
     private void planningIntent(ClientSession s,DeliveryKey key,Map<DeliveryKey,Stored<AlertIntent.Record>> intents,PlanningBudget budget){
         if(intents.containsKey(key))return;if(intents.size()>=1000)throw unreadable("planning-intents-budget");
