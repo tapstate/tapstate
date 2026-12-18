@@ -126,10 +126,10 @@ def uploaded(rows, name, job, step_name, predecessor=None):
     return item
 
 
-def download(repo, item, target, limit, deadline):
+def download(repo, item, target, limit, deadline, *, timeout=20):
     expected = item['size_in_bytes']
     require(type(expected) is int and 0 < expected <= limit, 'Artifact exceeds compressed byte budget')
-    deadline = monotonic() + remaining(deadline, 20)
+    deadline = monotonic() + remaining(deadline, timeout)
     command = ['gh', 'api', f"repos/{repo}/actions/artifacts/{item['id']}/zip"]
     digest = sha256()
     size = 0
@@ -337,14 +337,16 @@ def project(repo, scope, jobs, rows, deadline):
         try:
             with TemporaryDirectory() as directory:
                 path = Path(directory) / 'results.zip'
-                download(repo, archive, path, ARCHIVE, deadline)
+                download(repo, archive, path, ARCHIVE, deadline, timeout=60)
                 result.update(count_result(path, result['family'], result['shard'], tests, scope, cohort, deadline))
         except EVIDENCE_ERRORS as error:
             result['unknown'] = str(error) if isinstance(error, EvidenceError) else type(error).__name__
         return result
 
+    # Start large results first so a late worker slot does not consume their download budget.
+    work.sort(key=lambda task: task[1]['size_in_bytes'] if task[1] else 0, reverse=True)
     with ThreadPoolExecutor(max_workers=4) as pool:
-        records = list(pool.map(read_shard, work))
+        records = sorted(pool.map(read_shard, work), key=lambda row: (row['family'], row['shard']))
     return dict(schema=1, scope=scope, source=evidence(source_item), plans=plans, records=records)
 
 

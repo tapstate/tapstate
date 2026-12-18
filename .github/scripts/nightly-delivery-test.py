@@ -736,5 +736,48 @@ class BasicCountProjectionTest(unittest.TestCase):
             counts.parse_report(raw.replace(b'errors="1"', b'errors="0"'), 'Suite')
 
 
+    def test_download_checks_observed_size_and_digest(self):
+        raw = b'zip evidence'
+        item = dict(id=7, size_in_bytes=len(raw), digest='sha256:' + sha256(raw).hexdigest())
+        popen = subprocess.Popen
+
+        def write_bytes(command, **kwargs):
+            return popen([sys.executable, '-c', 'import sys; sys.stdout.buffer.write(' + repr(payload) + ')'], **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(counts.subprocess, 'Popen', side_effect=write_bytes):
+            target = Path(directory) / 'evidence.zip'
+            payload = raw
+            counts.download('o/r', item, target, len(raw), monotonic() + 5)
+            self.assertEqual(raw, target.read_bytes())
+            for payload, reason in ((raw[:-1], 'retained digest'), (b'a' * len(raw), 'retained digest'),
+                                    (raw + b'a', 'declared size')):
+                with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                    counts.download('o/r', item, target, len(raw), monotonic() + 5)
+
+    def test_download_terminates_a_stalled_process_at_deadline(self):
+        raw = b'zip evidence'
+        item = dict(id=7, size_in_bytes=len(raw), digest='sha256:' + sha256(raw).hexdigest())
+        popen = subprocess.Popen
+        started = []
+        def stall(command, **kwargs):
+            child = popen([sys.executable, '-c', 'import time; time.sleep(10)'], **kwargs)
+            started.append(child)
+            return child
+        with tempfile.TemporaryDirectory() as directory, patch.object(counts.subprocess, 'Popen', side_effect=stall):
+            with self.assertRaises((TimeoutError, subprocess.TimeoutExpired)):
+                counts.download('o/r', item, Path(directory) / 'result.zip', len(raw), monotonic() + 1, timeout=0.1)
+        self.assertIsNotNone(started[0].returncode)
+
+    def test_catalog_repeated_rows_cannot_mask_missing_artifact(self):
+        first, second = {'id': 1}, {'id': 2}
+        with patch.object(counts.chain, 'api', side_effect=[
+                {'total_count': 2, 'artifacts': [first]},
+                {'total_count': 2, 'artifacts': [first]},
+                {'total_count': 2, 'artifacts': [second]}]) as read:
+            self.assertEqual([first, second],
+                             counts.artifacts('o/r', 3, monotonic() + 5))
+        self.assertEqual(3, read.call_count)
+
+
 if __name__ == '__main__':
     unittest.main()
