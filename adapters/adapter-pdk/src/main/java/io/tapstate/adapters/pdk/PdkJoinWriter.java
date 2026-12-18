@@ -207,7 +207,7 @@ public final class PdkJoinWriter implements AutoCloseable {
     private boolean matchesCarrier(String field, ConvertedValue expected, Object stored) {
         if (expected.value() instanceof Instant instant) return instant.equals(timestampValue(stored));
         // Binary equality includes the subtype. Never collapse native identifiers into plain text.
-        if (!keys.contains(field) || stored == null || !(expected.value() instanceof Bytes bytes)) return false;
+        if (stored == null || !(expected.value() instanceof Bytes bytes)) return false;
         var decoded = TapEventCodec.row(Map.of(field, stored), connector.conversions(), PdkRowSchema.EMPTY);
         return bytes.equals(ConvertedValue.unwrap(decoded.get(field)));
     }

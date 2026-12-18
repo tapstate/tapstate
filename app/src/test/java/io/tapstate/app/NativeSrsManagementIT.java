@@ -123,6 +123,36 @@ class NativeSrsManagementIT {
 
     @Test
     @Timeout(180)
+    void sourceDeletionRefusesAnEnabledReplicaAndPreservesItsManagementPath() throws Exception {
+        withApp("srs_source_delete", Set.of(TABLE), fixture -> {
+            String capture = (String) fixture.get(SOURCE_PATH).get("capture");
+            String path = SOURCE_PATH + "/replicas/" + TABLE + "?capture=" + capture;
+            await().atMost(BOUND).ignoreException(HttpClientErrorException.NotFound.class)
+                    .untilAsserted(() -> assertThat(fixture.get(path)).containsEntry("state", "EXCLUDED"));
+            fixture.updateReplica(TABLE, capture);
+            var original = fixture.ready(TABLE, capture);
+            var source = "/api/sources/input";
+            var etag = fixture.http().get().uri(source).retrieve().toBodilessEntity().getHeaders().getETag();
+            assertThat(etag).isNotBlank();
+            Runnable delete = () -> fixture.http().delete().uri(source).header("If-Match", etag)
+                    .header(SOURCE_PAGE_PROBE, "true").retrieve().toBodilessEntity();
+            assertThatThrownBy(delete::run).isInstanceOfSatisfying(RestClientResponseException.class, failure -> {
+                assertThat(failure.getStatusCode().value()).isEqualTo(409);
+                assertThat(failure.getResponseBodyAsString())
+                        .contains(io.tapstate.core.common.SourceErrorDefinitions.SRS_HAS_ENABLED_REPLICAS.code(), TABLE);
+            });
+            var commands = sourcePageCommands.get();
+            assertThat(commands.collectionCommands()).containsEntry("find:srs_replica_settings", 1);
+            assertThat(commands.commands()).doesNotContainKey("delete");
+            assertThat(fixture.get(path)).containsEntry("state", "READY").containsEntry("collection", original.get("collection"));
+            fixture.updateReplica(TABLE, capture, Map.of("enabled", false, "expectedKeyVersion", original.get("keyVersion")));
+            delete.run();
+            assertThatThrownBy(() -> fixture.get(source)).isInstanceOf(HttpClientErrorException.NotFound.class);
+        });
+    }
+
+    @Test
+    @Timeout(180)
     void rebuildKeepsThePhysicalReplicaAndDoesNotResetItsSibling() throws Exception {
         withApp("srs_management", Set.of(TABLE, OTHER, "returns"), false, Set.of(TABLE, OTHER), fixture -> {
             String capture = (String) fixture.get(SOURCE_PATH).get("capture");
@@ -395,8 +425,10 @@ class NativeSrsManagementIT {
                 assertThat(capture).isEqualTo(defaultCapture);
                 assertThatThrownBy(() -> fixture.updateReplica(TABLE, capture,
                         Map.of("enabled", false, "expectedKeyVersion", original.get("keyVersion"))))
-                        .isInstanceOfSatisfying(RestClientResponseException.class, failure ->
-                                assertThat(failure.getResponseBodyAsString()).contains(IoError.SRS_REPLICA_IN_USE.code()));
+                        .isInstanceOfSatisfying(RestClientResponseException.class, failure -> {
+                            assertThat(failure.getStatusCode().value()).isEqualTo(409);
+                            assertThat(failure.getResponseBodyAsString()).contains(IoError.SRS_REPLICA_IN_USE.code());
+                        });
             }
 
             fixture.command("pause");

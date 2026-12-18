@@ -8,6 +8,7 @@ import io.tapstate.core.event.Op;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.runtime.engine.join.JoinStores;
 import io.tapstate.runtime.srs.RowKeyV1;
+import io.tapstate.runtime.srs.SrsReplicaRows;
 import io.tapstate.runtime.srs.SrsRingbuffer;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SrsLogRecord;
@@ -113,16 +114,11 @@ final class JoinReplicaChanges {
             if (delta != null && !delta.completeImages()) {
                 if (base == null || !sameKey(base.get(delta.stableKey()), row.get(delta.stableKey())))
                     throw unavailable();
-                var merged = new LinkedHashMap<>(base);
-                for (String field : delta.assignments()) {
-                    if (field.contains(".") || !row.containsKey(field)) throw unavailable();
-                    merged.put(field, row.get(field));
+                try {
+                    row = SrsReplicaRows.applyVerifiedDelta(base, change, delta);
+                } catch (SrsReplicaRows.Failure invalid) {
+                    throw unavailable(invalid);
                 }
-                for (String field : delta.removals()) {
-                    if (field.contains(".")) throw unavailable();
-                    merged.remove(field);
-                }
-                row = merged;
             } else if (delta == null && base != null) {
                 var merged = new LinkedHashMap<>(base);
                 merged.putAll(row);
@@ -195,7 +191,11 @@ final class JoinReplicaChanges {
     }
 
     private TapstateException unavailable() {
+        return unavailable(null);
+    }
+
+    private TapstateException unavailable(Throwable cause) {
         return new TapstateException(IoError.SRS_CONSUMER_UNAVAILABLE,
-                Map.of("chain", prepared.inputs().get(factAlias).binding().run().miningChainId()), null);
+                Map.of("chain", prepared.inputs().get(factAlias).binding().run().miningChainId()), cause);
     }
 }

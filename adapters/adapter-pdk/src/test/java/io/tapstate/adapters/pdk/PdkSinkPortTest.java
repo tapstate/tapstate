@@ -518,6 +518,17 @@ class PdkSinkPortTest {
                 } else {
                     writer.reconcile(Map.of("id", key), 1, peers, () -> {});
                 }
+                try (var counted = new PdkJoinWriter(connector, new io.tapdata.entity.schema.TapTable("orders"),
+                        List.of("id"), List.of(), () -> {})) {
+                    if (differentSubtype) {
+                        assertThatThrownBy(() -> counted.reconcile(Map.of("id", key), 1, peers, () -> {}))
+                                .isInstanceOfSatisfying(TapstateException.class, error ->
+                                        assertThat(error.args()).containsEntry("detail", "unconfirmed target peer image"));
+                    } else {
+                        counted.reconcile(Map.of("id", key), 1, peers, () -> {});
+                        org.mockito.Mockito.verifyNoInteractions(peers);
+                    }
+                }
             }
         }
     }

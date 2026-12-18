@@ -384,7 +384,11 @@ class JoinReplicaMatchesTest {
                 java.util.Base64.getEncoder().encodeToString(io.tapstate.runtime.srs.RowKeyV1.encode(
                         Map.of("key", List.of(row.get("id")))));
         String one = identity.apply(Map.of("id", 1));
-        matches.persist(state, one, Map.of("id", 1, "code", "C7", "hub", 10));
+        var address = new ConvertedValue(Map.of("city", "London", "postal", 12), "address", "TapMapValue", null, null);
+        var originalProfile = Map.of("retired", true, "keep", "unchanged", "address", address);
+        var profile = new ConvertedValue(originalProfile, "document", "TapMapValue", null, null);
+        matches.persist(state, one, Map.of("id", 1, "code", "C7", "hub", 10,
+                "profile", interrupted ? profile : originalProfile));
         var prepared = mock(JoinReplicaPreparation.class);
         var store = mock(MongoJoinResultStore.class);
         when(prepared.results()).thenReturn(store);
@@ -397,9 +401,11 @@ class JoinReplicaMatchesTest {
         var event = new MongoJoinResultStore.Event("orders", 2, 0);
         when(store.beginEvent(event, -1)).thenReturn(true);
         Object incomingId = widerKey ? (Object) 1L : 1;
-        var row = Map.<String, Object>of("id", incomingId, "code", "C9");
+        var row = Map.<String, Object>of("id", incomingId, "code", "C9", "profile.address.city", "Paris");
         assertThat(identity.apply(row)).isEqualTo(one);
-        var delta = new RowDelta("id", invalid ? List.of("payload.nested") : List.of(), List.of("hub"));
+        var delta = invalid ? new RowDelta("id", List.of("payload.nested"), List.of("hub"))
+                : new RowDelta("id", widerKey ? List.of("profile.address.city") : List.of(),
+                        List.of("hub", "profile.retired"));
         var logged = new SrsLogRecord(null, io.tapstate.core.event.Op.UPDATE, 9, Map.of(), row, 1,
                 run.originalClaim(), 2, delta);
         var log = mock(SrsLogStore.class);
@@ -427,6 +433,14 @@ class JoinReplicaMatchesTest {
         changes.accept(incoming);
         verify(store).finishEvent(event);
         assertThat(state.fact(one)).doesNotContainKey("hub").containsEntry("code", "C7");
+        var expected = Map.of("keep", "unchanged", "address", widerKey
+                ? new ConvertedValue(Map.of("city", "Paris", "postal", 12), "address", "TapMapValue", null, null)
+                : address);
+        assertThat(state.fact(one)).doesNotContainKeys("profile.retired", "profile.address.city")
+                .containsEntry("profile", interrupted
+                        ? new ConvertedValue(expected, "document", "TapMapValue", null, null) : expected);
+        assertThat(originalProfile).containsEntry("retired", true).containsEntry("address", address);
+        assertThat(address.value()).isEqualTo(Map.of("city", "London", "postal", 12));
         var change = org.mockito.ArgumentCaptor.forClass(MongoJoinResultStore.Change.class);
         verify(store).stage(change.capture());
         assertThat(change.getValue().count()).isEqualTo(2);

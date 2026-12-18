@@ -2107,6 +2107,12 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         CompletableFuture<Void> retentionRead;
         boolean maintenanceRetirementPending;
         Owner(CapturePreparation prepared,WorkloadClaim initial) { this.prepared=prepared;this.initial=initial;this.fence=WorkloadClaimFence.from(initial); }
+        void sourceDemandRemoved() {
+            demandRevision++;
+            retireToTrim = sourceDemand.isEmpty();
+            // Retained consumers also contribute demand. Recheck them outside the coordinator monitor.
+            nextDemandCheck = System.nanoTime();
+        }
         void finishCheckpointingForRetirement() {
             if (ended.get() || drainingReports() || physical == null || !physical.live.get()) return;
             try {
@@ -2763,8 +2769,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             synchronized (this) {
                 for (var owner : owners.values()) {
                     if (owner.sourceDemand.keySet().removeIf(id -> !enabledIds.contains(id))) {
-                        owner.demandRevision++;
-                        owner.retireToTrim = owner.sourceDemand.isEmpty();
+                        owner.sourceDemandRemoved();
                     }
                 }
             }
@@ -2825,7 +2830,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         }
         if (owner.ended.get() || owner.stopping || !original.equals(owner.prepared)) return;
         for (var other : owners.values()) {
-            if (other != owner && other.sourceDemand.remove(source.id()) != null) other.demandRevision++;
+            if (other != owner && other.sourceDemand.remove(source.id()) != null) other.sourceDemandRemoved();
         }
         var selectedTables = new HashSet<>(selected.tables());
         if (replicas != null) selectedTables.addAll(replicas.enabledTables(source.id(), original.captureId()));

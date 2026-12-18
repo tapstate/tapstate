@@ -1284,6 +1284,11 @@ class MongoConfigurationArtifactStoreIT {
                         assertThat(rejected.code()).isEqualTo(IoError.SRS_LOG_HAS_RUNNING_CONSUMERS);
                         assertThat(rejected.args()).containsEntry("pipelines", List.of("flow"));
                     });
+            assertThatThrownBy(() -> domain.artifacts().delete("src", enabledHash))
+                    .isInstanceOfSatisfying(TapstateException.class, rejected -> {
+                        assertThat(rejected.code()).isEqualTo(IoError.SRS_LOG_HAS_RUNNING_CONSUMERS);
+                        assertThat(rejected.args()).containsEntry("pipelines", List.of("flow"));
+                    });
             assertThat(domain.artifacts().get("src")).hasValueSatisfying(saved ->
                     assertThat(((io.tapstate.core.model.SourceResource) saved).srsEnabled()).isTrue());
             assertThat(revision(database)).isEqualTo(before);

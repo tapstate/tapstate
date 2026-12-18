@@ -3,6 +3,7 @@ package io.tapstate.runtime.srs;
 import io.tapstate.core.common.TapstateErrorCode;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.Bytes;
+import io.tapstate.core.event.ConvertedValue;
 import io.tapstate.core.event.Envelope;
 import io.tapstate.core.event.Op;
 import io.tapstate.core.event.RowDelta;
@@ -220,8 +221,13 @@ public final class SrsReplicaRows {
                 || !sameIdentity(event.before().get(key), event.after().get(key))) {
             throw new Failure(Reason.PREDECESSOR_UNAVAILABLE, List.of(key), null);
         }
-        var after = new LinkedHashMap<>(event.before());
-        applyDelta(after, event, delta, null, List.of(key));
+        return applyVerifiedDelta(event.before(), event, delta);
+    }
+
+    /** Apply only the attested paths to a caller-verified predecessor, preserving its nested maps. */
+    public static Map<String, Object> applyVerifiedDelta(Map<String, Object> predecessor, Envelope event, RowDelta delta) {
+        var after = new LinkedHashMap<>(predecessor);
+        applyDelta(after, event, delta, null, List.of(delta.stableKey()));
         return after;
     }
 
@@ -253,15 +259,22 @@ public final class SrsReplicaRows {
         if (row.containsKey(path)) throw new Failure(Reason.DELTA_SEMANTICS_UNPROVEN, keyFields, null);
         Object original = row.get(head);
         var branch = new LinkedHashMap<String, Object>();
-        if (original instanceof Map<?, ?> object) {
-            object.forEach((key, entry) -> branch.put((String) key, entry));
+        Object payload = original instanceof ConvertedValue carrier ? carrier.value() : original;
+        if (payload instanceof Map<?, ?> object) {
+            object.forEach((key, entry) -> {
+                if (!(key instanceof String name)) throw new Failure(Reason.DELTA_SEMANTICS_UNPROVEN, keyFields, null);
+                branch.put(name, entry);
+            });
         } else if (row.containsKey(head)) {
             throw new Failure(Reason.DELTA_SEMANTICS_UNPROVEN, keyFields, null);
         } else if (remove) {
             return;
         }
         applyPath(branch, path.substring(head.length() + 1), value, remove, keyFields);
-        row.put(head, branch);
+        row.put(head, original instanceof ConvertedValue carrier
+                ? new ConvertedValue(branch, carrier.originType(), carrier.valueKind(),
+                        carrier.typeDescription(), carrier.temporalDescription())
+                : branch);
     }
 
     private Envelope insert(Envelope event, Evidence evidence) {

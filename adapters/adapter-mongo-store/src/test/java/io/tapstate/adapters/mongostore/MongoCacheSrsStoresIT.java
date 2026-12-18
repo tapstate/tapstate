@@ -1438,6 +1438,13 @@ class MongoCacheSrsStoresIT {
             assertThatThrownBy(() -> f.configuration.artifacts().replace(source.id(), sourceHash, disabled))
                     .isInstanceOfSatisfying(TapstateException.class,
                     error -> assertThat(error.code()).isEqualTo(StoreError.SRS_HAS_ENABLED_REPLICAS));
+            assertThatThrownBy(() -> f.configuration.artifacts().delete(source.id(), sourceHash))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(StoreError.SRS_HAS_ENABLED_REPLICAS);
+                        assertThat(error.args()).containsEntry("tables", List.of("orders"));
+                    });
+            assertThat(f.configuration.artifacts().get(source.id())).isPresent();
+            assertThat(config.get(id)).contains(enabled);
             assertThat(config.compareAndSave(id, before, false, selected)).isEmpty();
             long after = ConfigurationVersion.revision(revision.find().first());
             assertThat(config.requestRebuild(enabled, before)).isEmpty();

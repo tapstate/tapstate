@@ -155,6 +155,8 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
             if ("source".equals(stored.get("kind"))) {
                 MongoSourceIdentity.requireWritable(MongoSourceIdentitySchema.read(session, database,
                         ciphers.current().activeKeyId()), stored, id);
+                MongoSrsReplicaSettingsStore.refuseSourceShutdown(session, database, id);
+                refuseLiveSharedReaders(session, id);
             }
             requireClearingInputsUnchanged(session, List.of(), Set.of(id));
             requireRebuildDependenciesUnchanged(session, Set.of(id), "pipeline".equals(stored.get("kind")));

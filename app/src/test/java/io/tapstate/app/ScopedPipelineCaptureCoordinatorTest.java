@@ -387,6 +387,48 @@ class ScopedPipelineCaptureCoordinatorTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @SuppressWarnings("unchecked")
+    void movingSourceDemandRetiresOnlyTheLastUnneededOwner(boolean shared) {
+        try (var f = new Fixture(ReadMode.CDC_ONLY)) {
+            var selected = SourceCaptureResolution.of(f.source);
+            var prepared = ((CaptureCreationResult.AlreadyIssued) f.configuration.issueFirstCreate(null)).preparation();
+            var held = ownedShared(f);
+            var artifact = f.connectors.resolve("fixture");
+            when(f.connectors.resolveCaptureStartup("fixture")).thenReturn(artifact);
+            when(f.configuration.issueForSource(eq(BUSINESS), eq(f.source.id()), anyString(), anyString(), any()))
+                    .thenReturn(new CaptureCreationResult.AlreadyIssued(prepared));
+            var coordinator = f.coordinator;
+            synchronized (coordinator) {
+                Object former = ownerOf(f, held);
+                Object replacement = org.springframework.test.util.ReflectionTestUtils.invokeMethod(coordinator,
+                        "newOwner", prepared, new CaptureOwnership.Permit(true, f.capture));
+                var demand = (Map<String, ScopedPipelineCaptureCoordinator.SourceLogDemand>)
+                        org.springframework.test.util.ReflectionTestUtils.getField(former, "sourceDemand");
+                var original = new ScopedPipelineCaptureCoordinator.SourceLogDemand(Set.of("orders"), 7);
+                demand.put(f.source.id(), original);
+                if (shared) demand.put("sibling", original);
+                held.run().stopCapture("flow", false);
+                verify(held.tail(), never()).close();
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(coordinator, "admitSourceLog", f.source, selected);
+                assertThat(demand).doesNotContainKey(f.source.id());
+                assertThat(org.springframework.test.util.ReflectionTestUtils.getField(replacement, "sourceDemand"))
+                        .asInstanceOf(org.assertj.core.api.InstanceOfAssertFactories.MAP).containsKey(f.source.id());
+                if (shared) {
+                    assertThat(demand).containsEntry("sibling", original);
+                    assertThat(org.springframework.test.util.ReflectionTestUtils.getField(former, "retireToTrim")).isEqualTo(false);
+                    verify(f.ownership, never()).release(held.claim());
+                } else {
+                    org.springframework.test.util.ReflectionTestUtils.invokeMethod(coordinator, "maintainOwner", former);
+                    verify(held.tail()).close();
+                    verify(f.ownership).release(held.claim());
+                }
+                verify(f.ownership, never()).release(f.capture);
+            }
+        }
+    }
+
     private static Object ownerOf(Fixture fixture, OwnedShared held) {
         synchronized (fixture.coordinator) {
             var owners = (Map<?, ?>) org.springframework.test.util.ReflectionTestUtils.getField(fixture.coordinator, "owners");

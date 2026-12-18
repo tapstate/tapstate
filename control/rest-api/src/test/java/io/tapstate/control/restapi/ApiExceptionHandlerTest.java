@@ -98,6 +98,25 @@ class ApiExceptionHandlerTest {
     }
 
     @Test
+    void srsRefusalsHaveActionableClientStatuses() {
+        var parameters = Map.<String, Object>of("source", "orders", "id", "orders", "table", "items",
+                "tables", List.of("items"), "pipeline", "flow", "pipelines", List.of("flow"));
+        var assertions = new java.util.ArrayList<org.junit.jupiter.api.function.Executable>();
+        for (var code : List.of(IoError.SRS_REPLICA_IN_USE, IoError.SRS_LOG_HAS_RUNNING_CONSUMERS,
+                IoError.SRS_SOURCE_LOG_DISABLED, IoError.SRS_REPLICA_KEY_REQUIRED, IoError.SRS_REPLICA_IMAGE_UNPROVEN,
+                new StubCode(io.tapstate.core.common.SourceErrorDefinitions.SRS_HAS_ENABLED_REPLICAS.code()))) {
+            assertions.add(() -> {
+                var response = handler.handle(new TapstateException(code, parameters, null));
+                assertThat(response.getBody().code()).isEqualTo(code.code());
+                assertThat(response.getStatusCode()).as(code.code()).isEqualTo(
+                        code == IoError.SRS_REPLICA_IMAGE_UNPROVEN || code == IoError.SRS_REPLICA_KEY_REQUIRED
+                                ? HttpStatus.BAD_REQUEST : HttpStatus.CONFLICT);
+            });
+        }
+        org.junit.jupiter.api.Assertions.assertAll(assertions);
+    }
+
+    @Test
     void clearingPipelineInputRefusalNamesThePipelineAndResource() {
         var params = Map.<String, Object>of("pipeline", "flow", "id", "source");
         var refused = handler.handle(new TapstateException(IoError.CLEARING_PIPELINE_INPUT_CONFLICT, params, null));
