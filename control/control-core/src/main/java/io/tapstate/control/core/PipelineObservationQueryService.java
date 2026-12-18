@@ -169,6 +169,19 @@ public final class PipelineObservationQueryService {
                 status.observedAt(), null, List.of(), status.observedState(), status.lastIncrementalEvent()), item.id()));
     }
 
+    /** The current plan can outlive its retained lifecycle observation during a clearing stop. */
+    public record ClearingPlan(ExecutionPlan plan, List<String> awaitingRebalance) { }
+
+    public Optional<ClearingPlan> findClearingPlan(PipelineCatalogItem item) {
+        var status = item.status();
+        if (status.stopState() != PipelineCatalogItem.StopState.CLEARING
+                || status.state() != PipelineCatalogItem.DisplayState.STOPPED) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(plans.current(List.of(item.id())).get(item.id()))
+                .map(plan -> new ClearingPlan(plan, plan.notPlannedFor(members.get())));
+    }
+
     Map<String, PipelineStatus> findStatuses(List<String> ids) {
         var result = new java.util.HashMap<String, PipelineStatus>();
         observations.readAll(ids).forEach((id, value) -> result.put(id, statusOf(value)));

@@ -7,10 +7,12 @@ import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.bson.Document;
 import org.testcontainers.containers.MongoDBContainer;
 import org.testcontainers.utility.DockerImageName;
@@ -97,14 +99,13 @@ final class ClearStateCompletionInterleaving implements AutoCloseable {
                 .collect(java.util.stream.Collectors.joining(System.lineSeparator()));
     }
 
-    void observed(ControlPlane control) {
+    void observed(ControlPlane control, Consumer<Map<String, Object>> verifyStatus) {
         if (held == null) return;
         var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(client.getDatabase(storage.cacheDatabase()));
         assertThat(observations.find(new Document("pipelineId", pipeline).append("_id.scope.stateGeneration", 1L)
                 .append("state", "STOPPED")).first())
                 .as("the original generation still has a stored STOPPED observation").isNotNull();
-        assertThat(control.pipelineStatus(pipeline))
-                .containsEntry("displayState", "STOPPING").doesNotContainKey("observedState");
+        verifyStatus.accept(control.pipelineStatus(pipeline));
         var pending = SystemCollections.PIPELINE_INTENTS.on(client.getDatabase(storage.configurationDatabase()))
                 .find(new Document("_id", pipeline)).first();
         assertThat(pending).containsEntry("stateGeneration", 1L).containsEntry("purgeState", true);
