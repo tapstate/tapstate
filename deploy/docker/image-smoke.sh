@@ -105,29 +105,128 @@ trap 'cleanup' EXIT
 health_of() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null || echo gone; }
 is_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || echo false)" = "true" ]; }
 
+clear_failed_central_markers() {
+  local repository="$1" log_file="$2"
+  python3 - "$repository" "$log_file" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+repository, log_path = map(Path, sys.argv[1:])
+urls = {
+    url.rstrip("/").replace(":", r"\:")
+    for url in re.findall(
+        r"^\[ERROR\].*from/to central \(([^)]+)\)",
+        log_path.read_text(errors="replace"),
+        re.M,
+    )
+}
+if not urls or not repository.is_dir():
+    sys.exit(0)
+
+url_alt = "(?:" + "|".join(re.escape(u) for u in sorted(urls)) + ")"
+artifact_key_re = re.compile(
+    r"^(?:@default-[^=]+-)?" + url_alt + r"/?\.(?:lastUpdated|error)$"
+)
+metadata_key_re = re.compile(
+    r"^(?:central\.)?maven-metadata-central\.xml(?:/@default-[^=]+-" + url_alt + r"/?)?\.(?:lastUpdated|error)$"
+)
+
+def strip_failed_entries(marker, key_re):
+    lines = marker.read_text(errors="replace").splitlines(keepends=True)
+    has_error = False
+    for line in lines:
+        if "=" not in line or line.lstrip().startswith("#"):
+            continue
+        key, _, value = line.partition("=")
+        if key_re.match(key) and key.endswith(".error") and value.strip():
+            has_error = True
+            break
+    if not has_error:
+        return
+    kept = []
+    for line in lines:
+        if "=" in line and not line.lstrip().startswith("#"):
+            key, _, _ = line.partition("=")
+            if key_re.match(key):
+                continue
+        kept.append(line)
+    if any(line.strip() and not line.lstrip().startswith("#") for line in kept):
+        marker.write_text("".join(kept))
+    else:
+        marker.unlink()
+
+had_error = False
+for pattern, key_re in (("*.lastUpdated", artifact_key_re), ("resolver-status.properties", metadata_key_re)):
+    for marker in repository.rglob(pattern):
+        try:
+            strip_failed_entries(marker, key_re)
+        except OSError as exc:
+            print(f"Warning: could not update Maven marker {marker}: {exc}", file=sys.stderr)
+            had_error = True
+
+sys.exit(1 if had_error else 0)
+PY
+}
+
 run_image_maven() {
-  local remaining
-  if [[ -z ${TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS:-} ]]; then
-    "$@" -q
-    return
+  local remaining attempt=1 max_attempts=3 status=0 delay=0 log_file="$WORK/image-smoke-maven.log"
+  local maven_repo="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:-$HOME/.m2/repository}"
+  local -a maven_cmd=(
+    "$@" -B -ntp
+    -Daether.transport.http.connectTimeout=10000
+    -Daether.transport.http.requestTimeout=60000
+    -Daether.transport.http.retryHandler.count.central=2
+    -Daether.transport.http.retryHandler.intervalMax.central=30000
+  )
+  if [[ -n ${TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS:-} ]]; then
+    maven_cmd+=(
+      --settings "$TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS"
+      -Dmaven.repo.local="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:?Maven dependency cache path is required}"
+    )
   fi
 
-  remaining=$(( maven_deadline - SECONDS ))
-  if (( remaining <= 0 )); then
-    red "Image smoke Maven build exceeded its ${maven_budget_minutes}-minute budget" >&2
-    return 124
-  fi
-  # Give active transfers time to finish while bounding stalled requests and server backoff.
-  local started=$SECONDS
-  bold "Running Maven ${!#} (${remaining}s left in the Maven budget)"
-  timeout --verbose --kill-after=10s "${remaining}s" "$@" -B -ntp \
-    --settings "$TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS" \
-    -Dmaven.repo.local="${TAPSTATE_IMAGE_SMOKE_MAVEN_REPOSITORY:?Maven dependency cache path is required}" \
-    -Daether.transport.http.connectTimeout=10000 \
-    -Daether.transport.http.requestTimeout=60000 \
-    -Daether.transport.http.retryHandler.count.central=2 \
-    -Daether.transport.http.retryHandler.intervalMax.central=30000 || return
-  bold "Maven ${!#} completed in $(( SECONDS - started ))s"
+  while true; do
+    remaining=$(( maven_deadline - SECONDS ))
+    if (( remaining <= 0 )); then
+      red "Image smoke Maven build exceeded its ${maven_budget_minutes}-minute budget" >&2
+      return 124
+    fi
+    # Give active transfers time to finish while bounding stalled requests and server backoff.
+    local started=$SECONDS
+    bold "Running Maven ${!#} (attempt ${attempt}/${max_attempts}, ${remaining}s left in the Maven budget)"
+    set +e
+    if [[ -n ${TAPSTATE_IMAGE_SMOKE_MAVEN_SETTINGS:-} ]] || command -v timeout >/dev/null 2>&1; then
+      timeout --verbose --kill-after=10s "${remaining}s" "${maven_cmd[@]}" 2>&1 | tee "$log_file"
+    else
+      "${maven_cmd[@]}" 2>&1 | tee "$log_file"
+    fi
+    status=${PIPESTATUS[0]}
+    set -e
+    if (( status == 0 )); then
+      bold "Maven ${!#} completed in $(( SECONDS - started ))s"
+      return 0
+    fi
+    if (( status == 124 || attempt >= max_attempts )) || {
+      (( status == 137 )) && grep -Eq '^g?timeout: sending signal KILL to command ' "$log_file"
+    }; then
+      return "$status"
+    fi
+    if ! grep -Eq '^\[ERROR\].*from/to central \([^)]*\).*(Premature end of Content-Length|Connection reset|Read timed out|Connect timed out|Remote host terminated|Unexpected end of file|Connection closed|([Ss]tatus code|HTTP Status):[[:space:]]*(408|429|500|502|503|504)([^[:digit:]]|$))' "$log_file"; then
+      return "$status"
+    fi
+    delay=$(( attempt * 5 ))
+    remaining=$(( maven_deadline - SECONDS ))
+    if (( remaining <= delay )); then
+      return "$status"
+    fi
+    if ! clear_failed_central_markers "$maven_repo" "$log_file"; then
+      red "Warning: failed to clear some Central retry markers; continuing retry" >&2
+    fi
+    bold "Transient Central transfer failure on Maven ${!#}; retrying in ${delay}s (attempt $((attempt + 1))/${max_attempts})"
+    sleep "$delay"
+    attempt=$(( attempt + 1 ))
+  done
 }
 
 if [[ $DO_BUILD -eq 1 ]]; then

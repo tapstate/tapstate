@@ -1263,7 +1263,8 @@ jobs:
         if: ${{ needs.shard-plan.outputs.docs-only != 'true' && (matrix.arch == 'amd64') }}
         with:
           path: ${{ runner.temp }}/image-smoke-m2
-          key: image-smoke-maven-v1-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('**/pom.xml', '.mvn/**', '.github/scripts/connector-maven-inputs.py', '.github/workflows/ci.yml') }}
+          key: image-smoke-maven-v1-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('**/pom.xml', '.mvn/**', '.github/scripts/connector-maven-inputs.py') }}
+          restore-keys: image-smoke-maven-v1-${{ runner.os }}-${{ matrix.arch }}-
       - name: Verify exact Java build
         if: needs.shard-plan.outputs.docs-only != 'true'
         shell: bash
