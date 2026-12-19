@@ -78,19 +78,23 @@ class IdlePipelineObservationIT {
                 var observations = client.getDatabase(storage.cacheDatabase()).getCollection("pipeline_observation");
                 Date first = awaitObservation(observations, new Date(0));
                 Date warm = awaitObservation(observations, first);
-                ((InProcessServer) server).inspectStorageNow();
                 var configuration = client.getDatabase(storage.configurationDatabase());
-                var envelope = new Document("$or", List.of(new Document("command.aggregate", "configuration_version"),
-                        new Document("command.find", "serve_definitions")));
+                var combinedCheck = new Document("command.aggregate", "configuration_version");
+                var unrelatedRead = new Document("command.find", "serve_definitions");
+                var envelope = new Document("$or", List.of(combinedCheck, unrelatedRead));
                 configuration.runCommand(new Document("profile", 1).append("filter", envelope));
                 Date sampled;
                 try {
-                    sampled = warm;
-                    for (int i = 0; i < 4; i++) sampled = awaitObservation(observations, sampled);
                     var profile = configuration.getCollection("system.profile");
-                    assertThat(profile.countDocuments(new Document("command.aggregate", "configuration_version")))
+                    Await.until("automatic storage inspection enables the combined CONFIG end check", Duration.ofSeconds(30),
+                            () -> profile.countDocuments(combinedCheck) > 0, () -> "no combined CONFIG check observed");
+                    sampled = awaitObservation(observations, warm);
+                    long combinedBefore = profile.countDocuments(combinedCheck);
+                    long unrelatedBefore = profile.countDocuments(unrelatedRead);
+                    for (int i = 0; i < 4; i++) sampled = awaitObservation(observations, sampled);
+                    assertThat(profile.countDocuments(combinedCheck) - combinedBefore)
                             .as("idle publication uses the combined CONFIG end check").isGreaterThanOrEqualTo(2);
-                    assertThat(profile.countDocuments(new Document("command.find", "serve_definitions")))
+                    assertThat(profile.countDocuments(unrelatedRead) - unrelatedBefore)
                             .as("warm observations do not repeatedly look up unrelated artifact types").isLessThanOrEqualTo(2);
                 } finally {
                     configuration.runCommand(new Document("profile", 0).append("filter", "unset"));
