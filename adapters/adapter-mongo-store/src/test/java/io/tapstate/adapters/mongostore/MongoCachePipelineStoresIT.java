@@ -1157,6 +1157,70 @@ class MongoCachePipelineStoresIT {
         });
     }
 
+    @Test void stoppedObservationStaysVisibleAcrossClaimChangesOnReadViewsButNotActiveStopReservation() {
+        withFixture(f -> {
+            var states = f.domain().pipelineStates(SCOPE, f.fence(), ACTIVE);
+            assertThat(states.compareAndSwap("orders", 0, "STOPPED", AT)).isInstanceOf(CasOutcome.Applied.class);
+            var watermark = new io.tapstate.core.lifecycle.LastIncrementalEvent(AT, Map.of("input", AT));
+            var stopped = new Observation("orders", PipelineState.STOPPED, Map.of(), Map.of(),
+                    Map.of("input", "pos-1"), null, AT, List.of(), null, watermark);
+            f.domain().pipelineObservations(SCOPE, f.fence(), ACTIVE).save(stopped, 1);
+
+            var claims = f.domain().workloadClaims(BUSINESS);
+            assertThat(claims.release(claims.read(KEY).orElseThrow().claim())).isTrue();
+            var reacquired = claims.acquirePipeline(SCOPE, new WorkloadOwner("node-b", "boot-b"), 1, Duration.ofSeconds(30));
+            assertThat(reacquired.acquired()).isTrue();
+            var next = WorkloadClaimFence.from(reacquired.claim());
+            assertThat(next.claimGeneration()).isGreaterThan(f.fence().claimGeneration());
+
+            // Read-only catalog batch and unfenced reads keep the confirmed STOPPED observation across claim changes.
+            assertThat(f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true).get("orders").observation())
+                    .contains(stopped);
+            assertThat(f.domain().pipelineObservations(SCOPE).read("orders")).contains(stopped);
+            // Fenced writer reads stay exact-key so republishStopped keeps its original copy semantics.
+            assertThat(f.domain().pipelineObservations(SCOPE, next, ACTIVE).read("orders")).isEmpty();
+
+            // A higher-execution STOPPED observation on the same epoch is never selected by an earlier claim.
+            var table = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(f.database());
+            var baseDoc = table.find().first();
+            var futureDoc = new Document(baseDoc);
+            futureDoc.put("_id", new Document(baseDoc.get("_id", Document.class))
+                    .append("claimGeneration", next.claimGeneration() + 2)
+                    .append("executionGeneration", next.executionGeneration() + 2));
+            futureDoc.put("observedAt", Date.from(AT.plusSeconds(30)));
+            futureDoc.put("positions", new Document("input", "future"));
+            table.insertOne(futureDoc);
+            assertThat(f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true).get("orders").observation())
+                    .contains(stopped);
+            assertThat(f.domain().pipelineObservations(SCOPE).read("orders")).contains(stopped);
+
+            // Advancing execution generation before leaving STOPPED still reuses the epoch's STOPPED observation.
+            var refusedStart = WorkloadClaimFence.from(claims.advanceExecution(reacquired.claim(), 1, Set.of("node-b")).orElseThrow());
+            assertThat(f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true).get("orders").observation())
+                    .contains(stopped);
+            assertThat(f.domain().pipelineObservations(SCOPE, refusedStart, ACTIVE).read("orders")).isEmpty();
+
+            // An active (uncompleted) stop reservation suppresses reuse of a pre-reservation STOPPED observation.
+            var nextStates = (StateStore.StopReservations) f.domain().pipelineStates(SCOPE, refusedStart, ACTIVE);
+            var expectedStop = nextStates.readStop("orders");
+            var permit = new StopReservation.StopPermit(1, 2, UUID.randomUUID());
+            var reservation = new StopReservation(permit, new StopReservation.Subject(1L, SCOPE, refusedStart), 0L, false);
+            assertThat(nextStates.reserveStop("orders", expectedStop, reservation)).isInstanceOf(CasOutcome.Applied.class);
+            var closingDoc = new Document(baseDoc);
+            closingDoc.put("_id", new Document(baseDoc.get("_id", Document.class))
+                    .append("epoch", 2L)
+                    .append("claimGeneration", next.claimGeneration()));
+            closingDoc.put("observedAt", Date.from(AT.plusSeconds(5)));
+            closingDoc.put("positions", new Document("input", "pos-before-close"));
+            table.insertOne(closingDoc);
+            var closingReading = f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true).get("orders").observation().orElseThrow();
+            assertThat(closingReading.state()).isEqualTo(PipelineState.STOPPED);
+            assertThat(closingReading.observedAt()).isNull();
+            assertThat(closingReading.positions()).isEmpty();
+            assertThat(closingReading.lastIncrementalEvent()).isNull();
+        });
+    }
+
     @Test void aTransientRetryRetainsTheOriginalGuardAndDoesNotCommitAfterRevocation() {
         withFixture(f -> {
             var active = new AtomicBoolean(true); var failed = new AtomicInteger(); var writes = new AtomicInteger();

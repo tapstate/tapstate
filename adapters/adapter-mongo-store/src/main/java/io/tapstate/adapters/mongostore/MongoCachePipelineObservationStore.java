@@ -37,6 +37,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
     private static final String SCOPE = "scope";
     private static final String CLAIM_GENERATION = "claimGeneration";
     private static final String EXECUTION_GENERATION = "executionGeneration";
+    private static final String ID_EXECUTION_GENERATION = "_id." + EXECUTION_GENERATION;
     private static final String TOPOLOGY_REVISION = "topologyRevision";
     private static final String STATE = "state";
 
@@ -55,6 +56,10 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         }
         io.tapstate.core.lifecycle.ObservationFailure terminalFailure() {
             return actual() == PipelineState.FAILED ? MongoTerminalFailure.read(state, claim, epoch()) : null;
+        }
+        boolean closing() {
+            var reservation = MongoStopReservation.read(state);
+            return reservation != null && !reservation.completed();
         }
     }
 
@@ -97,7 +102,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
             var row = collection().find(session, new Document("_id", reading.key())).first();
             var selected = new HashMap<Object, Document>();
             if (row != null) selected.put(reading.key(), row);
-            var terminal = terminalDetails(session, access, List.of(reading), selected);
+            var terminal = terminalDetails(session, access, List.of(reading), selected, access.originalClaim() == null);
             return select(reading, row, terminal.get(pipelineId));
         });
     }
@@ -205,7 +210,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
                     .append(EXECUTION_GENERATION, original.executionGeneration())
                     .append(TOPOLOGY_REVISION, original.topologyRevision());
             var filter = new Document("_id", new Document("$gte", lower).append("$lt", upper))
-                    .append(STATE, PipelineState.STOPPED.name()).append("_id.executionGeneration", original.executionGeneration());
+                    .append(STATE, PipelineState.STOPPED.name()).append(ID_EXECUTION_GENERATION, original.executionGeneration());
             var retained = collection.find(session, filter).sort(new Document("_id", -1)).first();
             if (retained == null) return Optional.empty();
             var stopped = decode(access, retained, retained.get("_id", Document.class)).orElseThrow();
@@ -222,8 +227,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
 
     static Optional<Observation> select(Reading reading, Document row, Document terminal) {
         var actual = reading.actual();
-        var reservation = MongoStopReservation.read(reading.state());
-        boolean closing = reservation != null && !reservation.completed();
+        boolean closing = reading.closing();
         if (actual == PipelineState.RUNNING && !reading.live() && !closing) return Optional.empty();
         var current = decode(reading.access(), row, reading.key()).filter(value -> value.state() == actual);
         var failure = reading.terminalFailure();
@@ -286,14 +290,17 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
     }
 
     static Map<String, Document> terminalDetails(ClientSession session, MongoCachePipelineAccess access,
-            List<Reading> readings, Map<Object, Document> current) {
+            List<Reading> readings, Map<Object, Document> current, boolean includeStopped) {
         var filters = new java.util.ArrayList<Document>();
         for (var reading : readings) {
             var state = reading.actual();
-            if ((state != PipelineState.FAILED && state != PipelineState.COMPLETED)
+            boolean reusableStopped = includeStopped && state == PipelineState.STOPPED && !reading.closing();
+            if ((!reusableStopped && state != PipelineState.FAILED && state != PipelineState.COMPLETED)
                     || hasTerminalDetails(reading, state, current.get(reading.key()))) continue;
             var filter = scopeEpoch(reading.access(), reading.epoch()).append(STATE, state.name());
             if (state == PipelineState.FAILED) filter.append("failure", new Document("$type", "object"));
+            else if (state == PipelineState.STOPPED)
+                filter.append(ID_EXECUTION_GENERATION, new Document("$lte", reading.claim().getLong(EXECUTION_GENERATION)));
             else filter.append("$or", List.of(new Document("initialLoad", new Document("$type", "object")),
                     new Document("snapshot", new Document("$exists", true).append("$ne", new Document()))));
             filters.add(filter);
@@ -302,7 +309,9 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         var result = new HashMap<String, Document>();
         for (var row : SystemCollections.CACHE_PIPELINE_OBSERVATION.on(access.database).aggregate(session, List.of(
                 new Document("$match", new Document("$or", filters)),
-                new Document("$sort", new Document("_id.claimGeneration", -1).append("_id.executionGeneration", -1)),
+                new Document("$sort", new Document("_id.claimGeneration", -1)
+                        .append(ID_EXECUTION_GENERATION, -1)
+                        .append("_id.topologyRevision", -1)),
                 new Document("$group", new Document("_id", "$pipelineId").append("row", new Document("$first", "$$ROOT"))))))
             result.put(row.getString("_id"), row.get("row", Document.class));
         return result;
@@ -310,6 +319,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
 
     private static boolean hasTerminalDetails(Reading reading, PipelineState state, Document exact) {
         if (exact == null || !state.name().equals(exact.get(STATE))) return false;
+        if (state == PipelineState.STOPPED) return true;
         if (state == PipelineState.FAILED) return exact.containsKey("failure") || reading.terminalFailure() != null;
         return exact.containsKey("initialLoad") || exact.get("snapshot") instanceof Document snapshot && !snapshot.isEmpty();
     }
