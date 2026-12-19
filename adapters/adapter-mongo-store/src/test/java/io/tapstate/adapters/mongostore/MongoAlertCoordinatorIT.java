@@ -1327,6 +1327,21 @@ class MongoAlertCoordinatorIT {
             });
             assertThat(plan.schedules()).singleElement()
                     .satisfies(row -> assertThat(row.value().key()).isEqualTo(activeKey));
+
+            var dueSchedules = f.store.dueSchedules(T.plusSeconds(1), null, 10);
+            assertThat(dueSchedules.isolatedRecords()).isFalse();
+            assertThat(dueSchedules.rows()).singleElement()
+                    .satisfies(row -> assertThat(row.value().key()).isEqualTo(activeKey));
+
+            var unknownKey = new AlertSchedule.Key(SCOPE, activeKey.kind(), "unknown-v999",
+                    activeKey.subjectIncarnation(), activeKey.routeId(), activeKey.routeIncarnation(),
+                    activeKey.channelType(), activeKey.receiverIncarnation(), activeKey.targetId());
+            var unknownRow = new Document(MongoAlertScheduleCodec.write(activeRoot, 1))
+                    .append("_id", MongoAlertScheduleCodec.key(unknownKey))
+                    .append("formatVersion", 999);
+            SystemCollections.ALERT_NOTIFICATION_SCHEDULES.on(f.db).insertOne(unknownRow);
+            assertThat(f.store.dueSchedules(T.plusSeconds(1), null, 10).isolatedRecords()).isTrue();
+            SystemCollections.ALERT_NOTIFICATION_SCHEDULES.on(f.db).deleteOne(new Document("_id", unknownRow.get("_id")));
         });
     }
 

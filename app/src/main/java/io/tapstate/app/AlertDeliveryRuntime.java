@@ -7,6 +7,7 @@ import io.tapstate.spi.store.AlertStore;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 /** Bounded dispatch in the admitted business context. Only a newly committed permit can invoke IO. */
@@ -30,7 +31,8 @@ final class AlertDeliveryRuntime implements AutoCloseable {
     private final Set<String> running=ConcurrentHashMap.newKeySet();
     private final Map<String,Pending> pending=new ConcurrentHashMap<>();
     private final Map<String,Integer> byChannel=new HashMap<>();
-    private final Object shutdownLock = new Object();
+    private final AtomicBoolean closed=new AtomicBoolean();
+    private final Object scheduling=new Object();
     private final ExecutorService cancellation=new ThreadPoolExecutor(0,1,100,TimeUnit.MILLISECONDS,
             new LinkedBlockingQueue<>(),task->ShutdownAwait.daemon(task,"alert-delivery-stop"));
     private CompletableFuture<Void> cancelled,channelsClosed;
@@ -56,18 +58,16 @@ final class AlertDeliveryRuntime implements AutoCloseable {
     }
 
     /** Capability inspection is local and never opens a channel or resolves private material. */
-    boolean supportsForManagement(AlertIntent.Frozen frozen){return !scheduler.isClosed()&&channels.supports(frozen);}
+    boolean supportsForManagement(AlertIntent.Frozen frozen){return !closed.get()&&channels.supports(frozen);}
     synchronized void tick(){tickIdle();}
 
     private synchronized boolean tickIdle() {
-        if (scheduler.isClosed()) {
+        if (closed.get()) {
             return false;
         }
         try {
             active.run();
-            for (var result : List.copyOf(pending.values())) {
-                persist(result);
-            }
+            for(var result:List.copyOf(pending.values())) persist(result);
             renew();
             if (pending.isEmpty() && running.isEmpty() && store.deliveryIntentsEmpty()) {
                 active.run();
@@ -168,7 +168,7 @@ final class AlertDeliveryRuntime implements AutoCloseable {
                     var channel=channels.open(f,material,prepared);
                     cleanupChannels.add(channel);
                     try {
-                        calls.put(key,channel);active.run();if(scheduler.isClosed()||!clock.instant().isBefore(permit.deadline()))return;
+                        calls.put(key,channel);active.run();if(closed.get()||!clock.instant().isBefore(permit.deadline()))return;
                         result=channel.send(request(granted.value(),permit));
                     }finally{closeChannel(channel);}
                 }finally{calls.remove(key);}
@@ -176,11 +176,11 @@ final class AlertDeliveryRuntime implements AutoCloseable {
             var receipt=new Pending(identity,permit,result,placeholder.jitter());
             pending.put(key,receipt);persist(receipt);
         }catch(InterruptedException cancelled){Thread.currentThread().interrupt();}
-        catch(TapstateException unavailable){failure.set(new Failure(unavailable.code().code(),Map.of(PHASE_KEY,PHASE_DISPATCH)));}
+        catch(TapstateException unavailable){failure.set(new Failure(unavailable.code().code(),Map.of("phase","dispatch")));}
         finally{
             // A stopped worker cannot retry memory-only receipts. The durable original permit remains
             // authoritative for replacement workers, including orphan reconciliation after its deadline.
-            if(scheduler.isClosed())pending.remove(key);
+            if(closed.get())pending.remove(key);
             inflight.remove(key);release(identity);
         }
     }
@@ -215,9 +215,8 @@ final class AlertDeliveryRuntime implements AutoCloseable {
     Failure failure(){return failure.get();}
     int occupied(){return running.size()+pending.size();}
     @Override public void close(){
-        scheduler.close();
-        synchronized(shutdownLock){
-            pool.shutdown();
+        synchronized(scheduling){
+            closed.set(true);scheduler.close();pool.shutdown();
             // Local admission slots end immediately; executor/channel owners remain until quiescence.
             running.clear();pending.clear();
             if(cancelled==null || cancelled.isCompletedExceptionally())
@@ -230,15 +229,15 @@ final class AlertDeliveryRuntime implements AutoCloseable {
         close();
         scheduler.awaitStopped(deadline);ShutdownAwait.executor(pool,deadline);
         CompletableFuture<Void> result;
-        synchronized(shutdownLock){result=cancelled;}
+        synchronized(scheduling){result=cancelled;}
         ShutdownAwait.future(result,deadline);
-        synchronized(shutdownLock){
+        synchronized(scheduling){
             if(!cleanupChannels.isEmpty())cancelled=CompletableFuture.runAsync(
                     ()->ShutdownAwait.all(cleanupChannels.stream().<Runnable>map(channel->()->closeChannel(channel)).toList()),cancellation);
             result=cancelled;
         }
         ShutdownAwait.future(result,deadline);
-        synchronized(shutdownLock){
+        synchronized(scheduling){
             if(channelsClosed==null || channelsClosed.isCompletedExceptionally())
                 channelsClosed=CompletableFuture.runAsync(channels::close,cancellation);
             result=channelsClosed;
