@@ -668,7 +668,8 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
             default -> throw new IllegalArgumentException("unsupported structure inspection domain");
         };
         var input = structureInspectionInput(observedAt, domain, differences, complete);
-        resourceInput(resource, type, 0, "cluster-structure-inspection", originalGuard, input);
+        if (!resourceInput(resource, type, 0, "cluster-structure-inspection", originalGuard, active, input,
+                () -> {}, false)) throw StorageRuntime.unavailable();
     }
     static AlertInput.Conditions structureInspectionInput(Instant observedAt, SystemCollections.Database domain,
             List<MongoStructureInspection.Difference> differences, boolean complete) {
@@ -930,6 +931,10 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
             slot=resourceSlots.computeIfAbsent(resource,ignored->new ResourceSlot());
         }
         var snapshot=rules.get();
+        if (AlertEvaluationHost.structureInspection(typeId) && !snapshot.complete()) {
+            completion.run();
+            return false;
+        }
         if(owner!=null && !snapshot.complete())owner.failed();
         var captured=snapshot.definitions();
         var trace = input instanceof AlertInput.Operational op ? op.trace()
