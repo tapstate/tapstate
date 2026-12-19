@@ -1210,6 +1210,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         }
         @Bean ObservationPublisher observationPublisher(NativeBusinessContext owner, Engine engine, PipelineCaptureCoordinator captures, HazelcastExecutionPlans plans) {
             var readings = new RunBoundCaptureReadings(captures, pipeline -> engine.captureRun(pipeline).map(run -> {
+                ConvergenceDriver.checkInterruptedPeriodicReading();
                 if (!(run.operatorManifest().executionIdentity() instanceof ExecutionFence original)) throw ThreeLayerStorePort.refused();
                 return original;
             }), engine::capturedRows);

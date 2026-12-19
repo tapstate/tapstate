@@ -9,6 +9,7 @@ import io.tapstate.core.common.FailureFact;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.logging.SecretRedactor;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.runtime.engine.PeriodicReading;
 import io.tapstate.runtime.scheduler.ConvergeResult;
 import io.tapstate.runtime.scheduler.ConvergeStatus;
 import io.tapstate.runtime.scheduler.ObservationPublisher;
@@ -56,7 +57,6 @@ import io.tapstate.adapters.mongostore.MongoHttpDiagnosticsScope.Phase;
 final class ConvergenceDriver implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(ConvergenceDriver.class);
-    private static final ThreadLocal<Runnable> PERIODIC_TICKET_CHECK = new ThreadLocal<>();
 
     private final PipelineConverger converger;
     private final DesiredStore desired;
@@ -1000,19 +1000,12 @@ final class ConvergenceDriver implements AutoCloseable {
     // The same metric callbacks also serve lifecycle and final observations. Only a synchronous
     // periodic measurement has a ticket, and its deferred writes retain their own fences.
     static <T> T measurePeriodic(String pipelineId, Runnable requireCurrentTicket, Supplier<T> measurement) {
-        PERIODIC_TICKET_CHECK.set(requireCurrentTicket);
-        try {
-            return PipelineDiagnostics.measure(pipelineId, Phase.PIPELINE_SAMPLE, measurement);
-        } finally {
-            PERIODIC_TICKET_CHECK.remove();
-        }
+        return PeriodicReading.measure(requireCurrentTicket,
+                () -> PipelineDiagnostics.measure(pipelineId, Phase.PIPELINE_SAMPLE, measurement));
     }
 
     static void checkInterruptedPeriodicReading() {
-        if (Thread.currentThread().isInterrupted()) {
-            var check = PERIODIC_TICKET_CHECK.get();
-            if (check != null) check.run();
-        }
+        PeriodicReading.checkInterrupted();
     }
 
     // An interrupted submitter can enqueue a local Jet lookup without starting a coordinator worker.
