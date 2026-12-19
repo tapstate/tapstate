@@ -85,21 +85,21 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
     public SourceModel discoverStructure(ConnectionConfig config) { return discover(config,false); }
 
     public SourceModel discoverPipelineStructure(ConnectionConfig config) {
-        return discover(PdkConnector.openPipelineSource(config.connectorId(),
+        return discover(config.id(), PdkConnector.openPipelineSource(config.connectorId(),
                 provisioner.resolve(config.connectorId()), config.settings(), config.nodeConfig(),
                 null, null, null, null), false);
     }
 
     private SourceModel discover(ConnectionConfig config, boolean countRows) {
-        return discover(PdkConnector.open(config.connectorId(), provisioner.resolve(config.connectorId()),
-                config.settings()), countRows);
+        return discover(config.id(), PdkConnector.open(config.connectorId(),
+                provisioner.resolve(config.connectorId()), config.settings()), countRows);
     }
 
-    private SourceModel discover(PdkConnector connector, boolean countRows) {
+    private SourceModel discover(String source, PdkConnector connector, boolean countRows) {
         try {
             List<TapTable> tables = drive(connector);
-            return toSourceModel(tables, countRows ? counts(connector, tables) : Map.of(), null,
-                    PdkIdentityIndexes.isMysql(connector.connectorId(), connector.connector().getClass().getName()));
+            return entered(source, toSourceModel(tables, countRows ? counts(connector, tables) : Map.of(), null,
+                    PdkIdentityIndexes.isMysql(connector.connectorId(), connector.connector().getClass().getName())));
         } finally {
             connector.stopQuietly();
             connector.close();
@@ -213,6 +213,25 @@ public final class PdkSchemaDiscoverer implements SchemaDiscoverer {
     /** Normalizes the actual open session's metadata without launching a separate discovery or count. */
     static SourceModel structuralModel(List<TapTable> tables) {
         return toSourceModel(tables, Map.of(), null, false);
+    }
+
+    /**
+     * The same metadata as a source's tables are known once they have entered: a column carrying the
+     * reserved field name is under its new name, in the fields, the key and the indexes. This is the
+     * model a capture compares with the one discovery stored, so both sides of that comparison are
+     * read the same way. {@link #structuralModel} stays in the connector's own names, for a read that
+     * talks to a connector on either side of a pipeline.
+     */
+    static SourceModel enteredModel(String source, List<TapTable> tables) {
+        return entered(source, toSourceModel(tables, Map.of(), null, false));
+    }
+
+    private static SourceModel entered(String source, SourceModel model) {
+        List<SourceTable> tables = new ArrayList<>(model.tables().size());
+        for (SourceTable table : model.tables()) {
+            tables.add(ReservedColumn.entered(source, table));
+        }
+        return new SourceModel(tables);
     }
 
     /** Validation interprets native types without changing the model retained by capture. */
