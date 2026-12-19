@@ -38,6 +38,15 @@ def completed_result(result, context, lane):
     return {key: result[key] for key in ('run_id', 'attempt', 'tested_sha', 'conclusion', 'lane', 'batch_id')}
 
 
+def text_report(repo, lane, batch_id, tested_sha, results):
+    title = 'Nightly Test | Basic' if lane == 'basic' else f'Nightly {lane.title()}'
+    lines = [f"{title} | {repo} | {batch_id}", f"Source: {tested_sha}"]
+    for name, result in results.items():
+        lines.extend((f"{name.title()}: {result['conclusion']}",
+                      f"https://github.com/{repo}/actions/runs/{result['run_id']}/attempts/1"))
+    return '\n'.join(lines)
+
+
 def plan(context, results, destinations):
     """Return messages for a GitHub-verified purpose and first-attempt results."""
     require(re.fullmatch(r'[^/\s]+/[^/\s]+', context.get('repository', '')) is not None,
@@ -80,13 +89,7 @@ def plan(context, results, destinations):
         require(target.get('receive_id_type') == expected_type, 'Invalid notification destination type')
         require(isinstance(target.get('receive_id'), str) and bool(target['receive_id'].strip()),
                 'Missing notification destination')
-        title = 'Nightly Test | Basic' if lane == 'basic' else f'Nightly {lane.title()}'
-        lines = [f"{title} | {context['repository']} | {context['batch_id']}",
-                 f"Source: {context['tested_sha']}"]
-        for name, result in selected.items():
-            lines.extend((f"{name.title()}: {result['conclusion']}",
-                          f"https://github.com/{context['repository']}/actions/runs/{result['run_id']}/attempts/1"))
-        content = '\n'.join(lines)
+        content = text_report(context['repository'], lane, context['batch_id'], context['tested_sha'], selected)
         identity = [context['repository'], context['batch_id'], lane, destination,
                     target['receive_id_type'], target['receive_id']]
         key = digest(json.dumps(identity, separators=(',', ':')))

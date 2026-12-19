@@ -396,7 +396,7 @@ def admit(repo, repository, run_id, inputs):
     return owner == ({'run': run_id}, sha)
 
 
-def suite_terminal(repo, repository, run_id, lane):
+def suite_terminal(repo, repository, run_id, lane, *, retain_jobs=False):
     run = chain.api(repo, f'actions/runs/{run_id}/attempts/1')
     parts = re.fullmatch(rf'Nightly Test Batch \((both|{lane})\) @ ([a-f0-9]{{40}}) \| Daily (\d{{4}}-\d{{2}}-\d{{2}})/([1-9][0-9]*)',
                          run.get('display_title', ''))
@@ -405,7 +405,12 @@ def suite_terminal(repo, repository, run_id, lane):
     _, sha, slot, generation = parts.groups()
     if record(repo, owner_name(slot, generation)) != ({'run': run_id}, sha):
         return None
-    run_jobs = jobs(repo, run_id)
+    if retain_jobs:
+        from nightly_basic_counts import inventory
+
+        run_jobs = inventory(repo, f'actions/runs/{run_id}/attempts/1/jobs', 'jobs', float('inf'))
+    else:
+        run_jobs = jobs(repo, run_id)
     suite_jobs = [job for job in run_jobs if job['name'].startswith(f'{lane} / ')]
     if lane not in started_lanes(suite_jobs) or any(job['status'] != 'completed' for job in suite_jobs):
         return None
@@ -418,15 +423,20 @@ def suite_terminal(repo, repository, run_id, lane):
     else:
         conclusion = terminal['conclusion']
         completed_at = terminal['completed_at']
-    return {**run, 'daily_slot': slot, 'tested_sha': sha, 'suite_conclusion': conclusion,
-            'updated_at': completed_at}
+    evidence = {**run, 'daily_slot': slot, 'tested_sha': sha, 'suite_conclusion': conclusion,
+                'updated_at': completed_at}
+    if retain_jobs:
+        evidence['jobs'] = run_jobs
+        evidence['scope'] = parts[1]
+        evidence['attempt_status'] = run['status']
+    return evidence
 
 
 def basic_terminal(repo, repository, run_id):
     return suite_terminal(repo, repository, run_id, 'basic')
 
 
-def track_batch(repo, repository, slot):
+def track_batch(repo, repository, slot, *, retain_basic_jobs=False):
     generation = 1
     last = None
     while (plan := record(repo, plan_name(slot, generation))) is not None:
@@ -437,7 +447,8 @@ def track_batch(repo, repository, slot):
             run_id = owner[0]['run']
             run = chain.api(repo, f'actions/runs/{run_id}/attempts/1')
             if run_matches(run, repository, title(slot, generation, plan[0]['scope'], plan[1])):
-                basic = basic_terminal(repo, repository, run_id)
+                basic = (suite_terminal(repo, repository, run_id, 'basic', retain_jobs=True)
+                         if retain_basic_jobs else basic_terminal(repo, repository, run_id))
                 if basic is not None:
                     launch = latest_performance_claim(repo, slot)[1]
                     return {**basic, 'status': 'completed',
