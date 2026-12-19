@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -61,6 +62,7 @@ class AQuietNestTableResumesAfterRestartIT {
             String chain;
             String consumer;
             var failures = new ListAppender<ILoggingEvent>();
+            var interruptedWhileReading = new AtomicBoolean();
             var shutdown = (Logger) LoggerFactory.getLogger("io.tapstate.app.ShutdownAwait");
             try (var server = Tiers.IN_PROCESS.launch(storage, plugins)) {
                 var control = new ControlPlane(server.baseUrl());
@@ -87,11 +89,14 @@ class AQuietNestTableResumesAfterRestartIT {
                             () -> control.observedAt(PIPELINE).filter(landedAt::isBefore));
                     failures.start();
                     shutdown.addAppender(failures);
-                    awaitPeriodicReading((InProcessServer) server);
+                    awaitPeriodicReading((InProcessServer) server, interruptedWhileReading);
                 }
             } finally {
                 shutdown.detachAppender(failures);
                 failures.stop();
+            }
+            if (duringReading) {
+                assertThat(interruptedWhileReading.get()).as("shutdown interrupted the periodic reading").isTrue();
             }
 
             assertThat(documents.largestSequence(chain, QUIET)).isEqualTo(-1L);
@@ -124,7 +129,7 @@ class AQuietNestTableResumesAfterRestartIT {
     }
 
     @SuppressWarnings("unchecked")
-    private static void awaitPeriodicReading(InProcessServer server) throws Exception {
+    private static void awaitPeriodicReading(InProcessServer server, AtomicBoolean interrupted) throws Exception {
         var publisher = server.observationPublisher();
         var field = publisher.getClass().getDeclaredField("nestStateReadings");
         field.setAccessible(true);
@@ -133,8 +138,16 @@ class AQuietNestTableResumesAfterRestartIT {
         field.set(publisher, (Function<String, Object>) id -> {
             if (PIPELINE.equals(id) && Thread.currentThread().getName().startsWith("tapstate-periodic-observation-")
                     && entered.complete(null)) {
-                // Preserve the real shutdown interrupt across the simulated scheduling gap.
-                new CompletableFuture<Void>().completeOnTimeout(null, 400, TimeUnit.MILLISECONDS).join();
+                // Wait for the real shutdown interrupt instead of guessing a gap, then preserve it for the read.
+                var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+                while (!Thread.currentThread().isInterrupted() && System.nanoTime() < deadline) {
+                    try {
+                        Thread.sleep(10);
+                    } catch (InterruptedException shutdownInterrupt) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                interrupted.set(Thread.currentThread().isInterrupted());
             }
             return read.apply(id);
         });

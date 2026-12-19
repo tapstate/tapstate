@@ -141,9 +141,15 @@ class RuntimeConvergenceConfiguration {
                     ConvergenceDriver.checkInterruptedPeriodicReading();
                     var expected = new ExecutionFence(scope, binding.fence());
                     return engine.captureRun(scope.pipelineId())
-                            .filter(run -> run.jobId() != binding.baseline().jobId()
-                                    && expected.equals(run.operatorManifest().executionIdentity()))
-                            .flatMap(Engine.Run::metrics)
+                            .filter(run -> {
+                                ConvergenceDriver.checkInterruptedPeriodicReading();
+                                return run.jobId() != binding.baseline().jobId()
+                                        && expected.equals(run.operatorManifest().executionIdentity());
+                            })
+                            .flatMap(run -> {
+                                ConvergenceDriver.checkInterruptedPeriodicReading();
+                                return run.metrics();
+                            })
                             .map(sample -> ObservationPublisher.NativeSample.from(sample.jobId(), scope.pipelineId(), at,
                                     sample.captured(), sample.delivered(), sample.stages()));
                 });
@@ -163,13 +169,16 @@ class RuntimeConvergenceConfiguration {
         if (!engine.hasOrdinaryResume(scope.pipelineId())) return Optional.empty();
         ConvergenceDriver.checkInterruptedPeriodicReading();
         return engine.captureRun(scope.pipelineId()).map(run -> {
+            ConvergenceDriver.checkInterruptedPeriodicReading();
             var resume = run.metricResume();
             if (resume == null || !state.matchesOrdinaryResume(checkpoint, resume.binding())) return null;
+            ConvergenceDriver.checkInterruptedPeriodicReading();
             var reading = run.metrics().filter(value -> value.executionId() != 0
                     && !resume.isPausedExecution(value.executionId())).orElse(null);
             if (reading == null) return ObservationPublisher.OrdinarySample.AWAITING_SAMPLE;
             var sample = ObservationPublisher.NativeSample.from(reading.jobId(), scope.pipelineId(), at,
                     reading.captured(), reading.delivered(), reading.stages());
+            ConvergenceDriver.checkInterruptedPeriodicReading();
             return switch (run.matchMetricResume(resume, reading.executionId())) {
                 case AWAITING_ORDER -> ObservationPublisher.OrdinarySample.AWAITING_SAMPLE;
                 case RAW -> new ObservationPublisher.OrdinarySample(sample, null, null, reading.delivered());
