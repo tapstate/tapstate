@@ -80,6 +80,7 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
     private final PipelineNode node;
     private final PipelineNode.Purpose purpose;
     private final ConfiguredSinkRun configured;
+    private final Set<String> unionAppendTables;
     private final Map<String,TargetIdentityPlan> identities;
 
     PdkSinkWriterFactory(
@@ -111,6 +112,14 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
     private PdkSinkWriterFactory(String connectorId,Map<String,Object> settings,WriteMode writeMode,DdlPolicy ddl,
             Map<String,TargetTable> targets,PipelineNode node,OnFullLoad onFullLoad,boolean fullLoad,
             PipelineNode.Purpose purpose,ConfiguredSinkRun configured,Map<String,TargetIdentityPlan> identities) {
+        this(connectorId, settings, writeMode, ddl, targets, node, onFullLoad, fullLoad, purpose, configured, identities, Set.of());
+    }
+
+    private PdkSinkWriterFactory(String connectorId, Map<String,Object> settings, WriteMode writeMode, DdlPolicy ddl,
+            Map<String,TargetTable> targets, PipelineNode node, OnFullLoad onFullLoad, boolean fullLoad,
+            PipelineNode.Purpose purpose, ConfiguredSinkRun configured, Map<String,TargetIdentityPlan> identities,
+            Set<String> unionAppendTables) {
+        this.unionAppendTables = Set.copyOf(unionAppendTables);
         this.configured=configured;
         this.identities=identities==null?null:Map.copyOf(identities);
         if (purpose != PipelineNode.Purpose.VIEW && purpose != PipelineNode.Purpose.SYNC) {
@@ -125,6 +134,14 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
         this.ddl = ddl;
         this.targets = targets == null ? Map.of() : Map.copyOf(targets);
         this.node = node;
+    }
+
+    PdkSinkWriterFactory forUnionAppend() {
+        var seen = new java.util.HashSet<String>();
+        var shared = new java.util.HashSet<String>();
+        for (var target : targets.values()) if (!seen.add(target.name())) shared.add(target.name());
+        return shared.isEmpty() ? this : new PdkSinkWriterFactory(connectorId, settings, writeMode, ddl, targets,
+                node, onFullLoad, fullLoad, purpose, configured, identities, shared);
     }
 
     PdkSinkWriterFactory forRun(ConfiguredSinkRun run) {
@@ -199,7 +216,9 @@ final class PdkSinkWriterFactory implements io.tapstate.runtime.engine.IndexedSi
 
     @Override
     public void prepareTargets(HazelcastInstance coordinator) {
-        preparationPort(coordinator, "preparation").prepare(config(), targets);
+        var port = preparationPort(coordinator, "preparation");
+        if (unionAppendTables != null && !unionAppendTables.isEmpty()) port.withUnionAppendTables(unionAppendTables);
+        port.prepare(config(), targets);
     }
 
     @Override

@@ -61,6 +61,33 @@ class ValidationOwnerRouterTest {
             assertThat(f.calls.get(f.ranked(request).getLast())).hasValue(0);
         }
     }
+    @Test void onlySingleMemberManualOperatorStartsUseTheLocalHistoryCheck() {
+        try (var f = new Fixture(Duration.ofSeconds(5))) {
+            for (var owner : List.of("a", "b")) {
+                f.reading.set(reading(owner, "pipeline"));
+                for (var mode : ManualStart.values()) {
+                    var routed = f.left.reserveAttempt(request(), mode);
+                    assertThat(routed.reply().outcome()).isEqualTo(Outcome.ACCEPTED);
+                    assertThat(routed.receiver().identity().node()).isEqualTo(owner);
+                }
+                assertThat(f.calls.get(owner)).hasValue(4);
+            }
+            assertThat(f.manualCounts).hasValue(2);
+            assertThat(f.manualRows).hasValue(0);
+            assertThat(f.manualOperators).hasValue(0);
+            f.reading.set(null);
+            f.install(2, Set.of("a"));
+            assertThat(f.left.reserveAttempt(request()).reply().outcome()).isEqualTo(Outcome.ACCEPTED);
+            assertThat(f.left.reserveAttempt(request(), ManualStart.DIRECT_FULL).reply().outcome()).isEqualTo(Outcome.ACCEPTED);
+            assertThat(f.manualRows).hasValue(1);
+            assertThat(f.manualOperators).hasValue(0);
+            var local = f.left.reserveAttempt(request(), ManualStart.OPERATOR_FULL);
+            assertThat(local.reply().outcome()).isEqualTo(Outcome.ACCEPTED);
+            assertThat(local.receiver().identity().node()).isEqualTo("a");
+            assertThat(f.manualOperators).hasValue(1);
+        }
+    }
+
     @Test void aSingleLocalOwnerReservesAfterSlowStoragePreparation() {
         var nanos = new AtomicLong();
         try (var f = new Fixture(Duration.ofSeconds(5), 2, nanos::get)) {
@@ -352,6 +379,8 @@ class ValidationOwnerRouterTest {
         final HazelcastInstance a;
         HazelcastInstance b;
         final ClusterMembershipGate ga = gate(), gb = gate();
+        final AtomicInteger manualCounts = new AtomicInteger(), manualRows = new AtomicInteger();
+        final AtomicInteger manualOperators = new AtomicInteger();
         final Map<String, AtomicInteger> calls = Map.of("a", new AtomicInteger(), "b", new AtomicInteger());
         final Map<String, AtomicBoolean> live = Map.of("a", new AtomicBoolean(true), "b", new AtomicBoolean(true));
         final Map<String, AtomicReference<WorkloadClaimFence>> nodes = new HashMap<>();
@@ -392,6 +421,12 @@ class ValidationOwnerRouterTest {
         ValidationOwnerRouter router(HazelcastInstance member, ClusterMembershipGate gate, String id, Duration timeout) {
             return new ValidationOwnerRouter(member, gate, () -> nodes.get(id).get(), pipeline -> ownerReads.get().apply(pipeline),
                     new Local(){public Result reserve(Request request){calls.get(id).incrementAndGet();return behaviors.get(id).apply(request);}
+                        public Result reserve(Request request, boolean count) {
+                            if (count) manualCounts.incrementAndGet();
+                            return reserve(request);
+                        }
+                        public Result reserveManualRows(Request request){manualRows.incrementAndGet();return reserve(request);}
+                        public Result reserveManualOperators(Request request){manualOperators.incrementAndGet();return reserve(request);}
                         public LocalReceipt receipt(Request request){var read=receipts.get(id);return read==null?LocalReceipt.unknown():read.apply(request);}}, command->commands.get(id).apply(command),() -> {
                         if (!live.get(id).get()) throw new io.tapstate.core.common.TapstateException(io.tapstate.core.validation.ValidationError.OWNER_NOT_AUTHORIZED,
                                 Map.of("pipeline", "test"), null);

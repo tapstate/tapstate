@@ -25,4 +25,8 @@ public final class DelegatingSchemaDiscoveryProbe implements SchemaDiscoveryProb
     public SourceModel discover(ConnectionConfig config) {
         return discoverer.discover(config);
     }
+
+    @Override public SchemaDiscoverer.Observation discoverWithArtifact(ConnectionConfig config) {
+        return discoverer.discoverWithArtifact(config);
+    }
 }

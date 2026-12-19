@@ -64,4 +64,37 @@ class ValidationCountScanTest {
         assertThat(scan.complete()).isTrue();
     }
 
+
+    @Test void selectedScanFailureStopsBeforeOpeningTheNextPairEvenWhenAnotherPairIsNative() {
+        var hash = "1".repeat(64);
+        var scanSide = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.ORDERED_SCAN,List.of(),hash,hash);
+        var nativeSide = new ValidationOperatorBinding.Side(ValidationOperatorBinding.Strategy.NATIVE_COUNT,List.of(),hash,hash);
+        var plan = new ValidationOperatorBinding(scanSide,nativeSide,List.of(),List.of(),List.of());
+        var mappings = new ArrayList<ValidationTaskSpec.Mapping>();
+        var readers = new ArrayList<ValidationCountScan.Mapping>();
+        var reads = new ArrayList<String>();
+        var published = new ArrayList<String>();
+        var cause = new TapstateException(ValidationError.READ_PROTOCOL_VIOLATION,Map.of("table","b"),null);
+        for (var name : List.of("a","b","c")) {
+            var source = new ValidationTaskSpec.Table("input","input","db",null,name,null,null);
+            var target = new ValidationTaskSpec.Table("out","target","db",null,name,null,null);
+            mappings.add(new ValidationTaskSpec.Mapping(name,ValidationTaskSpec.OutputKind.SYNC,"out",source,target,null,
+                    name.equals("b") ? plan : null));
+            readers.add(new ValidationCountScan.Mapping(name, guard -> {
+                reads.add(name);
+                if (name.equals("b")) throw new ValidationPairException(ValidationTableFailure.Side.SOURCE,cause);
+                return scalar(source,1);
+            }, guard -> scalar(target,1)));
+        }
+        var task = new ValidationTaskSpec("flow",SPEC.task().dependencyHashes(),1,"rules",mappings);
+        var spec = new ValidationRunSpec(task,ValidationMode.FULL,ValidationMethod.COUNT);
+        var run = new ValidationRunIdentity(RUN.owner(),"task","run",ValidationMode.FULL,spec.fingerprint(),1,"rules");
+        var scan = new ValidationCountScan(run,spec,readers,()->{},value->published.add(value.mappingId()),
+                (mapping,failure)->published.add(mapping + "-failed"));
+        assertThatThrownBy(scan::run).isSameAs(cause);
+        assertThat(reads).containsExactly("a","b");
+        assertThat(published).containsExactly("a");
+        assertThat(scan.complete()).isFalse();
+        assertThat(scan.readingMapping()).isEqualTo("b");
+    }
 }

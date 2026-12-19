@@ -1895,6 +1895,54 @@ class StoreBackedDagSourceTargetModelTest {
     }
 
     @Test
+    void aUnionPreparesOneCompatibleTargetWithoutClaimingBranchKeysAreUniqueAcrossAppends() {
+        for (boolean projected : List.of(false, true)) verifyUnionTargets(projected);
+    }
+
+    private void verifyUnionTargets(boolean projected) {
+        for (var mode : io.tapstate.core.model.WriteMode.values()) {
+            InMemoryStorePort store = new InMemoryStorePort();
+            for (String id : List.of("left", "right")) {
+                String spelling = id.equals("left") ? "integer" : "int";
+                store.artifacts().save(new SourceResource(id, null, "fixture", Map.of("host", id),
+                        SourceMode.CDC, List.of(TableRef.literal("orders")), null, null));
+                store.schemas().save(discovered(id, "fixture", new SourceTable("orders", List.of(
+                        new SourceField("id", spelling, io.tapstate.core.common.TapstateType.INT64),
+                        new SourceField("score", spelling, io.tapstate.core.common.TapstateType.INT64)), List.of("id"),
+                        List.of(new io.tapstate.spi.store.SourceIndex("unique_score", List.of("score"), true)))));
+            }
+            store.artifacts().save(new SourceResource("dest", null, "mongodb", Map.of("uri", "u"), null, null, null, null));
+            var sync = new SyncElement("out", "dest", mode, null, null);
+            var union = Step.inline("merged", FromClause.list(FromRef.literal("left.orders"), FromRef.literal("right.orders")),
+                    new TransformBody.Union(), null);
+            var projection = Step.inline("projected", FromClause.list(FromRef.literal("merged")),
+                    new TransformBody.MapProjection(Map.of("tag", io.tapstate.core.model.FieldRule.literal("checked"))), null);
+            store.artifacts().save(new PipelineResource("p", null, List.of(SourceRef.bare("left"), SourceRef.bare("right")),
+                    projected ? List.of(union, projection) : List.of(union), null,
+                    new ServeBlock.Inline(null, FromRef.literal(projected ? "projected" : "merged"), List.of(sync), null, null),
+                    null, null));
+            OpenRingGenerations.forSources(store, "left", "right");
+            Map<String, TargetTable> bound = new LinkedHashMap<>();
+            var plan = new StoreBackedDagSource(store, capturingMapBinder(bound)).plannedDagFor("p", null);
+            assertThat(bound).containsOnlyKeys("left.orders", "right.orders");
+            assertThat(bound.values().stream().distinct()).hasSize(1);
+            var target = bound.get("left.orders");
+            var expected = mode == io.tapstate.core.model.WriteMode.APPEND ? List.<String>of() : List.of("id");
+            assertThat(target.writeKey()).isEqualTo(expected);
+            String vertex = PipelineDagBuilder.serveVertex(sync, 0);
+            if (mode == io.tapstate.core.model.WriteMode.UPSERT) {
+                assertThat(plan.shape().sinkTargetsOf(vertex)).isEqualTo(Map.of(
+                        "left.orders", new SinkTarget("orders", expected),
+                        "right.orders", new SinkTarget("orders", expected)));
+            } else {
+                assertThat(plan.shape().isNative(vertex)).isFalse();
+                assertThat(target.indexes()).noneMatch(TargetIndex::unique);
+                assertThat(target.fields()).noneMatch(TargetField::primaryKey);
+            }
+        }
+    }
+
+    @Test
     void qualified_sync_renames_keep_same_table_sources_in_distinct_targets() {
         for (List<String> sourceIds : List.of(List.of("left", "right"), List.of("right", "left"))) {
             InMemoryStorePort store = new InMemoryStorePort();

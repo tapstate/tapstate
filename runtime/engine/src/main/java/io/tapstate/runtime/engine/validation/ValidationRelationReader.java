@@ -31,6 +31,26 @@ public final class ValidationRelationReader {
             Objects.requireNonNull(physical, "physical");
         }
     }
+    static final class OrderedRow implements ValidationRowCursor {
+        private ValidationOrderedGroups.Group group;
+        private final ValidationCheckEvent.ReadBoundary boundary;
+        OrderedRow(Optional<ValidationOrderedGroups.Group> group, ValidationCheckEvent.ReadBoundary boundary) {
+            this.group=group.orElse(null);
+            this.boundary=boundary;
+        }
+        @Override public Optional<Row> next() {
+            if (group==null) return Optional.empty();
+            var original=group;
+            group=null;
+            return Optional.of(new Row() {
+                @Override public long ordinal() { return 0; }
+                @Override public ValidationValues.Row values() { return original.sampleValues(); }
+                @Override public void close() { /* The enclosing merge owns the group. */ }
+            });
+        }
+        @Override public void close() { group=null; }
+    }
+
     private ValidationRelationReader() {}
 
     /** Owns and closes the cursor on every outcome; only normal complete EOF yields a result. */
@@ -79,7 +99,8 @@ public final class ValidationRelationReader {
             }
             requireAuthorized.run();
             // The interval describes this consumption, not a snapshot or a source commit boundary.
-            staging.complete(observation, new ValidationCheckEvent.ReadBoundary(readId, contractVersion, started, clock.instant()));
+            staging.complete(observation, cursor instanceof OrderedRow ordered ? ordered.boundary
+                    : new ValidationCheckEvent.ReadBoundary(readId, contractVersion, started, clock.instant()));
             result = staging.finish();
         } catch (RuntimeException | Error error) {
             failure.record(error);

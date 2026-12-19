@@ -58,7 +58,7 @@ public final class SchemaDiscoveryService {
     public SchemaReport discover(
             String connectionId, String connectorId, Map<String, Object> settings, String principal) {
         SourceConnectionResolver.ResolvedConnection resolved =
-                sourceConnections.resolveWithSecrets(connectionId, connectorId, settings);
+                sourceConnections.resolveWithSecrets(connectionId, connectorId, settings, true);
         return discoverResolved(resolved, ControlOperations.CONNECTION_DISCOVER_SCHEMA, principal, null);
     }
 
@@ -87,10 +87,15 @@ public final class SchemaDiscoveryService {
                     operation,
                     new AuditContext(principal, config.id()),
                     () -> {
-                        SourceModel model = probe.discover(config);
+                        var observation = probe.discoverWithArtifact(config);
+                        SourceModel model = observation.model();
                         DiscoveredSourceModel discovered =
                                 new DiscoveredSourceModel(config.id(), config.connectorId(), clock.millis(), model);
-                        schemaStore.save(discovered);
+                        if (resolved.configurationHash() != null && observation.artifactHash() != null) {
+                            schemaStore.save(discovered, new SchemaStore.Provenance(resolved.configurationHash(), observation.artifactHash()), observation.validationModels());
+                        } else {
+                            schemaStore.save(discovered);
+                        }
                         if (sourceFilter != null) {
                             return new SchemaReport(
                                     discovered.connectionId(),

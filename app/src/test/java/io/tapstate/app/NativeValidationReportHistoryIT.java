@@ -365,6 +365,105 @@ class NativeValidationReportHistoryIT {
         }finally{server.stop(0);}
     }
 
+    @Test void manualFullBatchesOnlyMatchingSettledOriginals() throws Exception {
+        try (var f = new NativeValidationOwnerReservationsIT.Fixture()) {
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 1, f.comparison,
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), UUID.randomUUID())))
+                    .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var request = new ValidationOwnerRouter.Request("flow", "task", f.task.generation(), 2, 1, "FULL",
+                    UUID.randomUUID(), UUID.randomUUID().toString());
+            var accepted = f.owners.reserveManualRows(request);
+            assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+            var node = WorkloadClaimFence.from(f.node);
+            var access = f.configuration.loadValidationAccess("flow", f.scope, f.cache, () -> {});
+            var saved = f.tasks.read("flow", "task").orElseThrow();
+            var spec = new ValidationRunSpec(f.comparison, ValidationMode.FULL, ValidationMethod.FULL_COLUMN);
+            var counts = new ArrayList<Integer>();
+            var owner = accepted.owner();
+            var claims = access.claims();
+            var key = ValidationClaims.key("cluster", "flow");
+            for (int i = 1; i <= 6; i++) {
+                if (i > 1) {
+                    var next = claims.acquireValidationExecution(key, f.node.owner(), 1, Duration.ofMinutes(5)).orElseThrow();
+                    assertThat(next.executionGeneration()).isGreaterThan(owner.executionGeneration());
+                    owner = ValidationClaims.owner("flow", next);
+                }
+                var run = ended(f, access, owner, f.task, 2, i, spec);
+                assertThat(access.settledManualHistory(node, saved, spec)).isFalse();
+                assertThat(access.settledFullHistory(node, saved, spec)).isFalse();
+                NativeValidationReportHistory.reconcile(access, node, saved, Clock.systemUTC(),
+                        unused -> { throw new AssertionError("Premature expiry"); });
+                if (i == 1 || i == 6) {
+                    var field = Class.forName("io.tapstate.adapters.mongostore.MongoCommandObservation").getDeclaredField("CURRENT");
+                    field.setAccessible(true);
+                    @SuppressWarnings("unchecked")
+                    var listener = (ThreadLocal<java.util.function.Consumer<String>>) field.get(null);
+                    var commands = new ArrayList<String>();
+                    listener.set(commands::add);
+                    try { assertThat(access.settledFullHistory(node, saved, spec)).isTrue(); }
+                    finally { listener.remove(); }
+                    assertThat(commands).contains("find", "commitTransaction").doesNotContain("abortTransaction");
+                    counts.add(commands.size());
+                    commands.clear();
+                    listener.set(commands::add);
+                    try { assertThat(access.settledManualHistory(node, saved, spec)).isTrue(); }
+                    finally { listener.remove(); }
+                    assertThat(commands).contains("find", "commitTransaction").doesNotContain("abortTransaction");
+                    assertThat(commands.size()).isLessThan(counts.getLast());
+                }
+                assertThat(access.history().terminal(node, run)).isPresent();
+            }
+            // Only the two bounded cursor continuations grow between one and six settled runs.
+            assertThat(counts.getLast()).isLessThanOrEqualTo(counts.getFirst() + 2);
+            var reports = f.raw.getDatabase(f.configName).getCollection("validation_reports");
+            var filter = new Document("_id.runId", "original-3");
+            var change = new Document("$inc", new Document("terminalMetadata.countingGeneration", 1L));
+            assertThat(reports.updateOne(filter, change).getModifiedCount()).isOne();
+            assertThat(access.settledManualHistory(node, saved, spec)).isFalse();
+            assertThat(access.settledFullHistory(node, saved, spec)).isFalse();
+            assertThatThrownBy(() -> NativeValidationReportHistory.reconcile(access, node, saved,
+                    Clock.systemUTC(), ignored -> {})).isInstanceOf(io.tapstate.core.common.TapstateException.class);
+        }
+    }
+
+    @Test void reducingRetentionRejectsTheOldProofAndReconcilesBothDomains() {
+        try (var f = new NativeValidationOwnerReservationsIT.Fixture()) {
+            var settings = ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000);
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 1, f.comparison, settings, UUID.randomUUID())))
+                    .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var saved = f.tasks.read("flow", "task").orElseThrow();
+            var spec = new ValidationRunSpec(f.comparison, ValidationMode.FULL, ValidationMethod.FULL_COLUMN);
+            var node = WorkloadClaimFence.from(f.node);
+            var request = new ValidationOwnerRouter.Request("flow", "task", f.task.generation(), 2, 1, "FULL",
+                    UUID.randomUUID(), UUID.randomUUID().toString());
+            var owner = f.owners.reserveManualRows(request).owner();
+            var access = f.configuration.loadValidationAccess("flow", f.scope, f.cache, () -> {});
+            var first = ended(f, access, owner, f.task, 2, 1, spec);
+            var claim = access.claims().acquireValidationExecution(ValidationClaims.key("cluster", "flow"),
+                    f.node.owner(), 1, Duration.ofMinutes(5)).orElseThrow();
+            var current = ValidationClaims.owner("flow", claim);
+            var second = ended(f, access, current, f.task, 2, 2, spec);
+            var control = access.control();
+            java.util.function.Consumer<ValidationControlStore.Status> expire =
+                    known -> control.expire(new ValidationControlStore.Expiration(current, known));
+            NativeValidationReportHistory.reconcile(access, node, saved, Clock.systemUTC(), expire);
+            assertThat(access.settledManualHistory(node, saved, spec)).isTrue();
+            var reduced = new ValidationTaskStore.Settings(new ValidationTaskStore.Full(
+                    ValidationMethod.FULL_COLUMN, 1, null, false, 1), settings.incremental());
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 2, f.comparison, reduced, UUID.randomUUID())))
+                    .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            assertThat(access.settledManualHistory(node, saved, spec)).isFalse();
+            var latest = f.tasks.read("flow", "task").orElseThrow();
+            assertThat(access.settledManualHistory(node, latest, spec)).isFalse();
+            NativeValidationReportHistory.reconcile(access, node, latest, Clock.systemUTC(), expire);
+            assertThat(access.history().expired(node, first)).isTrue();
+            assertThat(access.history().terminal(node, second)).isPresent();
+            assertThat(access.reports().history("flow", "task", ValidationMode.FULL, new ValidationReports.Paging(0, 10))
+                    .items()).singleElement().satisfies(kept -> assertThat(kept.reference().runId()).isEqualTo("original-2"));
+            assertThat(access.settledManualHistory(node, latest, spec)).isTrue();
+        }
+    }
+
     @Test void aDamagedTaskCannotStarveTheNextHealthyHistory()throws Exception{
         try(var f=new NativeValidationOwnerReservationsIT.Fixture()){
             var request=f.request("FULL",1);var accepted=f.owners.reserve(request);assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
@@ -1047,14 +1146,25 @@ class NativeValidationReportHistoryIT {
     }
     private static ValidationControlStore.Run ended(NativeValidationOwnerReservationsIT.Fixture f,
             io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationAccess access,ValidationOwner owner,ValidationReportAdmission.Task task,long revision,int sequence){
-        var original=begin(f,access,owner,task,revision,sequence,ValidationMode.FULL);
-        completeFull(access,original);
+        return ended(f, access, owner, task, revision, sequence, new ValidationRunSpec(f.comparison,ValidationMode.FULL,ValidationMethod.COUNT));
+    }
+    private static ValidationControlStore.Run ended(NativeValidationOwnerReservationsIT.Fixture f,
+            io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationAccess access, ValidationOwner owner,
+            ValidationReportAdmission.Task task, long revision, int sequence, ValidationRunSpec spec) {
+        var original = begin(access, owner, task, revision, sequence, spec);
+        completeFull(access, original);
         return original;
     }
     private static ValidationControlStore.Run begin(NativeValidationOwnerReservationsIT.Fixture f,
             io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationAccess access,ValidationOwner owner,
             ValidationReportAdmission.Task task,long revision,int sequence,ValidationMode mode){
         var spec=new ValidationRunSpec(f.comparison,mode,mode==ValidationMode.FULL?ValidationMethod.COUNT:ValidationMethod.FULL_COLUMN);
+        return begin(access, owner, task, revision, sequence, spec);
+    }
+    private static ValidationControlStore.Run begin(
+            io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationAccess access, ValidationOwner owner,
+            ValidationReportAdmission.Task task, long revision, int sequence, ValidationRunSpec spec) {
+        var mode = spec.mode();
         var id=(mode==ValidationMode.FULL?"original-":"incremental-")+sequence;
         var identity=new ValidationRunIdentity(owner,task.taskId(),id,mode,spec.fingerprint(),1,"rules");
         var start=new ValidationReportAdmission.Start(task,revision,sequence,UUID.randomUUID().toString(),identity);
@@ -1067,7 +1177,7 @@ class NativeValidationReportHistoryIT {
     private static void completeFull(io.tapstate.adapters.mongostore.MongoConfigurationDomain.ValidationAccess access,ValidationControlStore.Run original){
         var start=original.admission();
         var read=new ValidationCheckEvent.ReadBoundary("count","v1",Instant.EPOCH,Instant.EPOCH);
-        access.results().publishCount(new ValidationResultStore.CountWrite(start.report(),original.snapshot(),new ValidationCountCheck(original.identity(),"mapping","out",1,1,read,read)));
+        if (original.snapshot().method() == ValidationMethod.COUNT) access.results().publishCount(new ValidationResultStore.CountWrite(start.report(),original.snapshot(),new ValidationCountCheck(original.identity(),"mapping","out",1,1,read,read)));
         access.control().transition(new ValidationControlStore.Transition(original,ValidationRunState.STARTING,ValidationRunState.RUNNING));
         access.admissions().close(start);
         access.control().transition(new ValidationControlStore.Transition(original,ValidationRunState.RUNNING,ValidationRunState.COMPLETED));

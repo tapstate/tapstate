@@ -27,6 +27,47 @@ class PdkTargetIdentityPlannerTest {
     @BeforeAll static void connector(@TempDir Path directory) { ref = IdentityConnectorFixture.ref(directory); }
 
     @Test
+    void unionAppendAllowsOnlyAnOmittedGeneratedKeyAndRejectsUnprovenMetadata() throws Throwable {
+        var generated = IdentityConnectorFixture.mongoIndex("_id_", Map.of("_id", 1));
+        var unique = IdentityConnectorFixture.mongoIndex("id_1", Map.of("id", 1));
+        var target = new TargetTable("orders", List.of(new TargetField("id", "int", false, TapstateType.INT64)));
+        try (var connector = IdentityConnectorFixture.guarded("mongodb", ref, Map.of("rows", List.of(generated)), () -> {})) {
+            PdkTargetIdentityPlanner.requireAppendable(connector, target);
+            var supplied = new TargetTable("orders", List.of(new TargetField("_id", "int", false, TapstateType.INT64)));
+            assertThatThrownBy(() -> PdkTargetIdentityPlanner.requireAppendable(connector, supplied))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(ConnectorError.UNION_APPEND_CONFLICT);
+                        assertThat(error.args()).containsEntry("fields", "_id");
+                    });
+        }
+        try (var connector = IdentityConnectorFixture.guarded("mongodb", ref, Map.of("rows", List.of(generated, unique)), () -> {})) {
+            assertThatThrownBy(() -> PdkTargetIdentityPlanner.requireAppendable(connector, target))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(ConnectorError.UNION_APPEND_CONFLICT);
+                        assertThat(error.args()).isEqualTo(Map.of("table", "orders", "fields", "id"));
+                    });
+        }
+        try (var connector = IdentityConnectorFixture.guarded("mongodb", ref, Map.of(), () -> {})) {
+            assertThatThrownBy(() -> PdkTargetIdentityPlanner.requireAppendable(connector, target))
+                    .isInstanceOfSatisfying(TapstateException.class, error ->
+                            assertThat(error.code()).isEqualTo(ConnectorError.TARGET_IDENTITY_CHECK_FAILED));
+        }
+    }
+
+    @Test
+    void appendUsesThePortableIndexDeclarationEvenWithoutAnIdentityDialect() throws Throwable {
+        var target = new TargetTable("orders", List.of(new TargetField("position", "int", false, TapstateType.INT64)));
+        try (var connector = IdentityConnectorFixture.guarded("fixture", ref, Map.of("omitColumn", "id"), () -> {})) {
+            PdkTargetIdentityPlanner.requireAppendable(connector, target);
+        }
+        try (var connector = IdentityConnectorFixture.guarded("fixture", ref, Map.of("generated", false), () -> {})) {
+            assertThatThrownBy(() -> PdkTargetIdentityPlanner.requireAppendable(connector, target))
+                    .isInstanceOfSatisfying(TapstateException.class, error ->
+                            assertThat(error.code()).isEqualTo(ConnectorError.UNION_APPEND_CONFLICT));
+        }
+    }
+
+    @Test
     void ordinaryAndEmptyTargetsDoNotEvenResolveAConnector() {
         var planner = new PdkTargetIdentityPlanner(id -> { throw new AssertionError("ordinary targets need no identity metadata"); });
         var expanded = target("_id");
