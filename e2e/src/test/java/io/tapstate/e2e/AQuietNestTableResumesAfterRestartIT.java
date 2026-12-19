@@ -142,7 +142,7 @@ class AQuietNestTableResumesAfterRestartIT {
                 var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
                 while (!Thread.currentThread().isInterrupted() && System.nanoTime() < deadline) {
                     try {
-                        Thread.sleep(10);
+                        Await.pauseBeforeNextPoll(Duration.ofMillis(10));
                     } catch (InterruptedException shutdownInterrupt) {
                         Thread.currentThread().interrupt();
                     }
