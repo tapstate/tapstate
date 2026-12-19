@@ -144,8 +144,9 @@ class RuntimeConvergenceConfiguration {
                     return engine.captureRun(scope.pipelineId())
                             .filter(run -> {
                                 ConvergenceDriver.checkInterruptedPeriodicReading();
-                                return run.jobId() != binding.baseline().jobId()
-                                        && expected.equals(run.operatorManifest().executionIdentity());
+                                if (run.jobId() == binding.baseline().jobId()) return false;
+                                ConvergenceDriver.checkInterruptedPeriodicReading();
+                                return expected.equals(run.operatorManifest().executionIdentity());
                             })
                             .flatMap(run -> {
                                 ConvergenceDriver.checkInterruptedPeriodicReading();
