@@ -1305,9 +1305,12 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                         environment.getProperty("tapstate.browser-auth.public-origins"),Boolean.parseBoolean(environment.getProperty("tapstate.browser-auth.allow-insecure-loopback","false")));
                 var planner = new AlertNotificationPlanner(store,clock,evaluatorId+":planning",cloud.cloud()?cloud.baseUrl():null,active,links);
                 var maintenance=new AlertMaintenanceRuntime(store.maintenance().orElseThrow(),clock,active);maintenance.reporting(export);
-                return new PipelineAlertRuntime.Services(store, new AlertEvaluationHost(store, catalog, deployment, clock, evaluatorId, active,retention).withPlanner(planner),catalog,new AlertPlanningRuntime(planner),
-                        new AlertDeliveryRuntime(store,clock,evaluatorId+":delivery",active,new AlertChannels(deployment,cloud,clock,active,cloud.cloud()?scope.authorityId():null,outbound),
-                                owner.root.authentication()::continueAlertTest),types.providers(),types.descriptions(),maintenance);
+                var planningRuntime = new AlertPlanningRuntime(planner);
+                var deliveryRuntime = new AlertDeliveryRuntime(store,clock,evaluatorId+":delivery",active,new AlertChannels(deployment,cloud,clock,active,cloud.cloud()?scope.authorityId():null,outbound),
+                        owner.root.authentication()::continueAlertTest);
+                planner.onWorkCommitted(planningRuntime::wake, deliveryRuntime::wake);
+                return new PipelineAlertRuntime.Services(store, new AlertEvaluationHost(store, catalog, deployment, clock, evaluatorId, active,retention).withPlanner(planner),catalog,planningRuntime,
+                        deliveryRuntime,types.providers(),types.descriptions(),maintenance);
             }, owner.configuration.intents(), ownership::evaluationProof, active, clock,
                     diagnostics);
             runtime.validationFacts(validationFacts,completion->owner.configuration.releaseValidationSuccessHandoff(
