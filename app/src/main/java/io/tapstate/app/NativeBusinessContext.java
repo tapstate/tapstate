@@ -80,6 +80,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         beans.registerSingleton("nativeBusinessContext", this);
         port = new ThreeLayerStorePort(configuration, original, this::prepareStartIntent,
                 parent.getBeanProvider(CloudProductOutcomes.class).getIfAvailable() != null);
+        port.joinPublicKey(parent.getEnvironment().getProperty("tapstate.join.target-public-key"));
         beans.registerSingleton("storePort", port);
         beans.registerSingleton("storageBindingStore", configuration.bindings());
         var diagnosticCandidate = parent.getBeanProvider(IsolatedConnectionDiagnostics.class).getIfAvailable();
@@ -134,6 +135,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         }
         availability = context.getBean(EngineAvailability.class);
         memberStorage.admitted(context.getBean(NodeSessionLease.class));
+        context.getBean(HazelcastInstance.class).getUserContext().put(JoinReplicaSink.STORE, (JoinReplicaSink.Admission) port::prepareJoinReplica);
         context.getBean(SeedSweepRunner.class).run(new DefaultApplicationArguments(new String[0]));
         var ordered = new ArrayList<>(context.getBeansOfType(HandlerMapping.class).values());
         AnnotationAwareOrderComparator.sort(ordered); handlers = List.copyOf(ordered);
@@ -152,9 +154,11 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         var alerts = alertRuntime.get();
         java.util.function.Supplier<WorkloadClaimFence> selected = () -> selectedStoragePublisher(member, membership, node);
         alerts.cacheRttOwner(() -> selected.get() != null);
-        if (!Boolean.TRUE.equals(parent.getEnvironment().getProperty("tapstate.storage.cache-rtt.enabled", Boolean.class, true))) return;
         var auth = original.preparation().authScope();
         var binding = auth.cacheIncarnation() + ":" + auth.bindingVersion();
+        alerts.srsGaps(new SrsGapAlerts(port::sharedLog, binding, () -> selected.get() != null, this::requireAlertHost,
+                context.getBean(Clock.class)));
+        if (!Boolean.TRUE.equals(parent.getEnvironment().getProperty("tapstate.storage.cache-rtt.enabled", Boolean.class, true))) return;
         var resource = new io.tapstate.core.alerting.AlarmKey.Resource("cluster-storage", "cache", binding);
         var probe = original.cache().latencyProbe();
         var monitor = new CacheRttMonitor(context.getBean(Clock.class), selected, probe::measure, probe::close,
@@ -537,8 +541,12 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 checks.targets.add(reading.reading().requireCurrent());
                 return reading.reading().counts();
             };
-            StoppedSyncTargets.verify(plan, captured.expanded(), captured.snapshot(), checks.connectors,
-                    context.getBean(ValidationMemberResources.Member.class), tables, scan, guard, checks.targets, stage::append);
+            // Changing a Nest writer's match fields does not reconcile external edits.
+            // Keep index admission and the atomic replacement of the last visible keys.
+            StoppedSyncTargets.requireNestIndexes(captured.expanded(), captured.snapshot(), checks.connectors,
+                    context.getBean(ValidationMemberResources.Member.class), tables, guard, checks.targets);
+            plan.candidates(scan, (key, stored) -> stage.append(key, tables.inferred()
+                    ? stored.prepareInferred(tables.outputs()) : stored.prepare(tables.outputs())));
             stage.seal();
             return new PipelineConvergencePass.PreparedNest(stage, Objects.requireNonNull(proof.get()));
         } catch (RuntimeException | Error failure) {
@@ -637,6 +645,11 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
 
     private StoreBackedDerivedSchemas.Command modelCommand(String pipeline, PipelineActuationOwnership ownership,
             boolean publication) {
+        return modelCommand(pipeline, ownership, publication, null);
+    }
+
+    private StoreBackedDerivedSchemas.Command modelCommand(String pipeline, PipelineActuationOwnership ownership,
+            boolean publication, Duration localPassWait) {
         if (publication) {
             memberStorage.requireNode();
             var captured = port.draftAuthoringScope(pipeline);
@@ -644,7 +657,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                 var scope = captured.orElseThrow();
                 var models = configuration.publicationAuthoringModels(scope);
                 var node = context.getBean(NodeSessionLease.class).currentFence().orElseThrow(ThreeLayerStorePort::refused);
-                var command = ownership.unpreparedControl(scope);
+                var command = localPassWait == null ? ownership.unpreparedControl(scope)
+                        : ownership.controlAfterPass(scope, true, localPassWait);
                 Runnable guard = () -> { memberStorage.requireNode(); command.requireActive(); };
                 try { return new StoreBackedDerivedSchemas.Command(port.forUnpreparedControl(models, node, guard), command::close); }
                 catch (RuntimeException | Error failed) { command.close(); throw failed; }
@@ -661,7 +675,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         if (preparation.phase() == PipelinePreparation.Phase.UNASSIGNED) {
             var models = configuration.authoringModels(scope);
             var node = context.getBean(NodeSessionLease.class).currentFence().orElseThrow(ThreeLayerStorePort::refused);
-            var command = ownership.unpreparedControl(scope);
+            var command = localPassWait == null ? ownership.unpreparedControl(scope)
+                        : ownership.controlAfterPass(scope, true, localPassWait);
             Runnable guard = () -> {
                 resting.run(); command.requireActive();
                 if (!scope.equals(port.scope(pipeline)) || configuration.preparations().read(pipeline).orElseThrow(ThreeLayerStorePort::refused).phase()
@@ -671,7 +686,8 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             catch (RuntimeException | Error failed) { command.close(); throw failed; }
         }
         if (preparation.phase() != PipelinePreparation.Phase.COMPLETE) throw ThreeLayerStorePort.refused();
-        var command = ownership.control(scope);
+        var command = localPassWait == null ? ownership.control(scope)
+                : ownership.controlAfterPass(scope, false, localPassWait);
         var claim = command.claim();
         Runnable guard = () -> {
             resting.run();
@@ -894,6 +910,13 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
     @EnableScheduling
     @org.springframework.boot.context.properties.EnableConfigurationProperties({MetricsExportProperties.class,AlertRetentionSettings.class})
     static class Wiring {
+        @Bean NativeJoinTargetApplications joinTargetApplications(NativeBusinessContext owner, AuditGate audit,
+                PipelineActuationOwnership ownership, ArtifactStore artifacts) {
+            return new NativeJoinTargetApplications(audit,
+                    id -> owner.modelCommand(id, ownership, true, Duration.ofSeconds(5)), artifacts,
+                    owner.parent.getEnvironment().getProperty("tapstate.join.target-public-key"));
+        }
+
         @Bean StoreBackedDerivedSchemas nativeDerivedSchemas(NativeBusinessContext owner, AuditGate audit,
                 PipelineActuationOwnership ownership) {
             return new StoreBackedDerivedSchemas(owner.port, audit, new StoreBackedDerivedSchemas.Commands() {
@@ -1103,9 +1126,9 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         @Bean(destroyMethod = "close") PipelineCaptureCoordinator pipelineCaptureCoordinator(NativeBusinessContext owner,
                 NodeSessionLease node, ExecutionAuthorization authorization, CaptureOwnership ownership, ClusterProperties cluster,
                 NativeSrsCaptureRunUnit runtime, SnapshotBuffer buffer, ConnectorProvisioner connectors, Clock clock, SnapshotLoadReceipts boundedLoads,BuiltinResourceSignals signals,
-                PipelineConnectorExecutions connectorExecutions) {
+                PipelineConnectorExecutions connectorExecutions, HazelcastInstance member, NativeSrsReplicaCoordinator replicas) {
             var scope = owner.original.preparation().businessScope();
-            return new ScopedPipelineCaptureCoordinator(new ScopedPipelineCaptureCoordinator.Stores(scope, owner.original.cache(),
+            var coordinator = new ScopedPipelineCaptureCoordinator(new ScopedPipelineCaptureCoordinator.Stores(scope, owner.original.cache(),
                     owner.memberStorage.sourceViews(), owner.configuration.capturePreparations(),
                     owner.original.cache().capturePreparations(scope, owner.memberStorage::requireNode), owner.configuration.requiredNotes(),owner::captureRecoveryPinned,boundedLoads,
                     owner.configuration.rebuilds().guardedBy(owner.memberStorage::requireNode)::completedFull),
@@ -1113,8 +1136,28 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                             cluster.getWorkloadClaimRenewInterval(), owner.memberStorage::requireNode, clock), runtime, buffer, connectors).withSourceOperations(owner.configuration.artifacts()::sourceBinding, signals::source)
                     .withSharedStartupSourceIdentities(owner.configuration::retainedCaptureSourceBinding)
                     .withConnectorExecutions(connectorExecutions)
+                    .withReplicas(replicas)
+                    .withLogJobs(member)
+                    .withSavedSources(owner.configuration.artifacts(), owner.port.schemas())
                     .withBoundedPdkDeliveries(cluster.getProfile() != ClusterProperties.Profile.SINGLE)
                     .withReadRetries(new RetryPolicies(owner.configuration.retrySettings())::policy);
+            owner.port.attachSrsCapture(coordinator);
+            return coordinator;
+        }
+        @Bean(destroyMethod = "close") NativeSrsReplicaCoordinator nativeSrsReplicaCoordinator(NativeBusinessContext owner,
+                HazelcastInstance member, ConnectorProvisioner connectors) {
+            var replicas = new NativeSrsReplicaCoordinator(owner.configuration, owner.original, owner.port, member, connectors,
+                    owner.original::requireBusiness);
+            var cache = owner.original.cache();
+            var scope = owner.original.preparation().businessScope();
+            var health = new ScopedSrsReplicaHealth(member, scope, cache.workloadClaims(scope), replicas::requireLocalHealthy);
+            replicas.withHealthRouting(health);
+            member.getUserContext().put(ScopedSrsReplicaHealth.CONTEXT, health);
+            member.getUserContext().put(ScopedNestReplicaLookups.STORES, (ScopedNestReplicaLookups.OpenStores) (expected, active) ->
+                    new ScopedNestReplicaLookups.Stores(cache.srsReplicaControls(expected, active),
+                            cache.srsReplicaLookup(expected, active), replicas::requireHealthy));
+            owner.port.attachSrsReplicas(replicas);
+            return replicas;
         }
         @Bean(destroyMethod="close") NativeValidationCaptureRoutes nativeValidationCaptureRoutes(NativeBusinessContext owner,
                 HazelcastInstance member,PipelineCaptureCoordinator captures,ExecutionAuthorization authorization,ValidationMemberResources.Member resources){

@@ -9,23 +9,26 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /** One per-source discovery choice shared by preparation, deferred planning and capture. */
 final class SourceModelSnapshot {
     private final String pipeline;
     private final Map<String,Optional<DiscoveredSourceModel>> models;
     private final Map<String, DiscoveredSourceModel> retainedByBinding;
+    private final Set<String> directOverrides;
 
     private SourceModelSnapshot(String pipeline, Map<String, Optional<DiscoveredSourceModel>> models,
-            Map<String, DiscoveredSourceModel> retainedByBinding) {
+            Map<String, DiscoveredSourceModel> retainedByBinding, Set<String> directOverrides) {
         this.pipeline = Objects.requireNonNull(pipeline, "pipeline");
         this.models = Map.copyOf(models);
         this.retainedByBinding = Map.copyOf(retainedByBinding);
+        this.directOverrides = Set.copyOf(directOverrides);
     }
     static SourceModelSnapshot capture(String pipeline,Collection<SourceResource> sources,SchemaStore schemas) {
         var captured = java.util.List.copyOf(sources); var models = new LinkedHashMap<String,Optional<DiscoveredSourceModel>>();
         for (var source : captured) if (!models.containsKey(source.id())) models.put(source.id(),schemas.get(source.id()));
-        return new SourceModelSnapshot(pipeline, models, Map.of());
+        return new SourceModelSnapshot(pipeline, models, Map.of(), Set.of());
     }
     SourceModel model(SourceResource source) {
         if (!models.containsKey(source.id())) throw fenced();
@@ -56,7 +59,15 @@ final class SourceModelSnapshot {
         var copy = new LinkedHashMap<>(retainedByBinding);
         copy.put(binding, new DiscoveredSourceModel(discovery.connectionId(), discovery.connectorId(),
                 discovery.discoveredAt(), new SourceModel(tables)));
-        return new SourceModelSnapshot(pipeline, models, copy);
+        return new SourceModelSnapshot(pipeline, models, copy, directOverrides);
+    }
+
+    SourceModelSnapshot withDirectOverrides(Set<String> bindings) {
+        return bindings.isEmpty() ? this : new SourceModelSnapshot(pipeline, models, retainedByBinding, bindings);
+    }
+
+    PipelineResource effective(PipelineResource authored) {
+        return PipelinePreparationInputs.withDirectRoutes(authored, directOverrides);
     }
     PipelinePreparationInputs preparationInputs(PipelineIntentScope scope,PipelineResource original,PipelineResource selected,Map<String,SourceResource> sources) {
         requirePipeline(scope.pipelineId());
@@ -66,7 +77,9 @@ final class SourceModelSnapshot {
             var source = sources.get(ref.id()); if (source == null) throw fenced();
             selections.put(ref.binding(),java.util.Set.copyOf(PipelineTableSelection.resolve(selected,ref,source,modelForBinding(ref.binding(), source))));
         }
-        return PipelinePreparationInputs.of(scope,original,sources,selections);
+        var routes = PipelinePreparationInputs.of(scope, effective(original), sources, selections);
+        return directOverrides.isEmpty() ? routes : new PipelinePreparationInputs(
+                io.tapstate.core.model.canonical.CanonicalHash.of(original), routes.sourceHashes(), selections, routes.directChannels());
     }
     void requirePipeline(String pipeline) { if (!this.pipeline.equals(pipeline)) throw fenced(); }
     private TapstateException fenced() { return new TapstateException(IoError.PIPELINE_INTENT_FENCED,Map.of(),null); }

@@ -11,6 +11,23 @@ import org.junit.jupiter.params.provider.ValueSource;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class PdkIdentityIndexesTest {
+
+    @org.junit.jupiter.api.Test
+    void postgresRequiresPositiveEvidenceForAnUnindexedJoinTarget() throws Throwable {
+        try (var missing = PdkConnector.open("postgres", ref, Map.of())) {
+            assertThat(PdkIdentityIndexes.read(missing, "orders").keys()).isEmpty();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> PdkIdentityIndexes.read(missing, "orders", true))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+        try (var visible = PdkConnector.open("postgres", ref,
+                Map.of("rows", List.of(Map.of("unindexed_table", "orders"))))) {
+            var evidence = PdkIdentityIndexes.read(visible, "orders", true);
+            assertThat(evidence.keys()).isEmpty();
+            assertThat(evidence.opaqueUniqueConstraints()).isFalse();
+            assertThat(PdkIdentityIndexes.read(visible, "other", true).opaqueUniqueConstraints()).isTrue();
+        }
+    }
+
     private static ConnectorRef ref;
     @BeforeAll static void connector(@TempDir Path directory) { ref = IdentityConnectorFixture.ref(directory); }
 
@@ -83,6 +100,26 @@ class PdkIdentityIndexesTest {
             } else {
                 assertThat(result.keys()).containsExactly(List.of("_unwind_source_id", "position"));
                 assertThat(result.signedInt64Columns()).doesNotContain("position");
+            }
+        }
+    }
+
+    @org.junit.jupiter.api.Test
+    void aCountedJoinNeedsAnExplicitlyVisibleUnconstrainedTable() throws Throwable {
+        try (var connector = PdkConnector.open("mysql", ref, Map.of())) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> PdkIdentityIndexes.read(connector, "orders", true))
+                    .isInstanceOf(IllegalStateException.class);
+            connector.functions().supportExecuteCommandFunction((context, command, out) -> {});
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> PdkIdentityIndexes.read(connector, "orders", true))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+        for (String table : List.of("orders", "another")) {
+            try (var connector = PdkConnector.open("mysql", ref,
+                    Map.of("rows", List.of(Map.of("unindexed_table", table))))) {
+                var result = PdkIdentityIndexes.read(connector, "orders", true);
+                assertThat(result.keys()).isEmpty();
+                assertThat(result.opaqueUniqueConstraints()).isEqualTo(!table.equals("orders"));
+                assertThat(PdkIdentityIndexes.read(connector, "orders").opaqueUniqueConstraints()).isTrue();
             }
         }
     }

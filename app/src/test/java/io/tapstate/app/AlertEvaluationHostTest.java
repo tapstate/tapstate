@@ -37,6 +37,29 @@ class AlertEvaluationHostTest {
             commits.add(command); return AlertStore.Outcome.STAGED;
         });
     }
+    @Test void gapDeliveryWaitsForDurableFiringAndReplaysWithoutDuplicateEpisodes() {
+        var logs = mock(io.tapstate.spi.store.SrsLogStore.class);
+        var notice = new io.tapstate.spi.store.SrsLogStore.GapNotice("ring", "chain", "orders",
+                102, 100101, 100000, 1, 100000, 1000L, 2000L, T.toEpochMilli());
+        when(logs.dueGapNotices(16)).thenReturn(List.of(notice));
+        var feed = new SrsGapAlerts(() -> logs, "cache:1", () -> true, () -> {}, clock);
+        var header = AlertConfiguration.Header.create(AlertConfiguration.Identity.create(AlertConfiguration.Kind.RULE,
+                SCOPE, "gap"), AlertChannelPolicy.Deployment.ON_PREM, T, "admin");
+        var rules = List.of(new AlertConfiguration.Rule(header, "Gap", BuiltinAlarmTypes.SRS_LOG_GAP, 1,
+                new AlertConfiguration.Resources(Set.of("srs-log"), true, Set.of()), Map.of(), null, true, null));
+        var services = new PipelineAlertRuntime.Services(store, host);
+        feed.publish(services, rules);
+        verify(logs, never()).acknowledgeGapNotice(any());
+        assertThat(rows.values()).singleElement().satisfies(saved -> {
+            assertThat(saved.value().snapshot().status()).isEqualTo(AlertSnapshot.Status.FIRING);
+            assertThat(saved.value().episode().businessFields().values()).containsEntry("table", "orders")
+                    .containsEntry("missingCount", "100000").containsEntry("previousTime", "1970-01-01T00:00:01Z");
+        });
+        feed.publish(services, rules);
+        verify(logs).acknowledgeGapNotice(notice);
+        assertThat(commits).hasSize(1);
+    }
+
     static AlertConfiguration.Rule definition(String type) {
         var header = AlertConfiguration.Header.create(AlertConfiguration.Identity.create(AlertConfiguration.Kind.RULE, SCOPE, "rule"),
                 AlertChannelPolicy.Deployment.ON_PREM, T, "admin");

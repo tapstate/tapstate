@@ -43,7 +43,7 @@ class AlertManagementWaitsForStartupIT {
                     .containsExactlyInAnyOrder("pipeline.failed", "pipeline.observation-stale",
                             "source.connection-failed", "cluster.storage-unavailable",
                             "cluster.config-structure-drift", "cluster.cache-structure-drift", "cluster.cache-rtt-high",
-                            "cluster.engine-unavailable", "validation.failed", "validation.succeeded");
+                            "cluster.engine-unavailable", "srs.log-gap", "validation.failed", "validation.succeeded");
         }
     }
 

@@ -197,7 +197,8 @@ class NestStateMapGatesTest {
                 .filter(access -> access.getName().equals("saveAll")
                         && access.getTargetOwner().getName().equals(NEST + "NestStore"))
                 .map(access -> access.getOriginOwner().getName() + "." + access.getOrigin().getName()).toList())
-                .containsOnly(NEST + "LookupProcessor.fileRows", NEST + "ResolverProcessor.commitBatch",
+                .containsOnly(NEST + "LookupProcessor.fileRows", NEST + "LookupProcessor.registerPrepared",
+                        NEST + "LookupProcessor.filedReferencesIn", NEST + "ResolverProcessor.commitBatch",
                         NEST + "NestStore.saveAllEncoded");
         assertThat(productionClasses.stream().flatMap(type -> type.getAccessesFromSelf().stream())
                 .filter(access -> access.getName().equals("saveAllEncoded")
