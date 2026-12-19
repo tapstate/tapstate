@@ -3,6 +3,7 @@ package io.tapstate.app;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.SourceOrder;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -38,6 +39,34 @@ class AssemblyObservationPublisherTest {
     private static final String PIPELINE = "orders-pipe";
     private static final String TABLE = "orders";
     private static final Instant T0 = Instant.parse("2026-07-19T00:00:00Z");
+
+    @Test
+    void onlyAnInterruptedPeriodicReadWithARevokedTicketIsRefused() {
+        var store = new InMemoryStorePort(new InMemoryArtifactStore());
+        store.state().create(PIPELINE, StateJson.of(PipelineState.RUNNING), T0);
+        var engine = mock(Engine.class);
+        var publisher = new RuntimeConvergenceConfiguration()
+                .observationPublisher(store, engine, new NoOpCaptureCoordinator());
+        var refusal = ThreeLayerStorePort.refused();
+        Runnable revoked = () -> { throw refusal; };
+
+        // Exercise the callback independently of the publisher's ordinary save fence.
+        assertThat(ConvergenceDriver.measurePeriodic(PIPELINE, revoked, () -> publisher.publish(PIPELINE))).isPresent();
+        Thread.currentThread().interrupt();
+        try {
+            // An ordinary read on the same thread must not inherit the previous ticket.
+            assertThat(publisher.publish(PIPELINE)).isPresent();
+            assertThat(ConvergenceDriver.measurePeriodic(PIPELINE, () -> {}, () -> publisher.publish(PIPELINE))).isPresent();
+            org.mockito.Mockito.clearInvocations(engine);
+            assertThatThrownBy(() -> ConvergenceDriver.measurePeriodic(PIPELINE, revoked, () -> publisher.publish(PIPELINE)))
+                    .isSameAs(refusal);
+            org.mockito.Mockito.verifyNoInteractions(engine);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            assertThat(publisher.publish(PIPELINE)).isPresent();
+        } finally {
+            Thread.interrupted();
+        }
+    }
 
     @Test
     void projectsThePerTableSinkAckedPositionAndKeepsRecordCountAbsentWithNoLiveJob() {
