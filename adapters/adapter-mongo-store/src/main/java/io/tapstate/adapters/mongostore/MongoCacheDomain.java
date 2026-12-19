@@ -1030,6 +1030,12 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
             var retained = MongoPipelineSourcePreparations.retained(session, database, scope);
             MongoCachePipelinePreparations.verifyTableSelection(
                     scope, expected, retained, expectedMode, requireUnchangedSources);
+            // The configuration transaction commits RUNNING only after this retained CACHE check.
+            // Avoid another read on unchanged snapshot-only starts, which cannot change an order.
+            if (MongoCachePipelinePreparations.changesCaptureOrder(expected, retained, expectedMode)) {
+                MongoCachePipelinePreparations.verifyCaptureOrder(scope, expected, retained, expectedMode,
+                        MongoSnapshotStateStore.order(session, database, scope));
+            }
             return null;
         });
     }

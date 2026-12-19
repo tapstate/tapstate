@@ -555,7 +555,9 @@ final class ThreeLayerStorePort implements StorePort {
         }
         @Override public StartIntent readForStart(String pipeline) {
             if (deferFirstStart) {
+                active();
                 var snapshot = configuration.startSnapshot(pipeline);
+                active();
                 if (snapshot.isPresent()) {
                     var value = snapshot.orElseThrow();
                     var current = value.intent();
@@ -640,13 +642,22 @@ final class ThreeLayerStorePort implements StorePort {
             var scope = original.scope().orElseThrow(ThreeLayerStorePort::refused);
             if (!scope.equals(captured.scope()) || !desired.revision().equals(captured.inputs().pipelineHash()))
                 throw refused();
+            Runnable verifyRetainedSelection = () -> bound.cache().verifyRetainedTableSelection(
+                    scope, captured.inputs(), captured.readMode(), original.cleared(), ThreeLayerStorePort.this::active);
             return switch (configuration.commitRetainedStart(scope, original.revision(), desired, captured.inputs(),
-                    ThreeLayerStorePort.this::active,
-                    () -> bound.cache().verifyRetainedTableSelection(scope, captured.inputs(), captured.readMode(),
-                            original.cleared(), ThreeLayerStorePort.this::active),
+                    ThreeLayerStorePort.this::active, verifyRetainedSelection,
                     startAnalytics(Optional.of(captured), captured.analyticsActorId()))) {
                 case SAVED -> true;
-                case FALLBACK -> false;
+                case FALLBACK -> {
+                    // The non-snapshot CONFIG path must still run the CACHE safety check when this
+                    // generation has already been prepared, before its fallback CAS writes RUNNING.
+                    if (original.cleared() || configuration.preparations().read(scope.pipelineId())
+                            .filter(value -> value.phase() == PipelinePreparation.Phase.COMPLETE
+                                    && value.scope().equals(scope)).isPresent()) {
+                        verifyRetainedSelection.run();
+                    }
+                    yield false;
+                }
                 case VERSION_CONFLICT -> throw new TapstateException(io.tapstate.control.core.PipelineError.VERSION_CONFLICT,
                         Map.of("id", desired.pipelineId()), null);
             };

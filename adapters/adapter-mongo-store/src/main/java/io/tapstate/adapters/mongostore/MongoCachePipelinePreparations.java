@@ -245,10 +245,19 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
             PipelinePreparationInputs original, ReadMode expectedMode) {
         verifyTableSelection(scope, expected, original, expectedMode, false);
         MongoPipelineSourcePreparations.verifyAll(session, client, database, scope, original, requireActive);
-        var order = MongoSnapshotStateStore.order(session, database, scope);
-        if (MongoSnapshotStateStore.hasCaptures(order)
-                && (expectedMode != null && expectedMode != ReadMode.SNAPSHOT_ONLY
-                        || !expected.selectedTables().equals(original.selectedTables()))) {
+        verifyCaptureOrder(scope, expected, original, expectedMode,
+                MongoSnapshotStateStore.order(session, database, scope));
+    }
+
+    static boolean changesCaptureOrder(PipelinePreparationInputs expected, PipelinePreparationInputs original,
+            ReadMode expectedMode) {
+        return (expectedMode != null && expectedMode != ReadMode.SNAPSHOT_ONLY)
+                || !expected.selectedTables().equals(original.selectedTables());
+    }
+
+    static void verifyCaptureOrder(PipelineIntentScope scope, PipelinePreparationInputs expected,
+            PipelinePreparationInputs original, ReadMode expectedMode, Document order) {
+        if (MongoSnapshotStateStore.hasCaptures(order) && changesCaptureOrder(expected, original, expectedMode)) {
             throw MongoPipelineSourcePreparations.identityUnproven(scope);
         }
     }

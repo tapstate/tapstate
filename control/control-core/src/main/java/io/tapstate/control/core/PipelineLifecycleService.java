@@ -212,11 +212,17 @@ public final class PipelineLifecycleService {
             throw new TapstateException(PipelineError.VERSION_CONFLICT, Map.of("id", pipelineId), null);
         }
 
-        var observed = readIntent(pipelineId, verb, purgeState, checked);
+        // Start answers can write a new definition after slow target probes. Do not combine the
+        // new artifact with the prior intent or checkpoint captured before those probes.
+        var currentStart = checked != null && !latest.equals(checked.artifact().contentHash())
+                ? new Startable(latestArtifact, (PipelineResource) latestArtifact.resource(),
+                        desired.readForStart(pipelineId), actualCheckpoint.apply(pipelineId))
+                : checked;
+        var observed = readIntent(pipelineId, verb, purgeState, currentStart);
         DesiredState next = nextIntent(pipelineId, verb, purgeState, latestArtifact, observed);
         return auditGate.dispatch(OPERATIONS.get(verb),
                 new AuditContext(principal, pipelineId, expectedContentHash, detail),
-                () -> saveIntent(next, verb, expectedContentHash, checked, plan, observed, analyticsActorId));
+                () -> saveIntent(next, verb, expectedContentHash, currentStart, plan, observed, analyticsActorId));
     }
 
     private record ObservedIntent(Optional<DesiredState> prior, Optional<CheckpointDoc> checkpoint,

@@ -153,6 +153,43 @@ class AddedTablesNeedAClearStateFullLoadIT {
     }
 
     @Test
+    void retainedSharedSnapshotCannotCommitAChangeToCdcBeforeClearing(@TempDir Path temporary) throws Exception {
+        Path source = Files.createDirectory(temporary.resolve("source"));
+        Path target = Files.createDirectory(temporary.resolve("target"));
+        FileEndpoints.replaceTable(source.resolve(ORDERS + ".csv"), "id,priority\n1,initial\n");
+        byte[] connector = CdcRecoveryFixture.connectorJar(E2eConnectorJar.buildInto(
+                Files.createDirectory(temporary.resolve("connectors"))));
+        try (PreparedNativeStore storage = PreparedNativeStore.create();
+                ServerHandle server = Tiers.IN_PROCESS.launch(storage)) {
+            ControlPlane control = new ControlPlane(server.baseUrl());
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
+            var workspace = snapshotSingleSourceResources(source, target, ORDERS);
+            control.apply(workspace);
+            control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+            control.lifecycle(PIPELINE, LifecycleVerb.START);
+            awaitState(control, PipelineState.COMPLETED);
+            awaitPriority(control, target, ORDERS, "1", "initial");
+            control.stop(PIPELINE, false);
+            awaitState(control, PipelineState.STOPPED);
+
+            String file = PIPELINE + ".tap.yml";
+            String snapshot = workspace.get(file);
+            var retained = intent(storage);
+            for (String nextMode : List.of("snapshot_and_cdc", "cdc_only")) {
+                workspace.put(file, snapshot.replace("read_mode: snapshot_only", "read_mode: " + nextMode));
+                control.apply(workspace);
+                var response = postLifecycle(server, control, LifecycleVerb.START);
+                assertThat(response.statusCode()).as("start with %s: %s", nextMode, response.body()).isEqualTo(500);
+                var refusal = (Map<?, ?>) JsonReader.parse(response.body());
+                assertThat(refusal.get("code")).isEqualTo(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
+                assertThat(intent(storage)).isEqualTo(retained);
+                assertThat(control.state(PIPELINE)).contains(PipelineState.STOPPED);
+            }
+        }
+    }
+
+    @Test
     void editingSourceTablesWhileClearedWithoutChangingPipelineHashRebuildsCleanlyOnStart(@TempDir Path temporary)
             throws Exception {
         Path source = Files.createDirectory(temporary.resolve("source"));

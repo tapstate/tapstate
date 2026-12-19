@@ -364,6 +364,9 @@ class ThreeLayerClearingStartTest {
                 new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1)));
         when(configuration.intents()).thenReturn(intents);
         when(configuration.keyMoveWindows()).thenReturn(mock(PipelineKeyMoveWindows.class));
+        var preparations = mock(PipelineStatePreparations.class);
+        when(configuration.preparations()).thenReturn(preparations);
+        when(preparations.read("pipeline")).thenReturn(Optional.empty());
         when(intents.guardedBy(any())).thenReturn(intents);
         String hash = "f".repeat(64);
         var running = new DesiredState("pipeline", PipelineState.RUNNING, hash, false);
@@ -503,6 +506,51 @@ class ThreeLayerClearingStartTest {
         assertThat(store.readForStart("pipeline"))
                 .isEqualTo(new DesiredStore.StartIntent(Optional.empty(), Optional.of(scope), 0, false));
         assertFenced(() -> store.readForStart("pipeline"));
+    }
+
+    @org.junit.jupiter.api.Test
+    void startIntentReadRefusesWhenTheBusinessContextIsLostAfterTheSnapshot() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var store = new ThreeLayerStorePort(configuration, bound, (original, revision, inputs) -> {}).desired();
+        var fence = new TapstateException(IoError.CACHE_BUSINESS_FENCED, Map.of(), null);
+        when(configuration.startSnapshot("pipeline")).thenAnswer(ignored -> {
+            doThrow(fence).when(bound).requireBusiness();
+            return Optional.empty();
+        });
+
+        assertThatThrownBy(() -> store.readForStart("pipeline")).isSameAs(fence);
+    }
+
+    @org.junit.jupiter.api.Test
+    void retainedStartFallbackStillChecksPreparedCacheBeforeReturning() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var cache = mock(io.tapstate.adapters.mongostore.MongoCacheDomain.class);
+        var preparations = mock(PipelineStatePreparations.class);
+        when(configuration.preparations()).thenReturn(preparations);
+        when(bound.cache()).thenReturn(cache);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 2);
+        var prepared = mock(PipelinePreparation.class);
+        when(prepared.phase()).thenReturn(PipelinePreparation.Phase.COMPLETE);
+        when(prepared.scope()).thenReturn(scope);
+        when(preparations.read("pipeline")).thenReturn(Optional.of(prepared));
+        var hash = "e".repeat(64);
+        var stopped = new DesiredState("pipeline", PipelineState.STOPPED, hash, false);
+        var running = new DesiredState("pipeline", PipelineState.RUNNING, hash, false);
+        var original = new DesiredStore.StartIntent(Optional.of(stopped), Optional.of(scope), 5);
+        var inputs = new PipelinePreparationInputs(hash, Map.of(), Map.of(), java.util.List.of());
+        var mode = io.tapstate.core.model.ReadMode.CDC_ONLY;
+        var captured = new DesiredStore.StartPreparation(scope, inputs).withReadMode(mode);
+        when(configuration.commitRetainedStart(eq(scope), eq(5L), eq(running), eq(inputs), any(), any(), any()))
+                .thenReturn(MongoConfigurationDomain.RetainedStart.FALLBACK);
+        var store = new ThreeLayerStorePort(configuration, bound, (s, rev, in) -> {}).desired();
+
+        assertThat(store.commitRetainedStart(running, original, captured)).isFalse();
+        verify(cache).verifyRetainedTableSelection(eq(scope), eq(inputs), eq(mode), eq(false), any());
+        var refused = new TapstateException(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN, Map.of(), null);
+        doThrow(refused).when(cache).verifyRetainedTableSelection(eq(scope), eq(inputs), eq(mode), eq(false), any());
+        assertThatThrownBy(() -> store.commitRetainedStart(running, original, captured)).isSameAs(refused);
     }
 
     private static void assertFenced(org.assertj.core.api.ThrowableAssert.ThrowingCallable action) {

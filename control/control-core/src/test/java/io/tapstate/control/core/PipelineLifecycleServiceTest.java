@@ -425,6 +425,30 @@ class PipelineLifecycleServiceTest {
         assertThat(written.rebuiltAtStateEpoch()).isEqualTo(9L);
     }
 
+    @Test
+    void startWithAnAppliedAnswerUsesTheLatestClearedIntentAndCheckpoint() {
+        artifacts.save(PIPELINE_V1);
+        var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "pl1", 2);
+        var stopped = new DesiredState("pl1", PipelineState.STOPPED, revisionOf(PIPELINE_V1),
+                false, assemblyOf(PIPELINE_V1), false);
+        var earlierCheckpoint = new CheckpointDoc("pl1", "STOPPED", 5L, FIXED);
+        desired.startEntry = Optional.of(new DesiredStore.StartEntry(
+                (io.tapstate.core.model.PipelineResource) artifacts.get("pl1").orElseThrow(),
+                new DesiredStore.StartIntent(Optional.of(stopped), Optional.of(scope), 3L),
+                Optional.of(earlierCheckpoint)));
+        var checked = service.startable("pl1");
+
+        artifacts.save(PIPELINE_V2);
+        checkpoint = Optional.of(new CheckpointDoc("pl1", "STOPPED", 9L, FIXED));
+        desired.currentStart = Optional.of(new DesiredStore.StartIntent(Optional.of(stopped), Optional.of(scope), 6L, true));
+        var written = service.start("alice", "pl1", revisionOf(PIPELINE_V2), Map.of(), checked,
+                new StartPlan(io.tapstate.spi.store.StartLoad.FULL_LOAD, List.of()), null);
+
+        assertThat(written.purgeState()).isTrue();
+        assertThat(written.rebuiltAtStateEpoch()).isEqualTo(9L);
+        assertThat(desired.savedStartIntent).contains(desired.currentStart.orElseThrow());
+    }
+
     @ParameterizedTest
     @CsvSource({
             "true, PIPELINE_CAPTURE_IDENTITY_UNPROVEN, true",
@@ -717,7 +741,19 @@ class PipelineLifecycleServiceTest {
         private final Map<String, DesiredState> byId = new HashMap<>();
         private boolean prepared;
         private Optional<StartEntry> startEntry = Optional.empty();
+        private Optional<StartIntent> currentStart = Optional.empty();
+        private Optional<StartIntent> savedStartIntent = Optional.empty();
         private TapstateException retainedFailure;
+
+        @Override public StartIntent readForStart(String pipelineId) {
+            return currentStart.orElseGet(() -> DesiredStore.super.readForStart(pipelineId));
+        }
+
+        @Override public void saveStart(DesiredState next, StartIntent original,
+                Optional<StartPreparation> preparation, String analyticsActorId) {
+            savedStartIntent = Optional.of(original);
+            save(next);
+        }
 
         @Override
         public Optional<StartEntry> startEntry(String pipelineId) {
