@@ -1210,6 +1210,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         }
         @Bean ObservationPublisher observationPublisher(NativeBusinessContext owner, Engine engine, PipelineCaptureCoordinator captures, HazelcastExecutionPlans plans) {
             var readings = new RunBoundCaptureReadings(captures, pipeline -> engine.captureRun(pipeline).map(run -> {
+                ConvergenceDriver.checkInterruptedPeriodicReading();
                 if (!(run.operatorManifest().executionIdentity() instanceof ExecutionFence original)) throw ThreeLayerStorePort.refused();
                 return original;
             }), engine::capturedRows);
@@ -1402,6 +1403,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     previous -> ClusterMembershipController.sameCohort(member, membership, previous), operators::closeOriginalCapture);
             var observationSampling = new NativeObservationSampling(owner.configuration, owner.original.cache(), scopedCaptures,
                     pipeline -> engine.captureRun(pipeline).map(run -> {
+                        ConvergenceDriver.checkInterruptedPeriodicReading();
                         if (!(run.operatorManifest().executionIdentity() instanceof ExecutionFence original)) throw ThreeLayerStorePort.refused();
                         return original;
                     }), pipeline -> plans.current(List.of(pipeline)).get(pipeline), owner.original.binding().defaultSourceId(), clock);

@@ -25,8 +25,8 @@ final class RunBoundCaptureReadings implements PipelineCaptureCoordinator {
     RunBoundCaptureReadings(PipelineCaptureCoordinator captures, Function<String, Optional<ExecutionFence>> current,
             Function<String, CaptureReading> arrivals) {
         this.captures = Objects.requireNonNull(captures, "captures");
-        this.current = Objects.requireNonNull(current, "current");
-        this.arrivals = Objects.requireNonNull(arrivals, "arrivals");
+        this.current = ConvergenceDriver.jetReading(Objects.requireNonNull(current, "current"));
+        this.arrivals = ConvergenceDriver.jetReading(Objects.requireNonNull(arrivals, "arrivals"));
     }
 
     @Override public SnapshotReading snapshotProgress(String pipeline) {

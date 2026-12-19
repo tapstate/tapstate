@@ -3,15 +3,20 @@ package io.tapstate.app;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.SourceOrder;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.jet.JetService;
+import io.tapstate.core.lifecycle.CheckpointDoc;
 import io.tapstate.core.lifecycle.Observation;
 import io.tapstate.core.lifecycle.PipelineState;
+import io.tapstate.core.lifecycle.SnapshotReading;
 import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.core.model.SourceRef;
 import io.tapstate.core.model.PipelineResource;
@@ -19,10 +24,19 @@ import io.tapstate.core.model.SourceMode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.TableRef;
 import io.tapstate.runtime.engine.Engine;
+import io.tapstate.runtime.engine.OperatorRunManifest;
 import io.tapstate.runtime.scheduler.ObservationPublisher;
+import io.tapstate.runtime.scheduler.ScopedPipelineStateStore;
+import io.tapstate.spi.store.PipelineIntentScope;
+import io.tapstate.spi.store.ResumeMetrics;
+import io.tapstate.spi.store.WorkloadClaimFence;
+import io.tapstate.spi.store.WorkloadClaimKey;
+import io.tapstate.spi.store.WorkloadClaimType;
+import io.tapstate.spi.store.WorkloadOwner;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -38,6 +52,70 @@ class AssemblyObservationPublisherTest {
     private static final String PIPELINE = "orders-pipe";
     private static final String TABLE = "orders";
     private static final Instant T0 = Instant.parse("2026-07-19T00:00:00Z");
+
+    @Test
+    void onlyAnInterruptedPeriodicReadWithARevokedTicketIsRefused() {
+        var store = new InMemoryStorePort(new InMemoryArtifactStore());
+        store.state().create(PIPELINE, StateJson.of(PipelineState.RUNNING), T0);
+        var engine = mock(Engine.class);
+        var publisher = new RuntimeConvergenceConfiguration()
+                .observationPublisher(store, engine, new NoOpCaptureCoordinator());
+        var refusal = ThreeLayerStorePort.refused();
+        Runnable revoked = () -> { throw refusal; };
+
+        // Exercise the callback independently of the publisher's ordinary save fence.
+        assertThat(ConvergenceDriver.measurePeriodic(PIPELINE, revoked, () -> publisher.publish(PIPELINE))).isPresent();
+        Thread.currentThread().interrupt();
+        try {
+            // An ordinary read on the same thread must not inherit the previous ticket.
+            assertThat(publisher.publish(PIPELINE)).isPresent();
+            assertThat(ConvergenceDriver.measurePeriodic(PIPELINE, () -> {}, () -> publisher.publish(PIPELINE))).isPresent();
+            org.mockito.Mockito.clearInvocations(engine);
+            assertThatThrownBy(() -> ConvergenceDriver.measurePeriodic(PIPELINE, revoked, () -> publisher.publish(PIPELINE)))
+                    .isSameAs(refusal);
+            org.mockito.Mockito.verifyNoInteractions(engine);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+            assertThat(publisher.publish(PIPELINE)).isPresent();
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void revokedResumeSampleStopsBetweenJobIdAndManifest() {
+        var scope = new PipelineIntentScope("cluster", 1, "cache", PIPELINE, 1);
+        var key = new WorkloadClaimKey("cluster", WorkloadClaimType.PIPELINE_ACTUATION, PIPELINE);
+        var origin = new WorkloadClaimFence(key, new WorkloadOwner("node", "old"), 1, 1, 1);
+        var current = new WorkloadClaimFence(key, new WorkloadOwner("node", "new"), 2, 2, 1);
+        var baseline = new ResumeMetrics.Baseline(2, 1, origin, 8, List.of(), false);
+        var binding = new ResumeMetrics.Binding(baseline, 3, current);
+        var checkpoint = new CheckpointDoc(PIPELINE, StateJson.of(PipelineState.RUNNING), 3, T0);
+        var state = mock(ScopedPipelineStateStore.class);
+        when(state.resumeCheckpoint(checkpoint)).thenReturn(new ResumeMetrics.Checkpoint(checkpoint, binding, 0));
+        var engine = mock(Engine.class);
+        var run = mock(Engine.Run.class);
+        when(engine.captureRun(PIPELINE)).thenReturn(Optional.of(run));
+        when(run.jobId()).thenAnswer(call -> {
+            Thread.currentThread().interrupt();
+            return 9L;
+        });
+        when(run.operatorManifest()).thenReturn(new OperatorRunManifest(PIPELINE, new ExecutionFence(scope, current), List.of()));
+        var store = new InMemoryStorePort(new InMemoryArtifactStore());
+        var publisher = new RuntimeConvergenceConfiguration()
+                .observationPublisher(store, engine, new NoOpCaptureCoordinator());
+        var capture = new ObservationPublisher.CaptureSample(SnapshotReading.NONE, SnapshotReading.NONE, Map.of(), null);
+        var refusal = ThreeLayerStorePort.refused();
+        try {
+            assertThatThrownBy(() -> ConvergenceDriver.measurePeriodic(PIPELINE, () -> { throw refusal; },
+                    () -> publisher.publishRunning(scope, checkpoint, store.observations(), capture, () -> true, state)))
+                    .isSameAs(refusal);
+            verify(run, never()).operatorManifest();
+            verify(run, never()).metrics();
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+    }
 
     @Test
     void projectsThePerTableSinkAckedPositionAndKeepsRecordCountAbsentWithNoLiveJob() {

@@ -9,6 +9,7 @@ import io.tapstate.core.common.FailureFact;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.logging.SecretRedactor;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.runtime.engine.PeriodicReading;
 import io.tapstate.runtime.scheduler.ConvergeResult;
 import io.tapstate.runtime.scheduler.ConvergeStatus;
 import io.tapstate.runtime.scheduler.ObservationPublisher;
@@ -37,6 +38,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -995,6 +997,26 @@ final class ConvergenceDriver implements AutoCloseable {
         }
     }
 
+    // The same metric callbacks also serve lifecycle and final observations. Only a synchronous
+    // periodic measurement has a ticket, and its deferred writes retain their own fences.
+    static <T> T measurePeriodic(String pipelineId, Runnable requireCurrentTicket, Supplier<T> measurement) {
+        return PeriodicReading.measure(requireCurrentTicket,
+                () -> PipelineDiagnostics.measure(pipelineId, Phase.PIPELINE_SAMPLE, measurement));
+    }
+
+    static void checkInterruptedPeriodicReading() {
+        PeriodicReading.checkInterrupted();
+    }
+
+    // An interrupted submitter can enqueue a local Jet lookup without starting a coordinator worker.
+    // Recheck at each read because shutdown can revoke the sample between two measurements.
+    static <T> Function<String, T> jetReading(Function<String, T> read) {
+        return id -> {
+            checkInterruptedPeriodicReading();
+            return read.apply(id);
+        };
+    }
+
     private void publishPeriodicObservation(PipelineConvergencePass pass, WorkloadClaimFence original,
             CheckpointDoc checkpoint, PipelineIntentStore.ActuationReading config, BooleanSupplier admitted) {
         var scope = pass.scope();
@@ -1028,7 +1050,7 @@ final class ConvergenceDriver implements AutoCloseable {
                         () -> scoped.observations().requireExecution(pass, execution));
             }
             var destination = deferred == null ? observation : deferred.apply(observation);
-            var projection = PipelineDiagnostics.measure(pipelineId, Phase.PIPELINE_SAMPLE, () -> {
+            var projection = measurePeriodic(pipelineId, requireCurrentTicket, () -> {
                 if (stage != null) stage.diagnosticSampleId = PipelineDiagnostics.currentPassId();
                 return scoped.observations() == null
                         ? publisher.publishRunningScoped(scope, checkpoint, destination, current, pass.metricState())

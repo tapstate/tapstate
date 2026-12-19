@@ -1,5 +1,9 @@
 package io.tapstate.e2e;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxyUtil;
+import ch.qos.logback.core.read.ListAppender;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.lifecycle.LifecycleVerb;
@@ -11,11 +15,16 @@ import org.bson.Document;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
 
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -36,13 +45,25 @@ class AQuietNestTableResumesAfterRestartIT {
 
     @Test
     void aQuietTablesFirstChangeReachesTheNestAfterServerRestart(@TempDir Path plugins) throws Exception {
-        String uri = SharedMongo.replicaSetUrl("quiet_nest_input");
+        restart(plugins, false);
+    }
+
+    @Test
+    void anActivePeriodicReadingDrainsOnRestart(@TempDir Path plugins) throws Exception {
+        restart(plugins, true);
+    }
+
+    private static void restart(Path plugins, boolean duringReading) throws Exception {
+        String uri = SharedMongo.replicaSetUrl(duringReading ? "quiet_nest_drain" : "quiet_nest_input");
         var input = EndpointAddress.uri(uri);
         try (var storage = PreparedNativeStore.create(); var mongo = new MongoEndpoints();
                 var documents = new NativeSrsDocuments(storage)) {
             var target = EndpointAddress.uri(storage.masterUri());
             String chain;
             String consumer;
+            var failures = new ListAppender<ILoggingEvent>();
+            var interruptedWhileReading = new AtomicBoolean();
+            var shutdown = (Logger) LoggerFactory.getLogger("io.tapstate.app.ShutdownAwait");
             try (var server = Tiers.IN_PROCESS.launch(storage, plugins)) {
                 var control = new ControlPlane(server.baseUrl());
                 storage.loginAndAwaitBusiness(control);
@@ -62,6 +83,20 @@ class AQuietNestTableResumesAfterRestartIT {
                 var key = documents.pipelineMembership(PIPELINE, SOURCE).get("_id", Document.class);
                 chain = key.getString("chain");
                 consumer = key.getString("consumer");
+                if (duringReading) {
+                    var landedAt = Await.answered("the snapshot observation", WAIT, () -> control.observedAt(PIPELINE));
+                    Await.answered("a fresh observation after both snapshots landed", WAIT,
+                            () -> control.observedAt(PIPELINE).filter(landedAt::isBefore));
+                    failures.start();
+                    shutdown.addAppender(failures);
+                    awaitPeriodicReading((InProcessServer) server, interruptedWhileReading);
+                }
+            } finally {
+                shutdown.detachAppender(failures);
+                failures.stop();
+            }
+            if (duringReading) {
+                assertThat(interruptedWhileReading.get()).as("shutdown interrupted the periodic reading").isTrue();
             }
 
             assertThat(documents.largestSequence(chain, QUIET)).isEqualTo(-1L);
@@ -83,7 +118,40 @@ class AQuietNestTableResumesAfterRestartIT {
                 assertThat(items(mongo, target)).containsExactlyInAnyOrder("snapshot", "first-cdc");
                 assertThat(control.state(PIPELINE)).contains(PipelineState.RUNNING);
             }
+            // Spring logs bean destruction failures and can still let the next server start.
+            for (var event : failures.list) {
+                if ("Shutdown stage failed [business worker drain]".equals(event.getFormattedMessage())) {
+                    throw new AssertionError("First close failed to drain business workers: "
+                            + ThrowableProxyUtil.asString(event.getThrowableProxy()));
+                }
+            }
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void awaitPeriodicReading(InProcessServer server, AtomicBoolean interrupted) throws Exception {
+        var publisher = server.observationPublisher();
+        var field = publisher.getClass().getDeclaredField("nestStateReadings");
+        field.setAccessible(true);
+        var read = (Function<String, ?>) field.get(publisher);
+        var entered = new CompletableFuture<Void>();
+        field.set(publisher, (Function<String, Object>) id -> {
+            if (PIPELINE.equals(id) && Thread.currentThread().getName().startsWith("tapstate-periodic-observation-")
+                    && entered.complete(null)) {
+                // Wait for the real shutdown interrupt instead of guessing a gap, then preserve it for the read.
+                var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+                while (!Thread.currentThread().isInterrupted() && System.nanoTime() < deadline) {
+                    try {
+                        Await.pauseBeforeNextPoll(Duration.ofMillis(10));
+                    } catch (InterruptedException shutdownInterrupt) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                interrupted.set(Thread.currentThread().isInterrupted());
+            }
+            return read.apply(id);
+        });
+        entered.get(15, TimeUnit.SECONDS);
     }
 
     private static void restoreOldEpochBoundary(PreparedNativeStore storage, Document row) {
