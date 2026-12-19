@@ -37,6 +37,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
     private static final String SCOPE = "scope";
     private static final String CLAIM_GENERATION = "claimGeneration";
     private static final String EXECUTION_GENERATION = "executionGeneration";
+    private static final String ID_EXECUTION_GENERATION = "_id." + EXECUTION_GENERATION;
     private static final String TOPOLOGY_REVISION = "topologyRevision";
     private static final String STATE = "state";
 
@@ -209,7 +210,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
                     .append(EXECUTION_GENERATION, original.executionGeneration())
                     .append(TOPOLOGY_REVISION, original.topologyRevision());
             var filter = new Document("_id", new Document("$gte", lower).append("$lt", upper))
-                    .append(STATE, PipelineState.STOPPED.name()).append("_id.executionGeneration", original.executionGeneration());
+                    .append(STATE, PipelineState.STOPPED.name()).append(ID_EXECUTION_GENERATION, original.executionGeneration());
             var retained = collection.find(session, filter).sort(new Document("_id", -1)).first();
             if (retained == null) return Optional.empty();
             var stopped = decode(access, retained, retained.get("_id", Document.class)).orElseThrow();
@@ -299,7 +300,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
             var filter = scopeEpoch(reading.access(), reading.epoch()).append(STATE, state.name());
             if (state == PipelineState.FAILED) filter.append("failure", new Document("$type", "object"));
             else if (state == PipelineState.STOPPED)
-                filter.append("_id.executionGeneration", new Document("$lte", reading.claim().getLong(EXECUTION_GENERATION)));
+                filter.append(ID_EXECUTION_GENERATION, new Document("$lte", reading.claim().getLong(EXECUTION_GENERATION)));
             else filter.append("$or", List.of(new Document("initialLoad", new Document("$type", "object")),
                     new Document("snapshot", new Document("$exists", true).append("$ne", new Document()))));
             filters.add(filter);
@@ -309,7 +310,7 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         for (var row : SystemCollections.CACHE_PIPELINE_OBSERVATION.on(access.database).aggregate(session, List.of(
                 new Document("$match", new Document("$or", filters)),
                 new Document("$sort", new Document("_id.claimGeneration", -1)
-                        .append("_id.executionGeneration", -1)
+                        .append(ID_EXECUTION_GENERATION, -1)
                         .append("_id.topologyRevision", -1)),
                 new Document("$group", new Document("_id", "$pipelineId").append("row", new Document("$first", "$$ROOT"))))))
             result.put(row.getString("_id"), row.get("row", Document.class));
