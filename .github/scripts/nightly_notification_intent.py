@@ -1,15 +1,19 @@
 """Bind a Nightly notification to a verified run and its individual suite jobs."""
 
 import argparse
+import base64
 import json
 import os
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from time import monotonic, sleep
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import nightly_basic_card as basic_card
+import nightly_basic_counts as basic_counts
 import nightly_batch_control as batch
 import nightly_chain as chain
 import nightly_delivery as delivery
@@ -23,7 +27,7 @@ def result(lane, run, batch_id, sha, conclusion):
             'run_id': run, 'attempt': 1, 'tested_sha': sha, 'conclusion': conclusion}
 
 
-def message_plan(repo, event, run_id, tested_sha, route, destinations, *, group_readback=False):
+def message_plan(repo, event, run_id, tested_sha, route, destinations, *, group_readback=False, counts_path=None, reconcile=False, deadline=None, admitted=None):
     inputs = event.get('inputs') or {}
     if inputs.get('automation-key'):
         return []
@@ -32,7 +36,12 @@ def message_plan(repo, event, run_id, tested_sha, route, destinations, *, group_
     if inputs.get('daily-slot'):
         if route not in batch.LANES:
             return []
-        terminal = batch.suite_terminal(repo, repository, run_id, route)
+        if admitted is not None:
+            terminal = admitted
+        elif route == 'basic' and not group_readback:
+            terminal = batch.suite_terminal(repo, repository, run_id, route, retain_jobs=True)
+        else:
+            terminal = batch.suite_terminal(repo, repository, run_id, route)
         if terminal is None:
             return []
         slot = terminal['daily_slot']
@@ -50,7 +59,10 @@ def message_plan(repo, event, run_id, tested_sha, route, destinations, *, group_
             reserved = [reserved_group_message(message, group_reservation(repo, message)) for message in messages]
             return [message for message in reserved if message is not None]
         if route == 'basic':
-            return [prepare_group(repo, message, terminal) for message in messages]
+            scope = basic_counts.identity(repo, run_id, tested_sha, terminal, inputs['generation'], scope)
+            prepared = [prepare_group(repo, message, terminal, scope, counts_path=counts_path,
+                                      reconcile=reconcile, deadline=deadline) for message in messages]
+            return [message for message in prepared if message is not None]
         return messages
     if route != 'both' or scope != 'both':
         return []
@@ -90,30 +102,81 @@ def group_reservation(repo, message):
     return batch.record(repo, f"nightly-control/delivery/{message['key']}")
 
 
-def reserved_group_message(message, saved):
+def reserved_group_message(message, saved, *, repo=None):
     if saved is None:
         return None
     reservation, source = saved
     result = message['results']['basic']
     card = reservation.get('card')
-    if card is None and 'card' in message:
-        return None
-    replay = with_group_card(message, card) if card is not None else message
+    if card is not None:
+        replay = with_group_card(message, card)
+    elif 'card' in message:
+        if repo is None:
+            return None
+        replay = {key: value for key, value in message.items() if key != 'card'}
+        replay['text'] = delivery.text_report(repo, 'basic', message['batch_id'],
+                                             result['tested_sha'], message['results'])
+        replay['text_sha256'] = delivery.digest(replay['text'])
+    else:
+        replay = message
     if (source != result['tested_sha'] or reservation['run_id'] != result['run_id']
             or reservation['text_sha256'] != replay['text_sha256']):
         raise ValueError('Basic report reservation does not match the admitted attempt')
     return replay
 
 
-def prepare_group(repo, message, terminal):
-    # Reuse the sender's reserved payload after artifact expiry.
-    reserved = reserved_group_message(message, group_reservation(repo, message))
+def retained_counts(repo, message, terminal, scope, deadline):
+    """Wait for count evidence or a finished report before a fallback can reserve."""
+    jobs = terminal['jobs']
+    reports = [job for job in jobs if job['name'] == 'report-basic']
+    if len(reports) > 1:
+        return None, None
+    report = reports[0] if reports else None
+    # A missing job alone cannot prove that an admitted first attempt has no report.
+    if report is None:
+        if terminal['attempt_status'] != 'completed':
+            return None, None
+        pinned = chain.api(repo, f"contents/{batch.WORKFLOW}?ref={scope['definition_sha']}")
+        definition = base64.b64decode(pinned['content']).decode()
+        if re.search(r'^  report-basic:', definition, re.MULTILINE):
+            return None, None
+    tries = 2 if report is None or report['status'] == 'completed' else 1
+    for index in range(tries):
+        basic_counts.remaining(deadline)
+        saved = reserved_group_message(message, group_reservation(repo, message), repo=repo)
+        if saved is not None:
+            return saved, None
+        if report is not None:
+            try:
+                projection = basic_counts.retained_projection(repo, scope, report, deadline)
+                if projection is not None:
+                    return None, basic_counts.projection_counts(projection, scope, jobs)
+            except basic_counts.EVIDENCE_ERRORS as error:
+                print(f'::warning::Basic count projection unavailable: {type(error).__name__}')
+        if index + 1 < tries:
+            sleep(basic_counts.remaining(deadline, 1))
+    basic_counts.remaining(deadline)
+    return (None, ({}, set())) if tries > 1 else (None, None)
+
+
+def prepare_group(repo, message, terminal, scope, *, counts_path=None, reconcile=False, deadline=None):
+    reserved = reserved_group_message(message, group_reservation(repo, message), repo=repo)
     if reserved is not None:
         return reserved
     result = message['results']['basic']
-    run_id = result['run_id']
-    jobs = batch.jobs(repo, run_id)
-    counts, gaps = basic_card.collect(repo, run_id, jobs)
+    jobs = terminal['jobs']
+    counts, gaps = {}, set()
+    if reconcile:
+        saved, view = retained_counts(repo, message, terminal, scope, deadline)
+        if saved is not None or view is None:
+            return saved
+        counts, gaps = view
+    elif counts_path is not None and counts_path.is_file():
+        try:
+            projection = basic_counts.local_projection(counts_path)
+            counts, gaps = basic_counts.projection_counts(projection, scope, jobs)
+        except basic_counts.EVIDENCE_ERRORS as error:
+            print(f'::warning::Basic local count projection unavailable: {type(error).__name__}')
     if result['conclusion'] in ('cancelled', 'timed_out'):
         # The workflow timestamp can include time spent waiting for other lanes.
         completion = max((job['completed_at'] for job in jobs
@@ -134,15 +197,15 @@ def send_group(repo, message, sha, webhook):
         saved = batch.record(repo, key)
         if saved is None:
             break
-        if (saved[1] != sha or saved[0]['text_sha256'] != digest
-                or saved[0].get('card') != message.get('card')):
-            raise ValueError('Basic report reservation does not match the planned delivery')
+        canonical = reserved_group_message(message, saved, repo=repo)
+        if canonical != message:
+            return canonical
         rejected = batch.record(repo, key + '-rejected')
         if rejected is None:
             # An acknowledged or ambiguous request cannot be retransmitted safely.
             if batch.record(repo, key + '-accepted') == ({'text_sha256': digest}, sha):
                 batch.publish(repo, accepted_marker, {'text_sha256': digest}, sha)
-                return
+                return canonical
             raise ValueError('Basic group delivery is unresolved; confirm the recipient inbox before retry')
         if rejected[1] != sha or rejected[0]['text_sha256'] != digest:
             raise ValueError('Basic report rejection does not match its reservation')
@@ -158,8 +221,9 @@ def send_group(repo, message, sha, webhook):
         payload = {'msg_type': 'interactive', 'card': message['card']}
     else:
         payload = {'msg_type': 'text', 'content': {'text': message['text']}}
-    if batch.publish(repo, key, reservation, sha) != (reservation, sha):
-        return
+    saved = batch.publish(repo, key, reservation, sha)
+    if saved != (reservation, sha):
+        return reserved_group_message(message, saved, repo=repo)
     request = Request(webhook, json.dumps(payload).encode(), {'Content-Type': 'application/json'})
     with urlopen(request, timeout=20) as response:
         acknowledgement = json.load(response)
@@ -172,6 +236,7 @@ def send_group(repo, message, sha, webhook):
     # A webhook response has no message identifier; confirm delivery from the group's inbox.
     batch.publish(repo, key + '-accepted', {'text_sha256': digest}, sha)
     batch.publish(repo, accepted_marker, {'text_sha256': digest}, sha)
+    return message
 
 
 def confirm_group_readback(repo, message, receipt):
@@ -215,12 +280,16 @@ def reconcile_group(repo, event, webhook, destinations, now):
         if slot in accepted:
             continue
         try:
-            observed = batch.track_batch(repo, event['repository'], slot)
-            if observed is None or observed['status'] != 'completed':
-                continue
-            generation = observed['display_title'].rsplit('/', 1)[1]
-            request = dict(event, inputs={'daily-slot': slot, 'generation': generation, 'scope': 'both'})
-            for message in message_plan(repo, request, observed['id'], observed['tested_sha'], 'basic', destinations):
+            deadline = monotonic() + 45
+            with chain.read_deadline(deadline):
+                observed = batch.track_batch(repo, event['repository'], slot, retain_basic_jobs=True)
+                if observed is None or observed['status'] != 'completed':
+                    continue
+                generation = observed['display_title'].rsplit('/', 1)[1]
+                request = dict(event, inputs={'daily-slot': slot, 'generation': generation, 'scope': observed['scope']})
+                messages = message_plan(repo, request, observed['id'], observed['tested_sha'],
+                                        'basic', destinations, reconcile=True, deadline=deadline, admitted=observed)
+            for message in messages:
                 send_group(repo, message, observed['tested_sha'], webhook)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f'::warning::Nightly {slot} Basic group delivery deferred: {type(error).__name__}')
@@ -229,10 +298,38 @@ def reconcile_group(repo, event, webhook, destinations, now):
         raise ValueError('Basic group reconciliation requires attention for ' + ', '.join(errors))
 
 
+def project_basic(repo, event, run_id, source, output):
+    inputs = event['inputs']
+    deadline = monotonic() + 110
+    with chain.read_deadline(deadline):
+        terminal = batch.suite_terminal(repo, event['repository'], run_id, 'basic', retain_jobs=True)
+        if terminal is None or terminal['tested_sha'] != source or terminal['daily_slot'] != inputs['daily-slot']:
+            raise ValueError('Basic projection has no admitted daily source')
+        named = batch.record(repo, batch.plan_name(inputs['daily-slot'], inputs['generation']))
+        if named is None or named[1] != source:
+            raise ValueError('Basic projection has no matching dispatch intent')
+        scope = basic_counts.identity(repo, run_id, source, terminal, inputs['generation'], inputs['scope'])
+        jobs = terminal['jobs']
+        rows = basic_counts.stable_inventory(repo, run_id, jobs, deadline)
+        projection = basic_counts.project(repo, scope, jobs, rows, deadline)
+        basic_counts.projection_counts(projection, scope, jobs)
+        basic_counts.write_projection(output, projection)
+        for record in projection['records']:
+            if 'unknown' in record:
+                print(f"::warning::Basic count gap in {record['family']} / {record['shard']}: {record['unknown']}")
+
+
+def write_intents(path, messages):
+    if messages:
+        path.write_text(json.dumps(messages, ensure_ascii=True, indent=2) + '\n')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--route', choices=('basic', 'feature', 'both'))
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--project-basic', type=Path)
+    parser.add_argument('--counts', type=Path)
     parser.add_argument('--send-group', action='store_true')
     parser.add_argument('--reconcile-group', action='store_true')
     args = parser.parse_args()
@@ -247,15 +344,24 @@ def main():
     if args.reconcile_group:
         reconcile_group(repo, event, os.environ.get('NIGHTLY_FEISHU_WEBHOOK'), destinations, datetime.now(timezone.utc))
         return
+    source = os.environ['SOURCE_SHA']
+    if args.project_basic:
+        project_basic(repo, event, run_id, source, args.project_basic)
+        return
     if not args.route or not args.output or (args.send_group and args.route != 'basic'):
         parser.error('A report requires its route and output, and only Basic can send to the group')
-    source = os.environ['SOURCE_SHA']
-    messages = message_plan(repo, event, run_id, source, args.route, destinations)
-    if messages:
-        args.output.write_text(json.dumps(messages, ensure_ascii=True, indent=2) + '\n')
-        if args.send_group:
-            for message in messages:
-                send_group(repo, message, source, os.environ.get('NIGHTLY_FEISHU_WEBHOOK'))
+    with chain.read_deadline(monotonic() + 45 if args.route == 'basic' else None):
+        messages = message_plan(repo, event, run_id, source, args.route, destinations, counts_path=args.counts)
+    if not args.send_group:
+        write_intents(args.output, messages)
+        return
+    for message in messages:
+        try:
+            send_group(repo, message, source, os.environ.get('NIGHTLY_FEISHU_WEBHOOK'))
+        finally:
+            reserved = reserved_group_message(message, group_reservation(repo, message), repo=repo)
+            if reserved is not None:
+                write_intents(args.output, [reserved])
 
 
 if __name__ == '__main__':
