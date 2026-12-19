@@ -323,6 +323,7 @@ final class StoreBackedDagSource implements DagSource {
             io.tapstate.spi.store.DerivedSchemaStore records, PipelineConvergencePass pass,
             java.util.function.BiConsumer<Set<String>, Map<String, String>> connectorInputs) {
         PipelineResource authored = PipelineInlining.inline(StoredArtifacts.requirePipeline(snapshot,pipelineId),snapshot);
+        checkJoinDestinations(authored);
         if (pass != null && storePort instanceof ThreeLayerStorePort nativeStore)
             nativeStore.requireCompatibleJoin(pass.scope(), authored);
         var sources = authored.sourceIds().stream().distinct().map(id -> StoredArtifacts.requireSource(snapshot,id)).toList();
@@ -1745,6 +1746,7 @@ final class StoreBackedDagSource implements DagSource {
     private Function<ExecutionFence,PlannedDag> plannedTopology(
             String pipelineId, PipelineResource pipeline, boolean freshFullLoad, PreparedOperators operators,
             VerifiedMatchPlan verified) {
+        if (operators == null) checkJoinDestinations(pipeline);
         VerifiedMatchPlan verifiedPlan = operators == null
                 ? requireVerifiedMatchPlan(pipeline, null, List.of()) : verified;
         // Expanded before anything reads the blocks, so every later step - target resolution included -
@@ -4086,21 +4088,17 @@ final class StoreBackedDagSource implements DagSource {
                         String step = compiledJoins.keySet().iterator().next();
                         var join = compiledJoins.get(step);
                         var current = new ArrayList<JoinReplicaSink.Output>();
-                        var history = new ArrayList<PdkSinkWriterFactory>();
                         for (var sync : ((ServeBlock.Inline) pipeline.serve()).sync()) {
                             var destination = sinkWriter(pipeline, sync, targets, serveStreams, sourceIdByTable,
                                     freshFullLoad, fence, targetPreparations, targetGuard, verified);
                             if (!(destination instanceof PdkSinkWriterFactory scoped) || !scoped.guardsWritesFor(fence)
                                     || !scoped.targets().keySet().equals(Set.of(step)))
                                 throw NativeJoinTargetApplications.refused(pipeline.id());
-                            if (writeMode(sync.writeMode()) == WriteMode.APPEND) history.add(scoped);
-                            else {
-                                var target = joinTargetBinding(pipeline, sync, scoped.targets().get(step));
-                                current.add(new JoinReplicaSink.Output(scoped, target.bindingFingerprint()));
-                            }
+                            var target = joinTargetBinding(pipeline, sync, scoped.targets().get(step));
+                            current.add(new JoinReplicaSink.Output(scoped, target.bindingFingerprint()));
                         }
                         return FencedSinkWriterFactory.heldTo(new JoinReplicaSink(step, join.plan(), join.factKeyColumns(),
-                                joinInputs, joinState, List.copyOf(current), List.copyOf(history)), fence);
+                                joinInputs, joinState, List.copyOf(current)), fence);
                     }
                     var writer = element.equals(plainCopy) ? copyWriter
                             : sinkWriter(pipeline, element, targets, serveStreams, sourceIdByTable, freshFullLoad,
@@ -6226,6 +6224,26 @@ final class StoreBackedDagSource implements DagSource {
                 || inline.body() instanceof TransformBody.Join
                 || inline.body() instanceof TransformBody.Filter
                 || inline.body() instanceof TransformBody.MapProjection);
+    }
+
+    // Check the expanded graph before pinning state or preparing any of the destinations.
+    static void checkJoinDestinations(PipelineResource pipeline) {
+        if (!(pipeline.serve() instanceof ServeBlock.Inline serve) || serve.sync() == null
+                || serve.sync().stream().noneMatch(sync -> writeMode(sync.writeMode()) == WriteMode.APPEND)) return;
+        var steps = inlineStepsById(pipeline);
+        if (steps.values().stream().noneMatch(step -> step.body() instanceof TransformBody.Join)) return;
+        Function<FromRef, List<String>> upstream = ref -> {
+            if (ref instanceof FromRef.Literal literal) return List.of(literal.ref());
+            var pattern = Pattern.compile(((FromRef.Regex) ref).pattern());
+            return steps.keySet().stream().filter(id -> pattern.matcher(id).matches()).toList();
+        };
+        var roots = new LinkedHashSet<String>();
+        refsOf(serve.from()).forEach(ref -> roots.addAll(upstream.apply(ref)));
+        for (var step : reachableInlineSteps(roots, steps, upstream)) {
+            if (steps.get(step).body() instanceof TransformBody.Join)
+                throw new TapstateException(ActuationError.JOIN_APPEND_UNSUPPORTED,
+                        Map.of(PIPELINE_PARAMETER, pipeline.id(), "join", step), null);
+        }
     }
 
     private static Set<String> cdcStartRoots(PipelineResource expanded, ServeBlock.Inline serve,

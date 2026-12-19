@@ -498,8 +498,9 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     public io.tapstate.spi.store.AlertStore alertsForBoundRuntime(io.tapstate.spi.store.AlertStore.Host host,
             io.tapstate.core.alerting.AlarmTypeCatalog catalog, java.time.Clock clock) {
         var coordinator = alertCoordinator(host, catalog, clock);
-        if (catalog.types().stream().anyMatch(type -> io.tapstate.core.alerting.CacheRtt.TYPE.equals(type.id()))) {
-            coordinator.ensureCacheRttRule();
+        for (String typeId : java.util.List.of(io.tapstate.core.alerting.CacheRtt.TYPE,
+                io.tapstate.core.alerting.BuiltinAlarmTypes.SRS_LOG_GAP)) {
+            if (catalog.types().stream().anyMatch(type -> typeId.equals(type.id()))) coordinator.ensureBuiltinRule(typeId);
         }
         return coordinator;
     }

@@ -997,6 +997,12 @@ public final class MongoSrsModelStore implements SrsModelStore {
         return new MongoSrsChainStore(client, database, scope).reserveRetentionRevision(session, chain, revision, fence);
     }
 
+    Document retentionRoot(ClientSession session, SrsModelKey identity, String ring) {
+        var root = requireChain(session, identity);
+        requireRetentionRing(root, identity.table(), ring);
+        return root;
+    }
+
     void requireRetentionRing(Document root, String table, String ring) {
         var head = contexts.head(root, table);
         if (head == null || !ring.equals(head.get("ringName"))) throw claimFenced();

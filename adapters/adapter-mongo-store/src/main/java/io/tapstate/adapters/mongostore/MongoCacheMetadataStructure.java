@@ -44,7 +44,7 @@ final class MongoCacheMetadataStructure {
     static final List<SystemCollections> NEST_LOAD_TABLES = List.of(
             SystemCollections.CACHE_NEST_FULL_LOAD_PROGRESS, SystemCollections.CACHE_NEST_FULL_LOAD_REPLAY);
     static final List<SystemCollections> SRS_LOG_MANAGEMENT_TABLES = List.of(
-            SystemCollections.SRS_LOG_DAILY, SystemCollections.SRS_BATCH_CHECKPOINTS);
+            SystemCollections.SRS_LOG_DAILY, SystemCollections.SRS_LOG_GAPS, SystemCollections.SRS_BATCH_CHECKPOINTS);
     private static final SystemCollections.IndexSpec FILE_NAMES = new SystemCollections.IndexSpec(
             List.of("filename", "uploadDate"), false, "filename_1_uploadDate_1");
     private static final SystemCollections.IndexSpec CHUNK_ORDER = new SystemCollections.IndexSpec(

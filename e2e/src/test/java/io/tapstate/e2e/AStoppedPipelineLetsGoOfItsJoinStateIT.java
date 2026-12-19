@@ -280,7 +280,19 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
         verifySignedSnapshot(keyed, Restart.REINSERTED);
     }
 
-    @Test void aManualJoinKeyAndAnAppendHistoryShareOneConfirmedChange() throws Exception {
+    @Test void oneFactSettlesMoreThanOneCandidatePageBeforeAck() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("candidate_pages")) {
+            fixture.verifyCandidatePages();
+        }
+    }
+
+    @Test void appendBlocksEveryJoinTargetBeforeTheFirstWrite() throws Exception {
+        try (var fixture = new ReplicaJoinFixture("append_rejection")) {
+            fixture.verifyAppendRejected();
+        }
+    }
+
+    @Test void twoUpsertTargetsShareOneConfirmedChange() throws Exception {
         verifySignedSnapshot(true, Restart.MIXED);
     }
 
@@ -368,7 +380,7 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.EnumSource(ReplicaJoinFixture.BinaryShape.class)
-    void aSignedJoinPreservesBinaryInCurrentAndHistoryRows(ReplicaJoinFixture.BinaryShape shape) throws Exception {
+    void aSignedJoinPreservesTypedBinaryAcrossCurrentRowUpdates(ReplicaJoinFixture.BinaryShape shape) throws Exception {
         try (var fixture = new ReplicaJoinFixture("history_" + shape.name().toLowerCase(java.util.Locale.ROOT))) {
             fixture.verifyBinaryHistory(shape);
         }
@@ -505,7 +517,6 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
             db.createCollection("orders");
             if (mixed) {
                 db.createCollection("copy_orders");
-                db.createCollection("history_orders");
             }
             var orders = db.getCollection("orders");
             var cache = reader.getDatabase(storage.cacheDatabase());
@@ -542,8 +553,7 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                                   from: widen
                                   sync: %s
                                 """.formatted(keyed ? "o.id AS order_id, " : "", keyed ? "id" : "match_id",
-                                        mixed ? "[{ id: history, source: join_output, write_mode: append, rename: { prefix: history_ } }, "
-                                                + "{ id: out, source: join_output }, "
+                                        mixed ? "[{ id: out, source: join_output }, "
                                                 + "{ id: duplicate, source: join_output, rename: { prefix: copy_ }, "
                                                 + "match_fields: [order_id], match_fields_by_table: { copy_orders: [customer_name] } }]"
                                                 : manual ? "[{ id: out, source: join_output, match_fields: [order_id] }]"
@@ -697,20 +707,16 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                     assertThat(copy.countDocuments()).isEqualTo(2);
                     assertThat(copy.countDocuments(new Document("customer_name", "bo"))).isZero();
                     assertThat(copy.countDocuments(new Document("customer_name", "bea"))).isOne();
-                    var history = db.getCollection("history_orders");
-                    assertThat(history.countDocuments(new Document("customer_name", "bo"))).isOne();
-                    assertThat(history.countDocuments(new Document("customer_name", "bea"))).isOne();
                     var completed = new Document("settledThrough", new Document("$elemMatch",
                             new Document("stream", "customers").append("sequence", 1L)));
                     assertThat(SystemCollections.CACHE_JOIN_PROGRESS.on(cache).countDocuments(completed)).isEqualTo(2);
                     var roster = SystemCollections.CACHE_SINK_PREPARATIONS.on(cache);
-                    assertThat(roster.countDocuments()).isEqualTo(3);
+                    assertThat(roster.countDocuments()).isEqualTo(2);
                     execute(mysql, "UPDATE orders SET detail=1 WHERE id=11");
                     awaitJoinAck(control, cache, "orders", 0);
                     assertThat(orders.countDocuments()).isEqualTo(2);
                     assertThat(copy.countDocuments()).isEqualTo(2);
-                    assertThat(history.countDocuments(new Document("customer_name", "bea")))
-                            .as("a fact update remains an event even when its projection is identical").isEqualTo(2);
+                    assertThat(copy.countDocuments(new Document("customer_name", "bea"))).isOne();
                 }
                 if (!mixed && (restart != Restart.REINSERTED || keyed)) return;
                 control.stop("replica_load", false);
@@ -734,7 +740,6 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                     assertThat(copy.countDocuments()).isEqualTo(2);
                     assertThat(copy.countDocuments(new Document("customer_name", "bea"))).isZero();
                     assertThat(copy.countDocuments(new Document("customer_name", "carol"))).isOne();
-                    assertThat(db.getCollection("history_orders").countDocuments(new Document("customer_name", "bea"))).isEqualTo(2);
                     assertThat(orders.countDocuments(new Document("customer_name", "carol"))).isOne();
                     var positions = SystemCollections.CACHE_JOIN_PROGRESS.on(cache);
                     assertThat(positions.countDocuments(new Document("scan", previousScan))).isEqualTo(2);
@@ -760,7 +765,6 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                     // The administrator prepares both tables. Clearing private state alone left them intact.
                     orders.deleteMany(new Document());
                     copy.deleteMany(new Document());
-                    long retainedHistory = db.getCollection("history_orders").countDocuments();
                     signTarget(control, keys, out);
                     signTarget(control, keys, out, "duplicate", "copy_orders", false);
                     control.startAnswering("replica_load", "target-not-empty", "keep");
@@ -772,7 +776,6 @@ class AStoppedPipelineLetsGoOfItsJoinStateIT {
                         return positions.countDocuments(rebuilt) == 2 && orders.countDocuments() == 2 && copy.countDocuments() == 2;
                     }, () -> "state=" + control.state("replica_load") + " completed=" + positions.countDocuments(rebuilt));
                     assertThat(copy.countDocuments(new Document("customer_name", "carol"))).isOne();
-                    assertThat(db.getCollection("history_orders").countDocuments()).isEqualTo(retainedHistory + 2);
                     execute(mysql, "UPDATE customers SET name='dana' WHERE id=2");
                     awaitJoinAck(control, cache, "customers", 3);
                     assertThat(copy.countDocuments(new Document("customer_name", "carol"))).isZero();

@@ -91,6 +91,9 @@ public final class ActuationErrorDefinitions {
     public static final ProductErrorDefinition SYNC_MATCH_FIELD_UNKNOWN =
             DEFINITIONS.define(39, Severity.ERROR, Set.of("node", "table", "field"));
 
+    public static final ProductErrorDefinition JOIN_APPEND_UNSUPPORTED =
+            DEFINITIONS.define(40, Severity.ERROR, Set.of("pipeline", "join"));
+
     private ActuationErrorDefinitions() {}
 
     public static List<ProductErrorDefinition> registered() {

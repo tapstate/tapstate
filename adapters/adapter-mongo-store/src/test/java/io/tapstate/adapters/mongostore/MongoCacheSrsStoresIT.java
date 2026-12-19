@@ -50,6 +50,134 @@ class MongoCacheSrsStoresIT {
         });
     }
 
+    @Test void expiryCrossesOneLargeCommittedGapButLeavesTheFirstFreshRow() {
+        withFixture(f -> {
+            f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            var chains = stores.chains();
+            chains.requestTables(CHAIN, Set.of("orders"), f.capture);
+            chains.openEpoch(CHAIN, 0, f.capture).orElseThrow();
+            var model = f.model();
+            stores.models().publish(model, f.capture);
+            assertThat(chains.publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+            var policy = chains.setRetentionPolicy(CHAIN, 0, Map.of("orders", 1), false, f.capture).orElseThrow();
+            var now = Instant.now();
+            var log = stores.log();
+            log.store(RING, 0, new SrsLogRecord("first", Op.INSERT, 42, null, Map.of("id", 1), 0, f.capture, 1));
+            log.store(RING, 100001, new SrsLogRecord("next", Op.INSERT, now.toEpochMilli(),
+                    null, Map.of("id", 2), 0, f.capture, 1));
+            var position = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 1), "next"),
+                    Map.of("orders", new SrsTableCheckpoint(model.key(), 100001)));
+            assertThat(chains.checkpoint(CHAIN, 0, position, f.capture)).isPresent();
+            log.trimExpired(CHAIN, RING, "orders", policy.revision(), now, f.capture);
+            assertThat(log.bounds(RING).trimmedThrough()).isEqualTo(100000);
+            log.trimExpired(CHAIN, RING, "orders", policy.revision(), now, f.capture);
+            var notice = log.dueGapNotices(2);
+            assertThat(notice).singleElement().satisfies(value -> {
+                assertThat(value.table()).isEqualTo("orders");
+                assertThat(value.count()).isEqualTo(100000);
+                assertThat(value.intervals()).isOne();
+                assertThat(value.beforeTime()).isEqualTo(42L);
+                assertThat(value.afterTime()).isEqualTo(now.toEpochMilli());
+            });
+            log.acknowledgeGapNotice(notice.getFirst());
+            assertThat(log.dueGapNotices(2)).isEmpty();
+            assertThat(log.gaps(RING, null, 10)).singleElement().satisfies(gap -> {
+                assertThat(gap.first()).isOne();
+                assertThat(gap.last()).isEqualTo(100000);
+            });
+            assertThat(log.load(RING, 100001)).isPresent();
+            assertThat(log.bounds(RING).trimmedTimeComplete()).isFalse();
+        });
+    }
+
+    @Test void sparseExpiryRetainsItsExactPreviousTimeAndBoundsOutstandingNoticesAcrossPages() {
+        withFixture(f -> {
+            f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            var chains = stores.chains();
+            chains.requestTables(CHAIN, Set.of("orders"), f.capture);
+            chains.openEpoch(CHAIN, 0, f.capture).orElseThrow();
+            var model = f.model();
+            stores.models().publish(model, f.capture);
+            assertThat(chains.publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+            var policy = chains.setRetentionPolicy(CHAIN, 0, Map.of("orders", 1), false, f.capture).orElseThrow();
+            var log = stores.log();
+            var old = new SrsLogRecord("old", Op.INSERT, 500, null, Map.of("id", 1), 0, f.capture, 1);
+            var rows = new ArrayList<>(Collections.nCopies(512, old));
+            rows.set(511, new SrsLogRecord("end", Op.INSERT, 100, null, Map.of("id", 2), 0, f.capture, 1));
+            log.storeAll(RING, 0, rows);
+            for (long seq : List.of(513L, 516L, 520L, 525L)) log.store(RING, seq, old);
+            var position = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 1), "old"),
+                    Map.of("orders", new SrsTableCheckpoint(model.key(), 525)));
+            assertThat(chains.checkpoint(CHAIN, 0, position, f.capture)).isPresent();
+            log.trimExpired(CHAIN, RING, "orders", policy.revision(), Instant.now(), f.capture);
+            assertThat(log.bounds(RING).trimmedThrough()).isEqualTo(525);
+            var notices = log.dueGapNotices(4);
+            assertThat(notices).singleElement().satisfies(n -> {
+                assertThat(n.count()).isEqualTo(10);
+                assertThat(n.intervals()).isEqualTo(4);
+                assertThat(n.largest()).isEqualTo(4);
+                assertThat(n.beforeTime()).isEqualTo(100);
+            });
+            assertThat(log.gaps(RING, null, 2)).extracting(SrsLogStore.Gap::first).containsExactly(521L, 517L);
+            assertThat(log.gaps(RING, 517L, 2)).extracting(SrsLogStore.Gap::first).containsExactly(514L, 512L);
+            // No later row means no additional gap, regardless of the elapsed time.
+            log.trimExpired(CHAIN, RING, "orders", policy.revision(), Instant.now().plus(Duration.ofDays(3)), f.capture);
+            assertThat(log.dueGapNotices(4)).isEqualTo(notices);
+        });
+    }
+
+    @Test void gapHistoryAndTheBoundaryCommitTogetherAndBacklogIsCoalescedAcrossReopen() {
+        withFixture(f -> {
+            f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
+            var stores = f.domain.runtimeSrs(f.scope, ACTIVE);
+            var chains = stores.chains();
+            chains.requestTables(CHAIN, Set.of("orders"), f.capture);
+            chains.openEpoch(CHAIN, 0, f.capture).orElseThrow();
+            var model = f.model();
+            stores.models().publish(model, f.capture);
+            assertThat(chains.publishServingTables(CHAIN, 1, Set.of("orders"), f.capture)).isTrue();
+            var log = stores.log();
+            var old = new SrsLogRecord("old", Op.INSERT, 123, null, Map.of("id", 1), 0, f.capture, 1);
+            for (long seq : List.of(0L, 2L, 5L, 9L)) log.store(RING, seq, old);
+            var position = new SrsCaptureCheckpoint(new ChainPosition(new SourceOrder(1, 1), "old"),
+                    Map.of("orders", new SrsTableCheckpoint(model.key(), 9)));
+            assertThat(chains.checkpoint(CHAIN, 0, position, f.capture)).isPresent();
+            var history = SystemCollections.SRS_LOG_GAPS.on(f.database);
+            // A collision aborts the whole page, including the trim boundary and all deletes.
+            var collision = new Document("_id", MongoSrsLogStore.key(RING, 1));
+            history.insertOne(collision);
+            assertThatThrownBy(() -> log.trim(RING, 2, f.capture)).isInstanceOf(TapstateException.class);
+            assertThat(log.bounds(RING).trimmedThrough()).isEqualTo(-1);
+            assertThat(log.load(RING, 0)).isPresent();
+            assertThat(log.dueGapNotices(3)).isEmpty();
+            history.deleteOne(collision);
+            log.trim(RING, 2, f.capture);
+            var original = log.dueGapNotices(3).getFirst();
+            assertThat(original.count()).isOne();
+            log.trim(RING, 5, f.capture);
+            log.trim(RING, 9, f.capture);
+            var reopened = f.domain.runtimeSrs(f.scope, ACTIVE).log();
+            assertThat(reopened.dueGapNotices(3)).containsExactly(original);
+            assertThat(reopened.gaps(RING, null, 10)).extracting(SrsLogStore.Gap::reason)
+                    .containsExactly("ack", "ack", "ack");
+            reopened.acknowledgeGapNotice(original);
+            reopened.acknowledgeGapNotice(original);
+            assertThat(reopened.dueGapNotices(3)).isEmpty();
+            var pending = new Document("_id", new Document("notice", RING));
+            var summary = history.find(pending).first();
+            assertThat(summary.getLong("due")).isGreaterThanOrEqualTo(original.due() + 300000);
+            assertThat(summary.get("current", Document.class)).containsEntry("count", 5L).containsEntry("intervals", 2L);
+            history.updateOne(pending, new Document("$set", new Document("due", 0L)));
+            assertThat(reopened.dueGapNotices(3)).singleElement().satisfies(next -> {
+                assertThat(next.first()).isEqualTo(3);
+                assertThat(next.last()).isEqualTo(8);
+                assertThat(next.largest()).isEqualTo(3);
+            });
+        });
+    }
+
     @Test void expirationPreservesAMissingSequenceUntilItsTimestampIsKnown() {
         withFixture(f -> {
             f.domain.prepareSrsLogManagement(f.scope, ACTIVE);
@@ -494,6 +622,60 @@ class MongoCacheSrsStoresIT {
             } catch (java.security.GeneralSecurityException failed) { throw new AssertionError(failed); }
             return store;
         };
+    }
+
+    @Test void oversizedFanoutCannotAccumulateAnUnboundedUnissuedRevision() throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            var store = joinAcquisition(f, pipeline, issuer, authority).get();
+            store.startScan();
+            store.beginFact("order");
+            for (int i = 0; i < 3; i++) {
+                var result = store.stage(new MongoJoinResultStore.Change("order", "line-" + i, new byte[400000], 1, true));
+                assertThat(result).isEqualTo(i == 2 ? MongoJoinResultStore.Stage.FULL : MongoJoinResultStore.Stage.ACCEPTED);
+            }
+            var results = SystemCollections.CACHE_JOIN_RESULTS.on(f.database);
+            assertThat(results.countDocuments(new Document("active", false))).isEqualTo(2);
+            assertThat(store.checkpoint().prefix()).isZero();
+        });
+    }
+
+    @Test void partialPagesRecountOnlyWithinTheCurrentAttemptAndRetireOnlyAfterConfirmation() throws Exception {
+        var issuer = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var authority = new JoinTargetAllocation(issuer.getPublic(), "orders-writer");
+        withFixture(f -> {
+            var pipeline = f.pipeline();
+            f.domain.prepareJoinResults(f.scope, ACTIVE);
+            var store = joinAcquisition(f, pipeline, issuer, authority).get();
+            store.startScan();
+            store.beginFact("order", new byte[]{1});
+            var counted = new MongoJoinResultStore.Change("order", "red", new byte[]{2}, 2, false);
+            var keyed = new MongoJoinResultStore.Change("order", "key", new byte[]{3}, 1, true);
+            for (var change : List.of(counted, keyed)) {
+                assertThat(store.stage(change)).isEqualTo(MongoJoinResultStore.Stage.ACCEPTED);
+                var effect = store.dispatch(store.staged().orElseThrow());
+                store.committed(effect.operation());
+                store.settle(effect.operation());
+            }
+            code(() -> store.stage(keyed), IoError.JOIN_RESULT_KEY_CONFLICT);
+            store.stage(counted);
+            assertThat(store.staged().orElseThrow().count()).isEqualTo(4);
+            store.restartFact("order");
+            store.stage(counted);
+            assertThat(store.staged().orElseThrow().count()).isEqualTo(2);
+            var replacement = store.dispatch(store.staged().orElseThrow());
+            store.committed(replacement.operation());
+            store.settle(replacement.operation());
+            assertThatThrownBy(() -> store.confirmPrivate("order", true)).isInstanceOf(TapstateException.class);
+            var stale = store.dispatch(store.stale().orElseThrow());
+            assertThat(stale.desired()).isZero();
+            store.committed(stale.operation());
+            store.settle(stale.operation());
+            assertThat(store.confirmPrivate("order", true).prefix()).isOne();
+        });
     }
 
     @Test void oneCandidateRevisionCanSpanMultipleReplayWindows() throws Exception {

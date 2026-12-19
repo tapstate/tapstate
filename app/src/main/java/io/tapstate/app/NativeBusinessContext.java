@@ -154,9 +154,11 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
         var alerts = alertRuntime.get();
         java.util.function.Supplier<WorkloadClaimFence> selected = () -> selectedStoragePublisher(member, membership, node);
         alerts.cacheRttOwner(() -> selected.get() != null);
-        if (!Boolean.TRUE.equals(parent.getEnvironment().getProperty("tapstate.storage.cache-rtt.enabled", Boolean.class, true))) return;
         var auth = original.preparation().authScope();
         var binding = auth.cacheIncarnation() + ":" + auth.bindingVersion();
+        alerts.srsGaps(new SrsGapAlerts(port::sharedLog, binding, () -> selected.get() != null, this::requireAlertHost,
+                context.getBean(Clock.class)));
+        if (!Boolean.TRUE.equals(parent.getEnvironment().getProperty("tapstate.storage.cache-rtt.enabled", Boolean.class, true))) return;
         var resource = new io.tapstate.core.alerting.AlarmKey.Resource("cluster-storage", "cache", binding);
         var probe = original.cache().latencyProbe();
         var monitor = new CacheRttMonitor(context.getBean(Clock.class), selected, probe::measure, probe::close,

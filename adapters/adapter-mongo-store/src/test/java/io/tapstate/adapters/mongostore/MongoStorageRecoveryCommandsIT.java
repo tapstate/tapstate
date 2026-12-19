@@ -247,7 +247,7 @@ class MongoStorageRecoveryCommandsIT {
                 var settingsBefore = replicaSettings.compareAndSave(replica, replicaSettings.configurationRevision(), true,
                         new SrsReplicaSettingsStore.RowKey(SrsReplicaSettingsStore.KeyKind.SELECTED, List.of("id"))).orElseThrow();
                 var srsCollections = List.of(SystemCollections.SRS_REPLICA_CONTROL,
-                        SystemCollections.SRS_LOG_DAILY, SystemCollections.SRS_BATCH_CHECKPOINTS);
+                        SystemCollections.SRS_LOG_DAILY, SystemCollections.SRS_LOG_GAPS, SystemCollections.SRS_BATCH_CHECKPOINTS);
                 for (var collection : srsCollections) {
                     collection.on(cacheDb).insertOne(new Document("_id", "old-history"));
                 }

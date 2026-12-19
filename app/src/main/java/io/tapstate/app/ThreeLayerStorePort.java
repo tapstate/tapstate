@@ -604,15 +604,27 @@ final class ThreeLayerStorePort implements StorePort {
         return new NativeSrsManagement(configuration, bound, this, this::active, this::metadataStores, srsReplicas.get());
     }
 
-    @Override public Optional<SrsLogDetails> srsLogDetails(String sourceId, String captureId, String table, int days) {
+    SrsLogStore sharedLog() { return metadataStores().log(); }
+
+    @Override public Optional<java.util.List<SrsLogStore.Gap>> srsLogGaps(
+            String sourceId, String captureId, String table, Long before, int limit) {
+        return readLog(sourceId, captureId, table, (store, ring) -> Optional.of(store.gaps(ring, before, limit)));
+    }
+
+    private <T> Optional<T> readLog(String sourceId, String captureId, String table,
+            java.util.function.BiFunction<SrsLogStore, String, Optional<T>> query) {
         active();
         var management = new NativeSrsManagement(configuration, bound, this, this::active, this::metadataStores, srsReplicas.get());
         return configuration.capturePreparations().readForSource(business(), sourceId, captureId)
                 .or(() -> management.tableLogPreparation(sourceId, captureId, table)).flatMap(preparation -> {
             var stores = metadataStores();
             if (!stores.chains().serves(preparation.chainId(), captureId, table)) return Optional.empty();
-            return stores.log().details(io.tapstate.runtime.srs.SrsRingbuffer.ringName(preparation.chainId(), table), days);
-        }).map(details -> {
+            return query.apply(stores.log(), io.tapstate.runtime.srs.SrsRingbuffer.ringName(preparation.chainId(), table));
+        });
+    }
+
+    @Override public Optional<SrsLogDetails> srsLogDetails(String sourceId, String captureId, String table, int days) {
+        return readLog(sourceId, captureId, table, (store, ring) -> store.details(ring, days)).map(details -> {
             var failure = srsLogFailure(sourceId, captureId);
             return details.withFailure(failure == null ? null : failure.failure());
         });

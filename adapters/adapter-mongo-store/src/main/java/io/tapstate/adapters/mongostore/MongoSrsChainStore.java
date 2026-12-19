@@ -733,7 +733,7 @@ public final class MongoSrsChainStore implements SrsChainStore {
         if (checkpoint.positionEditsRestricted()) row.append("positionEditsRestricted", true);
         return row.append("contentHash", CanonicalHash.ofText(row.toJson()));
     }
-    private static SrsCaptureCheckpoint checkpointFrom(Document row) {
+    static SrsCaptureCheckpoint checkpointFrom(Document row) {
         boolean restricted = row.containsKey("positionEditsRestricted");
         if (!(restricted ? row.keySet().equals(Set.of("epoch", "sequence", "token", "tables", "contentHash", "positionEditsRestricted"))
                 && Boolean.TRUE.equals(row.get("positionEditsRestricted"))

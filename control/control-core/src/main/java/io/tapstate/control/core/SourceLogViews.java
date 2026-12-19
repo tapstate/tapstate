@@ -15,6 +15,18 @@ import java.util.Objects;
 public final class SourceLogViews {
     private SourceLogViews() {}
 
+    /** Decimal strings preserve the full signed 64-bit sequence range in browser clients. */
+    public record Gap(String first, String last, String count, Long beforeTime, Long afterTime,
+                      long recordedAt, String reason) {
+        static Gap from(io.tapstate.spi.store.SrsLogStore.Gap value) {
+            return new Gap(Long.toString(value.first()), Long.toString(value.last()),
+                    Long.toString(value.last() - value.first() + 1), value.beforeTime(), value.afterTime(),
+                    value.recordedAt(), value.reason());
+        }
+    }
+
+    public record GapPage(List<Gap> ranges, String next) {}
+
     public record Details(String collection, Long collectionRows, Long collectionBytes, Long firstReadable,
             Long largestWritten, Long firstEventTime, Long lastEventTime, Long lastDurableTime,
             Map<LocalDate, Long> dailyCounts, ObservationFailure failure) {

@@ -95,6 +95,17 @@ class SourceController {
     }
 
     @Verb("source.schema")
+    @GetMapping("/sources/{id}/srs/logs/{table}/gaps")
+    ResponseEntity<SourceLogViews.GapPage> logGaps(@PathVariable("id") String id,
+            @PathVariable("table") String table, @RequestParam("capture") String capture,
+            @RequestParam(name = "before", required = false) Long before,
+            @RequestParam(name = "limit", defaultValue = "20") int limit) {
+        var queries = sharedLogs.getIfAvailable();
+        return queries == null ? ResponseEntity.notFound().build()
+                : ResponseEntity.of(queries.gaps(id, capture, table, before, limit));
+    }
+
+    @Verb("source.schema")
     @GetMapping("/sources/{id}/srs/logs/{table}")
     ResponseEntity<SourceLogViews.Details> logDetails(@PathVariable("id") String id,
             @PathVariable("table") String table, @RequestParam("capture") String capture,

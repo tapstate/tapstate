@@ -57,6 +57,17 @@ public final class SourceLogQueryService {
                 .map(SourceLogViews.Replica::from);
     }
 
+    public Optional<SourceLogViews.GapPage> gaps(String source, String capture, String table, Long before, int limit) {
+        if (capture.isBlank() || table.isBlank() || table.length() > 512 || before != null && before < 0
+                || limit < 1 || limit > 512)
+            throw new TapstateException(ControlError.MALFORMED_REQUEST,
+                    Map.of("reason", "Expected a capture, table, nonnegative cursor and a limit from 1 to 512"), null);
+        return store.srsLogGaps(source, capture, table, before, limit + 1).map(rows -> {
+            var page = rows.stream().limit(limit).map(SourceLogViews.Gap::from).toList();
+            return new SourceLogViews.GapPage(page, rows.size() > limit ? page.getLast().first() : null);
+        });
+    }
+
     public Optional<SourceLogViews.Details> detail(String source, String capture, String table, int days) {
         if (capture.isBlank() || table.isBlank() || table.length() > 512 || days != 7 && days != 14 && days != 30) {
             throw new TapstateException(ControlError.MALFORMED_REQUEST,

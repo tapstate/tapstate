@@ -182,9 +182,14 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
         }
         return StoreIo.call(() -> {
             requireActive.run();
-            // Do not use withTransaction: an implicit retry could deliver a partial result twice.
-            try (var session = client.startSession()) {
-                session.startTransaction(TRANSACTION);
+            // Page callbacks can settle a destination batch. Use one read-only snapshot without
+            // keeping a write transaction open across target IO when the server supports it.
+            // Never let the driver replay the enumeration callback on a transaction retry.
+            boolean snapshotRead = MongoReadBudget.supportsSnapshotReads(client);
+            try (var session = snapshotRead
+                    ? client.startSession(com.mongodb.ClientSessionOptions.builder().snapshot(true).build())
+                    : client.startSession()) {
+                if (!snapshotRead) session.startTransaction(TRANSACTION);
                 new MongoCacheBusinessIdentity(database, scope).requireReady(session);
                 var held = new java.util.HashMap<SrsReplicaId, SrsReplicaControl>();
                 for (var table : tables) {
@@ -199,7 +204,7 @@ final class MongoSrsReplicaControlStore implements SrsReplicaControlStore, SrsRe
                     }
                     scan(session, held.get(index.table().id()), index, equality, budget, pages);
                 });
-                session.commitTransaction();
+                if (!snapshotRead) session.commitTransaction();
             }
             // Later same-generation changes belong to the retained log, never to a second page.
             var after = loadAll(ids);

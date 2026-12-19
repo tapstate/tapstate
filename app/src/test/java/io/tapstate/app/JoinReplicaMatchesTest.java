@@ -173,27 +173,22 @@ class JoinReplicaMatchesTest {
         }
     }
 
-    @Test void interruptedAppendHistoryReplaysBeforeTheCurrentResultCanSettle() {
+    @Test void interruptedUpsertReplaysBeforeTheCurrentResultCanSettle() {
         var store = mock(MongoJoinResultStore.class);
         var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
-        var history = mock(io.tapstate.spi.sink.SinkWriter.class);
         var row = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 41));
         var pending = new MongoJoinResultStore.Effect("op", "41", "key", row, 1, true);
         when(store.pending()).thenReturn(Optional.of(pending));
-        when(store.history("op", "orders")).thenReturn(new MongoJoinResultStore.History(row, 1));
-        when(history.write(anyList())).thenReturn(java.util.concurrent.CompletableFuture.completedFuture(
-                new io.tapstate.spi.sink.WriteResult(1)));
         var interrupted = new IllegalStateException("lost commit");
         doThrow(interrupted).doNothing().when(store).committed("op");
         var load = new JoinReplicaFullLoad("pipeline", mock(JoinReplicaMatches.class), store,
                 List.of("id"), writer, Runnable::run, null);
-        load.coordinate("output", "orders", List.of());
-        load.append(history);
+        load.coordinate(List.of());
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> load.resume("41", null)).isSameAs(interrupted);
         verify(store, never()).settle(any());
         verify(store, never()).confirmPrivate(any(), anyBoolean());
         assertThat(load.resume("41", null)).isTrue();
-        verify(history, times(2)).write(anyList());
+        verify(writer, times(2)).reconcile(any(), eq(1L), any(), any());
         verify(store).settle("op");
         verify(store).confirmPrivate("41", false);
     }
@@ -262,7 +257,7 @@ class JoinReplicaMatchesTest {
         var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
         var load = new JoinReplicaFullLoad("shop", matches, counted, List.of(), writer, Runnable::run, state);
         var peer = new JoinReplicaFullLoad("shop", matches, keyed, List.of("id"), writer, Runnable::run, state);
-        load.coordinate("step", "orders", List.of(peer));
+        load.coordinate(List.of(peer));
         var fact = Map.<String, Object>of("id", 41, "code", "C7");
 
         matches.withSharedLookup(() -> assertThat(load.fact("41", fact)).isTrue());
@@ -279,6 +274,58 @@ class JoinReplicaMatchesTest {
                 .containsEntry("label", "new");
         verify(counted).confirmPrivate("41", true);
         assertThat(attempts.get()).isEqualTo(2);
+    }
+
+    @Test void aRejectedSnapshotAfterPageSettlementRecomputesBeforeRetractingStaleRows() {
+        var matches = mock(JoinReplicaMatches.class);
+        var store = mock(MongoJoinResultStore.class);
+        var writer = mock(io.tapstate.adapters.pdk.PdkJoinWriter.class);
+        var state = new io.tapstate.runtime.engine.join.MapJoinStores();
+        var load = new JoinReplicaFullLoad("shop", matches, store, List.of("id"), writer, Runnable::run, state);
+        var page = new java.util.ArrayDeque<MongoJoinResultStore.Change>();
+        var visible = new java.util.HashMap<Object, Long>();
+        var stale = new java.util.ArrayDeque<MongoJoinResultStore.Change>();
+        var attempt = new java.util.concurrent.atomic.AtomicInteger();
+        when(store.stage(any())).thenAnswer(call -> {
+            if (page.size() == 256) return MongoJoinResultStore.Stage.FULL;
+            page.add(call.getArgument(0));
+            return MongoJoinResultStore.Stage.ACCEPTED;
+        });
+        when(store.staged()).thenAnswer(call -> java.util.Optional.ofNullable(page.poll()));
+        when(store.stale()).thenAnswer(call -> java.util.Optional.ofNullable(stale.poll()));
+        doAnswer(call -> { page.clear(); return null; }).when(store).restartFact("order");
+        when(store.dispatch(any())).thenAnswer(call -> {
+            MongoJoinResultStore.Change change = call.getArgument(0);
+            return new MongoJoinResultStore.Effect(change.identity(), change.fact(), change.identity(),
+                    change.row(), change.count(), true);
+        });
+        doAnswer(call -> {
+            Map<String, Object> row = call.getArgument(0);
+            long count = call.getArgument(1);
+            if (count == 0) visible.remove(row.get("id"));
+            else visible.put(row.get("id"), count);
+            return null;
+        }).when(writer).reconcile(anyMap(), anyLong(), any(), any());
+        when(matches.enumerate(any(), any())).thenAnswer(call -> {
+            Consumer<JoinReplicaMatches.Result> emit = call.getArgument(1);
+            boolean accepted = attempt.incrementAndGet() == 2;
+            for (int i = 0; i < 257; i++) {
+                int key = accepted ? i + 1 : i;
+                emit.accept(new JoinReplicaMatches.Result(List.of(), Map.of("id", key)));
+            }
+            verify(store, never()).confirmPrivate(any(), anyBoolean());
+            verify(store, never()).stale();
+            if (!accepted) {
+                assertThat(visible).hasSize(256);
+                var row = io.tapstate.runtime.engine.join.JoinStateEncoding.encodeRow(Map.of("id", 0));
+                stale.add(new MongoJoinResultStore.Change("order", "old", row, 0, true));
+            }
+            return accepted;
+        });
+        assertThat(load.fact("order", Map.of("id", 1))).isTrue();
+        assertThat(visible).hasSize(257).doesNotContainKey(0).containsKeys(1, 256, 257);
+        verify(store).restartFact("order");
+        verify(store).confirmPrivate("order", true);
     }
 
     @Test void aPersistentlyUnavailableSnapshotStopsWithoutPublishingOrAdvancingTheFact() {

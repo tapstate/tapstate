@@ -38,9 +38,17 @@ the rows retained in the replica in that case.
 
 The signed path requires one Join feeding sync targets directly in
 `snapshot_and_cdc` mode. Prepare at least one current-result target. Each such
-target needs its own allocation. An optional `write_mode: append` target records
-the change stream and can receive repeated events on replay. Only the current
-result targets should be compared with the SQL result.
+target needs its own allocation. Every sync target downstream of a Join must
+use upsert. Start and resume refuse append mode with `TS0360040`, including
+indirect paths and mixed target lists. Change the affected targets to upsert
+and review their match fields and existing data before restarting. Existing
+history is not converted automatically.
+
+A large match streams through pages of at most 256 distinct candidates or
+1 MiB per destination. Confirmed pages can be visible before the input is
+complete. If a read loses its snapshot, the writer retains confirmed effects,
+recomputes the fact and retracts obsolete contributions only after a complete
+read. The input checkpoint waits for every target and the private state.
 
 The legacy private lookup path keeps one dimension row per complete join key.
 Use it only when that key is unique. It cannot maintain fan-out. A dimension
@@ -120,7 +128,7 @@ provable key, the writer maintains the total count for each complete projection.
 An old unique index on the fact key can prevent this even on an empty table.
 
 The private path still requires all direct fact key components for upsert
-(`TS0360015`). Append-only sync does not require a key. Views validate their own
+(`TS0360015`). Views validate their own
 declared keys separately.
 
 Directly projected source columns retain their declared types. Computed columns whose type
@@ -147,7 +155,7 @@ returns `TS0010016` on `config.timezone` before the Join can start.
    old unique index alone leaves stale rows. Do not use automatic table clearing.
    A replacement after reset requires the previous generation's retirement,
    a first allocation for every current-result destination and an empty-table
-   check on each one. The append history can stay in place.
+   check on each one.
 3. For incompatible old state (`TS0480070`), explicitly clear private state once
    while stopped. For an existing signed allocation first obtain the retirement
    receipt below. Clearing state leaves target rows intact. Keep shared replicas.

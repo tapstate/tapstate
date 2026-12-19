@@ -106,7 +106,7 @@ class JoinReplicaSinkTest {
                         new JoinReplicaFullLoad("shop", matches, otherStore,
                                 List.of(), second, Runnable::run, null));
                 var outputs = List.of(factory.current().getFirst(), new JoinReplicaSink.Output(sink, "peer"));
-                var multi = new JoinReplicaSink("wide", plan, List.of("id"), factory.inputs(), factory.stores(), outputs, List.of());
+                var multi = new JoinReplicaSink("wide", plan, List.of("id"), factory.inputs(), factory.stores(), outputs);
                 try (var writer = multi.getEx()) {
                     org.assertj.core.api.Assertions.assertThatThrownBy(() -> writer.write(List.of()))
                             .isSameAs(failure).hasSuppressedException(cleanup);

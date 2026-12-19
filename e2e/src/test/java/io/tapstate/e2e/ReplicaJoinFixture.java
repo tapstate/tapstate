@@ -1157,14 +1157,12 @@ final class ReplicaJoinFixture implements AutoCloseable {
         var source = out + "_input";
         var input = reader.getDatabase(source);
         var facts = input.getCollection("orders");
-        reader.getDatabase(out).createCollection("history_orders");
-        var history = reader.getDatabase(out).getCollection("history_orders");
         var order = new Document("order_id", 101);
         facts.insertOne(new Document("_id", 101).append("id", 101).append("code", "C7")
                 .append("hub", 7).append("amount", 45).append("payload", values.getFirst()));
         input.getCollection("customers").insertOne(new Document("_id", 7).append("code", "C7"));
         prepareMongo(source, "SELECT o.id AS order_id, o.payload AS payload FROM o JOIN c ON o.code=c.code",
-                ", match_fields: [order_id] }, { id: history, source: join_output, write_mode: append, rename: { prefix: history_ }");
+                ", match_fields: [order_id]");
         start();
         for (int i = 0; i < values.size(); i++) {
             var expected = values.get(i);
@@ -1175,9 +1173,46 @@ final class ReplicaJoinFixture implements AutoCloseable {
             }
             assertThat(orders.find(order).into(new ArrayList<>())).singleElement()
                     .satisfies(row -> assertThat(row.get("payload")).isEqualTo(expected));
-            assertThat(history.find(order).map(row -> row.get("payload")).into(new ArrayList<>()))
-                    .containsExactlyInAnyOrderElementsOf(values.subList(0, i + 1));
         }
+    }
+
+    void verifyCandidatePages() throws Exception {
+        var source = out + "_input";
+        var input = reader.getDatabase(source);
+        input.getCollection("orders").insertOne(new Document("_id", 101).append("id", 101).append("code", "C7")
+                .append("hub", 7).append("amount", 45));
+        var customers = input.getCollection("customers");
+        var rows = new ArrayList<Document>();
+        for (int i = 0; i < 258; i++) {
+            rows.add(new Document("_id", i).append("code", "C7").append("name", "value-" + (i % 257)));
+        }
+        customers.insertMany(rows);
+        prepareMongo(source, "SELECT c.name AS label FROM o JOIN c ON o.code=c.code", "");
+        start();
+        assertThat(orders.countDocuments()).isEqualTo(258);
+        assertThat(orders.distinct("label", String.class).into(new ArrayList<>())).hasSize(257);
+        assertThat(orders.countDocuments(new Document("label", "value-0"))).isEqualTo(2);
+        assertThat(CACHE_JOIN_RESULTS.on(cache).countDocuments(new Document("active", false))).isZero();
+        customers.deleteOne(new Document("_id", 257));
+        awaitJoinAck(control, cache, "customers", 0);
+        assertThat(orders.countDocuments()).isEqualTo(257);
+        assertThat(orders.countDocuments(new Document("label", "value-0"))).isOne();
+    }
+
+    void verifyAppendRejected() throws Exception {
+        var source = out + "_input";
+        var input = reader.getDatabase(source);
+        input.getCollection("orders").insertOne(new Document("_id", 101).append("id", 101).append("code", "C7")
+                .append("hub", 7).append("amount", 45));
+        input.getCollection("customers").insertOne(new Document("_id", 7).append("code", "C7"));
+        prepareMongo(source, "SELECT o.id AS order_id FROM o JOIN c ON o.code=c.code",
+                ", match_fields: [order_id] }, { id: history, source: join_output, write_mode: append, rename: { prefix: history_ }");
+        var result = control.start(PIPELINE, List.of(), null);
+        assertThat(result.status()).as(result.body().toString()).isEqualTo(409);
+        assertThat(result.findings().toString()).contains("TS0360040");
+        assertThat(orders.countDocuments()).isZero();
+        assertThat(reader.getDatabase(out).getCollection("history_orders").countDocuments()).isZero();
+        assertThat(offset()).isNull();
     }
 
     void verifyCountedBinary() throws Exception {

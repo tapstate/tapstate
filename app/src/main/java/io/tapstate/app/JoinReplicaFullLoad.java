@@ -27,22 +27,14 @@ final class JoinReplicaFullLoad implements AutoCloseable {
     private final Executor cleanup;
     private final JoinStores privateState;
     private List<JoinReplicaFullLoad> targets = List.of(this);
-    private final java.util.List<io.tapstate.spi.sink.SinkWriter> histories = new java.util.ArrayList<>();
-    private String output;
 
-    private String factStream;
-
-    void coordinate(String step, String factStream, List<JoinReplicaFullLoad> peers) {
-        this.factStream = factStream;
-        output = step;
+    void coordinate(List<JoinReplicaFullLoad> peers) {
         var all = new java.util.ArrayList<>(peers);
         all.add(this);
         var coordinated = List.copyOf(all);
         store.coordinate(peers.stream().map(peer -> peer.store).toList());
         targets = coordinated;
     }
-
-    void append(io.tapstate.spi.sink.SinkWriter writer) { histories.add(writer); }
 
     JoinReplicaFullLoad(String pipeline, JoinReplicaMatches matches, MongoJoinResultStore store, List<String> keys,
             PdkJoinWriter writer, Executor cleanup, JoinStores privateState) {
@@ -96,7 +88,7 @@ final class JoinReplicaFullLoad implements AutoCloseable {
 
         void add(Change next) {
             if (next.keyed()) {
-                store.stage(next);
+                offer(next);
             } else if (run != null && java.util.Arrays.equals(run.row(), next.row())) {
                 run = new Change(run.fact(), run.identity(), run.row(), Math.incrementExact(run.count()), false);
             } else {
@@ -106,8 +98,15 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         }
 
         void flush() {
-            if (run != null) store.stage(run);
+            if (run != null) offer(run);
             run = null;
+        }
+    }
+
+    private void offer(Change change) {
+        if (store.stage(change) == MongoJoinResultStore.Stage.FULL) {
+            drainCandidates();
+            if (store.stage(change) != MongoJoinResultStore.Stage.ACCEPTED) throw refused();
         }
     }
 
@@ -123,7 +122,9 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             if (readable.equals(rejected)) return false;
             rejected = readable;
         }
-        for (var target : targets) target.dispatch();
+        // A rejected read may have settled pages. Only a complete view proves absence.
+        for (var target : targets) target.drainCandidates();
+        for (var target : targets) target.retractStale();
         matches.persist(privateState, instance, image);
         store.confirmPrivate(instance, image != null);
         return true;
@@ -169,8 +170,11 @@ final class JoinReplicaFullLoad implements AutoCloseable {
         return new Change(instance, digest(JoinStateEncoding.encodeRow(selected)), payload, 1, true);
     }
 
-    private void dispatch() {
+    private void drainCandidates() {
         for (var next = store.staged(); next.isPresent(); next = store.staged()) apply(store.dispatch(next.get()));
+    }
+
+    private void retractStale() {
         for (var old = store.stale(); old.isPresent(); old = store.stale()) apply(store.dispatch(old.get()));
     }
 
@@ -181,18 +185,6 @@ final class JoinReplicaFullLoad implements AutoCloseable {
             if (store.pending().filter(expected -> effect.operation().equals(expected.operation())).isEmpty())
                 throw refused();
         });
-        // Append targets record events at least once. A replay can repeat them until every target acknowledges.
-        if (!histories.isEmpty()) {
-            var change = store.history(effect.operation(), factStream);
-            var projection = PdkJoinWriter.withBinaryCarriers(JoinStateEncoding.decodeRow(change.row()));
-            var record = io.tapstate.core.event.Envelope.insert(0, output, projection, null);
-            for (long i = 0; i < change.occurrences(); i++) {
-                for (var history : histories) {
-                    if (history.write(List.of(record)).toCompletableFuture().join().acknowledgedRows() != 1)
-                        throw refused();
-                }
-            }
-        }
         store.committed(effect.operation());
         store.settle(effect.operation());
     }
@@ -274,10 +266,6 @@ final class JoinReplicaFullLoad implements AutoCloseable {
 
     @Override public void close() {
         RuntimeException failure = null;
-        for (var history : histories) {
-            try { history.close(); }
-            catch (RuntimeException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }
-        }
         for (var target : targets) {
             try { target.writer.close(); }
             catch (RuntimeException error) { if (failure == null) failure = error; else failure.addSuppressed(error); }

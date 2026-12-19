@@ -428,6 +428,21 @@ read and write the retained format and preserve the rules and subscriptions, and
 handoff and frozen batch must be accounted for. If the binary refuses the marker, keep the
 compatible binary and fix forward. Keep the marker, ledger and post-upgrade data intact.
 
+### Skipped shared log ranges
+
+Open **Settings > SRS Management**, choose a Source and table, and expand **Skipped log ranges**.
+Each interval shows the missing sequence numbers, count, event times on either side, cleanup
+time and trigger. Times use UTC. An unknown or out-of-order time cannot establish the exact
+missing event interval. Export CSV includes up to 10,240 ranges per file. Use **Export next CSV**
+to continue. The history has a separate 30-day retention period.
+
+Cleanup crosses an interior gap only when a later record exists and the original table checkpoint
+covers it. An idle table sends no gap notification. The first confirmed gap raises a major
+`srs.log-gap` alert. Further intervals for that table are grouped into five-minute summaries.
+Check the source change history and reconcile affected targets. Cleanup cannot restore missing
+events. Readers still require every sequence and stop when a required position is unavailable.
+Preserve the checkpoint until you have verified recovery or chosen a full reload.
+
 ## Transfer selected configuration
 
 Use **Transfer configuration** in Settings with ordinary administrator authorization and admitted

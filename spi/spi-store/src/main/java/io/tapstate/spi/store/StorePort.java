@@ -146,6 +146,11 @@ public interface StorePort {
 
     default SrsManagementViews srsManagement() { return SrsManagementViews.UNAVAILABLE; }
 
+    default java.util.Optional<java.util.List<SrsLogStore.Gap>> srsLogGaps(
+            String sourceId, String captureId, String table, Long before, int limit) {
+        return java.util.Optional.empty();
+    }
+
     default java.util.Optional<SrsLogDetails> srsLogDetails(String sourceId, String captureId, String table, int days) {
         return java.util.Optional.empty();
     }

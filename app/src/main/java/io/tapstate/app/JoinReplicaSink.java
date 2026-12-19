@@ -22,8 +22,7 @@ import java.util.concurrent.CompletionStage;
 /** A direct current-result writer. Only original stream coordinates travel with the job. */
 record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
         Map<String, JoinReplicaPreparation.Input> inputs, JoinStoresBinding stores,
-        List<Output> current, List<PdkSinkWriterFactory> history) implements SupplierEx<SinkWriter>,
-        io.tapstate.runtime.engine.PreparesTargets {
+        List<Output> current) implements SupplierEx<SinkWriter> {
     record Output(PdkSinkWriterFactory sink, String fingerprint) implements java.io.Serializable {
         JoinReplicaPreparation.Target target(String step) {
             return new JoinReplicaPreparation.Target(sink.config(), sink.targets().get(step), fingerprint);
@@ -32,11 +31,7 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
 
     JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys, Map<String, JoinReplicaPreparation.Input> inputs,
             JoinStoresBinding stores, PdkSinkWriterFactory sink, String fingerprint) {
-        this(step, plan, factKeys, inputs, stores, List.of(new Output(sink, fingerprint)), List.of());
-    }
-
-    @Override public void prepareTargets(HazelcastInstance coordinator) {
-        for (var append : history) append.prepareTargets(coordinator);
+        this(step, plan, factKeys, inputs, stores, List.of(new Output(sink, fingerprint)));
     }
 
     static final String STORE = "tapstate.join.snapshot";
@@ -127,9 +122,8 @@ record JoinReplicaSink(String step, JoinPlan plan, List<String> factKeys,
                     }
                     checkpoint = prepared.results().admitTogether(roster);
                 }
-                candidate.coordinate(step, fact.stream(), peers);
+                candidate.coordinate(peers);
                 coordinated = true;
-                for (var append : history) candidate.append(append.getEx());
                 complete = checkpoint.complete();
                 changes = new JoinReplicaChanges(prepared, candidate, state, plan.factSource().name(),
                         factKeys, this::identity, guard);

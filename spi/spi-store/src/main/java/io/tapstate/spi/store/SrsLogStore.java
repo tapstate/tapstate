@@ -96,6 +96,18 @@ public interface SrsLogStore {
     default void pruneDailyCounts(String ring, WorkloadClaimFence originalCaptureFence) {
     }
 
+    /** An interior interval retired by maintenance. Sequence values are exact, adjacent times may be unknown. */
+    record Gap(long first, long last, Long beforeTime, Long afterTime, long recordedAt, String reason) {}
+
+    default List<Gap> gaps(String ring, Long before, int limit) { return List.of(); }
+
+    record GapNotice(String ring, String chain, String table, long first, long last,
+                     long count, long intervals, long largest, Long beforeTime, Long afterTime, long due) {}
+
+    default List<GapNotice> dueGapNotices(int limit) { return List.of(); }
+
+    default void acknowledgeGapNotice(GapNotice notice) { }
+
     /** Applies one bounded expiry pass using the current effective revision on the physical chain. */
     default void trimExpired(String chain, String ring, String table, long policyRevision, java.time.Instant now,
             WorkloadClaimFence originalCaptureFence) {

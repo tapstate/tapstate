@@ -450,30 +450,57 @@ public final class MongoJoinResultStore {
         });
     }
 
-    /** Build at most one candidate revision. No target call is allowed until the snapshot closes. */
-    public void stage(Change change) {
-        update((session, state) -> {
+    public enum Stage { ACCEPTED, FULL }
+
+    /** FULL leaves the input unconsumed. Settle the current page and retry that same change. */
+    public Stage stage(Change change) {
+        return update((session, state) -> {
             if (!change.fact().equals(state.get("fact")) || state.containsKey("pending") || change.count() < 1)
                 throw refused();
             var key = new Document("_id", stagedId(change.fact(), change.identity()));
             var previous = results.find(session, key).first();
             var row = new Binary(change.row());
             if (previous != null) {
-                boolean keyed = checked(previous).getBoolean("keyed");
-                if (change.keyed() && keyed) throw keyConflict();
-                if (change.keyed() || keyed || !row.equals(previous.get("row"))) throw refused();
-                results.updateOne(session, key, new Document("$inc", new Document("count", change.count())));
-            } else {
-                var next = key.append("run", run).append("version", 1).append("fact", change.fact())
-                        .append("value", change.identity()).append("active", false).append("keyed", change.keyed())
-                        .append("row", row).append("count", change.count()).append("revision", state.getLong("prefix") + 1);
-                if (new RawBsonDocument(next, access.database.getCodecRegistry().get(Document.class))
-                        .getByteBuffer().remaining() > PAGE_BYTES)
-                    throw new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", access.scope.pipelineId()), null);
-                results.insertOne(session, next);
+                long count = combinedCount(change, row, previous);
+                results.updateOne(session, key, new Document("$set", new Document("count", count)));
+                return Stage.ACCEPTED;
             }
-            return null;
+            // A projection can recur on a later page. Only this attempt contributes to its
+            // replacement count. Older attempts are the previous image, never an increment.
+            var live = new Document("run", run).append("fact", change.fact()).append("value", change.identity());
+            var settled = results.find(session, new Document("_id", live).append("attempt", state.get("attempt"))).first();
+            long count = settled == null ? change.count() : combinedCount(change, row, settled);
+            var next = key.append("run", run).append("version", 1).append("fact", change.fact())
+                    .append("value", change.identity()).append("active", false).append("keyed", change.keyed())
+                    .append("row", row).append("count", count).append("revision", state.getLong("prefix") + 1);
+            int size = encodedSize(next);
+            if (size > PAGE_BYTES)
+                throw new TapstateException(IoError.DOCUMENT_TOO_LARGE, Map.of("id", access.scope.pipelineId()), null);
+            int items = state.getInteger("candidateItems", 0);
+            int bytes = state.getInteger("candidateBytes", 0);
+            if (items >= 256 || bytes + size > PAGE_BYTES) return Stage.FULL;
+            results.insertOne(session, next);
+            state.put("candidateItems", items + 1);
+            state.put("candidateBytes", bytes + size);
+            return Stage.ACCEPTED;
         });
+    }
+
+    private long combinedCount(Change change, Binary row, Document previous) {
+        boolean keyed = checked(previous).getBoolean("keyed");
+        if (change.keyed() && keyed) throw keyConflict();
+        if (change.keyed() || keyed || !row.equals(previous.get("row"))) throw refused();
+        return Math.addExact(previous.getLong("count"), change.count());
+    }
+
+    private int encodedSize(Document row) {
+        return new RawBsonDocument(row, access.database.getCodecRegistry().get(Document.class))
+                .getByteBuffer().remaining();
+    }
+
+    private static void clearCandidateBudget(Document state) {
+        state.remove("candidateItems");
+        state.remove("candidateBytes");
     }
 
     private Document stagedId(String fact, String identity) {
@@ -508,7 +535,10 @@ public final class MongoJoinResultStore {
                 var ids = results.find(session, pending).projection(new Document("_id", 1)).limit(256)
                         .map(doc -> doc.get("_id")).into(new java.util.ArrayList<>());
                 if (!ids.isEmpty()) results.deleteMany(session, pending.append("_id", new Document("$in", ids)));
-                if (ids.size() < 256) state.put("attempt", UUID.randomUUID().toString());
+                if (ids.size() < 256) {
+                    clearCandidateBudget(state);
+                    state.put("attempt", UUID.randomUUID().toString());
+                }
                 return ids.size() == 256;
             });
         } while (more);
@@ -773,7 +803,17 @@ public final class MongoJoinResultStore {
                         .append("attempt", state.get("attempt"));
                 results.replaceOne(session, key, contribution, new com.mongodb.client.model.ReplaceOptions().upsert(true));
             }
-            results.deleteOne(session, new Document("_id", stagedId(intent.getString("fact"), intent.getString("value"))));
+            var candidate = results.findOneAndDelete(session,
+                    new Document("_id", stagedId(intent.getString("fact"), intent.getString("value"))));
+            // Legacy in-flight revisions have no page counters. Their unissued rows are discarded on restart.
+            if (candidate != null && state.containsKey("candidateItems")) {
+                int left = state.getInteger("candidateItems") - 1;
+                if (left == 0) clearCandidateBudget(state);
+                else {
+                    state.put("candidateItems", left);
+                    state.put("candidateBytes", state.getInteger("candidateBytes") - encodedSize(candidate));
+                }
+            }
             var owner = requireWriter(session);
             if (!operation.equals(owner.remove("pending"))) throw refused();
             saveOwner(session, owner);
@@ -860,8 +900,7 @@ public final class MongoJoinResultStore {
 
     private void reserve(ClientSession session, Document state, Document row) {
         row.put("size", 0L);
-        long size = new RawBsonDocument(row, access.database.getCodecRegistry().get(Document.class))
-                .getByteBuffer().remaining();
+        long size = encodedSize(row);
         if (size > PAGE_BYTES) throw new TapstateException(IoError.DOCUMENT_TOO_LARGE,
                 Map.of("id", access.scope.pipelineId()), null);
         // Every mutation also writes the original Pipeline state fence. Concurrent targets

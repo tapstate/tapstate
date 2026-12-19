@@ -461,6 +461,45 @@ class NativeSrsManagementIT {
 
     @Test
     @Timeout(180)
+    void committedInteriorGapIsPublishedAndVisibleOnlyThroughItsTableBinding() throws Exception {
+        withApp("srs_gap_management", Set.of(TABLE), fixture -> {
+            String capture = (String) fixture.get(SOURCE_PATH).get("capture");
+            await().atMost(BOUND).untilAsserted(() ->
+                    assertThat(fixture.get(SOURCE_PATH)).containsEntry("logState", "RUNNING"));
+            fixture.source(TABLE).insertMany(List.of(row(501, "first"), row(502, "lost"), row(503, "last")));
+            var chains = SystemCollections.SRS_CHAINS.on(fixture.cache());
+            var selected = new Document("captureId", capture);
+            String ring = SrsRingbuffer.ringName(chains.find(selected).first().getString("_id"), TABLE);
+            var events = SystemCollections.SRS_EVENTS.on(fixture.cache());
+            var scoped = new Document("_id.ring", ring);
+            await().atMost(BOUND).untilAsserted(() -> {
+                assertThat(events.countDocuments(scoped)).isGreaterThanOrEqualTo(3);
+                var checkpoint = chains.find(selected).first().get("checkpoint", Document.class);
+                assertThat(checkpoint.getList("tables", Document.class)).anySatisfy(position -> {
+                    assertThat(position.getString("table")).isEqualTo(TABLE);
+                    assertThat(position.getLong("sequence")).isGreaterThanOrEqualTo(2);
+                });
+            });
+            // Simulate loss only in this fixture's committed log. The source still has all three rows.
+            assertThat(events.deleteOne(new Document(scoped).append("_id.seq", 1L)).getDeletedCount()).isOne();
+            assertThat(events.updateOne(new Document(scoped).append("_id.seq", 0L),
+                    new Document("$set", new Document("ts", 42L))).getModifiedCount()).isOne();
+            String path = SOURCE_PATH + "/logs/" + TABLE + "/gaps?limit=1&capture=";
+            await().atMost(BOUND).untilAsserted(() -> {
+                var page = fixture.get(path + capture);
+                assertThat(page.get("ranges").toString()).contains("first=1", "last=1", "beforeTime=42", "reason=expiry");
+                var alerts = SystemCollections.ALERT_INSTANCES.on(fixture.configuration());
+                assertThat(alerts.countDocuments(new Document("_id.typeId", "srs.log-gap"))).isOne();
+                assertThat(SystemCollections.SRS_LOG_GAPS.on(fixture.cache())
+                        .countDocuments(new Document("due", new Document("$exists", true)))).isZero();
+            });
+            assertThatThrownBy(() -> fixture.get(path + "other")).isInstanceOf(HttpClientErrorException.NotFound.class);
+            assertThat(events.countDocuments(new Document(scoped).append("_id.seq", 2L))).isOne();
+        });
+    }
+
+    @Test
+    @Timeout(180)
     void savedSourcesShareOneLogAndReopenItsRetainedHistoryAfterBothStop() throws Exception {
         withApp("srs_shared_owners", Set.of(TABLE), fixture -> {
             String capture = (String) fixture.get(SOURCE_PATH).get("capture");

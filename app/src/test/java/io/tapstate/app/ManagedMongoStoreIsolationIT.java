@@ -302,7 +302,7 @@ class ManagedMongoStoreIsolationIT {
                         .containsExactlyInAnyOrder("builtin-cluster.storage-unavailable",
                                 "builtin-pipeline.failed", "builtin-pipeline.observation-stale", "builtin-source.connection-failed",
                                 "builtin-cluster.config-structure-drift", "builtin-cluster.cache-structure-drift",
-                                "builtin-cluster.engine-unavailable", "builtin-validation.failed",
+                                "builtin-cluster.engine-unavailable", "builtin-validation.failed", "builtin-srs.log-gap",
                                 "builtin-cluster.cache-rtt-high");
                 for (var rule : initialRules) {
                     assertThat(rule.get("_id", Document.class)).containsEntry("authorityId", setup.scope().installationId())

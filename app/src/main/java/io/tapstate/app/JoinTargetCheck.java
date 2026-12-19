@@ -11,7 +11,6 @@ import io.tapstate.core.model.PipelineConnectorNodes;
 import io.tapstate.core.model.ServeBlock;
 import io.tapstate.core.model.Step;
 import io.tapstate.core.model.TransformBody;
-import io.tapstate.core.model.WriteMode;
 
 import java.util.List;
 
@@ -21,9 +20,9 @@ record JoinTargetCheck(ThreeLayerStorePort port, ConnectorProvisioner connectors
     @Override public StartFinding.Behavior whenUnavailable() { return StartFinding.Behavior.BLOCK; }
 
     @Override public boolean mayApply(PipelineResource definition) {
-        return definition.serve() != null && definition.transforms() != null && definition.transforms().size() == 1
-                && (!(definition.transforms().getFirst() instanceof Step.Inline step)
-                        || step.body() instanceof TransformBody.Join);
+        return definition.serve() != null && definition.transforms() != null
+                && definition.transforms().stream().anyMatch(step -> !(step instanceof Step.Inline inline)
+                        || inline.body() instanceof TransformBody.Join);
     }
 
     @Override public List<StartFinding> evaluate(StartCheckContext context) {
@@ -32,6 +31,7 @@ record JoinTargetCheck(ThreeLayerStorePort port, ConnectorProvisioner connectors
         var inventory = port.startPlanningInventory(definition).orElseThrow(ThreeLayerStorePort::refused);
         var snapshot = new ReadOnlyArtifactSnapshot(inventory.resources(), inventory.managedDefaultSourceId());
         var pipeline = PipelineInlining.inline(definition, snapshot);
+        StoreBackedDagSource.checkJoinDestinations(pipeline);
         if (!StoreBackedDagSource.signedJoin(pipeline)) return List.of();
         var serve = (ServeBlock.Inline) pipeline.serve();
         var dag = StoreBackedDagSource.joinApplicationModels(port, snapshot, pipeline);
@@ -40,7 +40,6 @@ record JoinTargetCheck(ThreeLayerStorePort port, ConnectorProvisioner connectors
         dag.replicaWriteTargets(pipeline, (coordinate, step, table) -> {
             var output = serve.sync().stream().filter(element ->
                     coordinate.element().equals(PipelineConnectorNodes.syncNodeId(element))).findFirst().orElseThrow();
-            if (output.writeMode() == WriteMode.APPEND) return;
             var target = dag.joinTargetBinding(pipeline, output, table);
             boolean first = port.firstJoinAllocation(scope.scope(), step, target.contract());
             configs.putIfAbsent(output.source(), target.config());

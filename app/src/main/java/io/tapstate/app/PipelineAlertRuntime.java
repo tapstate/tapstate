@@ -453,8 +453,25 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         if(closed.get()||!started.compareAndSet(false,true))throw new IllegalStateException("evaluation host already started or closed");
         freshness.setRemoveOnCancelPolicy(true);freshness.scheduleWithFixedDelay(this::tick,0,1,TimeUnit.SECONDS);
     }
+    private volatile SrsGapAlerts gapAlerts;
+    private final AtomicBoolean publishingGaps = new AtomicBoolean();
+
+    void srsGaps(SrsGapAlerts alerts) { gapAlerts = alerts; }
+
+    private void publishGaps() {
+        var feed = gapAlerts;
+        var resolved = services.get();
+        var snapshot = rules.get();
+        if (feed == null || resolved == null || !snapshot.complete() || !publishingGaps.compareAndSet(false, true)) return;
+        submit(null, 0, () -> {
+            try { feed.publish(resolved, snapshot.definitions()); }
+            finally { publishingGaps.set(false); }
+        }, () -> publishingGaps.set(false));
+    }
+
     void tick() {
         if (closed.get()) return;
+        publishGaps();
         long round=evaluationRound.incrementAndGet();
         if (refreshing.compareAndSet(false, true)) {
             var previousRules = rules.get();

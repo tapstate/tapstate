@@ -246,11 +246,10 @@ class JoinOutputTargetTest {
                     .isInstanceOfSatisfying(TapstateException.class, failure ->
                             assertThat(failure.code()).isEqualTo(ActuationError.SYNC_OUTPUT_IDENTITY_UNRESOLVED));
 
-            TargetTable appended = bind(pipeline.replace("source: orders_dest }", "source: orders_dest, write_mode: append }"),
-                    List.of("id", "region")).get("widen");
-            assertThat(namesOf(appended)).contains("order_key");
-            assertThat(appended.fields()).noneMatch(TargetField::primaryKey);
-            assertThat(appended.indexes()).noneMatch(TargetIndex::unique);
+            assertThatThrownBy(() -> bind(pipeline.replace("source: orders_dest }",
+                    "source: orders_dest, write_mode: append }"), List.of("id", "region")))
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(ActuationError.JOIN_APPEND_UNSUPPORTED));
         }
     }
 
@@ -378,19 +377,21 @@ class JoinOutputTargetTest {
         assertThat(targets.get("widen").name()).isEqualTo("orders");
     }
 
-    /**
-     * An append never matches a write to an existing row, so it has no use for a key - the reading the
-     * source-side key rule already takes, and the two must not disagree about what a keyless write
-     * means. Measured while the refusal was unconditional: this pipeline was refused by name for a
-     * key it never needed. The upsert half of the pair is what keeps the refusal from being switched
-     * off altogether; without it, "no key needed" would read the same as "the check is gone".
-     */
+    @Test void mixedAppendRefusalLeavesThePipelineUnchangedAcrossRetries() {
+        String pipeline = JOIN_PIPELINE.replace("source: orders_dest }",
+                "source: orders_dest }, { id: history, source: orders_dest, write_mode: append, rename: { prefix: log_ } }");
+        assertThat(pipeline).contains("write_mode: append");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertThatThrownBy(() -> bind(pipeline)).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ActuationError.JOIN_APPEND_UNSUPPORTED));
+        }
+    }
+
     @Test
-    void anAppendNeedsNoFactKeyWhileAnUpsertStillDoes() {
-        Map<String, TargetTable> appended = bind(unkeyedInto("append"));
-        assertThat(keyOf(appended.get("widen"))).isEmpty();
-        assertThat(appended.get("widen").indexes()).isEmpty();
-        assertThat(namesOf(appended.get("widen"))).containsExactly("total", "customer_name");
+    void joinRefusesAppendAndStillValidatesAnUpsertKey() {
+        assertThatThrownBy(() -> bind(unkeyedInto("append")))
+                .isInstanceOfSatisfying(TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(ActuationError.JOIN_APPEND_UNSUPPORTED));
 
         assertThatThrownBy(() -> bind(unkeyedInto("upsert")))
                 .isInstanceOf(TapstateException.class)

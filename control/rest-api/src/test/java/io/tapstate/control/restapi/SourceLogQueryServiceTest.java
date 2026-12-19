@@ -31,6 +31,22 @@ class SourceLogQueryServiceTest {
     private final SourceLogQueryService.ReplicaAccess replicas = mock(SourceLogQueryService.ReplicaAccess.class);
     private final SourceLogQueryService service = new SourceLogQueryService(store, replicas);
 
+    @Test void gapCursorPreservesLongSequencesAndTheExactCapture() {
+        var newest = new io.tapstate.spi.store.SrsLogStore.Gap(9007199254740993L, 9007199254740995L, 10L, 9L, 15, "ack");
+        var older = new io.tapstate.spi.store.SrsLogStore.Gap(2, 100001, null, 5L, 8, "expiry");
+        when(store.srsLogGaps("input", "capture", "orders", null, 2)).thenReturn(Optional.of(List.of(newest, older)));
+        var page = service.gaps("input", "capture", "orders", null, 1).orElseThrow();
+        assertThat(page.next()).isEqualTo("9007199254740993");
+        assertThat(page.ranges()).singleElement().satisfies(row -> {
+            assertThat(row.count()).isEqualTo("3");
+            assertThat(row.beforeTime()).isEqualTo(10);
+            assertThat(row.afterTime()).isEqualTo(9);
+        });
+        assertThat(service.gaps("input", "other", "orders", null, 1)).isEmpty();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.gaps("input", "capture", "orders", -1L, 1))
+                .isInstanceOf(io.tapstate.core.common.TapstateException.class);
+    }
+
     @Test
     void preservesExactSourceTableAndLogFactsInTheControlView() {
         var delayed = new ObservationFailure(IoError.SRS_TO_DIRECT_SOURCE_WINDOW_EXPIRED.code(), Map.of("node", "input"));
