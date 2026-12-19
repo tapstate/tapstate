@@ -46,7 +46,7 @@ final class AlertManagement implements AlertControlDispatcher {
     private Map<String,Object> invoke(String op,Map<String,Object> input,PipelineAlertRuntime.Services resolved,AlertStore.Access access,CredentialAuthentication caller,Locale locale){
         var store=resolved.store();var reads=new AlertStore.ReadAccess(true,Set.of(),access.locallyActive());
         var capabilityTypes=new DeliveryTypes(store,reads);
-        var author=new AlertAuthoring(store,scope,deployment,resolved.catalog(),clock,resolved.channels());var commands=new AlertDeliveryCommands(store,scope,deployment,clock,resolved.evaluator().retentionPolicy());
+        var author=new AlertAuthoring(store,scope,deployment,resolved.catalog(),clock,resolved.channels());var commands=new AlertDeliveryCommands(store,scope,deployment,clock,resolved.evaluator().retentionPolicy(),()->{if(resolved.delivery()!=null)resolved.delivery().wake();});
         int limit=integer(input,"limit",25);if(limit<1||limit>100)throw invalid("limit");
         switch(op){
             case "alert.catalog": {
