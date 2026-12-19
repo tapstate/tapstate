@@ -82,6 +82,9 @@ class AQuietNestTableResumesAfterRestartIT {
                 chain = key.getString("chain");
                 consumer = key.getString("consumer");
                 if (duringReading) {
+                    var landedAt = Await.answered("the snapshot observation", WAIT, () -> control.observedAt(PIPELINE));
+                    Await.answered("a fresh observation after both snapshots landed", WAIT,
+                            () -> control.observedAt(PIPELINE).filter(landedAt::isBefore));
                     failures.start();
                     shutdown.addAppender(failures);
                     awaitPeriodicReading((InProcessServer) server);
@@ -127,12 +130,10 @@ class AQuietNestTableResumesAfterRestartIT {
         field.setAccessible(true);
         var read = (Function<String, ?>) field.get(publisher);
         var entered = new CompletableFuture<Void>();
-        // Let the initial load settle. Resume the admitted sample early in the shared ten-second
-        // budget, preserving the real shutdown interrupt across a brief scheduling gap.
-        Thread.sleep(5500);
         field.set(publisher, (Function<String, Object>) id -> {
             if (PIPELINE.equals(id) && Thread.currentThread().getName().startsWith("tapstate-periodic-observation-")
                     && entered.complete(null)) {
+                // Preserve the real shutdown interrupt across the simulated scheduling gap.
                 new CompletableFuture<Void>().completeOnTimeout(null, 400, TimeUnit.MILLISECONDS).join();
             }
             return read.apply(id);
