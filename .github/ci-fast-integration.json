@@ -165,5 +165,6 @@
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoConfigurationDraftStoreIT", "method": "encryptsTopLevelSettingsAndLiftsLegacyWizardReadModeAcrossReopen"},
   {"module": "adapters/adapter-mongo-store", "class": "io.tapstate.adapters.mongostore.MongoCachePipelineRebuildsIT", "method": "clearingStopRebuildCarriesLastIncrementalEventAndRetirementReclaimsIt"},
   {"module": "app", "class": "io.tapstate.app.PerSourceStartFromIT"},
-  {"module": "e2e", "class": "io.tapstate.e2e.LastIncrementalEventWatermarkIT"}
+  {"module": "e2e", "class": "io.tapstate.e2e.LastIncrementalEventWatermarkIT"},
+  {"module": "e2e", "class": "io.tapstate.e2e.StoppedPipelineStatusIT"}
 ]
