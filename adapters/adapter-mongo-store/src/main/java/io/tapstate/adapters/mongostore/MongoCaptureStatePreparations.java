@@ -137,16 +137,52 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
         return new CreationScope(loaded.binding(), mapping);
     }
 
+    @Override public boolean isNewSharedCapture(CapturePreparationRequest request, String captureId) {
+        var artifact = request.sharedArtifact();
+        if (artifact != null && artifact.handoffIntentRevision() != null) return false;
+        return transaction(session -> {
+            var scope = scopeOf(request.pipeline());
+            var creation = creationScope(session, request.pipeline(), scope);
+            var verified = verifiedCaptureInputs(session, request, creation.mapping());
+            var pipeline = verified.pipeline();
+            var reference = pipeline.sourceReference(request.sourceId());
+            if (!(reference instanceof SourceRef.Spec spec) || !Boolean.TRUE.equals(spec.srs())
+                    || pipeline.settings() == null || pipeline.settings().readMode() != ReadMode.CDC_ONLY) return false;
+            var canonical = PipelineSourceConfig.chain(reference, verified.sources().get(reference.id()));
+            var chain = artifact == null ? canonical : SourceCaptureIdentity.versionedSharedChain(canonical, artifact.sha256(), null);
+            if (!SourceCaptureIdentity.sharedCapture(chain).equals(captureId)) return false;
+            if (sharedHistory(session, scope, captureId) != null) return false;
+            var owner = new RequiredNoteOwner(scope.bindingVersion(), "pdk.chain." + chain, RequiredNoteOwner.Kind.CHAIN, chain, 0);
+            artifacts.configurationNotes().inspectSharedOrigin(session, owner, false);
+            return true;
+        });
+    }
+
+    private MongoPipelineStatePreparations.VerifiedInputs verifiedCaptureInputs(
+            ClientSession session, CapturePreparationRequest request, Document mapping) {
+        var state = MongoPipelineStateMappings.decode(request.pipeline().pipelineId(), mapping);
+        if (state.phase() != PipelineStateMapping.Phase.ACTIVE
+                || state.stateGeneration() != request.pipeline().stateGeneration()) throw fenced();
+        return new MongoPipelineStatePreparations(client, database, cluster, bindings, artifacts, active)
+                .verifiedInputs(session, request.pipeline(), request.inputs());
+    }
+
+    private Document sharedHistory(ClientSession session, CacheBusinessScope scope, String capture) {
+        return SystemCollections.CAPTURE_PREPARATIONS.on(database).find(session, new Document("_id.clusterId", scope.clusterId())
+                .append("_id.bindingVersion", scope.bindingVersion()).append("_id.capture", OperatorStateText.encode(capture))).first();
+    }
+
     @Override public CaptureCreationResult issueFirstCreate(CapturePreparationRequest request) {
+        return issueFirstCreate(request, null);
+    }
+
+    CaptureCreationResult issueFirstCreate(CapturePreparationRequest request, String matchedCacheTarget) {
         Objects.requireNonNull(request,"request");String operation=UUID.randomUUID().toString();
         var issued=transaction(session -> {
             var scope=scopeOf(request.pipeline());
             var creation = creationScope(session, request.pipeline(), scope);
             var mapping = creation.mapping();
-            var state=MongoPipelineStateMappings.decode(request.pipeline().pipelineId(),mapping);
-            if(state.phase()!=PipelineStateMapping.Phase.ACTIVE || state.stateGeneration()!=request.pipeline().stateGeneration())throw fenced();
-            var verified = new MongoPipelineStatePreparations(client,database,cluster,bindings,artifacts,active)
-                    .verifiedInputs(session,request.pipeline(),request.inputs());
+            var verified = verifiedCaptureInputs(session, request, mapping);
             var pipeline = verified.pipeline();
             var reference = pipeline.sourceReference(request.sourceId());
             var source = verified.sources().get(reference.id());
@@ -199,14 +235,21 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             // A dependency changed after our snapshot must abort and revalidate before any grant.
             ConfigurationVersion.advance(session, SystemCollections.CONFIGURATION_VERSION.on(database), client);
             boolean newSharedHistory = false;
+            MongoPipelineStateRebuilds.ClearedStart clearedStart = null;
             if(mode==CapturePreparation.Mode.SHARED_SRS) {
-                var prior=table.find(session,new Document("_id.clusterId",scope.clusterId()).append("_id.bindingVersion",scope.bindingVersion())
-                        .append("_id.capture",OperatorStateText.encode(capture))).first();
+                var prior = sharedHistory(session, scope, capture);
                 if(prior!=null) {
                     var previous=MongoCapturePreparationFacts.decode(prior);
                     if(previous.mode()!=mode || !previous.canonicalChainId().equals(chain)
                             || !Objects.equals(MongoCapturePreparationFacts.artifactHash(prior), artifactHash)
                             || !previous.sourceIdentityHash().equals(preparation.sourceIdentityHash()))throw MongoCapturePreparationFacts.unreadable();
+                }
+                if (prior == null && mapping.containsKey("stateRebuild") && readMode == ReadMode.CDC_ONLY
+                        && (sharedArtifact == null || sharedArtifact.handoffIntentRevision() == null)) {
+                    clearedStart = new MongoPipelineStateRebuilds(client, database, cluster, bindings, artifacts, active)
+                            .verifyClearedStart(session, mapping, request, pipeline, capture,
+                                    matchedCacheTarget != null && matchedCacheTarget.equals(
+                                            MongoStorageBindingStore.targetFingerprint(creation.binding().cache())));
                 }
                 artifacts.configurationNotes().reserveSharedCapture(session,new RequiredNoteOwner(scope.bindingVersion(),
                         "pdk.chain."+chain,RequiredNoteOwner.Kind.CHAIN,chain,0),prior!=null);
@@ -215,9 +258,9 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             if (sharedArtifact != null && sharedArtifact.handoffIntentRevision() != null
                     && !handoffCandidate(mapping, request, preparation)) throw fenced();
             table.insertOne(session,MongoCapturePreparationFacts.withArtifact(MongoCapturePreparationFacts.row(preparation), artifactHash));
-            return new Issuance(preparation,true,MongoStorageBindingStore.targetFingerprint(creation.binding().cache()),source.srs()==null?null:source.srs().retention(),newSharedHistory);
+            return new Issuance(preparation,true,MongoStorageBindingStore.targetFingerprint(creation.binding().cache()),source.srs()==null?null:source.srs().retention(),newSharedHistory,clearedStart);
         });
-        active.run();return issued.won()?new CaptureCreationResult.Issued(new Creation(issued.preparation(),request,issued.targetFingerprint(),issued.retention(),issued.newSharedHistory(),active)):new CaptureCreationResult.AlreadyIssued(issued.preparation());
+        active.run();return issued.won()?new CaptureCreationResult.Issued(new Creation(issued,request,active)):new CaptureCreationResult.AlreadyIssued(issued.preparation());
     }
     private record CapturedHistory(SourceRef reference, SourceResource source, Document capture, List<Document> prior,
             Document snapshot) {}
@@ -452,15 +495,26 @@ final class MongoCaptureStatePreparations implements CaptureStatePreparations {
             }catch(RuntimeException failure){active.run();throw failure;}
         }));
     }
-    static FirstCaptureCreation consumeFirst(FirstCaptureCreation invocation,String targetFingerprint) {
-        if(!(invocation instanceof Creation creation))throw fenced();creation.consume();if(!creation.targetFingerprint.equals(targetFingerprint))throw fenced();return creation;
+    static Creation consumeFirst(FirstCaptureCreation invocation,String targetFingerprint) {
+        if(!(invocation instanceof Creation creation))throw fenced();creation.consume();if(!creation.issued.targetFingerprint().equals(targetFingerprint))throw fenced();return creation;
     }
-    private record Issuance(CapturePreparation preparation,boolean won,String targetFingerprint,String retention,boolean newSharedHistory){}
-    private static final class Creation implements FirstCaptureCreation {
-        private final CapturePreparation preparation;private final CapturePreparationRequest request;private final String targetFingerprint;private final String retention;private final boolean newSharedHistory;private final Runnable active;private final AtomicBoolean consumed=new AtomicBoolean();
-        Creation(CapturePreparation preparation,CapturePreparationRequest request,String targetFingerprint,String retention,boolean newSharedHistory,Runnable active){this.preparation=preparation;this.request=request;this.targetFingerprint=targetFingerprint;this.retention=retention;this.newSharedHistory=newSharedHistory;this.active=active;}
-        public CapturePreparation preparation(){return preparation;}public CapturePreparationRequest request(){return request;}public String retention(){return retention;}
-        @Override public boolean newSharedHistory() { return newSharedHistory; }
+    private record Issuance(CapturePreparation preparation,boolean won,String targetFingerprint,String retention,
+            boolean newSharedHistory, MongoPipelineStateRebuilds.ClearedStart clearedStart) {
+        Issuance(CapturePreparation preparation,boolean won,String targetFingerprint,String retention,boolean newSharedHistory) {
+            this(preparation, won, targetFingerprint, retention, newSharedHistory, null);
+        }
+    }
+    static final class Creation implements FirstCaptureCreation {
+        private final Issuance issued;
+        private final CapturePreparationRequest request;
+        private final Runnable active;
+        private final AtomicBoolean consumed=new AtomicBoolean();
+        private Creation(Issuance issued,CapturePreparationRequest request,Runnable active){this.issued=issued;this.request=request;this.active=active;}
+        public CapturePreparation preparation(){return issued.preparation();}
+        public CapturePreparationRequest request(){return request;}
+        public String retention(){return issued.retention();}
+        @Override public boolean newSharedHistory() { return issued.newSharedHistory(); }
+        MongoPipelineStateRebuilds.ClearedStart clearedStart() { return issued.clearedStart(); }
         public void consume(){if(!consumed.compareAndSet(false,true))throw fenced();active.run();}public void requireActive(){active.run();}
         @Override public String toString(){return "FirstCaptureCreation[redacted]";}
     }

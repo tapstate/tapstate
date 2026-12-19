@@ -235,6 +235,20 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
             SystemCollections.SRS_MODELS, SystemCollections.SRS_MODEL_CONTEXTS, SystemCollections.SRS_CONSUMERS,
             SystemCollections.CACHE_SRS_CONSUMER_OFFSETS, SystemCollections.SRS_EVENTS);
 
+    String matchingTarget(CapturePreparationRequest request) {
+        var pipeline = request.pipeline();
+        if (!scope.equals(new CacheBusinessScope(pipeline.clusterId(), pipeline.bindingVersion(), pipeline.cacheIncarnation())))
+            throw MongoCapturePreparationFacts.fenced();
+        var access = new MongoCachePipelineAccess(client, database, pipeline, request.originalPipeline(), active);
+        return access.retainedStartRead((session, claim) -> {
+            if (!request.originalPipeline().equals(WorkloadClaimFence.from(MongoWorkloadClaimStore.decodeStrict(claim))))
+                throw MongoCapturePreparationFacts.fenced();
+            if (!request.inputs().equals(MongoPipelineSourcePreparations.retained(claim, pipeline)))
+                throw MongoPipelineSourcePreparations.identityUnproven(pipeline);
+            return targetFingerprint;
+        });
+    }
+
     @Override public CaptureCacheState createFirst(FirstCaptureCreation invocation) {
         var original=MongoCaptureStatePreparations.consumeFirst(invocation,targetFingerprint);
         var preparation=original.preparation();var request=original.request();String ringRetention=original.retention();requireScope(preparation);
@@ -260,7 +274,16 @@ final class MongoCaptureCachePreparations implements CaptureCachePreparations,Sh
             pipeline.updateState(session,state,new Document(),false);
             var retained = captured == null ? MongoPipelineSourcePreparations.retained(session, database, request.pipeline())
                     : MongoPipelineSourcePreparations.retained(captured.claim(), request.pipeline());
-            if(!retained.equals(request.inputs()))throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());
+            var cleared = original.clearedStart();
+            if (cleared != null) {
+                if (!cleared.matches(retained)) throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());
+                var row = captured == null ? SystemCollections.CACHE_WORKLOAD_CLAIMS.on(database)
+                        .find(session, new Document("_id", MongoWorkloadClaimStore.id(request.originalPipeline().key()))).first()
+                        : captured.claim();
+                MongoCachePipelineRebuilds.requireRebuildCoordinates(session, database, request.pipeline(), cleared.coordinates(), row, state);
+            } else if (!retained.equals(request.inputs())) {
+                throw MongoPipelineSourcePreparations.identityUnproven(request.pipeline());
+            }
             if (captured == null) identity.admitClaim(session); else identity.admitClaim(session, captured.identity());
             Date now=MongoCachePipelinePreparations.proveNode(session,database,scope,request.originalNode());
             var key=new WorkloadClaimKey(scope.clusterId(),WorkloadClaimType.CAPTURE,preparation.captureId());

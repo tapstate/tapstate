@@ -5,20 +5,24 @@ import com.mongodb.client.MongoDatabase;
 import io.tapstate.adapters.mongostore.MongoConfigurationDomain;
 import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.PipelineSourceConfig;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.core.model.canonical.SourceCaptureIdentity;
+import io.tapstate.runtime.srs.CaptureError;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.PipelineIntentScope;
 import io.tapstate.spi.store.PipelinePreparation;
+import io.tapstate.spi.store.RequiredNoteOwner;
 import io.tapstate.testsupport.DockerGate;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +39,265 @@ class FirstClearingStopIT {
     private static final String CONNECTOR = E2eConnectorJar.BROWSABLE_CONNECTOR_ID;
 
     private record RejectedFirstStart(Path plugins, EndpointAddress target, byte[] jar, PipelineIntentScope scope) {}
+
+    @Test
+    void aRejectedFirstSharedStartDoesNotBlockFreshCdcReaders(@TempDir Path directory) throws Exception {
+        DockerGate.require();
+        var input = Files.createDirectory(directory.resolve("input"));
+        var output = Files.createDirectory(directory.resolve("output"));
+        for (var table : List.of(TABLE, "items")) {
+            FileEndpoints.replaceTable(input.resolve(table + ".csv"), "id,seq\n1,1\n");
+        }
+        try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
+                var documents = new NativeSrsDocuments(storage); var configuration = openConfiguration(storage)) {
+            var control = login(storage, server);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            var source = Workspaces.cdcSourceYaml("input", input, List.of(TABLE, "items"), Map.of());
+            var target = Workspaces.targetYaml("output", output);
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, Instant.now().minusSeconds(120).toString())));
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+            assertThat(documents.miningChainIds()).isEmpty();
+            assertThat(startCdc(control, PIPELINE)).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW.code());
+            observeCapture(configuration, documents, "rejected");
+            control.stop(PIPELINE, true);
+            Await.until("the failed reader to clear", () -> "CLEARED".equals(control.pipelineStatus(PIPELINE).get("stopState")),
+                    () -> control.pipelineStatus(PIPELINE).toString());
+            assertCleared(control);
+            observeCapture(configuration, documents, "cleared");
+
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, "latest")));
+            var retry = startCdc(control, PIPELINE);
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    "peer.tap.yml", sharedCdc("peer", "items", "latest")));
+            var peer = startCdc(control, "peer");
+            observeCapture(configuration, documents, "after both starts");
+            assertThat(List.of(retry, peer)).as("CDC after first shared window rejection: retry, new reader")
+                    .containsExactly("CDC_READY", "CDC_READY");
+        }
+    }
+
+    @Test
+    void anotherReaderCanStartAtTheDefaultImmediatelyAfterRejection(@TempDir Path directory) throws Exception {
+        DockerGate.require();
+        var input = Files.createDirectory(directory.resolve("input"));
+        var output = Files.createDirectory(directory.resolve("output"));
+        FileEndpoints.replaceTable(input.resolve(TABLE + ".csv"), "id,seq\n1,1\n");
+        FileEndpoints.replaceTable(input.resolve("items.csv"), "id,seq\n2,2\n");
+        try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
+                var documents = new NativeSrsDocuments(storage); var mongo = MongoClients.create(storage.configurationUri())) {
+            var control = login(storage, server);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            var source = Workspaces.cdcSourceYaml("input", input, List.of(TABLE, "items"), Map.of());
+            var target = Workspaces.targetYaml("output", output);
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, Instant.now().minusSeconds(120).toString())));
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+            assertThat(startCdc(control, PIPELINE)).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW.code());
+            var config = mongo.getDatabase(storage.configurationDatabase());
+            assertThat(SystemCollections.CAPTURE_PREPARATIONS.on(config).countDocuments()).isZero();
+            assertThat(SystemCollections.PDK_NOTE_SCOPES.on(config).countDocuments(new Document("ownerKind", "CHAIN"))).isZero();
+            assertThat(documents.miningChainIds()).isEmpty();
+            var peer = sharedCdc("peer", TABLE, "latest").replace(", start_from: 'latest'", "");
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target, "peer.tap.yml", peer));
+            assertThat(startCdc(control, "peer")).isEqualTo("CDC_READY");
+
+            // A serving chain still cannot replay a table it has never captured.
+            var chains = documents.miningChainIds();
+            assertThat(chains).hasSize(1);
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    "added.tap.yml", sharedCdc("added", "items", Instant.now().minusSeconds(120).toString())));
+            assertThat(startCdc(control, "added")).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW.code());
+            assertThat(documents.miningChainIds()).isEqualTo(chains);
+            assertThat(SystemCollections.CAPTURE_PREPARATIONS.on(config).countDocuments()).isOne();
+            assertThat(documents.pipelineMembership("added", "input")).isNull();
+        }
+    }
+
+    @Test
+    void aSharedStartOverrideSurvivesRestartAfterClearing(@TempDir Path directory) throws Exception {
+        DockerGate.require();
+        var input = Files.createDirectory(directory.resolve("input"));
+        FileEndpoints.replaceTable(input.resolve("orders.csv"), "id,seq\n1,1\n");
+        var source = Workspaces.cdcSourceYaml("input", input);
+        var target = Workspaces.targetYaml("output", Files.createDirectory(directory.resolve("output")));
+        var prior = sharedCdc(PIPELINE, TABLE, Instant.now().minusSeconds(120).toString());
+        try (var storage = PreparedNativeStore.create().retainingConnectorDirectory()) {
+            try (var server = Tiers.REAL_PROCESS.launch(storage)) {
+                var control = login(storage, server);
+                control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+                control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target, PIPELINE + ".tap.yml", prior));
+                control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+                assertThat(startCdc(control, PIPELINE)).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW.code());
+                control.stop(PIPELINE, true);
+                Await.until("clearing stop", () -> "CLEARED".equals(control.pipelineStatus(PIPELINE).get("stopState")),
+                        () -> control.pipelineStatus(PIPELINE).toString());
+                assertCleared(control);
+            }
+            try (var server = Tiers.REAL_PROCESS.launch(storage)) {
+                var control = login(storage, server);
+                assertCleared(control);
+                control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                        PIPELINE + ".tap.yml", prior.replace("srs: true", "srs: true, start_from: latest")));
+                assertThat(startCdc(control, PIPELINE)).isEqualTo("CDC_READY");
+            }
+        }
+    }
+
+    @Test
+    void aTargetEditAloneAllowsTheFirstSharedStartAfterClearing(@TempDir Path directory) throws Exception {
+        DockerGate.require();
+        var input = Files.createDirectory(directory.resolve("input"));
+        var output = Files.createDirectory(directory.resolve("output"));
+        FileEndpoints.replaceTable(input.resolve(TABLE + ".csv"), "id,seq\n1,1\n");
+        try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
+                var documents = new NativeSrsDocuments(storage)) {
+            var control = login(storage, server);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            var source = Workspaces.cdcSourceYaml("input", input);
+            var target = Workspaces.targetYaml("output", output);
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, Instant.now().minusSeconds(120).toString())));
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+            assertThat(startCdc(control, PIPELINE)).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW.code());
+
+            // Correct the start before clearing so the successor already retains this exact pipeline.
+            var pipeline = sharedCdc(PIPELINE, TABLE, "latest");
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target, PIPELINE + ".tap.yml", pipeline));
+            var pipelineHash = control.contentHash(PIPELINE);
+            var sourceHash = control.contentHash("input");
+            var targetHash = control.contentHash("output");
+            control.stop(PIPELINE, true);
+            Await.until("the failed reader to clear", () -> "CLEARED".equals(control.pipelineStatus(PIPELINE).get("stopState")),
+                    () -> control.pipelineStatus(PIPELINE).toString());
+            assertCleared(control);
+            assertThat(documents.miningChainIds()).isEmpty();
+
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target + "metadata: {description: edited-after-clear}\n",
+                    PIPELINE + ".tap.yml", pipeline));
+            assertThat(control.contentHash(PIPELINE)).isEqualTo(pipelineHash);
+            assertThat(control.contentHash("input")).isEqualTo(sourceHash);
+            assertThat(control.contentHash("output")).isNotEqualTo(targetHash);
+            assertThat(startCdc(control, PIPELINE)).isEqualTo("CDC_READY");
+            assertThat(documents.miningChainIds()).hasSize(1);
+        }
+    }
+
+    @Test
+    void clearingDoesNotAuthorizeRemovingNodeSettingsAlongWithTheStartTime(@TempDir Path directory) throws Exception {
+        rejectAdditionalEdit(directory, true);
+    }
+
+    @Test
+    void clearingDoesNotAuthorizeChangingATargetAlongWithTheStartTime(@TempDir Path directory) throws Exception {
+        rejectAdditionalEdit(directory, false);
+    }
+
+    private static void rejectAdditionalEdit(Path directory, boolean removeNodeSetting) throws Exception {
+        DockerGate.require();
+        var input = Files.createDirectory(directory.resolve("input"));
+        var output = Files.createDirectory(directory.resolve("output"));
+        FileEndpoints.replaceTable(input.resolve(TABLE + ".csv"), "id,seq\n1,1\n");
+        try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
+                var documents = new NativeSrsDocuments(storage)) {
+            var control = login(storage, server);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            var source = Workspaces.cdcSourceYaml("input", input);
+            var target = Workspaces.targetYaml("output", output);
+            var prior = sharedCdc(PIPELINE, TABLE, Instant.now().minusSeconds(120).toString());
+            if (removeNodeSetting) prior = prior.replace("srs: true", "srs: true, nodeConfig: {fail_cdc: false}");
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target, PIPELINE + ".tap.yml", prior));
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+            var parser = new DslParser();
+            var original = (PipelineResource) parser.parse(control.artifact(PIPELINE).orElseThrow().canonicalForm());
+            if (removeNodeSetting) assertThat(original.sourceReference("input").nodeConfig()).containsEntry("fail_cdc", false);
+            var sourceHash = control.contentHash("input");
+            var targetHash = control.contentHash("output");
+            assertThat(startCdc(control, PIPELINE)).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW.code());
+            control.stop(PIPELINE, true);
+            Await.until("the failed reader to clear", () -> "CLEARED".equals(control.pipelineStatus(PIPELINE).get("stopState")),
+                    () -> control.pipelineStatus(PIPELINE).toString());
+            assertCleared(control);
+            // Change the dependency hash while retaining the connection required by the target's own notes.
+            if (!removeNodeSetting) target += "metadata: {description: edited-after-clear}\n";
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, "latest")));
+            var edited = (PipelineResource) parser.parse(control.artifact(PIPELINE).orElseThrow().canonicalForm());
+            assertThat(edited.sourceReference("input").nodeConfig()).isEmpty();
+            assertThat(control.contentHash("input")).isEqualTo(sourceHash);
+            if (!removeNodeSetting) assertThat(control.contentHash("output")).isNotEqualTo(targetHash);
+            assertThat(startCdc(control, PIPELINE)).isEqualTo(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
+            assertNoSharedReservation(storage, documents);
+            if (removeNodeSetting) {
+                control.stop(PIPELINE, false);
+                Await.until("the failed reader to stop without clearing",
+                        () -> "STOPPED".equals(control.pipelineStatus(PIPELINE).get("displayState")),
+                        () -> control.pipelineStatus(PIPELINE).toString());
+                // Restoring the node setting leaves only the start edit, but the first intent is spent.
+                var retry = sharedCdc(PIPELINE, TABLE, "latest").replace("srs: true", "srs: true, nodeConfig: {fail_cdc: false}");
+                control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target, PIPELINE + ".tap.yml", retry));
+                assertThat(startCdc(control, PIPELINE)).isEqualTo(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
+                assertNoSharedReservation(storage, documents);
+                control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target, "peer.tap.yml",
+                        retry.replace(PIPELINE, "peer")));
+                assertThat(startCdc(control, "peer")).isEqualTo("CDC_READY");
+            }
+        }
+    }
+
+    private static void assertNoSharedReservation(PreparedNativeStore storage, NativeSrsDocuments documents) {
+        assertThat(documents.miningChainIds()).isEmpty();
+        try (var mongo = MongoClients.create(storage.configurationUri())) {
+            var config = mongo.getDatabase(storage.configurationDatabase());
+            assertThat(SystemCollections.CAPTURE_PREPARATIONS.on(config).countDocuments()).isZero();
+            assertThat(SystemCollections.PDK_NOTE_SCOPES.on(config).countDocuments(new Document("ownerKind", "CHAIN"))).isZero();
+        }
+    }
+
+    private static String sharedCdc(String pipeline, String table, String start) {
+        return Workspaces.pipelineYaml(pipeline, "input", "output", table)
+                .replace("source: input", "source: [{id: input, srs: true}]")
+                .replace("snapshot_and_cdc", "cdc_only, start_from: '" + start + "'");
+    }
+
+    private static String startCdc(ControlPlane control, String id) {
+        var began = Instant.now();
+        var waiting = new java.util.concurrent.atomic.AtomicBoolean();
+        control.lifecycle(id, LifecycleVerb.START);
+        var outcome = Await.answered("CDC readiness or a reported failure for " + id, Duration.ofSeconds(90), () -> {
+            var status = control.pipelineStatus(id);
+            if ("FAILED".equals(status.get("displayState")) && status.get("failure") instanceof Map<?, ?> failure)
+                return java.util.Optional.of((String) failure.get("code"));
+            var progress = cdcProgress(control, id);
+            if (progress.get("active") instanceof List<?> active && active.stream()
+                    .anyMatch(row -> "WAITING_FOR_CAPTURE".equals(((Map<?, ?>) row).get("stage")))
+                    && waiting.compareAndSet(false, true)) System.out.println(id + " waiting " + progress);
+            if (progress.get("milestones") instanceof List<?> entries && entries.stream()
+                    .anyMatch(row -> "CDC_READY".equals(((Map<?, ?>) row).get("stage"))))
+                return java.util.Optional.of("CDC_READY");
+            return java.util.Optional.empty();
+        });
+        System.out.println(id + " " + outcome + " " + Duration.between(began, Instant.now()) + " " + cdcProgress(control, id));
+        return outcome;
+    }
+
+    private static Map<?, ?> cdcProgress(ControlPlane control, String id) {
+        return (Map<?, ?>) JsonReader.parse(control.sourceRequest("GET", "/api/pipelines/" + id + "/run-progress",
+                null, null, 200).body());
+    }
+
+    private static void observeCapture(MongoConfigurationDomain configuration, NativeSrsDocuments documents, String phase) {
+        for (var chain : documents.miningChainIds()) {
+            var prepared = configuration.capturePreparations().read(documents.scope(), SourceCaptureIdentity.sharedCapture(chain));
+            var notes = configuration.requiredNotes();
+            var token = notes.open(new RequiredNoteOwner(documents.scope().bindingVersion(), "pdk.chain." + chain,
+                    RequiredNoteOwner.Kind.CHAIN, chain, 0));
+            System.out.println(phase + " " + prepared + " epoch=" + documents.chain(chain).get("epoch")
+                    + " consumers=" + documents.consumersOf(chain) + " generation=" + token.generation()
+                    + " origin=" + notes.originIfPresent(token).isPresent());
+        }
+    }
 
     @Test
     void aClearingStopAfterARejectedFirstStartAllowsTheNextStart(@TempDir Path directory) throws Exception {
