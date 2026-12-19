@@ -1,9 +1,12 @@
 """Validate daily lineage independently of test artifacts and test conclusions."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import timedelta, timezone
 import json
 import os
 import re
 import subprocess
+from time import monotonic
 from urllib.error import HTTPError
 
 FEATURE = '.github/workflows/nightly-feature-test.yml'
@@ -13,17 +16,33 @@ DAILY_FEATURE_TITLE = re.compile(r'Full Nightly Feature Test @ ([0-9a-f]{40}) \|
 BASIC_TITLE = re.compile(r'Full Nightly Basic Test @ ([0-9a-f]{40}) \| Feature ([1-9][0-9]*)/1')
 
 
+READ_DEADLINE = ContextVar('nightly_read_deadline', default=None)
+
+
+@contextmanager
+def read_deadline(deadline):
+    token = READ_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        READ_DEADLINE.reset(token)
+
+
 def api(repository, suffix):
-    path = f'repos/{repository}/{suffix}'
+    path = f'repos/{repository}' + (f'/{suffix}' if suffix else '')
     command = ['gh', 'api', path]
-    if os.environ.get('PERFORMANCE_GITHUB_READ_RETRY') == 'true':
+    deadline = READ_DEADLINE.get()
+    if deadline is None and os.environ.get('PERFORMANCE_GITHUB_READ_RETRY') == 'true':
         from baseline import get_bytes
 
         try:
             return json.loads(get_bytes(f'https://api.github.com/{path}'))
         except HTTPError as error:
             raise subprocess.CalledProcessError(error.code, command, stderr=f'GitHub API (HTTP {error.code})') from error
-    return json.loads(subprocess.check_output(command, text=True, stderr=subprocess.PIPE, timeout=30))
+    timeout = 30 if deadline is None else min(30, deadline - monotonic())
+    if timeout <= 0:
+        raise TimeoutError('Nightly API read deadline expired')
+    return json.loads(subprocess.check_output(command, text=True, stderr=subprocess.PIPE, timeout=timeout))
 
 
 def write_api(repository, suffix, payload):

@@ -1,0 +1,93 @@
+name: Restore verified Maven dependencies
+description: Restore the serving public Maven generation, with verified fallback.
+inputs:
+  token:
+    description: Read-only GitHub API token
+    required: true
+  generation:
+    description: Select current with fallback or only previous for rollback
+    default: current
+outputs:
+  cache-hit:
+    description: Whether a complete verified generation was restored
+    value: ${{ steps.result.outputs.cache-hit }}
+  key:
+    description: Restored exact cache key
+    value: ${{ steps.result.outputs.key }}
+  digest:
+    description: Restored manifest digest
+    value: ${{ steps.result.outputs.digest }}
+runs:
+  using: composite
+  steps:
+    - name: Read serving Maven generation
+      id: state
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: python3 -B "$GITHUB_ACTION_PATH/../../scripts/maven-cache-state.py" read
+    - name: Clear the restore destination
+      shell: bash
+      run: rm -rf "$RUNNER_TEMP/shared-maven-cache"
+    - name: Restore current Maven generation
+      if: inputs.generation == 'current' && steps.state.outputs.current-key != ''
+      id: current
+      continue-on-error: true
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/shared-maven-cache
+        key: ${{ steps.state.outputs.current-key }}
+    - name: Verify current Maven generation
+      id: verify-current
+      continue-on-error: true
+      if: steps.current.outputs.cache-hit == 'true'
+      shell: bash
+      env:
+        EXPECTED_DIGEST: ${{ steps.state.outputs.current-digest }}
+      run: python3 -B "$GITHUB_ACTION_PATH/../../scripts/maven-cache-state.py" verify --root "$RUNNER_TEMP/shared-maven-cache" --digest "$EXPECTED_DIGEST"
+    - name: Clear unavailable current generation
+      if: steps.verify-current.outcome != 'success'
+      shell: bash
+      run: rm -rf "$RUNNER_TEMP/shared-maven-cache"
+    - name: Restore previous Maven generation
+      if: steps.verify-current.outcome != 'success' && steps.state.outputs.previous-key != ''
+      id: previous
+      continue-on-error: true
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/shared-maven-cache
+        key: ${{ steps.state.outputs.previous-key }}
+    - name: Verify previous Maven generation
+      id: verify-previous
+      continue-on-error: true
+      if: steps.previous.outputs.cache-hit == 'true'
+      shell: bash
+      env:
+        EXPECTED_DIGEST: ${{ steps.state.outputs.previous-digest }}
+      run: python3 -B "$GITHUB_ACTION_PATH/../../scripts/maven-cache-state.py" verify --root "$RUNNER_TEMP/shared-maven-cache" --digest "$EXPECTED_DIGEST"
+    - name: Report verified Maven restore
+      id: result
+      shell: bash
+      env:
+        CURRENT_OK: ${{ steps.verify-current.outcome }}
+        PREVIOUS_OK: ${{ steps.verify-previous.outcome }}
+        CURRENT_KEY: ${{ steps.state.outputs.current-key }}
+        CURRENT_DIGEST: ${{ steps.state.outputs.current-digest }}
+        PREVIOUS_KEY: ${{ steps.state.outputs.previous-key }}
+        PREVIOUS_DIGEST: ${{ steps.state.outputs.previous-digest }}
+      run: |
+        if [[ "$CURRENT_OK" == success ]]; then
+          printf 'cache-hit=true\nkey=%s\ndigest=%s\n' "$CURRENT_KEY" "$CURRENT_DIGEST" >> "$GITHUB_OUTPUT"
+          printf 'SHARED_MAVEN_CACHE_KEY=%s\n' "$CURRENT_KEY" >> "$GITHUB_ENV"
+          echo "Restored Maven generation $CURRENT_KEY"
+        elif [[ "$PREVIOUS_OK" == success ]]; then
+          printf 'cache-hit=true\nkey=%s\ndigest=%s\n' "$PREVIOUS_KEY" "$PREVIOUS_DIGEST" >> "$GITHUB_OUTPUT"
+          printf 'SHARED_MAVEN_CACHE_KEY=%s\n' "$PREVIOUS_KEY" >> "$GITHUB_ENV"
+          echo "Restored previous Maven generation $PREVIOUS_KEY"
+        else
+          rm -rf "$RUNNER_TEMP/shared-maven-cache"
+          mkdir -p "$RUNNER_TEMP/shared-maven-cache/repository"
+          printf 'cache-hit=false\nkey=\ndigest=\n' >> "$GITHUB_OUTPUT"
+          echo 'SHARED_MAVEN_CACHE_KEY=cold' >> "$GITHUB_ENV"
+          echo 'Maven starts cold because no complete verified generation was restored.'
+        fi
