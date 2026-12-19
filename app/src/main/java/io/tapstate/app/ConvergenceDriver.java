@@ -1015,6 +1015,15 @@ final class ConvergenceDriver implements AutoCloseable {
         }
     }
 
+    // An interrupted submitter can enqueue a local Jet lookup without starting a coordinator worker.
+    // Recheck at each read because shutdown can revoke the sample between two measurements.
+    static <T> Function<String, T> jetReading(Function<String, T> read) {
+        return id -> {
+            checkInterruptedPeriodicReading();
+            return read.apply(id);
+        };
+    }
+
     private void publishPeriodicObservation(PipelineConvergencePass pass, WorkloadClaimFence original,
             CheckpointDoc checkpoint, PipelineIntentStore.ActuationReading config, BooleanSupplier admitted) {
         var scope = pass.scope();

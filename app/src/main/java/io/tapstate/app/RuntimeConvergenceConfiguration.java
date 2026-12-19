@@ -28,7 +28,8 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.Optional;
-import java.util.function.Function;
+
+import static io.tapstate.app.ConvergenceDriver.jetReading;
 
 /**
  * Wires the runtime convergence loop into the assembly root — the first runtime-ring module the server
@@ -153,15 +154,6 @@ class RuntimeConvergenceConfiguration {
                             .map(sample -> ObservationPublisher.NativeSample.from(sample.jobId(), scope.pipelineId(), at,
                                     sample.captured(), sample.delivered(), sample.stages()));
                 });
-    }
-
-    // An interrupted submitter can enqueue a local Jet lookup without starting a coordinator worker.
-    // Recheck at each read because shutdown can revoke the sample between two measurements.
-    private static <T> Function<String, T> jetReading(Function<String, T> read) {
-        return id -> {
-            ConvergenceDriver.checkInterruptedPeriodicReading();
-            return read.apply(id);
-        };
     }
 
     private static Optional<ObservationPublisher.OrdinarySample> ordinaryResumeSample(Engine engine,
