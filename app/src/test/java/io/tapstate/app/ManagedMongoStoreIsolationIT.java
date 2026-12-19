@@ -1416,7 +1416,10 @@ class ManagedMongoStoreIsolationIT {
         try (MongoClient admin=MongoClients.create(uri("root","admin"))) {
             createUser(admin,configUser,List.of(configDb)); createUser(admin,customerUser,List.of(cacheDb,masterDb));
             var settings=new io.tapstate.adapters.mongostore.MongoConnectionSettings(uri(configUser,configDb),null,Duration.ofSeconds(5));
-            try (var ignored=io.tapstate.adapters.mongostore.MongoConfigurationBootstrap.prepare(settings,cluster,"installation","setup",1)) { }
+            var alertScope = new io.tapstate.core.alerting.AlarmKey.Scope(sdk.currentEgressAddress().organizationId(), cluster);
+            try (var ignored = io.tapstate.adapters.mongostore.MongoConfigurationBootstrap.prepareWithAlerts(
+                    settings, cluster, "installation", "setup", 1, alertScope,
+                    io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED)) { }
             try (var application=cloudRecoveryRoot(settings.uri(),sdk,CloudConnectorTestInputs.seedDirectory(),seeds,context -> {
                 // Tomcat also uses this timeout for blocking socket writes.
                 context.getEnvironment().getPropertySources().addFirst(new org.springframework.core.env.MapPropertySource(
@@ -1629,7 +1632,10 @@ class ManagedMongoStoreIsolationIT {
         try (MongoClient admin = MongoClients.create(uri("root", "admin"))) {
             createUser(admin, configUser, List.of(configDb)); createUser(admin, customerUser, List.of(cacheDb, masterDb));
             var settings = new io.tapstate.adapters.mongostore.MongoConnectionSettings(uri(configUser, configDb), null, Duration.ofSeconds(5));
-            try (var ignored = io.tapstate.adapters.mongostore.MongoConfigurationBootstrap.prepare(settings, cluster, "installation", "setup", 1)) { }
+            var alertScope = new io.tapstate.core.alerting.AlarmKey.Scope(sdk.currentEgressAddress().organizationId(), cluster);
+            try (var ignored = io.tapstate.adapters.mongostore.MongoConfigurationBootstrap.prepareWithAlerts(
+                    settings, cluster, "installation", "setup", 1, alertScope,
+                    io.tapstate.core.alerting.AlertChannelPolicy.Deployment.CLOUD_MANAGED)) { }
             try (var application = cloudRecoveryRoot(uri(configUser, configDb), sdk, CloudConnectorTestInputs.seedDirectory(), seeds)) {
                 long pid = ProcessHandle.current().pid(); var root = application.getBean(StorageRoot.class);
                 var configuration = root.runtime().requireConfiguration();
@@ -1675,13 +1681,17 @@ class ManagedMongoStoreIsolationIT {
                     assertThatThrownBy(() -> cloudPost(application, temporary, "/api/storage/setup/commit", request))
                             .isInstanceOfSatisfying(org.springframework.web.client.HttpServerErrorException.ServiceUnavailable.class,
                                     failure -> assertThat(failure.getResponseBodyAsString()).contains("\"code\":\"TS0210030\""));
-                    org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(20)).until(() -> injected.get() != null && !root.initialActivationPending());
+                    assertThat(injected.get()).as("the binding read after COMPLETE injected the failure").isNotNull();
+                    org.awaitility.Awaitility.await("initial activation settles after the completion fault")
+                            .atMost(Duration.ofSeconds(20)).until(() -> !root.initialActivationPending());
                 }
                 else {
                     verifyCloudLoginDuringCommit(application, root, oldContext, temporary, request, admin.getDatabase(cacheDb),
                             new CloudCommitBarrier(committedBoundary, deliverGrant));
                 }
-                verifyCompletedCloudSetup(configuration, admin, configDb, cacheDb);
+                // A published runtime has already completed the business schema upgrade.
+                int expectedBusinessSchemaVersion = failAfterCompletion ? 2 : 3;
+                verifyCompletedCloudSetup(configuration, admin, configDb, cacheDb, expectedBusinessSchemaVersion);
                 verifyCloudCutoverSessions(application, admin.getDatabase(cacheDb), temporary, original, failAfterCompletion);
                 String fresh = activateFreshCloudSession(application, root, oldContext, request, pid);
                 verifyPublishedCloudStorage(application, fresh, configuration, admin, configDb, cacheDb, trace);
@@ -1752,10 +1762,12 @@ class ManagedMongoStoreIsolationIT {
     }
 
     private static void verifyCompletedCloudSetup(io.tapstate.adapters.mongostore.MongoConfigurationDomain configuration,
-            MongoClient admin, String configDb, String cacheDb) {
+            MongoClient admin, String configDb, String cacheDb, int expectedBusinessSchemaVersion) {
         assertThat(configuration.setupStates().load().phase()).isEqualTo(StorageSetupStateStore.Phase.COMPLETE);
         assertComposedConfiguration(admin.getDatabase(configDb), admin.getDatabase(cacheDb), null);
-        assertThat(admin.getDatabase(cacheDb).getCollection("schema_migrations").find(new Document("_id", "business")).first().getInteger("installedVersion")).isEqualTo(2);
+        assertThat(admin.getDatabase(cacheDb).getCollection("schema_migrations")
+                .find(new Document("_id", "business")).first().getInteger("installedVersion"))
+                .isEqualTo(expectedBusinessSchemaVersion);
         assertThat(admin.getDatabase(cacheDb).listCollectionNames()).contains("validation_runs");
     }
 
