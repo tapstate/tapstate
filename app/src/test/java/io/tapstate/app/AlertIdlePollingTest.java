@@ -109,7 +109,7 @@ class AlertIdlePollingTest {
         when(planStore.planning()).thenReturn(idlePlan);
         when(planStore.planningIfVersionChanged(version)).thenAnswer(call->{
             planTimes.add(System.nanoTime());
-            var latch=planWakeLatch.get();
+            var latch=planWakeLatch.getAndSet(null);
             if(latch!=null)latch.countDown();
             return Optional.empty();
         });
@@ -119,27 +119,34 @@ class AlertIdlePollingTest {
         var deliveryStore=mock(AlertStore.class);
         when(deliveryStore.deliveryIntentsEmpty()).thenAnswer(call->{
             deliveryTimes.add(System.nanoTime());
-            var latch=deliveryWakeLatch.get();
+            var latch=deliveryWakeLatch.getAndSet(null);
             if(latch!=null)latch.countDown();
             return true;
         });
 
         var planner=new AlertNotificationPlanner(planStore,Clock.systemUTC(),"worker",null,ACTIVE);
-        var cadence=new AdaptiveIdleScheduler.Cadence(25L,200L);
+        var cadence=new AdaptiveIdleScheduler.Cadence(25L,1_500L);
         try(var planning=new AlertPlanningRuntime(planner,cadence);
                 var delivery=new AlertDeliveryRuntime(deliveryStore,Clock.systemUTC(),"worker",ACTIVE,mock(AlertDeliveryRuntime.Channels.class),a->null,cadence)){
             planning.start();delivery.start();
-            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(4)).untilAsserted(()->{
-                assertThat(maxGapMillis(planTimes)).isGreaterThanOrEqualTo(90L);
-                assertThat(maxGapMillis(deliveryTimes)).isGreaterThanOrEqualTo(90L);
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(()->{
+                assertThat(maxGapMillis(planTimes)).isGreaterThanOrEqualTo(350L);
+                assertThat(maxGapMillis(deliveryTimes)).isGreaterThanOrEqualTo(350L);
             });
+
+            // Wait for a fresh idle poll so the next natural tick is >=700ms away before calling wake().
+            var planSettled=new java.util.concurrent.CountDownLatch(1);
+            var deliverySettled=new java.util.concurrent.CountDownLatch(1);
+            planWakeLatch.set(planSettled);deliveryWakeLatch.set(deliverySettled);
+            assertThat(planSettled.await(3,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThat(deliverySettled.await(3,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
 
             var planWoken=new java.util.concurrent.CountDownLatch(1);
             var deliveryWoken=new java.util.concurrent.CountDownLatch(1);
             planWakeLatch.set(planWoken);deliveryWakeLatch.set(deliveryWoken);
             planning.wake();delivery.wake();
-            assertThat(planWoken.await(180,java.util.concurrent.TimeUnit.MILLISECONDS)).isTrue();
-            assertThat(deliveryWoken.await(180,java.util.concurrent.TimeUnit.MILLISECONDS)).isTrue();
+            assertThat(planWoken.await(250,java.util.concurrent.TimeUnit.MILLISECONDS)).isTrue();
+            assertThat(deliveryWoken.await(250,java.util.concurrent.TimeUnit.MILLISECONDS)).isTrue();
             planning.close();delivery.close();
             planning.awaitStopped(System.nanoTime()+Duration.ofSeconds(2).toNanos());
             delivery.awaitStopped(System.nanoTime()+Duration.ofSeconds(2).toNanos());
@@ -154,10 +161,10 @@ class AlertIdlePollingTest {
         var secondEntered=new java.util.concurrent.CountDownLatch(1);
         var secondRelease=new java.util.concurrent.CountDownLatch(1);
         var thirdRan=new java.util.concurrent.CountDownLatch(1);
-        try(var scheduler=new AdaptiveIdleScheduler("test-idle",new AdaptiveIdleScheduler.Cadence(25L,100L),()->{
+        try(var scheduler=new AdaptiveIdleScheduler("test-idle",new AdaptiveIdleScheduler.Cadence(25L,1_500L),()->{
             int n=count.incrementAndGet();
-            if(n==1)return false;
-            if(n==2){
+            if(n<=5)return true;
+            if(n==6){
                 secondEntered.countDown();
                 try{if(!secondRelease.await(2,java.util.concurrent.TimeUnit.SECONDS))throw new AssertionError("blocked tick not released");}
                 catch(InterruptedException e){Thread.currentThread().interrupt();return false;}
@@ -169,10 +176,11 @@ class AlertIdlePollingTest {
             scheduler.wake();
             scheduler.start();
             scheduler.start();
-            assertThat(secondEntered.await(2,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThat(secondEntered.await(4,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            // Tick 6 ran after 800ms backoff; without in-flight wake(), tick 7 would wait ~1,500ms.
             scheduler.wake();
             secondRelease.countDown();
-            assertThat(thirdRan.await(1,java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThat(thirdRan.await(250,java.util.concurrent.TimeUnit.MILLISECONDS)).isTrue();
             scheduler.close();
             scheduler.close();
             scheduler.start();
@@ -307,7 +315,10 @@ class AlertIdlePollingTest {
             blocked.set(false);
             releasePrepare.countDown();
             org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3))
-                    .untilAsserted(()->assertThat(resultCommits.get()).isGreaterThanOrEqualTo(12));
+                    .untilAsserted(()->{
+                        assertThat(resultCommits.get()).isGreaterThanOrEqualTo(12);
+                        assertThat(runtime.occupied()).isEqualTo(4);
+                    });
             when(store.dueIntents(any(),any(),eq(32))).thenReturn(new AlertStore.DuePage(List.of(new AlertStore.Stored<>(1L,email1)),null,false));
             runtime.tick();
             assertThat(runtime.occupied()).isEqualTo(4);
@@ -501,6 +512,183 @@ class AlertIdlePollingTest {
                 stopped?null:nextAttemptAt,0,List.of(),DeliveryEvidence.Outcome.NOT_ATTEMPTED,
                 AlertIntent.Retained.capture(stopped?dr.stop(now,now):dr),payload,null,null,null,null);
         return new AlertIntent.Record(frozen,state);
+    }
+
+    @Test void adaptiveIdleSchedulerRecoversFromRuntimeExceptionAndPreventsConcurrentOverlaps()throws Exception{
+        var calls=new java.util.concurrent.atomic.AtomicInteger();
+        var activeTicks=new java.util.concurrent.atomic.AtomicInteger();
+        var overlaps=new java.util.concurrent.atomic.AtomicInteger();
+        var recovered=new java.util.concurrent.CountDownLatch(1);
+        var stormEntered=new java.util.concurrent.CountDownLatch(1);
+        var stormRelease=new java.util.concurrent.CountDownLatch(1);
+        var postStormTicks=new java.util.concurrent.CountDownLatch(4);
+        try(var scheduler=new AdaptiveIdleScheduler("resilient-idle",new AdaptiveIdleScheduler.Cadence(15L,1_500L),()->{
+            if(activeTicks.incrementAndGet()>1)overlaps.incrementAndGet();
+            try{
+                int n=calls.incrementAndGet();
+                if(n==1)throw new IllegalStateException("transient poll failure");
+                if(n==2){
+                    recovered.countDown();
+                    stormEntered.countDown();
+                    try{if(!stormRelease.await(2,java.util.concurrent.TimeUnit.SECONDS))throw new AssertionError("storm tick not released");}
+                    catch(InterruptedException e){Thread.currentThread().interrupt();}
+                    return false;
+                }
+                postStormTicks.countDown();
+                return n>=6;
+            }finally{
+                activeTicks.decrementAndGet();
+            }
+        })){
+            scheduler.start();
+            assertThat(recovered.await(500,TimeUnit.MILLISECONDS)).isTrue();
+            assertThat(stormEntered.await(500,TimeUnit.MILLISECONDS)).isTrue();
+            for(int i=0;i<10;i++)scheduler.wake();
+            stormRelease.countDown();
+            assertThat(postStormTicks.await(1,TimeUnit.SECONDS)).isTrue();
+            for(int i=0;i<10;i++)scheduler.wake();
+            assertThat(overlaps).hasValue(0);
+            scheduler.close();
+            scheduler.awaitStopped(System.nanoTime()+Duration.ofSeconds(2).toNanos());
+            assertThat(scheduler.isClosed()).isTrue();
+        }
+    }
+
+    @Test void deliveryRuntimeTickIdleRequiresHeadScanAfterEmptyContinuationPage(){
+        var store=mock(AlertStore.class);
+        var cursor=new AlertStore.DueCursor(Instant.parse("2026-01-01T00:00:00Z"),"business","d-cursor");
+        when(store.dueIntents(any(),isNull(),eq(32)))
+                .thenReturn(new AlertStore.DuePage(List.of(),cursor,false))
+                .thenReturn(new AlertStore.DuePage(List.of(),null,false));
+        when(store.dueIntents(any(),eq(cursor),eq(32)))
+                .thenReturn(new AlertStore.DuePage(List.of(),null,false));
+        try(var runtime=new AlertDeliveryRuntime(store,Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"),ZoneOffset.UTC),
+                "worker",ACTIVE,mock(AlertDeliveryRuntime.Channels.class),a->null,new AdaptiveIdleScheduler.Cadence(25L,200L))){
+            assertThat(runtime.tickIdle()).isFalse();
+            // Empty continuation page clears cursor, yet still returns false so the head is re-scanned first.
+            assertThat(runtime.tickIdle()).isFalse();
+            assertThat(runtime.tickIdle()).isTrue();
+        }
+    }
+
+    @Test void plannerWakesDeliveryEvenWhenSubsequentScheduleExhaustsConflicts(){
+        var now=Instant.parse("2026-01-01T00:00:00Z");
+        var clock=Clock.fixed(now,ZoneOffset.UTC);
+        var host=new AlertStore.Host(SCOPE,new StorageSetupScope("cluster","installation","setup",1),AlertChannelPolicy.Deployment.ON_PREM,ACTIVE);
+        var ruleId=new AlertConfiguration.Identity(AlertConfiguration.Kind.RULE,SCOPE,"rule-conflict","11111111-1111-4111-8111-111111111111");
+        var receiverId=new AlertConfiguration.Identity(AlertConfiguration.Kind.RECEIVER,SCOPE,"receiver-conflict","22222222-2222-4222-8222-222222222222");
+        var routeId=new AlertConfiguration.Identity(AlertConfiguration.Kind.SUBSCRIPTION,SCOPE,"route-conflict","33333333-3333-4333-8333-333333333333");
+        var r1=new AlarmKey.Resource("source","orders","inc-1");
+        var r2=new AlarmKey.Resource("source","payments","inc-1");
+        var k1=new AlarmKey(SCOPE,r1,"source.connection-failed",ruleId.incarnation());
+        var k2=new AlarmKey(SCOPE,r2,"source.connection-failed",ruleId.incarnation());
+        var email=new AlertReceiver.Email("smtp.example.test",465,AlertReceiver.Encryption.IMPLICIT_TLS,AlertReceiver.Authentication.NONE,null,"alerts@example.test",List.of("a@example.test"),AlertReceiver.Trust.SYSTEM);
+        var resources=new AlertConfiguration.Resources(Set.of("source"),false,Set.of(r1,r2));
+        var ruleDef=new AlertConfiguration.Rule(AlertConfiguration.Header.create(ruleId,AlertChannelPolicy.Deployment.ON_PREM,now,"operator"),
+                "Conn","source.connection-failed",1,resources,Map.of(),null,true,null).validated(BuiltinAlarmTypes.catalog());
+        var receiver=new AlertReceiver(AlertConfiguration.Header.create(receiverId,AlertChannelPolicy.Deployment.ON_PREM,now,"operator"),"Mail",true,1,email,null);
+        var route=new AlertConfiguration.Subscription(AlertConfiguration.Header.create(routeId,AlertChannelPolicy.Deployment.ON_PREM,now,"operator"),
+                "Route",new AlertConfiguration.Match(resources,Set.of(),Set.of()),true,
+                List.of(new AlertConfiguration.RouteChannel("email",List.of(receiverId),MessageSettings.empty())),
+                Set.of(AlertConfiguration.GroupBy.RESOURCE),new AlertGroupingClock.Policy(Duration.ZERO,Duration.ofSeconds(1),Duration.ofHours(1)),List.of());
+        var eval1=new AlertRule(k1,1,1,"producer-a",Duration.ZERO,Duration.ZERO,Duration.ofSeconds(30),Duration.ofSeconds(30));
+        var eval2=new AlertRule(k2,1,1,"producer-a",Duration.ZERO,Duration.ZERO,Duration.ofSeconds(30),Duration.ofSeconds(30));
+        var m1=new AlertIntent.Member(eval1,1,ruleId,1);
+        var m2=new AlertIntent.Member(eval2,1,ruleId,1);
+        var retention=AlertIntent.Policy.capture(AlertRetentionPolicy.defaults(AlertChannelPolicy.Deployment.ON_PREM));
+        var snap1=AlertLifecycle.evaluate(AlertSnapshot.initial(eval1),new AlertSignal(k1,1,1,"producer-a",1,now,AlertSignal.Condition.BAD,AlarmSeverity.MAJOR),now).snapshot();
+        var snap2=AlertLifecycle.evaluate(AlertSnapshot.initial(eval2),new AlertSignal(k2,1,1,"producer-a",1,now,AlertSignal.Condition.BAD,AlarmSeverity.MAJOR),now).snapshot();
+        var ep1=new AlertStateRecord.Episode(eval1,snap1.episode(),retention,AlertStateRecord.Diagnostics.empty(true),false);
+        var ep2=new AlertStateRecord.Episode(eval2,snap2.episode(),retention,AlertStateRecord.Diagnostics.empty(true),false);
+        var h1=new AlertStateRecord.Head(snap1,AlertChannelPolicy.Deployment.ON_PREM,AlertOwnership.unclaimed(),null,false,ep1,m1);
+        var h2=new AlertStateRecord.Head(snap2,AlertChannelPolicy.Deployment.ON_PREM,AlertOwnership.unclaimed(),null,false,ep2,m2);
+        var store=mock(AlertStore.class);
+        var version=new AlertStore.PlanVersion(5,9);
+        var setupPlan=new AlertStore.Planning(version,host,List.of(ruleDef,receiver,route),List.of(),List.of(),Map.of(),Map.of(),Map.of(),Set.of(),false);
+        when(store.planning()).thenReturn(setupPlan);
+        when(store.commit(any())).thenReturn(AlertStore.Outcome.STAGED);
+        var captor=org.mockito.ArgumentCaptor.forClass(AlertStore.Commit.class);
+        var planner=new AlertNotificationPlanner(store,clock,"worker",null,ACTIVE);
+        assertThat(planner.accept(new AlertStore.Commit(AlertStore.CommitKind.STATE_AND_PLAN,new AlertStore.StateChange(0,null,h1,List.of(),null),List.of(),List.of()))).isEqualTo(AlertStore.Outcome.STAGED);
+        assertThat(planner.accept(new AlertStore.Commit(AlertStore.CommitKind.STATE_AND_PLAN,new AlertStore.StateChange(0,null,h2,List.of(),null),List.of(),List.of()))).isEqualTo(AlertStore.Outcome.STAGED);
+        verify(store,times(2)).commit(captor.capture());
+        var dueRoot1=captor.getAllValues().get(0).schedules().getFirst().after();
+        var dueRoot2=captor.getAllValues().get(1).schedules().getFirst().after();
+        var plan=new AlertStore.Planning(version,host,List.of(ruleDef,receiver,route),
+                List.of(new AlertStore.Stored<>(1L,h1),new AlertStore.Stored<>(1L,h2)),
+                List.of(new AlertStore.Stored<>(1L,dueRoot1),new AlertStore.Stored<>(1L,dueRoot2)),
+                Map.of(),Map.of(m1.episodeMember(),ep1,m2.episodeMember(),ep2),Map.of(),Set.of(),false);
+        when(store.planning()).thenReturn(plan);
+        when(store.commit(any())).thenReturn(AlertStore.Outcome.STAGED,AlertStore.Outcome.CONFLICT,AlertStore.Outcome.CONFLICT,AlertStore.Outcome.CONFLICT);
+        var intentWakes=new AtomicInteger();
+        planner.onWorkCommitted(()->{},intentWakes::incrementAndGet);
+        assertThatThrownBy(planner::tick).isInstanceOfSatisfying(TapstateException.class,
+                ex->assertThat(ex.code()).isEqualTo(AlertError.COMMAND_CONFLICT));
+        assertThat(intentWakes).hasValue(1);
+    }
+
+    @Test void alertManagementTestAndRetryWakeDeliveryOnlyWhenWorkIsAdmittedOrStaged(){
+        var now=Instant.parse("2026-01-01T00:00:00Z");
+        var clock=Clock.fixed(now,ZoneOffset.UTC);
+        var store=mock(AlertStore.class);
+        var evaluator=new AlertEvaluationHost(store,BuiltinAlarmTypes.catalog(),AlertChannelPolicy.Deployment.ON_PREM,clock,"worker",ACTIVE);
+        var delivery=mock(AlertDeliveryRuntime.class);
+        var access=new AlertStore.Access(new AlertTestAuthority(AlertTestAuthority.Mechanism.MACHINE_TOKEN,"installation-a","operator","ADMIN","0".repeat(64),null),ACTIVE,ACTIVE,()->"");
+        var caller=new io.tapstate.control.core.CredentialAuthentication(new io.tapstate.control.core.VerifiedToken("operator",io.tapstate.control.core.Scope.ADMIN),Optional.empty(),Optional.empty(),ACTIVE);
+        var management=new AlertManagement(()->new PipelineAlertRuntime.Services(store,evaluator,BuiltinAlarmTypes.catalog(),null,delivery),
+                c->access,()->new PipelineAlertRuntime.Health(false,false,0,null,Map.of(),0,0),
+                SCOPE,AlertChannelPolicy.Deployment.ON_PREM,clock,new io.tapstate.control.core.AuditGate(r->{},clock));
+
+        var commandId=new AlertTestCommand.ClientId(now,"a".repeat(32));
+        var cmdKey=new AlertTestCommand.Key(SCOPE,access.actor().principalKey(),commandId);
+        var admittedRef=new AtomicReference<AlertStore.Stored<AlertIntent.Record>>();
+        when(store.test(eq(cmdKey),any())).thenAnswer(call->Optional.ofNullable(admittedRef.get()));
+        when(store.prepareCandidate(eq(cmdKey),any(),any(),any(),anyLong(),any(),any(),any())).thenAnswer(call->new AlertStore.PreparedCandidate(
+                call.getArgument(1),new AlertIntent.CandidateTarget(call.getArgument(2),null,0,null),null));
+        when(store.admitTest(any(),any())).thenAnswer(call->{
+            var stored=new AlertStore.Stored<AlertIntent.Record>(1L,call.getArgument(0));
+            admittedRef.set(stored);
+            return stored;
+        });
+
+        var form=Map.<String,Object>of("name","SMTP","enabled",true,"transport",Map.of("channelType","email","host","smtp.example.test",
+                "port",465,"encryption","IMPLICIT_TLS","authentication","NONE","from","alerts@example.test","recipients",List.of("a@example.test"),"trust","SYSTEM"));
+        var testInput=Map.<String,Object>of("commandId",commandId.value(),"candidateId","cand-1","form",form,"target","a@example.test");
+        management.dispatch("alert.test",caller,testInput);
+        verify(delivery,times(1)).wake();
+        // Idempotent replay must not wake delivery again.
+        management.dispatch("alert.test",caller,testInput);
+        verify(delivery,times(1)).wake();
+
+        var ruleId=new AlertConfiguration.Identity(AlertConfiguration.Kind.RULE,SCOPE,"rule-retry","11111111-1111-4111-8111-111111111111");
+        var baseIntent=intentRecord(now,ruleId,"email","22",false,now);
+        var failedIntent=new AlertIntent.Record(baseIntent.frozen(),new AlertIntent.State(
+                new AlertOwnership(1,"worker",now.plusSeconds(60)),0,false,null,now,0,List.of(),
+                DeliveryEvidence.Outcome.NOT_ATTEMPTED,baseIntent.state().retained(),baseIntent.state().payload(),null,null,null,null));
+        for(int i=0;i<failedIntent.frozen().retry().attemptsPerCycle();i++){
+            var attemptAt=failedIntent.state().nextAttemptAt();
+            failedIntent=new AlertIntent.Record(failedIntent.frozen(),new AlertIntent.State(
+                    new AlertOwnership(1,"worker",attemptAt.plusSeconds(60)),failedIntent.state().manualCycles(),
+                    failedIntent.state().permitsStopped(),failedIntent.state().stopReason(),attemptAt,
+                    failedIntent.state().attemptsConsumed(),failedIntent.state().attempts(),failedIntent.state().summary(),
+                    failedIntent.state().retained(),failedIntent.state().payload(),failedIntent.state().candidate(),
+                    failedIntent.state().payloadPrunedAt(),failedIntent.state().candidatePrunedAt(),failedIntent.state().detailsPrunedAt(),
+                    failedIntent.state().permitsStoppedAt(),failedIntent.state().lastAttemptEnd(),failedIntent.state().cycleStarts(),
+                    failedIntent.state().acceptedReceipt()));
+            var granted=AlertDeliveryProgress.grant(failedIntent,"worker","att-"+i,attemptAt);
+            failedIntent=AlertDeliveryProgress.result(granted,granted.state().attempts().getLast().permit(),
+                    DeliveryEvidence.Outcome.UNKNOWN,null,null,attemptAt,0);
+        }
+        var storedIntent=new AlertStore.Stored<>(3L,failedIntent);
+        var deliveryId=failedIntent.frozen().identity().deliveryId();
+        when(store.delivery(eq(deliveryId),any())).thenReturn(Optional.of(storedIntent));
+        when(store.intent(eq(failedIntent.frozen().identity()),any())).thenReturn(Optional.of(storedIntent));
+        when(store.commitAsCaller(any(),any())).thenReturn(AlertStore.Outcome.UNCHANGED,AlertStore.Outcome.STAGED);
+
+        management.dispatch("alert.retry",caller,Map.of("id",deliveryId,"etag","3"));
+        verify(delivery,times(1)).wake();
+        management.dispatch("alert.retry",caller,Map.of("id",deliveryId,"etag","3"));
+        verify(delivery,times(2)).wake();
     }
 
     private static long maxGapMillis(List<Long> nanoStamps){

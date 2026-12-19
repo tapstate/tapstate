@@ -1401,6 +1401,13 @@ class MongoAlertCoordinatorIT {
             assertThat(f.store.dueIntents(T.plusSeconds(1), null, 10).isolatedRecords()).isTrue();
             intents.deleteOne(new Document("_id", unknownVersion.get("_id")));
 
+            var nonIntVersion = new Document(MongoAlertDeliveryCodec.write(facts.intent, 1))
+                    .append("_id", MongoAlertDeliveryCodec.scope(SCOPE).append("purpose", "business").append("deliveryId", "isolated-v1-long"))
+                    .append("formatVersion", 1L);
+            intents.insertOne(nonIntVersion);
+            assertThat(f.store.dueIntents(T.plusSeconds(1), null, 10).isolatedRecords()).isTrue();
+            intents.deleteOne(new Document("_id", nonIntVersion.get("_id")));
+
             var badV3 = new Document(MongoAlertDeliveryCodec.write(facts.intent, 1))
                     .append("_id", MongoAlertDeliveryCodec.scope(SCOPE).append("purpose", "business").append("deliveryId", "isolated-v3"))
                     .append("formatVersion", 3);

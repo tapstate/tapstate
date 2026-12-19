@@ -145,6 +145,7 @@ class AlertManagementWaitsForStartupIT {
                                     .sort(new Document("ts", 1))
                                     .into(new ArrayList<Document>());
                             var deliveryPolls = new ArrayList<Instant>();
+                            var plannerPolls = new ArrayList<Instant>();
                             var scheduleScans = new ArrayList<Instant>();
                             for (Document profile : profiles) {
                                 var ts = profile.getDate("ts");
@@ -154,26 +155,42 @@ class AlertManagementWaitsForStartupIT {
                                     scheduleScans.add(at);
                                 } else if (isDeliveryEmptyHostAggregate(dbName, profile)) {
                                     deliveryPolls.add(at);
+                                } else if (isPlannerIdleHostAggregate(dbName, profile)) {
+                                    plannerPolls.add(at);
                                 }
                             }
                             long maxGapMs = 0L;
+                            boolean deliveryBackedOffWithoutScans = false;
                             for (int i = 1; i < deliveryPolls.size(); i++) {
                                 Instant prev = deliveryPolls.get(i - 1);
                                 Instant curr = deliveryPolls.get(i);
                                 long gapMs = Duration.between(prev, curr).toMillis();
                                 if (gapMs > maxGapMs) maxGapMs = gapMs;
-                                if (gapMs >= 3_000L) {
-                                    long scansInGap = scheduleScans.stream()
-                                            .filter(t -> !t.isBefore(prev) && !t.isAfter(curr))
-                                            .count();
-                                    if (scansInGap == 0L) {
-                                        observedGapMs.set(gapMs);
-                                        return true;
-                                    }
+                                if (gapMs >= 3_000L && countInWindow(scheduleScans, prev, curr) == 0L) {
+                                    observedGapMs.set(gapMs);
+                                    deliveryBackedOffWithoutScans = true;
+                                    break;
                                 }
+                            }
+                            long maxPlannerGapMs = 0L;
+                            boolean plannerBackedOffWithoutScans = false;
+                            for (int i = 1; i < plannerPolls.size(); i++) {
+                                Instant prev = plannerPolls.get(i - 1);
+                                Instant curr = plannerPolls.get(i);
+                                long gapMs = Duration.between(prev, curr).toMillis();
+                                if (gapMs > maxPlannerGapMs) maxPlannerGapMs = gapMs;
+                                if (gapMs >= 3_000L && countInWindow(scheduleScans, prev, curr) == 0L) {
+                                    plannerBackedOffWithoutScans = true;
+                                    break;
+                                }
+                            }
+                            if (deliveryBackedOffWithoutScans && plannerBackedOffWithoutScans) {
+                                return true;
                             }
                             lastSummary.set("deliveryPolls=" + deliveryPolls.size()
                                     + ", maxGapMs=" + maxGapMs
+                                    + ", plannerPolls=" + plannerPolls.size()
+                                    + ", maxPlannerGapMs=" + maxPlannerGapMs
                                     + ", scheduleScans=" + scheduleScans.size());
                             return false;
                         }, lastSummary::get);
@@ -184,25 +201,43 @@ class AlertManagementWaitsForStartupIT {
         }
     }
 
-    private static boolean isDeliveryEmptyHostAggregate(String database, Document profile) {
+    private static long countInWindow(List<Instant> timestamps, Instant start, Instant end) {
+        return timestamps.stream().filter(t -> !t.isBefore(start) && !t.isAfter(end)).count();
+    }
+
+    private static Document hostAggregateCommand(String database, Document profile) {
         if (!(database + "." + SystemCollections.CONFIG_CLUSTER_IDENTITY.collectionName())
                 .equals(profile.getString("ns")) || !"command".equals(profile.getString("op"))) {
-            return false;
+            return null;
         }
         Document command = profile.get("command", Document.class);
         if (command == null || !SystemCollections.CONFIG_CLUSTER_IDENTITY.collectionName()
                 .equals(command.getString("aggregate"))) {
-            return false;
+            return null;
         }
+        return command;
+    }
+
+    private static boolean hasLookup(List<Document> pipeline, String alias) {
+        return pipeline.stream().anyMatch(stage ->
+                stage.get("$lookup", Document.class) instanceof Document lookup
+                        && alias.equals(lookup.getString("as")));
+    }
+
+    private static boolean isDeliveryEmptyHostAggregate(String database, Document profile) {
+        Document command = hostAggregateCommand(database, profile);
+        if (command == null) return false;
         List<Document> pipeline = command.getList("pipeline", Document.class);
-        if (pipeline == null) return false;
-        boolean hasRecovery = pipeline.stream().anyMatch(stage ->
-                stage.get("$lookup", Document.class) instanceof Document lookup
-                        && "recovery".equals(lookup.getString("as")));
-        boolean hasDelivery = pipeline.stream().anyMatch(stage ->
-                stage.get("$lookup", Document.class) instanceof Document lookup
-                        && "delivery".equals(lookup.getString("as")));
-        return hasRecovery && hasDelivery;
+        return pipeline != null && hasLookup(pipeline, "recovery") && hasLookup(pipeline, "delivery");
+    }
+
+    private static boolean isPlannerIdleHostAggregate(String database, Document profile) {
+        Document command = hostAggregateCommand(database, profile);
+        if (command == null || command.get("maxTimeMS") == null || command.containsKey("txnNumber")) return false;
+        List<Document> pipeline = command.getList("pipeline", Document.class);
+        return pipeline != null && hasLookup(pipeline, "recovery")
+                && hasLookup(pipeline, "schema") && hasLookup(pipeline, "key")
+                && !hasLookup(pipeline, "delivery");
     }
 
     private static boolean catalogHandlerIsWaiting() {

@@ -194,6 +194,10 @@ final class MongoAlertReads {
         var table=SystemCollections.ALERT_DELIVERY_INTENTS.on(db);
         if(table.find(s,scopeFilter().append(FORMAT_VERSION,new Document("$nin",List.of(1,2,3,MongoAlertDeliveryCodec.VALIDATION_EVENT_FORMAT))))
                 .hintString(DELIVERY_DUE_INDEX).projection(new Document("_id",0).append(FORMAT_VERSION,1)).limit(1).first()!=null)return true;
+        // MongoDB KeyString indexes fold int, long, and double numbers together, so probe non-int versions only on rows with a Date nextCheckAt.
+        if(table.find(s,scopeFilter().append(FORMAT_VERSION,new Document("$in",List.of(1,2,3,MongoAlertDeliveryCodec.VALIDATION_EVENT_FORMAT))
+                        .append("$not",new Document("$type","int"))).append("nextCheckAt",new Document("$type","date")))
+                .hintString(DELIVERY_DUE_INDEX).projection(new Document("_id",0).append(FORMAT_VERSION,1)).limit(1).first()!=null)return true;
         if(table.find(s,and(scopeFilter().append(FORMAT_VERSION,3),new Document("$nor",List.of(MongoAlertEnvelopeSupport.formatThreeIntentFilter()))))
                 .hintString(DELIVERY_DUE_INDEX).projection(new Document("_id",1)).limit(1).first()!=null)return true;
         return table.find(s,and(scopeFilter().append(FORMAT_VERSION,MongoAlertDeliveryCodec.VALIDATION_EVENT_FORMAT),new Document("$nor",List.of(MongoAlertEnvelopeSupport.formatFourIntentFilter()))))

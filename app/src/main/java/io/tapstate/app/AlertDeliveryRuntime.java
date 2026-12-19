@@ -61,7 +61,7 @@ final class AlertDeliveryRuntime implements AutoCloseable {
     boolean supportsForManagement(AlertIntent.Frozen frozen){return !closed.get()&&channels.supports(frozen);}
     synchronized void tick(){tickIdle();}
 
-    private synchronized boolean tickIdle() {
+    synchronized boolean tickIdle() {
         if (closed.get()) {
             return false;
         }
@@ -75,6 +75,7 @@ final class AlertDeliveryRuntime implements AutoCloseable {
                 failure.set(null);
                 return true;
             }
+            boolean fromHead = cursor == null;
             var page = store.dueIntents(clock.instant(), cursor, 32);
             cursor = page.next();
             boolean paused = page.isolatedRecords();
@@ -82,7 +83,7 @@ final class AlertDeliveryRuntime implements AutoCloseable {
                 paused |= dispatchDueRow(row);
             }
             failure.set(paused ? new Failure(AlertError.CHANNEL_UNAVAILABLE.code(), Map.of(PHASE_KEY, PHASE_DISPATCH)) : null);
-            return pending.isEmpty() && running.isEmpty() && cursor == null && !paused && page.rows().isEmpty();
+            return fromHead && pending.isEmpty() && running.isEmpty() && cursor == null && !paused && page.rows().isEmpty();
         } catch (TapstateException unavailable) {
             failure.set(new Failure(unavailable.code().code(), Map.of(PHASE_KEY, PHASE_DISPATCH)));
             return false;

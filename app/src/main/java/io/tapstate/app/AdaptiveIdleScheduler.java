@@ -18,6 +18,7 @@ final class AdaptiveIdleScheduler implements AutoCloseable {
 
     static final Cadence DEFAULT = new Cadence(1_000L, 5_000L);
 
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(AdaptiveIdleScheduler.class);
     private final Cadence cadence;
     private final BooleanSupplier tick;
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -25,6 +26,7 @@ final class AdaptiveIdleScheduler implements AutoCloseable {
     private final ScheduledThreadPoolExecutor timer;
     private ScheduledFuture<?> next;
     private long idleDelayMillis;
+    private long generation;
     private boolean scheduled;
     private boolean runningTick;
     private boolean wakeRequested;
@@ -42,14 +44,15 @@ final class AdaptiveIdleScheduler implements AutoCloseable {
             if (!closed.get() && !scheduled) {
                 scheduled = true;
                 idleDelayMillis = cadence.activeMillis();
-                next = timer.schedule(this::scheduledTick, 0, TimeUnit.MILLISECONDS);
+                long token = ++generation;
+                next = timer.schedule(() -> scheduledTick(token), 0, TimeUnit.MILLISECONDS);
             }
         }
     }
 
-    private void scheduledTick() {
+    private void scheduledTick(long token) {
         synchronized (scheduling) {
-            if (closed.get()) {
+            if (closed.get() || token != generation) {
                 return;
             }
             next = null;
@@ -57,21 +60,28 @@ final class AdaptiveIdleScheduler implements AutoCloseable {
             wakeRequested = false;
         }
         boolean idle = false;
-        boolean completed = false;
+        boolean reschedule = false;
         try {
             idle = tick.getAsBoolean();
-            completed = true;
+            reschedule = true;
+        } catch (RuntimeException failed) {
+            LOG.warn("Adaptive polling tick failed", failed);
+            reschedule = true;
         } finally {
-            scheduleNext(completed, idle);
+            scheduleNext(token, reschedule, idle);
         }
     }
 
-    private void scheduleNext(boolean completed, boolean idle) {
+    private void scheduleNext(long token, boolean reschedule, boolean idle) {
         synchronized (scheduling) {
+            if (token != generation) {
+                return;
+            }
             runningTick = false;
-            if (completed && !closed.get()) {
+            if (reschedule && !closed.get()) {
                 long delay = nextDelayMillis(idle);
-                next = timer.schedule(this::scheduledTick, delay, TimeUnit.MILLISECONDS);
+                long nextToken = ++generation;
+                next = timer.schedule(() -> scheduledTick(nextToken), delay, TimeUnit.MILLISECONDS);
             }
         }
     }
@@ -106,7 +116,8 @@ final class AdaptiveIdleScheduler implements AutoCloseable {
             if (next != null) {
                 next.cancel(false);
             }
-            next = timer.schedule(this::scheduledTick, 0, TimeUnit.MILLISECONDS);
+            long token = ++generation;
+            next = timer.schedule(() -> scheduledTick(token), 0, TimeUnit.MILLISECONDS);
         }
     }
 

@@ -93,9 +93,6 @@ final class AlertNotificationPlanner {
                 .toList();
         int count = Math.min(32, keys.size());
         var advanced = advanceSchedules(discovered, keys, count, isolated, unavailable);
-        if (advanced.committedIntent()) {
-            onIntentCommitted.get().run();
-        }
         offset = keys.isEmpty() ? 0 : Math.floorMod(offset + count, keys.size());
         if (advanced.isolated()) {
             throw isolated();
@@ -129,7 +126,7 @@ final class AlertNotificationPlanner {
         }
         return store.planning();
     }
-    private record AdvanceOutcome(boolean isolated, boolean unavailable, boolean committedIntent) { }
+    private record AdvanceOutcome(boolean isolated, boolean unavailable) { }
     private record KeyStep(AlertStore.Planning retained, boolean isolated, boolean unavailable, boolean committedIntent) { }
     private AdvanceOutcome advanceSchedules(AlertStore.Planning discovered, List<AlertSchedule.Key> keys,
             int count, boolean initialIsolated, boolean initialUnavailable) {
@@ -137,16 +134,22 @@ final class AlertNotificationPlanner {
         boolean isolated = initialIsolated;
         boolean unavailable = initialUnavailable;
         boolean committedIntent = false;
-        for (int index = 0; index < count; index++) {
-            var key = keys.get(Math.floorMod(offset + index, keys.size()));
-            active.run();
-            var step = advanceKeyWithRetries(key, retained);
-            retained = step.retained();
-            isolated |= step.isolated();
-            unavailable |= step.unavailable();
-            committedIntent |= step.committedIntent();
+        try {
+            for (int index = 0; index < count; index++) {
+                var key = keys.get(Math.floorMod(offset + index, keys.size()));
+                active.run();
+                var step = advanceKeyWithRetries(key, retained);
+                retained = step.retained();
+                isolated |= step.isolated();
+                unavailable |= step.unavailable();
+                committedIntent |= step.committedIntent();
+            }
+        } finally {
+            if (committedIntent) {
+                onIntentCommitted.get().run();
+            }
         }
-        return new AdvanceOutcome(isolated, unavailable, committedIntent);
+        return new AdvanceOutcome(isolated, unavailable);
     }
     private KeyStep advanceKeyWithRetries(AlertSchedule.Key key, AlertStore.Planning initialRetained) {
         var retained = initialRetained;
