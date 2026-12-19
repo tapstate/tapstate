@@ -131,3 +131,4 @@ join_results | cache | MongoJoinResultStore | migrated | 1 | run+fact+revision+_
 join_progress | cache | MongoJoinResultStore | migrated | 1 | _id.scope
 join_replay | cache | MongoJoinResultStore | migrated | 1 | run+batch+fragment (unique), run+fact
 join_target_owners | cache | MongoJoinResultStore | migrated | 1 | run (unique), run.scope+run.step+application.contract
+srs_log_gaps | cache | MongoSrsLogStore | migrated | 1 | due+_id, retireAt (ttl 0s)

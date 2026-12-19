@@ -337,9 +337,6 @@ public enum SystemCollections {
             new IndexSpec(List.of("collection"), true, "srs_replica_control_collection"),
             new IndexSpec(List.of("_id.cacheIncarnation", "replayAnchor.chain", "replayAnchor.table"), false,
                     "srs_replica_control_replay")),
-    SRS_LOG_GAPS("srs_log_gaps", Database.CACHE, MongoSrsLogStore.class, Strategy.MIGRATED, 1,
-            new IndexSpec(List.of("due", "_id"), false, "srs_gap_delivery"),
-            new IndexSpec(List.of("retireAt"), false, 0L, "srs_gap_retention")),
     SRS_LOG_DAILY("srs_log_daily", Database.CACHE, MongoSrsLogStore.class, Strategy.MIGRATED, 1),
     SRS_BATCH_CHECKPOINTS("srs_batch_checkpoints", Database.CACHE, MongoSrsBatchCheckpointStore.class, Strategy.MIGRATED, 1,
             new IndexSpec(List.of("captureId", "tokenHash"), false, MongoSrsBatchCheckpointStore.TOKEN_INDEX)),
@@ -359,7 +356,10 @@ public enum SystemCollections {
             new IndexSpec(List.of("run", "fact"), false, "join_pending")),
     CACHE_JOIN_TARGET_OWNERS("join_target_owners", Database.CACHE, MongoJoinResultStore.class, Strategy.MIGRATED, 1,
             new IndexSpec(List.of("run"), true, "join_target"),
-            new IndexSpec(List.of("run.scope", "run.step", "application.contract"), false, "join_application"));
+            new IndexSpec(List.of("run.scope", "run.step", "application.contract"), false, "join_application")),
+    SRS_LOG_GAPS("srs_log_gaps", Database.CACHE, MongoSrsLogStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("due", "_id"), false, "srs_gap_delivery"),
+            new IndexSpec(List.of("retireAt"), false, 0L, "srs_gap_retention"));
 
     /** What happens to a collection's documents as the product's shape moves on. */
     public enum Strategy {
