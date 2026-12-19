@@ -435,6 +435,76 @@ class ThreeLayerClearingStartTest {
         verify(intents).compareAndSet(scope, 6L, rebuilt);
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            "STOPPED,true,true,true,true,true",
+            "STOPPED,true,true,false,true,false",
+            "STOPPED,true,true,true,false,false",
+            "STOPPED,true,false,true,true,false",
+            "RUNNING,true,true,true,true,false",
+            "STOPPED,false,true,true,true,false"
+    })
+    void uncapturedRebuildDefersOnlyWhenCompletedClearMatchesTheCurrentIntent(
+            PipelineState previousState, boolean purges, boolean reassembles, boolean completedClear,
+            boolean sameIntent, boolean defers) {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var mappings = mock(PipelineStateMappings.class);
+        var intents = mock(PipelineIntentStore.class);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 2);
+        var mapping = new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.ACTIVE, null);
+        when(bound.preparation()).thenReturn(new CachePreparation("setup",
+                new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1)));
+        when(configuration.pipelineStates()).thenReturn(mappings);
+        when(mappings.read("pipeline")).thenReturn(Optional.of(mapping));
+        when(configuration.intents()).thenReturn(intents);
+        when(intents.guardedBy(any())).thenReturn(intents);
+        var old = new DesiredState("pipeline", previousState, "a".repeat(64), false);
+        var next = new DesiredState("pipeline", PipelineState.RUNNING, "b".repeat(64), purges, null, reassembles, 9L);
+        var previous = new PipelineIntentSnapshot(scope, 5, old);
+        when(intents.load("pipeline")).thenReturn(Optional.of(previous));
+        var observed = sameIntent ? previous : new PipelineIntentSnapshot(scope, 4, old);
+        when(configuration.startSnapshot("pipeline")).thenReturn(Optional.of(
+                new MongoConfigurationDomain.StartSnapshot(null, mapping, null, Optional.of(observed), completedClear)));
+        when(intents.compareAndSet(scope, 5, next)).thenReturn(true);
+        var prepare = new java.util.concurrent.atomic.AtomicInteger();
+        var store = new ThreeLayerStorePort(configuration, bound,
+                (original, revision, inputs) -> prepare.incrementAndGet()).desired();
+
+        store.save(next);
+
+        verify(intents).compareAndSet(scope, 5, next);
+        assertThat(prepare.get()).isEqualTo(defers ? 0 : 1);
+    }
+
+    @org.junit.jupiter.api.Test
+    void startIntentUsesTheResolvedSnapshotAndFiltersTombstones() {
+        var configuration = mock(MongoConfigurationDomain.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "pipeline", 2);
+        var mapping = new PipelineStateMapping("pipeline", 2, PipelineStateMapping.Phase.ACTIVE, null);
+        when(bound.preparation()).thenReturn(new CachePreparation("setup",
+                new CacheAuthScope("cluster", 1, StorageBinding.Mode.OP, "cache", 1)));
+        var stopped = new DesiredState("pipeline", PipelineState.STOPPED, "c".repeat(64), false);
+        var intent = new PipelineIntentSnapshot(scope, 7, stopped);
+        var tombstone = new PipelineIntentSnapshot(scope, 8, null);
+        var stale = new PipelineIntentSnapshot(new PipelineIntentScope("cluster", 1, "cache", "pipeline", 1), 7, stopped);
+        when(configuration.startSnapshot("pipeline")).thenReturn(
+                Optional.of(new MongoConfigurationDomain.StartSnapshot(null, mapping, null, Optional.of(intent), true)),
+                Optional.of(new MongoConfigurationDomain.StartSnapshot(null, mapping, null, Optional.of(tombstone), false)),
+                Optional.of(new MongoConfigurationDomain.StartSnapshot(null, mapping, null, Optional.empty(), false)),
+                Optional.of(new MongoConfigurationDomain.StartSnapshot(null, mapping, null, Optional.of(stale), true)));
+        var store = new ThreeLayerStorePort(configuration, bound, (original, revision, inputs) -> {}).desired();
+
+        assertThat(store.readForStart("pipeline"))
+                .isEqualTo(new DesiredStore.StartIntent(Optional.of(stopped), Optional.of(scope), 7, true));
+        assertThat(store.readForStart("pipeline"))
+                .isEqualTo(new DesiredStore.StartIntent(Optional.empty(), Optional.of(scope), 8, false));
+        assertThat(store.readForStart("pipeline"))
+                .isEqualTo(new DesiredStore.StartIntent(Optional.empty(), Optional.of(scope), 0, false));
+        assertFenced(() -> store.readForStart("pipeline"));
+    }
+
     private static void assertFenced(org.assertj.core.api.ThrowableAssert.ThrowingCallable action) {
         assertThatThrownBy(action).isInstanceOfSatisfying(TapstateException.class,
                 failure -> assertThat(failure.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));

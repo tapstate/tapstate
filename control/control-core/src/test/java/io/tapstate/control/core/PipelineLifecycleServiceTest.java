@@ -14,7 +14,10 @@ import io.tapstate.spi.store.ArtifactStore;
 import io.tapstate.spi.store.AuditRecord;
 import io.tapstate.spi.store.AuditStore;
 import io.tapstate.spi.store.DesiredStore;
+import io.tapstate.spi.store.IoError;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -422,8 +425,15 @@ class PipelineLifecycleServiceTest {
         assertThat(written.rebuiltAtStateEpoch()).isEqualTo(9L);
     }
 
-    @Test
-    void startAfterCompletedClearPromotesToClearingRebuildWhenRetainedSourceSelectionChanged() {
+    @ParameterizedTest
+    @CsvSource({
+            "true, PIPELINE_CAPTURE_IDENTITY_UNPROVEN, true",
+            "true, PIPELINE_TABLE_SELECTION_REBUILD_REQUIRED, true",
+            "true, WORKLOAD_CLAIM_FENCED, false",
+            "false, PIPELINE_CAPTURE_IDENTITY_UNPROVEN, false"
+    })
+    void onlyRetainedSourceChangeAfterCompletedClearPromotesToRebuild(
+            boolean completedClear, IoError refusalCode, boolean expectRebuild) {
         artifacts.save(PIPELINE_V1);
         checkpoint = Optional.of(new CheckpointDoc("pl1", "STOPPED", 9L, FIXED));
         var scope = new io.tapstate.spi.store.PipelineIntentScope("cluster", 1, "cache", "pl1", 2);
@@ -432,9 +442,9 @@ class PipelineLifecycleServiceTest {
         desired.save(clearedStop);
         desired.startEntry = Optional.of(new DesiredStore.StartEntry(
                 (io.tapstate.core.model.PipelineResource) artifacts.get("pl1").orElseThrow(),
-                new DesiredStore.StartIntent(Optional.of(clearedStop), Optional.of(scope), 5L, true),
+                new DesiredStore.StartIntent(Optional.of(clearedStop), Optional.of(scope), 5L, completedClear),
                 checkpoint));
-        desired.retainedFailure = new TapstateException(io.tapstate.spi.store.IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN,
+        desired.retainedFailure = new TapstateException(refusalCode,
                 Map.of("pipeline", "pl1"), null);
         var inputs = new io.tapstate.spi.store.PipelinePreparationInputs(
                 revisionOf(PIPELINE_V1), Map.of(), Map.of(), List.of());
@@ -442,6 +452,13 @@ class PipelineLifecycleServiceTest {
                 () -> Optional.of(new DesiredStore.StartPreparation(scope, inputs)));
 
         var startable = service.startable("pl1");
+        if (!expectRebuild) {
+            var thrown = catchThrowableOfType(() -> service.start("alice", "pl1", revisionOf(PIPELINE_V1),
+                    Map.of(), startable, plan, null), TapstateException.class);
+            assertThat(thrown).isSameAs(desired.retainedFailure);
+            assertThat(desired.read("pl1")).contains(clearedStop);
+            return;
+        }
         DesiredState written = service.start("alice", "pl1", revisionOf(PIPELINE_V1), Map.of(),
                 startable, plan, null);
 

@@ -56,6 +56,16 @@ class AddedTablesNeedAClearStateFullLoadIT {
     @Test
     void editingClearedSnapshotOnlyPipelineBeforeStartRebuildsAndDeliversWithoutFencingOrder(@TempDir Path temporary)
             throws Exception {
+        renameTargetAfterClearedStop(temporary, true);
+    }
+
+    @Test
+    void renamingOnlyOneTargetTableAfterClearedStopRebuildsAndDelivers(@TempDir Path temporary)
+            throws Exception {
+        renameTargetAfterClearedStop(temporary, false);
+    }
+
+    private static void renameTargetAfterClearedStop(Path temporary, boolean removeSecondSource) throws Exception {
         Path sourceOne = Files.createDirectory(temporary.resolve("source_one"));
         Path sourceTwo = Files.createDirectory(temporary.resolve("source_two"));
         Path target = Files.createDirectory(temporary.resolve("target"));
@@ -71,7 +81,8 @@ class AddedTablesNeedAClearStateFullLoadIT {
             ControlPlane control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
             control.registerConnector(E2eConnectorJar.CONNECTOR_ID, connector);
-            control.apply(snapshotTwoSourceResources(sourceOne, sourceTwo, secondSource, target, true));
+            var original = snapshotTwoSourceResources(sourceOne, sourceTwo, secondSource, target, true);
+            control.apply(original);
             control.discoverSchema(SOURCE, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", sourceOne.toString()));
             control.discoverSchema(secondSource, E2eConnectorJar.CONNECTOR_ID, Map.of("uri", sourceTwo.toString()));
             control.lifecycle(PIPELINE, LifecycleVerb.START);
@@ -84,11 +95,26 @@ class AddedTablesNeedAClearStateFullLoadIT {
                     () -> control.pipelineStatus(PIPELINE).toString());
             assertThat(configuration.pipelineStates().read(PIPELINE).orElseThrow().stateGeneration()).isEqualTo(2);
 
-            // While CLEARED, remove the second source and rename the target table before clicking Start.
-            control.apply(snapshotRenamedSingleSourceResources(sourceOne, target, ORDERS, "renamed_"));
+            if (removeSecondSource) {
+                control.apply(snapshotRenamedSingleSourceResources(sourceOne, target, ORDERS, "renamed_"));
+            } else {
+                // The originally reported edit changes only one target table name. Keep both source
+                // bindings, selection, and read mode exactly as in the first successful run.
+                String pipelineFile = PIPELINE + ".tap.yml";
+                String edited = original.get(pipelineFile).replace(
+                        "sync: [{source: %s}]".formatted(TARGET),
+                        "sync: [{source: %s, rename: {map: {%s: renamed_%s}}}]".formatted(TARGET, ORDERS, ORDERS));
+                assertThat(edited).isNotEqualTo(original.get(pipelineFile));
+                var workspace = new LinkedHashMap<>(original);
+                workspace.put(pipelineFile, edited);
+                control.apply(workspace);
+            }
             control.lifecycle(PIPELINE, LifecycleVerb.START);
             awaitState(control, PipelineState.COMPLETED);
             awaitPriority(control, target, "renamed_" + ORDERS, "1", "from-one");
+            if (!removeSecondSource) {
+                awaitPriority(control, target, CUSTOMERS, "1", "from-two");
+            }
             assertThat(control.failureCode(PIPELINE)).isEmpty();
             assertThat(configuration.pipelineStates().read(PIPELINE).orElseThrow().stateGeneration()).isEqualTo(3);
         }
