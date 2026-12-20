@@ -281,6 +281,116 @@ class StorageAuthenticationLatencyIT {
         });
     }
 
+    @Test
+    void steadyStateReadOnlySessionEndpointsSkipFullPublicationAuditAndWriteFence() throws Exception {
+        withCloud(Change.NONE, fixture -> {
+            var business = org.mockito.Mockito.mock(StorageRuntime.Business.class);
+            org.mockito.Mockito.when(business.available()).thenReturn(true);
+            try (var root = new StorageRoot(new MongoProperties(), fixture.cloud, fixture.bridge, BootId.fresh(),
+                    new MetricsHistoryProperties(), new RandomTokenSecrets(), Clock.systemUTC(), new byte[32])) {
+                root.loadExisting(ignored -> business);
+                assertThat(root.phase()).isEqualTo(StorageRoot.Phase.BUSINESS_READY);
+                drain(root);
+                var configDb = fixture.raw.getDatabase("configuration");
+                var cacheDb = fixture.raw.getDatabase(fixture.cacheDatabase);
+
+                resetProfile(configDb, cacheDb);
+                try {
+                    var readOnly = root.managedRequestAuthentication();
+                    assertThat(readOnly.service().userEmail(fixture.cookie)).isEmpty();
+                    assertThat(readOnly.service().clusterContextView(fixture.cookie)).isPresent();
+                    readOnly.requireActive().run();
+                    drain(root);
+                } finally {
+                    disableProfile(configDb, cacheDb);
+                }
+                assertThat(countConfigAudits(configDb, true)).isZero();
+                assertThat(countConfigAudits(configDb, false)).isEqualTo(2);
+                String cacheIdentityName = SystemCollections.CACHE_IDENTITY.collectionName();
+                assertThat(countCacheCommands(cacheDb, cacheIdentityName, "find")).isZero();
+                assertThat(countCacheCommands(cacheDb, cacheIdentityName, "update")).isZero();
+                assertThat(countCacheCommands(cacheDb, cacheIdentityName, "aggregate")).isEqualTo(2);
+                assertThat(countCacheCommands(cacheDb, SystemCollections.CLOUD_SESSIONS.collectionName(), "aggregate")).isEqualTo(2);
+
+                resetProfile(configDb, cacheDb);
+                try {
+                    root.managedAuthentication().requireActive().run();
+                    drain(root);
+                } finally {
+                    disableProfile(configDb, cacheDb);
+                }
+                assertThat(countConfigAudits(configDb, true)).isEqualTo(2);
+
+                var checked = root.managedRequestAuthentication();
+                var cacheIdentity = SystemCollections.CACHE_IDENTITY.on(cacheDb);
+                cacheIdentity.updateOne(new Document("_id", fixture.identity().get("_id")),
+                        new Document("$set", new Document("authGeneration", fixture.scope.authGeneration() + 1)));
+                assertThatThrownBy(checked.requireActive()::run)
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+                cacheIdentity.updateOne(new Document("_id", fixture.identity().get("_id")),
+                        new Document("$set", new Document("authGeneration", fixture.scope.authGeneration())));
+                checked.requireActive().run();
+                root.authentication().invalidateFormal();
+                assertThatThrownBy(checked.requireActive()::run)
+                        .isInstanceOfSatisfying(TapstateException.class,
+                                failure -> assertThat(failure.code()).isEqualTo(ControlError.UNAUTHENTICATED));
+            } catch (Exception failure) {
+                throw new AssertionError(failure);
+            }
+        });
+    }
+
+    private static void resetProfile(com.mongodb.client.MongoDatabase... databases) {
+        for (var database : databases) {
+            database.runCommand(new Document("profile", 0));
+            database.getCollection("system.profile").drop();
+            database.runCommand(new Document("profile", 2));
+        }
+    }
+
+    private static void disableProfile(com.mongodb.client.MongoDatabase... databases) {
+        for (var database : databases) {
+            database.runCommand(new Document("profile", 0));
+        }
+    }
+
+    private static long countConfigAudits(com.mongodb.client.MongoDatabase configDb, boolean full) {
+        String clusterIdentity = SystemCollections.CONFIG_CLUSTER_IDENTITY.collectionName();
+        long count = 0;
+        for (var entry : configDb.getCollection("system.profile").find(new Document("op", "command"))) {
+            var command = entry.get("command", Document.class);
+            if (command == null || !clusterIdentity.equals(command.get("aggregate"))) {
+                continue;
+            }
+            var pipeline = command.getList("pipeline", Document.class);
+            long lookups = pipeline == null ? 0 : pipeline.stream().filter(stage -> stage.containsKey("$lookup")).count();
+            if (full ? lookups >= 9 : (lookups > 0 && lookups <= 3)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static long countCacheCommands(com.mongodb.client.MongoDatabase cacheDb, String collection, String key) {
+        long count = 0;
+        for (var entry : cacheDb.getCollection("system.profile").find()) {
+            var command = entry.get("command", Document.class);
+            if (command != null && collection.equals(command.get(key))) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static void drain(StorageRoot root) throws Exception {
+        var worker = (java.util.concurrent.ExecutorService) org.springframework.test.util.ReflectionTestUtils
+                .getField(root, "authenticationWorker");
+        if (worker != null) {
+            worker.submit(() -> {}).get(15, java.util.concurrent.TimeUnit.SECONDS);
+        }
+    }
+
     private static void withCloud(Change change, Consumer<Fixture> scenario) {
         String cluster = "cloud-auth-" + UUID.randomUUID();
         try (var mongo = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))

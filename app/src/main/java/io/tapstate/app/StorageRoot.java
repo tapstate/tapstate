@@ -729,6 +729,10 @@ final class StorageRoot implements AutoCloseable {
         return authenticationContext((owner, budget) -> owner.managed(budget));
     }
 
+    ManagedAuthenticationContext managedRequestAuthentication() {
+        return authenticationContext((owner, budget) -> owner.managedRequest(budget));
+    }
+
     /** Valid sessions never join business startup; a missing owner waits only within this request's allowance. */
     private <T> T authenticationContext(java.util.function.BiFunction<StorageAuthentication, MongoReadBudget, T> select) {
         try (var diagnosticStage = MongoHttpDiagnosticsScope.phase(MongoHttpDiagnosticsScope.Phase.CONTEXT_SELECT)) {
@@ -754,9 +758,16 @@ final class StorageRoot implements AutoCloseable {
                 catch (TapstateException failure) { throw initializationDiagnostic(failure); }
             }
             if (System.nanoTime() >= deadline) throw StorageRuntime.unavailable();
-            continueAuthentication();
+            if (needsAuthenticationContinuation()) continueAuthentication();
             return result;
         }
+    }
+
+    private boolean needsAuthenticationContinuation() {
+        return phase != Phase.BUSINESS_READY
+                || !runtime.businessStarted()
+                || recoveryQueued
+                || installationCompletionPending();
     }
 
     private <T> T selectAuthentication(java.util.function.BiFunction<StorageAuthentication, MongoReadBudget, T> select,

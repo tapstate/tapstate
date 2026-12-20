@@ -142,12 +142,24 @@ final class StorageAuthentication implements AutoCloseable {
         return managed(new MongoReadBudget(AUTHORIZATION_READ_BUDGET));
     }
     ManagedAuthenticationContext managed(MongoReadBudget budget) {
+        return managed(budget, false);
+    }
+    ManagedAuthenticationContext managedRequest() {
+        return managedRequest(new MongoReadBudget(AUTHORIZATION_READ_BUDGET));
+    }
+    ManagedAuthenticationContext managedRequest(MongoReadBudget budget) {
+        return managed(budget, true);
+    }
+    private ManagedAuthenticationContext managed(MongoReadBudget budget, boolean requestScope) {
         if (!cloud.cloud()) throw new TapstateException(ControlError.AUTH_MODE_UNAVAILABLE, Map.of("mode", "on_prem"), null);
         if (current.get() == null && bootstrap != null && bootstrap.incomplete()) {
             bootstrap.requireActive(); return new ManagedAuthenticationContext(bootstrap.managed, bootstrap::requireActive);
         }
         Epoch original = selected();
-        original.requireActive(budget); return new ManagedAuthenticationContext(original.managed, original::requireActive);
+        original.requireActive(budget, requestScope);
+        return new ManagedAuthenticationContext(
+                requestScope ? original.managed(budget) : original.managed,
+                requestScope ? original::requireRequestActive : original::requireActive);
     }
     CredentialAuthenticator credentials() { return CredentialAuthenticator.scopedRequests(this::authenticateRequest); }
 
@@ -364,6 +376,9 @@ final class StorageAuthentication implements AutoCloseable {
         void requireActive() { requireActive(new MongoReadBudget(AUTHORIZATION_READ_BUDGET)); }
         void requireActive(MongoReadBudget budget) {
             requireActive(budget, false);
+        }
+        void requireRequestActive() {
+            requireActive(new MongoReadBudget(AUTHORIZATION_READ_BUDGET), true);
         }
         private void requireActive(MongoReadBudget budget, boolean requestScope) {
             requirePublished(budget, requestScope);

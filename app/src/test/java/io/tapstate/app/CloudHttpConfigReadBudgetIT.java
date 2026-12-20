@@ -122,13 +122,20 @@ class CloudHttpConfigReadBudgetIT {
                             try { sample = request(http, origin, cookie, path, 200, "EXPIRED"); }
                             finally { drain(root); after = delay(raw, 0); }
                             if (millis > 0) assertThat(after - before).isPositive();
-                            if (path.equals("/api/storage/status") && millis > 0)
-                                assertThat(after - before).as("all CONFIG read commands, including aggregate, are bounded").isLessThanOrEqualTo(18);
+                            if (millis > 0) {
+                                int maxDelayHits = path.equals("/api/storage/status") ? 18 : 3;
+                                assertThat(after - before).as(path + " all CONFIG read commands, including aggregate, are bounded").isLessThanOrEqualTo(maxDelayHits);
+                            }
                             System.out.printf("HTTP_READ_BUDGET path=%s repeat=%d delayMs=%d elapsedMs=%d delayHits=%d bytes=%d commands=%s%n",
                                     path, repeat, millis, sample.elapsedMs(), after - before, sample.observed().bytes(), sample.observed().commands());
-                            int budget = path.equals("/api/storage/status") ? 30 : 28;
+                            int budget = path.equals("/api/storage/status") ? 30 : 12;
                             assertThat(sample.observed().started()).as(path + " driver command budget").isLessThanOrEqualTo(budget);
-                            assertThat(sample.observed().commands().getOrDefault("find", 0)).isPositive();
+                            if (path.equals("/api/storage/status")) {
+                                assertThat(sample.observed().commands().getOrDefault("find", 0)).isPositive();
+                            } else {
+                                assertThat(sample.observed().commands().getOrDefault("find", 0)).isZero();
+                                assertThat(sample.observed().commands().getOrDefault("update", 0)).isZero();
+                            }
                             samples.add(new Sample(path, millis, sample.elapsedMs(), sample.observed()));
                         }
                     }
