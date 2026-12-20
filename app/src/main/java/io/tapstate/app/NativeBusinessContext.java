@@ -1430,7 +1430,16 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     .withStartAdmissionCheck(intent -> owner.context
                             .getBean(io.tapstate.control.core.PipelineStartService.class)
                             .acceptedCdcRefusal(StoredArtifacts.requirePipeline(owner.port.artifacts(), intent.scope().pipelineId()), intent))
-                    .withDurableStopCompletion(owner.configuration.durableStopCompletionEnabled());
+                    .withDurableStopCompletion(owner.configuration.durableStopCompletionEnabled())
+                    .withSettledStopCheck(intentScope -> {
+                        var pipelineId = intentScope.pipelineId();
+                        return !engine.isLost()
+                                && !actuator.hasPendingSubmission(pipelineId)
+                                && engine.captureRun(pipelineId).map(run -> run.status().isTerminal()).orElse(true)
+                                && !scopedCaptures.hasPipelineWork(pipelineId)
+                                && !scopedCaptures.hasScope(intentScope)
+                                && plans.noLivePlan(intentScope);
+                    });
         }
         @Bean(destroyMethod = "close") PipelineStatusDiagnostics nativePipelineStatusDiagnostics(NativeBusinessContext owner, Engine engine,
                 PipelineActuationOwnership ownership, HazelcastExecutionPlans plans, HazelcastInstance member) {

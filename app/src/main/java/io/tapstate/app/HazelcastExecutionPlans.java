@@ -109,19 +109,32 @@ final class HazelcastExecutionPlans implements ExecutionPlans, ExecutionPlanReco
         return originalOrPrior(plan.original(), scope, ceiling);
     }
 
+    /** Strict absence check for non-live or absent plans; topology errors remain unknown. */
+    boolean noLivePlan(io.tapstate.spi.store.PipelineIntentScope scope) {
+        Object held = member.<String, Object>getMap(MAP_NAME).get(scope.pipelineId());
+        if (held == null) return true;
+        if (!(held instanceof ScopedPlan plan) || plan.live()) return false;
+        return sameBusiness(plan.original(), scope)
+                && plan.original().scope().stateGeneration() <= scope.stateGeneration();
+    }
+
     static boolean originalOrPrior(ExecutionFence prior, io.tapstate.spi.store.PipelineIntentScope scope,
             io.tapstate.spi.store.WorkloadClaimFence ceiling) {
-        if (prior.scope() == null || !sameBusiness(prior, new ExecutionFence(scope, ceiling))
+        if (prior.scope() == null || !sameBusiness(prior, scope)
                 || prior.scope().stateGeneration() > scope.stateGeneration()) return false;
         ScopedPipelineCaptureCoordinator.requireNotLater(prior, ceiling);
         return true;
     }
 
     private static boolean sameBusiness(ExecutionFence left, ExecutionFence right) {
-        return left.scope() != null && right.scope() != null && left.pipelineId().equals(right.pipelineId())
-                && left.scope().clusterId().equals(right.scope().clusterId())
-                && left.scope().bindingVersion() == right.scope().bindingVersion()
-                && left.scope().cacheIncarnation().equals(right.scope().cacheIncarnation());
+        return right.scope() != null && sameBusiness(left, right.scope());
+    }
+
+    private static boolean sameBusiness(ExecutionFence left, io.tapstate.spi.store.PipelineIntentScope scope) {
+        return left.scope() != null && scope != null && left.pipelineId().equals(scope.pipelineId())
+                && left.scope().clusterId().equals(scope.clusterId())
+                && left.scope().bindingVersion() == scope.bindingVersion()
+                && left.scope().cacheIncarnation().equals(scope.cacheIncarnation());
     }
     private static ExecutionPlan value(Object held) {
         if (held == null) return null;
