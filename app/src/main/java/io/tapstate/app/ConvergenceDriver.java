@@ -326,11 +326,17 @@ final class ConvergenceDriver implements AutoCloseable {
             if (prioritizeStarts && size > 0) {
                 // Keep the next turn across saturated scans, independently of new-start ordering.
                 int periodicStart = Math.floorMod(nextPeriodicPipeline, size);
+                var duePeriodic = new java.util.ArrayList<Integer>();
                 for (int offset = 0; offset < size; offset++) {
                     int index = (periodicStart + offset) % size;
                     if (!periodic[index]) continue;
+                    if (periodicDue(candidates.get(index))) duePeriodic.add(index);
+                }
+                Map<String, Optional<PipelineIntentStore.ActuationReading>> preloaded = preloadPeriodicActuations(candidates, duePeriodic);
+                for (int index : duePeriodic) {
                     var candidate = candidates.get(index);
-                    if (periodicDue(candidate) && passes.submitPeriodic(candidate.pipelineId(), () -> reconcilePipeline(candidate)))
+                    Optional<PipelineIntentStore.ActuationReading> reading = preloaded.get(candidate.pipelineId());
+                    if (passes.submitPeriodic(candidate.pipelineId(), () -> reconcilePipeline(candidate, reading)))
                         nextPeriodicPipeline = index + 1;
                 }
             }
@@ -459,8 +465,27 @@ final class ConvergenceDriver implements AutoCloseable {
         return candidate.startRevision() > attemptedStarts.getOrDefault(candidate.pipelineId(), 0L);
     }
 
+    private Map<String, Optional<PipelineIntentStore.ActuationReading>> preloadPeriodicActuations(
+            List<PipelineIntentStore.ScanCandidate> candidates, List<Integer> duePeriodic) {
+        if (duePeriodic.size() < 2 || scoped.observations() == null) return Map.of();
+        var ids = duePeriodic.stream().map(index -> candidates.get(index).pipelineId()).toList();
+        try {
+            var readings = PipelineDiagnostics.measure(null, Phase.PIPELINE_SCAN,
+                    () -> scoped.intents().readForActuation(ids));
+            return readings == null ? Map.of() : readings;
+        } catch (RuntimeException unavailable) {
+            LOG.debug("Batched actuation read unavailable; falling back to per-pipeline reads", unavailable);
+            return Map.of();
+        }
+    }
+
     private void reconcilePipeline(PipelineIntentStore.ScanCandidate candidate) {
         reconcilePipeline(candidate, false);
+    }
+
+    private void reconcilePipeline(PipelineIntentStore.ScanCandidate candidate,
+            Optional<PipelineIntentStore.ActuationReading> preloaded) {
+        reconcileCurrentPipeline(candidate, false, false, preloaded);
     }
 
     private void reconcilePipeline(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation) {
@@ -503,7 +528,11 @@ final class ConvergenceDriver implements AutoCloseable {
     }
 
     private void reconcileCurrentPipeline(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation) {
-        reconcileCurrentPipeline(candidate, stopOperation, false);
+        reconcileCurrentPipeline(candidate, stopOperation, false, null);
+    }
+
+    private void reconcileCurrentPipeline(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation, boolean initialStart) {
+        reconcileCurrentPipeline(candidate, stopOperation, initialStart, null);
     }
 
     private static final class ReconcileAttempt {
@@ -512,6 +541,7 @@ final class ConvergenceDriver implements AutoCloseable {
         final boolean stopOperation;
         final boolean initialStart;
         final boolean refreshTerminal;
+        final Optional<PipelineIntentStore.ActuationReading> preloadedReading;
         PipelineIntentStore.ActuationReading observationOrigin;
         PipelineConvergencePass pass;
         PipelineActuationOwnership.Pass localPass;
@@ -519,16 +549,19 @@ final class ConvergenceDriver implements AutoCloseable {
         boolean initialStartAwaitingProof;
 
         ReconcileAttempt(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation,
-                boolean initialStart, boolean refreshTerminal) {
+                boolean initialStart, boolean refreshTerminal,
+                Optional<PipelineIntentStore.ActuationReading> preloadedReading) {
             this.candidate = candidate;
             this.pipelineId = candidate.pipelineId();
             this.stopOperation = stopOperation;
             this.initialStart = initialStart;
             this.refreshTerminal = refreshTerminal;
+            this.preloadedReading = preloadedReading;
         }
     }
 
-    private void reconcileCurrentPipeline(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation, boolean initialStart) {
+    private void reconcileCurrentPipeline(PipelineIntentStore.ScanCandidate candidate, boolean stopOperation,
+            boolean initialStart, Optional<PipelineIntentStore.ActuationReading> preloadedReading) {
         String pipelineId = candidate.pipelineId();
         if (!isReconcileEligible(pipelineId, stopOperation)) return;
         var previousTerminal = terminalPasses.remove(pipelineId);
@@ -539,7 +572,7 @@ final class ConvergenceDriver implements AutoCloseable {
         // Attribute every line logged while reconciling this pipeline to it, so the logs read face can
         // tail per pipeline. Cleared per pipeline so the slot never leaks onto the next one or an idle tick.
         MDC.put(PipelineLogAppender.PIPELINE_ID_MDC_KEY, pipelineId);
-        var attempt = new ReconcileAttempt(candidate, stopOperation, initialStart, refreshTerminal);
+        var attempt = new ReconcileAttempt(candidate, stopOperation, initialStart, refreshTerminal, preloadedReading);
         try {
             executeReconcilePass(attempt);
         } catch (RuntimeException e) {
@@ -608,7 +641,9 @@ final class ConvergenceDriver implements AutoCloseable {
         if (scoped.observations() == null) {
             return scoped.intents().loadForActuation(attempt.pipelineId);
         }
-        var reading = scoped.intents().readForActuation(attempt.pipelineId);
+        var reading = attempt.preloadedReading != null
+                ? attempt.preloadedReading
+                : scoped.intents().readForActuation(attempt.pipelineId);
         attempt.observationOrigin = reading.orElse(null);
         return reading.map(PipelineIntentStore.ActuationReading::intent);
     }

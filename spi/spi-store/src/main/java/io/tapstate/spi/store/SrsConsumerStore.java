@@ -123,7 +123,10 @@ public interface SrsConsumerStore {
         public RetentionConsumer { ringDoneThrough = Map.copyOf(ringDoneThrough); }
     }
 
-    record RetentionSnapshot(SrsChainState chain, List<RetentionConsumer> consumers) {
+    record RetentionSnapshot(SrsChainState chain, List<RetentionConsumer> consumers, String reclaimToken) {
+        public RetentionSnapshot(SrsChainState chain, List<RetentionConsumer> consumers) {
+            this(chain, consumers, null);
+        }
         public RetentionSnapshot { consumers = List.copyOf(consumers); }
     }
 

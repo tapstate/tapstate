@@ -1427,6 +1427,51 @@ class ScopedConvergenceDriverTest {
         assertThat(views.writes).isEmpty();
     }
 
+    @Test void periodicScanBatchesActuationReadsAndFallsBackForOmittedOrFailedBatches() throws Exception {
+        var store = mock(PipelineIntentStore.class);
+        var observations = mock(NativeObservationSampling.class);
+        var scopeA = new PipelineIntentScope("cluster", 3, "cache-a", "pipe-a", 1);
+        var scopeB = new PipelineIntentScope("cluster", 3, "cache-a", "pipe-b", 1);
+        var scopeC = new PipelineIntentScope("cluster", 3, "cache-a", "pipe-c", 1);
+        var snapA = new PipelineIntentSnapshot(scopeA, 2, new DesiredState("pipe-a", PipelineState.RUNNING, "rev-a"));
+        var snapB = new PipelineIntentSnapshot(scopeB, 2, new DesiredState("pipe-b", PipelineState.RUNNING, "rev-b"));
+        var snapC = new PipelineIntentSnapshot(scopeC, 2, new DesiredState("pipe-c", PipelineState.RUNNING, "rev-c"));
+        var readA = new PipelineIntentStore.ActuationReading(snapA, java.util.OptionalLong.of(42L));
+        var readC = new PipelineIntentStore.ActuationReading(snapC, java.util.OptionalLong.of(42L));
+        when(store.scanCandidates()).thenReturn(List.of(
+                new PipelineIntentStore.ScanCandidate("pipe-a", 0, scopeA, 2, PipelineState.RUNNING),
+                new PipelineIntentStore.ScanCandidate("pipe-b", 0, scopeB, 2, PipelineState.RUNNING),
+                new PipelineIntentStore.ScanCandidate("pipe-c", 0, scopeC, 2, PipelineState.RUNNING)));
+        // Batch supplies pipe-a (present) and pipe-b (empty), while omitting pipe-c to force individual fallback.
+        when(store.readForActuation(org.mockito.ArgumentMatchers.anyCollection()))
+                .thenReturn(Map.of("pipe-a", Optional.of(readA), "pipe-b", Optional.empty()))
+                .thenThrow(new IllegalStateException("batch unavailable"));
+        when(store.readForActuation("pipe-a")).thenReturn(Optional.of(readA));
+        when(store.readForActuation("pipe-b")).thenReturn(Optional.of(new PipelineIntentStore.ActuationReading(snapB, java.util.OptionalLong.of(42L))));
+        when(store.readForActuation("pipe-c")).thenReturn(Optional.of(readC));
+        deny = true;
+        var port = new ConvergenceDriver.ScopedPorts(store, views, () -> {},
+                pass -> { throw new AssertionError("denied permit cannot actuate"); },
+                pass -> RebuildAdmission.never(), ids -> {}, mock(PipelineAlertFeed.class), null, null, observations);
+        try (var driver = ConvergenceDriver.scoped(null, mock(ObservationPublisher.class), null,
+                MetricsExport.none(), () -> true, ownership, port)) {
+            scheduledPass(driver);
+            verify(store, times(1)).readForActuation(org.mockito.ArgumentMatchers.anyCollection());
+            verify(store, never()).readForActuation("pipe-a");
+            verify(store, never()).readForActuation("pipe-b");
+            verify(store, times(1)).readForActuation("pipe-c");
+            verify(ownership).permit(scopeA);
+            verify(ownership).permit(scopeC);
+
+            // Second scan: batch call throws -> all three pipelines fall back cleanly to individual readForActuation.
+            scheduledPass(driver);
+            verify(store, times(2)).readForActuation(org.mockito.ArgumentMatchers.anyCollection());
+            verify(store, times(1)).readForActuation("pipe-a");
+            verify(store, times(1)).readForActuation("pipe-b");
+            verify(store, times(2)).readForActuation("pipe-c");
+        }
+    }
+
     @Test void aConfigReadFailureHasNoAuthorityToPublishByPipelineId() {
         intents.loadFailure = fenced();
         driver().reconcile();

@@ -3713,6 +3713,52 @@ class MongoSrsConsumerStoreIT {
     private static void code(Throwable failure, IoError expected) {
         assertThat(failure).isInstanceOfSatisfying(TapstateException.class, error -> { assertThat(error.code()).isEqualTo(expected); assertThat(error.getCause()).isNull(); });
     }
+    @Test void retentionSnapshotReclaimTokenTracksModelHeadsAndConsumerPins() {
+        withBusiness(f -> {
+            var published = publishSnapshotModels(f, Set.of("orders"));
+            var first = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            var repeat = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            assertThat(first.reclaimToken()).isNotBlank().isEqualTo(repeat.reclaimToken());
+
+            f.consumers().attach(A, 0, Set.of("orders"), f.fenceA()).orElseThrow();
+            var attached = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            assertThat(attached.reclaimToken()).isEqualTo(first.reclaimToken());
+
+            var key = published.get("orders");
+            var pin = new io.tapstate.spi.store.SrsSnapshotPin(1, "seam-1", Map.of("orders", key));
+            assertThat(f.consumers().pinSnapshot(A, 1, 0, pin, f.fenceA())).isTrue();
+            var pinned = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            assertThat(pinned.reclaimToken()).isNotBlank().isNotEqualTo(attached.reclaimToken());
+
+            var chains = f.chains();
+            chains.requestTables(CHAIN, Set.of("orders"), f.captureFence());
+            assertThat(chains.publishServingTables(CHAIN, 1, Set.of("orders"), f.captureFence())).isTrue();
+            var checkpoint = new io.tapstate.spi.store.SrsCaptureCheckpoint(
+                    new ChainPosition(SourceOrder.snapshotRow(1), "cut"),
+                    Map.of("orders", new io.tapstate.spi.store.SrsTableCheckpoint(key, -1)), true);
+            chains.checkpoint(CHAIN, 0, checkpoint, f.captureFence()).orElseThrow();
+            var checkpointed = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            var log = new MongoSrsLogStore(f.client(), SystemCollections.SRS_EVENTS.on(f.database()),
+                    SystemCollections.SRS_LOG_BOUNDS.on(f.database()), SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.database()), models(f));
+            log.store(ring("orders"), 0, new io.tapstate.spi.store.SrsLogRecord("t0",
+                    io.tapstate.core.event.Op.INSERT, 1, null, Map.of("id", 0), 0, f.captureFence(), 1));
+            var heartbeat = new io.tapstate.spi.store.SrsCaptureCheckpoint(
+                    new ChainPosition(new SourceOrder(1, 0), "cut-heartbeat"),
+                    Map.of("orders", new io.tapstate.spi.store.SrsTableCheckpoint(key, 0)), true);
+            chains.checkpoint(CHAIN, 1, heartbeat, f.captureFence()).orElseThrow();
+            var afterHeartbeat = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            assertThat(afterHeartbeat.reclaimToken())
+                    .as("checkpoint advance with unchanged model keys keeps reclaimToken stable")
+                    .isEqualTo(checkpointed.reclaimToken());
+            chains.openEpoch(CHAIN, 1, f.captureFence()).orElseThrow();
+            assertThat(chains.publishServingTables(CHAIN, 2, Set.of("orders"), f.captureFence())).isTrue();
+            models(f).publishInitial(new SrsModelKey(CHAIN, "orders", SCOPE.cacheIncarnation(), 2, 0),
+                    ring("orders"), models(f).require(key).table(), f.captureFence());
+            var nextEpoch = f.consumers().retentionSnapshot(CHAIN).orElseThrow();
+            assertThat(nextEpoch.reclaimToken()).isNotBlank().isNotEqualTo(afterHeartbeat.reclaimToken());
+        });
+    }
+
     @Test void trimmingAnEarlierConfirmedCutCannotDeleteANewConsumersUnconfirmedRows() {
         withBusiness(f -> {
             publishSnapshotModels(f,Set.of("orders"));var log=new MongoSrsLogStore(f.client(),SystemCollections.SRS_EVENTS.on(f.database()),

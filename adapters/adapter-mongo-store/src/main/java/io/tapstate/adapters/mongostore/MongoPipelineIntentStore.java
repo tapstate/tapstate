@@ -245,6 +245,110 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
         return Optional.ofNullable(actuation(pipelineId, true).reading());
     }
 
+    private static final int MAX_ACTUATION_BATCH = 32;
+
+    @Override public Map<String, Optional<ActuationReading>> readForActuation(java.util.Collection<String> pipelineIds) {
+        if (pipelineIds == null || pipelineIds.size() < 2 || !bindings.supportsActuationBatch()) return Map.of();
+        var unique = new java.util.LinkedHashSet<String>();
+        for (String id : pipelineIds) {
+            if (id != null && !id.isBlank()) unique.add(id);
+        }
+        if (unique.size() < 2) return Map.of();
+        var ordered = new ArrayList<>(unique);
+        var results = new java.util.LinkedHashMap<String, Optional<ActuationReading>>(ordered.size());
+        for (int start = 0; start < ordered.size(); start += MAX_ACTUATION_BATCH) {
+            var chunk = ordered.subList(start, Math.min(ordered.size(), start + MAX_ACTUATION_BATCH));
+            if (chunk.size() < 2) continue;
+            results.putAll(readSnapshot(session -> batchActuationChunk(session, chunk)));
+        }
+        return Map.copyOf(results);
+    }
+
+    private Map<String, Optional<ActuationReading>> batchActuationChunk(ClientSession session, List<String> chunk) {
+        var query = buildBatchActuationQuery(chunk);
+        var row = identity.aggregate(session, query).first();
+        if (row == null || Boolean.TRUE.equals(row.get("tooLarge"))) return Map.of();
+        var cluster = row.get("body", Document.class);
+        var setup = MongoPipelineObservationRead.single(row, "setup");
+        var binding = MongoPipelineObservationRead.single(row, "binding");
+        var recovery = MongoPipelineObservationRead.single(row, "recovery");
+        var configuration = MongoPipelineObservationRead.single(row, "configuration");
+        if (!exact(cluster, "cluster") || !exact(setup, "cluster") || !exact(binding, "cluster")
+                || recovery == null || !exact(configuration, ConfigurationVersion.ID)
+                || MongoPipelineObservationRead.overflow(row, "intents", chunk.size())
+                || MongoPipelineObservationRead.overflow(row, "mappings", chunk.size())
+                || MongoPipelineObservationRead.overflow(row, "pipelines", chunk.size())) {
+            return Map.of();
+        }
+        MongoStorageBindingStore.AdmittedFacts facts;
+        try {
+            facts = bindings.admittedObservationFacts(cluster, setup, binding, configuration, recovery);
+        } catch (RuntimeException invalid) {
+            return Map.of();
+        }
+        var intentsById = indexById(MongoPipelineObservationRead.rows(row, "intents"));
+        var mappingsById = indexById(MongoPipelineObservationRead.rows(row, "mappings"));
+        var presentPipelines = indexById(MongoPipelineObservationRead.rows(row, "pipelines")).keySet();
+        var validated = new java.util.LinkedHashMap<String, Optional<ActuationReading>>(chunk.size());
+        for (String id : chunk) {
+            validateBatchedPipeline(session, id, intentsById.get(id), mappingsById.get(id),
+                    presentPipelines.contains(id), facts, validated);
+        }
+        return validated;
+    }
+
+    private static List<Document> buildBatchActuationQuery(List<String> chunk) {
+        var query = new ArrayList<Document>();
+        query.add(MongoPipelineObservationRead.match(new Document("_id", "cluster")));
+        query.add(MongoPipelineObservationRead.boundedRow());
+        query.add(MongoPipelineObservationRead.originalRow());
+        query.add(MongoPipelineObservationRead.one(SystemCollections.STORAGE_SETUP, "setup", "cluster"));
+        query.add(MongoPipelineObservationRead.lookup(SystemCollections.STORAGE_BINDING, "binding", List.of(
+                MongoPipelineObservationRead.match(new Document("_id", "cluster")),
+                new Document("$project", new Document("cache", 0)), MongoPipelineObservationRead.boundedRow())));
+        query.add(MongoPipelineObservationRead.lookup(SystemCollections.STORAGE_RECOVERY, "recovery",
+                List.of(new Document("$limit", 2), MongoPipelineObservationRead.boundedRow())));
+        query.add(MongoPipelineObservationRead.one(SystemCollections.CONFIGURATION_VERSION, "configuration", ConfigurationVersion.ID));
+        query.add(MongoPipelineObservationRead.lookup(SystemCollections.PIPELINE_INTENTS, "intents",
+                MongoPipelineObservationRead.bounded(MongoPipelineObservationRead.match(
+                        MongoPipelineObservationRead.in("_id", chunk)), chunk.size())));
+        query.add(MongoPipelineObservationRead.lookup(SystemCollections.OPERATOR_GENERATIONS, "mappings",
+                MongoPipelineObservationRead.bounded(MongoPipelineObservationRead.match(
+                        MongoPipelineObservationRead.in("_id", chunk)), chunk.size())));
+        query.add(MongoPipelineObservationRead.lookup(SystemCollections.PIPELINES, "pipelines", List.of(
+                MongoPipelineObservationRead.match(MongoPipelineObservationRead.in("_id", chunk)),
+                new Document("$project", new Document("_id", 1)),
+                new Document("$limit", chunk.size() + 1))));
+        query.add(MongoPipelineObservationRead.boundedRow(12 * 1024 * 1024));
+        return query;
+    }
+
+    private static Map<String, Document> indexById(List<Document> rows) {
+        var indexed = new java.util.HashMap<String, Document>(rows.size());
+        for (var doc : rows) {
+            if (doc.get("_id") instanceof String id) indexed.put(id, doc);
+        }
+        return indexed;
+    }
+
+    private void validateBatchedPipeline(ClientSession session, String id, Document intentRow, Document mappingRow,
+            boolean pipelineExists, MongoStorageBindingStore.AdmittedFacts facts,
+            Map<String, Optional<ActuationReading>> validated) {
+        if (intentRow == null) {
+            validated.put(id, Optional.empty());
+            return;
+        }
+        try {
+            var snapshot = decode(intentRow);
+            var attempt = validateActuation(session, intentRow, snapshot, facts, () -> mappingRow, () -> pipelineExists);
+            if (!attempt.needsTransaction()) {
+                validated.put(id, Optional.ofNullable(attempt.reading()));
+            }
+        } catch (RuntimeException ignored) {
+            // Omit this id so its individual readForActuation pass diagnoses and isolates the failure.
+        }
+    }
+
     private record ActuationAttempt(ActuationReading reading, boolean needsTransaction, boolean hasStopPermit) {
         private static final ActuationAttempt ABSENT = new ActuationAttempt(null, false, false);
         private static final ActuationAttempt NEEDS_TRANSACTION = new ActuationAttempt(null, true, false);

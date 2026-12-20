@@ -858,12 +858,39 @@ public final class MongoSrsConsumerStore implements SrsConsumerStore {
 
     @Override public Optional<RetentionSnapshot> retentionSnapshot(String chain) {
         return readControlSnapshot(chain, true, view -> {
-            var consumers = activeConsumers(view).stream()
+            var active = activeConsumers(view);
+            var consumers = active.stream()
                     .map(member -> new RetentionConsumer(member,
                             view.cursors().get(member.context().key().consumerId()).ringDoneThrough()))
                     .toList();
-            return new RetentionSnapshot(view.state(), consumers);
+            return new RetentionSnapshot(view.state(), consumers, reclaimToken(view, active));
         });
+    }
+
+    private static String reclaimToken(View view, List<SrsConsumerMembership> active) {
+        var protectedModels = new ArrayList<String>();
+        for (var member : active) {
+            var pin = view.cursors().get(member.context().key().consumerId()).snapshot();
+            if (pin != null) {
+                for (var key : pin.models().values()) protectedModels.add(MongoSrsModelStore.key(key).toJson());
+            }
+        }
+        var state = view.state();
+        if (state.pendingFreshFull() != null) {
+            for (var key : state.pendingFreshFull().models().values()) {
+                protectedModels.add(MongoSrsModelStore.key(key).toJson());
+            }
+        }
+        if (state.checkpoint() != null) {
+            for (var table : state.checkpoint().tables().values()) {
+                protectedModels.add(MongoSrsModelStore.key(table.model()).toJson());
+            }
+        }
+        protectedModels.sort(Comparator.naturalOrder());
+        var relevant = new Document("epoch", view.root().get("epoch"))
+                .append("modelContextHeads", view.root().get("modelContextHeads"))
+                .append("protectedModels", protectedModels);
+        return io.tapstate.core.model.canonical.CanonicalHash.ofText(relevant.toJson());
     }
 
     private static List<SrsConsumerMembership> activeConsumers(View view) {
