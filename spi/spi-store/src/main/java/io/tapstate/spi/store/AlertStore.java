@@ -139,6 +139,8 @@ public interface AlertStore {
     Planning planning();
     /** Empty only when live authoring metadata still matches the caller's complete no-destination proof. */
     default Optional<Planning> planningIfConfigurationChanged(long revision){return Optional.of(planning());}
+    /** Empty only when live authoring revision and alert write fence still match the caller's idle proof. */
+    default Optional<Planning> planningIfVersionChanged(PlanVersion version){return Optional.of(planning());}
     /** Conservative fallback for stores without a scoped all-purpose existence probe. */
     default boolean deliveryIntentsEmpty(){return false;}
     default Optional<AlertMaintenance> maintenance() { return Optional.empty(); }
