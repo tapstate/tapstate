@@ -1126,7 +1126,8 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
                 var observationKeys = readings.stream().map(MongoCachePipelineObservationStore.Reading::key).toList();
                 var observations = observationRows(session, SystemCollections.CACHE_PIPELINE_OBSERVATION, observationKeys,
                         new Document());
-                var terminal = MongoCachePipelineObservationStore.terminalDetails(session, accesses.getFirst(), readings, observations);
+                var terminal = MongoCachePipelineObservationStore.terminalDetails(
+                        session, accesses.getFirst(), readings, observations, true);
                 var unavailable = includeDisplayState
                         ? MongoCachePipelineObservationStore.unavailableRunning(session, accesses.getFirst(), readings, observations)
                         : java.util.Set.<String>of();
