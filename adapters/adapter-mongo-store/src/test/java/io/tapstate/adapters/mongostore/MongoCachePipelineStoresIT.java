@@ -1157,6 +1157,118 @@ class MongoCachePipelineStoresIT {
         });
     }
 
+    @Test void stoppedObservationStaysVisibleAcrossClaimChangesOnReadViewsButNotActiveStopReservation() {
+        withFixture(f -> {
+            var states = f.domain().pipelineStates(SCOPE, f.fence(), ACTIVE);
+            assertThat(states.compareAndSwap("orders", 0, "STOPPED", AT)).isInstanceOf(CasOutcome.Applied.class);
+            var watermark = new io.tapstate.core.lifecycle.LastIncrementalEvent(AT, Map.of("input", AT));
+            var stopped = new Observation("orders", PipelineState.STOPPED, Map.of(), Map.of(),
+                    Map.of("input", "pos-1"), null, AT, List.of(), null, watermark);
+            f.domain().pipelineObservations(SCOPE, f.fence(), ACTIVE).save(stopped, 1);
+
+            var claims = f.domain().workloadClaims(BUSINESS);
+            assertThat(claims.release(claims.read(KEY).orElseThrow().claim())).isTrue();
+            var reacquired = claims.acquirePipeline(SCOPE, new WorkloadOwner("node-b", "boot-b"), 1, Duration.ofSeconds(30));
+            assertThat(reacquired.acquired()).isTrue();
+            var next = WorkloadClaimFence.from(reacquired.claim());
+            assertThat(next.claimGeneration()).isGreaterThan(f.fence().claimGeneration());
+
+            // Read-only catalog batch and unfenced reads keep the confirmed STOPPED observation across claim changes.
+            assertThat(f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true).get("orders").observation())
+                    .contains(stopped);
+            assertThat(f.domain().pipelineObservations(SCOPE).read("orders")).contains(stopped);
+            // Fenced writer reads stay exact-key so republishStopped keeps its original copy semantics.
+            assertThat(f.domain().pipelineObservations(SCOPE, next, ACTIVE).read("orders")).isEmpty();
+
+            // A higher claimGeneration, executionGeneration, or topologyRevision row on the same epoch is excluded.
+            var table = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(f.database());
+            var baseDoc = table.find().first();
+            var futureExecDoc = new Document(baseDoc);
+            futureExecDoc.put("_id", new Document(baseDoc.get("_id", Document.class))
+                    .append("claimGeneration", next.claimGeneration() + 2)
+                    .append("executionGeneration", next.executionGeneration() + 2));
+            futureExecDoc.put("observedAt", Date.from(AT.plusSeconds(30)));
+            futureExecDoc.put("positions", new Document("input", "future-exec"));
+            var futureClaimDoc = new Document(baseDoc);
+            futureClaimDoc.put("_id", new Document(baseDoc.get("_id", Document.class))
+                    .append("claimGeneration", next.claimGeneration() + 1)
+                    .append("executionGeneration", next.executionGeneration())
+                    .append("topologyRevision", next.topologyRevision() + 2));
+            futureClaimDoc.put("observedAt", Date.from(AT.plusSeconds(25)));
+            futureClaimDoc.put("positions", new Document("input", "future-claim"));
+            // A stop-refusal STOPPED row carrying a failure must not be reused across a claim change.
+            var refusalDoc = new Document(baseDoc);
+            refusalDoc.put("_id", new Document(baseDoc.get("_id", Document.class))
+                    .append("claimGeneration", next.claimGeneration())
+                    .append("executionGeneration", next.executionGeneration())
+                    .append("topologyRevision", next.topologyRevision())
+                    .append("boot", "prior-boot"));
+            refusalDoc.put("observedAt", Date.from(AT.plusSeconds(20)));
+            refusalDoc.put("failure", new Document("code", "TS0440009").append("params", new Document("pipeline", "orders")));
+            table.insertMany(List.of(futureExecDoc, futureClaimDoc, refusalDoc));
+            assertThat(f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true).get("orders").observation())
+                    .contains(stopped);
+            assertThat(f.domain().pipelineObservations(SCOPE).read("orders")).contains(stopped);
+
+            // On a (claimGeneration, executionGeneration) tie, newer observedAt wins over higher topologyRevision.
+            var lowerTopoNewer = new Observation("orders", PipelineState.STOPPED, Map.of(), Map.of(),
+                    Map.of("input", "pos-newer"), null, AT.plusSeconds(10), List.of(), null, watermark);
+            var higherTopoOlderDoc = new Document(baseDoc);
+            higherTopoOlderDoc.put("_id", new Document(baseDoc.get("_id", Document.class))
+                    .append("claimGeneration", next.claimGeneration())
+                    .append("executionGeneration", next.executionGeneration())
+                    .append("topologyRevision", next.topologyRevision() + 1)
+                    .append("boot", "older-topo-boot"));
+            higherTopoOlderDoc.put("observedAt", Date.from(AT.plusSeconds(2)));
+            higherTopoOlderDoc.put("positions", new Document("input", "pos-older-higher-topo"));
+            var lowerTopoNewerDoc = new Document(baseDoc);
+            lowerTopoNewerDoc.put("_id", new Document(baseDoc.get("_id", Document.class))
+                    .append("claimGeneration", next.claimGeneration())
+                    .append("executionGeneration", next.executionGeneration())
+                    .append("topologyRevision", next.topologyRevision())
+                    .append("boot", "newer-topo-boot"));
+            lowerTopoNewerDoc.put("observedAt", Date.from(AT.plusSeconds(10)));
+            lowerTopoNewerDoc.put("positions", new Document("input", "pos-newer"));
+            var higherTopoClaim = claims.acquirePipeline(SCOPE, new WorkloadOwner("node-b", "boot-b"), 2, Duration.ofSeconds(30));
+            assertThat(higherTopoClaim.acquired()).isTrue();
+            table.insertMany(List.of(higherTopoOlderDoc, lowerTopoNewerDoc));
+            assertThat(f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true).get("orders").observation())
+                    .contains(lowerTopoNewer);
+            assertThat(f.domain().pipelineObservations(SCOPE).read("orders")).contains(lowerTopoNewer);
+
+            // Restore topologyRevision=1 so the higher-topology row stays excluded after re-acquire.
+            var restoredClaim = claims.acquirePipeline(SCOPE, new WorkloadOwner("node-b", "boot-b"), 1, Duration.ofSeconds(30));
+            assertThat(restoredClaim.acquired()).isTrue();
+            assertThat(f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true).get("orders").observation())
+                    .contains(lowerTopoNewer);
+
+            // Advancing execution generation before leaving STOPPED still reuses the epoch's STOPPED observation.
+            var refusedStart = WorkloadClaimFence.from(claims.advanceExecution(restoredClaim.claim(), 1, Set.of("node-b")).orElseThrow());
+            assertThat(f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true).get("orders").observation())
+                    .contains(lowerTopoNewer);
+            assertThat(f.domain().pipelineObservations(SCOPE, refusedStart, ACTIVE).read("orders")).isEmpty();
+
+            // An active (uncompleted) stop reservation suppresses reuse of a pre-reservation STOPPED observation.
+            var nextStates = (StateStore.StopReservations) f.domain().pipelineStates(SCOPE, refusedStart, ACTIVE);
+            var expectedStop = nextStates.readStop("orders");
+            var permit = new StopReservation.StopPermit(1, 2, UUID.randomUUID());
+            var reservation = new StopReservation(permit, new StopReservation.Subject(1L, SCOPE, refusedStart), 0L, false);
+            assertThat(nextStates.reserveStop("orders", expectedStop, reservation)).isInstanceOf(CasOutcome.Applied.class);
+            var closingDoc = new Document(baseDoc);
+            closingDoc.put("_id", new Document(baseDoc.get("_id", Document.class))
+                    .append("epoch", 2L)
+                    .append("claimGeneration", next.claimGeneration()));
+            closingDoc.put("observedAt", Date.from(AT.plusSeconds(5)));
+            closingDoc.put("positions", new Document("input", "pos-before-close"));
+            table.insertOne(closingDoc);
+            var closingReading = f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true).get("orders").observation().orElseThrow();
+            assertThat(closingReading.state()).isEqualTo(PipelineState.STOPPED);
+            assertThat(closingReading.observedAt()).isNull();
+            assertThat(closingReading.positions()).isEmpty();
+            assertThat(closingReading.lastIncrementalEvent()).isNull();
+        });
+    }
+
     @Test void aTransientRetryRetainsTheOriginalGuardAndDoesNotCommitAfterRevocation() {
         withFixture(f -> {
             var active = new AtomicBoolean(true); var failed = new AtomicInteger(); var writes = new AtomicInteger();
