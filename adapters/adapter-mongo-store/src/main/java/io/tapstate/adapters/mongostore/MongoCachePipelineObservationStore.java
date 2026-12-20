@@ -36,9 +36,11 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
     private static final String EPOCH = "epoch";
     private static final String SCOPE = "scope";
     private static final String CLAIM_GENERATION = "claimGeneration";
+    private static final String ID_CLAIM_GENERATION = "_id." + CLAIM_GENERATION;
     private static final String EXECUTION_GENERATION = "executionGeneration";
     private static final String ID_EXECUTION_GENERATION = "_id." + EXECUTION_GENERATION;
     private static final String TOPOLOGY_REVISION = "topologyRevision";
+    private static final String ID_TOPOLOGY_REVISION = "_id." + TOPOLOGY_REVISION;
     private static final String STATE = "state";
 
     private static final AtomicInteger WRITES = new AtomicInteger();
@@ -300,7 +302,10 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
             var filter = scopeEpoch(reading.access(), reading.epoch()).append(STATE, state.name());
             if (state == PipelineState.FAILED) filter.append("failure", new Document("$type", "object"));
             else if (state == PipelineState.STOPPED)
-                filter.append(ID_EXECUTION_GENERATION, new Document("$lte", reading.claim().getLong(EXECUTION_GENERATION)));
+                filter.append(ID_CLAIM_GENERATION, new Document("$lte", reading.claim().getLong(CLAIM_GENERATION)))
+                        .append(ID_EXECUTION_GENERATION, new Document("$lte", reading.claim().getLong(EXECUTION_GENERATION)))
+                        .append(ID_TOPOLOGY_REVISION, new Document("$lte", reading.claim().getLong(TOPOLOGY_REVISION)))
+                        .append("failure", new Document("$eq", null));
             else filter.append("$or", List.of(new Document("initialLoad", new Document("$type", "object")),
                     new Document("snapshot", new Document("$exists", true).append("$ne", new Document()))));
             filters.add(filter);
@@ -309,9 +314,9 @@ final class MongoCachePipelineObservationStore implements ObservationStore {
         var result = new HashMap<String, Document>();
         for (var row : SystemCollections.CACHE_PIPELINE_OBSERVATION.on(access.database).aggregate(session, List.of(
                 new Document("$match", new Document("$or", filters)),
-                new Document("$sort", new Document("_id.claimGeneration", -1)
+                new Document("$sort", new Document(ID_CLAIM_GENERATION, -1)
                         .append(ID_EXECUTION_GENERATION, -1)
-                        .append("_id.topologyRevision", -1)),
+                        .append("observedAt", -1)),
                 new Document("$group", new Document("_id", "$pipelineId").append("row", new Document("$first", "$$ROOT"))))))
             result.put(row.getString("_id"), row.get("row", Document.class));
         return result;

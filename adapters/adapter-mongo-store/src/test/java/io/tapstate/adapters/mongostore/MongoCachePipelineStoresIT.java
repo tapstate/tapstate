@@ -1180,24 +1180,72 @@ class MongoCachePipelineStoresIT {
             // Fenced writer reads stay exact-key so republishStopped keeps its original copy semantics.
             assertThat(f.domain().pipelineObservations(SCOPE, next, ACTIVE).read("orders")).isEmpty();
 
-            // A higher-execution STOPPED observation on the same epoch is never selected by an earlier claim.
+            // A higher claimGeneration, executionGeneration, or topologyRevision row on the same epoch is excluded.
             var table = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(f.database());
             var baseDoc = table.find().first();
-            var futureDoc = new Document(baseDoc);
-            futureDoc.put("_id", new Document(baseDoc.get("_id", Document.class))
+            var futureExecDoc = new Document(baseDoc);
+            futureExecDoc.put("_id", new Document(baseDoc.get("_id", Document.class))
                     .append("claimGeneration", next.claimGeneration() + 2)
                     .append("executionGeneration", next.executionGeneration() + 2));
-            futureDoc.put("observedAt", Date.from(AT.plusSeconds(30)));
-            futureDoc.put("positions", new Document("input", "future"));
-            table.insertOne(futureDoc);
+            futureExecDoc.put("observedAt", Date.from(AT.plusSeconds(30)));
+            futureExecDoc.put("positions", new Document("input", "future-exec"));
+            var futureClaimDoc = new Document(baseDoc);
+            futureClaimDoc.put("_id", new Document(baseDoc.get("_id", Document.class))
+                    .append("claimGeneration", next.claimGeneration() + 1)
+                    .append("executionGeneration", next.executionGeneration())
+                    .append("topologyRevision", next.topologyRevision() + 2));
+            futureClaimDoc.put("observedAt", Date.from(AT.plusSeconds(25)));
+            futureClaimDoc.put("positions", new Document("input", "future-claim"));
+            // A stop-refusal STOPPED row carrying a failure must not be reused across a claim change.
+            var refusalDoc = new Document(baseDoc);
+            refusalDoc.put("_id", new Document(baseDoc.get("_id", Document.class))
+                    .append("claimGeneration", next.claimGeneration())
+                    .append("executionGeneration", next.executionGeneration())
+                    .append("topologyRevision", next.topologyRevision())
+                    .append("boot", "prior-boot"));
+            refusalDoc.put("observedAt", Date.from(AT.plusSeconds(20)));
+            refusalDoc.put("failure", new Document("code", "TS0440009").append("params", new Document("pipeline", "orders")));
+            table.insertMany(List.of(futureExecDoc, futureClaimDoc, refusalDoc));
             assertThat(f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true).get("orders").observation())
                     .contains(stopped);
             assertThat(f.domain().pipelineObservations(SCOPE).read("orders")).contains(stopped);
 
-            // Advancing execution generation before leaving STOPPED still reuses the epoch's STOPPED observation.
-            var refusedStart = WorkloadClaimFence.from(claims.advanceExecution(reacquired.claim(), 1, Set.of("node-b")).orElseThrow());
+            // On a (claimGeneration, executionGeneration) tie, newer observedAt wins over higher topologyRevision.
+            var lowerTopoNewer = new Observation("orders", PipelineState.STOPPED, Map.of(), Map.of(),
+                    Map.of("input", "pos-newer"), null, AT.plusSeconds(10), List.of(), null, watermark);
+            var higherTopoOlderDoc = new Document(baseDoc);
+            higherTopoOlderDoc.put("_id", new Document(baseDoc.get("_id", Document.class))
+                    .append("claimGeneration", next.claimGeneration())
+                    .append("executionGeneration", next.executionGeneration())
+                    .append("topologyRevision", next.topologyRevision() + 1)
+                    .append("boot", "older-topo-boot"));
+            higherTopoOlderDoc.put("observedAt", Date.from(AT.plusSeconds(2)));
+            higherTopoOlderDoc.put("positions", new Document("input", "pos-older-higher-topo"));
+            var lowerTopoNewerDoc = new Document(baseDoc);
+            lowerTopoNewerDoc.put("_id", new Document(baseDoc.get("_id", Document.class))
+                    .append("claimGeneration", next.claimGeneration())
+                    .append("executionGeneration", next.executionGeneration())
+                    .append("topologyRevision", next.topologyRevision())
+                    .append("boot", "newer-topo-boot"));
+            lowerTopoNewerDoc.put("observedAt", Date.from(AT.plusSeconds(10)));
+            lowerTopoNewerDoc.put("positions", new Document("input", "pos-newer"));
+            var higherTopoClaim = claims.acquirePipeline(SCOPE, new WorkloadOwner("node-b", "boot-b"), 2, Duration.ofSeconds(30));
+            assertThat(higherTopoClaim.acquired()).isTrue();
+            table.insertMany(List.of(higherTopoOlderDoc, lowerTopoNewerDoc));
             assertThat(f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true).get("orders").observation())
-                    .contains(stopped);
+                    .contains(lowerTopoNewer);
+            assertThat(f.domain().pipelineObservations(SCOPE).read("orders")).contains(lowerTopoNewer);
+
+            // Restore topologyRevision=1 so the higher-topology row stays excluded after re-acquire.
+            var restoredClaim = claims.acquirePipeline(SCOPE, new WorkloadOwner("node-b", "boot-b"), 1, Duration.ofSeconds(30));
+            assertThat(restoredClaim.acquired()).isTrue();
+            assertThat(f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true).get("orders").observation())
+                    .contains(lowerTopoNewer);
+
+            // Advancing execution generation before leaving STOPPED still reuses the epoch's STOPPED observation.
+            var refusedStart = WorkloadClaimFence.from(claims.advanceExecution(restoredClaim.claim(), 1, Set.of("node-b")).orElseThrow());
+            assertThat(f.domain().pipelineObservationBatch(List.of(SCOPE), ACTIVE, true).get("orders").observation())
+                    .contains(lowerTopoNewer);
             assertThat(f.domain().pipelineObservations(SCOPE, refusedStart, ACTIVE).read("orders")).isEmpty();
 
             // An active (uncompleted) stop reservation suppresses reuse of a pre-reservation STOPPED observation.
