@@ -655,4 +655,33 @@ class CloudStorageContinuationTest {
             verify(f.states, atLeastOnce()).load();
         }
     }
+
+    @Test void authenticationContinuationPropagatesCodedRuntimeErrorAndCheckedCauses() {
+        try (var f = new Fixture()) {
+            f.phase.set(StorageSetupStateStore.Phase.COMPLETE);
+            var coded = StorageRuntime.unavailable();
+            org.springframework.test.util.ReflectionTestUtils.setField(f.root, "pendingAuthentication",
+                    java.util.concurrent.CompletableFuture.failedFuture(coded));
+            assertThatThrownBy(f.root::managedRequestAuthentication).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+
+            var runtimeFailure = new IllegalArgumentException("continuation-boom");
+            org.springframework.test.util.ReflectionTestUtils.setField(f.root, "pendingAuthentication",
+                    java.util.concurrent.CompletableFuture.failedFuture(runtimeFailure));
+            assertThatThrownBy(f.root::managedRequestAuthentication).isSameAs(runtimeFailure);
+
+            var error = new AssertionError("continuation-error");
+            org.springframework.test.util.ReflectionTestUtils.setField(f.root, "pendingAuthentication",
+                    java.util.concurrent.CompletableFuture.failedFuture(error));
+            assertThatThrownBy(f.root::managedRequestAuthentication).isSameAs(error);
+
+            var checked = new java.io.IOException("continuation-io");
+            org.springframework.test.util.ReflectionTestUtils.setField(f.root, "pendingAuthentication",
+                    java.util.concurrent.CompletableFuture.failedFuture(checked));
+            assertThatThrownBy(f.root::managedRequestAuthentication)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("authentication continuation failed")
+                    .hasCause(checked);
+        }
+    }
 }

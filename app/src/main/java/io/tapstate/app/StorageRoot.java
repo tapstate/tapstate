@@ -730,7 +730,7 @@ final class StorageRoot implements AutoCloseable {
     }
 
     ManagedAuthenticationContext managedRequestAuthentication() {
-        return authenticationContext((owner, budget) -> owner.managedRequest(budget));
+        return authenticationContext(StorageAuthentication::managedRequest);
     }
 
     /** Valid sessions never join business startup; a missing owner waits only within this request's allowance. */
@@ -749,18 +749,26 @@ final class StorageRoot implements AutoCloseable {
                     Thread.currentThread().interrupt(); throw StorageRuntime.unavailable();
                 } catch (java.util.concurrent.TimeoutException timeout) { throw initializationDiagnostic(StorageRuntime.unavailable()); }
                 catch (java.util.concurrent.ExecutionException failed) {
-                    if (failed.getCause() instanceof TapstateException coded) throw initializationDiagnostic(coded);
-                    if (failed.getCause() instanceof RuntimeException failure) throw failure;
-                    if (failed.getCause() instanceof Error failure) throw failure;
-                    throw new IllegalStateException("authentication continuation failed", failed.getCause());
+                    throw rethrowContinuationFailure(failed.getCause());
                 }
                 try { result = selectAuthentication(select, budget); }
                 catch (TapstateException failure) { throw initializationDiagnostic(failure); }
             }
             if (System.nanoTime() >= deadline) throw StorageRuntime.unavailable();
-            if (needsAuthenticationContinuation()) continueAuthentication();
+            continueAuthenticationIfNeeded();
             return result;
         }
+    }
+
+    private RuntimeException rethrowContinuationFailure(Throwable cause) {
+        if (cause instanceof TapstateException coded) return initializationDiagnostic(coded);
+        if (cause instanceof RuntimeException failure) return failure;
+        if (cause instanceof Error failure) throw failure;
+        return new IllegalStateException("authentication continuation failed", cause);
+    }
+
+    private void continueAuthenticationIfNeeded() {
+        if (needsAuthenticationContinuation()) continueAuthentication();
     }
 
     private boolean needsAuthenticationContinuation() {
