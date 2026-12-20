@@ -222,7 +222,7 @@ class CloudCatalogConfigLatencyIT {
             assertThat(domainCommandCount(groups, "cache", "find")).as("no full cache auth-scope find for " + path).isZero();
             assertThat(domainCommandCount(groups, "cache", "update")).as("no cache_identity write fence update for " + path).isZero();
             assertThat(configCommands).as("request-scoped CONFIG commands for " + path).isLessThanOrEqualTo(3);
-            assertThat(totalCommands).as("request-scoped total Mongo commands for " + path).isLessThanOrEqualTo(12);
+            assertThat(totalCommands).as("request-scoped total Mongo commands for " + path).isLessThanOrEqualTo(16);
         }
         return new Sample(path, delayMillis, elapsed, configCommands,
                 totalCommands, List.copyOf(groups));

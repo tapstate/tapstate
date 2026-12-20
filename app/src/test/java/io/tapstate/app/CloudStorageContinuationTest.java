@@ -643,10 +643,11 @@ class CloudStorageContinuationTest {
             assertThat(f.root.runtime().businessStarted()).isTrue();
             verify(f.states, atLeastOnce()).load();
 
-            clearInvocations(f.states);
+            clearInvocations(f.states, f.configuration);
             org.springframework.test.util.ReflectionTestUtils.setField(f.root, "recoveryQueued", true);
             f.root.managedRequestAuthentication();
-            verify(f.states, times(1)).load();
+            verify(f.configuration, times(1)).recoveryCommands();
+            verifyNoInteractions(f.states);
 
             org.springframework.test.util.ReflectionTestUtils.setField(f.root, "recoveryQueued", false);
             var recoveryFailureType = java.util.Arrays.stream(StorageRoot.class.getDeclaredClasses())
@@ -654,7 +655,7 @@ class CloudStorageContinuationTest {
                     .findFirst().orElseThrow();
             var ctor = recoveryFailureType.getDeclaredConstructors()[0];
             ctor.setAccessible(true);
-            clearInvocations(f.states);
+            clearInvocations(f.states, f.configuration);
             try {
                 org.springframework.test.util.ReflectionTestUtils.setField(f.root, "recoveryFailure",
                         ctor.newInstance(null, StorageRuntime.unavailable()));
@@ -662,9 +663,26 @@ class CloudStorageContinuationTest {
                 throw new AssertionError(e);
             }
             f.root.managedRequestAuthentication();
-            verify(f.states, times(1)).load();
+            verify(f.configuration, times(1)).recoveryCommands();
+            verifyNoInteractions(f.states);
 
             org.springframework.test.util.ReflectionTestUtils.setField(f.root, "recoveryFailure", null);
+            clearInvocations(f.states, f.configuration);
+            // Durable cross-node recovery observed in the request authority snapshot wakes recovery without a full audit.
+            when(f.configuration.requireRequestAuthenticationPublished(eq(PREPARATION), any(MongoReadBudget.class)))
+                    .thenReturn(true);
+            f.root.managedRequestAuthentication();
+            verify(f.configuration, times(1)).recoveryCommands();
+            verifyNoInteractions(f.states);
+
+            // Once the authority snapshot reports idle recovery again, steady-state requests skip continuation completely.
+            clearInvocations(f.states, f.configuration);
+            when(f.configuration.requireRequestAuthenticationPublished(eq(PREPARATION), any(MongoReadBudget.class)))
+                    .thenReturn(false);
+            f.root.managedRequestAuthentication();
+            verify(f.configuration, never()).recoveryCommands();
+            verifyNoInteractions(f.states);
+
             clearInvocations(f.states);
             available.set(false);
             f.root.managedRequestAuthentication();

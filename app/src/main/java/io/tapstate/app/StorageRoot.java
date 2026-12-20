@@ -722,19 +722,20 @@ final class StorageRoot implements AutoCloseable {
     }
 
     LocalAuthenticationContext localAuthentication() {
-        return authenticationContext((owner, budget) -> owner.local(budget));
+        return authenticationContext((owner, budget) -> owner.local(budget), false);
     }
 
     ManagedAuthenticationContext managedAuthentication() {
-        return authenticationContext((owner, budget) -> owner.managed(budget));
+        return authenticationContext((owner, budget) -> owner.managed(budget), false);
     }
 
     ManagedAuthenticationContext managedRequestAuthentication() {
-        return authenticationContext(StorageAuthentication::managedRequest);
+        return authenticationContext(StorageAuthentication::managedRequest, true);
     }
 
     /** Valid sessions never join business startup; a missing owner waits only within this request's allowance. */
-    private <T> T authenticationContext(java.util.function.BiFunction<StorageAuthentication, MongoReadBudget, T> select) {
+    private <T> T authenticationContext(java.util.function.BiFunction<StorageAuthentication, MongoReadBudget, T> select,
+            boolean requestScope) {
         try (var diagnosticStage = MongoHttpDiagnosticsScope.phase(MongoHttpDiagnosticsScope.Phase.CONTEXT_SELECT)) {
             requireOpen();
             long deadline = System.nanoTime() + StorageAuthentication.AUTHORIZATION_READ_BUDGET.toNanos();
@@ -755,7 +756,7 @@ final class StorageRoot implements AutoCloseable {
                 catch (TapstateException failure) { throw initializationDiagnostic(failure); }
             }
             if (System.nanoTime() >= deadline) throw StorageRuntime.unavailable();
-            continueAuthenticationIfNeeded();
+            continueAuthenticationIfNeeded(requestScope);
             return result;
         }
     }
@@ -767,16 +768,22 @@ final class StorageRoot implements AutoCloseable {
         return new IllegalStateException("authentication continuation failed", cause);
     }
 
-    private void continueAuthenticationIfNeeded() {
-        if (needsAuthenticationContinuation()) continueAuthentication();
+    private void continueAuthenticationIfNeeded(boolean requestScope) {
+        if (needsFullAuthenticationContinuation()) continueAuthentication(false);
+        else if (needsSteadyRecoveryWake(requestScope)) continueAuthentication(true);
     }
 
-    private boolean needsAuthenticationContinuation() {
+    private boolean needsFullAuthenticationContinuation() {
         return phase != Phase.BUSINESS_READY
                 || !runtime.businessStarted()
-                || recoveryQueued
-                || recoveryFailure != null
                 || installationCompletionPending();
+    }
+
+    private boolean needsSteadyRecoveryWake(boolean requestScope) {
+        return recoveryQueued
+                || recoveryFailure != null
+                || authentication.consumePendingRecoveryObserved()
+                || !requestScope;
     }
 
     private <T> T selectAuthentication(java.util.function.BiFunction<StorageAuthentication, MongoReadBudget, T> select,
@@ -794,6 +801,10 @@ final class StorageRoot implements AutoCloseable {
     }
 
     private java.util.concurrent.CompletableFuture<Void> continueAuthentication() {
+        return continueAuthentication(false);
+    }
+
+    private java.util.concurrent.CompletableFuture<Void> continueAuthentication(boolean recoveryWakeOnly) {
         synchronized (authenticationContinuationLock) {
             requireOpen();
             if (pendingAuthentication != null) return pendingAuthentication;
@@ -806,6 +817,11 @@ final class StorageRoot implements AutoCloseable {
                 try {
                     synchronized (StorageRoot.this) {
                         requireOpen();
+                        if (recoveryWakeOnly && !needsFullAuthenticationContinuation()) {
+                            pending.complete(null);
+                            wakeRecovery();
+                            return;
+                        }
                         if (cloud.cloud() && runtime.configuration().isEmpty()) loadConfiguration();
                         if (runtime.configuration().isEmpty()) throw StorageRuntime.unavailable();
                         if (cloud.cloud() && runtime.requireConfiguration().setupStates().load().phase() != StorageSetupStateStore.Phase.COMPLETE)

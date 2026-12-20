@@ -436,21 +436,37 @@ class StorageAuthenticationTest {
                 new RandomTokenSecrets(), clock, new byte[32])) {
             authentication.install(bound);
             clearInvocations(configuration, cache, sessions);
-            var selected = authentication.managedRequest();
-            verify(configuration, times(1)).requireRequestAuthenticationPublished(eq(preparation), any(MongoReadBudget.class));
-            verify(cache, times(1)).loadRequestAuthScope(eq(scope), any(MongoReadBudget.class));
+            var callerBudget = new MongoReadBudget(Duration.ofSeconds(3));
+            var selected = authentication.managedRequest(callerBudget);
+            verify(configuration, times(1)).requireRequestAuthenticationPublished(eq(preparation), same(callerBudget));
+            verify(cache, times(1)).loadRequestAuthScope(eq(scope), same(callerBudget));
             verify(configuration, never()).requireAuthenticationPublished(any(), any(MongoReadBudget.class));
             verify(cache, never()).loadAuthScope(any(), any(MongoReadBudget.class));
             String cookie = "tcs_" + Base64.getUrlEncoder().withoutPadding().encodeToString("jti".getBytes(java.nio.charset.StandardCharsets.UTF_8)) + ".secret";
             assertThat(selected.service().userEmail(cookie)).isEmpty();
             assertThat(selected.service().clusterContextView(cookie)).isPresent();
-            verify(cache, times(1)).cloudSessions(eq(scope), any(MongoReadBudget.class));
+            verify(cache, times(1)).cloudSessions(eq(scope), same(callerBudget));
             verify(cache, never()).cloudSessions(scope);
             selected.requireActive().run();
-            verify(configuration, times(2)).requireRequestAuthenticationPublished(eq(preparation), any(MongoReadBudget.class));
-            verify(cache, times(2)).loadRequestAuthScope(eq(scope), any(MongoReadBudget.class));
+            verify(configuration, times(2)).requireRequestAuthenticationPublished(eq(preparation), same(callerBudget));
+            verify(cache, times(2)).loadRequestAuthScope(eq(scope), same(callerBudget));
             verify(configuration, never()).requireAuthenticationPublished(any(), any(MongoReadBudget.class));
             verify(cache, never()).loadAuthScope(any(), any(MongoReadBudget.class));
+
+            when(cache.cloudSessions(eq(scope), any(MongoReadBudget.class)))
+                    .thenThrow(new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "budget"), null))
+                    .thenThrow(new TapstateException(IoError.CACHE_AUTH_FENCED, Map.of(), null))
+                    .thenThrow(new TapstateException(IoError.STORE_QUOTA_EXCEEDED, Map.of(), null))
+                    .thenThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "x", "field", "y"), null));
+            assertThatThrownBy(authentication::managedRequest).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+            assertThatThrownBy(authentication::managedRequest).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+            assertThatThrownBy(authentication::managedRequest).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_QUOTA_EXCEEDED));
+            assertThatThrownBy(authentication::managedRequest).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+
             authentication.invalidateFormal();
             assertThatThrownBy(selected.requireActive()::run).isInstanceOfSatisfying(TapstateException.class,
                     failure -> assertThat(failure.code()).isEqualTo(ControlError.UNAUTHENTICATED));

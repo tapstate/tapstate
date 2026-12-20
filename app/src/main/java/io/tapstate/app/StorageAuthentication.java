@@ -32,6 +32,7 @@ final class StorageAuthentication implements AutoCloseable {
     private final AtomicReference<Epoch> current = new AtomicReference<>();
     private final PendingAuthenticationCohorts<Optional<CredentialAuthentication>> pending;
     private final Bootstrap bootstrap;
+    private final java.util.concurrent.atomic.AtomicBoolean pendingRecoveryObserved = new java.util.concurrent.atomic.AtomicBoolean();
     private volatile boolean closed;
 
     StorageAuthentication(MongoConfigurationDomain configuration, CloudRuntimeSettings cloud, CloudSdkBridge bridge,
@@ -152,15 +153,41 @@ final class StorageAuthentication implements AutoCloseable {
     }
     private ManagedAuthenticationContext managed(MongoReadBudget budget, boolean requestScope) {
         if (!cloud.cloud()) throw new TapstateException(ControlError.AUTH_MODE_UNAVAILABLE, Map.of("mode", "on_prem"), null);
+        // Incomplete Cloud setup intentionally retains the full bootstrap publication check until binding completes.
         if (current.get() == null && bootstrap != null && bootstrap.incomplete()) {
             bootstrap.requireActive(); return new ManagedAuthenticationContext(bootstrap.managed, bootstrap::requireActive);
         }
         Epoch original = selected();
         original.requireActive(budget, requestScope);
-        return new ManagedAuthenticationContext(
-                requestScope ? original.managed(budget) : original.managed,
-                requestScope ? original::requireRequestActive : original::requireActive);
+        if (requestScope) {
+            return new ManagedAuthenticationContext(
+                    managedRequestService(original, budget),
+                    () -> original.requireActive(budget, true));
+        }
+        return new ManagedAuthenticationContext(original.managed, original::requireActive);
     }
+
+    private CloudAuthenticationService managedRequestService(Epoch original, MongoReadBudget budget) {
+        try {
+            return original.managed(budget);
+        } catch (TapstateException failure) {
+            throw translateCloudAuthenticationFailure(failure);
+        }
+    }
+
+    private static TapstateException translateCloudAuthenticationFailure(TapstateException failure) {
+        if (failure.code() == IoError.CACHE_AUTH_FENCED || failure.code() == IoError.STORE_UNAVAILABLE) {
+            return StorageRuntime.unavailable();
+        }
+        if (failure.code() == IoError.STORE_QUOTA_EXCEEDED) {
+            return new TapstateException(ControlError.STORAGE_QUOTA_EXCEEDED, Map.of(), null);
+        }
+        return failure;
+    }
+    boolean consumePendingRecoveryObserved() {
+        return pendingRecoveryObserved.getAndSet(false);
+    }
+
     CredentialAuthenticator credentials() { return CredentialAuthenticator.scopedRequests(this::authenticateRequest); }
 
     private Optional<CredentialAuthentication> authenticateRequest(String presented, Request requested) {
@@ -377,9 +404,6 @@ final class StorageAuthentication implements AutoCloseable {
         void requireActive(MongoReadBudget budget) {
             requireActive(budget, false);
         }
-        void requireRequestActive() {
-            requireActive(new MongoReadBudget(AUTHORIZATION_READ_BUDGET), true);
-        }
         private void requireActive(MongoReadBudget budget, boolean requestScope) {
             requirePublished(budget, requestScope);
             requireLocallyActive();
@@ -408,8 +432,13 @@ final class StorageAuthentication implements AutoCloseable {
         void requirePublished(MongoReadBudget budget, boolean admission) {
             requireLocallyActive();
             try {
-                if (admission) configuration.requireRequestAuthenticationPublished(bound.preparation(), budget);
-                else configuration.requireAuthenticationPublished(bound.preparation(), budget);
+                if (admission) {
+                    if (configuration.requireRequestAuthenticationPublished(bound.preparation(), budget)) {
+                        pendingRecoveryObserved.set(true);
+                    }
+                } else {
+                    configuration.requireAuthenticationPublished(bound.preparation(), budget);
+                }
             }
             catch (TapstateException unavailable) {
                 throw authenticationStoreFailure("configuration-publication", unavailable);

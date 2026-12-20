@@ -128,7 +128,7 @@ class CloudHttpConfigReadBudgetIT {
                             }
                             System.out.printf("HTTP_READ_BUDGET path=%s repeat=%d delayMs=%d elapsedMs=%d delayHits=%d bytes=%d commands=%s%n",
                                     path, repeat, millis, sample.elapsedMs(), after - before, sample.observed().bytes(), sample.observed().commands());
-                            int budget = path.equals("/api/storage/status") ? 30 : 12;
+                            int budget = path.equals("/api/storage/status") ? 30 : 16;
                             assertThat(sample.observed().started()).as(path + " driver command budget").isLessThanOrEqualTo(budget);
                             if (path.equals("/api/storage/status")) {
                                 assertThat(sample.observed().commands().getOrDefault("find", 0)).isPositive();
