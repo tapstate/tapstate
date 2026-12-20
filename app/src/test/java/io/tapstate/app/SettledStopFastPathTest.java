@@ -100,7 +100,8 @@ class SettledStopFastPathTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"purge", "reassemble", "reservation", "not-idle", "local-ownership",
-            "frequent-samples", "read-stop-error", "checkpoint-running", "non-stop-reservation-store", "idle-error"})
+            "frequent-samples", "read-stop-error", "checkpoint-running", "non-stop-reservation-store", "idle-error",
+            "null-reading", "post-check-busy"})
     void nonSettledOrUncertainStoppedPipelinesFallThroughToClaimPath(String mode) {
         var fixture = new Fixture();
         switch (mode) {
@@ -121,11 +122,35 @@ class SettledStopFastPathTest {
                     new CheckpointDoc("orders", StateJson.of(PipelineState.RUNNING), 2, T0), null));
             case "non-stop-reservation-store" -> fixture.stopReservationStore.set(false);
             case "idle-error" -> fixture.idleFailure.set(new IllegalStateException("cluster changing"));
+            case "null-reading" -> fixture.reading.set(null);
+            case "post-check-busy" -> fixture.flipFrequentOnIdleCheck.set(true);
             default -> throw new AssertionError("unexpected mode " + mode);
         }
         try (var driver = fixture.driver(null)) {
             driver.reconcile();
             verify(fixture.ownership).permit(SCOPE);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"empty-intent", "different-revision", "different-scope", "load-error"})
+    void scheduledStopFastPathFallsThroughWhenIntentReloadDoesNotMatch(String mode) throws Exception {
+        var fixture = new Fixture();
+        switch (mode) {
+            case "empty-intent" -> fixture.intentOverrideForLoad.set(Optional.empty());
+            case "different-revision" -> fixture.intentOverrideForLoad.set(Optional.of(
+                    new PipelineIntentSnapshot(SCOPE, 5, new DesiredState("orders", PipelineState.STOPPED, "original"))));
+            case "different-scope" -> fixture.intentOverrideForLoad.set(Optional.of(
+                    new PipelineIntentSnapshot(new PipelineIntentScope("cluster", 3, "cache-a", "orders", 3),
+                            4, new DesiredState("orders", PipelineState.STOPPED, "original"))));
+            case "load-error" -> fixture.loadFailure.set(new IllegalStateException("intent unavailable"));
+            default -> throw new AssertionError("unexpected mode " + mode);
+        }
+        try (var workers = new PipelineConvergences(1, 2);
+                var driver = fixture.driver(workers)) {
+            driver.schedule();
+            Awaitility.await().until(() -> !workers.stopping("orders") && fixture.permitCalls.get() > 0);
+            verify(fixture.ownership).permit(any(PipelineIntentScope.class));
         }
     }
 
@@ -224,6 +249,10 @@ class SettledStopFastPathTest {
                 new StateStore.StopReservations.Reading(new CheckpointDoc("orders", StateJson.of(PipelineState.STOPPED), 2, T0), null));
         private final AtomicReference<TapstateException> readStopFailure = new AtomicReference<>();
         private final AtomicReference<RuntimeException> idleFailure = new AtomicReference<>();
+        private final AtomicReference<Optional<PipelineIntentSnapshot>> intentOverrideForLoad = new AtomicReference<>();
+        private final AtomicReference<RuntimeException> loadFailure = new AtomicReference<>();
+        private final AtomicBoolean flipFrequentOnIdleCheck = new AtomicBoolean();
+        private final AtomicInteger permitCalls = new AtomicInteger();
         private final AtomicBoolean idle = new AtomicBoolean(true);
         private final AtomicBoolean frequentSamples = new AtomicBoolean();
         private final AtomicBoolean stopReservationStore = new AtomicBoolean(true);
@@ -239,17 +268,25 @@ class SettledStopFastPathTest {
             claims.acquire(KEY, OWNER, 1, Duration.ofMinutes(1));
             when(ownership.finishStoppedRelease(any())).thenReturn(true);
             when(ownership.enterPass(any())).thenReturn(mock(PipelineActuationOwnership.Pass.class));
-            when(ownership.permit(any(PipelineIntentScope.class))).thenAnswer(call ->
-                    new PipelineActuationOwnership.Permit(true, claims.read(KEY).orElseThrow().claim()));
-            when(ownership.permit(any(PipelineIntentScope.class), eq(true))).thenAnswer(call ->
-                    new PipelineActuationOwnership.Permit(true, claims.read(KEY).orElseThrow().claim()));
+            when(ownership.permit(any(PipelineIntentScope.class))).thenAnswer(call -> {
+                permitCalls.incrementAndGet();
+                return new PipelineActuationOwnership.Permit(true, claims.read(KEY).orElseThrow().claim());
+            });
+            when(ownership.permit(any(PipelineIntentScope.class), eq(true))).thenAnswer(call -> {
+                permitCalls.incrementAndGet();
+                return new PipelineActuationOwnership.Permit(true, claims.read(KEY).orElseThrow().claim());
+            });
         }
 
         ConvergenceDriver driver(PipelineConvergences workers) {
             var intents = new PipelineIntentStore() {
                 @Override public Optional<PipelineIntentSnapshot> load(String id) { return Optional.ofNullable(intent.get()); }
                 @Override public Optional<PipelineIntentSnapshot> loadForActuation(String id) {
-                    loads.incrementAndGet();
+                    int call = loads.incrementAndGet();
+                    var failure = loadFailure.getAndSet(null);
+                    if (failure != null) throw failure;
+                    var override = intentOverrideForLoad.get();
+                    if (call == 1 && override != null) return override;
                     return Optional.ofNullable(intent.get());
                 }
                 @Override public List<String> pipelineIds() { return List.of("orders"); }
@@ -315,6 +352,7 @@ class SettledStopFastPathTest {
                     .withSettledStopCheck(ignored -> {
                         var failure = idleFailure.get();
                         if (failure != null) throw failure;
+                        if (flipFrequentOnIdleCheck.getAndSet(false)) frequentSamples.set(true);
                         return idle.get();
                     });
         }

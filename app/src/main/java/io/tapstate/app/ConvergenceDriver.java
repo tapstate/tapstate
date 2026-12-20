@@ -382,25 +382,26 @@ final class ConvergenceDriver implements AutoCloseable {
     }
 
     private boolean skipSettledStopWithoutClaim(PipelineIntentStore.ScanCandidate candidate) {
-        if (settledStopIdle == null || candidate == null || candidate.targetState() != PipelineState.STOPPED) {
+        if (settledStopIdle == null || candidate.targetState() != PipelineState.STOPPED) {
             return false;
         }
         String pipelineId = candidate.pipelineId();
-        if (actuation.hasLocalOwnershipState(pipelineId)
-                || periodicObservations != null && !periodicObservations.idle(pipelineId)) {
-            return false;
-        }
+        if (!settledStopLocalIdle(pipelineId, candidate.scope())) return false;
         try {
-            var snapshot = scoped.intents().loadForActuation(pipelineId);
-            if (snapshot.isEmpty()) return false;
-            var intent = snapshot.orElseThrow();
-            if (candidate.scope() != null && !candidate.scope().equals(intent.scope())) return false;
-            if (candidate.intentRevision() > 0 && candidate.intentRevision() != intent.intentRevision()) return false;
-            return rememberSettledStopWithoutClaim(intent);
+            return scoped.intents().loadForActuation(pipelineId)
+                    .filter(intent -> matchesStopCandidate(candidate, intent))
+                    .filter(this::rememberSettledStopWithoutClaim)
+                    .isPresent();
         } catch (RuntimeException unavailable) {
             LOG.debug("Settled stop fast-path unavailable for pipeline {}", pipelineId, unavailable);
             return false;
         }
+    }
+
+    private static boolean matchesStopCandidate(PipelineIntentStore.ScanCandidate candidate,
+            PipelineIntentSnapshot intent) {
+        return (candidate.scope() == null || candidate.scope().equals(intent.scope()))
+                && (candidate.intentRevision() <= 0 || candidate.intentRevision() == intent.intentRevision());
     }
 
     private boolean rememberSettledStopWithoutClaim(PipelineIntentSnapshot intent) {
@@ -409,48 +410,48 @@ final class ConvergenceDriver implements AutoCloseable {
         var fresh = new TerminalPass(intent.scope(), intent.intentRevision(),
                 PipelineState.STOPPED, PipelineState.STOPPED, nanoTime.getAsLong(), null, null);
         var existing = terminalPasses.get(pipelineId);
-        if (existing != null && existing.stopped() != null) return false;
-        if (existing == null) {
-            return terminalPasses.putIfAbsent(pipelineId, fresh) == null;
-        }
-        return terminalPasses.replace(pipelineId, existing, fresh);
+        if (existing == null) return terminalPasses.putIfAbsent(pipelineId, fresh) == null;
+        return existing.stopped() == null && terminalPasses.replace(pipelineId, existing, fresh);
     }
 
     private boolean isSettledStopWithoutClaim(PipelineIntentSnapshot intent) {
-        if (settledStopIdle == null || intent == null || intent.deleted()) return false;
+        if (settledStopIdle == null || !isSettledStopIntent(intent)) return false;
         var scope = intent.scope();
         var pipelineId = scope.pipelineId();
-        var desired = intent.desired();
-        if (desired == null || desired.targetState() != PipelineState.STOPPED
-                || desired.purgeState() || desired.reassemble()) {
-            return false;
-        }
-        if (actuation.hasLocalOwnershipState(pipelineId)
-                || periodicObservations != null && !periodicObservations.idle(pipelineId)
-                || sampler != null && !sampler.idle(scope)
-                || scoped.alerts().needsFrequentTerminalSamples(scope, PipelineState.STOPPED)) {
-            return false;
-        }
+        if (!settledStopLocalIdle(pipelineId, scope)) return false;
         try {
-            if (!(scoped.stores().pipelineStates(scope) instanceof io.tapstate.spi.store.StateStore.StopReservations states)) {
-                return false;
-            }
-            var reading = states.readStop(pipelineId);
-            if (reading == null || reading.reservation() != null || reading.checkpoint() == null) return false;
-            var checkpoint = reading.checkpoint();
-            if (StateJson.parse(checkpoint.stateJson()) != PipelineState.STOPPED
-                    || desired.rebuildOwedAt(checkpoint)) {
-                return false;
-            }
-            if (!settledStopIdle.test(scope)) return false;
-            return !actuation.hasLocalOwnershipState(pipelineId)
-                    && (periodicObservations == null || periodicObservations.idle(pipelineId))
-                    && (sampler == null || sampler.idle(scope))
-                    && !scoped.alerts().needsFrequentTerminalSamples(scope, PipelineState.STOPPED);
+            return settledStopCheckpoint(scope, intent.desired())
+                    && settledStopIdle.test(scope)
+                    && settledStopLocalIdle(pipelineId, scope);
         } catch (RuntimeException unavailable) {
             LOG.debug("Settled stop fast-path unavailable for pipeline {}", pipelineId, unavailable);
             return false;
         }
+    }
+
+    private static boolean isSettledStopIntent(PipelineIntentSnapshot intent) {
+        if (intent == null || intent.deleted()) return false;
+        var desiredState = intent.desired();
+        return desiredState != null && desiredState.targetState() == PipelineState.STOPPED
+                && !desiredState.purgeState() && !desiredState.reassemble();
+    }
+
+    private boolean settledStopLocalIdle(String pipelineId, PipelineIntentScope scope) {
+        return !actuation.hasLocalOwnershipState(pipelineId)
+                && (periodicObservations == null || periodicObservations.idle(pipelineId))
+                && (scope == null || sampler == null || sampler.idle(scope))
+                && (scope == null || !scoped.alerts().needsFrequentTerminalSamples(scope, PipelineState.STOPPED));
+    }
+
+    private boolean settledStopCheckpoint(PipelineIntentScope scope, io.tapstate.core.lifecycle.DesiredState desiredState) {
+        if (!(scoped.stores().pipelineStates(scope) instanceof io.tapstate.spi.store.StateStore.StopReservations states)) {
+            return false;
+        }
+        var reading = states.readStop(scope.pipelineId());
+        if (reading == null || reading.reservation() != null || reading.checkpoint() == null) return false;
+        var checkpoint = reading.checkpoint();
+        return StateJson.parse(checkpoint.stateJson()) == PipelineState.STOPPED
+                && !desiredState.rebuildOwedAt(checkpoint);
     }
 
     private boolean checkStopped(String pipeline, TerminalPass hint) {
