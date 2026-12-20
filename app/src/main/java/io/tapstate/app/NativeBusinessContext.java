@@ -275,9 +275,10 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             preparer.prepareForStartIntent(scope, captured, intentRevision);
             return;
         }
-        var inputs = capturePreparation(scope).inputs();
-        preparer.prepareForStartIntent(scope, inputs, intentRevision);
-        preparer.verifyRetainedSources(scope, inputs);
+        var capturedPreparation = capturePreparation(scope);
+        preparer.prepareForStartIntent(scope, capturedPreparation.inputs(), intentRevision);
+        preparer.verifyRetainedSources(scope, capturedPreparation.inputs(),
+                io.tapstate.core.model.ReadMode.effective(capturedPreparation.expanded()));
     }
 
     private record CapturedPreparation(ArtifactStore snapshot, PipelineResource expanded,
