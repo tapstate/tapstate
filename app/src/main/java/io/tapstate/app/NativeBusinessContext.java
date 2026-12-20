@@ -1372,7 +1372,6 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     original -> !actuator.hasPendingSubmission(original.pipelineId()), owner.memberStorage::requireNode);
             var nativeRecheck = new NativeStoppedTerminalRecheck(owner.configuration, owner.original.cache(), engine,
                     plans, operators, owner.memberStorage::requireNode);
-            // Completion receipts belong to this process. A peer may still own asynchronous reporting.
             StoppedTerminalRecheck stopped = stoppedTerminalRecheck(cluster, hz, member, membership, nativeRecheck);
             var scope = owner.original.preparation().businessScope();
             var changes = owner.configuration.rebuilds();
@@ -1382,7 +1381,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     owner.original.cache().pipelineRebuilds(scope, owner.memberStorage::requireNode), owner.configuration.keyMoveWindows()),
                     new PipelinePrivateNoteRetirement(owner.configuration.requiredNotes(), changes, connectors),
                     () -> node.currentFence().orElseThrow(ThreeLayerStorePort::refused), owner.memberStorage::requireNode,
-                    (request, manifest) -> verifyRetirementIdle(owner, engine, scopedCaptures, request, manifest),
+                    (request, manifest) -> verifyRetirementIdle(owner.memberStorage::requireNode, engine, scopedCaptures, request, manifest),
                     cluster.getWorkloadClaimTtl(), clock);
             var ports = new ScopedEngineLifecycleActuator.Ports(operators::prepare, operators::releaseHot,
                     rebuilds::rebuild, (original, command) -> plans.forRun(original, () -> {
@@ -1423,21 +1422,22 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
                     .withSettledStopCheck(settledStopIdleCheck(engine, actuator, scopedCaptures, plans));
         }
 
-        private static StoppedTerminalRecheck stoppedTerminalRecheck(ClusterProperties cluster, HazelcastProperties hz,
-                HazelcastInstance member, ClusterMembershipGate membership, NativeStoppedTerminalRecheck nativeRecheck) {
+        static StoppedTerminalRecheck stoppedTerminalRecheck(ClusterProperties cluster, HazelcastProperties hz,
+                HazelcastInstance member, ClusterMembershipGate membership, StoppedTerminalRecheck nativeRecheck) {
             // Completion receipts belong to this process. A peer may still own asynchronous reporting.
             if (cluster.getProfile() != ClusterProperties.Profile.SINGLE
                     || hz.getDiscovery().getMode() != HazelcastProperties.DiscoveryMode.NONE) return null;
-            return (intent, checkpoint, original, tenure) ->
-                    NativeStoppedTerminalRecheck.localEvidence(member, membership, original)
-                            && nativeRecheck.unchanged(intent, checkpoint, original, tenure)
-                            && NativeStoppedTerminalRecheck.localEvidence(member, membership, original);
+            return (intent, checkpoint, original, tenure) -> {
+                if (!NativeStoppedTerminalRecheck.localEvidence(member, membership, original)
+                        || !nativeRecheck.unchanged(intent, checkpoint, original, tenure)) return false;
+                return NativeStoppedTerminalRecheck.localEvidence(member, membership, original);
+            };
         }
 
-        private static void verifyRetirementIdle(NativeBusinessContext owner, Engine engine,
+        static void verifyRetirementIdle(Runnable requireNode, Engine engine,
                 ScopedPipelineCaptureCoordinator scopedCaptures, io.tapstate.spi.store.PipelineRebuildRequest request,
                 Optional<io.tapstate.runtime.engine.OperatorRunManifest> manifest) {
-            owner.memberStorage.requireNode();
+            requireNode.run();
             var job = engine.captureRun(request.originalScope().pipelineId());
             if (job.isPresent() && (job.orElseThrow().isCarryingAJob()
                     || manifest.isEmpty() || !job.orElseThrow().operatorManifest().equals(manifest.orElseThrow()))) {
@@ -1449,7 +1449,7 @@ final class NativeBusinessContext implements StorageRuntime.Business, RuntimeHtt
             }
         }
 
-        private static java.util.function.Predicate<PipelineIntentScope> settledStopIdleCheck(Engine engine,
+        static java.util.function.Predicate<PipelineIntentScope> settledStopIdleCheck(Engine engine,
                 EngineLifecycleActuator actuator, ScopedPipelineCaptureCoordinator scopedCaptures,
                 HazelcastExecutionPlans plans) {
             return intentScope -> {

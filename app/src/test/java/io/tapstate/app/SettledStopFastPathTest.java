@@ -239,6 +239,139 @@ class SettledStopFastPathTest {
         assertThatThrownBy(() -> plans.noLivePlan(SCOPE)).isInstanceOf(IllegalStateException.class);
     }
 
+    @Test
+    void nativeSettledStopIdleCheckRequiresIdleEngineActuatorCapturesAndPlans() {
+        var engine = mock(io.tapstate.runtime.engine.Engine.class);
+        var actuator = mock(EngineLifecycleActuator.class);
+        var captures = mock(ScopedPipelineCaptureCoordinator.class);
+        var plans = mock(HazelcastExecutionPlans.class);
+        var check = NativeBusinessContext.Wiring.settledStopIdleCheck(engine, actuator, captures, plans);
+
+        when(engine.isLost()).thenReturn(false);
+        when(actuator.hasPendingSubmission("orders")).thenReturn(false);
+        when(engine.captureRun("orders")).thenReturn(Optional.empty());
+        when(captures.hasPipelineWork("orders")).thenReturn(false);
+        when(captures.hasScope(SCOPE)).thenReturn(false);
+        when(plans.noLivePlan(SCOPE)).thenReturn(true);
+        assertThat(check.test(SCOPE)).isTrue();
+
+        var terminalRun = mock(io.tapstate.runtime.engine.Engine.Run.class);
+        when(terminalRun.status()).thenReturn(com.hazelcast.jet.core.JobStatus.FAILED);
+        when(engine.captureRun("orders")).thenReturn(Optional.of(terminalRun));
+        assertThat(check.test(SCOPE)).isTrue();
+
+        var activeRun = mock(io.tapstate.runtime.engine.Engine.Run.class);
+        when(activeRun.status()).thenReturn(com.hazelcast.jet.core.JobStatus.RUNNING);
+        when(engine.captureRun("orders")).thenReturn(Optional.of(activeRun));
+        assertThat(check.test(SCOPE)).isFalse();
+
+        when(engine.captureRun("orders")).thenReturn(Optional.empty());
+        when(engine.isLost()).thenReturn(true);
+        assertThat(check.test(SCOPE)).isFalse();
+        when(engine.isLost()).thenReturn(false);
+
+        when(actuator.hasPendingSubmission("orders")).thenReturn(true);
+        assertThat(check.test(SCOPE)).isFalse();
+        when(actuator.hasPendingSubmission("orders")).thenReturn(false);
+
+        when(captures.hasPipelineWork("orders")).thenReturn(true);
+        assertThat(check.test(SCOPE)).isFalse();
+        when(captures.hasPipelineWork("orders")).thenReturn(false);
+
+        when(captures.hasScope(SCOPE)).thenReturn(true);
+        assertThat(check.test(SCOPE)).isFalse();
+        when(captures.hasScope(SCOPE)).thenReturn(false);
+
+        when(plans.noLivePlan(SCOPE)).thenReturn(false);
+        assertThat(check.test(SCOPE)).isFalse();
+    }
+
+    @Test
+    void stoppedTerminalRecheckRequiresSingleNodeWithoutDiscoveryAndStableLocalEvidence() {
+        var cluster = new ClusterProperties();
+        var hz = new HazelcastProperties();
+        var member = mock(HazelcastInstance.class);
+        var hazelcastCluster = mock(com.hazelcast.cluster.Cluster.class);
+        var localMember = mock(com.hazelcast.cluster.Member.class);
+        var membership = mock(ClusterMembershipGate.class);
+        var nativeRecheck = mock(StoppedTerminalRecheck.class);
+        var intent = new PipelineIntentSnapshot(SCOPE, 4, new DesiredState("orders", PipelineState.STOPPED, "original"));
+        var checkpoint = new CheckpointDoc("orders", StateJson.of(PipelineState.STOPPED), 2, T0);
+        var fence = new WorkloadClaimFence(KEY, OWNER, 1, 1, 1);
+
+        cluster.setProfile(ClusterProperties.Profile.PRODUCTION_HA);
+        assertThat(NativeBusinessContext.Wiring.stoppedTerminalRecheck(cluster, hz, member, membership, nativeRecheck)).isNull();
+
+        cluster.setProfile(ClusterProperties.Profile.SINGLE);
+        hz.getDiscovery().setMode(HazelcastProperties.DiscoveryMode.TCP_IP);
+        assertThat(NativeBusinessContext.Wiring.stoppedTerminalRecheck(cluster, hz, member, membership, nativeRecheck)).isNull();
+
+        hz.getDiscovery().setMode(HazelcastProperties.DiscoveryMode.NONE);
+        var recheck = NativeBusinessContext.Wiring.stoppedTerminalRecheck(cluster, hz, member, membership, nativeRecheck);
+        assertThat(recheck).isNotNull();
+
+        when(membership.committed()).thenReturn(null);
+        assertThat(recheck.unchanged(intent, checkpoint, fence, StoppedTerminalRecheck.Tenure.HELD)).isFalse();
+
+        when(membership.committed()).thenReturn(new ClusterMembership("cluster", 1, Set.of("node")));
+        when(member.getCluster()).thenReturn(hazelcastCluster);
+        when(hazelcastCluster.getMembers()).thenReturn(Set.of(localMember));
+        when(localMember.isLiteMember()).thenReturn(false);
+        when(localMember.localMember()).thenReturn(true);
+        when(localMember.getAttribute(ClusterMembershipGate.NODE_ID_ATTRIBUTE)).thenReturn("node");
+
+        when(nativeRecheck.unchanged(intent, checkpoint, fence, StoppedTerminalRecheck.Tenure.HELD)).thenReturn(false);
+        assertThat(recheck.unchanged(intent, checkpoint, fence, StoppedTerminalRecheck.Tenure.HELD)).isFalse();
+
+        when(nativeRecheck.unchanged(intent, checkpoint, fence, StoppedTerminalRecheck.Tenure.HELD)).thenReturn(true);
+        assertThat(recheck.unchanged(intent, checkpoint, fence, StoppedTerminalRecheck.Tenure.HELD)).isTrue();
+    }
+
+    @Test
+    void verifyRetirementIdleRefusesActiveJobsMismatchedManifestsAndActiveCaptures() {
+        var engine = mock(io.tapstate.runtime.engine.Engine.class);
+        var captures = mock(ScopedPipelineCaptureCoordinator.class);
+        var claim = new WorkloadClaimFence(KEY, OWNER, 1, 1, 1);
+        var request = mock(io.tapstate.spi.store.PipelineRebuildRequest.class);
+        when(request.originalScope()).thenReturn(SCOPE);
+        when(request.originalClaim()).thenReturn(claim);
+
+        var executionFence = new ExecutionFence(SCOPE, claim);
+        var manifest = mock(io.tapstate.runtime.engine.OperatorRunManifest.class);
+        when(manifest.executionIdentity()).thenReturn(executionFence);
+        var otherManifest = mock(io.tapstate.runtime.engine.OperatorRunManifest.class);
+
+        when(engine.captureRun("orders")).thenReturn(Optional.empty());
+        when(captures.hasCaptureForRetirement(SCOPE, claim, executionFence)).thenReturn(false);
+        NativeBusinessContext.Wiring.verifyRetirementIdle(() -> {}, engine, captures, request, Optional.empty());
+        NativeBusinessContext.Wiring.verifyRetirementIdle(() -> {}, engine, captures, request, Optional.of(manifest));
+
+        var runningJob = mock(io.tapstate.runtime.engine.Engine.Run.class);
+        when(runningJob.isCarryingAJob()).thenReturn(true);
+        when(engine.captureRun("orders")).thenReturn(Optional.of(runningJob));
+        assertThatThrownBy(() -> NativeBusinessContext.Wiring.verifyRetirementIdle(
+                () -> {}, engine, captures, request, Optional.of(manifest)))
+                .isInstanceOf(TapstateException.class);
+
+        var stoppedJob = mock(io.tapstate.runtime.engine.Engine.Run.class);
+        when(stoppedJob.isCarryingAJob()).thenReturn(false);
+        when(stoppedJob.operatorManifest()).thenReturn(manifest);
+        when(engine.captureRun("orders")).thenReturn(Optional.of(stoppedJob));
+        assertThatThrownBy(() -> NativeBusinessContext.Wiring.verifyRetirementIdle(
+                () -> {}, engine, captures, request, Optional.empty()))
+                .isInstanceOf(TapstateException.class);
+        assertThatThrownBy(() -> NativeBusinessContext.Wiring.verifyRetirementIdle(
+                () -> {}, engine, captures, request, Optional.of(otherManifest)))
+                .isInstanceOf(TapstateException.class);
+
+        NativeBusinessContext.Wiring.verifyRetirementIdle(() -> {}, engine, captures, request, Optional.of(manifest));
+
+        when(captures.hasCaptureForRetirement(SCOPE, claim, executionFence)).thenReturn(true);
+        assertThatThrownBy(() -> NativeBusinessContext.Wiring.verifyRetirementIdle(
+                () -> {}, engine, captures, request, Optional.of(manifest)))
+                .isInstanceOf(TapstateException.class);
+    }
+
     private static final class Fixture {
         private final InMemoryWorkloadClaimStore claims = new InMemoryWorkloadClaimStore();
         private final PipelineActuationOwnership ownership = mock(PipelineActuationOwnership.class);
