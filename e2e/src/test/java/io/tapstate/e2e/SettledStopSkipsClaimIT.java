@@ -31,12 +31,17 @@ class SettledStopSkipsClaimIT {
         var plugins = Files.createDirectory(directory.resolve("plugins"));
 
         try (var storage = PreparedNativeStore.create();
-                var cache = MongoClients.create(storage.cacheUri())) {
+                var cache = MongoClients.create(storage.cacheUri());
+                var config = MongoClients.create(storage.configurationUri())) {
             var claims = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(cache.getDatabase(storage.cacheDatabase()));
             var observations = SystemCollections.CACHE_PIPELINE_OBSERVATION.on(cache.getDatabase(storage.cacheDatabase()));
+            var alerts = SystemCollections.ALERT_INSTANCES.on(config.getDatabase(storage.configurationDatabase()));
             var claimFilter = new Document("_id.resourceType", WorkloadClaimType.PIPELINE_ACTUATION.name())
                     .append("_id.resourceId", PIPELINE);
             var obsFilter = new Document("pipelineId", PIPELINE);
+            var pendingAlertFilter = new Document("_id.resourceKind", "pipeline")
+                    .append("_id.resourceId", PIPELINE)
+                    .append("quality", new Document("$ne", "UNKNOWN"));
 
             try (var first = InProcessServer.startPrepared(storage,
                     List.of("--" + ServerHandle.PLUGINS_DIRECTORY_SETTING + "=" + plugins))) {
@@ -72,7 +77,8 @@ class SettledStopSkipsClaimIT {
                     return "STOPPED".equals(status.get("state"))
                             && "STOPPED".equals(status.get("displayState"))
                             && "RETAINED".equals(status.get("stopState"))
-                            && "STOPPED".equals(status.get("observedState"));
+                            && "STOPPED".equals(status.get("observedState"))
+                            && alerts.countDocuments(pendingAlertFilter) == 0;
                 }, () -> String.valueOf(control.pipelineStatus(PIPELINE)));
 
                 assertThat(first.stopPublishingObservationsAndAwaitWorkers()).isPositive();
@@ -108,17 +114,42 @@ class SettledStopSkipsClaimIT {
                 assertThat(claimAfter.getDate("leaseUntil")).isEqualTo(claimBefore.getDate("leaseUntil"));
                 assertThat(observations.countDocuments(obsFilter)).isEqualTo(obsCountBefore);
 
+                // If the STOPPED observation is missing after restart, a fresh server must recover publication via claim.
+                assertThat(observations.deleteMany(obsFilter).getDeletedCount()).isEqualTo(obsCountBefore);
+            }
+
+            try (var third = InProcessServer.startPrepared(storage,
+                    List.of("--" + ServerHandle.PLUGINS_DIRECTORY_SETTING + "=" + plugins,
+                            "--tapstate.cluster.workload-claim-renew-interval=1s",
+                            "--tapstate.cluster.workload-claim-ttl=10s"))) {
+                var control = new ControlPlane(third.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                assertThat(third.stopPublishingObservations()).isOne();
+                var tick = third.publishingObservations();
+                Await.until("missing STOPPED observation to trigger recovery publication", () -> {
+                    tick.run();
+                    third.awaitConvergenceIdle();
+                    third.awaitStopWorkerIdle(PIPELINE);
+                    var recovered = control.pipelineStatus(PIPELINE);
+                    return "STOPPED".equals(recovered.get("observedState"))
+                            && observations.countDocuments(obsFilter) > 0;
+                }, () -> String.valueOf(control.pipelineStatus(PIPELINE)));
+                var claimRecovered = claims.find(claimFilter).first();
+                assertThat(claimRecovered).isNotNull();
+                assertThat(claimRecovered.getLong("claimGeneration")).isGreaterThan(claimBefore.getLong("claimGeneration"));
+                assertThat(claimRecovered.getString("ownerBootId")).isNotEqualTo(claimBefore.getString("ownerBootId"));
+
                 control.lifecycle(PIPELINE, LifecycleVerb.START);
                 Await.until("the restarted pipeline to run again", () -> {
                     tick.run();
-                    second.awaitConvergenceIdle();
+                    third.awaitConvergenceIdle();
                     return "RUNNING".equals(control.pipelineStatus(PIPELINE).get("state"));
                 }, () -> String.valueOf(control.pipelineStatus(PIPELINE)));
 
                 var claimStarted = claims.find(claimFilter).first();
                 assertThat(claimStarted).isNotNull();
-                assertThat(claimStarted.getLong("claimGeneration")).isGreaterThan(claimBefore.getLong("claimGeneration"));
-                assertThat(claimStarted.getString("ownerBootId")).isNotEqualTo(claimBefore.getString("ownerBootId"));
+                assertThat(claimStarted.getLong("claimGeneration")).isGreaterThanOrEqualTo(claimRecovered.getLong("claimGeneration"));
+                assertThat(claimStarted.getString("ownerBootId")).isEqualTo(claimRecovered.getString("ownerBootId"));
             }
         }
     }

@@ -368,6 +368,7 @@ final class ConvergenceDriver implements AutoCloseable {
         if (terminal.stopped() != null && terminal.release() == null
                 && terminal.stopped().status() == TerminalPublication.Status.COMPLETE) return true;
         return scoped.alerts().needsFrequentTerminalSamples(terminal.scope(), terminal.actual())
+                || (terminal.stopped() == null && scoped.alerts().hasPendingStoppedAlert(terminal.scope()))
                 || nanoTime.getAsLong() - terminal.completedAt() >= TERMINAL_RECHECK_NANOS;
     }
 
@@ -440,7 +441,12 @@ final class ConvergenceDriver implements AutoCloseable {
         return !actuation.hasLocalOwnershipState(pipelineId)
                 && (periodicObservations == null || periodicObservations.idle(pipelineId))
                 && (scope == null || sampler == null || sampler.idle(scope))
-                && (scope == null || !scoped.alerts().needsFrequentTerminalSamples(scope, PipelineState.STOPPED));
+                && (scope == null || !needsStoppedAlertPass(scope));
+    }
+
+    private boolean needsStoppedAlertPass(PipelineIntentScope scope) {
+        return scoped.alerts().needsFrequentTerminalSamples(scope, PipelineState.STOPPED)
+                || scoped.alerts().hasPendingStoppedAlert(scope);
     }
 
     private boolean settledStopCheckpoint(PipelineIntentScope scope, io.tapstate.core.lifecycle.DesiredState desiredState) {
@@ -450,8 +456,14 @@ final class ConvergenceDriver implements AutoCloseable {
         var reading = states.readStop(scope.pipelineId());
         if (reading == null || reading.reservation() != null || reading.checkpoint() == null) return false;
         var checkpoint = reading.checkpoint();
-        return StateJson.parse(checkpoint.stateJson()) == PipelineState.STOPPED
-                && !desiredState.rebuildOwedAt(checkpoint);
+        if (StateJson.parse(checkpoint.stateJson()) != PipelineState.STOPPED
+                || desiredState.rebuildOwedAt(checkpoint)) {
+            return false;
+        }
+        return scoped.stores().pipelineObservations(scope).read(scope.pipelineId())
+                .filter(observed -> observed.state() == PipelineState.STOPPED
+                        && observed.failure() == null && observed.observedAt() != null)
+                .isPresent();
     }
 
     private boolean checkStopped(String pipeline, TerminalPass hint) {

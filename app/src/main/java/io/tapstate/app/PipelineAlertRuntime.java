@@ -128,6 +128,8 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
     private record EvaluationRead(long round,long deadline,boolean complete,Map<AlarmKey,AlertStore.Stored<AlertStateRecord.Head>> rows) { }
     private final AtomicLong evaluationRound=new AtomicLong();
     private final AtomicReference<EvaluationRead> evaluationRead = new AtomicReference<>();
+    private final Set<AlarmKey.Resource> scanningPendingStopped = new HashSet<>();
+    private volatile Set<AlarmKey.Resource> pendingStoppedPipelines;
     private record CachedState(Optional<AlertStore.Stored<AlertStateRecord.Head>> row) { }
 
     private Optional<CachedState> loaded(long round, AlarmKey key) {
@@ -181,6 +183,22 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         return snapshot.definitions().stream().anyMatch(rule -> rule.header().active() && rule.enabled()
                 && rule.resources().matches(resource) && (rule.metric() != null
                         || actual != PipelineState.STOPPED && rule.typeId().equals("pipeline.failed")));
+    }
+
+    @Override public boolean hasPendingStoppedAlert(PipelineIntentScope scope) {
+        var snapshot = rules.get();
+        if (closed.get() || !snapshot.complete()) return true;
+        var resource = new AlarmKey.Resource("pipeline", scope.pipelineId(), Long.toString(scope.stateGeneration()));
+        boolean hasLifecycleRule = snapshot.definitions().stream().anyMatch(rule -> rule.header().active() && rule.enabled()
+                && rule.metric() == null && isPipelineLifecycleAlert(rule.typeId())
+                && rule.resources().matches(resource));
+        if (!hasLifecycleRule) return false;
+        var pending = pendingStoppedPipelines;
+        return pending == null || pending.contains(resource);
+    }
+
+    private static boolean isPipelineLifecycleAlert(String typeId) {
+        return typeId.equals("pipeline.failed") || typeId.equals("pipeline.observation-stale");
     }
 
     @Override public boolean needsFreshTerminalMetrics(PipelineIntentScope scope) {
@@ -462,10 +480,12 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
                 try { refresh(round); }
                 catch (RuntimeException | Error failed) {
                     rules.compareAndSet(previousRules, new RuleSnapshot(previousRules.definitions(), false));
+                    pendingStoppedPipelines = null;
                     throw failed;
                 } finally { refreshing.set(false); }
             }, () -> {
                 rules.compareAndSet(previousRules, new RuleSnapshot(previousRules.definitions(), false));
+                pendingStoppedPipelines = null;
                 refreshing.set(false);
             });
         }
@@ -567,13 +587,15 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
             all.add(rule.validated(resolved.catalog()));
         }
         if (all.size()+unavailableRules.size() > 1000 || all.size()+unavailableRules.size() == 1000 && page.nextId() != null) throw refused("rule-snapshot-budget");
+        var retained = snapshot.states();
         active.run(); synchronized(this){
             if(closed.get()){stop(resolved);return;}
-            if(services.get()==null&&resolved.planner()!=null)resolved.planner().start(); if(services.get()==null&&resolved.delivery()!=null)resolved.delivery().start(); if(services.get()==null&&resolved.maintenance()!=null){resolved.maintenance().evaluation(this::health);resolved.maintenance().start();} services.set(resolved); rules.set(new RuleSnapshot(List.copyOf(all), unavailableRules.isEmpty()));
+            if(services.get()==null&&resolved.planner()!=null)resolved.planner().start(); if(services.get()==null&&resolved.delivery()!=null)resolved.delivery().start(); if(services.get()==null&&resolved.maintenance()!=null){resolved.maintenance().evaluation(this::health);resolved.maintenance().start();} services.set(resolved);
+            updatePendingStoppedAlerts(after == null, retained);
+            rules.set(new RuleSnapshot(List.copyOf(all), unavailableRules.isEmpty()));
             servicesReady.countDown();
         }
         if(reconciliationCursor.get()==null)legacyBindingsInScan=false;
-        var retained = snapshot.states();
         for(var row:retained.rows())if((row.value().binding()==null||!unavailableRules.contains(row.value().binding().ruleIdentity().id()))&&retained.removedResources().contains(row.value().snapshot().rule().key().resource())){
             if(row.value().retiredAt()==null)AlertEvaluationHost.requireResult(resolved.evaluator().end(row.value().snapshot().rule().key(),AlertSnapshot.EndReason.RESOURCE_REMOVED,active));
             var resource=row.value().snapshot().rule().key().resource();ResourceSlot obsolete;
@@ -642,6 +664,29 @@ final class PipelineAlertRuntime implements PipelineAlertFeed, AutoCloseable {
         retained.rows().forEach(row->rows.put(row.value().snapshot().rule().key(),row));
         evaluationRead.set(new EvaluationRead(round, readStarted + TimeUnit.SECONDS.toNanos(1),
                 after == null && retained.next() == null, Map.copyOf(rows)));
+    }
+
+    private void updatePendingStoppedAlerts(boolean firstPage, AlertStore.EvaluationPage retained) {
+        if (firstPage) scanningPendingStopped.clear();
+        for (var row : retained.rows()) {
+            var head = row.value();
+            if (needsStoppedLifecycleInput(head, retained.removedResources())) {
+                scanningPendingStopped.add(head.snapshot().rule().key().resource());
+            }
+        }
+        if (retained.next() == null) {
+            pendingStoppedPipelines = Set.copyOf(scanningPendingStopped);
+        }
+    }
+
+    private static boolean needsStoppedLifecycleInput(AlertStateRecord.Head head,
+            Set<AlarmKey.Resource> removedResources) {
+        var alertSnapshot = head.snapshot();
+        var key = alertSnapshot.rule().key();
+        return head.retiredAt() == null && alertSnapshot.enabled()
+                && !removedResources.contains(key.resource())
+                && key.resource().kind().equals("pipeline") && isPipelineLifecycleAlert(key.typeId())
+                && alertSnapshot.quality() != AlertSnapshot.Quality.UNKNOWN;
     }
     /** The original operation has already occurred; enqueueing alone is never durable acceptance. */
     void resourceInput(AlarmKey.Resource resource, String typeId, long sourceRevision, String producer,

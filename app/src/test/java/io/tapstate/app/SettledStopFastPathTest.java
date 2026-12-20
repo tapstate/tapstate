@@ -100,8 +100,9 @@ class SettledStopFastPathTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"purge", "reassemble", "reservation", "not-idle", "local-ownership",
-            "frequent-samples", "read-stop-error", "checkpoint-running", "non-stop-reservation-store", "idle-error",
-            "null-reading", "post-check-busy"})
+            "frequent-samples", "pending-stopped-alert", "missing-observation", "running-observation",
+            "failed-observation", "synthetic-observation", "read-stop-error", "checkpoint-running",
+            "non-stop-reservation-store", "idle-error", "null-reading", "post-check-busy"})
     void nonSettledOrUncertainStoppedPipelinesFallThroughToClaimPath(String mode) {
         var fixture = new Fixture();
         switch (mode) {
@@ -116,6 +117,15 @@ class SettledStopFastPathTest {
             case "not-idle" -> fixture.idle.set(false);
             case "local-ownership" -> when(fixture.ownership.hasLocalOwnershipState("orders")).thenReturn(true);
             case "frequent-samples" -> fixture.frequentSamples.set(true);
+            case "pending-stopped-alert" -> fixture.pendingStoppedAlert.set(true);
+            case "missing-observation" -> fixture.observations.delete("orders");
+            case "running-observation" -> fixture.observations.save(new Observation("orders", PipelineState.RUNNING,
+                    Map.of(), Map.of(), Map.of(), null, T0));
+            case "failed-observation" -> fixture.observations.save(new Observation("orders", PipelineState.STOPPED,
+                    Map.of(), Map.of(), Map.of(),
+                    new io.tapstate.core.lifecycle.ObservationFailure("TS0440008", Map.of()), T0));
+            case "synthetic-observation" -> fixture.observations.save(new Observation("orders", PipelineState.STOPPED,
+                    Map.of(), Map.of(), Map.of(), null, null));
             case "read-stop-error" -> fixture.readStopFailure.set(
                     new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null));
             case "checkpoint-running" -> fixture.reading.set(new StateStore.StopReservations.Reading(
@@ -349,8 +359,12 @@ class SettledStopFastPathTest {
         var runningJob = mock(io.tapstate.runtime.engine.Engine.Run.class);
         when(runningJob.isCarryingAJob()).thenReturn(true);
         when(engine.captureRun("orders")).thenReturn(Optional.of(runningJob));
+        var manifestOpt = Optional.of(manifest);
+        var emptyManifest = Optional.<io.tapstate.runtime.engine.OperatorRunManifest>empty();
+        var otherManifestOpt = Optional.of(otherManifest);
+        Runnable noOp = () -> {};
         assertThatThrownBy(() -> NativeBusinessContext.Wiring.verifyRetirementIdle(
-                () -> {}, engine, captures, request, Optional.of(manifest)))
+                noOp, engine, captures, request, manifestOpt))
                 .isInstanceOf(TapstateException.class);
 
         var stoppedJob = mock(io.tapstate.runtime.engine.Engine.Run.class);
@@ -358,18 +372,168 @@ class SettledStopFastPathTest {
         when(stoppedJob.operatorManifest()).thenReturn(manifest);
         when(engine.captureRun("orders")).thenReturn(Optional.of(stoppedJob));
         assertThatThrownBy(() -> NativeBusinessContext.Wiring.verifyRetirementIdle(
-                () -> {}, engine, captures, request, Optional.empty()))
+                noOp, engine, captures, request, emptyManifest))
                 .isInstanceOf(TapstateException.class);
         assertThatThrownBy(() -> NativeBusinessContext.Wiring.verifyRetirementIdle(
-                () -> {}, engine, captures, request, Optional.of(otherManifest)))
+                noOp, engine, captures, request, otherManifestOpt))
                 .isInstanceOf(TapstateException.class);
 
-        NativeBusinessContext.Wiring.verifyRetirementIdle(() -> {}, engine, captures, request, Optional.of(manifest));
+        NativeBusinessContext.Wiring.verifyRetirementIdle(noOp, engine, captures, request, manifestOpt);
 
         when(captures.hasCaptureForRetirement(SCOPE, claim, executionFence)).thenReturn(true);
         assertThatThrownBy(() -> NativeBusinessContext.Wiring.verifyRetirementIdle(
-                () -> {}, engine, captures, request, Optional.of(manifest)))
+                noOp, engine, captures, request, manifestOpt))
                 .isInstanceOf(TapstateException.class);
+    }
+
+    @Test
+    void cachedClaimFreeHintWakesImmediatelyWhenStoppedAlertBecomesPending() throws Exception {
+        var fixture = new Fixture();
+        try (var workers = new PipelineConvergences(1, 2);
+                var driver = fixture.driver(workers)) {
+            driver.schedule();
+            Awaitility.await().until(() -> !workers.stopping("orders") && fixture.loads.get() == 1);
+            verify(fixture.ownership, never()).permit(any(PipelineIntentScope.class));
+
+            fixture.pendingStoppedAlert.set(true);
+            driver.schedule();
+            Awaitility.await().until(() -> !workers.stopping("orders") && fixture.permitCalls.get() > 0);
+            verify(fixture.ownership).permit(SCOPE);
+        }
+    }
+
+    @Test
+    void alertRuntimeTracksPendingStoppedLifecycleHeadsAcrossRefresh() {
+        var alertTest = new PipelineAlertRuntimeTest();
+        var catalog = io.tapstate.core.alerting.BuiltinAlarmTypes.catalog();
+        var failedRule = AlertEvaluationHostTest.definition("pipeline.failed");
+        var staleHeader = io.tapstate.core.alerting.AlertConfiguration.Header.create(
+                io.tapstate.core.alerting.AlertConfiguration.Identity.create(
+                        io.tapstate.core.alerting.AlertConfiguration.Kind.RULE,
+                        failedRule.header().identity().scope(), "stale-rule"),
+                io.tapstate.core.alerting.AlertChannelPolicy.Deployment.ON_PREM, T0, "admin");
+        var staleRule = new io.tapstate.core.alerting.AlertConfiguration.Rule(
+                staleHeader, "Stale", "pipeline.observation-stale", 1,
+                new io.tapstate.core.alerting.AlertConfiguration.Resources(Set.of("pipeline"), true, Set.of()),
+                Map.of(), null, true, null).validated(catalog);
+        var scope = new PipelineIntentScope("cluster", 1, "cache", "orders", 1);
+        var staleScope = new PipelineIntentScope("cluster", 1, "cache", "stale", 1);
+        var otherScope = new PipelineIntentScope("cluster", 1, "cache", "other", 1);
+        var removedResource = new io.tapstate.core.alerting.AlarmKey.Resource("pipeline", "removed", "1");
+
+        var firingValid = alertHead(failedRule, "pipeline", "orders", "pipeline.failed",
+                true, null, io.tapstate.core.alerting.AlertSnapshot.Quality.VALID);
+        var retiredHead = alertHead(failedRule, "pipeline", "retired", "pipeline.failed",
+                true, T0, io.tapstate.core.alerting.AlertSnapshot.Quality.VALID);
+        var disabledHead = alertHead(failedRule, "pipeline", "disabled", "pipeline.failed",
+                false, null, io.tapstate.core.alerting.AlertSnapshot.Quality.VALID);
+        var removedHead = alertHead(failedRule, "pipeline", "removed", "pipeline.failed",
+                true, null, io.tapstate.core.alerting.AlertSnapshot.Quality.VALID);
+        var nonPipelineHead = alertHead(failedRule, "source", "src", "source.connection-failed",
+                true, null, io.tapstate.core.alerting.AlertSnapshot.Quality.VALID);
+        var otherPipelineTypeHead = alertHead(failedRule, "pipeline", "other-type", "validation.failed",
+                true, null, io.tapstate.core.alerting.AlertSnapshot.Quality.VALID);
+        var staleValid = alertHead(staleRule, "pipeline", "stale", "pipeline.observation-stale",
+                true, null, io.tapstate.core.alerting.AlertSnapshot.Quality.VALID);
+        var firingUnknown = alertHead(failedRule, "pipeline", "orders", "pipeline.failed",
+                true, null, io.tapstate.core.alerting.AlertSnapshot.Quality.UNKNOWN);
+        var cursor = firingValid.snapshot().rule().key();
+
+        var host = new AlertEvaluationHost(alertTest.fixture.store, catalog,
+                io.tapstate.core.alerting.AlertChannelPolicy.Deployment.ON_PREM,
+                Clock.fixed(T0.plusSeconds(2), ZoneOffset.UTC), "owner", () -> {});
+        when(alertTest.fixture.store.evaluationRules(any(), org.mockito.ArgumentMatchers.anyInt()))
+                .thenReturn(new io.tapstate.spi.store.AlertStore.DefinitionPage(List.of(failedRule, staleRule), null));
+        when(alertTest.fixture.store.evaluationStates(org.mockito.ArgumentMatchers.isNull(),
+                org.mockito.ArgumentMatchers.anyInt()))
+                .thenReturn(new io.tapstate.spi.store.AlertStore.EvaluationPage(List.of(
+                        new io.tapstate.spi.store.AlertStore.Stored<>(1, firingValid),
+                        new io.tapstate.spi.store.AlertStore.Stored<>(1, retiredHead),
+                        new io.tapstate.spi.store.AlertStore.Stored<>(1, disabledHead),
+                        new io.tapstate.spi.store.AlertStore.Stored<>(1, removedHead),
+                        new io.tapstate.spi.store.AlertStore.Stored<>(1, nonPipelineHead),
+                        new io.tapstate.spi.store.AlertStore.Stored<>(1, otherPipelineTypeHead)),
+                        cursor, Set.of(removedResource)));
+        when(alertTest.fixture.store.evaluationStates(eq(cursor), org.mockito.ArgumentMatchers.anyInt()))
+                .thenReturn(new io.tapstate.spi.store.AlertStore.EvaluationPage(
+                        List.of(new io.tapstate.spi.store.AlertStore.Stored<>(1, staleValid)), null));
+
+        PipelineAlertRuntime closedRuntime;
+        try (var runtime = new PipelineAlertRuntime(
+                () -> new PipelineAlertRuntime.Services(alertTest.fixture.store, host, catalog),
+                mock(PipelineIntentStore.class), (s, c) -> Optional.of(() -> {}), () -> {},
+                Clock.fixed(T0.plusSeconds(2), ZoneOffset.UTC))) {
+            closedRuntime = runtime;
+            assertThat(runtime.hasPendingStoppedAlert(scope)).isTrue();
+            // First page carries a continuation cursor: pending set stays conservative until the scan completes.
+            runtime.tick();
+            Awaitility.await().until(() -> !runtime.needsFreshTerminalMetrics(scope));
+            assertThat(runtime.hasPendingStoppedAlert(otherScope)).isTrue();
+
+            // Second page completes the scan: only orders and stale remain pending.
+            runtime.tick();
+            Awaitility.await().until(() -> !runtime.hasPendingStoppedAlert(otherScope));
+            assertThat(runtime.hasPendingStoppedAlert(scope)).isTrue();
+            assertThat(runtime.hasPendingStoppedAlert(staleScope)).isTrue();
+            assertThat(runtime.hasPendingStoppedAlert(new PipelineIntentScope("cluster", 1, "cache", "retired", 1))).isFalse();
+            assertThat(runtime.hasPendingStoppedAlert(new PipelineIntentScope("cluster", 1, "cache", "disabled", 1))).isFalse();
+            assertThat(runtime.hasPendingStoppedAlert(new PipelineIntentScope("cluster", 1, "cache", "removed", 1))).isFalse();
+            assertThat(runtime.hasPendingStoppedAlert(new PipelineIntentScope("cluster", 1, "cache", "other-type", 1))).isFalse();
+
+            // Once heads transition to UNKNOWN, no stopped lifecycle input is owed.
+            when(alertTest.fixture.store.evaluationStates(any(), org.mockito.ArgumentMatchers.anyInt()))
+                    .thenReturn(new io.tapstate.spi.store.AlertStore.EvaluationPage(
+                            List.of(new io.tapstate.spi.store.AlertStore.Stored<>(2, firingUnknown)), null));
+            runtime.tick();
+            Awaitility.await().until(() -> !runtime.hasPendingStoppedAlert(scope));
+            assertThat(runtime.hasPendingStoppedAlert(staleScope)).isFalse();
+
+            // A refresh failure clears the published pending set and fails safe to true.
+            when(alertTest.fixture.store.evaluationStates(any(), org.mockito.ArgumentMatchers.anyInt()))
+                    .thenThrow(new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null));
+            runtime.tick();
+            Awaitility.await().until(() -> runtime.hasPendingStoppedAlert(otherScope));
+
+            // With no matching lifecycle rules enabled, hasPendingStoppedAlert returns false.
+            when(alertTest.fixture.store.evaluationRules(any(), org.mockito.ArgumentMatchers.anyInt()))
+                    .thenReturn(new io.tapstate.spi.store.AlertStore.DefinitionPage(List.of(), null));
+            org.mockito.Mockito.doReturn(new io.tapstate.spi.store.AlertStore.EvaluationPage(List.of(), null))
+                    .when(alertTest.fixture.store).evaluationStates(any(), org.mockito.ArgumentMatchers.anyInt());
+            runtime.tick();
+            Awaitility.await().until(() -> !runtime.hasPendingStoppedAlert(scope));
+        }
+        assertThat(closedRuntime.hasPendingStoppedAlert(scope)).isTrue();
+    }
+
+    private static io.tapstate.core.alerting.AlertStateRecord.Head alertHead(
+            io.tapstate.core.alerting.AlertConfiguration.Rule rule, String kind, String resourceId,
+            String typeId, boolean enabled, Instant retiredAt,
+            io.tapstate.core.alerting.AlertSnapshot.Quality quality) {
+        var key = new io.tapstate.core.alerting.AlarmKey(rule.header().identity().scope(),
+                new io.tapstate.core.alerting.AlarmKey.Resource(kind, resourceId, "1"),
+                typeId, rule.header().identity().incarnation());
+        var alertRule = new io.tapstate.core.alerting.AlertRule(key, rule.evaluationRevision(), 1, "producer",
+                Duration.ZERO, Duration.ZERO, Duration.ofSeconds(15), Duration.ofSeconds(5));
+        var status = retiredAt == null
+                ? io.tapstate.core.alerting.AlertSnapshot.Status.FIRING
+                : io.tapstate.core.alerting.AlertSnapshot.Status.CLEAR;
+        var episodeValue = retiredAt == null
+                ? new io.tapstate.core.alerting.AlertSnapshot.Episode(1, T0,
+                        io.tapstate.core.alerting.AlarmSeverity.MAJOR, null, null, null)
+                : null;
+        long episodeSeq = episodeValue == null ? 0 : 1;
+        long sourceBindingRevision = kind.equals("source") ? 1 : 0;
+        var binding = new io.tapstate.core.alerting.AlertIntent.Member(alertRule, episodeSeq, rule.header().identity(), sourceBindingRevision);
+        var episode = episodeValue == null ? null : new io.tapstate.core.alerting.AlertStateRecord.Episode(alertRule, episodeValue,
+                io.tapstate.core.alerting.AlertIntent.Policy.capture(
+                        io.tapstate.core.alerting.AlertRetentionPolicy.defaults(
+                                io.tapstate.core.alerting.AlertChannelPolicy.Deployment.ON_PREM)),
+                io.tapstate.core.alerting.AlertStateRecord.Diagnostics.empty(true), false);
+        return new io.tapstate.core.alerting.AlertStateRecord.Head(
+                new io.tapstate.core.alerting.AlertSnapshot(alertRule, enabled,
+                        status, quality, 1, T0, null, null, episodeSeq, episodeValue),
+                io.tapstate.core.alerting.AlertChannelPolicy.Deployment.ON_PREM,
+                io.tapstate.core.alerting.AlertOwnership.unclaimed(), retiredAt, false, episode, binding);
     }
 
     private static final class Fixture {
@@ -388,6 +552,7 @@ class SettledStopFastPathTest {
         private final AtomicInteger permitCalls = new AtomicInteger();
         private final AtomicBoolean idle = new AtomicBoolean(true);
         private final AtomicBoolean frequentSamples = new AtomicBoolean();
+        private final AtomicBoolean pendingStoppedAlert = new AtomicBoolean();
         private final AtomicBoolean stopReservationStore = new AtomicBoolean(true);
         private final AtomicBoolean carrying = new AtomicBoolean();
         private final AtomicInteger loads = new AtomicInteger();
@@ -398,6 +563,7 @@ class SettledStopFastPathTest {
 
         Fixture() {
             stateStore.create("orders", StateJson.of(PipelineState.STOPPED), T0);
+            observations.save(new Observation("orders", PipelineState.STOPPED, Map.of(), Map.of(), Map.of(), null, T0));
             claims.acquire(KEY, OWNER, 1, Duration.ofMinutes(1));
             when(ownership.finishStoppedRelease(any())).thenReturn(true);
             when(ownership.enterPass(any())).thenReturn(mock(PipelineActuationOwnership.Pass.class));
@@ -459,6 +625,9 @@ class SettledStopFastPathTest {
                 @Override public void retain(java.util.Collection<String> ids) {}
                 @Override public boolean needsFrequentTerminalSamples(PipelineIntentScope scope, PipelineState actual) {
                     return frequentSamples.get();
+                }
+                @Override public boolean hasPendingStoppedAlert(PipelineIntentScope scope) {
+                    return pendingStoppedAlert.get();
                 }
             };
             var bindings = new ConvergenceDriver.ScopedPorts(intents, views, () -> {}, pass -> new LifecycleActuator() {
