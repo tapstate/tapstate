@@ -96,6 +96,10 @@ class SettledStopSkipsClaimIT {
                 var control = new ControlPlane(second.baseUrl());
                 storage.loginAndAwaitBusiness(control);
                 assertThat(second.stopPublishingObservations()).isOne();
+                Await.until("the restarted server alert runtime to finish its initial scan", () -> {
+                    var health = control.alert("health", Map.of());
+                    return health.get("lastEvaluatedAt") != null && !Boolean.TRUE.equals(health.get("degraded"));
+                }, () -> String.valueOf(control.alert("health", Map.of())));
                 var tick = second.publishingObservations();
                 // Drive ticks past at least one claim retry interval so an earlier startup retry window cannot mask a claim acquisition.
                 long deadline = System.nanoTime() + java.time.Duration.ofMillis(1300).toNanos();

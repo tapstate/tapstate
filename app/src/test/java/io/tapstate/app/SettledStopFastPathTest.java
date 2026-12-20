@@ -467,12 +467,14 @@ class SettledStopFastPathTest {
             assertThat(runtime.hasPendingStoppedAlert(scope)).isTrue();
             // First page carries a continuation cursor: pending set stays conservative until the scan completes.
             runtime.tick();
-            Awaitility.await().until(() -> !runtime.needsFreshTerminalMetrics(scope));
+            Awaitility.await().until(() -> !runtime.needsFreshTerminalMetrics(scope)
+                    && runtime.health().queuedInputs() == 0);
             assertThat(runtime.hasPendingStoppedAlert(otherScope)).isTrue();
 
             // Second page completes the scan: only orders and stale remain pending.
             runtime.tick();
-            Awaitility.await().until(() -> !runtime.hasPendingStoppedAlert(otherScope));
+            Awaitility.await().until(() -> !runtime.hasPendingStoppedAlert(otherScope)
+                    && runtime.health().queuedInputs() == 0);
             assertThat(runtime.hasPendingStoppedAlert(scope)).isTrue();
             assertThat(runtime.hasPendingStoppedAlert(staleScope)).isTrue();
             assertThat(runtime.hasPendingStoppedAlert(new PipelineIntentScope("cluster", 1, "cache", "retired", 1))).isFalse();
@@ -485,14 +487,16 @@ class SettledStopFastPathTest {
                     .thenReturn(new io.tapstate.spi.store.AlertStore.EvaluationPage(
                             List.of(new io.tapstate.spi.store.AlertStore.Stored<>(2, firingUnknown)), null));
             runtime.tick();
-            Awaitility.await().until(() -> !runtime.hasPendingStoppedAlert(scope));
+            Awaitility.await().until(() -> !runtime.hasPendingStoppedAlert(scope)
+                    && runtime.health().queuedInputs() == 0);
             assertThat(runtime.hasPendingStoppedAlert(staleScope)).isFalse();
 
             // A refresh failure clears the published pending set and fails safe to true.
             when(alertTest.fixture.store.evaluationStates(any(), org.mockito.ArgumentMatchers.anyInt()))
                     .thenThrow(new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null));
             runtime.tick();
-            Awaitility.await().until(() -> runtime.hasPendingStoppedAlert(otherScope));
+            Awaitility.await().until(() -> runtime.hasPendingStoppedAlert(otherScope)
+                    && runtime.health().queuedInputs() == 0);
 
             // With no matching lifecycle rules enabled, hasPendingStoppedAlert returns false.
             when(alertTest.fixture.store.evaluationRules(any(), org.mockito.ArgumentMatchers.anyInt()))
@@ -500,7 +504,8 @@ class SettledStopFastPathTest {
             org.mockito.Mockito.doReturn(new io.tapstate.spi.store.AlertStore.EvaluationPage(List.of(), null))
                     .when(alertTest.fixture.store).evaluationStates(any(), org.mockito.ArgumentMatchers.anyInt());
             runtime.tick();
-            Awaitility.await().until(() -> !runtime.hasPendingStoppedAlert(scope));
+            Awaitility.await().until(() -> !runtime.hasPendingStoppedAlert(scope)
+                    && runtime.health().queuedInputs() == 0);
         }
         assertThat(closedRuntime.hasPendingStoppedAlert(scope)).isTrue();
     }
