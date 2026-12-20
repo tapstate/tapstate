@@ -1011,7 +1011,13 @@ public final class MongoConfigurationDomain implements AutoCloseable {
     }
 
     public record StartSnapshot(io.tapstate.core.model.PipelineResource pipeline, PipelineStateMapping mapping,
-            PipelinePreparation preparation, Optional<io.tapstate.spi.store.PipelineIntentSnapshot> intent) {}
+            PipelinePreparation preparation, Optional<io.tapstate.spi.store.PipelineIntentSnapshot> intent,
+            boolean completedStopClear) {
+        public StartSnapshot(io.tapstate.core.model.PipelineResource pipeline, PipelineStateMapping mapping,
+                PipelinePreparation preparation, Optional<io.tapstate.spi.store.PipelineIntentSnapshot> intent) {
+            this(pipeline, mapping, preparation, intent, false);
+        }
+    }
 
     /** Definition, state generation, and previous intent from one CONFIG snapshot. */
     public Optional<StartSnapshot> startSnapshot(String pipelineId) {
@@ -1033,7 +1039,10 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                     var preparation = MongoPipelinePreparationFacts.decode(pipelineId, mapping, clusterId);
                     var intent = new MongoPipelineIntentStore(client, database, clusterId, bindings)
                             .loadRetainedInTransaction(session, pipelineId);
-                    return Optional.of(new StartSnapshot(pipeline, MongoPipelineStateMappings.decode(pipelineId, mapping), preparation, intent));
+                    boolean cleared = mapping != null && intent.filter(
+                            snapshot -> MongoPipelinePreparationFacts.completedStopClear(mapping, preparation, snapshot)).isPresent();
+                    return Optional.of(new StartSnapshot(pipeline, MongoPipelineStateMappings.decode(pipelineId, mapping),
+                            preparation, intent, cleared));
                 }, com.mongodb.TransactionOptions.builder().readConcern(com.mongodb.ReadConcern.SNAPSHOT)
                         .writeConcern(com.mongodb.WriteConcern.MAJORITY.withJournal(true)).build());
             }
@@ -1056,8 +1065,11 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         var row = mapping.orElseThrow();
         var prepared = MongoPipelinePreparationFacts.decode(pipelineId, row, clusterId);
         var decoder = new MongoPipelineIntentStore(connection.client(), database, clusterId, bindings);
+        var decodedIntent = intent.map(decoder::decode);
+        boolean cleared = decodedIntent.filter(
+                intentSnapshot -> MongoPipelinePreparationFacts.completedStopClear(row, prepared, intentSnapshot)).isPresent();
         return Optional.of(new StartSnapshot(pipeline, MongoPipelineStateMappings.decode(pipelineId, row),
-                prepared, intent.map(decoder::decode)));
+                prepared, decodedIntent, cleared));
     }
 
     public Optional<ArtifactStore.ReadableInventory> startPlanningInventory(
