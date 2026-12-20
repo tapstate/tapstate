@@ -451,6 +451,11 @@ final class InProcessServer implements ServerHandle {
                 .filter(owner -> owner.isActive() && belongsToThisServer(owner)).toList(), pipeline);
     }
 
+    void awaitAlertScanReady() {
+        ObservationWorkerFixture.awaitAlertScanReady(refreshedContexts.stream()
+                .filter(owner -> owner.isActive() && belongsToThisServer(owner)).toList());
+    }
+
     /** The real scheduled pass, for a case that controls its storage interleaving. */
     Runnable publishingObservations() {
         return synchronousPublishingPass(convergenceDriver());

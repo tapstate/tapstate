@@ -89,6 +89,8 @@ class SettledStopSkipsClaimIT {
             long obsCountBefore = observations.countDocuments(obsFilter);
             assertThat(obsCountBefore).isPositive();
 
+            Document claimStopped;
+            long obsCountStopped;
             try (var second = InProcessServer.startPrepared(storage,
                     List.of("--" + ServerHandle.PLUGINS_DIRECTORY_SETTING + "=" + plugins,
                             "--tapstate.cluster.workload-claim-renew-interval=1s",
@@ -96,10 +98,7 @@ class SettledStopSkipsClaimIT {
                 var control = new ControlPlane(second.baseUrl());
                 storage.loginAndAwaitBusiness(control);
                 assertThat(second.stopPublishingObservations()).isOne();
-                Await.until("the restarted server alert runtime to finish its initial scan", () -> {
-                    var health = control.alert("health", Map.of());
-                    return health.get("lastEvaluatedAt") != null && !Boolean.TRUE.equals(health.get("degraded"));
-                }, () -> String.valueOf(control.alert("health", Map.of())));
+                second.awaitAlertScanReady();
                 var tick = second.publishingObservations();
                 // Drive ticks past at least one claim retry interval so an earlier startup retry window cannot mask a claim acquisition.
                 long deadline = System.nanoTime() + java.time.Duration.ofMillis(1300).toNanos();
@@ -118,8 +117,38 @@ class SettledStopSkipsClaimIT {
                 assertThat(claimAfter.getDate("leaseUntil")).isEqualTo(claimBefore.getDate("leaseUntil"));
                 assertThat(observations.countDocuments(obsFilter)).isEqualTo(obsCountBefore);
 
-                // If the STOPPED observation is missing after restart, a fresh server must recover publication via claim.
-                assertThat(observations.deleteMany(obsFilter).getDeletedCount()).isEqualTo(obsCountBefore);
+                // Explicit START must break out of the claim-free skip and acquire a fresh actuation claim.
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                Await.until("the restarted pipeline to run again", () -> {
+                    tick.run();
+                    second.awaitConvergenceIdle();
+                    return "RUNNING".equals(control.pipelineStatus(PIPELINE).get("state"));
+                }, () -> String.valueOf(control.pipelineStatus(PIPELINE)));
+
+                var claimStarted = claims.find(claimFilter).first();
+                assertThat(claimStarted).isNotNull();
+                assertThat(claimStarted.getLong("claimGeneration")).isGreaterThan(claimBefore.getLong("claimGeneration"));
+                assertThat(claimStarted.getString("ownerBootId")).isNotEqualTo(claimBefore.getString("ownerBootId"));
+
+                // Stop again, settle, and remove all observations so a third server must recover publication via a fresh claim.
+                control.stop(PIPELINE, false);
+                Await.until("the restarted pipeline to settle as STOPPED/RETAINED again", () -> {
+                    tick.run();
+                    second.awaitConvergenceIdle();
+                    second.awaitStopWorkerIdle(PIPELINE);
+                    var status = control.pipelineStatus(PIPELINE);
+                    return "STOPPED".equals(status.get("state"))
+                            && "STOPPED".equals(status.get("displayState"))
+                            && "RETAINED".equals(status.get("stopState"))
+                            && "STOPPED".equals(status.get("observedState"))
+                            && alerts.countDocuments(pendingAlertFilter) == 0;
+                }, () -> String.valueOf(control.pipelineStatus(PIPELINE)));
+                second.awaitObservationWorkersIdle();
+                claimStopped = claims.find(claimFilter).first();
+                assertThat(claimStopped).isNotNull();
+                obsCountStopped = observations.countDocuments(obsFilter);
+                assertThat(obsCountStopped).isPositive();
+                assertThat(observations.deleteMany(obsFilter).getDeletedCount()).isEqualTo(obsCountStopped);
             }
 
             try (var third = InProcessServer.startPrepared(storage,
@@ -129,6 +158,7 @@ class SettledStopSkipsClaimIT {
                 var control = new ControlPlane(third.baseUrl());
                 storage.loginAndAwaitBusiness(control);
                 assertThat(third.stopPublishingObservations()).isOne();
+                third.awaitAlertScanReady();
                 var tick = third.publishingObservations();
                 Await.until("missing STOPPED observation to trigger recovery publication", () -> {
                     tick.run();
@@ -140,20 +170,8 @@ class SettledStopSkipsClaimIT {
                 }, () -> String.valueOf(control.pipelineStatus(PIPELINE)));
                 var claimRecovered = claims.find(claimFilter).first();
                 assertThat(claimRecovered).isNotNull();
-                assertThat(claimRecovered.getLong("claimGeneration")).isGreaterThan(claimBefore.getLong("claimGeneration"));
-                assertThat(claimRecovered.getString("ownerBootId")).isNotEqualTo(claimBefore.getString("ownerBootId"));
-
-                control.lifecycle(PIPELINE, LifecycleVerb.START);
-                Await.until("the restarted pipeline to run again", () -> {
-                    tick.run();
-                    third.awaitConvergenceIdle();
-                    return "RUNNING".equals(control.pipelineStatus(PIPELINE).get("state"));
-                }, () -> String.valueOf(control.pipelineStatus(PIPELINE)));
-
-                var claimStarted = claims.find(claimFilter).first();
-                assertThat(claimStarted).isNotNull();
-                assertThat(claimStarted.getLong("claimGeneration")).isGreaterThanOrEqualTo(claimRecovered.getLong("claimGeneration"));
-                assertThat(claimStarted.getString("ownerBootId")).isEqualTo(claimRecovered.getString("ownerBootId"));
+                assertThat(claimRecovered.getLong("claimGeneration")).isGreaterThan(claimStopped.getLong("claimGeneration"));
+                assertThat(claimRecovered.getString("ownerBootId")).isNotEqualTo(claimStopped.getString("ownerBootId"));
             }
         }
     }
