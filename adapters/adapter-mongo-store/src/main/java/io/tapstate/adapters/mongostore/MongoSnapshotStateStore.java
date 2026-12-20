@@ -147,6 +147,10 @@ final class MongoSnapshotStateStore implements SnapshotStateStore {
                 .find(session, new Document("_id", id(scope))).first(), scope);
     }
 
+    static boolean hasCaptures(Document orderRow) {
+        return orderRow != null && orderRow.get("captures") instanceof List<?> captures && !captures.isEmpty();
+    }
+
     private static Document validatedOrder(Document row, PipelineIntentScope scope) {
         try {
             if (row==null || !row.keySet().equals(Set.of("_id","formatVersion",ORDER,"previousOrder","retainedFloor","command","captures"))
