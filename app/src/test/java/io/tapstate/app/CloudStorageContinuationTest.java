@@ -649,6 +649,22 @@ class CloudStorageContinuationTest {
             verify(f.states, times(1)).load();
 
             org.springframework.test.util.ReflectionTestUtils.setField(f.root, "recoveryQueued", false);
+            var recoveryFailureType = java.util.Arrays.stream(StorageRoot.class.getDeclaredClasses())
+                    .filter(type -> type.getSimpleName().equals("RecoveryFailure"))
+                    .findFirst().orElseThrow();
+            var ctor = recoveryFailureType.getDeclaredConstructors()[0];
+            ctor.setAccessible(true);
+            clearInvocations(f.states);
+            try {
+                org.springframework.test.util.ReflectionTestUtils.setField(f.root, "recoveryFailure",
+                        ctor.newInstance(null, StorageRuntime.unavailable()));
+            } catch (ReflectiveOperationException e) {
+                throw new AssertionError(e);
+            }
+            f.root.managedRequestAuthentication();
+            verify(f.states, times(1)).load();
+
+            org.springframework.test.util.ReflectionTestUtils.setField(f.root, "recoveryFailure", null);
             clearInvocations(f.states);
             available.set(false);
             f.root.managedRequestAuthentication();

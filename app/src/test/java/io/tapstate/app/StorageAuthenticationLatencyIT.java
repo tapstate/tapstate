@@ -308,9 +308,19 @@ class StorageAuthenticationLatencyIT {
                 assertThat(countConfigAudits(configDb, false)).isEqualTo(2);
                 String cacheIdentityName = SystemCollections.CACHE_IDENTITY.collectionName();
                 assertThat(countCacheCommands(cacheDb, cacheIdentityName, "find")).isZero();
-                assertThat(countCacheCommands(cacheDb, cacheIdentityName, "update")).isZero();
+                assertThat(countCacheUpdates(cacheDb, cacheIdentityName)).isZero();
                 assertThat(countCacheCommands(cacheDb, cacheIdentityName, "aggregate")).isEqualTo(2);
                 assertThat(countCacheCommands(cacheDb, SystemCollections.CLOUD_SESSIONS.collectionName(), "aggregate")).isEqualTo(2);
+
+                resetProfile(cacheDb);
+                var cacheIdentity = SystemCollections.CACHE_IDENTITY.on(cacheDb);
+                try {
+                    cacheIdentity.updateOne(new Document("_id", fixture.identity().get("_id")),
+                            new Document("$set", new Document("authGeneration", fixture.scope.authGeneration())));
+                } finally {
+                    disableProfile(cacheDb);
+                }
+                assertThat(countCacheUpdates(cacheDb, cacheIdentityName)).isEqualTo(1);
 
                 resetProfile(configDb, cacheDb);
                 try {
@@ -322,7 +332,6 @@ class StorageAuthenticationLatencyIT {
                 assertThat(countConfigAudits(configDb, true)).isEqualTo(2);
 
                 var checked = root.managedRequestAuthentication();
-                var cacheIdentity = SystemCollections.CACHE_IDENTITY.on(cacheDb);
                 cacheIdentity.updateOne(new Document("_id", fixture.identity().get("_id")),
                         new Document("$set", new Document("authGeneration", fixture.scope.authGeneration() + 1)));
                 assertThatThrownBy(checked.requireActive()::run)
@@ -379,6 +388,15 @@ class StorageAuthenticationLatencyIT {
             if (command != null && collection.equals(command.get(key))) {
                 count++;
             }
+        }
+        return count;
+    }
+
+    private static long countCacheUpdates(com.mongodb.client.MongoDatabase cacheDb, String collection) {
+        String namespace = cacheDb.getName() + "." + collection;
+        long count = 0;
+        for (var entry : cacheDb.getCollection("system.profile").find(new Document("op", "update").append("ns", namespace))) {
+            count++;
         }
         return count;
     }

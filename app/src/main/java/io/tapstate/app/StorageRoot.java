@@ -775,6 +775,7 @@ final class StorageRoot implements AutoCloseable {
         return phase != Phase.BUSINESS_READY
                 || !runtime.businessStarted()
                 || recoveryQueued
+                || recoveryFailure != null
                 || installationCompletionPending();
     }
 
