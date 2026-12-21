@@ -71,6 +71,39 @@ class ValidationMongoNativeCountIT {
         }
     }
 
+    @Test void aSelectedBatchReadConsumesEverySnapshotBatchIncludingTheShortTail() throws Exception {
+        String configured = System.getProperty("tapstate.pdk.it.mongodb-jar");
+        assumeTrue(configured != null && !configured.isBlank(), "a real MongoDB connector jar is required");
+        var paths = List.of(Path.of(configured));
+        var artifact = new ConnectorIntrospector().introspect(paths);
+        var ref = new ConnectorRef(paths, artifact.className(), artifact.pdkApiVersion(), null, artifact.spec());
+        try (var mongo = new MongoDBContainer(DockerImageName.parse("mongo:7.0"))) {
+            mongo.start();
+            String uri = mongo.getReplicaSetUrl(DATABASE);
+            var connection = new io.tapstate.spi.store.ConnectionConfig("target", "mongodb",
+                    Map.of("uri", uri, "database", DATABASE, "isUri", true));
+            try (var observer = MongoClients.create(uri)) {
+                var db = observer.getDatabase(DATABASE);
+                db.getCollection(COLLECTION).insertMany(java.util.stream.IntStream.range(0, 349)
+                        .mapToObj(id -> new Document("_id", id)).toList());
+                db.runCommand(new Document("profile", 2));
+                try (var reader = new PdkValidationCounts(connection, ref, new PdkValidationCounts.Request(COLLECTION), () -> {})) {
+                    assertThat(reader.countBatch()).isEqualTo(349);
+                    assertThat(reader.drained()).isTrue();
+                }
+                var commands = db.getCollection("system.profile").find().into(new ArrayList<>()).stream()
+                        .map(entry -> entry.get("command", Document.class)).filter(java.util.Objects::nonNull).toList();
+                assertThat(commands).anySatisfy(command -> assertThat(command)
+                        .containsEntry("find", COLLECTION).containsEntry("batchSize", 64).doesNotContainKey("limit"));
+                assertThat(commands).noneMatch(command -> COLLECTION.equals(command.get("count")));
+                // Model discovery may sample rows. No aggregation may compute the count.
+                assertThat(commands).filteredOn(command -> COLLECTION.equals(command.get("aggregate")))
+                        .allSatisfy(command -> assertThat(command.getList("pipeline", Document.class))
+                                .singleElement().satisfies(stage -> assertThat(stage).containsOnlyKeys("$sample")));
+            }
+        }
+    }
+
     private static long count(PdkConnector connector, String table, Map<String, Object> predicate) throws Throwable {
         return connector.underLoader(() -> {
             var command = TapExecuteCommand.create().command("count").params(Map.of(

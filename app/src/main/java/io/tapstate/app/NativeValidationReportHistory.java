@@ -77,7 +77,13 @@ final class NativeValidationReportHistory implements AutoCloseable {
             afterTask=ids.getFirst();var saved=tasks.read(current,afterTask).orElse(null);if(saved==null)return;
             if(saved.closed())return;
             var access=configuration.loadValidationAccess(current,scope,cache,this::requireActive);
-            reconcile(access,node.get(),saved,clock,owners::expireRetained);
+            var currentNode = node.get();
+            if (saved.settings().full().method() == ValidationMethod.FULL_COLUMN
+                    && (!saved.comparison().hasOperatorBindings() || configuration.operatorValidationWritesEnabled())) {
+                var spec = new ValidationRunSpec(saved.comparison(), ValidationMode.FULL, ValidationMethod.FULL_COLUMN);
+                if (access.settledFullHistory(currentNode, saved, spec)) return;
+            }
+            reconcile(access,currentNode,saved,clock,owners::expireRetained);
         }
     }
     static void reconcile(MongoConfigurationDomain.ValidationAccess access,WorkloadClaimFence node,
