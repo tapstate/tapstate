@@ -466,6 +466,7 @@ final class MongoCacheHistoryReset {
         var tables = EnumSet.copyOf(required(scope, validation));
         tables.addAll(MongoCacheClusterHistory.TABLES);
         tables.add(SystemCollections.SRS_CDC_CAPABILITIES);
+        tables.add(SystemCollections.CACHE_CAPTURE_CANCELLATION_RECEIPTS);
         tables.add(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS);
         tables.add(SystemCollections.CACHE_CONNECTOR_ARTIFACT_HOLDINGS);
         tables.add(SystemCollections.CACHE_CONNECTOR_ARTIFACTS);

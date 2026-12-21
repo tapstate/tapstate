@@ -319,7 +319,7 @@ class PipelineDirectPreparationIT {
     }
 
     @Test void freshSharedCaptureRefusesPastTimeBeforeAllocatingAnEpoch() {
-        checkSharedWindow(CLOCK.instant().minusSeconds(1), CLOCK, true);
+        checkSharedWindow(CLOCK.instant().minusSeconds(1), f -> CLOCK);
     }
 
     @Test void theOpeningCheckStillRejectsATimestampThatPassesDuringPreparation() {
@@ -327,11 +327,27 @@ class PipelineDirectPreparationIT {
         var now = CLOCK.instant();
         // Session start and preflight see a future timestamp. Opening sees it in the past.
         when(clock.instant()).thenReturn(now, now, now.plusSeconds(2));
-        checkSharedWindow(now.plusSeconds(1), clock, false);
+        checkSharedWindow(now.plusSeconds(1), f -> clock);
     }
 
-    private static void checkSharedWindow(Instant requested, Clock clock, boolean early) {
+    @Test void aTimestampCanExpireAfterTheFirstCacheReservation() {
+        var now = CLOCK.instant();
+        checkSharedWindow(now.plusSeconds(1), f -> {
+            var clock = mock(Clock.class);
+            var current = new AtomicReference<>(now);
+            // Keep the start valid through every pre-reservation check, regardless of clock read count.
+            when(clock.instant()).thenAnswer(ignored -> {
+                if (SystemCollections.SRS_CHAINS.on(f.cacheDatabase).countDocuments() > 0)
+                    current.set(now.plusSeconds(2));
+                return current.get();
+            });
+            return clock;
+        });
+    }
+
+    private static void checkSharedWindow(Instant requested, java.util.function.Function<Fixture, Clock> testClock) {
         withFixture(f -> {
+            var clock = testClock.apply(f);
             f.configuration.artifacts().save(pipeline("input",true,ReadMode.CDC_ONLY,requested.toString(),null));
             var models=SourceModelSnapshot.capture("flow",List.of(f.source()),f.cache.schemas(f.business(),ACTIVE));
             f.preparer(f.configuration,f.cache).prepare(f.scope,f.inputs());var claims=f.cache.workloadClaims(f.business());
@@ -358,8 +374,14 @@ class PipelineDirectPreparationIT {
                 var reservations = SystemCollections.CAPTURE_PREPARATIONS.on(f.configDatabase).countDocuments();
                 var scopes = SystemCollections.PDK_NOTE_SCOPES.on(f.configDatabase).countDocuments(new Document("ownerKind", "CHAIN"));
                 var chains = SystemCollections.SRS_CHAINS.on(f.cacheDatabase).countDocuments();
-                if (early) assertThat(List.of(reservations, scopes, chains)).containsExactly(0L, 0L, 0L);
-                else System.out.println("Late rejection: preparations=" + reservations + ", scopes=" + scopes + ", chains=" + chains);
+                var origins = SystemCollections.PDK_NOTE_ORIGINS.on(f.configDatabase).countDocuments();
+                var captures = SystemCollections.CACHE_WORKLOAD_CLAIMS.on(f.cacheDatabase)
+                        .countDocuments(new Document("resourceType", "CAPTURE"));
+                var members = SystemCollections.SRS_CONSUMERS.on(f.cacheDatabase).countDocuments();
+                var offsets = SystemCollections.CACHE_SRS_CONSUMER_OFFSETS.on(f.cacheDatabase).countDocuments();
+                assertThat(List.of(reservations, scopes, chains, origins, captures, members, offsets))
+                        .as("capture preparations, CHAIN scopes, SRS chains, origins, CAPTURE claims, consumers, offsets")
+                        .containsExactly(0L, 0L, 0L, 0L, 0L, 0L, 0L);
             } finally {member.shutdown();}
         });
     }

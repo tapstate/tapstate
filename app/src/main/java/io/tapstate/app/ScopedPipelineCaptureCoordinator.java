@@ -1,5 +1,6 @@
 package io.tapstate.app;
 
+import io.tapstate.adapters.mongostore.MongoCaptureCancellation;
 import io.tapstate.adapters.pdk.ConnectorProvisioner;
 import io.tapstate.core.common.FailureFact;
 import io.tapstate.core.common.RetryPolicy;
@@ -204,7 +205,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var legacy = held == null
                 ? LegacySharedCapture.find(scope, resolution, id -> configured.read(stores.scope(), id), consumers)
                 : Optional.<LegacySharedCapture.Retained>empty();
-        var prepared = legacy.map(LegacySharedCapture.Retained::preparation).or(() -> configured.read(stores.scope(),
+        var prepared = legacy.map(LegacySharedCapture.Retained::preparation).or(() -> MongoCaptureCancellation.readForStartup(configured, stores.preparations(), stores.scope(),
                 held == null ? SourceCaptureIdentity.sharedCapture(canonical) : held.captureId()));
         if (prepared.isEmpty()) return result;
         var original = prepared.orElseThrow();
@@ -221,7 +222,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 .orElseThrow(() -> {
                     // An empty inspection can also mean no retained preparation. Recheck the exact reservation.
                     if (original.canonicalChainId().equals(canonical)
-                            && PipelineConnectorExecutions.initialOriginCanBePending(token, original)
+                            && PipelineConnectorExecutions.initialOriginCanBePending(configured, token, original)
                             && configured.guardedBy(guard).read(stores.scope(), original.captureId()).filter(original::equals).isPresent()
                             && notes.open(token.owner()).equals(token)) return new PipelineConnectorExecutions.OriginPending(original, token);
                     return PipelineConnectorExecutions.noteScopeUnavailable();
@@ -802,7 +803,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         var previous = session.selection.previous(reference.binding(), PipelineNode.Purpose.CAPTURE);
         if (shared && previous != null && binding == null) throw refused();
         var opportunity = binding == null || binding.captureId() == null ? null
-                : stores.configuration().read(stores.scope(), binding.captureId()).orElse(null);
+                : MongoCaptureCancellation.readForStartup(stores.configuration(), stores.preparations(), stores.scope(), binding.captureId()).orElse(null);
         boolean switching = previous != null && shared && !binding.chainId().equals(previous.chainId());
         var resolutionBeforePreparation = selected.orElseThrow();
         java.util.function.Supplier<SrsConsumerStore> consumers =
@@ -871,6 +872,9 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         source.identity = identities.apply(definition.id())
                 .filter(identity -> identity.contentHash().equals(session.inputs.sourceHashes().get(source.id))).orElse(null);
         source.prepared = prepared.preparation();
+        if (shared && !session.snapshot && previous == null && issued instanceof CaptureCreationResult.Issued first
+                && first.creation().newSharedHistory() && readStart(pipeline, reference) instanceof StartFrom.At)
+            source.unopened = first.creation();
         source.owner = owner(session, source, prepared,true);
         if (shared) {
             if (source.owner != null && binding != null && source.owner.artifact == null) {
@@ -1191,6 +1195,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
             retained = consumers.progress(context).orElseThrow(ScopedPipelineCaptureCoordinator::refused);
         }
         requireStartWindow(session, source, pipeline, before, retained);
+        source.unopened = null;
         ensureSharedTail(session, source, before, retained, node, artifacts, authored, startupTail);
         if (source.handoff != null) finishArtifactHandoff(session, source,
                 source.srs.chains().load(source.prepared.chainId()).orElseThrow(ScopedPipelineCaptureCoordinator::refused));
@@ -1315,8 +1320,25 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
                 && !retained.ringDoneThrough().keySet().containsAll(source.selected.tables())
                 && (before.epoch() == 0
                         || !before.servingTables().containsAll(source.selected.tables()))) {
-            throw outsideWindow(at, before.retention());
+            var failure = outsideWindow(at, before.retention());
+            if (source.unopened != null && before.epoch() == 0 && source.owner != null)
+                cancelUnopened(session, source);
+            throw failure;
         }
+    }
+
+    private void cancelUnopened(Session session, Source source) {
+        var owner = source.owner;
+        requireOpening(session);
+        owner.require();
+        if (owner.physical != null || owner.configured != null || owner.opener != null
+                || owner.operationAttempt != null || !owner.sessions.equals(Set.of(session.original))
+                || owners.get(owner.prepared.captureId()) != owner) throw refused();
+        // Stop renewal and end this tenure before comparing the exact released CACHE claim.
+        owner.release();
+        owner.ended.set(true);
+        owners.remove(owner.prepared.captureId(), owner);
+        MongoCaptureCancellation.cancel(stores.configuration(), stores.preparations(), source.unopened, owner.fence);
     }
 
     private TapstateException outsideWindow(StartFrom.At at, String retention) {
@@ -1839,6 +1861,7 @@ final class ScopedPipelineCaptureCoordinator implements PipelineCaptureCoordinat
         boolean reportTimeRemaining(){long elapsed=reportClock.getAsLong()-reportDrainStarted;return elapsed>=0&&elapsed<REPORT_DRAIN_NANOS;}
     }
     private static final class Source {
+        FirstCaptureCreation unopened;
         boolean admittedStartup;
         Runnable guard;boolean sampled;SourceBindingSnapshot identity;
         final String id;

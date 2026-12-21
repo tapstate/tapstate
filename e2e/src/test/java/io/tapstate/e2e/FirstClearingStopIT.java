@@ -21,6 +21,9 @@ import io.tapstate.testsupport.DockerGate;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
@@ -75,6 +78,67 @@ class FirstClearingStopIT {
             observeCapture(configuration, documents, "after both starts");
             assertThat(List.of(retry, peer)).as("CDC after first shared window rejection: retry, new reader")
                     .containsExactly("CDC_READY", "CDC_READY");
+        }
+    }
+
+    @Test
+    void aNewReaderStartsAfterTheFirstTimestampExpiresAtOpening(@TempDir Path directory) throws Exception {
+        DockerGate.require();
+        var input = Files.createDirectory(directory.resolve("input"));
+        var output = Files.createDirectory(directory.resolve("output"));
+        FileEndpoints.replaceTable(input.resolve(TABLE + ".csv"), "id,seq\n1,1\n");
+        var staging = ServerHandle.privateStagingDirectory();
+        var clock = new OpeningClock();
+        try (var storage = PreparedNativeStore.create();
+                var context = new org.springframework.boot.builder.SpringApplicationBuilder(io.tapstate.app.Bootstrap.class)
+                        .initializers(application -> application.addBeanFactoryPostProcessor(factory -> {
+                            ((org.springframework.beans.factory.support.BeanDefinitionRegistry) factory).removeBeanDefinition("clock");
+                            factory.registerSingleton("clock", clock);
+                        })).run("--server.address=127.0.0.1", "--server.port=0",
+                                "--tapstate.store.mongo.enabled=true", "--tapstate.store.mongo.uri=" + storage.configurationUri(),
+                                "--tapstate.cluster.id=" + storage.clusterId(), "--tapstate.hz.member-port=0",
+                                "--tapstate.hz.jet.cooperative-thread-count=2",
+                                "--" + ServerHandle.PLUGINS_DIRECTORY_SETTING + "=" + staging,
+                                "--" + ServerHandle.ALSO_ACCEPT_IDS_SETTING + "=" + E2eConnectorJar.CONNECTOR_ID);
+                var documents = new NativeSrsDocuments(storage);
+                var mongo = MongoClients.create(storage.configurationUri())) {
+            var web = (org.springframework.boot.web.server.context.WebServerApplicationContext) context;
+            var control = new ControlPlane(java.net.URI.create("http://127.0.0.1:" + web.getWebServer().getPort()));
+            storage.loginAndAwaitBusiness(control);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            var source = Workspaces.cdcSourceYaml("input", input, List.of(TABLE), Map.of());
+            var target = Workspaces.targetYaml("output", output);
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, clock.requested.toString())));
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+            assertThat(startCdc(control, PIPELINE)).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW.code());
+            assertThat(clock.expiredAtOpening).isTrue();
+            assertNoSharedReservation(storage, documents);
+            var config = mongo.getDatabase(storage.configurationDatabase());
+            assertThat(SystemCollections.CAPTURE_CANCELLATIONS.on(config).countDocuments(new Document("complete", true))).isOne();
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    "peer.tap.yml", sharedCdc("peer", TABLE, "latest")));
+            assertThat(startCdc(control, "peer")).isEqualTo("CDC_READY");
+            assertThat(documents.miningChainIds()).hasSize(1);
+        } finally {
+            ServerHandle.discardStagingDirectory(staging);
+        }
+    }
+
+    // Advance only the opening check. Lease renewal, authentication and the initial preflight keep real time.
+    private static final class OpeningClock extends Clock {
+        final Instant requested = Instant.now().plusSeconds(3600);
+        volatile boolean expiredAtOpening;
+        @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+        @Override public Clock withZone(ZoneId zone) { return Clock.system(zone); }
+        @Override public Instant instant() {
+            if (StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                    frame.getClassName().equals("io.tapstate.app.ScopedPipelineCaptureCoordinator")
+                            && frame.getMethodName().equals("requireStartWindow")))) {
+                expiredAtOpening = true;
+                return requested.plusSeconds(1);
+            }
+            return Instant.now();
         }
     }
 

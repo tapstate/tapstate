@@ -532,6 +532,123 @@ class MongoCapturePreparationsIT {
             assertThat(f.snapshot()).isEqualTo(before);
         });
     }
+    private record Unopened(MongoCaptureStatePreparations.Creation grant, WorkloadClaim old, RequiredNoteScope notes) {}
+
+    private static Unopened reserveUnopened(Fixture f, String id) {
+        var request = f.pipeline(id, CapturePreparation.Mode.SHARED_SRS, Set.of("orders"), Map.of(), AT.toString());
+        var grant = (MongoCaptureStatePreparations.Creation) f.issue(request);
+        var first = f.preparations().createFirst(grant);
+        var owner = f.claims().acquire(first.claim().key(), OWNER, 1, TTL).claim();
+        var context = new SrsConsumerContext(new SrsConsumerKey(first.preparation().chainId(), id, "input"), 1);
+        var consumers = f.domain.srs(f.scope, ACTIVE).consumers();
+        assertThat(consumers.attach(context, 0, Set.of("orders"), request.originalPipeline())).isPresent();
+        var token = f.configuration.requiredNotes().open(MongoCaptureCancellation.owner(first.preparation()));
+        assertThat(f.claims().release(owner)).isTrue();
+        return new Unopened(grant, owner, token);
+    }
+
+    @ParameterizedTest @ValueSource(strings={"before-cache", "lost-reply", "missing-receipt", "wrong-receipt"})
+    void lateWindowCancellationResumesOnlyFromExactFacts(String mode) {
+        withFixture(CapturePreparation.Mode.SHARED_SRS, f -> {
+            var original = reserveUnopened(f, "late");
+            var pending = original.grant().cancellation(WorkloadClaimFence.from(original.old()));
+            var cache = (MongoCaptureCachePreparations) f.preparations();
+            cache.checkUnopened(pending);
+            ((MongoCaptureStatePreparations) f.configuration.capturePreparations()).beginCancellation(pending);
+            if (!mode.equals("before-cache")) cache.removeUnopened(pending);
+            var receipts = SystemCollections.CACHE_CAPTURE_CANCELLATION_RECEIPTS.on(f.cache);
+            try (var reopened = MongoConfigurationDomain.open(f.settings, "cluster-a");
+                    var restarted = MongoCacheDomain.connect(f.connection, Duration.ofSeconds(5), "resume-cancellation")) {
+                var startup = restarted.capturePreparations(f.scope, ACTIVE);
+                assertThatThrownBy(() -> reopened.requiredNotes().prepareSharedOrigin(original.notes(),
+                        new RequiredNoteOrigin("mysql", "a".repeat(64), new byte[]{1}))).isInstanceOf(TapstateException.class);
+                if (mode.endsWith("receipt")) {
+                    if (mode.equals("missing-receipt")) assertThat(receipts.deleteOne(pending.receipt()).getDeletedCount()).isOne();
+                    else assertThat(receipts.updateOne(pending.receipt(), new Document("$set", new Document("digest", "a".repeat(64)))).getModifiedCount()).isOne();
+                    assertThatThrownBy(() -> MongoCaptureCancellation.readForStartup(reopened.capturePreparations(), startup, f.scope, pending.birth().captureId())).isInstanceOf(TapstateException.class);
+                    assertThat(f.controls().countDocuments()).isOne();
+                    return;
+                }
+                assertThat(MongoCaptureCancellation.readForStartup(reopened.capturePreparations(), startup, f.scope, pending.birth().captureId())).isEmpty();
+                assertThat(receipts.find().first()).isEqualTo(pending.receipt());
+                assertThat(f.captureRows()).isEmpty();
+                assertThat(f.controls().countDocuments()).isZero();
+                assertCode(() -> f.preparations().createFirst(original.grant()), IoError.PIPELINE_INTENT_FENCED);
+            }
+        });
+    }
+
+    @ParameterizedTest @ValueSource(strings={"owner", "member", "origin", "progress"})
+    void cancellationCannotEraseChangedAuthorityOrProgress(String change) {
+        withFixture(CapturePreparation.Mode.SHARED_SRS, f -> {
+            var original = reserveUnopened(f, "late");
+            var pending = original.grant().cancellation(WorkloadClaimFence.from(original.old()));
+            var cache = (MongoCaptureCachePreparations) f.preparations();
+            cache.checkUnopened(pending);
+            var config = (MongoCaptureStatePreparations) f.configuration.capturePreparations();
+            if (change.equals("origin")) {
+                var origin = new RequiredNoteOrigin("mysql", "a".repeat(64), new byte[]{1});
+                var notes = f.configuration.requiredNotes();
+                notes.prepareSharedOrigin(original.notes(), origin);
+                assertCode(() -> config.beginCancellation(pending), IoError.NOTE_SCOPE_UNAVAILABLE);
+                assertThat(notes.origin(original.notes())).isEqualTo(origin);
+            } else {
+                config.beginCancellation(pending);
+                if (change.equals("owner")) {
+                    assertThat(f.claims().acquire(original.old().key(), OWNER, 1, TTL).acquired()).isTrue();
+                } else if (change.equals("member")) {
+                    var peer = f.pipeline("peer", CapturePreparation.Mode.SHARED_SRS, Set.of("customers"));
+                    var context = new SrsConsumerContext(new SrsConsumerKey(pending.birth().chainId(), "peer", "input"), 1);
+                    assertThat(f.domain.srs(f.scope, ACTIVE).consumers()
+                            .attach(context, 0, Set.of("customers"), peer.originalPipeline())).isPresent();
+                } else {
+                    var request = original.grant().request();
+                    var context = new SrsConsumerContext(new SrsConsumerKey(pending.birth().chainId(), "late", "input"), 1);
+                    assertThat(f.domain.srs(f.scope, ACTIVE).consumers().startReadingAfter(
+                            context, 1, 0, Map.of("orders", -1L), request.originalPipeline())).isTrue();
+                }
+                var before = f.snapshot();
+                assertCode(() -> cache.removeUnopened(pending), IoError.WORKLOAD_CLAIM_FENCED);
+                assertThat(f.snapshot()).isEqualTo(before);
+            }
+            assertThat(f.controls().countDocuments()).isOne();
+            assertThat(SystemCollections.PDK_NOTE_SCOPES.on(f.config).countDocuments(new Document("ownerKind", "CHAIN"))).isOne();
+            assertThat(SystemCollections.CACHE_CAPTURE_CANCELLATION_RECEIPTS.on(f.cache).countDocuments()).isZero();
+            assertThat(f.captureRows()).hasSize(1);
+        });
+    }
+
+    @Test void cancelledWritersCannotReleaseOrChangeTheNextReadersCapture() {
+        withFixture(CapturePreparation.Mode.SHARED_SRS, f -> {
+            var first = reserveUnopened(f, "late");
+            var stale = WorkloadClaimFence.from(first.old());
+            MongoCaptureCancellation.cancel(f.configuration.capturePreparations(), f.preparations(), first.grant(), stale);
+            var next = reserveUnopened(f, "lateAgain");
+            assertThat(next.notes().generation()).isGreaterThan(first.notes().generation());
+            MongoCaptureCancellation.cancel(f.configuration.capturePreparations(), f.preparations(),
+                    next.grant(), WorkloadClaimFence.from(next.old()));
+            var peer = f.pipeline("peer", CapturePreparation.Mode.SHARED_SRS, Set.of("customers"));
+            var second = f.preparations().createFirst(f.issue(peer));
+            assertThat(second.preparation().preparationId()).isNotEqualTo(first.grant().preparation().preparationId());
+            assertThat(second.claim().key()).isEqualTo(stale.key());
+            var current = f.claims().acquire(stale.key(), OWNER, 1, TTL).claim();
+            assertThat(current.claimGeneration()).isGreaterThan(next.old().claimGeneration());
+            var notes = f.configuration.requiredNotes();
+            var token = notes.open(first.notes().owner());
+            assertThat(token.generation()).isGreaterThan(next.notes().generation());
+            var origin = new RequiredNoteOrigin("mysql", "a".repeat(64), new byte[]{1});
+            assertCode(() -> notes.prepareSharedOrigin(first.notes(), origin), IoError.NOTE_SCOPE_UNAVAILABLE);
+            assertThat(notes.originIfPresent(token)).isEmpty();
+            var chains = f.domain.runtimeSrs(f.scope, ACTIVE).chains();
+            String chain = second.preparation().chainId();
+            assertThatThrownBy(() -> chains.requestTables(chain, Set.of("orders"), stale)).isInstanceOf(TapstateException.class);
+            assertThat(chains.load(chain).orElseThrow().requestedTables()).isEmpty();
+            assertThat(f.claims().release(first.old())).isFalse();
+            assertThat(f.claims().read(stale.key()).orElseThrow().leased()).isTrue();
+            assertThat(notes.prepareSharedOrigin(token, origin)).isEqualTo(origin);
+        });
+    }
+
     @Test void twoIndependentConfigClientsIssueOneGrantForTheSameSharedCapture() {
         withFixture(CapturePreparation.Mode.SHARED_SRS,f -> {
             try(var second=MongoConfigurationDomain.open(f.settings,"cluster-a");var pool=Executors.newFixedThreadPool(2)) {
@@ -1344,11 +1461,15 @@ class MongoCapturePreparationsIT {
         }
         CapturePreparationRequest pipeline(String id,CapturePreparation.Mode mode,Set<String> tables,
                 Map<String, Object> nodeConfig) {
-            ReadMode readMode = mode == CapturePreparation.Mode.SNAPSHOT_ONLY
+            return pipeline(id, mode, tables, nodeConfig, null);
+        }
+        CapturePreparationRequest pipeline(String id, CapturePreparation.Mode mode, Set<String> tables,
+                Map<String, Object> nodeConfig, String start) {
+            ReadMode readMode = start != null ? ReadMode.CDC_ONLY : mode == CapturePreparation.Mode.SNAPSHOT_ONLY
                     ? ReadMode.SNAPSHOT_ONLY : ReadMode.SNAPSHOT_AND_CDC;
             var pipeline = new PipelineResource(id, null,
                     List.of(SourceRef.of("input", mode != CapturePreparation.Mode.DIRECT, nodeConfig)),
-                    null, null, null, new Settings(null, null, null, null, readMode, null), null);
+                    null, null, null, new Settings(null, null, null, null, readMode, start), null);
             configuration.artifacts().create(pipeline);var original=new PipelineIntentScope(scope.clusterId(),scope.bindingVersion(),scope.cacheIncarnation(),id,1);
             configuration.intents().compareAndSet(original,0,new DesiredState(id,PipelineState.RUNNING,CanonicalHash.of(pipeline),false));
             var source=(SourceResource)configuration.artifacts().get("input").orElseThrow();var inputs=PipelinePreparationInputs.of(original,pipeline,Map.of("input",source),Map.of("input",tables));

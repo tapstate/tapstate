@@ -310,6 +310,12 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
     /** Check exact CACHE inputs between CONFIG transactions, before reserving a new shared capture. */
     public static CaptureCreationResult issueSharedCapture(CaptureStatePreparations configuration,
             CaptureCachePreparations cache, CapturePreparationRequest request, String startupChain) {
+        if (startupChain != null) {
+            var scope = request.pipeline();
+            MongoCaptureCancellation.resume(configuration, cache,
+                    new CacheBusinessScope(scope.clusterId(), scope.bindingVersion(), scope.cacheIncarnation()),
+                    io.tapstate.core.model.canonical.SourceCaptureIdentity.sharedCapture(startupChain));
+        }
         try {
             return startupChain == null ? configuration.issueFirstCreate(request)
                     : configuration.issueForStartup(request, startupChain);
@@ -368,6 +374,7 @@ public final class MongoCacheDomain implements io.tapstate.spi.store.PipelineSto
                 && "READY".equals(validation.getString("phase"))) required.addAll(MongoValidationSchema.CACHE);
         var selected = java.util.EnumSet.copyOf(required);
         selected.add(SystemCollections.SRS_CDC_CAPABILITIES);
+        selected.add(SystemCollections.CACHE_CAPTURE_CANCELLATION_RECEIPTS);
         var result = new ArrayList<>(MongoStructureInspection.inspect(database,
                 MongoStructureInspection.namespaces(selected, required, rateRetention), budget));
         var scope = new CacheBusinessScope(auth.clusterId(), auth.bindingVersion(), auth.cacheIncarnation());

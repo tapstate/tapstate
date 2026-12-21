@@ -1,6 +1,20 @@
 {
   "schemaVersion": 1,
   "recoveryProfiles": {
+    "unopened-shared-config": {
+      "goal": "Retain the last cancelled preparation and generation floors without granting a new capture.",
+      "entry": "Resume pending cancellation on shared startup using the original binding, target and exact CACHE receipt. Never backfill missing history.",
+      "prerequisites": [
+        "Original CONFIG authority and matching CACHE target and incarnation. Only a new shared CDC capture rejected before origin and epoch publication qualifies. Retained, replacement and handoff histories remain protected."
+      ]
+    },
+    "unopened-shared-cache": {
+      "goal": "Prove deletion for one exact pending CONFIG cancellation in the current CACHE incarnation.",
+      "entry": "Retry the guarded deletion from intact original facts or replay its matching receipt. Missing rows alone never prove success.",
+      "prerequisites": [
+        "Original CONFIG authority and matching CACHE target and incarnation. Only a new shared CDC capture rejected before origin and epoch publication qualifies. Retained, replacement and handoff histories remain protected."
+      ]
+    },
     "cache-pipeline-node-metrics-v1": {
       "goal": "Retain node observations and the logical graph of each observed execution across process restart in the same admitted CACHE. Loss of the CACHE or of unsealed observations results in visible gaps.",
       "entry": "Prepare both optional collections in the controlled CACHE DDL transaction under the active cluster fence. Read retained graphs and sealed minutes within the original Pipeline scope. Resume collection from the live Job identity and original execution graph. Expose missing observations without reconstructing old samples or changing checkpoint state.",
@@ -1485,6 +1499,14 @@
     }
   },
   "consistencyProfiles": {
+    "unopened-shared-config": {
+      "atomicDomain": "CONFIG",
+      "fencing": "Advance configuration version and compare the exact birth and pristine note scope before freezing the scope. Remove the scope and preparation only after matching CACHE completion. Later grants use higher note and claim generations."
+    },
+    "unopened-shared-cache": {
+      "atomicDomain": "CACHE",
+      "fencing": "Verify the exact capture fence, preparation, sole membership and pristine root and offset in the deletion transaction. Reject progress, additional history and different authority. Replace the receipt only for a subsequent eligible birth."
+    },
     "cache-pipeline-node-metrics-v1": {
       "atomicDomain": "CACHE",
       "fencing": "Verify the active CACHE and original Pipeline claim before committing each bounded telemetry batch. A graph and its first related minute facts are readable from one committed state. Bind immutable graph identity and minute keys to the actual execution attempt. Identical repeats are idempotent and cannot advance the observation or replace a different payload. TTL and retention reads use absolute UTC time. Metrics publication and failure are outside checkpoint, terminal publication and release barriers."
@@ -1819,6 +1841,57 @@
     }
   },
   "resources": [
+    {
+      "id": "mongo.config.capture_cancellations",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CONFIG",
+      "database": "CONFIG",
+      "physicalNames": [
+        "capture_cancellations"
+      ],
+      "responsibility": "Retain the last cancelled preparation and generation floors without granting a new capture.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoCaptureStatePreparations"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoCaptureStatePreparations",
+        "io.tapstate.adapters.mongostore.MongoRequiredNoteStore"
+      ],
+      "recovery": "unopened-shared-config",
+      "consistency": "unopened-shared-config",
+      "growth": "One versioned record per affected capture, replaced on repeated cancellation. Only identity, generations, fences and fixed digests are retained. No payload, settings or retry log.",
+      "evidence": [
+        "app/src/test/java/io/tapstate/app/PipelineDirectPreparationIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCapturePreparationsIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.capture_cancellation_receipts",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "capture_cancellation_receipts"
+      ],
+      "responsibility": "Prove deletion for one exact pending CONFIG cancellation in the current CACHE incarnation.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
+      ],
+      "recovery": "unopened-shared-cache",
+      "consistency": "unopened-shared-cache",
+      "growth": "One versioned record per affected capture, replaced on repeated cancellation. Only identity, generations, fences and fixed digests are retained. No payload, settings or retry log.",
+      "evidence": [
+        "app/src/test/java/io/tapstate/app/PipelineDirectPreparationIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCapturePreparationsIT.java"
+      ]
+    },
     {
       "id": "mongo.cache.pipeline_node_minutes",
       "resourceVersion": 1,
@@ -2797,14 +2870,14 @@
     {
       "id": "mongo.config.pdk_note_scopes",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "pdk_note_scopes"
       ],
-      "responsibility": "Required connector note namespace ownership and clear generations. Alternate exact PIPELINE and CHAIN note namespaces isolate candidate connector startup from retained execution state within the existing owner and generation rules.",
+      "responsibility": "Required connector note namespace ownership and clear generations. Alternate exact PIPELINE and CHAIN note namespaces isolate candidate connector startup from retained execution state within the existing owner and generation rules. Only a proven unopened first shared CDC window refusal can cancel the exact original reservation. CONFIG fences its empty CHAIN namespace and finalizes only against the matching CACHE deletion receipt. The next grant and note generation cannot reuse cancelled authority.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoRequiredNoteStore"
       ],
@@ -3620,14 +3693,14 @@
     {
       "id": "mongo.cache.workload_claims",
       "resourceVersion": 5,
-      "proposalVersion": 13,
+      "proposalVersion": 14,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "workload_claims"
       ],
-      "responsibility": "Runtime NODE/Pipeline/CAPTURE leases, epochs and write fences. Independent VALIDATION ownership per Cluster/Pipeline uses the existing complete lease/generation fence. Its original claim and validation control are born together under an independent CONFIG validation capability and a valid NODE_SESSION. Cancellation and closed-predecessor replacement preserve known counters; ordinary validation admission does not depend on production claims/state and refuses missing original state. A first manual COUNT validation claim may retain a server-timed initial owner and execution lease in the original CACHE birth transaction. Authority requires the same CONFIG preparation to be COMPLETE. For a newly prepared business scope, a reserved singleton record binds this collection to the original scope and preparation operation. Controlled new-scope preparation writes the record with the claim proof version and READY in the original CACHE transaction. Admission that can create claims uses the original session to verify the record before upsert on a protected scope. A legacy scope keeps its prior admission behavior without creating a preparation record. The original sink preparation roster binds optional ordered matchFields per target and checks all entries before admission. The same manifest includes a 64-hex origin digest per explicit selection. A reset after explicit matching carries a full replacement requirement in the same roster. It survives repeated resets and incomplete target preparation until all sync targets have confirmed a clearing snapshot preparation. A prepared explicit sync roster also records its node defaults and override table names. Rebuild the prior inline selections from that layout and ordered receipt fields, then require the original Pipeline hash before a stopped comparison. Missing layout permits legacy inferred keys only when the original hash agrees. A verified change replaces this layout, manifest, authoring hash, READY selections and private capture anchors together under the live Pipeline claim in CACHE. The exact live Pipeline claim serializes Cluster capacity reservation and retirement with execution allocation using its capacity fence. The existing CACHE claim namespace also fences recovery coordination and native membership observations. A matched Pipeline execution advance commits its successor receipt in the same transaction. A completed Pipeline rebuild leaves one bounded pipelineRebuild marker on the Pipeline claim; the next clearing rebuild validates it and replaces it with its own marker in the same CACHE transaction that advances the claim scope and checkpoint. A structurally valid marker whose target is an earlier state generation of the same business scope and Pipeline, on a claim without pipelineRetirement, is tolerated as stale prior-generation history only when its checkpoint epoch, runtime write fence and claim generation are strictly below the live checkpoint and claim and its execution generation is not above the live claim. Only a confirmed clearing operation may ignore such a marker and overwrite it. Ordinary SRS detach and completed-target validation refuse it. Malformed markers or retirement records, a different business scope or Pipeline, a future generation, a current-generation marker with another preparation, and counter inversions remain unreadable. First shared CDC creation following a clearing Stop may accept a changed start point only with original CONFIG proof, exact retained inputs and matching completed CACHE rebuild and first execution fences.",
+      "responsibility": "Runtime NODE/Pipeline/CAPTURE leases, epochs and write fences. Independent VALIDATION ownership per Cluster/Pipeline uses the existing complete lease/generation fence. Its original claim and validation control are born together under an independent CONFIG validation capability and a valid NODE_SESSION. Cancellation and closed-predecessor replacement preserve known counters; ordinary validation admission does not depend on production claims/state and refuses missing original state. A first manual COUNT validation claim may retain a server-timed initial owner and execution lease in the original CACHE birth transaction. Authority requires the same CONFIG preparation to be COMPLETE. For a newly prepared business scope, a reserved singleton record binds this collection to the original scope and preparation operation. Controlled new-scope preparation writes the record with the claim proof version and READY in the original CACHE transaction. Admission that can create claims uses the original session to verify the record before upsert on a protected scope. A legacy scope keeps its prior admission behavior without creating a preparation record. The original sink preparation roster binds optional ordered matchFields per target and checks all entries before admission. The same manifest includes a 64-hex origin digest per explicit selection. A reset after explicit matching carries a full replacement requirement in the same roster. It survives repeated resets and incomplete target preparation until all sync targets have confirmed a clearing snapshot preparation. A prepared explicit sync roster also records its node defaults and override table names. Rebuild the prior inline selections from that layout and ordered receipt fields, then require the original Pipeline hash before a stopped comparison. Missing layout permits legacy inferred keys only when the original hash agrees. A verified change replaces this layout, manifest, authoring hash, READY selections and private capture anchors together under the live Pipeline claim in CACHE. The exact live Pipeline claim serializes Cluster capacity reservation and retirement with execution allocation using its capacity fence. The existing CACHE claim namespace also fences recovery coordination and native membership observations. A matched Pipeline execution advance commits its successor receipt in the same transaction. A completed Pipeline rebuild leaves one bounded pipelineRebuild marker on the Pipeline claim; the next clearing rebuild validates it and replaces it with its own marker in the same CACHE transaction that advances the claim scope and checkpoint. A structurally valid marker whose target is an earlier state generation of the same business scope and Pipeline, on a claim without pipelineRetirement, is tolerated as stale prior-generation history only when its checkpoint epoch, runtime write fence and claim generation are strictly below the live checkpoint and claim and its execution generation is not above the live claim. Only a confirmed clearing operation may ignore such a marker and overwrite it. Ordinary SRS detach and completed-target validation refuse it. Malformed markers or retirement records, a different business scope or Pipeline, a future generation, a current-generation marker with another preparation, and counter inversions remain unreadable. First shared CDC creation following a clearing Stop may accept a changed start point only with original CONFIG proof, exact retained inputs and matching completed CACHE rebuild and first execution fences. Only a proven unopened first shared CDC window refusal can remove the original claim, epoch-zero chain, sole initial membership and empty offset together with a matching cancellation receipt. Later claims advance past the cancelled generation.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCachePipelineRebuilds",
         "io.tapstate.adapters.mongostore.MongoSinkPreparationStore",
@@ -3672,14 +3745,14 @@
     {
       "id": "mongo.cache.srs_chains",
       "resourceVersion": 3,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_chains"
       ],
-      "responsibility": "Capture chain membership, actual source checkpoints, one bounded pending explicit-full model baseline and its monotonic restriction against unproven source-position edits. A shared CDC handoff opens a versioned physical chain from the old consumer's acknowledged source position. A new chain uses its own sequence space and a first serving epoch above the transferred Pipeline order floor. For an original shared chain at epoch zero, the first serving epoch is published only after the same source session initializes and discovers the serving selection, with the live capture claim and current consumer revision still required. Source position sampling and stream delivery follow publication and model preparation. A failure before publication leaves the chain unopened. An opened chain without proof of prior progress continues to refuse automatic reopening.",
+      "responsibility": "Capture chain membership, actual source checkpoints, one bounded pending explicit-full model baseline and its monotonic restriction against unproven source-position edits. A shared CDC handoff opens a versioned physical chain from the old consumer's acknowledged source position. A new chain uses its own sequence space and a first serving epoch above the transferred Pipeline order floor. For an original shared chain at epoch zero, the first serving epoch is published only after the same source session initializes and discovers the serving selection, with the live capture claim and current consumer revision still required. Source position sampling and stream delivery follow publication and model preparation. A failure before publication leaves the chain unopened. An opened chain without proof of prior progress continues to refuse automatic reopening. Only a proven unopened first shared CDC window refusal can remove the original claim, epoch-zero chain, sole initial membership and empty offset together with a matching cancellation receipt. Later claims advance past the cancelled generation.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsChainStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
@@ -3777,14 +3850,14 @@
     {
       "id": "mongo.cache.srs_consumers",
       "resourceVersion": 1,
-      "proposalVersion": 5,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_consumers"
       ],
-      "responsibility": "Original shared chain/Pipeline membership and revisions. Candidate membership protects the new retention window during a handoff. Until CONFIG commits the effective binding, the old membership remains authoritative. After commit release only the old membership of the switching Pipeline. After an exact keeping Stop closes the original execution, disposition of an unpublished candidate proves the current Pipeline claim and the original candidate membership. A same-generation rebuild-protected snapshot retains its original attached membership; an unprotected candidate follows the ordinary fenced detach path. Explicit clearing still owns removal through its rebuild. The subsequent CONFIG settlement is a separate fenced transaction.",
+      "responsibility": "Original shared chain/Pipeline membership and revisions. Candidate membership protects the new retention window during a handoff. Until CONFIG commits the effective binding, the old membership remains authoritative. After commit release only the old membership of the switching Pipeline. After an exact keeping Stop closes the original execution, disposition of an unpublished candidate proves the current Pipeline claim and the original candidate membership. A same-generation rebuild-protected snapshot retains its original attached membership; an unprotected candidate follows the ordinary fenced detach path. Explicit clearing still owns removal through its rebuild. The subsequent CONFIG settlement is a separate fenced transaction. Only a proven unopened first shared CDC window refusal can remove the original claim, epoch-zero chain, sole initial membership and empty offset together with a matching cancellation receipt. Later claims advance past the cancelled generation.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsConsumerStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
@@ -3806,14 +3879,14 @@
     {
       "id": "mongo.cache.srs_consumer_offsets",
       "resourceVersion": 1,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_consumer_offsets"
       ],
-      "responsibility": "Per-consumer durable read, target ACK, snapshot pin and writer facts. A change of physical chain bases its start on that Pipeline's durable sink-acknowledged source token, with the old chain order used solely to choose a safe bound. Each new physical chain has its own read sequence. An unpublished candidate with a proven same-generation rebuild and snapshot, and no registered Pipeline writer, retains its exact pin and progress through a keeping Stop. CACHE verifies the original relation, capture identity, claim and rebuild before reporting retention; CONFIG separately binds the retained connector identity to the Stop revision. No cursor format or write authority is added.",
+      "responsibility": "Per-consumer durable read, target ACK, snapshot pin and writer facts. A change of physical chain bases its start on that Pipeline's durable sink-acknowledged source token, with the old chain order used solely to choose a safe bound. Each new physical chain has its own read sequence. An unpublished candidate with a proven same-generation rebuild and snapshot, and no registered Pipeline writer, retains its exact pin and progress through a keeping Stop. CACHE verifies the original relation, capture identity, claim and rebuild before reporting retention; CONFIG separately binds the retained connector identity to the Stop revision. No cursor format or write authority is added. Only a proven unopened first shared CDC window refusal can remove the original claim, epoch-zero chain, sole initial membership and empty offset together with a matching cancellation receipt. Later claims advance past the cancelled generation.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsConsumerStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
@@ -4403,14 +4476,14 @@
     {
       "id": "mongo.config.capture_preparations",
       "resourceVersion": 2,
-      "proposalVersion": 5,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "capture_preparations"
       ],
-      "responsibility": "One-time CONFIG authority for original capture state creation. An optional connector artifact hash records the exact verified JAR of a version-partitioned shared capture. The canonical source identity still identifies the authored source. A transfer can use a deterministic independent physical capture when a shared candidate cannot prove coverage. For a new shared CDC capture after a clearing Stop, CONFIG verifies a start-point-only change against the completed operation, original closure and current intent before issuing the single-use grant. This does not confer recovery or replacement authority.",
+      "responsibility": "One-time CONFIG authority for original capture state creation. An optional connector artifact hash records the exact verified JAR of a version-partitioned shared capture. The canonical source identity still identifies the authored source. A transfer can use a deterministic independent physical capture when a shared candidate cannot prove coverage. For a new shared CDC capture after a clearing Stop, CONFIG verifies a start-point-only change against the completed operation, original closure and current intent before issuing the single-use grant. This does not confer recovery or replacement authority. Only a proven unopened first shared CDC window refusal can cancel the exact original reservation. CONFIG fences its empty CHAIN namespace and finalizes only against the matching CACHE deletion receipt. The next grant and note generation cannot reuse cancelled authority.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCaptureStatePreparations"
       ],
