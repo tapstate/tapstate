@@ -44,6 +44,18 @@ class PdkValidationSessionTest {
 
     @AfterEach void closeDecoder() { decodeIo.close(); }
 
+    @Test void relationWindowCapsTheDriverWithoutRelaxingAnExistingSmallerLimit() {
+        var ref = new ConnectorRef(List.of(), "io.tapdata.connector.postgres.PostgresConnector", null, null);
+        var connection = new io.tapstate.spi.store.ConnectionConfig("input", "postgres", Map.of("extParams", "?ssl=true"));
+        var full = PdkValidationReads.boundedConnection(connection, ref);
+        var child = PdkValidationReads.boundedConnection(full, ref, PdkValidationReads.RELATION_RESULT_BYTES);
+        assertThat(child.settings().get("extParams")).isEqualTo("?ssl=true&maxResultBuffer=8388608");
+        assertThat(full.settings().get("extParams")).isEqualTo("?ssl=true&maxResultBuffer=16777216");
+        var strict = new io.tapstate.spi.store.ConnectionConfig("input", "postgres", Map.of("extParams", "?maxResultBuffer=50000"));
+        assertThat(PdkValidationReads.boundedConnection(strict, ref, PdkValidationReads.RELATION_RESULT_BYTES)
+                .settings().get("extParams")).isEqualTo("?maxResultBuffer=50000");
+    }
+
     @Test void nativeArrayValuesAreRefusedBeforeAnExpandingCodecCanReadThem(){
         var calls=new AtomicInteger();
         var nativeArray=(java.sql.Array)java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),new Class<?>[]{java.sql.Array.class},
@@ -125,7 +137,14 @@ import java.util.concurrent.TimeoutException;
                             Map<String, Object> row = new java.util.LinkedHashMap<>();
                             row.put("id", 7);
                             row.put("nullable", null);
-                            row.put("opaque", new Object());
+                            if (mode(c).startsWith("number-")) {
+                                row.put("amount", switch (mode(c)) {
+                                    case "number-float" -> Float.valueOf("9007199254740993");
+                                    case "number-exact" -> new java.math.BigDecimal("9007199254740993");
+                                    case "number-custom" -> Integer.valueOf(7);
+                                    default -> Double.valueOf("9007199254740993");
+                                });
+                            } else row.put("opaque", new Object());
                             result.setResults(mode(c).equals("filtered-rows")
                                     ? List.of(Map.of("id",1), Map.of("id",7), Map.of("id",8), Map.of("id",9)) : List.of(row));
                             if (mode(c).equals("callback-thread")) {
@@ -193,7 +212,12 @@ import java.util.concurrent.TimeoutException;
                         table.add(new TapField("id", "integer").tapType(new TapNumber()));
                         table.add(new TapField("nullable", "unknown"));
                         table.add(new TapField("absent", "unknown"));
-                        table.add(new TapField("opaque", "unavailable-driver-type"));
+                        if (mode(c).startsWith("number-")) {
+                            boolean fixed = !mode(c).equals("number-approximate");
+                            table.add(new TapField("amount", fixed ? "decimal(34,9)" : "double")
+                                    .tapType(new TapNumber().fixed(fixed).precision(34).scale(9)));
+                        } else table.add(new TapField("opaque", "unavailable-driver-type"));
+                        if (mode(c).equals("null-fields")) table.setNameFieldMap(null);
                         consumer.accept(List.of(table));
                         if (mode(c).equals("duplicate-model")) {
                             try { consumer.accept(List.of(table)); } catch (RuntimeException ignored) {}
@@ -252,6 +276,146 @@ import java.util.concurrent.TimeoutException;
         }
         assertThat(probe.inits).hasValue(1); assertThat(probe.discoveries).hasValue(1);
         assertThat(probe.queries).hasValue(0); assertThat(probe.stops.get()).isGreaterThanOrEqualTo(1);
+    }
+
+    private PdkValidationReads.PreparedScan direct(Probe probe, ExecutorService io) throws Exception {
+        return new PdkValidationReads.PreparedScan(
+                new io.tapstate.spi.store.ConnectionConfig("input", "fixture", probe.settings()),
+                hashedArtifact(), "c".repeat(64), "records", List.of("id"), PdkValidationReads.ModelScope.STRUCTURAL,
+                () -> {}, io, decodeIo, 2, LIMITS);
+    }
+
+    @Test @org.junit.jupiter.api.Timeout(15)
+    void bothScansDiscoverBeforeDemandAndQueryUsingTheirOwnOriginalSession() throws Exception {
+        var source = new Probe("left", "filtered-rows");
+        var target = new Probe("right", "filtered-rows");
+        var keys = List.of(new ValidationKeyBinding.Component(List.of("id"), ValidationKey.Kind.EXACT_NUMBER,
+                java.util.Set.of("exact-number")));
+        try (var io = Executors.newFixedThreadPool(2); var left = direct(source, io); var right = direct(target, io)) {
+            left.discover();
+            right.discover();
+            assertThat(right.metadata().binding()).isEqualTo(left.metadata().binding());
+            left.confirm(keys);
+            right.confirm(keys);
+            assertThat(source.queries).hasValue(0);
+            assertThat(target.queries).hasValue(0);
+            for (var scan : List.of(left, right)) {
+                int count = 0;
+                while (true) {
+                    var item = scan.next();
+                    if (item.isEmpty()) break;
+                    try (var row = item.orElseThrow()) {
+                        assertThat(row.values().fields()).containsKey("id");
+                        count++;
+                    }
+                }
+                assertThat(count).isEqualTo(4);
+                if (scan == left) assertThat(target.queries).hasValue(0);
+            }
+        }
+        for (var probe : List.of(source, target)) {
+            assertThat(probe.inits).hasValue(1);
+            assertThat(probe.discoveries).hasValue(1);
+            assertThat(probe.queries).hasValue(1);
+            assertThat(probe.stops.get()).isPositive();
+        }
+    }
+
+    @Test @org.junit.jupiter.api.Timeout(15)
+    void rejectedPeerKeyLeavesPreparedSourceUnreadAndBothSessionsReleasable() throws Exception {
+        var source = new Probe("left", "normal");
+        var target = new Probe("right", "normal");
+        try (var io = Executors.newFixedThreadPool(2); var left = direct(source, io); var right = direct(target, io)) {
+            left.discover();
+            right.discover();
+            left.metadata();
+            right.metadata();
+            left.confirm(List.of(new ValidationKeyBinding.Component(List.of("id"), ValidationKey.Kind.EXACT_NUMBER,
+                    java.util.Set.of("exact-number"))));
+            assertThatThrownBy(() -> right.confirm(List.of(new ValidationKeyBinding.Component(
+                    List.of("id"), ValidationKey.Kind.TEXT, java.util.Set.of("object-id")))))
+                    .isInstanceOfSatisfying(TapstateException.class, error -> assertThat(error.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED));
+            for (var scan : List.of(left, right)) {
+                scan.close();
+                scan.workersExited().handle((unused, failure) -> true).toCompletableFuture().get(3, TimeUnit.SECONDS);
+                scan.rowsReleased().toCompletableFuture().get(3, TimeUnit.SECONDS);
+                scan.cleanupCompleted().toCompletableFuture().get(3, TimeUnit.SECONDS);
+            }
+        }
+        assertThat(source.queries).hasValue(0);
+        assertThat(target.queries).hasValue(0);
+    }
+
+    @Test @org.junit.jupiter.api.Timeout(15)
+    void closingDuringKeyAdmissionReleasesTheWorkerWithoutDemand() throws Exception {
+        var probe = new Probe("waiting", "normal");
+        try (var io = Executors.newSingleThreadExecutor(); var scan = direct(probe, io)) {
+            scan.discover();
+            scan.metadata();
+            scan.close();
+            scan.workersExited().handle((ignored, failure) -> true).toCompletableFuture().get(3, TimeUnit.SECONDS);
+            scan.rowsReleased().toCompletableFuture().get(3, TimeUnit.SECONDS);
+            scan.cleanupCompleted().toCompletableFuture().get(3, TimeUnit.SECONDS);
+            assertThat(probe.queries).hasValue(0);
+            assertThat(probe.stops.get()).isPositive();
+        }
+    }
+
+    @Test @org.junit.jupiter.api.Timeout(15)
+    void rejectedDiscoveryNeverInitializesOrLeaksAReader() throws Exception {
+        var probe = new Probe("rejected", "normal");
+        try (var io = Executors.newSingleThreadExecutor(); var scan = direct(probe, io)) {
+            io.shutdown();
+            assertThatThrownBy(scan::discover).isInstanceOfSatisfying(TapstateException.class,
+                    error -> assertThat(error.code()).isEqualTo(ValidationError.READ_FAILED));
+            scan.close();
+            scan.workersExited().toCompletableFuture().get(3, TimeUnit.SECONDS);
+            scan.rowsReleased().toCompletableFuture().get(3, TimeUnit.SECONDS);
+            scan.cleanupCompleted().toCompletableFuture().get(3, TimeUnit.SECONDS);
+            assertThat(probe.inits).hasValue(0);
+            assertThat(probe.queries).hasValue(0);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"number-float", "number-double", "number-exact", "number-approximate",
+            "number-custom", "number-legacy"})
+    void declaredExactColumnsCannotSilentlyCompareRoundedDriverValues(String mode) throws Exception {
+        var probe = new Probe("native", mode);
+        var connection = new io.tapstate.spi.store.ConnectionConfig("input", "fixture", probe.settings());
+        var retained = hashedArtifact();
+        var scope = mode.equals("number-legacy") ? PdkValidationReads.ModelScope.LEGACY
+                : PdkValidationReads.ModelScope.STRUCTURAL;
+        var keys = List.of(new ValidationKeyBinding.Component(List.of("id"), ValidationKey.Kind.EXACT_NUMBER,
+                java.util.Set.of("exact-number")));
+        try (var io = Executors.newSingleThreadExecutor()) {
+            PdkValidationReads.Binding binding;
+            try (var metadata = PdkValidationReads.inspect(connection, retained, "c".repeat(64), "records",
+                    List.of(), scope, () -> {}, io, decodeIo, LIMITS)) {
+                binding = metadata.result().binding();
+            }
+            assertThat(probe.queries).hasValue(0);
+            try (var scan = PdkValidationReads.scan(connection, retained, "c".repeat(64), "records", binding,
+                    keys, true, () -> {}, io, decodeIo, 2, LIMITS)) {
+                if (mode.equals("number-float") || mode.equals("number-double")) {
+                    assertThatThrownBy(scan::next).isInstanceOfSatisfying(TapstateException.class, error -> {
+                        assertThat(error.code()).isEqualTo(ValidationError.CODEC_VALUE_UNAVAILABLE);
+                        assertThat(error.args()).containsEntry("field", "amount").containsEntry("connector", "fixture");
+                    });
+                } else {
+                    try (var row = scan.next().orElseThrow()) {
+                        var amount = (ValidationValues.Typed) row.values().fields().get("amount");
+                        switch (mode) {
+                            case "number-exact" -> assertThat(amount.value()).isEqualTo(new java.math.BigDecimal("9007199254740993"));
+                            case "number-custom" -> assertThat(amount.value()).isEqualTo("native:7");
+                            default -> assertThat(amount.logicalType()).isEqualTo("float64");
+                        }
+                    }
+                    assertThat(scan.next()).isEmpty();
+                }
+            }
+        }
+        assertThat(probe.queries).hasValue(1);
     }
 
     @Test void aSavedModelMismatchIsRejectedBeforeAnyBusinessQuery() throws Exception {
@@ -412,6 +576,59 @@ import java.util.concurrent.TimeoutException;
              }, () -> { })) {
             assertCode(cursor, ValidationError.VALUE_TYPE_UNSUPPORTED);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aMissingFieldMapRejectsTheReadBeforeAnyQuery(boolean clearedDuringAdmission) {
+        var probe = new Probe("fields", clearedDuringAdmission ? "normal" : "null-fields");
+        var admissions = new AtomicInteger();
+        try (var io = Executors.newSingleThreadExecutor();
+             var cursor = scan(probe, io, (model, codecs) -> {
+                 admissions.incrementAndGet();
+                 model.setNameFieldMap(null);
+                 return decoder(model, codecs);
+             }, () -> {})) {
+            assertCode(cursor, ValidationError.READ_PROTOCOL_VIOLATION);
+        }
+        assertThat(admissions).hasValue(clearedDuringAdmission ? 1 : 0);
+        assertThat(probe.queries).hasValue(0);
+        assertThat(probe.stops.get()).isPositive();
+    }
+
+    @Test void losingASortFieldDuringAdmissionPreventsTheQuery() {
+        var probe = new Probe("changed", "normal");
+        try (var io = Executors.newSingleThreadExecutor();
+             var cursor = scan(probe, io, (model, codecs) -> {
+                 var decoded = decoder(model, codecs);
+                 var changed = new java.util.LinkedHashMap<>(model.getNameFieldMap());
+                 assertThat(changed.remove("id")).isNotNull();
+                 model.setNameFieldMap(changed);
+                 return decoded;
+             }, () -> {})) {
+            assertCode(cursor, ValidationError.READ_PROTOCOL_VIOLATION);
+        }
+        assertThat(probe.queries).hasValue(0);
+    }
+
+    @Test @org.junit.jupiter.api.Timeout(15)
+    void aMissingPreparedSortKeyIsVisibleToThePairBeforeConfirmation() throws Exception {
+        var probe = new Probe("missing", "normal");
+        try (var io = Executors.newSingleThreadExecutor();
+             var scan = new PdkValidationReads.PreparedScan(
+                     new io.tapstate.spi.store.ConnectionConfig("input", "fixture", probe.settings()),
+                     hashedArtifact(), "c".repeat(64), "records", List.of("gone"), PdkValidationReads.ModelScope.STRUCTURAL,
+                     () -> {}, io, decodeIo, 2, LIMITS)) {
+            scan.discover();
+            assertThat(scan.metadata().model().fields()).extracting(field -> field.name()).doesNotContain("gone");
+            var key = new ValidationKeyBinding.Component(List.of("gone"), ValidationKey.Kind.EXACT_NUMBER,
+                    java.util.Set.of("exact-number"));
+            assertThatThrownBy(() -> scan.confirm(List.of(key))).isInstanceOfSatisfying(TapstateException.class, error -> {
+                assertThat(error.code()).isEqualTo(ValidationError.RULE_UNSUPPORTED);
+                assertThat(error.args()).containsEntry("field", "gone").containsEntry("rule", "key-model-unknown");
+            });
+        }
+        assertThat(probe.queries).hasValue(0);
     }
 
     @Test void missingProjectedModelFieldFailsBeforeAdmissionOrQuery() {

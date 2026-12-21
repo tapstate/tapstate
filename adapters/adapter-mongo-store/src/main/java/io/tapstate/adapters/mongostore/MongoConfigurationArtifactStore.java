@@ -431,15 +431,21 @@ public final class MongoConfigurationArtifactStore implements ArtifactStore {
                 Map.of("field","selection.pipeline"),null);
         var required=new java.util.LinkedHashSet<String>();required.add(pipeline.id());long traversal=0;
         var defaults=io.tapstate.core.dsl.ValidationDeclarations.Limits.defaults();
+        String managedSource=null;
         for(var output:selection.outputIds()){
             long remaining=8L*1024*1024-traversal;if(remaining<=0)throw validationInputLimit();
             var inspection=io.tapstate.core.dsl.ValidationDeclarations.inspect(pipeline,snapshot,
-                    new io.tapstate.core.dsl.ValidationDeclarations.Output(io.tapstate.core.dsl.ValidationDeclarations.OutputKind.SYNC,output),
+                    io.tapstate.core.dsl.ValidationDeclarations.selectedOutput(pipeline,snapshot,output),
                     new io.tapstate.core.dsl.ValidationDeclarations.Limits(defaults.nodes(),defaults.references(),defaults.routes(),defaults.depth(),Math.min(defaults.metadataBytes(),remaining)));
             traversal+=inspection.accountedMetadataBytes();required.addAll(inspection.requiredResourceIds());
+            if(inspection.output().kind()==io.tapstate.core.dsl.ValidationDeclarations.OutputKind.VIEW){
+                managedSource=bindings.loadForTransaction(session).orElseThrow(MongoValidationPreparations::fenced).defaultSourceId();
+                if(!(snapshot.get(managedSource) instanceof SourceResource))throw unreadable("validation","view-store");
+                required.add(managedSource);
+            }
         }
         hashes.keySet().retainAll(required);canonical.keySet().retainAll(required);
-        return new io.tapstate.spi.store.ValidationTaskStore.DeclarationInputs(selection,configurationRevision,hashes,canonical,parentGeneration);
+        return new io.tapstate.spi.store.ValidationTaskStore.DeclarationInputs(selection,configurationRevision,hashes,canonical,parentGeneration,managedSource);
     }
 
     private static TapstateException validationInputLimit() {

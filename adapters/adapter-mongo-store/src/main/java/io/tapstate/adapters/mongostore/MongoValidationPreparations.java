@@ -172,6 +172,25 @@ final class MongoValidationPreparations {
             var owner = owner(); var store = new MongoValidationAdmissionStore(owner.client, owner.database, owner.clusterId, owner.active, this);
             return store.transaction(session -> store.savedDelayInTransaction(session, start, change.schedulingRevision(), change.commandId(), change.firstCheckDelayMillis()));
         }
+        // Check the immutable run and the current permission in the same CONFIG snapshot.
+        // Each side of the CACHE transaction obtains a new snapshot, including after an unknown write.
+        boolean requireDirectStart(io.tapstate.spi.store.ValidationControlStore.Run run, boolean born) {
+            var start = run.admission();
+            if (permission == null || manualCount() || start == null || !pipelineId().equals(start.task().pipelineId())
+                    || !owner().clusterId.equals(start.task().clusterId())) throw fenced();
+            var owner = owner();
+            var store = new MongoValidationAdmissionStore(owner.client, owner.database, owner.clusterId, owner.active, this);
+            return owner.transaction(session -> {
+                MongoValidationSchema.requireMutationReady(owner.database, session);
+                var mapping = owner.mapping(session, pipelineId());
+                var state = owner.state(mapping, pipelineId());
+                requireSubject(state, subject);
+                owner.requireBinding(session, subject.scope());
+                owner.requireDefinition(session, pipelineId(), mapping);
+                if (state.phase() != Phase.COMPLETE || state.closingOperationId() != null) throw fenced();
+                return store.requireDirectStart(session, start, run.snapshot(), born);
+            });
+        }
         boolean requireRunSnapshot(io.tapstate.spi.store.ValidationReportAdmission.Start start, io.tapstate.core.validation.ValidationRunSpec snapshot) {
             if (start == null || !pipelineId().equals(start.task().pipelineId()) || !owner().clusterId.equals(start.task().clusterId())) throw fenced();
             var owner = owner(); var store = new MongoValidationAdmissionStore(owner.client, owner.database, owner.clusterId, owner.active, this);
