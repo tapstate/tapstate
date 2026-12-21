@@ -110,6 +110,24 @@ class ANestOrAJoinIsWorkedOutLikeAnyStepTest {
         assertThat(shape.inputKeysOf("w")).isEqualTo(Map.of("orders", List.of("id")));
     }
 
+    @Test
+    void onlyTheReplicaWriterReceivesItsSelectedOutputKey() {
+        var pipeline = new PipelineResource("p", null, List.of(SourceRef.bare("orders"), SourceRef.bare("customers")),
+                List.of(join(null)), null, null, null, null);
+        var graph = new ExecutionShapes.Graph(ref -> List.of(((FromRef.Literal) ref).ref()),
+                Map.of("orders", "orders", "customers", "customers"),
+                Map.of("orders", List.of("id"), "customers", List.of("id")),
+                Map.of("j", List.of("order_id")), Map.of(), Map.of());
+        var selected = new io.tapstate.runtime.engine.SinkTarget("orders", List.of("order_id"),
+                io.tapstate.runtime.engine.SinkTarget.MatchMode.UNCOORDINATED_UNIQUE);
+        var sinks = List.of(new ExecutionShapes.Sink("out", null, Map.of("j", selected)));
+        var replica = ExecutionShapes.of("p", pipeline, 1, ParallelismBudget.DEFAULTS, graph, sinks, true);
+        assertThat(replica.nodes().get("out").scope()).isEqualTo(NodeParallelism.Scope.TOTAL_ONE);
+        assertThat(replica.sinkTargets()).isEmpty();
+        var ordinary = ExecutionShapes.of("p", pipeline, 1, ParallelismBudget.DEFAULTS, graph, sinks, false);
+        assertThat(ordinary.sinkTargets().get("out")).containsEntry("j", selected);
+    }
+
     private static Step nest(ExecutionSpec execution) {
         TransformBody body = new TransformBody.Nest(null, null,
                 new NestRoot("o", List.of("id"), null, null, List.of()));

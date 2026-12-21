@@ -43,13 +43,20 @@ final class MongoCachePipelineRetirements implements PipelineCacheRetirements {
     private final CacheBusinessScope business;
     private final Runnable active;
     private final MongoStructureProof structures;
+    private final java.util.function.Function<String, java.security.PublicKey> joinTrust;
 
     MongoCachePipelineRetirements(MongoClient client, MongoDatabase database, CacheBusinessScope business, Runnable active) {
-        this(client, database, business, active, null);
+        this(client, database, business, active, null, null);
     }
 
     MongoCachePipelineRetirements(MongoClient client, MongoDatabase database, CacheBusinessScope business, Runnable active,
             MongoStructureProof structures) {
+        this(client, database, business, active, structures, null);
+    }
+
+    MongoCachePipelineRetirements(MongoClient client, MongoDatabase database, CacheBusinessScope business, Runnable active,
+            MongoStructureProof structures, java.util.function.Function<String, java.security.PublicKey> joinTrust) {
+        this.joinTrust = joinTrust;
         this.client = Objects.requireNonNull(client);
         this.database = Objects.requireNonNull(database);
         this.business = Objects.requireNonNull(business);
@@ -148,6 +155,7 @@ final class MongoCachePipelineRetirements implements PipelineCacheRetirements {
                 claim.executionGeneration(), claim.topologyRevision());
         long epoch = state.getLong(EPOCH) + 1;
         long write = state.getLong(RUNTIME_WRITE_FENCE) + 1;
+        MongoJoinResultStore.retirement(session, database, scope, joinTrust, true);
         String hash = MongoOperatorInventory.retireDeletion(session, database, original, retiredClaim, epoch, write, target.row());
         var retired = new PipelineRetiredState(scope, original.request().operationId(), retiredClaim, epoch, write,
                 original.previousPreparation().preparationId(), hash);
@@ -209,6 +217,9 @@ final class MongoCachePipelineRetirements implements PipelineCacheRetirements {
         }
         checks.put(SystemCollections.DIRECT_CHANNEL_OFFSETS.collectionName(), new Document("_id.scope.pipelineId", scope.pipelineId()));
         checks.put(SystemCollections.DIRECT_BATCHES.collectionName(), new Document("_id.channel.scope.pipelineId", scope.pipelineId()));
+        for (var table : MongoCacheMetadataStructure.NEST_LOAD_TABLES) {
+            checks.put(table.collectionName(), new Document("_id.scope.pipelineId", scope.pipelineId()));
+        }
         checks.put(SystemCollections.CACHE_NEST_SHAPES.collectionName(), new Document("_id.scope.pipelineId", scope.pipelineId()));
         checks.put(SystemCollections.CACHE_SINK_PREPARATIONS.collectionName(), new Document("_id.scope.pipelineId", scope.pipelineId()));
         checks.put(SystemCollections.CACHE_SNAPSHOT_ORDERS.collectionName(), new Document("_id.pipelineId", scope.pipelineId()));

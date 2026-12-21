@@ -16,5 +16,10 @@ public record ManagedAuthenticationContext(CloudAuthenticationService service, R
             if (selected != null) selected.requireActive().run();
             return selected;
         }
+
+        /** Returns the selected owner using request-scoped checks for read-only HTTP endpoints. */
+        default ManagedAuthenticationContext currentReadOnly() {
+            return currentActive();
+        }
     }
 }

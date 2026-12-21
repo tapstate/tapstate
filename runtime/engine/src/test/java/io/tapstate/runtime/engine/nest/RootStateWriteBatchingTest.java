@@ -713,6 +713,158 @@ class RootStateWriteBatchingTest {
         assertThat(scans[0]).isEqualTo(1);
     }
 
+    @Test void aReplicaSnapshotWaveUsesOneOrderedReadForItsTargetAndStoredChildren() throws Exception {
+        RecordingStore durable = new RecordingStore();
+        Fixture f = arrayFixture(durable, true);
+        var snapshotOrder = io.tapstate.core.event.SourceOrder.snapshotRow(1);
+        var first = row("item_id", 42L, "order_id", 0, "line_no", 2);
+        var duplicate = row("item_id", 43L, "order_id", 0, "line_no", 2);
+        var last = row("item_id", 41L, "order_id", 0, "line_no", 1);
+        var childPosition = new ChainPosition(snapshotOrder, "child-seam");
+        var reads = new ArrayList<List<Object>>();
+        f.assembler.withReplicaSnapshotRows(roots -> {
+            reads.add(roots.stream().map(root -> root.after().get("order_id")).toList());
+            return java.util.Optional.of(List.of(first, duplicate, last).stream().map(child -> new NestBinding.SnapshotChild(1,
+                    Envelope.read(1, "item", child, null)
+                            .withOrder(snapshotOrder).withPositions(Map.of("item", childPosition)))).toList());
+        });
+
+        TestInbox rootRows = f.inbox(2, false);
+        f.assembler.process(0, rootRows);
+        assertThat(rootRows).isEmpty();
+        assertThat(reads).containsExactly(List.of(0, 1));
+        var documents = f.drain();
+        assertThat(documents).hasSize(2);
+        assertThat(documents.getFirst().after().get("lines")).isEqualTo(List.of(first, last));
+        assertThat(documents.getLast().after().get("lines")).isEqualTo(List.of());
+        assertThat(documents.getFirst().positions()).containsEntry("item", childPosition);
+
+        Fixture reopened = arrayFixture(durable, true);
+        var updates = new TestInbox();
+        var updated = row("item_id", 42L, "order_id", 0, "line_no", 2, "quantity", 7);
+        updates.add(Envelope.update(2, "item", first, updated, null)
+                .withOrder(new io.tapstate.core.event.SourceOrder(1, 1)));
+        reopened.assembler.process(1, updates);
+        assertThat(reopened.drain()).singleElement().satisfies(document ->
+                assertThat(document.after().get("lines")).isEqualTo(List.of(updated, last)));
+    }
+
+    @Test void protectedSnapshotOutputCanLandWhileTheStateReceiptIsPending() throws Exception {
+        var store = new RecordingStore();
+        var f = arrayFixture(store, true);
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var protectedRows = new java.util.concurrent.atomic.AtomicInteger();
+        var confirmed = new java.util.concurrent.atomic.AtomicBoolean();
+        store.beforeBatch = () -> {
+            assertThat(protectedRows.get()).isEqualTo(2);
+            entered.countDown();
+            try {
+                if (!release.await(5, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("state stall");
+            } catch (InterruptedException interrupted) {
+                throw new AssertionError(interrupted);
+            }
+        };
+        f.assembler.withReplicaSnapshotRows(new NestBinding.ReplicaSnapshotRows() {
+            @Override public java.util.Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                return java.util.Optional.of(List.of());
+            }
+            @Override public NestBinding.SnapshotWrites writes() {
+                return documents -> {
+                    protectedRows.set(documents.size());
+                    return () -> confirmed.set(true);
+                };
+            }
+        });
+        try {
+            f.feed(2, false);
+            assertThat(entered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThat(f.drain()).hasSize(2);
+            assertThat(confirmed).isFalse();
+            assertThat(store.durable).isEmpty();
+        } finally {
+            release.countDown();
+            f.assembler.close();
+        }
+        assertThat(confirmed).isTrue();
+        assertThat(store.durable).hasSize(2);
+    }
+
+    @Test void anOversizedReplicaWaveRetriesSmallerRootGroupsWithoutSubmittingTheLargerWave() throws Exception {
+        Fixture f = arrayFixture(new RecordingStore(), true);
+        var reads = new ArrayList<List<Object>>();
+        f.assembler.withReplicaSnapshotRows(roots -> {
+            reads.add(roots.stream().map(root -> root.after().get("order_id")).toList());
+            if (roots.size() > 1) return java.util.Optional.empty();
+            var root = roots.getFirst();
+            return java.util.Optional.of(List.of(new NestBinding.SnapshotChild(1, Envelope.read(1,
+                    "item", row("item_id", 42L, "order_id", root.after().get("order_id"), "line_no", 2), null)
+                    .withOrder(at(1)))));
+        });
+        f.feed(2, false);
+        assertThat(reads).containsExactly(List.of(0, 1), List.of(0), List.of(1));
+        assertThat(f.drain()).hasSize(2).allSatisfy(document ->
+                assertThat(document.after()).containsEntry("lines", List.of(row("item_id", 42L,
+                        "order_id", document.after().get("order_id"), "line_no", 2))));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,true", "true,true", "false,false", "true,false"})
+    void aCoveredChildSnapshotBoundWaitsForTheRootBound(boolean empty, boolean childArrivesFirst) throws Exception {
+        Fixture f = new Fixture(ARRAY_TREE, NestSendPolicy.within(0), 1,
+                new RecordingStore(), true, NestClock.SYSTEM);
+        f.assembler.withReplicaSnapshotRows(new NestBinding.ReplicaSnapshotRows() {
+            @Override public java.util.Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                return java.util.Optional.of(List.of());
+            }
+            @Override public Set<Integer> coveredOrdinals() { return Set.of(1); }
+        });
+        var snapshot = io.tapstate.core.event.SourceOrder.snapshotRow(1);
+        var rootBound = new Watermark(FrontierOrders.pack("order", snapshot), f.axes.axisOf("order"));
+        var childBound = new Watermark(FrontierOrders.pack("item", snapshot), f.axes.axisOf("item"));
+        if (childArrivesFirst) {
+            assertThat(f.assembler.tryProcessWatermark(1, childBound)).isTrue();
+            assertThat(f.drainRaw()).isEmpty();
+        }
+        if (!empty) {
+            var rows = new TestInbox();
+            rows.add(Envelope.read(0, "order", row("order_id", 0, "cust_ref", "C1"), null).withOrder(snapshot));
+            f.assembler.process(0, rows);
+            assertThat(rows).isEmpty();
+        }
+        List<Object> items = new ArrayList<>();
+        boolean accepted = false;
+        for (int attempt = 0; attempt < 4 && !accepted; attempt++) {
+            accepted = f.assembler.tryProcessWatermark(0, rootBound);
+            items.addAll(f.drainRaw());
+        }
+        assertThat(accepted).isTrue();
+        if (!childArrivesFirst) {
+            assertThat(items).noneMatch(Watermark.class::isInstance);
+            accepted = false;
+            for (int attempt = 0; attempt < 4 && !accepted; attempt++) {
+                accepted = f.assembler.tryProcessWatermark(1, childBound);
+                items.addAll(f.drainRaw());
+            }
+            assertThat(accepted).isTrue();
+        }
+        assertThat(items).endsWith(childBound, rootBound).hasSize(empty ? 2 : 3);
+        if (!empty) assertThat(items.getFirst()).isInstanceOf(Envelope.class);
+    }
+
+    @Test void aFailedReplicaSnapshotStateWriteDoesNotConsumeRootsOrEmitDocuments() throws Exception {
+        RecordingStore durable = new RecordingStore();
+        Fixture f = arrayFixture(durable, true);
+        f.assembler.withReplicaSnapshotRows(roots -> java.util.Optional.of(List.of(new NestBinding.SnapshotChild(1,
+                Envelope.read(1, "item", row("item_id", 42L, "order_id", 0, "line_no", 2), null).withOrder(at(1))))));
+        durable.failBatch = true;
+        TestInbox rootRows = f.inbox(2, false);
+        assertThatThrownBy(() -> f.assembler.process(0, rootRows)).isInstanceOf(IllegalStateException.class)
+                .hasMessage("state batch failed");
+        assertThat(rootRows).hasSize(2);
+        assertThat(f.drainRaw()).isEmpty();
+    }
+
     @Test void childWaveRetainsTheLatestVersionOfARepeatedLine() throws Exception {
         Fixture f = arrayFixture(new RecordingStore(), false);
         TestInbox lines = lineRows(2);
@@ -1131,6 +1283,7 @@ class RootStateWriteBatchingTest {
         final List<Integer> batches = new ArrayList<>();
         final List<Long> batchBytes = new ArrayList<>();
         final List<List<Object>> batchReadKeys = new ArrayList<>();
+        Runnable beforeBatch = () -> {};
         boolean failReadBatch;
         int singleWrites;
         int singleReads;
@@ -1160,6 +1313,7 @@ class RootStateWriteBatchingTest {
         }
         @Override public void save(Object key, RootAssembly state) { singleWrites++; persist(key, state); }
         @Override public void saveAll(Map<Object, RootAssembly> states, Set<Object> firstFilings) {
+            beforeBatch.run();
             batches.add(states.size());
             batchBytes.add(states.values().stream().mapToLong(StateWaveSize::of).sum());
             if (failBatch || failuresLeft > 0) {

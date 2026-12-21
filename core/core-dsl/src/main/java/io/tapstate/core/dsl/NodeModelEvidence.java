@@ -11,6 +11,8 @@ import io.tapstate.core.model.WriteMode;
 import io.tapstate.core.sql.Expr;
 import io.tapstate.core.sql.Expressions;
 import io.tapstate.core.sql.JoinPlan;
+import io.tapstate.core.sql.JoinKind;
+import io.tapstate.core.sql.JoinTree;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -339,35 +341,86 @@ public record NodeModelEvidence(Map<String, Field> fields, List<Candidate> ident
         return byAlias;
     }
 
-    /** The join driver projects at most one row per fact. A dimension alias never identifies that row. */
     private static NodeModelEvidence joined(JoinPlan plan, List<Input> inputs) {
-        var byAlias = inputsByAlias(inputs);
-        var aliases = new LinkedHashMap<String, NodeModelEvidence>();
-        plan.from().sources().forEach(source -> aliases.put(source.name(), byAlias.get(source.declared())));
-        var fact = plan.factSource();
+        return joined(plan, inputsByAlias(inputs), false);
+    }
+
+    /** A replica writer verifies logical scalar keys at the projection and destination boundaries.
+     * Generic transforms still require unchanged runtime carriers for provenance. */
+    public static NodeModelEvidence replicaJoin(JoinPlan plan, Map<String, NodeModelEvidence> inputs) {
+        return joined(plan, inputs, true);
+    }
+
+    private static NodeModelEvidence joined(JoinPlan plan, Map<String, NodeModelEvidence> inputs, boolean logical) {
+        var fact = plan.factSource().name();
         var fields = new LinkedHashMap<String, Field>();
-        var copies = new LinkedHashMap<String, List<String>>();
+        var copies = new LinkedHashMap<String, Map<String, List<String>>>();
+        var joins = new LinkedHashMap<String, List<JoinTree.Join>>();
+        collectJoins(plan.from(), joins);
         for (var column : plan.outputFields()) {
             var field = new Field(column.type(), column.nullable() ? Nullability.MAY_BE_NULL : Nullability.NON_NULL,
                     Presence.REQUIRED, null);
             if (column.from() instanceof Expr.Column read) {
-                var relation = aliases.get(read.ref().source());
+                var alias = read.ref().source();
+                var relation = inputs.get(alias);
                 var original = relation == null ? null : relation.fields.get(read.ref().column());
                 if (original != null) {
-                    boolean fromFact = read.ref().source().equals(fact.name());
-                    if (original.origin != null && Expressions.preservesColumnCarrier(original.type, column.type())) {
-                        field = new Field(column.type(), fromFact ? original.nullability : field.nullability, Presence.REQUIRED, original.origin);
-                        if (fromFact) copies.computeIfAbsent(read.ref().column(), ignored -> new ArrayList<>()).add(column.name());
-                    } else if (fromFact && original.nullability == Nullability.NON_NULL) {
-                        field = new Field(column.type(), Nullability.NON_NULL, Presence.REQUIRED, null);
+                    boolean required = alias.equals(fact) || joins.containsKey(alias)
+                            && joins.get(alias).getFirst().kind() == JoinKind.INNER;
+                    boolean direct = Expressions.preservesColumnCarrier(original.type, column.type());
+                    boolean scalar = original.type == column.type()
+                            && (column.type() == TapstateType.INT64 || column.type() == TapstateType.STRING);
+                    field = new Field(column.type(), required ? original.nullability : field.nullability,
+                            Presence.REQUIRED, direct ? original.origin : null);
+                    if (required && original.origin != null && (logical ? scalar : direct)) {
+                        copies.computeIfAbsent(alias, ignored -> new LinkedHashMap<>())
+                                .computeIfAbsent(read.ref().column(), ignored -> new ArrayList<>()).add(column.name());
                     }
                 }
             }
             fields.put(column.name(), field);
         }
-        var source = aliases.get(fact.name());
-        return new NodeModelEvidence(fields, source == null ? List.of() : project(source.identities, copies),
-                source == null ? Reason.OPERATOR_IDENTITY_UNPROVEN : source.uncertainty);
+        var source = inputs.get(fact);
+        if (source == null) return new NodeModelEvidence(fields, List.of(), Reason.OPERATOR_IDENTITY_UNPROVEN);
+        var keys = project(source.identities, copies.getOrDefault(fact, Map.of()));
+        for (var entry : joins.entrySet()) {
+            var dimension = inputs.get(entry.getKey());
+            var branches = entry.getValue();
+            if (dimension != null && branches.size() == 1 && singleMatch(branches.getFirst(), dimension)) continue;
+            // A nullable side cannot supply a universally present component. An OR can match
+            // distinct rows even when each of its alternatives covers a unique key.
+            var part = dimension == null ? null : project(dimension.identities,
+                    copies.getOrDefault(entry.getKey(), Map.of())).stream()
+                    .filter(key -> key.unavailable == null).findFirst().orElse(null);
+            var expanded = new ArrayList<Candidate>();
+            for (var key : keys) {
+                var names = new ArrayList<>(key.outputNames);
+                var reason = key.unavailable;
+                if (part != null) names.addAll(part.outputNames);
+                else if (reason == null) reason = Reason.OPERATOR_IDENTITY_UNPROVEN;
+                expanded.add(new Candidate(key.source, key.table, key.sourceIdentity, key.expansions, names, reason));
+            }
+            keys = expanded;
+        }
+        return new NodeModelEvidence(fields, keys, source.uncertainty);
+    }
+
+    private static void collectJoins(JoinTree tree, Map<String, List<JoinTree.Join>> joins) {
+        if (!(tree instanceof JoinTree.Join join)) return;
+        collectJoins(join.left(), joins);
+        if (join.right() instanceof JoinTree.Source source)
+            joins.computeIfAbsent(source.declared(), ignored -> new ArrayList<>()).add(join);
+    }
+
+    private static boolean singleMatch(JoinTree.Join join, NodeModelEvidence dimension) {
+        var columns = new LinkedHashSet<String>();
+        for (var pair : join.on()) {
+            var field = dimension.fields.get(pair.right().column());
+            if (field != null && (field.type == TapstateType.INT64 || field.type == TapstateType.STRING
+                    || field.type == TapstateType.BOOLEAN)) columns.add(pair.right().column());
+        }
+        return dimension.identities.stream().anyMatch(key -> key.unavailable == null
+                && key.outputNames.stream().allMatch(component -> component.stream().anyMatch(columns::contains)));
     }
 
     static List<Candidate> project(List<Candidate> input, Map<String, List<String>> copies) {

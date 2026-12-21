@@ -37,6 +37,20 @@ class CurrentUserNativeContextTest {
         assertThatThrownBy(()->controller.current(request())).isInstanceOfSatisfying(TapstateException.class,error->assertThat(error.code()).isEqualTo(CloudAuthenticationService.unavailable().code()));
         verifyNoInteractions(legacy);
     }
+    @Test void emailUsesReadOnlyProviderWithoutCallingFullPublicationCheck(){
+        var nativeService=mock(CloudAuthenticationService.class);var fullService=mock(CloudAuthenticationService.class);var legacy=mock(CloudAuthenticationService.class);
+        var readOnlyCalls=new AtomicInteger();var fullCalls=new AtomicInteger();var trailingChecks=new AtomicInteger();
+        when(nativeService.userEmail("cookie")).thenReturn(Optional.of("readonly@example.test"));
+        ManagedAuthenticationContext.Provider contexts=new ManagedAuthenticationContext.Provider(){
+            @Override public ManagedAuthenticationContext current(){fullCalls.incrementAndGet();return new ManagedAuthenticationContext(fullService,()->{throw new AssertionError("read-only endpoint must not call current()");});}
+            @Override public ManagedAuthenticationContext currentActive(){fullCalls.incrementAndGet();return new ManagedAuthenticationContext(fullService,()->{throw new AssertionError("read-only endpoint must not call currentActive()");});}
+            @Override public ManagedAuthenticationContext currentReadOnly(){readOnlyCalls.incrementAndGet();return new ManagedAuthenticationContext(nativeService,trailingChecks::incrementAndGet);}
+        };
+        var response=controller(legacy,contexts).current(request());
+        assertThat(response.getBody().email()).isEqualTo("readonly@example.test");
+        assertThat(readOnlyCalls).hasValue(1);assertThat(trailingChecks).hasValue(1);assertThat(fullCalls).hasValue(0);
+        verifyNoInteractions(legacy,fullService);
+    }
     private static CurrentUserController controller(CloudAuthenticationService legacy,ManagedAuthenticationContext.Provider contexts){
         var beans=new DefaultListableBeanFactory();beans.registerSingleton("legacy",legacy);beans.registerSingleton("native",contexts);
         SecurityContextHolder.getContext().setAuthentication(new TapstateAuthentication(TapstatePrincipal.cloudSession(new VerifiedToken("original-user",Scope.READ))));

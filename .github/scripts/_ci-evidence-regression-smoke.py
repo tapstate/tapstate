@@ -32,6 +32,34 @@ receipt = module('receipt_regression', HERE / '_ci-receipt.py')
 
 
 class SourceIdentityTests(unittest.TestCase):
+    def test_record_variable_does_not_prevent_enum_identity_discovery(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            model = root / 'core/src/main/java/model'
+            model.mkdir(parents=True)
+            text = '''package model;
+                public enum Outcome { ACCEPTED, REFUSED }
+                record Envelope<T>(T value) {}
+                class Witness {
+                    static boolean isText(Object record) {
+                        return (record instanceof String);
+                    }
+                }
+            '''
+            (model / 'Outcome.java').write_text(text)
+            _, inv = self.inventory(root,
+                '@ParameterizedTest @EnumSource(Outcome.class) void check(Outcome value) {}',
+                preamble='import model.*;')
+            self.assertTrue(inv['complete'], inv['unresolved'])
+            self.assertEqual(inv['methods'][0]['argument_digests'], [
+                evidence.argument_digest([['enum', 'model.Outcome', outcome]])
+                for outcome in ('ACCEPTED', 'REFUSED')
+            ])
+            declarations = evidence.class_declarations(text, evidence.masked(text), 'model.')
+            self.assertEqual([(node['name'], node['kind']) for node in declarations], [
+                ('model.Outcome', 'enum'), ('model.Envelope', 'record'), ('model.Witness', 'class')
+            ])
+
     def test_rename_specs_have_distinct_independent_source_identities(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

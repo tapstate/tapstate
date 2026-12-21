@@ -174,6 +174,12 @@ final class StoreBackedDerivedSchemas implements DerivedSchemas, SchemaDerivatio
     }
 
     @Override
+    public boolean writesJoinOutput(PipelineResource pipeline, PublishedInputs inputs) {
+        return storePort instanceof ThreeLayerStorePort port && port.signedJoins()
+                && joins.writesJoinOutput(pipeline, inputs);
+    }
+
+    @Override
     public void validateMatchFields(PipelineResource pipeline, PublishedInputs inputs) {
         joins.validateMatchFields(pipeline, inputs);
     }

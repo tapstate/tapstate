@@ -107,8 +107,8 @@ class PerSourceStartFromIT {
     @Test
     void sharedMultiSourceAndAliasedPipelineResolvesDistinctCursorsAndRetainedOutranksStartFrom() {
         withFixture(f -> {
-            SourceResource srcA = cdcSource("src_a", "orders", "db-a");
-            SourceResource srcB = cdcSource("src_b", "items", "db-b");
+            SourceResource srcA = cdcSource("src_a", "orders", "db-a", true);
+            SourceResource srcB = cdcSource("src_b", "items", "db-b", true);
             f.configuration.artifacts().create(srcA);
             f.configuration.artifacts().create(srcB);
 
@@ -216,8 +216,8 @@ class PerSourceStartFromIT {
     @Test
     void directMultiSourceAndAliasedPipelineUsesPerSourceStartFromAndSnapshotAndCdcRemainsSnapshotAnchored() {
         withFixture(f -> {
-            SourceResource srcA = cdcSource("direct_a", "orders", "db-da");
-            SourceResource srcB = cdcSource("direct_b", "items", "db-db");
+            SourceResource srcA = cdcSource("direct_a", "orders", "db-da", false);
+            SourceResource srcB = cdcSource("direct_b", "items", "db-db", false);
             f.configuration.artifacts().create(srcA);
             f.configuration.artifacts().create(srcB);
 
@@ -377,11 +377,11 @@ class PerSourceStartFromIT {
                 f.business.cacheIncarnation(), pipelineId, 1);
     }
 
-    private static SourceResource cdcSource(String id, String table, String host) {
+    private static SourceResource cdcSource(String id, String table, String host, boolean shared) {
         return new SourceResource(id, null, "mongodb",
                 Map.of("uri", "mongodb://" + host + ".invalid/app", "password", "test-secret"),
                 SourceMode.CDC, List.of(TableRef.literal(table)),
-                new Srs(id + "-chain", null, null, null, false), null);
+                new Srs(id + "-chain", null, null, null, shared), null);
     }
 
     private static HazelcastInstance sharedMember(SrsLogStore log) {

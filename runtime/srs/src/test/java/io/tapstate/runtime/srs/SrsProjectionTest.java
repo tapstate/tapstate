@@ -17,6 +17,82 @@ import org.junit.jupiter.api.Test;
  */
 class SrsProjectionTest {
 
+    @Test
+    void nestUsesOnlyVerifiedChangesFromTheSamePreImageBeforeRouting() {
+        var before = Map.<String, Object>of("id", 7, "parent", 3, "qty", 2, "old", "gone",
+                "nested", Map.of("price", 5, "name", "keep"));
+        var raw = new java.util.LinkedHashMap<String, Object>();
+        raw.put("id", 7);
+        raw.put("parent", 99);
+        raw.put("qty", null);
+        raw.put("nested.price", 8);
+        var row = Envelope.update(1, "items", before, raw, null).withOrder(new SourceOrder(1, 5));
+        var delta = new io.tapstate.core.event.RowDelta("id", java.util.List.of("qty", "nested.price"),
+                java.util.List.of("old"));
+        var projection = SrsProjection.nestUpdate(row, delta, new SrsSourceProcessor.NestInput("source", "items", true));
+        assertThat(projection.positions()).isEqualTo(row.positions());
+        assertThat(projection.before()).isEqualTo(before);
+        assertThat(projection.after()).containsEntry("parent", 3).containsEntry("qty", null)
+                .containsEntry("nested", Map.of("price", 8, "name", "keep")).doesNotContainKeys("old", "nested.price");
+        assertThat(row.after()).containsEntry("parent", 99);
+    }
+
+    @Test
+    void nestAcceptsOnlyAttestedFullImagesWithoutAPreImageSetting() {
+        var row = Envelope.update(1, "items", Map.of("id", 7, "qty", 9), Map.of("id", 7, "qty", 2), null)
+                .withOrder(new SourceOrder(1, 5));
+        var input = new SrsSourceProcessor.NestInput("source", "items", false);
+        var complete = new io.tapstate.core.event.RowDelta("id", java.util.List.of("qty"), java.util.List.of(), true);
+        assertThat(SrsProjection.nestUpdate(row, complete, input)).isSameAs(row);
+    }
+
+    @Test
+    void nestRefusesUnprovenPredecessorsOrMissingAssignmentsBeforeAdmission() {
+        var row = Envelope.update(1, "items", Map.of("id", 7, "qty", 9), Map.of("id", 7, "qty", 2), null)
+                .withOrder(new SourceOrder(1, 5));
+        var delta = new io.tapstate.core.event.RowDelta("id", java.util.List.of("qty"), java.util.List.of());
+        var verified = new SrsSourceProcessor.NestInput("source", "items", true);
+        var unverified = new SrsSourceProcessor.NestInput("source", "items", false);
+        var other = Envelope.update(1, "items", Map.of("id", 8L, "qty", 9), row.after(), null).withPositions(row.positions());
+        var keyOnly = Envelope.update(1, "items", Map.of("id", 7), row.after(), null).withPositions(row.positions());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> SrsProjection.nestUpdate(keyOnly, delta, verified))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE));
+        var missing = new io.tapstate.core.event.RowDelta("id", java.util.List.of("other"), java.util.List.of());
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> SrsProjection.nestUpdate(row, delta, unverified))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> SrsProjection.nestUpdate(other, delta, verified))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_REPLICA_PREDECESSOR_UNAVAILABLE));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> SrsProjection.nestUpdate(row, missing, verified))
+                .isInstanceOfSatisfying(io.tapstate.core.common.TapstateException.class, failure ->
+                        assertThat(failure.code()).isEqualTo(io.tapstate.spi.store.IoError.SRS_REPLICA_UPDATE_AFTER_INCOMPLETE));
+    }
+
+    @Test
+    void exactCopyUsesOnlyVerifiedAssignmentsAndRemovalsDespiteAnAheadLookupImage() {
+        var raw = new java.util.LinkedHashMap<String, Object>();
+        raw.put("_id", 7);
+        raw.put("nullable", null);
+        raw.put("retired", "later value");
+        raw.put("untouched", "leave the target value alone");
+        var row = new Envelope(Op.UPDATE, 100L, "orders", null, raw, null)
+                .withOrder(new SourceOrder(1L, 5L))
+                .withRowDelta(new io.tapstate.core.event.RowDelta("_id", java.util.List.of("nullable"),
+                        java.util.List.of("retired", "nested.retired")));
+
+        var projected = SrsProjection.copyWithVerifiedRemovals(row, "_id");
+        assertThat(projected.before()).containsOnlyKeys("_id").containsEntry("_id", 7);
+        assertThat(projected.after()).containsOnlyKeys("_id", "nullable")
+                .containsEntry("_id", 7).containsEntry("nullable", null);
+        assertThat(projected.removed()).containsExactly("retired", "nested.retired");
+        assertThat(projected.positions()).isEqualTo(row.positions());
+        assertThat(SrsProjection.copyWithVerifiedRemovals(row, "another_key")).isSameAs(row);
+        assertThat(SrsProjection.copyWithVerifiedRemovals(row.withRowDelta(null), "_id").after())
+                .isEqualTo(row.after());
+    }
+
     private static SrsItem insert(String token, Map<String, Object> after) {
         return new SrsItem(new SourcePosition(token), Op.INSERT, 100L, null, after, 0L);
     }

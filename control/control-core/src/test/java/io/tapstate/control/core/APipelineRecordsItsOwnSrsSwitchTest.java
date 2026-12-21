@@ -230,14 +230,13 @@ class APipelineRecordsItsOwnSrsSwitchTest {
                 id: p1
                 source: [ orders_src, cust_src ]
                 transforms:
-                  - id: joined
-                    type: join
-                    from: { o: orders, c: customers }
-                    engine: builtin
-                    sql: SELECT o.id AS id FROM o JOIN c ON c.id = o.customer_id
+                  - id: kept
+                    type: filter
+                    from: [orders, customers]
+                    expr: "op != 'd'"
                 view:
                   id: p1
-                  from: joined
+                  from: kept
                   primary_key: id
                   storage: { warm: { collection: p1 } }
                 """;

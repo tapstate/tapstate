@@ -102,6 +102,112 @@ class TheSendWindowAPipelineRunsOnIsTheOneItWasGivenTest {
     }
 
     @Test
+    void aTrackedRenameCannotPassAnEarlierInsertWaitingForDiscovery() throws Exception {
+        // Choose keys which would take different preparation lanes with a two-way partition.
+        var partitions = member.getPartitionService();
+        java.util.function.ToIntFunction<String> lane = key -> partitions.getPartition(
+                Collections.unmodifiableList(new ArrayList<>(List.of(key)))).getPartitionId() % 2;
+        String next = java.util.stream.IntStream.range(2, 100).mapToObj(i -> "C" + i)
+                .filter(key -> lane.applyAsInt(key) != lane.applyAsInt("C1")).findFirst().orElseThrow();
+        runPrepared(next, 50);
+        assertThat(WRITTEN.getLast().after()).containsEntry("order_id", next)
+                .containsEntry("items", List.of(Prepared.child()));
+        assertThat(WRITTEN).anySatisfy(row -> {
+            assertThat(row.op()).isEqualTo(io.tapstate.core.event.Op.DELETE);
+            assertThat(row.before()).containsEntry("order_id", "C1");
+        });
+    }
+
+    @Test
+    void zeroWindowKeepsThePreparedChildAndSendsEveryFollowingChange() throws Exception {
+        runPrepared("C1", 0);
+        assertThat(WRITTEN).extracting(row -> row.after().get("version")).containsExactly(0, 1, 2);
+        assertThat(WRITTEN).allSatisfy(row ->
+                assertThat(row.after()).containsEntry("items", List.of(Prepared.child())));
+    }
+
+    private void runPrepared(String next, long window) throws Exception {
+        var spec = new TransformBody.Nest(null, null,
+                new NestRoot("order", List.of("order_id"), null, true, List.of(itemEmbed())));
+        var topology = NestTopology.compile("p", "order_doc", spec, tables()::get);
+        var dag = new DAG();
+        var orders = dag.newVertex("orders", () -> new PreparedSource(next)).localParallelism(1);
+        var items = dag.newVertex("items", com.hazelcast.jet.core.processor.Processors.noopP()).localParallelism(1);
+        var ports = new LinkedHashMap<com.hazelcast.jet.core.Vertex, Integer>();
+        var binding = new NestBinding(tables()::get, HeapNestStores.onHeap(), (from, released) -> {},
+                NestSettings.defaults().withSendWindow(topology.assembler().mapName(), window), false)
+                .withReplicaLookups(new Prepared(topology));
+        var axes = ChainAxes.assign(List.of("orders", "items"));
+        var result = io.tapstate.runtime.engine.nest.NestDag.attach(dag, topology, "order_doc", "order", "order_doc",
+                alias -> List.of(alias.equals("order") ? orders : items), binding,
+                v -> ports.merge(v, 1, Integer::sum) - 1,
+                new io.tapstate.runtime.engine.nest.NestFrontier(axes,
+                        alias -> List.of(List.of(alias.equals("order") ? "orders" : "items"))),
+                new NodeWidth("order_doc", 1, 1, null));
+        var sink = dag.newVertex("collect", PreparedSink::new).localParallelism(1);
+        dag.edge(com.hazelcast.jet.core.Edge.between(result, sink));
+        member.getJet().newJob(dag).getFuture().get(30, TimeUnit.SECONDS);
+    }
+
+    private static final class PreparedSource extends AbstractProcessor {
+        private final String next;
+        private int emitted;
+
+        PreparedSource(String next) { this.next = next; }
+
+        @Override public boolean complete() {
+            boolean move = !"C1".equals(next);
+            var first = Map.<String, Object>of("order_id", "C1", "version", 0);
+            var second = Map.<String, Object>of("order_id", next, "version", 1);
+            if (emitted == 0) {
+                var root = move ? Envelope.insert(1, "orders", first, null).withOrder(new SourceOrder(1, 10))
+                        : Envelope.read(1, "orders", first, null).withOrder(SourceOrder.snapshotRow(1));
+                if (!tryEmit(root)) return false;
+                emitted++;
+            }
+            if (emitted == 1) {
+                if (!tryEmit(Envelope.update(2, "orders", first, second, null).withOrder(new SourceOrder(1, 11)))) return false;
+                emitted++;
+            }
+            if (move) return tryEmit(new com.hazelcast.jet.core.Watermark(
+                    FrontierOrders.pack("orders", new SourceOrder(1, 11)), ChainAxes.assign(List.of("orders", "items")).axisOf("orders")));
+            return tryEmit(Envelope.update(3, "orders", second, Map.of("order_id", next, "version", 2), null)
+                    .withOrder(new SourceOrder(1, 12)));
+        }
+    }
+
+    private record Prepared(NestTopology topology) implements NestBinding.ReplicaLookups {
+        static Map<String, Object> child() { return Map.of("order_id", "C1", "item_id", 7, "amount", 37); }
+        @Override public int snapshotWidth(String owner) { return 2; }
+        @Override public NestBinding.ReplicaLookup bind(HazelcastInstance member,
+                io.tapstate.runtime.engine.nest.NestLookup lookup) { throw new AssertionError(); }
+        @Override public NestBinding.ReplicaSnapshotRows bindSnapshot(HazelcastInstance member,
+                io.tapstate.runtime.engine.nest.NestVertex root) {
+            return new NestBinding.ReplicaSnapshotRows() {
+                @Override public List<NestTopology.Branch> branches() { return topology.snapshotBranches(); }
+                @Override public List<String> rowKey(int ordinal) { return List.of("item_id"); }
+                @Override public java.util.Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                    if (roots.getFirst().op() == io.tapstate.core.event.Op.INSERT) {
+                        LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(600));
+                    }
+                    return java.util.Optional.of(List.of(new NestBinding.SnapshotChild(1,
+                            Envelope.read(0, "items", child(), null).withOrder(SourceOrder.snapshotRow(1)))));
+                }
+                @Override public Map<Object, Map<String, Object>> selected(int ordinal, Map<Object, Map<String, Object>> keys) {
+                    return Map.of(List.of(7), child());
+                }
+            };
+        }
+    }
+
+    private static final class PreparedSink extends AbstractProcessor {
+        @Override protected boolean tryProcess(int ordinal, Object item) {
+            if (item instanceof Envelope row) WRITTEN.add(row);
+            return true;
+        }
+    }
+
+    @Test
     void withNoWindowEveryChangeToOneRootReachesTheSink() {
         member.getJet().newJob(job(NestSettings.defaults().withSendWindow(documentNamespace(false), 0), false))
                 .join();

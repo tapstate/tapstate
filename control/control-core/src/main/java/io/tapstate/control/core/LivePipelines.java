@@ -139,19 +139,27 @@ public final class LivePipelines {
                 moved.add(after.getKey());
             }
         }
-        if ((!nodeConfigsChanged && moved.isEmpty()) || !changeWouldGoUnreported(replacement.id())) return;
-        if (nodeConfigsChanged) {
+        if (nodeConfigsChanged && changeWouldGoUnreported(replacement.id())) {
             String id = replacement.id();
             throw new TapstateException(ArtifactError.PIPELINE_NOT_STOPPED,
                     Map.of("id", id, "actual", actualStateOf(id).name(), "desired", intentOf(id).name()), null);
         }
-        if (!moved.isEmpty()) {
+        if (!moved.isEmpty() && !routeIsQuiescent(replacement.id(), replacement.id())) {
             Collections.sort(moved);
             throw new TapstateException(
                     SourceError.SRS_CHANGE_WHILE_RUNNING,
                     Map.of("id", replacement.sourceReference(moved.get(0)).id(), "pipelines", List.of(replacement.id())),
                     null);
         }
+    }
+
+    private boolean routeIsQuiescent(String pipeline, String artifactId) {
+        var actual = state.readForArtifactChange(pipeline, artifactId).orElse(null);
+        var intent = desired.read(pipeline).orElse(null);
+        var current = actual == null ? PipelineState.NEW : StateJson.parse(actual.stateJson());
+        var target = intent == null ? PipelineState.NEW : intent.targetStateAt(actual);
+        return current == PipelineState.PAUSED ? target == PipelineState.PAUSED
+                : isAtRest(current, target);
     }
 
     private static Map<String, Map<String, Object>> nodeConfigs(PipelineResource pipeline) {
@@ -217,17 +225,23 @@ public final class LivePipelines {
         Objects.requireNonNull(replacement, "replacement");
         Objects.requireNonNull(allStored, "allStored");
         Objects.requireNonNull(unreadablePipelineIds, "unreadablePipelineIds");
-        if (stored == null || stored.srsEnabled() == replacement.srsEnabled()) {
+        if (stored == null || !stored.srsEnabled() || replacement.srsEnabled()) {
             return;
         }
         Set<String> pipelines = allStored.stream()
                 .filter(PipelineResource.class::isInstance)
+                .map(PipelineResource.class::cast)
+                .filter(pipeline -> (pipeline.settings() == null
+                        || pipeline.settings().readMode() != io.tapstate.core.model.ReadMode.SNAPSHOT_ONLY)
+                        && pipeline.sources().stream().anyMatch(ref -> ref.id().equals(stored.id())
+                        && (!(ref instanceof SourceRef.Spec spec) || !Boolean.FALSE.equals(spec.srs()))))
                 .map(Resource::id)
                 .collect(Collectors.toSet());
         List<String> live = ReferenceGraph.of(allStored).referencedBy(stored.id()).stream()
                 .map(ReferenceGraph.Edge::id)
                 .filter(pipelines::contains)
-                .filter(pipeline -> changeWouldGoUnreported(pipeline, replacement.id()))
+                .filter(pipeline -> !routeIsQuiescent(pipeline, replacement.id()))
+                .filter(pipeline -> state.mayReadSharedSource(pipeline, replacement.id()))
                 .sorted()
                 .toList();
         if (!live.isEmpty()) {
@@ -238,7 +252,7 @@ public final class LivePipelines {
         }
         List<String> unreadableLive = unreadablePipelineIds.stream()
                 .distinct()
-                .filter(pipeline -> changeWouldGoUnreported(pipeline, replacement.id()))
+                .filter(pipeline -> !routeIsQuiescent(pipeline, replacement.id()))
                 .sorted()
                 .toList();
         if (!unreadableLive.isEmpty()) {
