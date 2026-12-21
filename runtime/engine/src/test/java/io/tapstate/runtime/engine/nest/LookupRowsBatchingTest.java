@@ -29,6 +29,40 @@ class LookupRowsBatchingTest {
             tables()).lookups().getFirst();
 
     @Test
+    void aLateLookupRowReplacesAnEmptyDiscoveryAndWakesTheReferrer() throws Exception {
+        var rows = new CountingStore<Map<String, Object>>();
+        var refs = new CountingStore<Set<Object>>();
+        var out = new TestOutbox(8);
+        var customer = customer(7, "Ada");
+        var awaited = new ArrayList<Envelope>();
+        var replica = new NestBinding.ReplicaLookup() {
+            @Override public void await(Envelope event) { awaited.add(event); }
+            @Override public Map<Object, Map<String, Object>> discover(Set<List<Object>> keys) {
+                assertThat(keys).containsExactly(List.of(7));
+                return Map.of(List.of(7), NestLookup.gone());
+            }
+            @Override public Map<String, Object> selection(Map<String, Object> row) {
+                assertThat(awaited).containsExactly(customer);
+                return row;
+            }
+            @Override public Map<Object, Map<String, Object>> read(Map<Object, Map<String, Object>> selected) {
+                throw new AssertionError("unexpected row read");
+            }
+        };
+        var processor = new LookupProcessor(LOOKUP, rows, refs, 100L, null, replica);
+        processor.init(out, new TestProcessorContext());
+        // The order and the customer have independent sequences.
+        processor.process(LookupProcessor.REGISTRATIONS, new TestInbox(List.of(order(101, 7))));
+        assertThat(awaited).isEmpty();
+        assertThat(rows.load(List.of(7))).isEqualTo(NestLookup.gone());
+        out.queue(0).clear();
+        processor.process(LookupProcessor.ROWS, new TestInbox(List.of(customer)));
+        assertThat(rows.load(List.of(7))).isEqualTo(customer.after());
+        assertThat(out.queue(0)).containsExactly(new NestTouch(List.of(101L), customer.ts(),
+                customer.positions(), false, false));
+    }
+
+    @Test
     void snapshotRegistrationsUseAcknowledgedBoundedUnionsBeforeOrderedTouches() throws Exception {
         CountingStore<Map<String, Object>> rows = new CountingStore<>();
         CountingStore<Set<Object>> refs = new CountingStore<>();

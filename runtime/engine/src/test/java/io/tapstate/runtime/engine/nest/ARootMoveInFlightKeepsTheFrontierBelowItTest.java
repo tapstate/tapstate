@@ -20,6 +20,7 @@ import io.tapstate.runtime.engine.FrontierOrders;
 import io.tapstate.runtime.engine.ReplayFloor;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -182,6 +183,126 @@ class ARootMoveInFlightKeepsTheFrontierBelowItTest {
     void aReturnMoveCannotLeaveBeforeTheFirstOwnersChildArrives() throws Exception {
         startMember();
         exerciseReturnMove();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void preparedRootsAndTheirNativeChangesUseTheSameOwner() {
+        var dag = new com.hazelcast.jet.core.DAG();
+        var inputs = new LinkedHashMap<String, List<com.hazelcast.jet.core.Vertex>>();
+        for (var alias : List.of(CUSTOMERS, POLICIES)) {
+            inputs.put(alias, List.of(dag.newVertex(alias, com.hazelcast.jet.core.processor.Processors.noopP())));
+        }
+        var outputs = new LinkedHashMap<com.hazelcast.jet.core.Vertex, Integer>();
+        var binding = new NestBinding(tables(), HeapNestStores.onHeap(), (from, released) -> {});
+        var root = NestDag.attach(dag, TOPOLOGY, "doc", CUSTOMERS, "doc", inputs::get, binding,
+                source -> outputs.merge(source, 1, Integer::sum) - 1, null,
+                new io.tapstate.runtime.engine.NodeWidth("doc", 4, 1, null));
+        var edge = dag.getInboundEdges(root.getName()).stream().filter(e -> e.getDestOrdinal() == 0).findFirst().orElseThrow();
+        var routing = (com.hazelcast.jet.core.Partitioner<Object>) edge.getPartitioner();
+        var seen = new ArrayList<Object>();
+        routing.init(key -> { seen.add(key); return 0; });
+        var after = row("customer_id", "C1");
+        var read = Envelope.read(1, CUSTOMERS, after, null);
+        routing.getPartition(com.hazelcast.jet.datamodel.Tuple2.tuple2(read, new NestSnapshotProcessor.Tree(java.util.UUID.randomUUID(), read.positions())), 17);
+        routing.getPartition(Envelope.update(2, CUSTOMERS, after, after, null), 17);
+        assertThat(seen).containsExactly(List.of("C1"), List.of("C1"));
+    }
+
+    @Test
+    void aPreparedDeclarationReleasesAnEarlierGrandchildBeforeAcknowledging() throws Exception {
+        startMember();
+        var tree = nest(CUSTOMERS, List.of("customer_id"),
+                embed(POLICIES, "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no"),
+                        embed("claim", "policy_id", "policy_id", EmbedAs.ARRAY, "claims", List.of("claim_id"))));
+        var vertex = NestTopology.compile("p", "doc", tree, tables()).resolvers().getFirst();
+        var states = new HeapNestStore<ResolverState>();
+        var resolver = new ResolverProcessor(vertex, states, (from, released) -> {});
+        resolver.withSnapshotTransport(member);
+        resolver.init(outbox, new TestProcessorContext());
+        var claim = Envelope.insert(1, "claim", row("claim_id", "A", "policy_id", "P1"), null).withOrder(at(2));
+        resolver.process(1, new TestInbox(List.of(claim)));
+        assertThat(states.load(List.of("P1")).waiting()).hasSize(1);
+        try (var receipts = new RootMoveAcks.Inbox(member)) {
+            var ticket = receipts.reserve();
+            var declaration = new NestSnapshotProcessor.Registration(List.of("P1"), List.of("C1"), POLICIES,
+                    new io.tapstate.core.event.ChainPosition(SourceOrder.snapshotRow(1), null), Map.of(), List.of(),
+                    Map.of(CUSTOMERS, new io.tapstate.core.event.ChainPosition(at(3), "root-insert")));
+            resolver.process(vertex.inbound().size() + 1, new TestInbox(List.of(
+                    new NestSnapshotProcessor.Delivery(ticket, declaration))));
+            assertThat(receipts.take(ticket)).isTrue();
+            var kept = states.load(List.of("P1"));
+            assertThat(kept.waiting()).isEmpty();
+            assertThat(kept.releases()).hasSize(1);
+            assertThat(kept.releases().getFirst().covered()).containsEntry(CUSTOMERS, at(3));
+            // Lose the old resolver's outgoing queue. The independent root edge has advanced,
+            // while the claim edge has acknowledged only the original, parked arrival.
+            var reopened = new HeapNestStore<ResolverState>();
+            var encoded = NestStateEncoding.encode(kept);
+            reopened.save(List.of("P1"), (ResolverState) NestStateEncoding.decode("policy", encoded));
+            ReplayFloor advancedRoot = chain -> java.util.Optional.of(at(CUSTOMERS.equals(chain) ? 4 : 2));
+            var resumed = new ResolverProcessor(vertex, reopened, (from, released) -> {}, advancedRoot);
+            var recovered = new TestOutbox(128);
+            resumed.init(recovered, new TestProcessorContext());
+            resumed.process(vertex.inbound().size(), new TestInbox(List.of(new NestReleaseRecovery.Wake(List.of("P1")))));
+            assertThat(recovered.queue(0)).as("a root-only ACK must not retire the unlanded claim")
+                    .singleElement().satisfies(change -> assertThat(((KeyedElement) change).element().fields())
+                            .containsEntry("claim_id", "A"));
+            var settled = new ResolverProcessor(vertex, reopened, (from, released) -> {},
+                    (ReplayFloor) chain -> java.util.Optional.of(at(5)));
+            var afterBoth = new TestOutbox(128);
+            settled.init(afterBoth, new TestProcessorContext());
+            settled.process(vertex.inbound().size(), new TestInbox(List.of(new NestReleaseRecovery.Wake(List.of("P1")))));
+            assertThat(afterBoth.queue(0)).isEmpty();
+            assertThat(reopened.load(List.of("P1")).releases()).isEmpty();
+            var output = new ArrayList<Object>();
+            outbox.drainQueueAndReset(0, output, false);
+            assertThat(output).singleElement().satisfies(item -> {
+                var routed = (KeyedElement) item;
+                assertThat(routed.key()).isEqualTo(List.of("C1"));
+                assertThat(routed.element().fields()).containsEntry("claim_id", "A");
+            });
+        }
+    }
+
+    @Test
+    void snapshotDeclarationsRespectTheResolverStoresKeyLimit() throws Exception {
+        startMember();
+        var tree = nest(CUSTOMERS, List.of("customer_id"),
+                embed(POLICIES, "customer_id", "customer_id", EmbedAs.ARRAY, "policies", List.of("policy_no"),
+                        embed("claim", "policy_id", "policy_id", EmbedAs.ARRAY, "claims", List.of("claim_id"))));
+        var vertex = NestTopology.compile("p", "doc", tree, tables()).resolvers().getFirst();
+        var persisted = new HeapNestStore<ResolverState>();
+        var batches = new ArrayList<Integer>();
+        var states = new NestStore<ResolverState>() {
+            @Override public ResolverState load(Object key) { return persisted.load(key); }
+            @Override public void save(Object key, ResolverState state) { persisted.save(key, state); }
+            @Override public void remove(Object key) { persisted.remove(key); }
+            @Override public long count() { return persisted.count(); }
+            @Override public void saveAll(Map<Object, ResolverState> changed, java.util.Set<Object> first) {
+                batches.add(changed.size());
+                persisted.saveAll(changed, first);
+            }
+        };
+        var resolver = new ResolverProcessor(vertex, states, (from, released) -> {}).withSnapshotTransport(member);
+        resolver.init(outbox, new TestProcessorContext());
+        try (var receipts = new RootMoveAcks.Inbox(member)) {
+            var tickets = new ArrayList<RootMoveAcks.Ticket>();
+            var input = new TestInbox();
+            int limit = io.tapstate.spi.store.NestReleaseStore.MAX_WRITE_KEYS;
+            for (int index = 0; index <= limit; index++) {
+                var ticket = receipts.reserve();
+                tickets.add(ticket);
+                var declaration = new NestSnapshotProcessor.Registration(List.of(index), List.of("C1"), POLICIES,
+                        new io.tapstate.core.event.ChainPosition(SourceOrder.snapshotRow(1), null),
+                        Map.of(), List.of(), Map.of());
+                input.add(new NestSnapshotProcessor.Delivery(ticket, declaration));
+            }
+            while (!input.isEmpty()) resolver.process(vertex.inbound().size() + 1, input);
+            assertThat(batches).containsExactly(limit, 1);
+            assertThat(persisted.count()).isEqualTo(limit + 1L);
+            assertThat(tickets).allMatch(receipts::take);
+        }
     }
 
     private void startMember() {

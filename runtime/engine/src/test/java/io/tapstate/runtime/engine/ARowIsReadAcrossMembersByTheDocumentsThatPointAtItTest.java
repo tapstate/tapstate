@@ -151,6 +151,89 @@ class ARowIsReadAcrossMembersByTheDocumentsThatPointAtItTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {0, 2})
+    void preparedRootsKeepTheirPartitionAndReachOneWriterPerOrder(int local) throws Exception {
+        assertThat(first.getCluster().getMembers()).hasSize(2);
+        await(() -> first.getPartitionService().isClusterSafe());
+        var line = new Embed("i", Map.of("parent", "order_id"), EmbedAs.ARRAY,
+                "items", List.of("id"), null, null, null);
+        var body = new TransformBody.Nest(null, null,
+                new NestRoot("o", List.of("order_id"), null, null, List.of(line)));
+        var tables = Map.of("o", new NestTable("orders", List.of("order_id")),
+                "i", new NestTable("items", List.of("id")));
+        var topology = NestTopology.compile("p", "doc", body, tables::get);
+        var input = first.<Envelope>getList("root-input");
+        var expected = new ArrayList<Map<String, Object>>();
+        for (int id = 1; id <= ORDERS; id++) {
+            input.add(Envelope.read(id, "orders", Map.of("order_id", id), null).withOrder(SourceOrder.snapshotRow(1)));
+            expected.add(Map.of("order_id", id, "items", List.of(Map.of("id", id, "parent", id))));
+        }
+        var dag = new DAG();
+        var orders = dag.newVertex("orders", com.hazelcast.jet.core.processor.SourceProcessors.readListP(input.getName()));
+        var items = dag.newVertex("items", com.hazelcast.jet.core.processor.SourceProcessors.readListP("empty-items"));
+        var outbound = new HashMap<Vertex, Integer>();
+        var binding = new NestBinding(tables::get, NestBinding.onMap(), (from, released) -> {})
+                .withReplicaLookups(new PreparedReads(topology, local > 0));
+        var assembly = NestDag.attach(dag, topology, "doc", "o", "doc",
+                alias -> List.of(alias.equals("o") ? orders : items), binding,
+                vertex -> outbound.merge(vertex, 1, Integer::sum) - 1,
+                new NestFrontier(ChainAxes.assign(List.of("orders", "items")),
+                        alias -> List.of(List.of(alias.equals("o") ? "orders" : "items"))),
+                new NodeWidth("doc", local, 2, null));
+        var collector = dag.newVertex("collect", ProcessorSupplier.of((SupplierEx<Processor>) Collecting::new));
+        dag.edge(Edge.from(assembly, outbound.merge(assembly, 1, Integer::sum) - 1).to(collector, 0).distributed());
+        job = JetJobs.submit(first, dag, "nest-across-members");
+        job.getFuture().get(60, TimeUnit.SECONDS);
+        assertThat(DOCUMENTS).containsExactlyInAnyOrderElementsOf(expected);
+        var preparedBy = first.<Integer, String>getMap("prepared-by");
+        Map<Integer, String> writtenBy = first.getMap("written-by");
+        assertThat(new java.util.HashSet<>(preparedBy.values())).containsExactlyInAnyOrder(first.getName(), second.getName());
+        assertThat(writtenBy).hasSize(ORDERS);
+        if (local == 0) assertThat(new java.util.HashSet<>(writtenBy.values())).hasSize(1);
+        else assertThat(writtenBy).containsExactlyInAnyOrderEntriesOf(preparedBy);
+    }
+
+    private record PreparedReads(NestTopology topology, boolean partitioned) implements NestBinding.ReplicaLookups {
+        @Override public int snapshotWidth(String owner) { return 2; }
+        @Override public NestBinding.ReplicaLookup bind(HazelcastInstance member,
+                io.tapstate.runtime.engine.nest.NestLookup lookup) { throw new AssertionError(); }
+        @Override public NestBinding.ReplicaSnapshotRows bindSnapshot(HazelcastInstance member,
+                io.tapstate.runtime.engine.nest.NestVertex root) {
+            return new NestBinding.ReplicaSnapshotRows() {
+                @Override public List<NestTopology.Branch> branches() { return topology.snapshotBranches(); }
+                @Override public List<String> rowKey(int ordinal) { return List.of("id"); }
+                @Override public java.util.Optional<List<NestBinding.SnapshotChild>> read(List<Envelope> roots) {
+                    var children = new ArrayList<NestBinding.SnapshotChild>();
+                    for (var row : roots) {
+                        int id = (int) row.after().get("order_id");
+                        member.<Integer, String>getMap("prepared-by").put(id, member.getName());
+                        var child = Envelope.read(1, "items", Map.of("id", id, "parent", id), null)
+                                .withOrder(SourceOrder.snapshotRow(1));
+                        children.add(new NestBinding.SnapshotChild(1, child));
+                    }
+                    return java.util.Optional.of(children);
+                }
+                @Override public NestBinding.SnapshotWrites writes() {
+                    return documents -> {
+                        var written = member.<Integer, String>getMap("written-by");
+                        for (var document : documents) {
+                            int id = (int) document.after().get("order_id");
+                            if (partitioned) {
+                                // Jet routes on the serialized tuple, including the key's collection type.
+                                var key = Collections.unmodifiableList(new ArrayList<>(List.of(id)));
+                                assertThat(member.getPartitionService().getPartition(key).getOwner())
+                                        .isEqualTo(member.getCluster().getLocalMember());
+                            }
+                            assertThat(written.putIfAbsent(id, member.getName())).isNull();
+                        }
+                        return () -> {};
+                    };
+                }
+            };
+        }
+    }
+
     @Test
     @DisplayName("documents held on one member read and re-read a row that lives on the other")
     void everyDocumentFollowsAnEditToARowHeldOnAnotherMember() {

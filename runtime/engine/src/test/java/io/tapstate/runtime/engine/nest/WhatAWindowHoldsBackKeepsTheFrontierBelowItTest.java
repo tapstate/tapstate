@@ -164,7 +164,7 @@ class WhatAWindowHoldsBackKeepsTheFrontierBelowItTest {
         });
 
         // Lose the first output before the target sees it. Only the persisted root survives.
-        var bytes = StateWaveSize.encode(store.load(key));
+        var bytes = NestStateEncoding.encode(store.load(key));
         var restored = (RootAssembly) NestStateMapStore.decodeState("doc", bytes);
         store.save(key, restored);
         var restarted = throttled().withOutputTargets(List.of(target));
@@ -178,13 +178,45 @@ class WhatAWindowHoldsBackKeepsTheFrontierBelowItTest {
     }
 
     @Test
+    void coldReplayKeepsTheGuardedDeleteAheadOfItsBound() throws Exception {
+        var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of("customer_id"));
+        var receipts = new HeapKeyedStateStore();
+        var first = throttled().withOutputTargets(List.of(target)).withRootDeleteReceipts("customers", receipts);
+        var key = List.of("C1");
+        var deletion = Envelope.delete(1, CUSTOMERS, row("customer_id", "C1"), null)
+                .withPosition(new ChainPosition(at(1), "delete"));
+        feed(first, ROOT_ROWS, customer(0, "C1").withSrcPos("insert"));
+        var sent = feed(first, ROOT_ROWS, deletion);
+        assertThat(sent).singleElement().isInstanceOf(io.tapstate.runtime.engine.NestDeleteWrite.class)
+                .extracting("replay").isEqualTo(false);
+        var original = (io.tapstate.runtime.engine.NestDeleteWrite) sent.getFirst();
+        var bytes = NestStateEncoding.encode(store.load(key));
+        store.save(key, (RootAssembly) NestStateMapStore.decodeState("doc", bytes));
+        var resumed = throttled().withOutputTargets(List.of(target)).withRootDeleteReceipts("customers", receipts);
+        var replay = feed(resumed, ROOT_ROWS, deletion);
+        var bound = new Watermark(FrontierOrders.pack(CUSTOMERS, at(1)), AXES.axisOf(CUSTOMERS));
+        assertThat(resumed.tryProcessWatermark(ROOT_ROWS, bound)).isTrue();
+        replay.addAll(drained());
+        assertThat(replay).hasSize(2);
+        assertThat(replay.getFirst()).isInstanceOfSatisfying(io.tapstate.runtime.engine.NestDeleteWrite.class, write -> {
+            assertThat(write.row()).isEqualTo(original.row());
+            assertThat(write).extracting("replay", "namespace", "root", "ownerFields")
+                    .containsExactly(true, "customers", NestStateKeys.nameOf(key), List.of("customer_id"));
+        });
+        assertThat(replay.getLast()).isEqualTo(bound);
+    }
+
+    @Test
     void aLegacyInvisibleRootCannotProveWhetherItsDeletionWasWritten() throws Exception {
         var target = new NestBinding.OutputTarget("names", "people", "origin", List.of("name"), List.of());
         byte[] bytes;
         try (var fixture = getClass().getResourceAsStream("/nest-v1-invisible-root.golden")) {
             bytes = java.util.Base64.getMimeDecoder().decode(fixture.readAllBytes());
         }
-        var root = (RootAssembly) NestStateMapStore.decodeState("doc", bytes);
+        RootAssembly root;
+        try (var input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes))) {
+            root = (RootAssembly) input.readObject();
+        }
         assertThat(root.rootDeletion()).isNull();
         assertThat(root.outputHistory().outputs().get(target).values()).isEmpty();
         var decodedBeforeReplay = StateWaveSize.encode(root);
@@ -210,7 +242,7 @@ class WhatAWindowHoldsBackKeepsTheFrontierBelowItTest {
                 .withPosition(new ChainPosition(at(1), "delete"));
         feed(first, ROOT_ROWS, customer(0, "C1").withSrcPos("insert"));
         assertThat(feed(first, ROOT_ROWS, deletion)).noneMatch(Envelope.class::isInstance);
-        var bytes = StateWaveSize.encode(store.load(key));
+        var bytes = NestStateEncoding.encode(store.load(key));
         store.save(key, (RootAssembly) NestStateMapStore.decodeState("doc", bytes));
         var restarted = throttled().withOutputTargets(List.of(target)).withOutputStages(List.of(filter));
         var replay = feed(restarted, ROOT_ROWS, deletion);

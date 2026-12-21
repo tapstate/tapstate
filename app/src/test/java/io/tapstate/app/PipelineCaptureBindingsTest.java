@@ -2,6 +2,11 @@ package io.tapstate.app;
 
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.spi.store.*;
+import io.tapstate.adapters.mongostore.MongoNestFullLoadStore;
+import io.tapstate.core.event.ChainPosition;
+import io.tapstate.core.event.Envelope;
+import io.tapstate.core.event.SourceOrder;
+import static org.mockito.Mockito.*;
 import java.util.*;
 import org.junit.jupiter.api.Test;
 import static org.assertj.core.api.Assertions.*;
@@ -36,6 +41,98 @@ class PipelineCaptureBindingsTest {
         var otherMember=new SrsConsumerMembership(new SrsConsumerContext(context.key(),8),1,false,Set.of("orders"),CLAIM);
         var other=new PipelineCaptureBindings.LoggedSource(SrsConsumerRun.of(otherScope,otherMember),11,Map.of("orders",13L),"canonical-chain");
         assertThatThrownBy(() -> new PipelineCaptureBindings(ORIGINAL,Map.of("left",other),false)).isInstanceOf(TapstateException.class);
+    }
+
+    private static ScopedNestLoad delivery() {
+        var context = new SrsConsumerContext(new SrsConsumerKey("physical-chain", "flow", "left"), 7);
+        var member = new SrsConsumerMembership(context, 1, false, Set.of("orders", "items"), CLAIM);
+        return new ScopedNestLoad(SrsConsumerRun.of(SCOPE, member), "doc", "root", "orders", "view", "id");
+    }
+
+    @Test void deliveryRequiresAnExecutionFence() {
+        com.hazelcast.function.SupplierEx<io.tapstate.spi.sink.SinkWriter> raw = () -> { throw new AssertionError(); };
+        assertThat(FencedSinkWriterFactory.heldTo(raw, null)).isSameAs(raw);
+        assertThatThrownBy(() -> FencedSinkWriterFactory.heldTo(raw, null, delivery()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test void onlySnapshotDocumentsRegisterAndConfirmDelivery() {
+        var store = mock(MongoNestFullLoadStore.class);
+        var load = delivery().new Bound(store, () -> {});
+        var snapshot = new ChainPosition(SourceOrder.snapshotRow(1), null);
+        var change = new ChainPosition(new SourceOrder(1, 3), "cdc");
+        var rows = List.of(
+                Envelope.insert(1, "doc", Map.of("id", 1), null).withPositions(Map.of("orders", snapshot)),
+                Envelope.insert(2, "doc", Map.of("id", 2), null).withPositions(Map.of("orders", snapshot, "items", change)),
+                Envelope.insert(3, "doc", Map.of("id", 3), null).withPositions(Map.of("orders", change, "items", snapshot)));
+        assertThat(rows).extracting(load::covers).containsExactly(true, false, false);
+        when(store.register(eq("view"), eq("id"), anyList())).thenReturn(1L);
+        var state = load.protect(rows);
+        var target = load.dispatch(rows);
+        org.mockito.ArgumentCaptor<List<String>> registered = org.mockito.ArgumentCaptor.captor();
+        verify(store).register(eq("view"), eq("id"), registered.capture());
+        assertThat(registered.getValue()).hasSize(1);
+        verify(store).dispatch("view", "id", registered.getValue());
+        state.run();
+        target.run();
+        verify(store).stateConfirmed(1L);
+        verify(store).targetConfirmed("view", "id", registered.getValue());
+    }
+
+    @Test void tokenOnlyPositionsCannotIdentifySnapshotOrChangeReceipts() {
+        var store = mock(MongoNestFullLoadStore.class);
+        when(store.recoveryKeys("view", "id")).thenReturn(Set.of("inherited"));
+        var load = delivery().new Bound(store, () -> {});
+        var token = new ChainPosition(null, "source-token");
+        var snapshot = new ChainPosition(SourceOrder.snapshotRow(1), null);
+        var row = Envelope.insert(1, "doc", Map.of("id", 1), null);
+        load.protect(List.of(row.withPositions(Map.of("orders", token)))).run();
+        assertThat(load.dispatch(List.of(row.withPositions(Map.of("orders", token))))).isNull();
+        assertThat(load.dispatch(List.of(row.withPositions(Map.of("orders", snapshot, "items", token))))).isNull();
+        verify(store).recoveryKeys("view", "id");
+        verifyNoMoreInteractions(store);
+    }
+
+    @Test void aCoveredChildRequiresTheOriginalCaptureIdentityAndFullLoadFloor() {
+        var context = new SrsConsumerContext(new SrsConsumerKey("physical-chain", "flow", "left"), 7);
+        var member = new SrsConsumerMembership(context, 1, false, Set.of("orders", "items"), CLAIM);
+        var run = SrsConsumerRun.of(SCOPE, member);
+        var logged = Map.of("left", new PipelineCaptureBindings.LoggedSource(
+                run, 11, Map.of("orders", 4L, "items", 13L), "canonical", "prepared-capture"));
+        var prepared = new PipelineCaptureBindings(ORIGINAL, logged, Map.of(), Map.of(), true, null, Set.of(),
+                Map.of("root", List.of(coveredChild(run, "prepared-capture", 13, 11))));
+        assertThat(prepared.nestSnapshots()).containsOnlyKeys("root");
+        assertThat(prepared.replicaCoveredTables("left")).containsExactly("items");
+        assertThat(prepared.replicaCoveredTables("other")).isEmpty();
+        for (var changed : List.of(coveredChild(run, "other-capture", 13, 11),
+                coveredChild(run, "prepared-capture", 14, 11), coveredChild(run, "prepared-capture", 13, 12))) {
+            assertThatThrownBy(() -> new PipelineCaptureBindings(ORIGINAL, logged, Map.of(), Map.of(), true,
+                    null, Set.of(), Map.of("root", List.of(changed))))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(IoError.PIPELINE_INTENT_FENCED));
+        }
+    }
+
+    private static ScopedNestReplicaLookups.SnapshotInput coveredChild(
+            SrsConsumerRun run, String capture, long floor, long epoch) {
+        return new ScopedNestReplicaLookups.SnapshotInput(new ScopedNestReplicaLookups.Input(
+                run, "source", capture, "sales", "", "items", floor, 1, List.of("id"), "source_id"),
+                1, "items", 2, epoch, 100, 10000);
+    }
+
+    @Test void snapshotHandoffDistinguishesQuietTrimmedAndMissingFirstChanges() {
+        var log = org.mockito.Mockito.mock(SrsLogStore.class);
+        org.mockito.Mockito.when(log.readBatch("items-ring", 101L, 1)).thenReturn(
+                new SrsLogBatch(new SrsLogBounds(100, 100), Map.of()),
+                new SrsLogBatch(new SrsLogBounds(102, 101), Map.of()),
+                new SrsLogBatch(new SrsLogBounds(102, 100), Map.of()));
+        ScopedPipelineCaptureCoordinator.requireLoadWindow(log, "items-ring", 100);
+        assertThatThrownBy(() -> ScopedPipelineCaptureCoordinator.requireLoadWindow(log, "items-ring", 100))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code())
+                        .isEqualTo(io.tapstate.runtime.srs.CaptureError.SRS_RESUME_WINDOW_EXPIRED));
+        assertThatThrownBy(() -> ScopedPipelineCaptureCoordinator.requireLoadWindow(log, "items-ring", 100))
+                .isInstanceOfSatisfying(TapstateException.class, failure -> assertThat(failure.code())
+                        .isEqualTo(io.tapstate.runtime.srs.CaptureError.RECOVERY_LOG_GAP));
     }
 
     @Test void oneBoundedPipelineCannotMixOrdersOrBorrowSharedConsumerAuthority() {

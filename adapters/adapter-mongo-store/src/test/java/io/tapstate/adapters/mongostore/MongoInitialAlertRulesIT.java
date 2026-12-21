@@ -36,12 +36,13 @@ class MongoInitialAlertRulesIT {
                 "cluster.config-structure-drift", "CONFIG collection or index changed",
                 "cluster.cache-structure-drift", "CACHE collection or index changed",
                 "cluster.engine-unavailable", "Node execution engine unavailable",
+                "srs.log-gap", "SRS log sequences skipped during cleanup",
                 "validation.failed", "Validation failed");
         try (var observer = MongoClients.create(settings.uri())) {
             var raw = observer.getDatabase(database);
             try (var configuration = MongoConfigurationBootstrap.prepareWithAlerts(settings, "cluster", "installation", "setup", 1, scope, deployment)) {
                 var rows = SystemCollections.ALERT_RULES.on(raw).find().into(new ArrayList<>());
-                assertThat(rows).hasSize(9);
+                assertThat(rows).hasSize(10);
                 assertThat(rows.stream().mapToInt(MongoAlertConfigurationCodec::size).sum()).isLessThan(16 * 1024);
                 for (var row : rows) {
                     String id = row.get("_id", Document.class).getString("id");

@@ -95,7 +95,8 @@ final class CloudAlertEventWire {
         }
     }
     private static void addBusinessFields(Map<String,Object> payload,AlertIntent.BusinessFields fields) {
-        for(String key:List.of("pipelineId","taskId","errorCode","runId","nodeId","reason"))
+        for(String key:List.of("pipelineId","taskId","errorCode","runId","nodeId","reason",
+                "chainId","table","firstMissing","lastMissing","missingCount","ranges","largestGap","previousTime","nextTime"))
             if(fields.values().containsKey(key))payload.put(key,fields.values().get(key));
     }
 

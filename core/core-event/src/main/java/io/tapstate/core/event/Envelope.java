@@ -3,6 +3,7 @@ package io.tapstate.core.event;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -11,7 +12,7 @@ import java.util.Set;
  * The standard event envelope: one change event as every transform sees it, the common currency of
  * the capture, transform and sink ports. An immutable value.
  *
- * <p>Seven slots — {@code op} (the change kind), {@code ts} (event time as epoch milliseconds),
+ * <p>Core slots — {@code op} (the change kind), {@code ts} (event time as epoch milliseconds),
  * {@code src} (the logical stream name the event came from), three data maps {@code before} /
  * {@code after} / {@code schema}, and {@code positions} (what this event covers, chain by chain).
  * Which data maps are present follows the op: insert and read carry {@code after}, delete carries
@@ -46,9 +47,22 @@ public record Envelope(
         Map<String, Object> after,
         Map<String, Object> schema,
         Map<String, ChainPosition> positions,
-        Set<String> removed) {
+        Set<String> removed,
+        RowDelta rowDelta,
+        List<String> deleteOwnerFields) {
+
+    public Envelope(Op op, long ts, String src, Map<String, Object> before, Map<String, Object> after,
+            Map<String, Object> schema, Map<String, ChainPosition> positions, Set<String> removed, RowDelta rowDelta) {
+        this(op, ts, src, before, after, schema, positions, removed, rowDelta, List.of());
+    }
 
     public Envelope {
+        deleteOwnerFields = List.copyOf(deleteOwnerFields);
+        for (String field : deleteOwnerFields) {
+            if (op != Op.DELETE || field.isBlank() || before == null || ConvertedValue.unwrap(before.get(field)) == null) {
+                throw new IllegalArgumentException("A guarded delete requires its original owner");
+            }
+        }
         Objects.requireNonNull(op, "op");
         Objects.requireNonNull(src, "src");
         before = copyOrNull(before);
@@ -56,6 +70,11 @@ public record Envelope(
         schema = copyOrNull(schema);
         positions = positions == null ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(positions));
         removed = removed == null ? Set.of() : Collections.unmodifiableSet(new LinkedHashSet<>(removed));
+    }
+
+    public Envelope(Op op, long ts, String src, Map<String, Object> before, Map<String, Object> after,
+            Map<String, Object> schema, Map<String, ChainPosition> positions, Set<String> removed) {
+        this(op, ts, src, before, after, schema, positions, removed, null);
     }
 
     /** An envelope saying nothing was dropped, which is every producer that only ever adds fields. */
@@ -85,7 +104,7 @@ public record Envelope(
 
     /** A copy covering {@code positions}, every other slot unchanged — how the runtime carries them on. */
     public Envelope withPositions(Map<String, ChainPosition> positions) {
-        return new Envelope(op, ts, src, before, after, schema, positions, removed);
+        return new Envelope(op, ts, src, before, after, schema, positions, removed, rowDelta, deleteOwnerFields);
     }
 
     /**
@@ -103,7 +122,17 @@ public record Envelope(
      * written whole.
      */
     public Envelope withRemoved(Set<String> removed) {
-        return new Envelope(op, ts, src, before, after, schema, positions, removed);
+        return new Envelope(op, ts, src, before, after, schema, positions, removed, rowDelta, deleteOwnerFields);
+    }
+
+    public Envelope withRowDelta(RowDelta evidence) {
+        return new Envelope(op, ts, src, before, after, schema, positions, removed, evidence, deleteOwnerFields);
+    }
+
+    /** On delete replay the sink must match these original owner fields in addition to its write key. */
+    public Envelope withDeleteOwnerFields(List<String> fields) {
+        if (fields.isEmpty()) throw new IllegalArgumentException("Missing delete owner");
+        return new Envelope(op, ts, src, before, after, schema, positions, removed, rowDelta, fields);
     }
 
     /**

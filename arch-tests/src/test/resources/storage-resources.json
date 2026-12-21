@@ -1,6 +1,116 @@
 {
   "schemaVersion": 1,
   "recoveryProfiles": {
+    "srs-log-retention": {
+      "goal": "Continue only from complete original durable state; otherwise require explicitly scoped recovery. The separately confirmed partial shared loss entry replaces only the affected physical namespace and leaves all affected Pipelines stopped for individually confirmed full.",
+      "entry": "Original runtime restart, or storage.recovery.plan/confirm for an admitted pending recovery. Additional entry: exact single shared SRS impact preflight and explicit confirmation, original writer drain, guarded namespace replacement and per-Pipeline explicit clear-state full. On CACHE upgrade retain existing event rows and sequence frontiers. Resume expiry from the first retained sequence under the effective policy of the original chain.",
+      "prerequisites": [
+        "Existing ordinary entry only: Original CACHE identity, membership, full claim/fence and model/checkpoint closure are intact for continuation.",
+        "Existing ordinary entry only: Loss does not mint creation rights; isolate old writers and confirm source, model, target and scope before rebuilding.",
+        "Only a separately and explicitly confirmed single canonical shared SRS recovery may replace its current physical chain namespace. Its original configuration binding, capture birth/preparation and CAPTURE claim, complete root/consumer relations and progress controls must be trustworthy; payload loss never grants ordinary first creation. Unknown control, conflicting identity or unproved prior source/target drain refuses.",
+        "The typed control-only preflight binds the exact old effective preparation, CAPTURE fence, root/control digest, complete non-detached consumer keys and revisions, original Pipeline scopes and complete current authoring dependency hashes. Paused, stopped, completed and unleased retained relations are included. Missing model/event bodies cannot be replaced with latest, guessed bounds, fake events, source checkpoints, ACKs or trims.",
+        "CONFIG storage_recovery.pendingRecovery has an additional strict formatVersion 2 SHARED_SRS variant for exactly one canonical/current physical chain. It retains the operation, original scope, immutable confirmation, actual affected IDs and a bounded sharedSrs control annex; its combined BSON is at most 262144 bytes. Existing PIPELINE/CLUSTER version 1 variants retain their shapes and behavior.",
+        "CONFIG capture_preparations retains its immutable original birth. A strict version 2 optional currentRecovery annex fixes formatVersion 1, operationId, planHash, previousPhysicalChain, previousPreparationId, physicalChain and phase RESERVED or READY. The operation UUID is the new preparationId; the replacement physical ID deterministically hashes the exact business scope, canonical chain and operation UUID. A single flat predecessor is kept, never a recursive lineage. Retries reuse the same IDs.",
+        "CONFIG operator_generations has an optional sharedRecovery annex exactly formatVersion 1, operationId and originalScope. It is only a scope-bound requirement for explicit clear-state full, never capture creation or business authority. The joint start transaction installs or replaces it only on an exact ACTIVE, COMPLETE-prepared current scope with no in-flight full/retirement, leaves original generation, operationId, preparation and stateRebuild intact, and writes STOPPED intents for the actual affected scopes. No unrelated Pipeline is changed.",
+        "Ordinary START/resume, intent CAS and execution preparation consume the scope gate. STOPPED controls and explicitly requested purge/full remain operable. Only the winning existing full completion transaction, proving the exact original scope and marker, removes it while completing the original rebuild and purge consumption; completed-result replay cannot remove a newer marker. Verified retirement/recreate handles the old scope marker without copying it to a new generation.",
+        "CONFIG reservation and guarded publication use the existing configuration version contention point. New canonical capture/attach/full admission refuses RESERVED mappings, including every Pipeline whose full needs that mapping; previously issued operations still compete on the actual CACHE root. CONFIG proof runs before and after CACHE work, never inside a CACHE transaction or under a claim of cross-database atomicity.",
+        "A dedicated opaque recovery handle binds the original CONFIG reservation and exact original CACHE control view. One actual CACHE client/session transaction proves the current NODE and ended original CAPTURE/affected Pipeline tenures, safely advances the known canonical CAPTURE counters/annex, expires only exact old Pipeline tenures while preserving their private claims/state/notes, detaches the complete old shared relations and removes their corresponding offsets, retires the old root and creates the entirely empty replacement physical root. A normal AlreadyIssued or caller-built SPI value supplies no such authority.",
+        "The old srs_chains root has a strict version 2 recoveryControl annex exactly formatVersion 1, operationId, planHash, replacementChain, phase CANCELLED or RETIRED, and controlHash. The digest binds the exact typed poststage root/relationship controls and detached-cursor absence, excluding itself. Every ordinary old-domain load/write/model/log/epoch/consumer path refuses before reading lost payload. Dedicated typed retired control reads reprove exact relations, scopes, counts/revisions and absent offsets; they cannot blindly skip an old root or require all old roots to name the latest Pipeline gate operation.",
+        "RETIRED plus the exact new physical root and CAPTURE annex is the joint CACHE commit receipt. If application is absent or unknown, cancellation must first arbitrate with it in the same CACHE root CAS, prove the old effective annex and complete emptiness of the replacement namespace, and record CANCELLED for the exact old operation/plan. A late application cannot pass a winning cancellation; a winning application is completed, never rolled back. Unknown evidence keeps the reservation closed.",
+        "Only the exact CACHE CANCELLED receipt permits a protected same-operation RUNNING to PLANNED preflight transition. RESERVED and all prior STOPPED/scope gates stay; physical/preparation IDs do not change. The actual current closure and configuration version produce a new planHash/controlRevision and require new explicit human confirmation. A new reservation attempt CAS consumes the exact prior cancellation. The generic plan/transition entry cannot confer this permission, and scope expansion never reuses an old operational isolation confirmation.",
+        "A shared-specific completion guard proves the original RUNNING reservation and exact physical/preparation/CACHE receipt, then atomically publishes mapping READY and joint COMPLETE. It does not reinterpret later authoring or run the generic current-definition completion check. Original affected scopes remain stopped/gated; subsequent per-Pipeline full separately confirms all current source/selection/dependency/target/retirement inputs. Existing-state continuation is never silently converted into full.",
+        "All native writers, planners and readers resolve one trusted effective physical chain and use matching ring/model/consumer keys. The canonical CAPTURE read identity and the original canonical shared notes namespace remain stable; the new physical identity must never create empty replacement necessary notes or change their original connector/config/artifact origin. Position-edit restrictions follow canonical historical identity across replacement namespaces.",
+        "For A reading S1 and S2, B reading S1 and C reading S2, only damaged S1 and actual A/B are jointly recovered. A later explicit full may detach A from healthy S2 and update ordinary membership counters, but cannot reset S2 epoch/checkpoint/models or C authorization/cursor/execution. No running, stopped or completed Pipeline is automatically started.",
+        "No new collection, protocol lease, event history, stored model body or credential is added by this control contract. CONFIG retains one current bounded plan, one current mapping plus flat predecessor per canonical capture, and one scope gate per affected Pipeline. Each actual recovery leaves an old quarantined physical namespace and retirement marker; precise final destruction is outside this entry, required identity cannot be discarded for a budget and insufficient capacity refuses. Existing ordinary model/log/retention and pending-full budgets and validation remain.",
+        "The recovery CAPTURE claim annex is exactly formatVersion 2, original (the complete immutable version 1 birth row), physicalChain and preparationId. The preparationId equals the fixed operation UUID. Its CONFIG currentRecovery keeps only previousPhysicalChain and previousPreparationId as a flat predecessor; canonical predecessor coordinates must match the immutable birth. The Pipeline sharedRecovery marker never changes original operationId/preparation/stateRebuild and is consumed only by the winning exact old-scope full completion, never by replay or an unrelated generation.",
+        "Use the stored source-event ts for old events and new events. Treat legacy zero as eligible for expiry when it reaches the prefix head and as unknown for proofs about historical event time.",
+        "After restart, an original sequence is readable only if the first required sequence is still above trimmedThrough. Compare an explicit requested time against the durable retired-prefix evidence. A known removed event at or after the requested time proves expiry. A missing historical fact must not be presented as proved expiry.",
+        "After upgrade, a previously trimmed prefix with unknown timestamps remains incomplete. Neither current event rows nor an empty range can reconstruct the missing proof. A fresh ring with no trimmed prefix starts with complete empty evidence."
+      ]
+    },
+    "srs-chain-retention": {
+      "goal": "Preserve actual source checkpoints and referenced models while permitting one fixed fresh snapshot baseline only for an existing explicit clear-state full operation. The separately confirmed partial shared loss entry replaces only the affected physical namespace and leaves all affected Pipelines stopped for individually confirmed full.",
+      "entry": "Original restart/recovery entries remain. The additional path is the original explicit clear-state full preparation before any replacement snapshot pin or row has been published. Additional entry: exact single shared SRS impact preflight and explicit confirmation, original writer drain, guarded namespace replacement and per-Pipeline explicit clear-state full. Recover the candidate under its original capture preparation and CAPTURE claim, using the old fenced consumer progress as the source token basis. Reuse an existing candidate only when retained coverage is proven. On CACHE upgrade load the effective retention policy from proven configured Sources. Resume stopped-chain maintenance from the original effective table policy under a valid trim-only CAPTURE authority.",
+      "prerequisites": [
+        "Existing ordinary entry only: The canonical chain, old checkpoint, membership, models and original capture preparation are complete. The old source reader and in-flight writes are safely isolated; current NODE/PIPELINE/CAPTURE fences are proved.",
+        "Existing ordinary entry only: First publication requires no other non-detached consumer, including paused, stopped, completed or unleased references. The new exact selection must cover the entire serving/requested set. Unknown membership, unrelated override or changed input refuses.",
+        "Existing ordinary entry only: A real existing fresh-snapshot preparation supplies exact table models and a nonempty new source cut before first row delivery. No capability or consistency proof is invented for a connector, and no PDK/JAR interface change or online DDL promise is added.",
+        "Existing ordinary entry only: Only SRS resumeOverride has a strict pending variant: ordinary token/fromEpoch/editedAt/contentHash remain unchanged; pendingFreshFull adds formatVersion=1, origin(operationId,targetScope,preparationId,confirmationHash,sourceId), snapshotEpoch and table-to-SrsModelKey references. The hash covers the entire variant. DIRECT retains its ordinary strict decoder.",
+        "Existing ordinary entry only: The combined BSON-encoded pending resumeOverride is at most 262144 bytes, including token, origins and model references; over-limit requests refuse before persistence. No schema body, URI or credential is copied.",
+        "Existing ordinary entry only: One real CACHE client/session transaction competes on the original root and complete membership revisions and atomically publishes new models/context, current full-scope consumer pin, initial floors and the pending requested cut. Every new model ddlSequence must equal its observed ring largestSequence plus one; initial floor is ddlSequence minus one.",
+        "Existing ordinary entry only: The old real checkpoint remains unchanged. The cut is a next-start request, never durableSourceRead, target ACK or snapshot completion. Stream onStart cannot checkpoint or consume this pending request.",
+        "Existing ordinary entry only: A subsequent capture epoch reuses the fixed requested cut and exact model structure. No latest-catalog fallback, new sample cut or broad bypass of ordinary checkpoint/model validation is permitted.",
+        "Existing ordinary entry only: Pending chain references survive origin consumer deletion and protect their models from GC. A later consumer attaches only with its own current preparation/claim; it inherits no origin execution authority. Its metadata, model and snapshot closure must be proved or it refuses.",
+        "Existing ordinary entry only: Position editing refuses while the full request is pending. Its first real all-served checkpoint atomically records positionEditsRestricted=true in a strict SRS-only extended checkpoint variant. Every successor checkpoint monotonically preserves true. Thereafter arbitrary source tokens refuse unless exactly equal to the current actual checkpoint token; opaque tokens are never ordered or assumed model-compatible. Ordinary unchanged-model chains and DIRECT keep their original position-edit contracts.",
+        "Existing ordinary entry only: At capture creation/reload, a typed non-authorizing CONFIG inspection of the exact canonical capture preparation/history identifies other CACHE incarnations. Trusted previous-incarnation history also requires the monotonic checkpoint marker, including ordinary onStart checkpoints before any batch. Missing or unknown required history refuses instead of defaulting to false. No auth generation is used to infer model history.",
+        "Existing ordinary entry only: Only a real source batch with all served-table durable model frontiers can atomically publish the new checkpoint with positionEditsRestricted=true and clear the exact entire pending override. One monotonic checkpoint boolean remains; no permanent full-operation/model map or consumed history row is added.",
+        "Existing ordinary entry only: After response loss or crash, existing snapshot pin wins; complete current-scope pin/model/floor and actual checkpoint closure are reused. Absence of a pending annex alone never grants resampling. One-sided, corrupt, missing or conflicting facts and newly changed models refuse.",
+        "Existing ordinary entry only: Snapshot restart rereads only unfinished tables under the original pin/models/replay anchor. New sampled seams do not skip original CDC; unavailable source logs or SRS history refuse. Normal healthy unchanged-model fulls retain their original path.",
+        "Existing ordinary entry only: Position restrictions are scoped to the same canonical capture identity. A different Pipeline using that identity, a restart or a full retry cannot lose them; Source physical identity changes remain subject to their original explicit-full and isolation contracts and do not inherit an old position request.",
+        "Only a separately and explicitly confirmed single canonical shared SRS recovery may replace its current physical chain namespace. Its original configuration binding, capture birth/preparation and CAPTURE claim, complete root/consumer relations and progress controls must be trustworthy; payload loss never grants ordinary first creation. Unknown control, conflicting identity or unproved prior source/target drain refuses.",
+        "The typed control-only preflight binds the exact old effective preparation, CAPTURE fence, root/control digest, complete non-detached consumer keys and revisions, original Pipeline scopes and complete current authoring dependency hashes. Paused, stopped, completed and unleased retained relations are included. Missing model/event bodies cannot be replaced with latest, guessed bounds, fake events, source checkpoints, ACKs or trims.",
+        "CONFIG storage_recovery.pendingRecovery has an additional strict formatVersion 2 SHARED_SRS variant for exactly one canonical/current physical chain. It retains the operation, original scope, immutable confirmation, actual affected IDs and a bounded sharedSrs control annex; its combined BSON is at most 262144 bytes. Existing PIPELINE/CLUSTER version 1 variants retain their shapes and behavior.",
+        "CONFIG capture_preparations retains its immutable original birth. A strict version 2 optional currentRecovery annex fixes formatVersion 1, operationId, planHash, previousPhysicalChain, previousPreparationId, physicalChain and phase RESERVED or READY. The operation UUID is the new preparationId; the replacement physical ID deterministically hashes the exact business scope, canonical chain and operation UUID. A single flat predecessor is kept, never a recursive lineage. Retries reuse the same IDs.",
+        "CONFIG operator_generations has an optional sharedRecovery annex exactly formatVersion 1, operationId and originalScope. It is only a scope-bound requirement for explicit clear-state full, never capture creation or business authority. The joint start transaction installs or replaces it only on an exact ACTIVE, COMPLETE-prepared current scope with no in-flight full/retirement, leaves original generation, operationId, preparation and stateRebuild intact, and writes STOPPED intents for the actual affected scopes. No unrelated Pipeline is changed.",
+        "Ordinary START/resume, intent CAS and execution preparation consume the scope gate. STOPPED controls and explicitly requested purge/full remain operable. Only the winning existing full completion transaction, proving the exact original scope and marker, removes it while completing the original rebuild and purge consumption; completed-result replay cannot remove a newer marker. Verified retirement/recreate handles the old scope marker without copying it to a new generation.",
+        "CONFIG reservation and guarded publication use the existing configuration version contention point. New canonical capture/attach/full admission refuses RESERVED mappings, including every Pipeline whose full needs that mapping; previously issued operations still compete on the actual CACHE root. CONFIG proof runs before and after CACHE work, never inside a CACHE transaction or under a claim of cross-database atomicity.",
+        "A dedicated opaque recovery handle binds the original CONFIG reservation and exact original CACHE control view. One actual CACHE client/session transaction proves the current NODE and ended original CAPTURE/affected Pipeline tenures, safely advances the known canonical CAPTURE counters/annex, expires only exact old Pipeline tenures while preserving their private claims/state/notes, detaches the complete old shared relations and removes their corresponding offsets, retires the old root and creates the entirely empty replacement physical root. A normal AlreadyIssued or caller-built SPI value supplies no such authority.",
+        "The old srs_chains root has a strict version 2 recoveryControl annex exactly formatVersion 1, operationId, planHash, replacementChain, phase CANCELLED or RETIRED, and controlHash. The digest binds the exact typed poststage root/relationship controls and detached-cursor absence, excluding itself. Every ordinary old-domain load/write/model/log/epoch/consumer path refuses before reading lost payload. Dedicated typed retired control reads reprove exact relations, scopes, counts/revisions and absent offsets; they cannot blindly skip an old root or require all old roots to name the latest Pipeline gate operation.",
+        "RETIRED plus the exact new physical root and CAPTURE annex is the joint CACHE commit receipt. If application is absent or unknown, cancellation must first arbitrate with it in the same CACHE root CAS, prove the old effective annex and complete emptiness of the replacement namespace, and record CANCELLED for the exact old operation/plan. A late application cannot pass a winning cancellation; a winning application is completed, never rolled back. Unknown evidence keeps the reservation closed.",
+        "Only the exact CACHE CANCELLED receipt permits a protected same-operation RUNNING to PLANNED preflight transition. RESERVED and all prior STOPPED/scope gates stay; physical/preparation IDs do not change. The actual current closure and configuration version produce a new planHash/controlRevision and require new explicit human confirmation. A new reservation attempt CAS consumes the exact prior cancellation. The generic plan/transition entry cannot confer this permission, and scope expansion never reuses an old operational isolation confirmation.",
+        "A shared-specific completion guard proves the original RUNNING reservation and exact physical/preparation/CACHE receipt, then atomically publishes mapping READY and joint COMPLETE. It does not reinterpret later authoring or run the generic current-definition completion check. Original affected scopes remain stopped/gated; subsequent per-Pipeline full separately confirms all current source/selection/dependency/target/retirement inputs. Existing-state continuation is never silently converted into full.",
+        "All native writers, planners and readers resolve one trusted effective physical chain and use matching ring/model/consumer keys. The canonical CAPTURE read identity and the original canonical shared notes namespace remain stable; the new physical identity must never create empty replacement necessary notes or change their original connector/config/artifact origin. Position-edit restrictions follow canonical historical identity across replacement namespaces.",
+        "For A reading S1 and S2, B reading S1 and C reading S2, only damaged S1 and actual A/B are jointly recovered. A later explicit full may detach A from healthy S2 and update ordinary membership counters, but cannot reset S2 epoch/checkpoint/models or C authorization/cursor/execution. No running, stopped or completed Pipeline is automatically started.",
+        "No new collection, protocol lease, event history, stored model body or credential is added by this control contract. CONFIG retains one current bounded plan, one current mapping plus flat predecessor per canonical capture, and one scope gate per affected Pipeline. Each actual recovery leaves an old quarantined physical namespace and retirement marker; precise final destruction is outside this entry, required identity cannot be discarded for a budget and insufficient capacity refuses. Existing ordinary model/log/retention and pending-full budgets and validation remain.",
+        "The recovery CAPTURE claim annex is exactly formatVersion 2, original (the complete immutable version 1 birth row), physicalChain and preparationId. The preparationId equals the fixed operation UUID. Its CONFIG currentRecovery keeps only previousPhysicalChain and previousPreparationId as a flat predecessor; canonical predecessor coordinates must match the immutable birth. The Pipeline sharedRecovery marker never changes original operationId/preparation/stateRebuild and is consumed only by the winning exact old-scope full completion, never by replay or an unrelated generation.",
+        "MongoDB sampling recovery: Only a host that proves the original source configuration and actual connector artifact as a supported MongoDB sampling implementation may separate current sampling observations from retained state. Sampled field membership, ordering, types and string widths are observations; their differences alone cannot prove DDL or refuse recovery. Declared constraints must be obtained from an authoritative source and their scope and meaning proved; unknown validators are not assumed discovered or absent. Actual Pipeline field/mapping/expression/conversion and target column/key/encoding contracts must be checked through verified processing mechanisms, without silent field loss, truncation, coercion or target widening. Required contracts that cannot be expressed or verified remain explicit pre-implementation gaps, never an all-sample-equal fallback or an implicit compatibility grant. Ordinary CDC, same-writer callbacks, retained snapshot pins and frozen discovery inputs are classified by role. Original checkpoint/token/model/ring/chain/cache/epoch/version, source-origin and live-fence proofs remain mandatory; retained model bytes and hashes are never rewritten. Old-model reuse requires valid original references and event binding, a model role sufficient for the processing contract, and compatible actual processing. A legitimately allocated new epoch preserves real observed metadata and event-version binding; conflicting immutable keys cannot be overwritten, skipped or resolved by inventing an epoch. Persistent record integrity, immutable-key publication and confirmed full receipt references/content remain exact; comparing such records with new samples is not itself receipt-integrity proof. No latest-model fallback, fabricated source cut, implicit full or clear-state permission is added. BSON shapes, namespaces, atomic domains and growth bounds are unchanged.",
+        "An explicit start handoff has the original stopped execution, exact active binding and a locally verified candidate. A failed candidate leaves the effective binding and original durable progress intact.",
+        "Maintain the original chain, capture identity, durable PDK token and table frontiers. Restore or materialize only a provable effective policy. Wait when a previously stopped chain has no provable policy.",
+        "A trim-only authority belongs to the original active physical chain and grants no log append, model, source checkpoint or replacement authority. Retired or quarantined roots cannot resume ordinary maintenance."
+      ]
+    },
+    "srs-replica-settings": {
+      "goal": "Restore the original replica settings with the Source and Pipeline definitions.",
+      "entry": "Restore the CONFIG backup to its original consistent revision and verify the matching Source, capture binding and table.",
+      "prerequisites": [
+        "The CONFIG backup includes the settings and the definitions that establish dependencies.",
+        "The CONFIG settings alone cannot prove ownership of a CACHE collection."
+      ]
+    },
+    "srs-replica-rows": {
+      "goal": "Resume or rebuild each replica independently at its original collection name.",
+      "entry": "Verify the original mapping, generation and target ACK. Continue from the first unconfirmed sequence if contents and replay are valid. Otherwise clear the original collection through PDK after old writes have ended, then rescan and replay.",
+      "prerequisites": [
+        "The full identity, short name and writer authority must be provable before access.",
+        "Rebuilding requires the source table and a continuous retained replay range that covers the scan boundary.",
+        "Do not clear or allocate a replacement when original ownership or a late write is unresolved."
+      ]
+    },
+    "srs-replica-control": {
+      "goal": "Restore the exact replica mapping and effective authority and keep unrelated replicas available.",
+      "entry": "Read the current control record, its Job placement and durable target ACK. A reserved mapping without an installed first generation waits for a verified retained checkpoint on its original capture and then starts at that checkpoint. Rebuild in the same collection only after proving ownership and ending older writes. A transferred table resumes from the next sequence in its recorded active Job. A settled connector result proving no writes for the entire pending operation permits removing only that intent while retaining the ACK. A running table vertex can retry one settled replay rejection at the same generation and ACK after the old writer releases its authority. A second rejection at that position remains visible for manual recovery. Partial, timed-out and unknown outcomes retain their intent. Version 1 records remain readable. Enable version 2 only after legacy replica writers drain under the CACHE version gate. Roll back only to a binary that supports version 2.",
+      "prerequisites": [
+        "The control record belongs to the original CACHE instance and resolved Source, capture binding and table.",
+        "Resume requires the corresponding confirmed target progress and source or log evidence."
+      ]
+    },
+    "srs-batch-checkpoints": {
+      "goal": "Commit each indexed source checkpoint with the exact evidence for every batch it covers. Same-mode recovery reads the durable checkpoint even when earlier evidence is unavailable.",
+      "entry": "Resume at the last confirmed checkpoint. Failure to write evidence rolls back the new checkpoint. Do not infer missing historical evidence. An existing verified durable boundary can seed evidence on upgrade. Lookup uses capture binding and the full SHA-256 digest and rechecks the token and coverage.",
+      "prerequisites": [
+        "The source checkpoint covers the indexed batch and every indexed table sequence is durable.",
+        "The index is in the log CACHE database. An absent, ambiguous or unavailable index cannot authorize a switch.",
+        "Check the required tables against their current retained boundary even when the index entry exists."
+      ]
+    },
+    "srs-log-daily": {
+      "goal": "Preserve idempotent counts for known coverage and return unknown when historical coverage cannot be established.",
+      "entry": "Recover from the original committed buckets and continue with new log appends. After upgrade or CACHE loss, count from newly established coverage.",
+      "prerequisites": [
+        "Counts correspond to actual inserted rows for a shared table log, independent of the number of Sources.",
+        "A covered day with no inserts is zero. An uncovered day remains unknown."
+      ]
+    },
     "cache-pipeline-node-metrics-v1": {
       "goal": "Retain node observations and the logical graph of each observed execution across process restart in the same admitted CACHE. Loss of the CACHE or of unsealed observations results in visible gaps.",
       "entry": "Prepare both optional collections in the controlled CACHE DDL transaction under the active cluster fence. Read retained graphs and sealed minutes within the original Pipeline scope. Resume collection from the live Job identity and original execution graph. Expose missing observations without reconstructing old samples or changing checkpoint state.",
@@ -51,6 +161,16 @@
       "prerequisites": [
         "Original Cluster identity, binding and supported layout are trusted.",
         "Encrypted definitions and keys belong to the same backup; partial or unknown facts remain refused."
+      ]
+    },
+    "join-state-v2": {
+      "goal": "Resume the original Join epoch without losing a match, reusing a target key or recounting a replayed contribution. A state reset does not erase target rows.",
+      "entry": "Validate scope and versions before startup, takeover and cold reads. Reopen the unfinished fact table at its original handoff, settle inherited effects before normal CDC, then resume each pinned consumer after its durable contiguous position.",
+      "prerequisites": [
+        "Require the original CACHE identity, placement, generation, model and complete control and payload records. Preserve the operator key and distinguish an ordinary miss from missing required state. Recognized legacy Java rows require explicit stopped clear and full rebuild. Unknown versions or malformed state fail closed without deletion.",
+        "For replica reads require the original capture binding, qualified table, key version, replica generation, declared index and applied floor. A changed or incomplete read cannot authorize a negative match. Retain log coverage from each original consumer position.",
+        "Before a current-result write prove target identity, effective saved mode and ordered fields, exclusive write authority and retirement of earlier writes. Reconcile each pending effect, including zero counts and absent facts. Preserve evidence and stop at the last safe position if ownership, coverage or outcome cannot be resolved.",
+        "Reconstruction requires explicit recovery with prior writers isolated, complete source inputs, a compatible prepared target with stale effects removed and a new generation. Never infer authority from missing CACHE data or reset another consumer or the shared replica."
       ]
     },
     "runtime-state": {
@@ -969,6 +1089,15 @@
         "Old documents without initialLoad remain readable as unknown progress. Rebuild derives a new projection from current facts; no legacy import, automatic migration or previous-run counter adoption is permitted."
       ]
     },
+    "cache-nest-full-load-replay-v1": {
+      "goal": "Recover possible target effects and the contiguous full-load checkpoint from the same admitted CACHE generation.",
+      "entry": "Reopen the original pipeline, NEST step and snapshot epoch under a current claim. Validate the registered batch identities and digests and the retained per-table capture handoff before scan or replay. Missing required state follows explicit CACHE recovery and target preparation.",
+      "prerequisites": [
+        "Fix the per-table capture binding, ring epoch, model and committed cutoff before scanning. Skip completed tables. Reopen an incomplete table from its beginning under the original snapshot epoch, with the original CDC handoff and validated target replay.",
+        "Install and verify both namespaces and their indexes during managed CACHE preparation. A missing expected progress row, registered batch or retained log interval does not grant initialization rights.",
+        "A possible target effect is settled only by verified target ownership and result, the matching state effect, and its durable progress. A target key alone does not prove ownership. Isolate older target requests before permitting overlapping replay."
+      ]
+    },
     "cache-nest-missing-objects-v1": {
       "goal": "Continue only from complete original durable Nest state, including responsibility for missing object references; otherwise require explicitly scoped recovery.",
       "entry": "Original runtime restart using its stored RootAssembly, matching lookup rows, reverse references and original source positions in the same admitted CACHE placement; for explicit keys verify original scheme and covered positions, including unfinished handovers. Unknown historical keys require verified common-cutoff initialization or a separate full rebuild. Keep unresolved CONFIG intervals protected regardless of CACHE success. Storage recovery via storage.recovery.plan/confirm remains the only admitted rebuild entry. Ordinary selected-key root deletion replay requires the original target binding, root position and a persisted first-delete receipt. Original document identity is read from the primary. Conditional deletion uses the original MongoDB ObjectId and historical key. An ambiguous legacy tombstone or missing ownership stops before progress.",
@@ -1485,6 +1614,34 @@
     }
   },
   "consistencyProfiles": {
+    "srs-log-retention": {
+      "atomicDomain": "CACHE",
+      "fencing": "Existing ordinary NODE/PIPELINE/CAPTURE and pending-full root/model/pin/checkpoint transactions remain. The separate shared replacement proves the exact original preparation, complete control view, current NODE and ended original tenures in one actual CACHE client/session transaction; it advances the known canonical CAPTURE annex/counters, expires exact old Pipeline tenures without discarding their private state, detaches the old shared relations, records a RETIRED control receipt and creates the entirely empty replacement physical root atomically. Cancellation competes on that same root, proves the unchanged old effective annex and absence of every replacement namespace fact, and persists CANCELLED before CONFIG can replan the same operation. Opaque handles and exact operation/plan/control digests prohibit old attempts after cancellation. Ordinary old-domain operations refuse both quarantine variants before reading payload. CONFIG checks stay outside the CACHE retry callback. Append retains the CAPTURE check and the existing ring and sequence keys. Before a source batch enters append, every CDC data event must supply a positive referenceTime or time. The actual insert count updates the daily bucket in the same CACHE transaction as the events and sequence bounds. The source checkpoint advances only after all covered tables are durable. Expiry checks the current policy revision and CAPTURE authority and removes only a continuous expired prefix. Consumer-confirmed trim keeps its existing eligibility. Both trims commit exact prefix deletion, the monotonic sequence frontier and maximum valid removed source time with completeness together. A retry cannot recreate a retired sequence or recalculate its age."
+    },
+    "srs-chain-retention": {
+      "atomicDomain": "CACHE",
+      "fencing": "Existing ordinary NODE/PIPELINE/CAPTURE and pending-full root/model/pin/checkpoint transactions remain. The separate shared replacement proves the exact original preparation, complete control view, current NODE and ended original tenures in one actual CACHE client/session transaction; it advances the known canonical CAPTURE annex/counters, expires exact old Pipeline tenures without discarding their private state, detaches the old shared relations, records a RETIRED control receipt and creates the entirely empty replacement physical root atomically. Cancellation competes on that same root, proves the unchanged old effective annex and absence of every replacement namespace fact, and persists CANCELLED before CONFIG can replan the same operation. Opaque handles and exact operation/plan/control digests prohibit old attempts after cancellation. Ordinary old-domain operations refuse both quarantine variants before reading payload. CONFIG checks stay outside the CACHE retry callback. CACHE stages the candidate against captured scope, claims, membership and ACK revisions. Releasing old membership is fenced to the original consumer and runs after durable CONFIG publication. CONFIG is a separate transaction domain. Publish a policy for the canonical capture binding and current physical chain through the existing CACHE root and CAPTURE fencing transaction. The policy stores the current version, effective retention days by table and capture or trim-only mode. A maintenance transaction must prove the expected policy version and current authority at commit before deleting. After the last enabled Source stops, CAPTURE authority permits trim only. Re-enable atomically ends trim-only authority when granting capture on the original chain. Neither policy publication nor handoff advances the source checkpoint or consumer ACK. An indexed capture advances the checkpoint and writes the covered batch vectors in the same fenced CACHE transaction."
+    },
+    "srs-replica-settings": {
+      "atomicDomain": "CONFIG",
+      "fencing": "Key settings and direct dependency publication each conditionally advance the same authoring revision in their CONFIG transaction. The per-event path does not access CONFIG."
+    },
+    "srs-replica-rows": {
+      "atomicDomain": "CACHE",
+      "fencing": "An authorized Jet replica writer uses PDK. The PDK commit and durable CACHE acknowledgement are separate. Advance the continuous ACK only after all writes for the batch or key move are confirmed. Serve reads only for the effective generation and sufficient applied position."
+    },
+    "srs-replica-control": {
+      "atomicDomain": "CACHE",
+      "fencing": "Reserve the unique short name before opening the physical table. Conditionally commit generation changes, active logical Job and writer handoff in CACHE against identity, current authority and the final durable ACK. Assign a Source's initial Job placements in one transaction after verifying its legacy replica writers are drained. For an unwritten reserved mapping, serialize with prefix trimming on the capture root and pin the current verified table checkpoint before committing the first generation. Leave the original record and capture fence unchanged when the current checkpoint cannot yet prove a continuous replay window. Revoking an unapplied intent matches the exact owner and pending operation against a settled no-write result and does not advance the ACK. CONFIG and PDK writes remain outside those transactions."
+    },
+    "srs-batch-checkpoints": {
+      "atomicDomain": "CACHE",
+      "fencing": "After the log is durable, write the covered batch evidence and its covering source checkpoint in the same CACHE session and transaction under the original capture fence. Retry by capture binding, execution generation and batch sequence without replacing committed evidence. Prune under the current shared retention policy and prevent delayed writes from republishing expired evidence."
+    },
+    "srs-log-daily": {
+      "atomicDomain": "CACHE",
+      "fencing": "In the existing CACHE append transaction, use actual inserts under the current CAPTURE fence. The event body, sequence boundary and daily increments commit together. The same ring and sequence do not count twice. Trimming event bodies does not subtract historical counts."
+    },
     "cache-pipeline-node-metrics-v1": {
       "atomicDomain": "CACHE",
       "fencing": "Verify the active CACHE and original Pipeline claim before committing each bounded telemetry batch. A graph and its first related minute facts are readable from one committed state. Bind immutable graph identity and minute keys to the actual execution attempt. Identical repeats are idempotent and cannot advance the observation or replace a different payload. TTL and retention reads use absolute UTC time. Metrics publication and failure are outside checkpoint, terminal publication and release barriers."
@@ -1508,6 +1665,10 @@
     "config": {
       "atomicDomain": "CONFIG",
       "fencing": "Same CONFIG client/session with resource revision/CAS, original scope and configuration_version where applicable; never a runtime lease mirror."
+    },
+    "join-state-v2": {
+      "atomicDomain": "CACHE",
+      "fencing": "Guard each mutation with original scope, live claim, generation and revision in the same CACHE client/session transaction. Register pending fragments and their inventory before dispatch. Serialize overlapping effects from first target read through commit or proven abort. PDK commits and CONFIG guards are separate. Confirm private state and all target effects before advancing a contiguous checkpoint or CDC ACK. Cleanup verifies durable settlement or handoff and the covered prefix."
     },
     "cache": {
       "atomicDomain": "CACHE",
@@ -1705,6 +1866,10 @@
       "atomicDomain": "CACHE",
       "fencing": "Keep the exact clusterId/bindingVersion/cacheIncarnation/pipelineId/stateGeneration scope and the original full PIPELINE_ACTUATION claim fence. Prove live ownership and current scope/epoch in the same CACHE transaction; old scope, execution or revoked guard cannot publish. CONFIG is not a CACHE fence. Read-only views cannot mutate."
     },
+    "cache-nest-full-load-replay-v1": {
+      "atomicDomain": "CACHE",
+      "fencing": "Use the original CACHE client and one session to condition registration, receipt publication and retirement on the live pipeline claim, state generation, exact placement and progress revision. Register the immutable batch and expected digest atomically before any protected target call. Target I/O and assembly writes use their existing independent boundaries. Advance the protected settlement prefix only through consecutive batches with both confirmations. A batch ordinal is not a connector position. Only publish table completion after the reader ends and both confirmation paths settle for that table. Remove a settled entry and update its expected digest set in the same CACHE transaction. Check older target effects separately before replay or removal."
+    },
     "cache-nest-single-root-v1": {
       "atomicDomain": "CACHE",
       "fencing": "CACHE, one original operator placement namespace and root key; the existing serialized RootAssembly is replaced with its sparse reference set in the same row. Save last emitted identities at the same grouped output boundary. Transfer history only with the original handover ticket. Keep outputs fenced until save succeeds. No new collection, cross-key or cross-domain transaction. Same CACHE client/session with original identity and resource-specific guard/revision. Ownership-protected writes additionally compete with the full live claim; CONFIG cannot supply a CACHE fence. Record missing identities with the missing-object emission; clear or recompute on completion, retargeting, root deletion and subsequent output. Source progress does not substitute for target confirmation. Store the root deletion before emission. The ordered target writer saves the operation-bound receipt under the same CACHE claim before first target mutation. A replay uses that receipt in an atomic target predicate. No transaction spans CACHE and the destination."
@@ -1819,6 +1984,158 @@
     }
   },
   "resources": [
+    {
+      "id": "mongo.config.srs_replica_settings",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CONFIG",
+      "database": "CONFIG",
+      "physicalNames": [
+        "srs_replica_settings"
+      ],
+      "responsibility": "Persist the selected row key, enablement and prior enablement of a Source replica for its resolved capture binding and table.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoSrsReplicaSettingsStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoSrsReplicaSettingsStore"
+      ],
+      "recovery": "srs-replica-settings",
+      "consistency": "srs-replica-settings",
+      "growth": "One record per ever-enabled replica, estimated at 0.5 to 1 KiB each before indexes. Closing a replica preserves its settings. Schema discovery creates no settings records.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoConfigurationArtifactStoreIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.srs_replica_rows",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "sr_*"
+      ],
+      "responsibility": "Store the complete current rows for one Source, resolved capture binding and qualified table in a fixed short collection.",
+      "writers": [
+        "io.tapstate.runtime.srs.SrsReplicaJob"
+      ],
+      "readers": [
+        "io.tapstate.runtime.srs.SrsReplicaLookup"
+      ],
+      "recovery": "srs-replica-rows",
+      "consistency": "srs-replica-rows",
+      "growth": "One collection per replica named with sr_ and 26 lowercase Base32 characters. Capacity scales with complete rows, row identities and indexes for declared lookups. Rebuild reuses the same collection.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.srs_replica_control",
+      "resourceVersion": 2,
+      "proposalVersion": 5,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "srs_replica_control"
+      ],
+      "responsibility": "Persist the original short name, generation, build readiness, logical Job placement and writer authority for each CACHE replica.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoSrsReplicaControlStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoSrsReplicaControlStore"
+      ],
+      "recovery": "srs-replica-control",
+      "consistency": "srs-replica-control",
+      "growth": "One bounded control record per replica including its original mapping and current scan, readiness and handoff facts. Store the home and active logical Job identities as two fixed-size values. A retry or generation change does not create another mapping or keep per-attempt history.",
+      "evidence": [
+        "app/src/test/java/io/tapstate/app/NativeSrsReplicaCoordinatorTest.java",
+        "runtime/srs/src/test/java/io/tapstate/runtime/srs/SrsReplicaTableRunTest.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsChainStoreIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/SrsReplicaOpRecoveryIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.srs_batch_checkpoints",
+      "resourceVersion": 1,
+      "proposalVersion": 2,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "srs_batch_checkpoints"
+      ],
+      "responsibility": "Index the exact original token of committed source batches and the durable sequences of their covered tables.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoSrsBatchCheckpointStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoSrsBatchCheckpointStore"
+      ],
+      "recovery": "srs-batch-checkpoints",
+      "consistency": "srs-batch-checkpoints",
+      "growth": "One record per retained batch, with the original token, 32-byte digest, table sequence vector and original commit time. The four-table sample is about 385 bytes before indexes. Flush at most 128 positions per transaction and limit the estimated batch evidence to 4 MiB. Age is based on original commit time and the longest effective policy of covered tables.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsChainStoreIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.srs_log_gaps",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "srs_log_gaps"
+      ],
+      "responsibility": "Keep immutable skipped SRS ranges, adjacent event times and durable alert delivery progress in the same CACHE transaction as the log boundary. The original capture owner publishes committed facts only.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoSrsLogStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoSrsLogStore"
+      ],
+      "recovery": "srs-log-retention",
+      "consistency": "srs-log-retention",
+      "growth": "One record per contiguous missing interval, never one per missing sequence. Page by physical ring and sequence. Keep at most one immutable due notice and one coalesced successor per log through handoff. Expire detail rows and idle publisher state independently after 30 days.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.srs_log_daily",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "srs_log_daily"
+      ],
+      "responsibility": "Store counts of newly appended shared log rows per physical table log and UTC day with coverage evidence.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoSrsLogStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoSrsLogStore"
+      ],
+      "recovery": "srs-log-daily",
+      "consistency": "srs-log-daily",
+      "growth": "At most 30 UTC daily buckets per physical table log plus bounded coverage evidence. Day-range reads use the bucket identity. Age is independent of event-body retention.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java"
+      ]
+    },
     {
       "id": "mongo.cache.pipeline_node_minutes",
       "resourceVersion": 1,
@@ -3518,14 +3835,14 @@
     {
       "id": "mongo.config.pipeline_key_move_windows",
       "resourceVersion": 1,
-      "proposalVersion": 2,
+      "proposalVersion": 3,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "pipeline_key_move_windows"
       ],
-      "responsibility": "Hold one unresolved key-move interval per pipeline with the original generation and source bounds. Stores no business images or target commit receipts. Verify the fresh-install capability before the first admission. A legacy installation can read an empty interval without creating the collection, and refuses moves before dispatch. A missing collection on an enabled installation stops recovery.",
+      "responsibility": "Hold one unresolved key-move interval per pipeline with the original generation and source bounds. Stores no business images or target commit receipts. Verify the fresh-install capability before the first admission. A legacy installation can read an empty interval without creating the collection, and refuses moves before dispatch. A missing collection on an enabled installation stops recovery. For a signed single-writer replica Join, a dimension association change with proven unchanged source and replica row identities belongs to the Join event journal. Never bypass an existing interval or an unproven move.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoKeyMoveWindowStore"
       ],
@@ -3536,32 +3853,38 @@
       "consistency": "pipeline-key-move-window",
       "growth": "At most one unresolved document per pipeline; bounds are coalesced per participating source chain, independent of event count. Remove after safe recovery coverage.",
       "evidence": [
+        "e2e/src/test/java/io/tapstate/e2e/AStoppedPipelineLetsGoOfItsJoinStateIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoPipelineIntentStoreIT.java"
       ]
     },
     {
       "id": "mongo.cache.srs_events",
-      "resourceVersion": 1,
-      "proposalVersion": 2,
+      "resourceVersion": 2,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_events"
       ],
-      "responsibility": "Durable ordered shared source events.",
+      "responsibility": "Durable ordered shared source events with validated source event time, optional proven full update images or sparse assignments and removals, and table-prefix retention.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsLogStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoSrsLogStore"
       ],
-      "recovery": "shared-srs-replacement-srs_events",
-      "consistency": "shared-srs-cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction.",
+      "recovery": "srs-log-retention",
+      "consistency": "srs-log-retention",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing (ring, seq) identity and ts field remain. Hard expiry uses source event time and trims in bounded table-prefix slices. Verified updates may carry two small lists of field names, committed with their original row images. The original stable source key can differ from the physical replica identity. An optional completeImages flag on update evidence attests that both images belong to this log event and contain all columns with an unchanged source key. Check that key and the column set before replay. Only these complete images permit replay without a stored predecessor. Unmarked assignments and removals retain the original predecessor requirement. Older records without evidence remain unproved. No new identity, query, retention field or index. Time expiry skips only interior missing intervals covered by the original committed table frontier. Read at most 512 actual rows per page plus bounded lookahead. Consumption never skips missing events.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java",
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
+        "runtime/srs/src/test/java/io/tapstate/runtime/srs/SrsReplicaRowsTest.java",
+        "runtime/srs/src/test/java/io/tapstate/runtime/srs/SrsItemTest.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSplitSrsLogStoreIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/AStoppedPipelineLetsGoOfItsJoinStateIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/SrsReplicaCatchUpRecoveryIT.java"
       ]
     },
     {
@@ -3592,24 +3915,24 @@
     },
     {
       "id": "mongo.cache.srs_log_bounds",
-      "resourceVersion": 1,
-      "proposalVersion": 2,
+      "resourceVersion": 2,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_log_bounds"
       ],
-      "responsibility": "Monotonic event bounds and retained trim frontier.",
+      "responsibility": "Retain monotonic per-ring sequence bounds and retired-prefix source-time evidence.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsLogStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoSrsLogStore"
       ],
-      "recovery": "shared-srs-replacement-srs_log_bounds",
-      "consistency": "shared-srs-cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction.",
+      "recovery": "srs-log-retention",
+      "consistency": "srs-log-retention",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. One original bounds row per ring plus at most one maximum valid removed source timestamp (Int64) and one completeness Boolean. Maintenance computes the evidence from the affected prefix slice without scanning unrelated rings. Keep the exact last retired event time when known, separate from the maximum. Only a proven interior gap can be retired with incomplete time evidence and a transactionally recorded range.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsLogStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java"
@@ -3617,15 +3940,15 @@
     },
     {
       "id": "mongo.cache.workload_claims",
-      "resourceVersion": 5,
-      "proposalVersion": 12,
+      "resourceVersion": 6,
+      "proposalVersion": 13,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "workload_claims"
       ],
-      "responsibility": "Runtime NODE/Pipeline/CAPTURE leases, epochs and write fences. Independent VALIDATION ownership per Cluster/Pipeline uses the existing complete lease/generation fence. Its original claim and validation control are born together under an independent CONFIG validation capability and a valid NODE_SESSION. Cancellation and closed-predecessor replacement preserve known counters; ordinary validation admission does not depend on production claims/state and refuses missing original state. A first manual COUNT validation claim may retain a server-timed initial owner and execution lease in the original CACHE birth transaction. Authority requires the same CONFIG preparation to be COMPLETE. For a newly prepared business scope, a reserved singleton record binds this collection to the original scope and preparation operation. Controlled new-scope preparation writes the record with the claim proof version and READY in the original CACHE transaction. Admission that can create claims uses the original session to verify the record before upsert on a protected scope. A legacy scope keeps its prior admission behavior without creating a preparation record. The original sink preparation roster binds optional ordered matchFields per target and checks all entries before admission. The same manifest includes a 64-hex origin digest per explicit selection. A reset after explicit matching carries a full replacement requirement in the same roster. It survives repeated resets and incomplete target preparation until all sync targets have confirmed a clearing snapshot preparation. A prepared explicit sync roster also records its node defaults and override table names. Rebuild the prior inline selections from that layout and ordered receipt fields, then require the original Pipeline hash before a stopped comparison. Missing layout permits legacy inferred keys only when the original hash agrees. A verified change replaces this layout, manifest, authoring hash, READY selections and private capture anchors together under the live Pipeline claim in CACHE. The exact live Pipeline claim serializes Cluster capacity reservation and retirement with execution allocation using its capacity fence. The existing CACHE claim namespace also fences recovery coordination and native membership observations. A matched Pipeline execution advance commits its successor receipt in the same transaction. A completed Pipeline rebuild leaves one bounded pipelineRebuild marker on the Pipeline claim; the next clearing rebuild validates it and replaces it with its own marker in the same CACHE transaction that advances the claim scope and checkpoint. A structurally valid marker whose target is an earlier state generation of the same business scope and Pipeline, on a claim without pipelineRetirement, is tolerated as stale prior-generation history only when its checkpoint epoch, runtime write fence and claim generation are strictly below the live checkpoint and claim and its execution generation is not above the live claim. Only a confirmed clearing operation may ignore such a marker and overwrite it. Ordinary SRS detach and completed-target validation refuse it. Malformed markers or retirement records, a different business scope or Pipeline, a future generation, a current-generation marker with another preparation, and counter inversions remain unreadable.",
+      "responsibility": "Runtime NODE/Pipeline/CAPTURE leases, epochs and write fences. Independent VALIDATION ownership per Cluster/Pipeline uses the existing complete lease/generation fence. Its original claim and validation control are born together under an independent CONFIG validation capability and a valid NODE_SESSION. Cancellation and closed-predecessor replacement preserve known counters; ordinary validation admission does not depend on production claims/state and refuses missing original state. A first manual COUNT validation claim may retain a server-timed initial owner and execution lease in the original CACHE birth transaction. Authority requires the same CONFIG preparation to be COMPLETE. For a newly prepared business scope, a reserved singleton record binds this collection to the original scope and preparation operation. Controlled new-scope preparation writes the record with the claim proof version and READY in the original CACHE transaction. Admission that can create claims uses the original session to verify the record before upsert on a protected scope. A legacy scope keeps its prior admission behavior without creating a preparation record. The original sink preparation roster binds optional ordered matchFields per target and checks all entries before admission. The same manifest includes a 64-hex origin digest per explicit selection. A reset after explicit matching carries a full replacement requirement in the same roster. It survives repeated resets and incomplete target preparation until all sync targets have confirmed a clearing snapshot preparation. A prepared explicit sync roster also records its node defaults and override table names. Rebuild the prior inline selections from that layout and ordered receipt fields, then require the original Pipeline hash before a stopped comparison. Missing layout permits legacy inferred keys only when the original hash agrees. A verified change replaces this layout, manifest, authoring hash, READY selections and private capture anchors together under the live Pipeline claim in CACHE. A verified route switch retains the Pipeline state generation and the prior progress. On restart prefer the committed effective route and the latest acknowledgement of that route. Clear the route receipt with the original state on explicit Stop. After the prior execution has quiesced, compare its exact retained source binding, acknowledged position and state generation. Commit the effective route and its verified starting position with the bounded route receipt in one original CACHE transaction. Start the next Jet Job outside this transaction using a new execution fence. An earlier route may be restored only after proving the entire replacement execution made no target writes. The exact live Pipeline claim serializes Cluster capacity reservation and retirement with execution allocation using its capacity fence. The existing CACHE claim namespace also fences recovery coordination and native membership observations. A matched Pipeline execution advance commits its successor receipt in the same transaction. A completed Pipeline rebuild leaves one bounded pipelineRebuild marker on the Pipeline claim; the next clearing rebuild validates it and replaces it with its own marker in the same CACHE transaction that advances the claim scope and checkpoint. A structurally valid marker whose target is an earlier state generation of the same business scope and Pipeline, on a claim without pipelineRetirement, is tolerated as stale prior-generation history only when its checkpoint epoch, runtime write fence and claim generation are strictly below the live checkpoint and claim and its execution generation is not above the live claim. Only a confirmed clearing operation may ignore such a marker and overwrite it. Ordinary SRS detach and completed-target validation refuse it. Malformed markers or retirement records, a different business scope or Pipeline, a future generation, a current-generation marker with another preparation, and counter inversions remain unreadable.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCachePipelineRebuilds",
         "io.tapstate.adapters.mongostore.MongoSinkPreparationStore",
@@ -3650,7 +3973,7 @@
       ],
       "recovery": "shared-srs-replacement-workload_claims",
       "consistency": "shared-srs-cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Manual COUNT uses the existing single claim and its existing fields, with no extra rows or lease history. Claim namespace proof uses at most one bounded record per prepared CACHE database. One optional replacement flag per Pipeline roster. One optional layout per active roster, bounded by the BSON claim limit. No Pipeline body or event history. Reset removes the layout.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Manual COUNT uses the existing single claim and its existing fields, with no extra rows or lease history. Claim namespace proof uses at most one bounded record per prepared CACHE database. One optional replacement flag per Pipeline roster. One optional layout per active roster, bounded by the BSON claim limit. No Pipeline body or event history. Reset removes the layout. At most one current effective route and its bounded handoff evidence per source node on the original Pipeline claim; retries do not create historical claim rows. A saved Source can also use the existing CAPTURE birth and claim path after its CONFIG authorization is verified.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/PipelineDirectPreparationIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCachePipelineRebuildsIT.java",
@@ -3669,15 +3992,15 @@
     },
     {
       "id": "mongo.cache.srs_chains",
-      "resourceVersion": 3,
-      "proposalVersion": 6,
+      "resourceVersion": 4,
+      "proposalVersion": 8,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_chains"
       ],
-      "responsibility": "Capture chain membership, actual source checkpoints, one bounded pending explicit-full model baseline and its monotonic restriction against unproven source-position edits. A shared CDC handoff opens a versioned physical chain from the old consumer's acknowledged source position. A new chain uses its own sequence space and a first serving epoch above the transferred Pipeline order floor. For an original shared chain at epoch zero, the first serving epoch is published only after the same source session initializes and discovers the serving selection, with the live capture claim and current consumer revision still required. Source position sampling and stream delivery follow publication and model preparation. A failure before publication leaves the chain unopened. An opened chain without proof of prior progress continues to refuse automatic reopening.",
+      "responsibility": "Capture chain membership, actual source checkpoints, one bounded pending explicit-full model baseline and its monotonic restriction against unproven source-position edits. A shared CDC handoff opens a versioned physical chain from the old consumer's acknowledged source position. A new chain uses its own sequence space and a first serving epoch above the transferred Pipeline order floor. For an original shared chain at epoch zero, the first serving epoch is published only after the same source session initializes and discovers the serving selection, with the live capture claim and current consumer revision still required. Source position sampling and stream delivery follow publication and model preparation. A failure before publication leaves the chain unopened. An opened chain without proof of prior progress continues to refuse automatic reopening. Retain the current per-table effective retention policy and capture or trim-only authority.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsChainStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
@@ -3686,10 +4009,11 @@
         "io.tapstate.adapters.mongostore.MongoSrsChainStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
       ],
-      "recovery": "versioned-srs-chains",
-      "consistency": "versioned-srs-chains",
-      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. One normal chain root and model/log retention set per retained physical chain. A retry of the same handoff reuses the reserved physical identity.",
+      "recovery": "srs-chain-retention",
+      "consistency": "srs-chain-retention",
+      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. One normal chain root and model/log retention set per retained physical chain. A retry of the same handoff reuses the reserved physical identity. One policy version and authority mode per current physical chain, and one current effective day count per relevant table under that chain. No policy history or per-run rows.",
       "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsChainStoreIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
         "e2e/src/test/java/io/tapstate/e2e/IndependentCdcRecoveryIT.java",
@@ -3774,15 +4098,15 @@
     },
     {
       "id": "mongo.cache.srs_consumers",
-      "resourceVersion": 1,
-      "proposalVersion": 5,
+      "resourceVersion": 2,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_consumers"
       ],
-      "responsibility": "Original shared chain/Pipeline membership and revisions. Candidate membership protects the new retention window during a handoff. Until CONFIG commits the effective binding, the old membership remains authoritative. After commit release only the old membership of the switching Pipeline. After an exact keeping Stop closes the original execution, disposition of an unpublished candidate proves the current Pipeline claim and the original candidate membership. A same-generation rebuild-protected snapshot retains its original attached membership; an unprotected candidate follows the ordinary fenced detach path. Explicit clearing still owns removal through its rebuild. The subsequent CONFIG settlement is a separate fenced transaction.",
+      "responsibility": "Original shared chain/Pipeline membership and revisions. Candidate membership protects the new retention window during a handoff. Until CONFIG commits the effective binding, the old membership remains authoritative. After commit release only the old membership of the switching Pipeline. Version 2 records the original saved Source ID and creation UUID from a verified execution binding for retention. Version 1 retains its existing read format. A missing or conflicting source identity never authorizes time trimming. Stop old writers before version 2 writes and use a version 2 reader for binary rollback afterwards. After an exact keeping Stop closes the original execution, disposition of an unpublished candidate proves the current Pipeline claim and the original candidate membership. A same-generation rebuild-protected snapshot retains its original attached membership; an unprotected candidate follows the ordinary fenced detach path. Explicit clearing still owns removal through its rebuild. The subsequent CONFIG settlement is a separate fenced transaction.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsConsumerStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
@@ -3793,7 +4117,7 @@
       ],
       "recovery": "versioned-srs-consumers",
       "consistency": "versioned-srs-consumers",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing membership records keyed by chain, Pipeline and source. During preparation there can be one additional candidate membership for a switching source.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing membership records keyed by chain, Pipeline and source. During preparation there can be one additional candidate membership for a switching source. Version 2 adds one bounded Source identity per attached membership, without adding a history or changing the cursor format.",
       "evidence": [
         "e2e/src/test/java/io/tapstate/e2e/KeepingStopAfterPartialSharedSnapshotIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
@@ -3804,14 +4128,14 @@
     {
       "id": "mongo.cache.srs_consumer_offsets",
       "resourceVersion": 1,
-      "proposalVersion": 6,
+      "proposalVersion": 7,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "srs_consumer_offsets"
       ],
-      "responsibility": "Per-consumer durable read, target ACK, snapshot pin and writer facts. A change of physical chain bases its start on that Pipeline's durable sink-acknowledged source token, with the old chain order used solely to choose a safe bound. Each new physical chain has its own read sequence. An unpublished candidate with a proven same-generation rebuild and snapshot, and no registered Pipeline writer, retains its exact pin and progress through a keeping Stop. CACHE verifies the original relation, capture identity, claim and rebuild before reporting retention; CONFIG separately binds the retained connector identity to the Stop revision. No cursor format or write authority is added.",
+      "responsibility": "Per-consumer durable read, target ACK, snapshot pin and writer facts. A change of physical chain bases its start on that Pipeline's durable sink-acknowledged source token, with the old chain order used solely to choose a safe bound. Each new physical chain has its own read sequence. On a verified direct-to-shared handoff, the exact latest direct checkpoint resolves the agreed start sequence of every selected table. The existing shared progress record resumes from that boundary, or from its later target-confirmed position after a restart. Initialize or advance the equivalent shared start position in the same CACHE transaction as effective route publication, under the same Pipeline state generation, after verifying exact binding, coverage, retained range and target-confirmed boundary. Reads must still verify the surviving prefix. The original confirmation ledger advances only through its ordinary write-before-acknowledgement contract. An unpublished candidate with a proven same-generation rebuild and snapshot, and no registered Pipeline writer, retains its exact pin and progress through a keeping Stop. CACHE verifies the original relation, capture identity, claim and rebuild before reporting retention; CONFIG separately binds the retained connector identity to the Stop revision. No cursor format or write authority is added.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSrsConsumerStore",
         "io.tapstate.adapters.mongostore.MongoCaptureCachePreparations"
@@ -3822,7 +4146,7 @@
       ],
       "recovery": "versioned-srs-offsets",
       "consistency": "versioned-srs-offsets",
-      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing bounded per-consumer and per-table progress records. One candidate progress record per switching source; no cumulative handoff history.",
+      "growth": "Original retention remains; one chain-owned pending request with combined BSON size at most 262144 bytes, plus one new epoch model/context and existing consumer pin/floors. Models retain the original 1 MiB budget; one monotonic checkpoint boolean remains after consumption, without per-retry or permanent operation/model history. Capacity failure refuses rather than dropping required history. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. Existing bounded per-consumer and per-table progress records. One candidate progress record per switching source; no cumulative handoff history. Keep the existing BSON variants, one progress record per existing consumer context and current coverage; retain prior route evidence without growing a token history.",
       "evidence": [
         "e2e/src/test/java/io/tapstate/e2e/KeepingStopAfterPartialSharedSnapshotIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSrsConsumerStoreIT.java",
@@ -3833,14 +4157,14 @@
     {
       "id": "mongo.cache.direct_channel_offsets",
       "resourceVersion": 2,
-      "proposalVersion": 3,
+      "proposalVersion": 4,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "direct_channel_offsets"
       ],
-      "responsibility": "Private direct-channel original checkpoint, target ACK frontier and pending initial timestamp cutoff. A first cold-restart successor may open a new window with the original read configuration only when the retained window proves it never obtained a position or produced a batch or ACK. The same CACHE transaction verifies the original execution and exact issued successor against the recovery queue and fences both claims.",
+      "responsibility": "Private direct-channel original checkpoint, target ACK frontier and pending initial timestamp cutoff. On a verified shared-to-direct handoff, the latest fully confirmed common PDK token initializes the direct start position. Same-mode progress and preceding valid direct checkpoints remain usable under their existing rules. Initialize or advance the equivalent direct boundary in the same CACHE transaction as effective route publication, under the unchanged Pipeline state generation and the full proof of all required table acknowledgements. The next execution follows the existing writer-confirmed direct progress contract. A first cold-restart successor may open a new window with the original read configuration only when the retained window proves it never obtained a position or produced a batch or ACK. The same CACHE transaction verifies the original execution and exact issued successor against the recovery queue and fences both claims.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoDirectChannelStore"
       ],
@@ -3849,7 +4173,7 @@
       ],
       "recovery": "direct-channel-start",
       "consistency": "direct-channel-start",
-      "growth": "Existing bounded progress per channel plus at most one ISO-8601 instant preserving full precision, present only while an initial cutoff is pending.",
+      "growth": "Existing bounded progress per channel plus at most one ISO-8601 instant preserving full precision, present only while an initial cutoff is pending. Keep the existing BSON variants and channel identity; retain earlier evidence in the existing scoped progress rather than adding a token history.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoDirectChannelStoreIT.java",
         "e2e/src/test/java/io/tapstate/e2e/ColdClusterRecoveryIT.java",
@@ -4173,15 +4497,15 @@
     },
     {
       "id": "mongo.cache.nest_state",
-      "resourceVersion": 1,
-      "proposalVersion": 8,
+      "resourceVersion": 2,
+      "proposalVersion": 9,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "nest_state"
       ],
-      "responsibility": "Write-through Nest payload state including pending parents and a v1 sparse set of slot paths, lookup namespaces and composite keys absent from the last emitted root document. Optional v1 per-target visibility, typed ordered keys, conflict values, plan identity and covered source positions travel with RootAssembly and the first parked root handover chunk. Root records encode this optional history as a versioned compact extension, sharing equal source vectors within one root. Readers also accept the original UID 2 roots and the earlier object-valued v1 history. An absent history never establishes a prior target identity. An optional UID 2 root field retains direct leaf departures by old root, embed path and element key, with source order and replay positions. Earlier roots without the field load with no recorded departures. The records stay at their original root address during root handover. An optional versioned root extension retains the per-target output keys and the exact root deletion positions, including an explicit no-output result. Earlier root bytes remain readable. Older readers refuse selected-key roots with this extension. A reserved companion key within the original root placement records the original target document identifier before a target writer executes a guarded delete.",
+      "responsibility": "Write-through Nest payload state. Outer format 3 retains the existing placement and key identity and carries a state document with kind, payloadVersion and payload. Supported shapes are root assembly, resolver state, parked subtree fragments, lookup rows and reverse-reference buckets. Preserve release routing, pending markers and target output history. Keep an optional versioned delete receipt on a root tombstone for explicit unique outputs. Persist the original projected key and owner values with the original root order and covered positions before dispatch. An exact unconfirmed replay must check its target binding and owner. Refuse ambiguous or missing evidence without acknowledging the event. Retire the receipt with the tombstone or on replacement of the root. The first BSON stage preserves full private images and ordered append assembly. Proven legacy state is retained for explicit reset and full rebuild; absence, corruption and unsupported formats are distinct. Direct leaf departures stay at the original root address during handover and retain each slot, its order and covered source orders. Roots written before this optional field load with no recorded departures. For new deletes retain the previous per-target output history and exact input positions with the covered positions. The optional root deletion proof is distinct from legacy BSON before-images. Retain UID 2 stream compatibility. Keep the original native target identifier as a reserved binary companion under the same root placement. A replay missing the required proof fails closed.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
@@ -4190,110 +4514,270 @@
       ],
       "recovery": "cache-nest-missing-objects-v1",
       "consistency": "cache-nest-single-root-v1",
-      "growth": "The live-element and ordinary deletion limits are independent of departure records. Bound one current output entry per explicit physical target and root by key widths and contributing source count. Omit history payloads for inferred keys. Retain complete typed values, original target identity and lossless source tokens. Count encoded history against root, handover and batch limits before release. The added set is proportional to currently missing references of each root, contains identities rather than copied customer rows, and is cleared or recomputed after completion, retargeting, deletion or subsequent root output; no extra per-event or per-run output history. Direct leaf departures have a separate per-root budget of 20,000 distinct slots, using the default live document width as the count basis. Keep at most one record per slot and store keys and orders without row payloads. Retain the records at addresses that can receive root handovers, including after root deletion, because a future move can bring an older live row. Else reclaim only when the child chain's combined input frontier and durable replay floor are both strictly past the record. Stop with a capacity diagnostic if safe reclamation cannot restore the budget, including under sustained distinct-slot churn on roots that can receive handovers. Keep one bounded companion receipt per root and physical target. Retire receipts with the root after the durable replay floor strictly passes the delete or on state-generation retirement.",
+      "growth": "Existing Nest state growth and storage limits are retained. Bound one current output entry per explicit physical target and root by key widths and contributing source count. Omit history payloads for inferred keys. Retain complete typed values, original target identity and lossless source tokens. Count encoded history against root, handover and batch limits before release. The added set is proportional to currently missing references of each root, contains identities rather than copied customer rows, and is cleared or recomputed after completion, retargeting, deletion or subsequent root output; no extra per-event or per-run history. Count BSON payloads including at most one outstanding deletion image per deleted root against the same root, handover and batch bounds. Remove redundant images only where the deployed replica read path proves it can recover them. Direct leaf departures have a separate per-root budget of 20,000 distinct slots, using the default live document width as the count basis. Keep at most one record per slot and store keys and orders without row payloads. Retain the records at addresses that can receive root handovers, including after root deletion, because a future move can bring an older live row. Else reclaim only when the child chain's combined input frontier and durable replay floor are both strictly past the record. Stop with a capacity diagnostic if safe reclamation cannot restore the budget, including under sustained distinct-slot churn on roots that can receive handovers. Keep one bounded companion receipt per root and physical target. Retire receipts with the root after the durable replay floor strictly passes the delete or on state-generation retirement.",
       "evidence": [
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
         "runtime/engine/src/main/java/io/tapstate/runtime/engine/nest/RootAssembly.java",
         "runtime/engine/src/main/java/io/tapstate/runtime/engine/nest/AssemblerProcessor.java",
         "runtime/engine/src/test/java/io/tapstate/runtime/engine/nest/AMissingObjectReferenceKeepsTheRootDocumentTest.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/nest/ADocumentGoesOutAtOnceAndThenOnceAWindowTest.java",
+        "e2e/src/test/java/io/tapstate/e2e/DefaultKeyMoveRecoveryIT.java",
         "runtime/engine/src/test/java/io/tapstate/runtime/engine/nest/AssemblerRetainsTrackedLeafDeparturesTest.java",
         "arch-tests/src/test/java/io/tapstate/archtests/NestStateSerialFormGatesTest.java"
       ]
     },
     {
-      "id": "mongo.cache.join_facts",
+      "id": "mongo.cache.nest_full_load_progress",
       "resourceVersion": 1,
       "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "nest_full_load_progress"
+      ],
+      "responsibility": "Hold the root table full-load settlement prefix and batch inventory. One versioned record per pipeline state generation, NEST step, snapshot epoch and source-qualified root table retains the capture bindings and table cutoffs, registered and settled batch ordinals, bounded pending batch identities and digests, and revision. The replay record uses the same identity prefix followed by a monotonic ordinal. The coordinator publishes table completion through the existing snapshot boundary after the table read ends and all confirmations settle.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoNestFullLoadStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoNestFullLoadStore"
+      ],
+      "recovery": "cache-nest-full-load-replay-v1",
+      "consistency": "cache-nest-full-load-replay-v1",
+      "growth": "Scoped to active root tables and their configured bounded number of unsettled batches. Account for expected digest entries. Compact completed tables to their final progress and use existing generation retirement.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoDirectChannelStoreIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java",
+        "e2e/src/test/java/io/tapstate/e2e/AQuietNestTableResumesAfterRestartIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.nest_full_load_replay",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "nest_full_load_replay"
+      ],
+      "responsibility": "Retain possible target effects independently of root assembly state. The versioned batch record binds the source-qualified root table, original snapshot epoch and batch ordinal, claim, covered source coordinates, root identities, physical target, resolved action and ordered typed match values. Track target and state receipts separately. Recover old, isolated effects even when the source root is absent.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoNestFullLoadStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoNestFullLoadStore"
+      ],
+      "recovery": "cache-nest-full-load-replay-v1",
+      "consistency": "cache-nest-full-load-replay-v1",
+      "growth": "Bound encoded bytes and fan-out of a batch and count and encoded bytes of unsettled and awaiting-removal batches per pipeline. Backpressure new dispatch while existing receipts and cleanup advance. Retain unresolved effects across attempts and with no time-based expiry; preserve the safe checkpoint when the applicable limit prevents safe progress.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoDirectChannelStoreIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.join_facts",
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_facts"
       ],
-      "responsibility": "Join fact mirror.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Fact identity and typed fields for matching, projection, reverse maintenance and replay. Keep writer and batch stamps outside the business row.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
-      "recovery": "runtime-state",
-      "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One live fact per placement and retained fact identity. Project only fields required for recomputation after switching to replica reads.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinDriverTest.java"
       ]
     },
     {
       "id": "mongo.cache.join_dimensions",
-      "resourceVersion": 1,
-      "proposalVersion": 1,
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_dimensions"
       ],
-      "responsibility": "Join dimension mirror.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Private dimension match row with its ordered retained identity and typed values. Retire private rows after the replica cutover by scoped reset, never clear shared rows.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
-      "recovery": "runtime-state",
-      "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One row per private dimension lookup key during the private-read stage. No second complete mirror in replica mode.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinStateMapStoreTest.java"
       ]
     },
     {
       "id": "mongo.cache.join_indexes",
-      "resourceVersion": 1,
-      "proposalVersion": 1,
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_indexes"
       ],
-      "responsibility": "Join lookup indexes.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Reverse bucket keyed by alias, predicate branch, normalized non-null equality tuple and page. Keep ordered fact handles and the head page hint. Recheck the current fact on lookup.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
-      "recovery": "runtime-state",
-      "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One reference per participating fact and matchable branch, including misses. Split on 1000 handles or 1 MiB of encoded page data, whichever comes first.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/ReverseIndexTest.java"
       ]
     },
     {
       "id": "mongo.cache.join_writers",
-      "resourceVersion": 1,
-      "proposalVersion": 1,
+      "resourceVersion": 2,
+      "proposalVersion": 2,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "join_writers"
       ],
-      "responsibility": "Join writer participation.",
+      "responsibility": "BSON formatVersion 3 with typed state kind and payloadVersion 1. Last fully indexed batch number per participating fact writer. Preserve the batch stamp relation across restart. This is not a target receipt or a consumer ACK.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
       "readers": [
         "io.tapstate.adapters.mongostore.MongoCacheOperatorStateStore"
       ],
-      "recovery": "runtime-state",
-      "consistency": "cache",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget.",
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One high-water mark per referenced writer in an operator generation. Retain while a fact stamp may need it.",
       "evidence": [
-        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java"
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheOperatorStateStoreIT.java",
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinDriverTest.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.join_results",
+      "resourceVersion": 1,
+      "proposalVersion": 5,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "join_results"
+      ],
+      "responsibility": "Versioned current contributions by scoped fact incarnation, physical target and match identity. Store the resolved retractable key or exact typed projection, multiplicity and revision. Index by target and value for ordered ownership checks and cross-fact totals. Verify actual values after digest lookup. Keep a coverage entry for each current fact even when the Join produced zero rows. Retain the optional original table, capture epoch and insert sequence of a replacement fact on its coverage entry. A prior marker without that position still denotes the pinned snapshot. For a matching live projection, tag one contribution with the operation, observed count and expected cross-fact total. Validate totals before mutation. Remove only the tags on verification or replay. Untagged contributions remain valid. Keep independent bounded preimages for other peers.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "Scales with live fact contributions and old/new revisions under reconciliation. Page reads and replacements by both count and encoded bytes. Reclaim superseded contributions only after confirmed replacement or retraction. At most one fixed-size marker per live peer projection. Independent temporary peer rows share the pipeline replay budget. Unissued candidates are limited to 256 entries and 1 MiB per destination. Settled contributions retain the attempt for exact recounting, collision checks and eventual retraction.",
+      "evidence": [
+        "runtime/engine/src/test/java/io/tapstate/runtime/engine/join/JoinDriverTest.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.join_progress",
+      "resourceVersion": 1,
+      "proposalVersion": 6,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "join_progress"
+      ],
+      "responsibility": "Versioned Join settlement frontier per step, generation and snapshot or CDC epoch. Pin per-table capture anchors, target contracts, fragment cursor, pending identities and digests, separate receipts, contiguous prefix and cleanup accounting. Keep one bounded replay input (typed snapshot fact or proven retraction) with the open head until private confirmation so recovery can settle it before rescanning from the original consumer position. After scan completion retain one original in-flight change coordinate and the last fully settled position per input stream. Resume the open change against the retained log before allowing replay from the original consumer. Older completed scans without change positions start at their original anchors. For multiple destinations a single ordered writer stages one traversal, settles the followers before the leading target and advances the shared input only after every destination confirms. The leading target retains the open fact and original event across partial completion. For signed direct replica Joins this event also covers dimension association changes when the pinned source and replica identities are proven unchanged. Recheck key binding and original log position under the new target allocation before settlement.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One control per active epoch plus one position per input and bounded pending descriptors. Cap pending and cleanup debt together at 16384 items or 64 MiB per pipeline generation. Reserve head and cleanup capacity before admitting later work. Optional candidate item and BSON byte counters bound one page before dispatch. Restart clears unissued candidates and resets the attempt without losing settled effects.",
+      "evidence": [
+        "e2e/src/test/java/io/tapstate/e2e/AStoppedPipelineLetsGoOfItsJoinStateIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCacheSrsStoresIT.java",
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.join_replay",
+      "resourceVersion": 1,
+      "proposalVersion": 1,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "join_replay"
+      ],
+      "responsibility": "Independently addressable versioned write intent per batch or source position, fragment and target effect. Include original writer, fact incarnation, old/new contributions or keys, projection including zero totals, operation revision and receipts. A rescan cannot erase missing facts.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "Charge encoded pending and retired but undeleted fragments against the progress window. Limit each ordinary fragment to 256 items and 1 MiB. Release staging only after both confirmations and durable cursor handoff. Drain retired records in bounded batches.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCachePipelineRebuildsIT.java",
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java"
+      ]
+    },
+    {
+      "id": "mongo.cache.join_target_owners",
+      "resourceVersion": 1,
+      "proposalVersion": 4,
+      "kind": "COLLECTION",
+      "layer": "CACHE",
+      "database": "CACHE",
+      "physicalNames": [
+        "join_target_owners"
+      ],
+      "responsibility": "Exclusive current-result admission receipt keyed by canonical physical destination across tasks and aliases. Bind pipeline generation, step, target proof, writer epoch, outstanding operation and revision. Require independently established destination exclusion and drained earlier writes. Persist a single offline application bound to the previous dispatch, destination and scoped contract before startup. A pending application suspends dispatch. Before first start only the stopped authoring scope and its node fence may persist the application and signature. A prepared scope requires the original pipeline claim. Index pending receipts by scope, step and resolved target contract. Verify the signature against installation trust both on submission and on consumption. Consume the verified receipt and install its writer atomically with the protected progress record. CACHE alone cannot fence external transactions. A separate signed retirement contract binds the prior owner and generation. Explicit clearing must verify all retired destinations with no open effects before releasing their reservations. An admission receipt cannot authorize retirement.",
+      "writers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "readers": [
+        "io.tapstate.adapters.mongostore.MongoJoinResultStore"
+      ],
+      "recovery": "join-state-v2",
+      "consistency": "join-state-v2",
+      "growth": "One receipt and at most one expiring pending application per reserved physical target, with one active serialized operation. Retain through stop and recovery. Release only after retirement, settlement and verified writer exit.",
+      "evidence": [
+        "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoSinkAcknowledgementFenceIT.java",
+        "adapters/adapter-pdk/src/test/java/io/tapstate/adapters/pdk/PdkSinkPortTest.java"
       ]
     },
     {
@@ -4376,14 +4860,14 @@
     {
       "id": "mongo.cache.sink_preparations",
       "resourceVersion": 2,
-      "proposalVersion": 5,
+      "proposalVersion": 6,
       "kind": "COLLECTION",
       "layer": "CACHE",
       "database": "CACHE",
       "physicalNames": [
         "sink_preparations"
       ],
-      "responsibility": "Original target preparation operation and READY/unknown outcome. The original input binds ordered matchFields when configured. Missing fields select the legacy inferred key. A different selection cannot reuse a READY receipt. Explicit fields bind a v1 SHA-256 digest of ordered source resource, binding, table and column tuples. Missing or changed origin proof cannot reuse a READY receipt. A stopped selection change requires the complete verified original roster, matching model bodies and source preparation, and an atomic change of the READY inputs with the claim roster and private successor windows. Verify an exact committed batch on retry.",
+      "responsibility": "Original target preparation operation and READY/unknown outcome. The original input binds ordered matchFields when configured. Missing fields select the legacy inferred key. A different selection cannot reuse a READY receipt. Explicit fields bind a v1 SHA-256 digest of ordered source resource, binding, table and column tuples. Missing or changed origin proof cannot reuse a READY receipt. A stopped selection change requires the complete verified original roster, matching model bodies and source preparation, and an atomic change of the READY inputs with the claim roster and private successor windows. Verify an exact committed batch on retry. Only a retired predecessor plus a fresh signed allocation and an observed empty prepared table for each current Join target may satisfy replacement without issuing a physical clear. Preserve append history, the original claim and all normal key-move guards.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoSinkPreparationStore"
       ],
@@ -4401,14 +4885,14 @@
     {
       "id": "mongo.config.capture_preparations",
       "resourceVersion": 2,
-      "proposalVersion": 4,
+      "proposalVersion": 5,
       "kind": "COLLECTION",
       "layer": "CONFIG",
       "database": "CONFIG",
       "physicalNames": [
         "capture_preparations"
       ],
-      "responsibility": "One-time CONFIG authority for original capture state creation. An optional connector artifact hash records the exact verified JAR of a version-partitioned shared capture. The canonical source identity still identifies the authored source. A transfer can use a deterministic independent physical capture when a shared candidate cannot prove coverage.",
+      "responsibility": "One-time CONFIG authority for original capture state creation. An optional connector artifact hash records the exact verified JAR of a version-partitioned shared capture. The canonical source identity still identifies the authored source. A transfer can use a deterministic independent physical capture when a shared candidate cannot prove coverage. An explicitly enabled saved Source with a verified current binding and artifact can issue the same shared physical birth without a business Pipeline. Reuse the existing retained birth and original authorization; reject missing CACHE facts for a recorded birth. Read the original saved Source authorization, identity and CONFIG binding in the same CONFIG transaction that reserves the canonical shared capture and associated notes. Contend with Source edits on the original configuration revision. The exact existing CACHE first-creation authorization is used in a separate CACHE transaction.",
       "writers": [
         "io.tapstate.adapters.mongostore.MongoCaptureStatePreparations"
       ],
@@ -4417,7 +4901,7 @@
       ],
       "recovery": "versioned-capture-preparation",
       "consistency": "versioned-capture-preparation",
-      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. One birth per retained physical capture, with one additional SHA-256 on a versioned birth.",
+      "growth": "Scales with the resource population; retain necessary history/references, reject unsupported loss instead of discarding required facts for budget. Partial shared recovery keeps the bounded current controls and quarantined old physical namespaces described by its recovery profile; no retry-generated identities or automatic old-data destruction. One birth per retained physical capture, with one additional SHA-256 on a versioned birth. The stored birth shape, one-time creation identity and one row per physical capture are preserved.",
       "evidence": [
         "app/src/test/java/io/tapstate/app/ManagedMongoStoreIsolationIT.java",
         "adapters/adapter-mongo-store/src/test/java/io/tapstate/adapters/mongostore/MongoCapturePreparationsIT.java",

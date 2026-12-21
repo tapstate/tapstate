@@ -202,8 +202,7 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
         requireScope(scope);
         var access = new MongoCachePipelineAccess(client, database, scope, null, requireActive);
         access.metadataTransaction(SystemCollections.DIRECT_CHANNEL_OFFSETS, false, session -> {
-            verifyRetainedSources(session, scope, expected,
-                    MongoPipelineSourcePreparations.retained(session, database, scope), expectedMode);
+            verifyRetainedSources(session, scope, expected, MongoPipelineSourcePreparations.claim(session, database, scope), expectedMode);
             return null;
         });
     }
@@ -226,7 +225,7 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
         try {
             prepared = access.retainedStartRead((session, claim) -> {
                 checkingSink[0] = false;
-                verifyRetainedSources(session, scope, expected, MongoPipelineSourcePreparations.retained(claim, scope), expectedMode);
+                verifyRetainedSources(session, scope, expected, claim, expectedMode);
                 checkingSink[0] = true;
                 requireSinkActive.run();
                 var present = sinks.retainedSinks(session, claim);
@@ -242,9 +241,10 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
     }
 
     private void verifyRetainedSources(ClientSession session, PipelineIntentScope scope, PipelinePreparationInputs expected,
-            PipelinePreparationInputs original, ReadMode expectedMode) {
+            Document claim, ReadMode expectedMode) {
+        var original = MongoPipelineSourcePreparations.retained(claim, scope);
         verifyTableSelection(scope, expected, original, expectedMode, false);
-        MongoPipelineSourcePreparations.verifyAll(session, client, database, scope, original, requireActive);
+        MongoPipelineSourcePreparations.verifyAll(session, client, database, scope, original, claim, requireActive);
         verifyCaptureOrder(scope, expected, original, expectedMode,
                 MongoSnapshotStateStore.order(session, database, scope));
     }
@@ -269,6 +269,7 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
 
     static void verifyTableSelection(PipelineIntentScope scope, PipelinePreparationInputs expected,
             PipelinePreparationInputs original, ReadMode expectedMode, boolean requireUnchangedSources) {
+        if (!requireUnchangedSources && !MongoPipelineSourcePreparations.modeChanges(original, expected).isEmpty()) return;
         if (!original.sameRecovery(expected)) {
             for (var channel : original.directChannels()) {
                 String binding = channel.context().sourceId();
