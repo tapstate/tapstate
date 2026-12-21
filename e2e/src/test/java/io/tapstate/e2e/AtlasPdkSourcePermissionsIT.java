@@ -252,6 +252,8 @@ class AtlasPdkSourcePermissionsIT {
                     }
                 });
             }
+            assertThat(sourceDenials(fixture.database).toList()).as("the source command log sees the direct watch probe")
+                    .anyMatch(AtlasPdkSourcePermissionsIT::isChangeStream);
             ControlPlane control = runtime.control(server, true);
             runtime.register(control, CONNECTOR);
             control.apply(workspace("permission_snapshot_source", "permission_snapshot_target", snapshot,
@@ -271,15 +273,13 @@ class AtlasPdkSourcePermissionsIT {
             control.apply(workspace(source, "permission_cdc_target", cdc, cdcSettings, cdcTargetUri,
                     "snapshot_and_cdc"));
             control.discoverSchema(source, CONNECTOR, cdcSettings);
-            var probeDenials = sourceDenials(fixture.database).toList();
-            assertThat(probeDenials).as("the source command log sees the direct watch probe")
-                    .anyMatch(AtlasPdkSourcePermissionsIT::isChangeStream);
+            long beforeCdc = sourceDenials(fixture.database).count();
             control.lifecycle(cdc, LifecycleVerb.START);
             // Atlas artifacts use different prefixes for the same refused command.
             assertSafeCaptureFailure(control, cdc, fixture.sourceUri(),
                     "Missing privileges when read data on mongodb.",
                     "Missing privileges when write data on mongodb.");
-            var cdcDenials = sourceDenials(fixture.database).skip(probeDenials.size()).toList();
+            var cdcDenials = sourceDenials(fixture.database).skip(beforeCdc).toList();
             assertThat(cdcDenials).as("authorizations refused after starting CDC").isNotEmpty()
                     .allSatisfy(command -> assertThat(isChangeStream(command))
                             .as("each CDC authorization refusal is for a change stream").isTrue());
