@@ -301,16 +301,17 @@ class SrsReplicaRuntimeQualificationIT {
             items.drop();
             orders.insertOne(row(1, "first").append("region", "EU").append("amount", 2));
             items.insertOne(row(1, "quiet"));
+            String sourceNode = "orders_input";
             var definitions = workspace(inputUri, inputDatabase, outputUri, outputDatabase);
             definitions.put(PIPELINE + ".tap.yml", """
                     version: tapstate/v1
                     kind: pipeline
                     id: %s
-                    source: [{ id: %s, srs: true }]
+                    source: [{ id: %s, as: %s, srs: true }]
                     settings: { read_mode: snapshot_and_cdc }
                     transforms:
                       - id: totals
-                        from: [orders]
+                        from: [%s.orders]
                         type: aggregate
                         key: [oid]
                         groupBy: { region: $region }
@@ -320,7 +321,7 @@ class SrsReplicaRuntimeQualificationIT {
                     serve:
                       from: totals
                       sync: [{ source: %s, write_mode: upsert, on_full_load: clear }]
-                    """.formatted(PIPELINE, SOURCE, TARGET));
+                    """.formatted(PIPELINE, SOURCE, sourceNode, sourceNode, TARGET));
             var control = new ControlPlane(server.baseUrl());
             storage.loginAndAwaitBusiness(control);
             control.registerConnector("mongodb", ConnectorJars.bytesFor("mongodb"));
@@ -331,7 +332,7 @@ class SrsReplicaRuntimeQualificationIT {
             assertThat(publication.status()).isEqualTo(400);
             assertThat(publication.code()).isEqualTo("TS0350019");
             assertThat(publication.params()).isEqualTo(Map.of("pipeline", PIPELINE, "source", SOURCE,
-                    "node", SOURCE, "operator", "aggregate"));
+                    "node", sourceNode, "operator", "aggregate"));
             // A previously published aggregate can still encounter a disabled Source at start.
             control.apply(definitions);
             control.apply(Map.of(sourceFile, blockedDefinitions.get(sourceFile)));
