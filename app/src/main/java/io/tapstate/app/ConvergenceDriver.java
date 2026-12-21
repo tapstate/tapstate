@@ -27,6 +27,7 @@ import java.util.Objects;
 import java.util.function.LongSupplier;
 import io.tapstate.core.lifecycle.StateJson;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import io.tapstate.spi.metrics.MetricsExport;
 import io.tapstate.spi.store.DesiredStore;
 import java.util.concurrent.ConcurrentHashMap;
@@ -113,6 +114,12 @@ final class ConvergenceDriver implements AutoCloseable {
 
     ConvergenceDriver withDurableStopCompletion(boolean enabled) {
         durableStopCompletion = enabled;
+        return this;
+    }
+    private Predicate<PipelineIntentScope> settledStopIdle;
+
+    ConvergenceDriver withSettledStopCheck(Predicate<PipelineIntentScope> check) {
+        settledStopIdle = Objects.requireNonNull(check, "check");
         return this;
     }
     private final Map<String, PipelineIntentScope> unavailableObservations = new ConcurrentHashMap<>();
@@ -361,6 +368,7 @@ final class ConvergenceDriver implements AutoCloseable {
         if (terminal.stopped() != null && terminal.release() == null
                 && terminal.stopped().status() == TerminalPublication.Status.COMPLETE) return true;
         return scoped.alerts().needsFrequentTerminalSamples(terminal.scope(), terminal.actual())
+                || (terminal.stopped() == null && scoped.alerts().hasPendingStoppedAlert(terminal.scope()))
                 || nanoTime.getAsLong() - terminal.completedAt() >= TERMINAL_RECHECK_NANOS;
     }
 
@@ -370,7 +378,92 @@ final class ConvergenceDriver implements AutoCloseable {
         if (hint != null && hint.stopped() != null && hint.scope().equals(candidate.scope())
                 && hint.revision() == candidate.intentRevision() && !scoped.alerts().needsFrequentTerminalSamples(hint.scope(), hint.actual())
                 && checkStopped(candidate.pipelineId(), hint)) return;
+        if ((hint == null || hint.stopped() == null) && skipSettledStopWithoutClaim(candidate)) return;
         reconcilePipeline(candidate, true);
+    }
+
+    private boolean skipSettledStopWithoutClaim(PipelineIntentStore.ScanCandidate candidate) {
+        if (settledStopIdle == null || candidate.targetState() != PipelineState.STOPPED) {
+            return false;
+        }
+        String pipelineId = candidate.pipelineId();
+        if (!settledStopLocalIdle(pipelineId, candidate.scope())) return false;
+        try {
+            return scoped.intents().loadForActuation(pipelineId)
+                    .filter(intent -> matchesStopCandidate(candidate, intent))
+                    .filter(this::rememberSettledStopWithoutClaim)
+                    .isPresent();
+        } catch (RuntimeException unavailable) {
+            LOG.debug("Settled stop fast-path unavailable for pipeline {}", pipelineId, unavailable);
+            return false;
+        }
+    }
+
+    private static boolean matchesStopCandidate(PipelineIntentStore.ScanCandidate candidate,
+            PipelineIntentSnapshot intent) {
+        return (candidate.scope() == null || candidate.scope().equals(intent.scope()))
+                && (candidate.intentRevision() <= 0 || candidate.intentRevision() == intent.intentRevision());
+    }
+
+    private boolean rememberSettledStopWithoutClaim(PipelineIntentSnapshot intent) {
+        if (!isSettledStopWithoutClaim(intent)) return false;
+        var pipelineId = intent.scope().pipelineId();
+        var fresh = new TerminalPass(intent.scope(), intent.intentRevision(),
+                PipelineState.STOPPED, PipelineState.STOPPED, nanoTime.getAsLong(), null, null);
+        var existing = terminalPasses.get(pipelineId);
+        if (existing == null) return terminalPasses.putIfAbsent(pipelineId, fresh) == null;
+        return existing.stopped() == null && terminalPasses.replace(pipelineId, existing, fresh);
+    }
+
+    private boolean isSettledStopWithoutClaim(PipelineIntentSnapshot intent) {
+        if (settledStopIdle == null || !isSettledStopIntent(intent)) return false;
+        var scope = intent.scope();
+        var pipelineId = scope.pipelineId();
+        if (!settledStopLocalIdle(pipelineId, scope)) return false;
+        try {
+            return settledStopCheckpoint(scope, intent.desired())
+                    && settledStopIdle.test(scope)
+                    && settledStopLocalIdle(pipelineId, scope);
+        } catch (RuntimeException unavailable) {
+            LOG.debug("Settled stop fast-path unavailable for pipeline {}", pipelineId, unavailable);
+            return false;
+        }
+    }
+
+    private static boolean isSettledStopIntent(PipelineIntentSnapshot intent) {
+        if (intent == null || intent.deleted()) return false;
+        var desiredState = intent.desired();
+        return desiredState != null && desiredState.targetState() == PipelineState.STOPPED
+                && !desiredState.purgeState() && !desiredState.reassemble();
+    }
+
+    private boolean settledStopLocalIdle(String pipelineId, PipelineIntentScope scope) {
+        return !actuation.hasLocalOwnershipState(pipelineId)
+                && (periodicObservations == null || periodicObservations.idle(pipelineId))
+                && (scope == null || sampler == null || sampler.idle(scope))
+                && (scope == null || !needsStoppedAlertPass(scope));
+    }
+
+    private boolean needsStoppedAlertPass(PipelineIntentScope scope) {
+        return scoped.alerts().needsFrequentTerminalSamples(scope, PipelineState.STOPPED)
+                || scoped.alerts().hasPendingStoppedAlert(scope);
+    }
+
+    private boolean settledStopCheckpoint(PipelineIntentScope scope, io.tapstate.core.lifecycle.DesiredState desiredState) {
+        if (!(scoped.stores().pipelineStates(scope) instanceof io.tapstate.spi.store.StateStore.StopReservations states)) {
+            return false;
+        }
+        var reading = states.readStop(scope.pipelineId());
+        if (reading == null || reading.reservation() != null || reading.checkpoint() == null) return false;
+        var checkpoint = reading.checkpoint();
+        if (StateJson.parse(checkpoint.stateJson()) != PipelineState.STOPPED
+                || desiredState.rebuildOwedAt(checkpoint)) {
+            return false;
+        }
+        return scoped.stores().pipelineObservations(scope).read(scope.pipelineId())
+                .filter(observed -> observed.state() == PipelineState.STOPPED
+                        && observed.failure() == null && observed.observedAt() != null)
+                .isPresent();
     }
 
     private boolean checkStopped(String pipeline, TerminalPass hint) {
@@ -600,6 +693,12 @@ final class ConvergenceDriver implements AutoCloseable {
             if (snapshot.isEmpty()) return null;
         }
         var intent = snapshot.orElseThrow();
+        if (!attempt.stopOperation && !attempt.refreshTerminal
+                && intent.desired() != null && intent.desired().targetState() == PipelineState.STOPPED
+                && !intent.deleted() && attempt.pipelineId.equals(intent.scope().pipelineId())) {
+            PipelineDiagnostics.intent(intent);
+            if (rememberSettledStopWithoutClaim(intent)) return null;
+        }
         if (shouldSkipScopedIntent(attempt, intent)) return null;
         return enterScopedPermit(attempt, intent);
     }
