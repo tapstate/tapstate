@@ -34,6 +34,13 @@ public final class ValidationScript implements AutoCloseable {
     public static boolean canReplay(String script) {
         try {
             var functions = JsModelParser.parse(script);
+            // RowScript evaluates these initializers before looking up either callback.
+            for (var declaration : functions.topLevelVars()) {
+                if (!(declaration.getInit() instanceof LiteralNode<?> literal) || literal.isArray()) return false;
+                var value = literal.getValue();
+                if (!literal.isString() && value != null && !(value instanceof Boolean) && !(value instanceof Number))
+                    return false;
+            }
             verify(functions.process());
             if (functions.filter() != null) verify(functions.filter());
             return true;

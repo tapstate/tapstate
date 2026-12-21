@@ -73,6 +73,21 @@ class JsTransformTest {
     }
 
     @Test
+    void replayChecksInitializersBeforeEvaluatingTheScript() {
+        var callback = "function process(r){return r;}";
+        try (var replay = new ValidationScript("const version = 1, ready = true, name = 'v1', empty = null;" + callback, () -> {}, 65536, 1)) {
+            assertThat(replay.replay("orders", Map.of("id", 1L))).hasSize(1);
+        }
+        for (var value : List.of("Date.now()", "Math.random()", "(process = () => null)", "['x'.repeat(1000000)]", "/x/")) {
+            var script = "const init = " + value + ";" + callback;
+            assertThat(ValidationScript.canReplay(script)).as(value).isFalse();
+            assertThatThrownBy(() -> new ValidationScript(script, () -> {}, 65536, 1))
+                    .isInstanceOfSatisfying(TapstateException.class,
+                            failure -> assertThat(failure.code()).isEqualTo(TransformError.SCRIPT_OUTPUT_INVALID));
+        }
+    }
+
+    @Test
     void replayRejectsUnboundedStringGrowthBeforeExecutingGuestAssignments() {
         var growth = "function process(r){" + "r.after.x = r.after.x + r.after.x;".repeat(12) + "return r;}";
         assertThatThrownBy(() -> new ValidationScript(growth,()->{},2048,1)).isInstanceOf(TapstateException.class);

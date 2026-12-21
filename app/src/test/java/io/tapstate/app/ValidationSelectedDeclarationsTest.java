@@ -729,6 +729,10 @@ class ValidationSelectedDeclarationsTest {
             assertThat(clock.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
             assertThat(clock.findings()).containsExactly(new ValidationEvaluation.Finding(
                     ValidationError.FULL_REPLAY_UNAVAILABLE.code(), Map.of("node", "projected")));
+            var initializer = "type: js, script: 'const start = Date.now(); function process(r){return r;}'";
+            var initialized = preflightRule(initializer, method, true);
+            assertThat(initialized.readiness()).isEqualTo(ValidationEvaluation.Readiness.UNAVAILABLE);
+            assertThat(initialized.findings()).isEqualTo(clock.findings());
             assertThat(clock.replayRules()).extracting(ValidationEvaluation.ReplayRule::node).containsExactly("projected");
         }
     }
