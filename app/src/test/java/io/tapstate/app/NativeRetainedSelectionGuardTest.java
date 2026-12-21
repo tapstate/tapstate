@@ -7,6 +7,7 @@ import io.tapstate.core.dsl.DslParser;
 import io.tapstate.core.model.OnFullLoad;
 import io.tapstate.core.model.PipelineNode;
 import io.tapstate.core.model.PipelineResource;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.core.model.SourceResource;
 import io.tapstate.runtime.engine.Engine;
 import io.tapstate.spi.store.*;
@@ -81,15 +82,16 @@ class NativeRetainedSelectionGuardTest {
                     return f.models;
                 });
         doThrow(f.denied).when(f.preparer).verifyRetainedSourcesAndInspectSinks(eq(f.scope), eq(f.inputs),
-                eq(f.fence), any());
+                eq(ReadMode.SNAPSHOT_AND_CDC), eq(f.fence), any());
         assertThatThrownBy(f::inspect).isSameAs(f.denied);
         verify(f.summaries).readForCaptureStartup("flow");
+        verify(f.preparer, never()).verifyRetainedSources(any(), any(), any());
         verify(f.preparer, never()).verifyRetainedSources(any(), any());
         verify(f.configuration, never()).requiredNotes();
         verify(f.configuration, never()).keyMoveWindows();
 
         doReturn(new PipelineCachePreparations.RetainedSinks(true, List.of())).when(f.preparer).verifyRetainedSourcesAndInspectSinks(eq(f.scope), eq(f.inputs),
-                eq(f.fence), any());
+                eq(ReadMode.SNAPSHOT_AND_CDC), eq(f.fence), any());
         var inspection = f.inspect();
         assertThat(inspection.models()).isSameAs(f.models);
         assertThat(inspection.connectorHashes()).isEmpty();
@@ -134,11 +136,11 @@ class NativeRetainedSelectionGuardTest {
         var f = new Fixture();
         var unavailable = StorageRuntime.unavailable();
         doThrow(unavailable).when(f.summaries).readForCaptureStartup("flow");
-        doThrow(f.denied).when(f.preparer).verifyRetainedSources(f.scope, f.inputs);
+        doThrow(f.denied).when(f.preparer).verifyRetainedSources(f.scope, f.inputs, ReadMode.SNAPSHOT_AND_CDC);
         assertThatThrownBy(f::inspect).isSameAs(f.denied);
-        doNothing().when(f.preparer).verifyRetainedSources(f.scope, f.inputs);
+        doNothing().when(f.preparer).verifyRetainedSources(f.scope, f.inputs, ReadMode.SNAPSHOT_AND_CDC);
         assertThatThrownBy(f::inspect).isSameAs(unavailable);
-        verify(f.preparer, times(2)).verifyRetainedSources(f.scope, f.inputs);
+        verify(f.preparer, times(2)).verifyRetainedSources(f.scope, f.inputs, ReadMode.SNAPSHOT_AND_CDC);
         verifyNoInteractions(f.captures);
     }
 
@@ -160,7 +162,7 @@ class NativeRetainedSelectionGuardTest {
         doThrow(f.denied)
                 .doReturn(new PipelineCachePreparations.RetainedSinks(true, List.of(previous)))
                 .doReturn(new PipelineCachePreparations.RetainedSinks(false, List.of()))
-                .when(f.preparer).verifyRetainedSourcesAndInspectSinks(eq(f.scope), eq(f.inputs), eq(f.fence), any());
+                .when(f.preparer).verifyRetainedSourcesAndInspectSinks(eq(f.scope), eq(f.inputs), eq(ReadMode.SNAPSHOT_AND_CDC), eq(f.fence), any());
         assertThatThrownBy(f::inspect).isSameAs(f.denied);
         assertThatThrownBy(f::inspect).isInstanceOfSatisfying(TapstateException.class, failure ->
                 assertThat(failure.code()).isEqualTo(IoError.SYNC_MATCH_CHANGE_UNVERIFIED));

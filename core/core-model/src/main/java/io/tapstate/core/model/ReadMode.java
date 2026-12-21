@@ -25,4 +25,12 @@ public enum ReadMode {
     public String yaml() {
         return yaml;
     }
+
+    /** Returns the pipeline's configured read mode, or the default snapshot-and-CDC mode. */
+    public static ReadMode effective(PipelineResource pipeline) {
+        if (pipeline == null || pipeline.settings() == null || pipeline.settings().readMode() == null) {
+            return SNAPSHOT_AND_CDC;
+        }
+        return pipeline.settings().readMode();
+    }
 }
