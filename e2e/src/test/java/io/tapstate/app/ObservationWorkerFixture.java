@@ -56,6 +56,14 @@ public final class ObservationWorkerFixture {
                 () -> !lifecycle.stopping(pipeline), () -> "active Pipelines=" + lifecycle.pipelineIds());
     }
 
+    public static void awaitAlertScanReady(List<ConfigurableApplicationContext> contexts) {
+        var alerts = onlyWorker(contexts, PipelineAlertRuntime.class);
+        var probe = new PipelineIntentScope("probe", 1, "probe", "__scan_ready_probe__", 1);
+        Await.until("the alert runtime rule snapshot and stopped-alert scan to complete", Duration.ofSeconds(15),
+                () -> !alerts.needsFreshTerminalMetrics(probe) && !alerts.hasPendingStoppedAlert(probe),
+                () -> "alertHealth=" + alerts.health());
+    }
+
     private static <T> T onlyWorker(List<ConfigurableApplicationContext> contexts, Class<T> type) {
         var workers = contexts.stream().flatMap(context -> context.getBeansOfType(type).values().stream()).toList();
         if (workers.size() != 1) throw new AssertionError("expected one " + type.getSimpleName() + ": " + workers.size());

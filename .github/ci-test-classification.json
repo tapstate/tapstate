@@ -3986,6 +3986,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.SettledStopSkipsClaimIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Extended integration contract; verifies a restarted server skips acquiring a PIPELINE_ACTUATION claim for an already settled STOPPED pipeline until a new START arrives."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.SharedPostgresSlotRetentionIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. clearingPipelinesKeepsTheSharedSlot"

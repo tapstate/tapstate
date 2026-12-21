@@ -29,6 +29,8 @@ interface PipelineAlertFeed {
     default boolean needsFrequentTerminalSamples(io.tapstate.spi.store.PipelineIntentScope scope) { return true; }
     default boolean needsFrequentTerminalSamples(io.tapstate.spi.store.PipelineIntentScope scope,
             io.tapstate.core.lifecycle.PipelineState actual) { return needsFrequentTerminalSamples(scope); }
+    /** Whether a retained lifecycle alert for this scope still owes a stopped transition input. */
+    default boolean hasPendingStoppedAlert(io.tapstate.spi.store.PipelineIntentScope scope) { return false; }
     /** Unknown consumers require fresh data; lifecycle-only rules may reuse measured terminal data. */
     default boolean needsFreshTerminalMetrics(io.tapstate.spi.store.PipelineIntentScope scope) { return true; }
     static PipelineAlertFeed none() {
