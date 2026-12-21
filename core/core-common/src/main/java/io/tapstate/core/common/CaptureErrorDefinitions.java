@@ -33,6 +33,18 @@ public final class CaptureErrorDefinitions {
             DEFINITIONS.define(12, Severity.ERROR, Set.of("table"));
     public static final ProductErrorDefinition SNAPSHOT_REPORTS_NO_SEAM =
             DEFINITIONS.define(13, Severity.ERROR, Set.of("chain"));
+    public static final ProductErrorDefinition SRS_EVENT_TIME_UNAVAILABLE =
+            DEFINITIONS.define(20, Severity.ERROR, Set.of("chain", "table"));
+    public static final ProductErrorDefinition SRS_TIME_START_UNPROVEN =
+            DEFINITIONS.define(15, Severity.ERROR, Set.of("ring", "requested"));
+    public static final ProductErrorDefinition SRS_TIME_START_TRIMMED =
+            DEFINITIONS.define(16, Severity.ERROR, Set.of("ring", "requested", "retiredTime"));
+    public static final ProductErrorDefinition SRS_RESUME_WINDOW_EXPIRED =
+            DEFINITIONS.define(17, Severity.ERROR, Set.of("ring", "sequence", "trimmedThrough"));
+    public static final ProductErrorDefinition PIPELINE_SHARED_SRS_REQUIRED =
+            DEFINITIONS.define(18, Severity.ERROR, Set.of("pipeline", "source", "node", "operator"));
+    public static final ProductErrorDefinition PIPELINE_SOURCE_SRS_DISABLED =
+            DEFINITIONS.define(19, Severity.ERROR, Set.of("pipeline", "source", "node", "operator"));
 
     public static final ProductErrorDefinition RETAINED_READER_TIMEOUT =
             DEFINITIONS.define(14, Severity.ERROR, Set.of("pipeline", "source", "seconds"));

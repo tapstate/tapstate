@@ -9,6 +9,7 @@ import io.tapstate.spi.store.CloudSessionIdentity;
 import io.tapstate.spi.store.CloudSessionRecord;
 import io.tapstate.spi.store.IoError;
 import io.tapstate.spi.store.SessionRecord;
+import io.tapstate.spi.store.SrsReplicaId;
 import io.tapstate.spi.store.StorageBinding;
 import io.tapstate.testsupport.RequiresDocker;
 import org.bson.Document;
@@ -37,6 +38,16 @@ class MongoCacheHistoryResetIT {
             .withTmpFs(Map.of("/data/db", "rw,size=1g", "/data/configdb", "rw,size=16m"));
     private static final Runnable ACTIVE = () -> {};
     private static final String PROFILE = "cluster_execution_profiles";
+
+    @Test void joinPayloadsAreIncludedInHistoryResetInventory() throws Exception {
+        fixture((database, original, first, second) -> {
+            for (var table : MongoCacheMetadataStructure.JOIN_RESULTS) {
+                table.on(database).insertOne(new Document("_id", "retained-join"));
+            }
+            var inventory = second.inspectClusterHistoryReset(original, List.of(), ACTIVE);
+            assertThat(inventory).isNotNull();
+        });
+    }
 
     @Test void aLateClearAndOldAuthenticationCallbackCannotCrossTheSealedReplacement() throws Exception {
         fixture((database, original, first, second) -> {
@@ -159,6 +170,23 @@ class MongoCacheHistoryResetIT {
                     .isInstanceOf(TapstateException.class);
             assertThat(database.getCollection("cache_identity").find(new Document("_id", "cluster")).first()).isEqualTo(identity);
             assertThat(second.loadAuthScope(original.authScope())).isEqualTo(original.authScope());
+        });
+    }
+
+    @Test void aPhysicalSrsReplicaPreventsHistoryReset() throws Exception {
+        fixture((database, original, first, second) -> {
+            var inventory = first.inspectClusterHistoryReset(original, List.of(), ACTIVE);
+            var replica = new SrsReplicaId(original.businessScope(), "source", "capture", "db", "", "orders");
+            var rows = database.getCollection(replica.shortName(0));
+            rows.insertOne(new Document("_id", 1).append("payload", "replica"));
+
+            assertThatThrownBy(() -> second.inspectClusterHistoryReset(original, List.of(), ACTIVE))
+                    .isInstanceOfSatisfying(TapstateException.class, failure ->
+                            assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+            assertThatThrownBy(() -> first.retireClusterHistoryReset(original, UUID.randomUUID().toString(), inventory,
+                    List.of(), ACTIVE)).isInstanceOf(TapstateException.class);
+            assertThat(second.loadAuthScope(original.authScope())).isEqualTo(original.authScope());
+            assertThat(rows.find().first()).containsEntry("payload", "replica");
         });
     }
 

@@ -40,17 +40,18 @@ class AlertManagementIT {
         });
     }
     @Test void everyBuiltinSeverityAndAuthorizedOverrideUsesTheCatalogInBothDeployments(){
-        var expected = Map.of(
-                "pipeline.failed", "MAJOR",
-                "pipeline.observation-stale", "WARNING",
-                "source.connection-failed", "MAJOR",
-                "cluster.storage-unavailable", "CRITICAL",
-                "cluster.cache-rtt-high", "WARNING",
-                "cluster.config-structure-drift", "MAJOR",
-                "cluster.cache-structure-drift", "MAJOR",
-                "cluster.engine-unavailable", "MAJOR",
-                "validation.failed", "MAJOR",
-                "validation.succeeded", "INDETERMINATE");
+        var expected = Map.ofEntries(
+                Map.entry("pipeline.failed", "MAJOR"),
+                Map.entry("pipeline.observation-stale", "WARNING"),
+                Map.entry("source.connection-failed", "MAJOR"),
+                Map.entry("cluster.storage-unavailable", "CRITICAL"),
+                Map.entry("cluster.cache-rtt-high", "WARNING"),
+                Map.entry("cluster.config-structure-drift", "MAJOR"),
+                Map.entry("cluster.cache-structure-drift", "MAJOR"),
+                Map.entry("cluster.engine-unavailable", "MAJOR"),
+                Map.entry("validation.failed", "MAJOR"),
+                Map.entry("validation.succeeded", "INDETERMINATE"),
+                Map.entry("srs.log-gap", "MAJOR"));
         for (boolean cloud : List.of(false, true)) AlertEvaluationHostIT.withFixture(false, cloud, f -> {
             var service = service(f);
             var catalog = call(service, "catalog", Map.of());

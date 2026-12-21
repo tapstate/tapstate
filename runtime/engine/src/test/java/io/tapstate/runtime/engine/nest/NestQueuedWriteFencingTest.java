@@ -54,8 +54,8 @@ class NestQueuedWriteFencingTest {
                 }))) {
             bindings.install(List.of(original));
             var old = loader(member, original);
-            var first = refused(() -> old.store("first", "late"));
-            var second = refused(() -> old.storeAll(Map.of("second", "late", "third", "late")));
+            var first = refused(() -> old.store("first", Map.of("value", "late")));
+            var second = refused(() -> old.storeAll(Map.of("second", Map.of("value", "late"), "third", Map.of("value", "late"))));
             var firstThread = new Thread(first, "first-scoped-nest-write");
             var secondThread = new Thread(second, "queued-scoped-nest-write");
             try {
@@ -67,14 +67,14 @@ class NestQueuedWriteFencingTest {
                 assertThat(bindings.release(original)).isTrue();
                 bindings.install(List.of(successor));
                 var current = loader(member, successor);
-                current.store("first", "successor");
+                current.store("first", Map.of("value", "successor"));
                 release.countDown();
                 first.get(5, TimeUnit.SECONDS);
                 second.get(5, TimeUnit.SECONDS);
                 assertThat(backendCalls).hasValue(1);
                 assertThat(oldRows).isEmpty();
                 assertThat(newRows).hasSize(1);
-                assertThat(current.load("first")).isEqualTo("successor");
+                assertThat(current.load("first")).isEqualTo(Map.of("value", "successor"));
             } finally {
                 release.countDown();
                 firstThread.join(5000);

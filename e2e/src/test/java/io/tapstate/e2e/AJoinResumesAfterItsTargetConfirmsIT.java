@@ -2,6 +2,9 @@ package io.tapstate.e2e;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.tapstate.adapters.mongostore.SystemCollections;
+import io.tapstate.spi.store.IoError;
+import org.bson.Document;
 import io.tapstate.core.lifecycle.LifecycleVerb;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.testsupport.DockerGate;
@@ -75,6 +78,59 @@ class AJoinResumesAfterItsTargetConfirmsIT {
             assertThat(control.snapshotRowsRead(PIPELINE))
                     .as("the replacement reads neither joined table's completed snapshot again")
                     .containsEntry("orders", 0L).containsEntry("customers", 0L);
+        }
+    }
+
+    // Keep a RUNNING intent across process death. The old writer has exited before state is replaced.
+    @org.junit.jupiter.api.Test
+    void takeoverRefusesLegacyJoinStateBeforeAdvancingTheConsumer(@TempDir Path directory) throws Exception {
+        Path source = Files.createDirectory(directory.resolve("source"));
+        Path target = Files.createDirectory(directory.resolve("target"));
+        Path plugins = Files.createDirectory(directory.resolve("plugins"));
+        FileEndpoints.replaceTable(source.resolve("orders.csv"), "id,seq\n10,1\n11,1\n");
+        FileEndpoints.replaceTable(source.resolve("customers.csv"), "id,seq\n1,7\n");
+        var destination = EndpointAddress.uri(target.toString());
+        try (var storage = PreparedNativeStore.create(); var files = new FileEndpoints();
+                var client = com.mongodb.client.MongoClients.create(storage.cacheUri());
+                var documents = new NativeSrsDocuments(storage)) {
+            try (var server = Tiers.REAL_PROCESS.launch(storage, plugins)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+                control.apply(workspace(source, target));
+                control.discoverSchema("src", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", source.toString()));
+                control.lifecycle(PIPELINE, LifecycleVerb.START);
+                awaitJoined(files, destination, 7L);
+                Await.until("both snapshot positions to be durable", BOUND, () -> {
+                    var tables = control.snapshotTables(PIPELINE);
+                    return tables.size() == 2 && tables.values().stream().allMatch(t -> t.landed());
+                }, () -> control.snapshotTables(PIPELINE).toString());
+            }
+            var scope = NativePipelineScopes.current(storage, PIPELINE);
+            var key = documents.pipelineMembership(PIPELINE, "src").get("_id", Document.class);
+            String chain = key.getString("chain");
+            String consumer = key.getString("consumer");
+            var before = documents.consumerOffset(chain, consumer);
+            assertThat(before).isNotNull();
+            var table = SystemCollections.CACHE_JOIN_WRITERS.on(client.getDatabase(storage.cacheDatabase()));
+            var filter = new Document("_id.placement.scope", NativePipelineScopes.document(scope));
+            var stream = new java.io.ByteArrayOutputStream();
+            try (var out = new java.io.ObjectOutputStream(stream)) { out.writeObject(1L); }
+            var legacy = new Document("formatVersion", 1).append("state", new org.bson.types.Binary(stream.toByteArray()));
+            long replaced = table.updateMany(filter, new Document("$set", legacy)).getModifiedCount();
+            assertThat(replaced).isPositive();
+            FileEndpoints.replaceTable(source.resolve("orders.csv"), "id,seq\n10,1\n11,1\n12,1\n");
+            try (var server = Tiers.REAL_PROCESS.launch(storage, plugins)) {
+                var control = new ControlPlane(server.baseUrl());
+                storage.loginAndAwaitBusiness(control);
+                Await.until("the replacement to report the retained format", BOUND,
+                        () -> control.failure(PIPELINE).isPresent(), () -> control.state(PIPELINE).toString());
+                assertThat(control.failure(PIPELINE).orElseThrow().code()).isEqualTo(IoError.JOIN_STATE_REBUILD_REQUIRED.code());
+                assertThat(documents.consumerOffset(chain, consumer)).isEqualTo(before);
+                assertThat(table.countDocuments(new Document(filter).append("formatVersion", 1))).isEqualTo(replaced);
+                assertThat(NativePipelineScopes.current(storage, PIPELINE)).isEqualTo(scope);
+                assertThat(files.count(destination, "orders")).isEqualTo(2);
+            }
         }
     }
 

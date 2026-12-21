@@ -281,6 +281,10 @@ public enum SystemCollections {
             new IndexSpec(List.of("_id.placement"), false, "operator_placement")),
     CACHE_AGGREGATE_STATE("aggregate_state", Database.CACHE, MongoCacheOperatorStateStore.class, Strategy.MIGRATED, 1,
             new IndexSpec(List.of("_id.placement"), false, "operator_placement")),
+    CACHE_NEST_FULL_LOAD_PROGRESS("nest_full_load_progress", Database.CACHE, MongoNestFullLoadStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("_id.scope"), false, "nest_load_scope")),
+    CACHE_NEST_FULL_LOAD_REPLAY("nest_full_load_replay", Database.CACHE, MongoNestFullLoadStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("_id.scope", "_id.step", "_id.source", "_id.root", "_id.ordinal"), false, "nest_replay_scope")),
     CACHE_NEST_SHAPES("nest_shapes", Database.CACHE, MongoCacheNestShapeStore.class, Strategy.MIGRATED, 1),
     CACHE_OPERATOR_CLEANUP("operator_cleanup", Database.CACHE, MongoOperatorInventory.class, Strategy.MIGRATED, 1,
             new IndexSpec(List.of("_id.clusterId", "_id.bindingVersion", "_id.cacheIncarnation", "databases.database"), false, "operator_database_history")),
@@ -329,11 +333,33 @@ public enum SystemCollections {
             new IndexSpec(List.of("authorityId","clusterId","phase","nodeId","bootId"), false, "alert_query_node_lifecycle")),
     CONFIG_AI_PROVIDER_SETTINGS("ai_provider_settings", Database.CONFIG, MongoConfigurationAiProviderSettingsStore.class, Strategy.MIGRATED, 2),
     CONFIG_RETRY_SETTINGS("retry_settings", Database.CONFIG, MongoRetrySettingsStore.class, Strategy.MIGRATED, 1),
+    SRS_REPLICA_CONTROL("srs_replica_control", Database.CACHE, MongoSrsReplicaControlStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("collection"), true, "srs_replica_control_collection"),
+            new IndexSpec(List.of("_id.cacheIncarnation", "replayAnchor.chain", "replayAnchor.table"), false,
+                    "srs_replica_control_replay")),
+    SRS_LOG_DAILY("srs_log_daily", Database.CACHE, MongoSrsLogStore.class, Strategy.MIGRATED, 1),
+    SRS_BATCH_CHECKPOINTS("srs_batch_checkpoints", Database.CACHE, MongoSrsBatchCheckpointStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("captureId", "tokenHash"), false, MongoSrsBatchCheckpointStore.TOKEN_INDEX)),
+    SRS_REPLICA_SETTINGS("srs_replica_settings", Database.CONFIG, MongoSrsReplicaSettingsStore.class, Strategy.MIGRATED, 1),
     SRS_CDC_CAPABILITIES("srs_cdc_capabilities", Database.CACHE, MongoSrsCdcCapabilities.class, Strategy.OWNED_ELSEWHERE, 1,
             new IndexSpec(List.of("_id.cacheIncarnation", "_id.ring", "through"), false, "srs_capability_range")),
     VALIDATION_SUCCESS_HANDOFFS("validation_success_handoffs", Database.CONFIG,
             MongoValidationSuccessHandoffStore.class, Strategy.MIGRATED, 2,
-            new IndexSpec(List.of("phase", "_id"), false, MongoValidationSuccessHandoffStore.SCAN_INDEX));
+            new IndexSpec(List.of("phase", "_id"), false, MongoValidationSuccessHandoffStore.SCAN_INDEX)),
+    CACHE_JOIN_RESULTS("join_results", Database.CACHE, MongoJoinResultStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("run", "fact", "revision", "_id"), false, "join_fact"),
+            new IndexSpec(List.of("run", "value", "active"), false, "join_total")),
+    CACHE_JOIN_PROGRESS("join_progress", Database.CACHE, MongoJoinResultStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("_id.scope"), false, "join_scope")),
+    CACHE_JOIN_REPLAY("join_replay", Database.CACHE, MongoJoinResultStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("run", "batch", "fragment"), true, "join_fragment"),
+            new IndexSpec(List.of("run", "fact"), false, "join_pending")),
+    CACHE_JOIN_TARGET_OWNERS("join_target_owners", Database.CACHE, MongoJoinResultStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("run"), true, "join_target"),
+            new IndexSpec(List.of("run.scope", "run.step", "application.contract"), false, "join_application")),
+    SRS_LOG_GAPS("srs_log_gaps", Database.CACHE, MongoSrsLogStore.class, Strategy.MIGRATED, 1,
+            new IndexSpec(List.of("due", "_id"), false, "srs_gap_delivery"),
+            new IndexSpec(List.of("retireAt"), false, 0L, "srs_gap_retention"));
 
     /** What happens to a collection's documents as the product's shape moves on. */
     public enum Strategy {
@@ -417,6 +443,15 @@ public enum SystemCollections {
 
     /** The GridFS suffixes, in the order the driver creates them. */
     private static final List<String> GRIDFS_SUFFIXES = List.of(".files", ".chunks");
+    public static final String SRS_REPLICA_ROWS_RESOURCE_ID = "mongo.cache.srs_replica_rows";
+    public static final String SRS_REPLICA_ROWS_NAMESPACE = "sr_*";
+
+    static MongoCollection<Document> replicaRowsOn(MongoDatabase database, io.tapstate.spi.store.SrsReplicaControl mapping) {
+        if (!io.tapstate.spi.store.SrsReplicaId.isShortName(mapping.collection())) {
+            throw new IllegalArgumentException("replica collection is outside its registered namespace");
+        }
+        return database.getCollection(mapping.collection());
+    }
 
     private final String collectionName;
     private final Database database;
