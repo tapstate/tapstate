@@ -49,8 +49,8 @@ final class NativeObservationSampling {
         this.configuration = configuration;
         this.cache = cache;
         this.captures = captures;
-        this.execution = execution;
-        this.plans = plans;
+        this.execution = ConvergenceDriver.jetReading(execution);
+        this.plans = ConvergenceDriver.jetReading(plans);
         this.defaultSource = defaultSource;
         this.clock = clock;
     }
