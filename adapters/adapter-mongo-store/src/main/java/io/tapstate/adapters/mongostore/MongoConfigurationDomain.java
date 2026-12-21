@@ -104,21 +104,8 @@ public final class MongoConfigurationDomain implements AutoCloseable {
         this.clusterId = clusterId;
         MongoDatabase database = connection.database();
         OpeningFacts facts = openingFacts(connection.client(), database);
-        Document identity = facts.identity();
-        if (identity == null || !clusterId.equals(identity.get("clusterId"))
-                || !LAYOUT.equals(identity.get(LAYOUT_ID_FIELD))
-                || !(identity.get(BINDING_VERSION_FIELD) instanceof Long binding) || binding < 0) {
-            throw unreadable(CLUSTER_ROW_ID, IDENTITY_SLOT);
-        }
         Document schema = facts.schema();
-        if (schema == null || !(schema.get("installedVersion") instanceof Integer installed) || installed < 1) {
-            throw unreadable("config", "installedVersion");
-        }
-        if (installed > SCHEMA_VERSION) {
-            throw new TapstateException(MigrationError.DATA_NEWER_THAN_BINARY,
-                    Map.of("installed", String.valueOf(installed), "supported", String.valueOf(SCHEMA_VERSION)), null);
-        }
-        this.installedSchemaVersion = installed;
+        this.installedSchemaVersion = verifiedSchemaVersion(facts.identity(), schema, clusterId);
         this.firstClearingStopEnabled = MongoFirstClearingStopSchema.enabled(schema, clusterId);
         this.durableStopCompletion = MongoStartAdmissionSchema.baseVersion(schema) == MongoStopReservation.CONFIG_VERSION;
         this.openedWithAiOnlySchema = MongoValidationSchema.isAiOnlyVersion(schema);
@@ -150,6 +137,41 @@ public final class MongoConfigurationDomain implements AutoCloseable {
                 SystemCollections.CONFIGURATION_VERSION.on(database));
         this.drafts = new MongoConfigurationDraftStore(connection.client(), database, key, artifacts, connection.modelWatchTiming());
         drafts.verify();
+    }
+
+    private static int verifiedSchemaVersion(Document identity, Document schema, String clusterId) {
+        if (identity == null || !clusterId.equals(identity.get("clusterId"))
+                || !LAYOUT.equals(identity.get(LAYOUT_ID_FIELD))
+                || !(identity.get(BINDING_VERSION_FIELD) instanceof Long binding) || binding < 0) {
+            throw unreadable(CLUSTER_ROW_ID, IDENTITY_SLOT);
+        }
+        if (schema == null || !(schema.get("installedVersion") instanceof Integer installed) || installed < 1) {
+            throw unreadable("config", "installedVersion");
+        }
+        if (installed > SCHEMA_VERSION) {
+            throw new TapstateException(MigrationError.DATA_NEWER_THAN_BINARY,
+                    Map.of("installed", String.valueOf(installed), "supported", String.valueOf(SCHEMA_VERSION)), null);
+        }
+        return installed;
+    }
+
+    public record SchemaVersions(int installed, int supported) { }
+
+    /** Offline inspection reads only the original cluster identity and CONFIG marker in one snapshot. */
+    public static SchemaVersions inspectSchema(MongoConnectionSettings settings, String clusterId) {
+        try (var connection = MongoConnection.forConfiguration(settings)) {
+            connection.verifyConnectivity();
+            var database = connection.database();
+            return new MongoReadBudget(settings.serverSelectionTimeout()).transaction(connection.client(), session -> {
+                var identity = SystemCollections.CONFIG_CLUSTER_IDENTITY.on(database)
+                        .find(session, new Document("_id", CLUSTER_ROW_ID)).first();
+                var schema = SystemCollections.SCHEMA_MIGRATIONS.on(database)
+                        .find(session, new Document("_id", "config")).first();
+                int installed = verifiedSchemaVersion(identity, schema, clusterId);
+                MongoFirstClearingStopSchema.enabled(schema, clusterId);
+                return new SchemaVersions(installed, SCHEMA_VERSION);
+            });
+        }
     }
 
     record OpeningFacts(Document identity, Document schema, Document version, Document key) { }

@@ -1,5 +1,6 @@
 package io.tapstate.e2e;
 
+import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
 import io.tapstate.adapters.mongostore.SystemCollections;
@@ -17,6 +18,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -51,6 +53,33 @@ class UpgradeFromPublishedImageIT {
             System.clearProperty(CONNECTORS_DIRECTORY);
         } else {
             System.setProperty(CONNECTORS_DIRECTORY, previousConnectorsDirectory);
+        }
+    }
+
+    @Test
+    void offlineInspectionPreservesTheStoppedRelease() throws Exception {
+        stageConnector();
+        var jar = RealProcessServer.bootJar();
+        try (var mongo = NetworkedMongo.start();
+                var installation = new NativeUpgradeInstallation(mongo, NativeUpgradeInstallation.OP_09);
+                var client = MongoClients.create(mongo.uriForThisHost(NativeUpgradeInstallation.CONFIG))) {
+            try (var release = installation.install(workspace, null, USER, PASSWORD)) {
+                new Example("offline").driveThrough(login(release));
+                release.stopGracefully();
+            }
+
+            var config = client.getDatabase(NativeUpgradeInstallation.CONFIG);
+            assertThat(UpgradeStoreImage.configVersion(config)).containsEntry("installedVersion", 4);
+            var stopped = snapshot(client);
+            for (String mode : List.of("--status", "--dry-run")) {
+                String report = installation.runCommand(jar, "migrate", mode);
+                assertThat(report.lines().dropWhile(line -> !line.startsWith("installed:")).toList())
+                        .as("offline CONFIG inspection with %s", mode)
+                        .containsExactly("installed: 4", "supported: 6",
+                                mode.equals("--dry-run") ? "would run: none" : "pending:   none");
+                assertThat(snapshot(client)).as("%s leaves the stopped installation intact", mode)
+                        .isEqualTo(stopped);
+            }
         }
     }
 
@@ -141,6 +170,14 @@ class UpgradeFromPublishedImageIT {
             }
             assertThat(UpgradeStoreImage.snapshot(store)).as("the real legacy store").isEqualTo(original);
         }
+    }
+
+    private static Map<String, Map<String, Object>> snapshot(MongoClient client) {
+        var stores = new TreeMap<String, Map<String, Object>>();
+        for (String database : NativeUpgradeInstallation.DATABASES) {
+            stores.put(database, UpgradeStoreImage.snapshot(client.getDatabase(database)));
+        }
+        return stores;
     }
 
     private Path stageConnector() throws IOException {

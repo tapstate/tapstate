@@ -110,9 +110,11 @@ final class NativeUpgradeInstallation implements AutoCloseable {
                 "restore the stopped installation volume");
     }
 
-    private void runCommand(Path candidate, String... action) throws IOException, InterruptedException {
+    String runCommand(Path candidate, String... action) throws IOException, InterruptedException {
         String activity = String.join(" ", action);
-        requireSuccess(runOwnedContainer(activity, imageCommand(candidate, action)), activity);
+        var result = runOwnedContainer(activity, imageCommand(candidate, action));
+        requireSuccess(result, activity);
+        return result.output();
     }
 
     private List<String> imageCommand(Path candidate, String... action) {
