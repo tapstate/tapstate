@@ -581,6 +581,30 @@ final class InProcessServer implements ServerHandle {
         return publishers.getFirst();
     }
 
+    /** Delay only a real acquisition for this server. The delegate decides every claim and fence. */
+    AutoCloseable aroundPipelineClaim(BiConsumer<PipelineIntentScope, Boolean> barrier)
+            throws ReflectiveOperationException {
+        var claims = field(field(convergenceDriver(), "actuation"), "claims");
+        var store = claims.getClass().getDeclaredField("store");
+        store.setAccessible(true);
+        var type = io.tapstate.spi.store.DeadlineWorkloadClaimStore.class;
+        var original = type.cast(store.get(claims));
+        store.set(claims, java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type},
+                (proxy, method, args) -> {
+                    var scope = (method.getName().equals("acquireNodeBackedPipeline")
+                            || method.getName().equals("acquirePipeline")) ? (PipelineIntentScope) args[0] : null;
+                    if (scope != null) barrier.accept(scope, false);
+                    try {
+                        var result = method.invoke(original, args);
+                        if (scope != null) barrier.accept(scope, true);
+                        return result;
+                    } catch (java.lang.reflect.InvocationTargetException failed) {
+                        throw failed.getCause();
+                    }
+                }));
+        return () -> store.set(claims, original);
+    }
+
     /** Hold this server's own local convergence slot until the command is queued or has failed. */
     <T> T duringLocalPass(io.tapstate.spi.store.PipelineIntentScope scope, java.util.concurrent.Callable<T> request)
             throws Exception {

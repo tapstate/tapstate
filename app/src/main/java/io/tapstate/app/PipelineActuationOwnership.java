@@ -193,6 +193,7 @@ final class PipelineActuationOwnership {
         }
     }
     private final Map<String, Pass> passes = new HashMap<>();
+    private final Map<String, Held> deletionHandoffs = new HashMap<>();
     private final Set<String> waitingControls = java.util.concurrent.ConcurrentHashMap.newKeySet();
     final class Pass implements AutoCloseable {
         private final String pipeline;
@@ -244,10 +245,17 @@ final class PipelineActuationOwnership {
     }
 
     synchronized Pass enterPass(PipelineIntentScope scope) {
-        if (closing || !accepts(scope) || controls.containsKey(scope.pipelineId()) || passes.containsKey(scope.pipelineId())
-                || advancing(scope.pipelineId())
-                || waitingControls.contains(scope.pipelineId())) throw ThreeLayerStorePort.refused();
-        var pass = new Pass(scope.pipelineId()); passes.put(scope.pipelineId(), pass); return pass;
+        String pipeline = scope.pipelineId();
+        var state = held.get(pipeline);
+        boolean originalWorker = state != null && scope.equals(state.scope)
+                && state.pendingPassThread == Thread.currentThread().threadId();
+        boolean handingOff = originalWorker && deletionHandoffs.get(pipeline) == state;
+        if (originalWorker) state.pendingPassThread = 0;
+        if (closing || !accepts(scope) || controls.containsKey(pipeline) || passes.containsKey(pipeline)
+                || advancing(pipeline) || (waitingControls.contains(pipeline) && !handingOff)) {
+            throw ThreeLayerStorePort.refused();
+        }
+        var pass = new Pass(pipeline); passes.put(pipeline, pass); return pass;
     }
     Control control(PipelineIntentScope scope) {return admittedCall(()->controlOwned(scope),()->{throw ThreeLayerStorePort.refused();});}
     private synchronized Control controlOwned(PipelineIntentScope scope) {
@@ -259,6 +267,37 @@ final class PipelineActuationOwnership {
     }
     /** Waits only for a local pass; the original durable admission is attempted once after it returns. */
     Control controlAfterPass(PipelineIntentScope scope, boolean unprepared, Duration timeout) {
+        return controlAfterPass(scope, unprepared, timeout, false);
+    }
+
+    Control controlForStoppedDelete(PipelineIntentScope scope, Duration timeout) {
+        return controlAfterPass(scope, false, timeout, true);
+    }
+
+    // Only the worker behind this acquisition may enter ahead of a waiting deletion.
+    // Keep its candidate identity across the gap between permit returning and enterPass.
+    private void reserveStopHandoff(PipelineIntentScope scope) {
+        String pipeline = scope.pipelineId();
+        var acquisition = acquisitions.get(pipeline);
+        var candidate = acquisition == null ? held.get(pipeline) : acquisition.candidate();
+        if (candidate != null && candidate.pendingPassThread != 0 && scope.equals(candidate.scope)
+                && candidate.pendingPassThread != Thread.currentThread().threadId()) {
+            deletionHandoffs.put(pipeline, candidate);
+        }
+    }
+
+    private boolean awaitingStopPass(String pipeline, long started, long budget) {
+        var candidate = deletionHandoffs.get(pipeline);
+        if (candidate == null) return false;
+        if (System.nanoTime() - started >= budget) throw ThreeLayerStorePort.refused();
+        var acquisition = acquisitions.get(pipeline);
+        if (acquisition != null && acquisition.candidate() == candidate) return true;
+        // A denied or displaced acquisition must not turn into another attempt by DELETE.
+        if (held.get(pipeline) != candidate || candidate.claim == null) throw ThreeLayerStorePort.refused();
+        return candidate.pendingPassThread != 0;
+    }
+
+    private Control controlAfterPass(PipelineIntentScope scope, boolean unprepared, Duration timeout, boolean stoppedDelete) {
         long budget = Objects.requireNonNull(timeout, "timeout").toNanos();
         if (budget < 0) throw new IllegalArgumentException("the local pass wait must not be negative");
         String pipeline = scope.pipelineId();
@@ -268,6 +307,7 @@ final class PipelineActuationOwnership {
             admittedCall(()->{synchronized(this){
                 if(closing || !accepts(scope) || controls.containsKey(pipeline) || !membership.businessEligible()
                         || !waitingControls.add(pipeline))throw ThreeLayerStorePort.refused();
+                if (stoppedDelete) reserveStopHandoff(scope);
                 return true;
             }},()->{throw ThreeLayerStorePort.refused();});
             reserved=true;long started=System.nanoTime();
@@ -275,8 +315,8 @@ final class PipelineActuationOwnership {
                 var result=admittedCall(()->{synchronized(this){
                     if(closing || !accepts(scope) || !membership.businessEligible())throw ThreeLayerStorePort.refused();
                     var pass=passes.get(pipeline);
-                    if(pass!=null) {
-                        if(pass.thread==Thread.currentThread() || budget-(System.nanoTime()-started)<=0)
+                    if (pass != null || (stoppedDelete && awaitingStopPass(pipeline, started, budget))) {
+                        if ((pass != null && pass.thread == Thread.currentThread()) || budget-(System.nanoTime()-started)<=0)
                             throw ThreeLayerStorePort.refused();
                         return null;
                     }
@@ -288,7 +328,14 @@ final class PipelineActuationOwnership {
                 java.util.concurrent.locks.LockSupport.parkNanos(Math.min(remaining,java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(25)));
                 }
         } finally {
-            if(reserved)waitingControls.remove(pipeline);
+            if (reserved && stoppedDelete) {
+                synchronized (this) {
+                    deletionHandoffs.remove(pipeline);
+                    waitingControls.remove(pipeline);
+                }
+            } else if (reserved) {
+                waitingControls.remove(pipeline);
+            }
             admission.leave();
         }
     }
@@ -379,6 +426,7 @@ final class PipelineActuationOwnership {
     /** One pipeline's local view: the claim this member proved, and when the next round trip is due. */
     private static final class Held {
         private final PipelineIntentScope scope;
+        private long pendingPassThread;
         /** Highest candidate already probed; lower retries share its bounded contact interval. */
         private PipelineIntentScope probedScope;
         private long nextScopeProbeNanos;
@@ -554,6 +602,7 @@ final class PipelineActuationOwnership {
                 if (scope.equals(state.scope) && state.claim != null) return permit(scope.pipelineId(), state, false);
                 acquisition = reserveAcquisition(scope, state, now);
                 if (acquisition == null) return Permit.denied();
+                if (!initialStart) acquisition.candidate().pendingPassThread = Thread.currentThread().threadId();
             }
             long started = nanoTime.getAsLong();
             var planned = membership.committed();

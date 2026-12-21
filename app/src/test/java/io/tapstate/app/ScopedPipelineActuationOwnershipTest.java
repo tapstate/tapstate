@@ -18,6 +18,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -568,6 +570,102 @@ class ScopedPipelineActuationOwnershipTest {
         }
         assertThat(owner.permit(FIRST).granted()).isTrue();
         assertThat(owner.beginExecution(FIRST, original).allowed()).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void stoppedDeletionYieldsOnlyToTheAcquiringWorkerUntilItsPassCloses(boolean duringStoreCall) throws Exception {
+        var owner = ownership();
+        var deletion = new FutureTask<>(() -> owner.controlForStoppedDelete(FIRST, Duration.ofSeconds(5)));
+        var thread = new Thread(deletion, "stopped-delete");
+        if (duringStoreCall) {
+            doAnswer(call -> {
+                thread.start();
+                awaitPositionWait(thread, deletion);
+                return raw.acquire(KEY, OWNER, call.getArgument(2), TTL);
+            }).when(store).acquirePipeline(any(), any(), anyLong(), any());
+        }
+        try {
+            var granted = owner.permit(FIRST);
+            assertThat(granted.granted()).isTrue();
+            if (!duringStoreCall) thread.start();
+            awaitPositionWait(thread, deletion);
+            var competing = new FutureTask<>(() -> owner.enterPass(FIRST));
+            Thread.startVirtualThread(competing);
+            assertThatThrownBy(() -> competing.get(3, TimeUnit.SECONDS)).hasCauseInstanceOf(TapstateException.class);
+            try (var pass = owner.enterPass(FIRST)) {
+                assertThat(pass.relinquishStopped(FIRST, WorkloadClaimFence.from(granted.claim()))).isNull();
+                assertThat(deletion.isDone()).isFalse();
+            }
+            try (var control = deletion.get(3, TimeUnit.SECONDS)) {
+                assertThat(control.claim()).isEqualTo(WorkloadClaimFence.from(granted.claim()));
+                control.requireActive();
+            }
+            verify(store, times(1)).acquirePipeline(any(), any(), anyLong(), any());
+            try (var next = owner.enterPass(FIRST)) { assertThat(next).isNotNull(); }
+        } finally {
+            deletion.cancel(true);
+            thread.join(5000);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"timeout", "interrupt", "shutdown", "peer", "denied"})
+    void aStoppedDeleteCannotAcquireAgainAfterAnUnsuccessfulHandoff(String reason) throws Exception {
+        var owner = ownership();
+        var timeout = "timeout".equals(reason) ? Duration.ZERO : Duration.ofSeconds(5);
+        var deletion = new FutureTask<>(() -> owner.controlForStoppedDelete(FIRST, timeout));
+        var thread = new Thread(deletion, "stopped-delete");
+        doAnswer(call -> {
+            thread.start();
+            if (!"timeout".equals(reason)) awaitPositionWait(thread, deletion);
+            switch (reason) {
+                case "interrupt" -> thread.interrupt();
+                case "shutdown" -> owner.stopForShutdown();
+                case "peer" -> raw.acquire(KEY, new WorkloadOwner("peer", "boot"), call.getArgument(2), TTL);
+                case "denied" -> throw fenced();
+                default -> { }
+            }
+            if (!"peer".equals(reason)) thread.join(3000);
+            return raw.acquire(KEY, OWNER, call.getArgument(2), TTL);
+        }).when(store).acquirePipeline(any(), any(), anyLong(), any());
+        try {
+            var permit = owner.permit(FIRST);
+            assertThat(permit.granted()).isEqualTo("timeout".equals(reason) || "interrupt".equals(reason));
+            if (permit.granted()) {
+                try (var pass = owner.enterPass(FIRST)) { assertThat(pass).isNotNull(); }
+            }
+            assertThatThrownBy(() -> deletion.get(3, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(TapstateException.class)
+                    .satisfies(failure -> assertThat(((TapstateException) failure.getCause()).code())
+                            .isEqualTo(IoError.WORKLOAD_CLAIM_FENCED));
+            verify(store, times(1)).acquirePipeline(any(), any(), anyLong(), any());
+            if (!"shutdown".equals(reason)) {
+                try (var next = owner.enterPass(FIRST)) { assertThat(next).isNotNull(); }
+            }
+        } finally {
+            deletion.cancel(true);
+            thread.join(5000);
+        }
+    }
+
+    @Test void deletionDoesNotWaitForADifferentGenerationOrChangePositionAdmission() throws Exception {
+        var owner = ownership();
+        doAnswer(call -> {
+            var contender = new FutureTask<>(() -> {
+                assertThatThrownBy(() -> owner.controlForStoppedDelete(scope(2), Duration.ofSeconds(5)))
+                        .isInstanceOf(TapstateException.class);
+                assertThatThrownBy(() -> owner.controlAfterPass(FIRST, false, Duration.ofSeconds(5)))
+                        .isInstanceOf(TapstateException.class);
+                return true;
+            });
+            Thread.startVirtualThread(contender);
+            assertThat(contender.get(3, TimeUnit.SECONDS)).isTrue();
+            return raw.acquire(KEY, OWNER, call.getArgument(2), TTL);
+        }).when(store).acquirePipeline(any(), any(), anyLong(), any());
+        assertThat(owner.permit(FIRST).granted()).isTrue();
+        try (var pass = owner.enterPass(FIRST)) { assertThat(pass).isNotNull(); }
+        verify(store, times(1)).acquirePipeline(any(), any(), anyLong(), any());
     }
 
     @Test void aPositionCommandWaitsForTheCurrentPassBeforeProvingItsOriginalClaim() throws Exception {
