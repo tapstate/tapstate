@@ -83,7 +83,12 @@ public final class PdkSinkPort implements SinkPort {
                 Objects.requireNonNull(execution,"execution"),Objects.requireNonNull(preparations,"preparations"));
     }
 
-    /** For the drives that keep nothing: no store, so nothing a connector writes is filed anywhere. */
+    /** Exact Copy requires a bound target. The loader owns compatibility across builds. */
+    public static String verifiedFieldRemovalKey(String connector, String artifactHash) {
+        return artifactHash == null || artifactHash.isBlank() ? null : MongoUpdateEvidence.removalWriteKey(connector);
+    }
+
+    /** For drives with no persistent connector notes. */
     public PdkSinkPort(ConnectorProvisioner provisioner) {
         this(provisioner, null);
     }
@@ -152,6 +157,14 @@ public final class PdkSinkPort implements SinkPort {
      * sink on this member share one, started by the first of them and stopped by the last.
      */
     public SinkWriter openPrepared(SinkConfig config, Map<String, TargetTable> targets) {
+        return preparedWriter(config, targets);
+    }
+
+    private PdkSinkWriter preparedWriter(SinkConfig config, Map<String, TargetTable> targets) {
+        return preparedWriter(config, targets, null);
+    }
+
+    private PdkSinkWriter preparedWriter(SinkConfig config, Map<String, TargetTable> targets, ConnectorRef exclusive) {
         requireInputs(config);requireActive();
         requireDeferredSupport(config, targets);
         if(preparations!=null) {
@@ -160,11 +173,11 @@ public final class PdkSinkPort implements SinkPort {
             var physical=plannedIdentities==null?targets.values():plannedIdentities.values().stream().map(TargetIdentityPlan::target).toList();
             preparations.requireReady(physical.stream().filter(target -> !target.hasDeferredDecimal()).toList());
         }
-        ConnectorRef ref = provisioner.resolve(config.connectorId());
+        ConnectorRef ref = exclusive == null ? provisioner.resolve(config.connectorId()) : exclusive;
         ConfiguredDrive drive = configuredDrive(config, ref, true);
         SharedSinkConnectors.NoteIdentity identity = drive.identity();
         if(preparations==null)PdkTargetPreparation.requirePrepared(config.node(), stateStore, targets.values(), purpose);
-        if (sharing == null || config.node() == null || !ref.shareSafe()) {
+        if (exclusive != null || sharing == null || config.node() == null || !ref.shareSafe()) {
             return open(config, ref, targets, true, drive);
         }
         PdkConnector connector = sharing.acquire(config.node(), purpose, config.connectorId(), ref, identity,
@@ -182,6 +195,116 @@ public final class PdkSinkPort implements SinkPort {
             letGo.run();
             throw t;
         }
+    }
+
+    /** Opens an isolated handle for a previously admitted physical current-result destination. */
+    public PdkJoinWriter openPreparedJoin(SinkConfig config, TargetTable target, List<String> keys) {
+        requireInputs(config);
+        requireActive();
+        var ref = joinArtifact(config, target);
+        if (preparations != null) return existingJoin(config, target, keys, ref);
+        return standaloneJoin(config, target, keys, ref);
+    }
+
+    private ConnectorRef joinArtifact(SinkConfig config, TargetTable target) {
+        var ref = provisioner.resolve(config.connectorId());
+        if (ref.contentHash() == null
+                || !java.util.Set.of("34def7fca33fdf80f9d7e5561b2a2d9b7a2733fd06da9974359bbb77066ca0e2",
+                        "7fbdbf1ef2965053c9c5e6d28c0c21c3aa2818938ab758b965cc278d61e0c7b4")
+                        .contains(ref.contentHash())) {
+            throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                    Map.of("connector", config.connectorId(), "table", target.name(),
+                            "detail", "unverified Join artifact"), null);
+        }
+        return ref;
+    }
+
+    /** Read-only admission before capture. Never prepare, truncate or create a target here. */
+    public void checkJoinTarget(SinkConfig config, TargetTable target, boolean firstUse) {
+        checkJoinTargets(config, Map.of(target, firstUse));
+    }
+
+    /** Reuse the read-only connector for tables on the same captured connection. */
+    public void checkJoinTargets(SinkConfig config, Map<TargetTable, Boolean> tables) {
+        var target = tables.keySet().iterator().next();
+        var ref = joinArtifact(config, target);
+        var connector = started(config, ref, configuredDrive(config, ref));
+        try {
+            connector.underLoader(() -> {
+                for (var entry : tables.entrySet()) {
+                    var model = entry.getKey();
+                    var table = TargetTapTable.buildForWrite(model);
+                    connector.fillFieldTypes(table);
+                    var writer = new PdkJoinWriter(connector, table,
+                            model.fields().stream().map(field -> field.name()).toList(), model.writeKey(), () -> {});
+                    writer.checkTarget(model, entry.getValue(), catalogFallback);
+                }
+                return null;
+            });
+        } catch (TapstateException coded) {
+            throw coded;
+        } catch (Throwable failure) {
+            if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+            throw new TapstateException(ConnectorError.TARGET_IDENTITY_CHECK_FAILED,
+                    Map.of("connector", config.connectorId(), "table", target.name(),
+                            "detail", "cannot verify prepared Join table and constraints"), failure);
+        } finally {
+            try { connector.stopQuietly(); connector.close(); }
+            finally { operationObserver.close(); }
+        }
+    }
+
+    private PdkJoinWriter standaloneJoin(SinkConfig config, TargetTable target, List<String> keys, ConnectorRef ref) {
+        var owner = preparedWriter(config, Map.of(target.name(), target), ref);
+        try {
+            var connector = owner.connector();
+            var table = TargetTapTable.buildForWrite(target);
+            connector.underLoader(() -> {
+                connector.context().getConnectorCapabilities().alternative("dml_insert_policy", "just_insert");
+                connector.fillFieldTypes(table);
+                return null;
+            });
+            return new PdkJoinWriter(connector, table, target.fields().stream().map(field -> field.name()).toList(),
+                    keys, owner::close);
+        } catch (Throwable failure) {
+            owner.close();
+            throw failure instanceof TapstateException coded ? coded : PdkSinkWriter.writeFailed(config.connectorId(), failure);
+        }
+    }
+
+    /** The administrator prepared the physical table. Check the pinned connector without
+     * issuing create, clear, index, or row writes before the allocation CAS. */
+    private PdkJoinWriter existingJoin(SinkConfig config, TargetTable target, List<String> keys, ConnectorRef ref) {
+        var connector = started(config, ref, configuredDrive(config, ref, true));
+        Runnable close = () -> {
+            try { connector.stopQuietly(); connector.close(); }
+            finally { operationObserver.close(); }
+        };
+        try {
+            var writer = connector.underLoader(() -> {
+                var table = TargetTapTable.buildForWrite(target);
+                connector.context().getConnectorCapabilities().alternative("dml_insert_policy", "just_insert");
+                connector.fillFieldTypes(table);
+                return new PdkJoinWriter(connector, table, target.fields().stream().map(field -> field.name()).toList(),
+                        keys, close);
+            });
+            requireActive();
+            var retained = preparations.load(target);
+            if (retained.phase() != io.tapstate.spi.store.SinkPreparationStore.Phase.READY) {
+                var original = preparations.begin(target);
+                preparations.complete(original, false);
+            }
+            preparations.requireReady(target);
+            return writer;
+        } catch (Throwable failure) {
+            close.run();
+            throw failure instanceof TapstateException coded ? coded : PdkSinkWriter.writeFailed(config.connectorId(), failure);
+        }
+    }
+
+    /** Replica writers may settle an intent with a proven negative connector receipt. */
+    public SinkWriter openPreparedReplica(SinkConfig config, Map<String, TargetTable> targets) {
+        return preparedWriter(config, targets).withReplicaWriteEvidence();
     }
 
     /** A writer over {@code connector}, which the writers of its sink share; closing it runs {@code letGo}. */
@@ -373,6 +496,11 @@ public final class PdkSinkPort implements SinkPort {
     /** Reads each physical catalog once and checks equality against each stream's own model. */
     public Map<String, TargetKeyConstraints> inspectTargetConstraints(
             SinkConfig config, Map<String, TargetTable> targets) {
+        return inspectTargetConstraints(config, targets, null);
+    }
+
+    public Map<String, TargetKeyConstraints> inspectTargetConstraints(
+            SinkConfig config, Map<String, TargetTable> targets, String exactCopyKey) {
         requireInputs(config);
         requireActive();
         var ref = provisioner.resolve(config.connectorId());
@@ -395,6 +523,17 @@ public final class PdkSinkPort implements SinkPort {
                     } catch (Exception unavailable) {
                         // Unsupported server catalogs provide no proof to the ordering protocol.
                         inspected = TargetKeyConstraints.unknown();
+                    }
+                    if (inspected.uniqueKeys().isEmpty() && exactCopyKey != null
+                            && exactCopyKey.equals(verifiedFieldRemovalKey(config.connectorId(), ref.contentHash()))) {
+                        try {
+                            inspected = PdkSinkKeyConstraints.inspectPrimaryOnly(connector, target, exactCopyKey);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw interrupted;
+                        } catch (Exception unavailable) {
+                            inspected = TargetKeyConstraints.unknown();
+                        }
                     }
                     connector.requireActive();
                     byStream.put(entry.getKey(), inspected);
@@ -439,7 +578,7 @@ public final class PdkSinkPort implements SinkPort {
         }
     }
 
-    private SinkWriter open(SinkConfig config, ConnectorRef ref, Map<String, TargetTable> targets,
+    private PdkSinkWriter open(SinkConfig config, ConnectorRef ref, Map<String, TargetTable> targets,
             boolean preparedAhead, ConfiguredDrive drive) {
         PdkConnector connector = PdkConnector.open(config.connectorId(), ref, config.settings(), config.node(),
                 stateStore, null, drive.scopes(), purpose);

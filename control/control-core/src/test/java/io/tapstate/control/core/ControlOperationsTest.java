@@ -63,6 +63,7 @@ class ControlOperationsTest {
                         "pipeline.get",
                         "pipeline.layout.get",
                         "pipeline.layout.update",
+                        "pipeline.request-join-target", "pipeline.submit-join-receipt",
                         "pipeline.id-availability",
                         "pipeline.create",
                         "pipeline.update",
@@ -265,6 +266,7 @@ class ControlOperationsTest {
                 && !"state-store.connection-uri".equals(op.id())
                 && !"system.pdk-version".equals(op.id())
                 && !"cluster.context".equals(op.id()) && !"pipeline.delete".equals(op.id())
+                && !"pipeline.request-join-target".equals(op.id()) && !"pipeline.submit-join-receipt".equals(op.id())
                 && !"pipeline.id-availability".equals(op.id())
                 && !"pipeline.run-progress".equals(op.id())
                 && !"ai-provider.select".equals(op.id()) && !"source.discover-schema".equals(op.id())
@@ -280,6 +282,12 @@ class ControlOperationsTest {
                 .containsEntry(Frontend.REST, Maturity.CURRENT).doesNotContainKey(Frontend.CLI);
         assertThat(registry.resolve("ai-provider.select").exposure())
                 .containsEntry(Frontend.REST, Maturity.CURRENT).containsOnlyKeys(Frontend.REST);
+        for (var id : List.of("pipeline.request-join-target", "pipeline.submit-join-receipt")) {
+            var operation = registry.resolve(id);
+            assertThat(operation.scope()).isEqualTo(registry.resolve("pipeline.start").scope());
+            assertThat(operation.audited()).isTrue();
+            assertThat(operation.exposure()).containsOnlyKeys(Frontend.REST);
+        }
         var availability = registry.resolve("pipeline.id-availability");
         assertThat(availability.exposure()).containsExactlyEntriesOf(Map.of(Frontend.REST, Maturity.CURRENT));
         assertThat(availability.scope()).isEqualTo(Scope.WRITE);
@@ -348,6 +356,7 @@ class ControlOperationsTest {
                         "pipeline-draft.replace", "pipeline-draft.delete", "pipeline-draft.preview", "pipeline-draft.node-models",
                         "pipeline.preview",
                         "pipeline-draft.publish", "pipeline-draft.rebase", "pipeline.catalog", "pipeline.delete",
+                        "pipeline.request-join-target", "pipeline.submit-join-receipt",
                         "pipeline.id-availability", "pipeline.run-progress");
     }
 

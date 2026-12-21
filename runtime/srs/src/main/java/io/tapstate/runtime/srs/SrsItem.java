@@ -1,6 +1,7 @@
 package io.tapstate.runtime.srs;
 
 import io.tapstate.core.event.Op;
+import io.tapstate.core.event.RowDelta;
 import io.tapstate.spi.capture.SourcePosition;
 import io.tapstate.spi.store.WorkloadClaimFence;
 
@@ -41,7 +42,13 @@ public record SrsItem(
         Map<String, Object> after,
         long schemaVer,
         WorkloadClaimFence captureFence,
-        long epoch) {
+        long epoch,
+        RowDelta rowDelta) {
+
+    public SrsItem(SourcePosition srcPos, Op op, long ts, Map<String, Object> before,
+            Map<String, Object> after, long schemaVer, WorkloadClaimFence captureFence, long epoch) {
+        this(srcPos, op, ts, before, after, schemaVer, captureFence, epoch, null);
+    }
 
     public SrsItem(SourcePosition srcPos, Op op, long ts, Map<String, Object> before,
             Map<String, Object> after, long schemaVer, WorkloadClaimFence captureFence) {
@@ -71,6 +78,7 @@ public record SrsItem(
         }
         before = copyOrNull(before);
         after = copyOrNull(after);
+        if (rowDelta != null) rowDelta.validateImages(op, before, after);
     }
 
     private static Map<String, Object> copyOrNull(Map<String, Object> map) {

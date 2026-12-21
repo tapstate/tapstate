@@ -369,7 +369,7 @@ final class TargetModelResolver {
         return new TargetTable(model.name(), fields, indexes, model.unwindIdentity());
     }
 
-    private static List<TargetField> keyedFields(TargetTable model, List<String> key) {
+    static List<TargetField> keyedFields(TargetTable model, List<String> key) {
         List<TargetField> fields = new ArrayList<>(model.fields().size());
         for (String column : key) {
             for (TargetField field : model.fields()) {

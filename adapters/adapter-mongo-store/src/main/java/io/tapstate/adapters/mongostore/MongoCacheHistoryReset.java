@@ -469,6 +469,10 @@ final class MongoCacheHistoryReset {
         tables.add(SystemCollections.CACHE_PIPELINE_RUN_PROGRESS);
         tables.add(SystemCollections.CACHE_CONNECTOR_ARTIFACT_HOLDINGS);
         tables.add(SystemCollections.CACHE_CONNECTOR_ARTIFACTS);
+        tables.add(SystemCollections.SRS_REPLICA_CONTROL);
+        tables.addAll(MongoCacheMetadataStructure.SRS_LOG_MANAGEMENT_TABLES);
+        tables.addAll(MongoCacheMetadataStructure.NEST_LOAD_TABLES);
+        tables.addAll(MongoCacheMetadataStructure.JOIN_RESULTS);
         return List.copyOf(tables);
     }
 

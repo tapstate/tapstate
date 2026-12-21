@@ -327,7 +327,8 @@ public final class NotificationRenderer {
     }
     private static Map<String,String> orderedBusinessFields(AlertIntent.BusinessFields fields) {
         var ordered=new LinkedHashMap<String,String>();
-        for(String key:List.of("pipelineId","taskId","errorCode","runId","nodeId","reason"))
+        for(String key:List.of("pipelineId","taskId","errorCode","runId","nodeId","reason",
+                "chainId","table","firstMissing","lastMissing","missingCount","ranges","largestGap","previousTime","nextTime"))
             if(fields.values().containsKey(key))ordered.put(key,fields.values().get(key));
         return ordered;
     }

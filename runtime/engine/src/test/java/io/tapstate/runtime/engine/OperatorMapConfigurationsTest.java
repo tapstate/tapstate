@@ -80,7 +80,9 @@ class OperatorMapConfigurationsTest {
             OperatorMapConfigurations.install(first,original,CAPACITY); OperatorMapConfigurations.install(second,original,CAPACITY);
             for (var binding : original.bindings()) {
                 IMap<Object,Object> map = first.getMap(binding.mapName());
-                map.set(key(binding),"value"); map.evictAll(); assertThat(map.get(key(binding))).isEqualTo("value");
+                map.set(key(binding), valueFor(binding));
+                map.evictAll();
+                assertThat(readValue(map.get(key(binding)))).isEqualTo("value");
             }
             OperatorMapConfigurations.install(first,original,CAPACITY);
             var joined = second;
@@ -89,7 +91,7 @@ class OperatorMapConfigurationsTest {
             for (var binding : original.bindings()) { assertThat(firstRegistry.release(binding)).isTrue(); assertThat(secondRegistry.release(binding)).isTrue(); }
             OperatorMapConfigurations.install(first,manifest(2),CAPACITY); OperatorMapConfigurations.install(second,manifest(2),CAPACITY);
             for (var binding : manifest(2).bindings()) {
-                assertThat(second.getMap(binding.mapName()).get(key(binding))).isEqualTo("value");
+                assertThat(readValue(second.getMap(binding.mapName()).get(key(binding)))).isEqualTo("value");
                 assertThat(second.getConfig().getMapConfigs()).containsKey(binding.configurationPattern()).doesNotContainKey(binding.mapName());
             }
         } finally {
@@ -156,6 +158,20 @@ class OperatorMapConfigurationsTest {
                 coded -> assertThat(coded.code()).isEqualTo(IoError.WORKLOAD_CLAIM_FENCED)));
         int expected = errorA.get() == null ? 512 : 1024;
         assertThat(f.config.getMapConfigs().get(original.bindings().getFirst().configurationPattern()).getEvictionConfig().getSize()).isEqualTo(expected);
+    }
+
+    private static Object valueFor(OperatorMapBinding binding) {
+        if (binding.placement().resource() != OperatorPlacement.Resource.NEST_STATE) return Map.of("value", "value");
+        var root = new io.tapstate.runtime.engine.nest.RootAssembly();
+        root.applyRoot(Map.of("value", "value"), new io.tapstate.core.event.SourceOrder(1, 1));
+        return root;
+    }
+
+    private static Object readValue(Object value) {
+        if (value instanceof io.tapstate.runtime.engine.nest.RootAssembly root) {
+            return root.render(List.of()).orElseThrow().get("value");
+        }
+        return ((Map<?, ?>) value).get("value");
     }
 
     private static Object key(OperatorMapBinding binding) {

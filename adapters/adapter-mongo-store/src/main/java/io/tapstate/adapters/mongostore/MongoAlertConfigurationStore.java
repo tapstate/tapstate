@@ -75,6 +75,7 @@ final class MongoAlertConfigurationStore {
                 "cluster.config-structure-drift", "CONFIG collection or index changed",
                 "cluster.cache-structure-drift", "CACHE collection or index changed",
                 "cluster.engine-unavailable", "Node execution engine unavailable",
+                "srs.log-gap", "SRS log sequences skipped during cleanup",
                 "validation.failed", "Validation failed");
         return catalog.types().stream().filter(type -> type.kind()==io.tapstate.core.alerting.AlarmTypeCatalog.Kind.STATEFUL).map(type -> {
             var identity = AlertConfiguration.Identity.create(Kind.RULE, scope, "builtin-" + type.id());
