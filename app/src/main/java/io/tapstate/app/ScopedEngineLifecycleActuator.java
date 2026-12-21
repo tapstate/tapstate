@@ -256,18 +256,22 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         return run != null && isCurrentRun();
     }
 
-    @Override public synchronized void start(String pipeline) {
+    @Override public void start(String pipeline) {
+        startLeaseRecovery(pipeline, () -> {});
+    }
+
+    @Override public synchronized void startLeaseRecovery(String pipeline, Runnable reserveAttempt) {
         openingFailure = null;
         checkingStart = true;
         try {
-            PipelineDiagnostics.measure(pipeline, Phase.PIPELINE_START, () -> { startOwned(pipeline); return null; });
+            PipelineDiagnostics.measure(pipeline, Phase.PIPELINE_START, () -> { startOwned(pipeline, reserveAttempt); return null; });
         } finally {
             checkingStart = false;
         }
     }
 
     @SuppressWarnings("java:S1181") // Preserve startup cleanup and uncertain submission tracking before rethrowing the original error.
-    private void startOwned(String pipeline) {
+    private void startOwned(String pipeline, Runnable reserveAttempt) {
         requireId(pipeline); engine.refuseIfLost(id());
         var recovery = ports.recovery();
         var item = pass.recovery();
@@ -375,6 +379,7 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
                     pass.requireCurrentIntent();
                     if (!ports.capacity().issueResumeSubmission(pass.scope(), command, activeResume)) return;
                 }
+                reserveAttempt.run();
                 submissions.attempting(manifest); submissionAttempted = true;
                 var definition = built.planned().metricsDefinition();
                 boolean finiteSnapshot = prepared.artifactSnapshot()
@@ -612,8 +617,13 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
         try (var captureInputs = new PipelineStartWork<Runnable>()) {
             var captureClaim = command;
             java.util.function.Supplier<Runnable> prepareCapture = () -> during(PipelineRunStage.SOURCE_CAPTURE_PREPARING,
-                    captureClaim, () -> capture.prepareCaptureStart(id(),
-                            prepared.artifactSnapshot().orElseThrow(), prepared.sourceModels().orElseThrow()));
+                    captureClaim, () -> {
+                        var snapshot = prepared.artifactSnapshot().orElseThrow();
+                        var models = prepared.sourceModels().orElseThrow();
+                        var children = prepared.operatorPlan().orElseThrow().snapshotChildren();
+                        return children.isEmpty() ? capture.prepareCaptureStart(id(), snapshot, models)
+                                : capture.prepareCaptureStart(id(), snapshot, models, children);
+                    });
             captureInputs.tryStart(PipelineDiagnostics.branch(Phase.PIPELINE_CAPTURE_INPUTS, prepareCapture));
             if (!deferMaps) prepareOperatorMaps(prepared, members);
             openCapture = captureInputs.awaitOrRun(() ->
@@ -1160,6 +1170,11 @@ final class ScopedEngineLifecycleActuator implements LifecycleActuator {
             }
         }
         return Optional.empty();
+    }
+
+    @Override public synchronized long missingRunExecution(String pipeline) {
+        requireRead(pipeline);
+        return command.executionGeneration();
     }
 
     @Override public synchronized boolean recoveredJobRunning(String pipeline) {

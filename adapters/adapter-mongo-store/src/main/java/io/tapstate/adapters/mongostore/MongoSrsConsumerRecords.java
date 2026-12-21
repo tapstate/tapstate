@@ -8,6 +8,7 @@ import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.ConsumerOffset;
 import io.tapstate.spi.store.ConsumerProgressKind;
 import io.tapstate.spi.store.IoError;
+import io.tapstate.spi.store.SourceBindingIdentity;
 import io.tapstate.spi.store.SrsConsumerContext;
 import io.tapstate.spi.store.SrsConsumerKey;
 import io.tapstate.spi.store.SrsConsumerMembership;
@@ -40,21 +41,34 @@ final class MongoSrsConsumerRecords {
     }
     Document membership(SrsConsumerMembership value) {
         var context = value.context(); var key = context.key();
-        return hash(new Document("_id", id(key)).append("formatVersion", 1).append("pipelineId", key.pipelineId()).append("sourceId", key.sourceId())
-                .append("stateGeneration", context.stateGeneration()).append("revision", value.revision()).append("detached", value.detached())
-                .append("tables", sorted(value.tables())).append("commandFence", WorkloadClaimDocuments.stored(value.commandFence())));
+        var identity = value.sourceIdentity();
+        var row = new Document("_id", id(key)).append("formatVersion", identity == null ? 1 : 2)
+                .append("pipelineId", key.pipelineId()).append("sourceId", key.sourceId())
+                .append("stateGeneration", context.stateGeneration()).append("revision", value.revision())
+                .append("detached", value.detached()).append("tables", sorted(value.tables()))
+                .append("commandFence", WorkloadClaimDocuments.stored(value.commandFence()));
+        if (identity != null) row.append("savedSource", new Document("id", identity.sourceId())
+                .append("incarnation", identity.incarnation()).append("bindingRevision", identity.bindingRevision()));
+        return hash(row);
     }
     SrsConsumerMembership membership(Document row) {
         try {
-            if (!row.keySet().equals(Set.of("_id", "formatVersion", "pipelineId", "sourceId", "stateGeneration", "revision", "detached", "tables", "commandFence", "contentHash"))
-                    || !Integer.valueOf(1).equals(row.get("formatVersion")) || !(row.get("stateGeneration") instanceof Long generation)
+            boolean namedSource = Integer.valueOf(2).equals(row.get("formatVersion"));
+            if (!namedSource && !Integer.valueOf(1).equals(row.get("formatVersion"))
+                    || !(row.get("stateGeneration") instanceof Long generation)
                     || !(row.get("revision") instanceof Long revision) || !(row.get("detached") instanceof Boolean detached)) throw unreadable();
+            SourceBindingIdentity identity = null;
+            if (namedSource) {
+                var source = row.get("savedSource", Document.class);
+                identity = new SourceBindingIdentity(source.getString("id"), source.getString("incarnation"),
+                        source.getLong("bindingRevision"));
+            }
             Document id = row.get("_id", Document.class);
             var key = new SrsConsumerKey(id.getString("chain"), row.getString("pipelineId"), row.getString("sourceId"));
             if (!id(key).equals(id)) throw unreadable();
             var fence = WorkloadClaimDocuments.readPipeline(row.get("commandFence", Document.class));
             if (!scope.clusterId().equals(fence.key().clusterId())) throw unreadable();
-            var result = new SrsConsumerMembership(new SrsConsumerContext(key, generation), revision, detached, stringSet(row.get("tables")), fence);
+            var result = new SrsConsumerMembership(new SrsConsumerContext(key, generation), revision, detached, stringSet(row.get("tables")), fence, identity);
             if (!membership(result).equals(row)) throw unreadable();
             return result;
         } catch (IllegalArgumentException | NullPointerException | ClassCastException invalid) { throw unreadable(); }

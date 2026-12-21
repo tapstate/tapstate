@@ -18,6 +18,9 @@ public interface SourceKeyMovePreflight {
 
         /** An optional check of the original row before any branch or key-move reservation sees it. */
         default Check sourceImages() { return null; }
+
+        /** Whether downstream routing can use a sparse update keyed only by this column. */
+        default boolean permitsKeyOnlyUpdate(String stream, String key) { return false; }
     }
 
     /** A checked source row may already carry the results of its pure serial transforms. */

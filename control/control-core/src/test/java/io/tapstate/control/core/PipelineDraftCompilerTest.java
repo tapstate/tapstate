@@ -1202,6 +1202,56 @@ class PipelineDraftCompilerTest {
     }
 
     @Test
+    void preservesExplicitReadModesForEachGraphSourceBinding() {
+        var graph = new PipelineDraft.Graph(List.of(
+                new PipelineDraft.Node("direct", "source", "crm", "orders", Map.of(),
+                        Map.of("sourceAlias", "orders_input", "sourceSrs", false)),
+                new PipelineDraft.Node("shared", "source", "crm", "customers", Map.of(),
+                        Map.of("sourceAlias", "customers_input", "sourceSrs", true)),
+                new PipelineDraft.Node("default", "source", "audit", "events", Map.of(), Map.of()),
+                new PipelineDraft.Node("union", "union", null, null, Map.of(), Map.of()),
+                new PipelineDraft.Node("target", "view", null, null, Map.of("primaryKey", "id"), Map.of())),
+                List.of(new PipelineDraft.Edge("direct-union", "direct", "union"),
+                        new PipelineDraft.Edge("shared-union", "shared", "union"),
+                        new PipelineDraft.Edge("default-union", "default", "union"),
+                        new PipelineDraft.Edge("union-target", "union", "target")),
+                new PipelineDraft.Viewport(0, 0, 1));
+
+        assertThat(compiler.compile(dagDraft(graph)).sources()).containsExactly(
+                SourceRef.of("crm", false, Map.of(), "orders_input"),
+                SourceRef.of("crm", true, Map.of(), "customers_input"),
+                SourceRef.bare("audit"));
+    }
+
+    @Test
+    void readModeOnlyNodesRetainTheirStoredAliasesAndSourcePositionsWhenEdited() {
+        var left = new PipelineDraft.Node("left", "source", "crm", "orders", Map.of(), Map.of("sourceSrs", false));
+        var right = new PipelineDraft.Node("right", "source", "crm", "customers", Map.of(), Map.of("sourceSrs", true));
+        var union = new PipelineDraft.Node("combine", "union", null, null, Map.of(), Map.of());
+        var graph = new PipelineDraft.Graph(List.of(left, right, union),
+                List.of(new PipelineDraft.Edge("l", "left", "combine"), new PipelineDraft.Edge("r", "right", "combine")),
+                new PipelineDraft.Viewport(0, 0, 1));
+        String legacy = "input_" + io.tapstate.core.model.canonical.CanonicalHash.ofText("left");
+        String readable = expectedAlias("crm_customers", "right");
+        var existing = new PipelineResource("p1", null, List.of(
+                SourceRef.of("crm", true, Map.of(), legacy),
+                SourceRef.of("crm", true, Map.of(), readable)), List.of(), null, null, null, Map.of());
+        var draft = new PipelineDraft("p1", 1, 1, PipelineDraft.Mode.DAG, "p1", "", graph, null,
+                "base", 1L, "base", java.time.Instant.EPOCH, java.time.Instant.EPOCH, "test",
+                new PipelineDraft.Settings(ReadMode.CDC_ONLY, "latest", Map.of(readable, "earliest")));
+        assertThat(compiler.compile(draft, existing).sources()).containsExactly(
+                SourceRef.of("crm", false, Map.of(), legacy),
+                SourceRef.of("crm", true, Map.of(), readable, "earliest"));
+        var updated = PipelineDraftEdits.carry(draft, existing,
+                List.of(new StartAction.Change(legacy, "srs", "false", "true")), "base", "next",
+                java.time.Instant.EPOCH, "test");
+        assertThat(updated.revision()).isEqualTo(2);
+        assertThat(compiler.compile(updated, existing).sources()).containsExactly(
+                SourceRef.of("crm", true, Map.of(), legacy),
+                SourceRef.of("crm", true, Map.of(), readable, "earliest"));
+    }
+
+    @Test
     void acceptsAnExplicitBindingEqualToThePhysicalSourceIdAfterAReplacement() {
         var graph = new PipelineDraft.Graph(List.of(
                 new PipelineDraft.Node("source", "source", "input_orders", "orders", Map.of(),

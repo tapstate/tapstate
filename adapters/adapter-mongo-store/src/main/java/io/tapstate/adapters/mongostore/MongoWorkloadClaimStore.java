@@ -435,6 +435,28 @@ public final class MongoWorkloadClaimStore implements WorkloadClaimStore {
      */
     @Override
     public Map<WorkloadClaimKey, WorkloadClaimReading> readAll(Collection<WorkloadClaimKey> keys) {
+        return readAll(keys, (key, row) -> {});
+    }
+
+    /** Run a scoped caller's checks on the same rows as the lease calculation. */
+    Map<WorkloadClaimKey, WorkloadClaimReading> readAll(Collection<WorkloadClaimKey> keys,
+            java.util.function.BiConsumer<WorkloadClaimKey, Document> requireScope) {
+        return readAll(keys, requireScope, this::readWithRemainingLease);
+    }
+
+    /** Batch SRS status lease proofs can read each shared parent once in the same CACHE snapshot. */
+    Map<WorkloadClaimKey, WorkloadClaimReading> readAllSharingParents(Collection<WorkloadClaimKey> keys) {
+        if (session == null || !session.hasActiveTransaction()) {
+            throw new IllegalStateException("shared parent proof requires the original CACHE transaction");
+        }
+        Map<WorkloadClaimKey, Optional<Document>> parents = new java.util.HashMap<>();
+        return readAll(keys, (key, row) -> {}, key -> parents.computeIfAbsent(key,
+                parent -> Optional.ofNullable(readWithRemainingLease(parent))).orElse(null));
+    }
+
+    private Map<WorkloadClaimKey, WorkloadClaimReading> readAll(Collection<WorkloadClaimKey> keys,
+            java.util.function.BiConsumer<WorkloadClaimKey, Document> requireScope,
+            java.util.function.Function<WorkloadClaimKey, Document> readParent) {
         Objects.requireNonNull(keys, "keys");
         Map<Document, WorkloadClaimKey> asked = new LinkedHashMap<>();
         for (WorkloadClaimKey key : keys) {
@@ -451,7 +473,9 @@ public final class MongoWorkloadClaimStore implements WorkloadClaimStore {
         List<Document> found = io(() -> (session == null ? collection.aggregate(pipeline)
                 : collection.aggregate(session, pipeline)).into(new ArrayList<>()));
         for (Document document : found) {
-            readings.put(asked.get(document.get("_id", Document.class)), reading(document));
+            var key = asked.get(document.get("_id", Document.class));
+            requireScope.accept(key, document);
+            readings.put(key, reading(document, readParent));
         }
         return readings;
     }
@@ -573,11 +597,15 @@ public final class MongoWorkloadClaimStore implements WorkloadClaimStore {
     }
 
     private Optional<ParentLease> liveParent(Document row) {
+        return liveParent(row, this::readWithRemainingLease);
+    }
+
+    private Optional<ParentLease> liveParent(Document row, java.util.function.Function<WorkloadClaimKey, Document> readParent) {
         var pipeline = decodeStrict(row);
         if (!canUseNodeLease(WorkloadClaimFence.from(pipeline))
                 || !(row.get(NODE_LEASE_GENERATION) instanceof Long generation) || generation < 1) throw unreadableClaim();
         var nodeKey = new WorkloadClaimKey(pipeline.key().clusterId(), WorkloadClaimType.NODE_SESSION, pipeline.owner().nodeId());
-        var document = readWithRemainingLease(nodeKey);
+        var document = readParent.apply(nodeKey);
         if (document == null) return Optional.empty();
         var node = nodeSessionReading(document);
         if (!node.leased() || !node.claim().key().equals(nodeKey) || !node.claim().owner().equals(pipeline.owner())
@@ -705,11 +733,15 @@ public final class MongoWorkloadClaimStore implements WorkloadClaimStore {
     }
 
     WorkloadClaimReading reading(Document document) {
+        return reading(document, this::readWithRemainingLease);
+    }
+
+    private WorkloadClaimReading reading(Document document, java.util.function.Function<WorkloadClaimKey, Document> readParent) {
         if (document == null) throw unreadableClaim();
         if (strict && !(document.get(LEASE_REMAINING) instanceof Long)) throw unreadableClaim();
         if (nodeBacked(document)) {
             var claim = read(document);
-            return liveParent(document).map(parent -> parent.forChild(claim))
+            return liveParent(document, readParent).map(parent -> parent.forChild(claim))
                     .orElseGet(() -> new WorkloadClaimReading(claim, Duration.ZERO));
         }
         return timedOrProcessReading(read(document), number(document, LEASE_REMAINING));

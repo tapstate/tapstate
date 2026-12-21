@@ -60,8 +60,8 @@ class ANestStateDatabaseReachesItsMapsTest {
         NestStatePlacement.applyTo(member, Map.of(FIRST, "state_a", SECOND, "state_b"),
                 NestSettings.defaults());
 
-        member.getMap(FIRST).put("same-key", "first");
-        member.getMap(SECOND).put("same-key", "second");
+        member.getMap(FIRST).put("same-key", java.util.Map.of("value", "first"));
+        member.getMap(SECOND).put("same-key", java.util.Map.of("value", "second"));
 
         String storedKey = NestStateKeys.nameOf("same-key");
         assertThat(stores.state("state_a").load(FIRST, storedKey)).isPresent();

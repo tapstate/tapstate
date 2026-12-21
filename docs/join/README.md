@@ -29,20 +29,30 @@ and a step's output has neither. Validation refuses such an alias with
 `/…/` pattern is refused as well, with `TS0010031`, even when the pattern matches a
 single table: write the table's name.
 
-Each dimension must be unique on the **complete join key**, which is not necessarily its
-primary key. One fact row produces at most one output row. One-to-many and many-to-many
-SQL fan-out are not supported: duplicate dimension keys replace the stored match with the
-later-arriving row. There is no uniqueness guard, so a running task is not evidence that
-this prerequisite holds. Check the source data and enforce the appropriate unique constraint
-where possible before using the relationship.
+With a signed current-result target, a direct Join reads all matching rows from the
+shared dimension replica. Two customers in one region yield two rows for an order
+in that region. If both rows project the same values, the target keeps two
+occurrences. Removing one match leaves one occurrence. A saved manual source key
+can cause two source rows to occupy the same replica position. Compare against
+the rows retained in the replica in that case.
 
-For example, joining orders on `customers.region` is unsafe when multiple customers share
-one region, even if every customer has a unique `id`. Adding the customer id to the output
-key does not enable fan-out.
+The signed path requires one Join feeding sync targets directly in
+`snapshot_and_cdc` mode. Prepare at least one current-result target. Each such
+target needs its own allocation. Every sync target downstream of a Join must
+use upsert. Start and resume refuse append mode with `TS0360040`, including
+indirect paths and mixed target lists. Change the affected targets to upsert
+and review their match fields and existing data before restarting. Existing
+history is not converted automatically.
 
-A dimension update can refresh many existing fact rows. This reverse propagation is supported;
-it is different from producing multiple output rows for one fact row. A heavily shared
-dimension key can still cause substantial recomputation and target writes.
+A large match streams through pages of at most 256 distinct candidates or
+1 MiB per destination. Confirmed pages can be visible before the input is
+complete. If a read loses its snapshot, the writer retains confirmed effects,
+recomputes the fact and retracts obsolete contributions only after a complete
+read. The input checkpoint waits for every target and the private state.
+
+The legacy private lookup path keeps one dimension row per complete join key.
+Use it only when that key is unique. It cannot maintain fan-out. A dimension
+update in either path can require recomputing many fact rows.
 
 ## SQL subset
 
@@ -51,7 +61,7 @@ dimension key can still cause substantial recomputation and target writes.
 | INNER / LEFT JOIN | Supported for equality associations directly from the driving source to each dimension. |
 | RIGHT JOIN | Normalized to LEFT JOIN with the sides swapped; the normalized shape must meet the same driving-source restriction. |
 | ON | Conjunctions (`AND`) of qualified-column equalities; composite keys are allowed. |
-| ON with OR | LEFT JOIN onto one table only; each alternative is a conjunction of equalities. The first alternative that matches wins; see [Match on one column or another](#match-on-one-column-or-another). |
+| ON with OR | LEFT JOIN onto one table only; each alternative is a conjunction of equalities. See [Match on one column or another](#match-on-one-column-or-another). |
 | Projection | Direct columns, aliases, and supported per-row expressions; not arbitrary SQL functions. |
 | FULL OUTER, CROSS/comma, NATURAL, USING, LEFT SEMI | Unsupported. |
 | Non-equality joins, dimension-to-dimension chains, nested joins on the right side | Unsupported. |
@@ -83,23 +93,16 @@ LEFT JOIN location l
   OR t.hub_locn_id = l.hub_locn_id
 ```
 
-The alternatives are tried in the order written, and each fact row takes the dimension row the
-first matching alternative finds. Here a transaction whose location code matches a location
-uses that location even when its hub id names a different one; only a transaction whose code
-matches nothing falls back to its hub id. If no alternative matches, the dimension columns are
-NULL, as for any `LEFT JOIN`. A fact row still produces exactly one output row: an `OR` join
-never publishes one row per matching alternative.
-
-Each alternative is kept up to date on its own. Inserting a location that the first
-alternative now matches switches the affected rows to it; deleting it falls back to the next
-alternative; editing a location's code or hub id moves the rows that matched the old value.
-Every alternative must still be unique on its own key, as in the rest of this page, and NULL
-keys still match nothing.
+On the replica path, an order can match one location by code and another by
+hub. Both are returned. A location matching both branches is returned once.
+Different locations with identical projected values still contribute separate
+rows. When the last match disappears, one row with NULL dimension values remains.
+The legacy private lookup used the first matching branch. Expect more output
+rows when migrating a query that relied on that behavior.
 
 Limits:
 
-- Only `LEFT JOIN`. An inner or right join on `OR` is refused, because which rows it should
-  publish when several alternatives match is not something one output row per fact row can say.
+- Only `LEFT JOIN` supports OR.
 - Each alternative is a conjunction of equalities between the joined table and the driving
   source, and must name the joined table.
 - Read the joined table through qualified columns, such as `l.name`. `SELECT *`, `SELECT l.*`
@@ -110,30 +113,85 @@ Limits:
 
 ## Publish the output key
 
-For **default/upsert sync**, project every primary-key column of the driving fact table as a
-direct column reference. Aliases are allowed, as in `o.id AS order_id` above. Computed
-substitutes such as `UPPER(o.id)` do not count. For a composite primary key, publish all of
-its columns. A missing key column is refused with
-`TS0360015`.
+The physical table takes the fact table name before target renaming. Only the
+SQL projection supplies business fields. For example, a direct projection of
+`o.id AS order_id` can identify the result if each dimension matches at most
+once. For an inner join that can match several customers, also project the
+customer key, for example `c.id AS customer_id`. An outer side padded with NULL
+cannot supply a required key component.
 
-The sync target key is derived from the fact primary key. Dimension keys can be projected
-as ordinary fields but are not added to that target key. The output model uses the fact table
-name and projected fields; configured table renaming still applies.
+The target resolves `match_fields_by_table` by final table name, then
+`match_fields`, then the recommended ordered key. Recomputing the model
+preserves a saved selection. Choose fields that distinguish every result row.
+A null or conflicting selected key blocks the write (`TS0480073`). With no selection or
+provable key, the writer maintains the total count for each complete projection.
+An old unique index on the fact key can prevent this even on an empty table.
 
-**Append-only sync is exempt from this projection requirement.** It does not thereby become
-an upsert or a maintained current-state table: repeated output events can append rows.
-If any sync target uses default/upsert mode, the projection requirement applies. Views
-validate their own declared keys separately.
+The private path still requires all direct fact key components for upsert
+(`TS0360015`). Views validate their own
+declared keys separately.
 
 Directly projected source columns retain their declared types. Computed columns whose type
 is not supplied to the target model rely on connector inference; verify the resulting target
 schema for your connector before deployment.
 
-## Check the result before relying on it
+When a signed current-result target encodes a timestamp as a date with lower
+precision, Join refuses the affected write before the transaction and keeps the
+checkpoint. For example, MongoDB can store `10:22:33.123` exactly, but a value of
+`10:22:33.123456` triggers `TS0060003`. Use a destination that preserves the
+required precision.
 
-Confirm dimension-key uniqueness and the output key first. Compare the joined target against
-the equivalent source SQL on representative data, including a dimension edit, deletion,
-a fact changing its reference, and an initially missing dimension arriving later. A task
-remaining RUNNING does not prove those results are correct.
+For MySQL targets, choose a `timezone` listed by the connector. The current
+catalog offers whole-hour offsets. Applying a target with `+05:30` or `-03:30`
+returns `TS0010016` on `config.timezone` before the Join can start.
 
-These checks do not expand the SQL subset or remove the preview's deployment limits.
+## Prepare and upgrade a current-result target
+
+1. Stop the old writers, revoke their access, close their sessions and check that
+   all transactions finished. Keep a consistent backup of configuration, private
+   state and the targets. A permission change alone does not drain transactions.
+2. Prepare a dedicated empty table with compatible constraints for each current
+   result. Migrate legacy rows separately or select a new table. Removing the
+   old unique index alone leaves stale rows. Do not use automatic table clearing.
+   A replacement after reset requires the previous generation's retirement,
+   a first allocation for every current-result destination and an empty-table
+   check on each one.
+3. For incompatible old state (`TS0480070`), explicitly clear private state once
+   while stopped. For an existing signed allocation first obtain the retirement
+   receipt below. Clearing state leaves target rows intact. Keep shared replicas.
+4. Configure the installation with the trusted Ed25519 public key in
+   `tapstate.join.target-public-key` (Base64 X.509). For each current-result node
+   request and submit a fresh allocation receipt, then start normally. Check one
+   full load, a CDC update and a later restart. On an ordinary restart retain
+   state and obtain a fresh receipt after draining the former writer.
+5. Compare all projected values and occurrence counts against SQL at the same
+   input positions. Try a dimension edit, a deletion and a new match. Verify
+   the saved target key and consumer positions separately.
+
+### Exchange a receipt
+
+Use the pipeline write permission. POST to
+`/api/pipelines/{id}:request-join-target` with `step`, `node`, `destination`,
+`principal`, `allocation` and `expiresAt` (Unix seconds). Use the canonical
+physical destination across connection aliases and the restricted writer's
+principal. Export the returned `statement` string as UTF-8 without JSON string
+quoting. Re-exporting the same application preserves the original deadline.
+
+The target administrator independently verifies the allocation, actual target,
+write contract, exclusive principal and old writer exit. Check an empty target
+on first use. Keep the signing key offline. Sign the exact statement only
+after these checks.
+
+```sh
+java tools/join-target/JoinTargetReceipt.java request.json signing-key.pk8 --exclusive-and-drained
+```
+
+POST to `/api/pipelines/{id}:submit-join-receipt` with the same `step`, `node`,
+`destination`, `principal` and the returned Base64 `signature`. A normal start
+consumes the application once. If verification fails (`TS0480071`), retain the
+checkpoint and confirm the old writer, destination and outstanding effects.
+
+For retirement, set `retire: true` on both requests and sign with
+`--retire-and-drained`. Submit only after settling outstanding writes. This
+withdraws the writer permanently. The reservation is released when the old
+generation retires. A startup receipt cannot release a reservation.

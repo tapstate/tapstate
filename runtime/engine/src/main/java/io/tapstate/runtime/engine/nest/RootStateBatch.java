@@ -7,7 +7,7 @@ import java.util.Set;
 /** Synchronous commit of independent root replacements. The caller releases outputs after the batch clears. */
 final class RootStateBatch {
     private static final int MAX_KEYS = 16;
-    private static final long WAIT_MILLIS = 30;
+    static final long WAIT_MILLIS = 30;
     static final long MAX_BYTES = 4L * 1024 * 1024 - 16L * 1024;
 
     private final NestStore<RootAssembly> store;
@@ -43,7 +43,7 @@ final class RootStateBatch {
 
     void add(Object key, RootAssembly state) {
         long arrival = clock.millis();
-        byte[] prepared = reuseEncoding ? StateWaveSize.encode(state) : null;
+        byte[] prepared = reuseEncoding ? NestStateEncoding.encode(state) : null;
         long weight = (prepared == null ? StateWaveSize.of(state) : prepared.length) + 1024L;
         if (pending() && bytes + weight > MAX_BYTES) {
             // Settle the current replacement too so the caller can emit all queued output in order.

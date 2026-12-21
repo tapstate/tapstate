@@ -138,6 +138,11 @@ class TapEventCodecTest {
         TapInsertRecordEvent noRef = TapInsertRecordEvent.create().table("t").after(Map.of("a", 1));
         noRef.setTime(500L);
         assertThat(TapEventCodec.decodeChange(noRef, CODECS, java.util.Map.of()).ts()).isEqualTo(500L);
+
+        noRef.setReferenceTime(0L);
+        assertThat(TapEventCodec.decodeChange(noRef, CODECS, java.util.Map.of()).ts()).isEqualTo(500L);
+        noRef.setTime(-1L);
+        assertThat(TapEventCodec.decodeChange(noRef, CODECS, java.util.Map.of()).ts()).isZero();
     }
 
     // ---- decode rejects a phase/type mismatch (bare crash, not a silent mis-projection) ----
