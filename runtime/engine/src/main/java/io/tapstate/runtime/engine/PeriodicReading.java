@@ -9,11 +9,13 @@ public final class PeriodicReading {
     private PeriodicReading() {}
 
     public static <T> T measure(Runnable requireCurrentTicket, Supplier<T> measurement) {
+        var previous = TICKET_CHECK.get();
         TICKET_CHECK.set(requireCurrentTicket);
         try {
             return measurement.get();
         } finally {
-            TICKET_CHECK.remove();
+            if (previous == null) TICKET_CHECK.remove();
+            else TICKET_CHECK.set(previous);
         }
     }
 
