@@ -628,8 +628,11 @@ class ScopedConvergenceDriverTest {
         var field = ConvergenceDriver.class.getDeclaredField("passes");
         field.setAccessible(true);
         var executor = (PipelinePassExecutor) field.get(driver);
+        var preloadField = ConvergenceDriver.class.getDeclaredField("periodicPreloadInFlight");
+        preloadField.setAccessible(true);
+        var preloadInFlight = (java.util.concurrent.atomic.AtomicBoolean) preloadField.get(driver);
         org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3))
-                .until(() -> executor.activePipelines().isEmpty());
+                .until(() -> !preloadInFlight.get() && executor.activePipelines().isEmpty());
     }
 
     @Test void aNewStartPassRunsWhileThreePeriodicPassesAreBlocked() throws Exception {
@@ -1491,6 +1494,172 @@ class ScopedConvergenceDriverTest {
         assertThat(passes).isEmpty();
         assertThat(views.requested).isEmpty();
         assertThat(views.writes).isEmpty();
+    }
+
+    @Test void periodicScanBatchesActuationReadsAndFallsBackForOmittedOrFailedBatches() throws Exception {
+        var store = mock(PipelineIntentStore.class);
+        var observations = mock(NativeObservationSampling.class);
+        var scopeA = new PipelineIntentScope("cluster", 3, "cache-a", "pipe-a", 1);
+        var scopeB = new PipelineIntentScope("cluster", 3, "cache-a", "pipe-b", 1);
+        var scopeC = new PipelineIntentScope("cluster", 3, "cache-a", "pipe-c", 1);
+        var snapA = new PipelineIntentSnapshot(scopeA, 2, new DesiredState("pipe-a", PipelineState.RUNNING, "rev-a"));
+        var snapB = new PipelineIntentSnapshot(scopeB, 2, new DesiredState("pipe-b", PipelineState.PAUSED, "rev-b"));
+        var snapC = new PipelineIntentSnapshot(scopeC, 2, new DesiredState("pipe-c", PipelineState.RUNNING, "rev-c"));
+        var readA = new PipelineIntentStore.ActuationReading(snapA, java.util.OptionalLong.of(42L));
+        var readBPaused = new PipelineIntentStore.ActuationReading(snapB, java.util.OptionalLong.of(42L));
+        var readBRunning = new PipelineIntentStore.ActuationReading(
+                new PipelineIntentSnapshot(scopeB, 3, new DesiredState("pipe-b", PipelineState.RUNNING, "rev-b2")),
+                java.util.OptionalLong.of(43L));
+        var readC = new PipelineIntentStore.ActuationReading(snapC, java.util.OptionalLong.of(42L));
+        when(store.scanCandidates()).thenReturn(List.of(
+                new PipelineIntentStore.ScanCandidate("pipe-a", 0, scopeA, 2, PipelineState.RUNNING),
+                new PipelineIntentStore.ScanCandidate("pipe-b", 0, scopeB, 2, PipelineState.RUNNING),
+                new PipelineIntentStore.ScanCandidate("pipe-c", 0, scopeC, 2, PipelineState.RUNNING)));
+        // Batch supplies steady RUNNING pipe-a, non-RUNNING PAUSED pipe-b (must revalidate fresh),
+        // and omits pipe-c (must fall back to individual read).
+        when(store.readForActuation(org.mockito.ArgumentMatchers.anyCollection()))
+                .thenReturn(Map.of("pipe-a", Optional.of(readA), "pipe-b", Optional.of(readBPaused)))
+                .thenThrow(new IllegalStateException("batch unavailable"));
+        when(store.readForActuation("pipe-a")).thenReturn(Optional.of(readA));
+        when(store.readForActuation("pipe-b")).thenReturn(Optional.of(readBRunning));
+        when(store.readForActuation("pipe-c")).thenReturn(Optional.of(readC));
+        deny = true;
+        var port = new ConvergenceDriver.ScopedPorts(store, views, () -> {},
+                pass -> { throw new AssertionError("denied permit cannot actuate"); },
+                pass -> RebuildAdmission.never(), ids -> {}, mock(PipelineAlertFeed.class), null, null, observations);
+        try (var driver = ConvergenceDriver.scoped(null, mock(ObservationPublisher.class), null,
+                MetricsExport.none(), () -> true, ownership, port)) {
+            scheduledPass(driver);
+            verify(store, times(1)).readForActuation(org.mockito.ArgumentMatchers.anyCollection());
+            verify(store, never()).readForActuation("pipe-a");
+            verify(store, times(1)).readForActuation("pipe-b");
+            verify(store, times(1)).readForActuation("pipe-c");
+            verify(ownership).permit(scopeA);
+            verify(ownership).permit(scopeB);
+            verify(ownership).permit(scopeC);
+
+            // Second scan: batch call throws -> all three pipelines fall back cleanly to individual readForActuation.
+            scheduledPass(driver);
+            verify(store, times(2)).readForActuation(org.mockito.ArgumentMatchers.anyCollection());
+            verify(store, times(1)).readForActuation("pipe-a");
+            verify(store, times(2)).readForActuation("pipe-b");
+            verify(store, times(2)).readForActuation("pipe-c");
+        }
+    }
+
+    @Test void blockedPeriodicBatchPreloadDoesNotBlockSubsequentStartDispatch() throws Exception {
+        var store = mock(PipelineIntentStore.class);
+        var observations = mock(NativeObservationSampling.class);
+        var scopeA = new PipelineIntentScope("cluster", 3, "cache-a", "pipe-a", 1);
+        var scopeB = new PipelineIntentScope("cluster", 3, "cache-a", "pipe-b", 1);
+        var scopeStart = new PipelineIntentScope("cluster", 3, "cache-a", "pipe-start", 1);
+        var snapA = new PipelineIntentSnapshot(scopeA, 2, new DesiredState("pipe-a", PipelineState.RUNNING, "rev-a"));
+        var snapB = new PipelineIntentSnapshot(scopeB, 2, new DesiredState("pipe-b", PipelineState.RUNNING, "rev-b"));
+        var snapStart = new PipelineIntentSnapshot(scopeStart, 1, new DesiredState("pipe-start", PipelineState.RUNNING, "rev-s"));
+        var readA = new PipelineIntentStore.ActuationReading(snapA, java.util.OptionalLong.of(10L));
+        var readB = new PipelineIntentStore.ActuationReading(snapB, java.util.OptionalLong.of(10L));
+        var readStart = new PipelineIntentStore.ActuationReading(snapStart, java.util.OptionalLong.of(10L));
+
+        var batchEntered = new java.util.concurrent.CountDownLatch(1);
+        var releaseBatch = new java.util.concurrent.CountDownLatch(1);
+        var startRead = new java.util.concurrent.CountDownLatch(1);
+        var scanPhase = new java.util.concurrent.atomic.AtomicInteger();
+        when(store.scanCandidates()).thenAnswer(call -> scanPhase.getAndIncrement() == 0
+                ? List.of(
+                        new PipelineIntentStore.ScanCandidate("pipe-a", 0, scopeA, 2, PipelineState.RUNNING),
+                        new PipelineIntentStore.ScanCandidate("pipe-b", 0, scopeB, 2, PipelineState.RUNNING))
+                : List.of(
+                        new PipelineIntentStore.ScanCandidate("pipe-a", 0, scopeA, 2, PipelineState.RUNNING),
+                        new PipelineIntentStore.ScanCandidate("pipe-b", 0, scopeB, 2, PipelineState.RUNNING),
+                        new PipelineIntentStore.ScanCandidate("pipe-start", 1, scopeStart, 1, PipelineState.RUNNING)));
+        when(store.readForActuation(org.mockito.ArgumentMatchers.anyCollection())).thenAnswer(call -> {
+            batchEntered.countDown();
+            releaseBatch.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            return Map.of("pipe-a", Optional.of(readA), "pipe-b", Optional.of(readB));
+        });
+        when(store.readForActuation("pipe-start")).thenAnswer(call -> {
+            startRead.countDown();
+            return Optional.of(readStart);
+        });
+        deny = true;
+        var port = new ConvergenceDriver.ScopedPorts(store, views, () -> {},
+                pass -> { throw new AssertionError("denied permit cannot actuate"); },
+                pass -> RebuildAdmission.never(), ids -> {}, mock(PipelineAlertFeed.class), null, null, observations);
+        try (var driver = ConvergenceDriver.scoped(null, mock(ObservationPublisher.class), null,
+                MetricsExport.none(), () -> true, ownership, port)) {
+            driver.schedule();
+            assertThat(batchEntered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            // While the periodic batch preload is blocked in MongoDB, a second scan still dispatches the new Start.
+            driver.schedule();
+            assertThat(startRead.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            releaseBatch.countDown();
+            awaitPasses(driver);
+            verify(ownership).permit(scopeStart, true);
+        } finally {
+            releaseBatch.countDown();
+        }
+    }
+
+    @Test void periodicDispatchPreservesRotationOrderAcrossRunningAndPausedCandidates() throws Exception {
+        var store = mock(PipelineIntentStore.class);
+        var observations = mock(NativeObservationSampling.class);
+        var scopeRun1 = new PipelineIntentScope("cluster", 3, "cache-a", "run-1", 1);
+        var scopePaused1 = new PipelineIntentScope("cluster", 3, "cache-a", "paused-1", 1);
+        var scopePaused2 = new PipelineIntentScope("cluster", 3, "cache-a", "paused-2", 1);
+        var scopePaused3 = new PipelineIntentScope("cluster", 3, "cache-a", "paused-3", 1);
+        var scopeRun2 = new PipelineIntentScope("cluster", 3, "cache-a", "run-2", 1);
+        var readRun1 = new PipelineIntentStore.ActuationReading(
+                new PipelineIntentSnapshot(scopeRun1, 2, new DesiredState("run-1", PipelineState.RUNNING, "r1")),
+                java.util.OptionalLong.of(10L));
+        var readRun2 = new PipelineIntentStore.ActuationReading(
+                new PipelineIntentSnapshot(scopeRun2, 2, new DesiredState("run-2", PipelineState.RUNNING, "r2")),
+                java.util.OptionalLong.of(10L));
+        var readPaused1 = new PipelineIntentStore.ActuationReading(
+                new PipelineIntentSnapshot(scopePaused1, 2, new DesiredState("paused-1", PipelineState.PAUSED, "p1")),
+                java.util.OptionalLong.of(10L));
+        var readPaused2 = new PipelineIntentStore.ActuationReading(
+                new PipelineIntentSnapshot(scopePaused2, 2, new DesiredState("paused-2", PipelineState.PAUSED, "p2")),
+                java.util.OptionalLong.of(10L));
+        var readPaused3 = new PipelineIntentStore.ActuationReading(
+                new PipelineIntentSnapshot(scopePaused3, 2, new DesiredState("paused-3", PipelineState.PAUSED, "p3")),
+                java.util.OptionalLong.of(10L));
+
+        when(store.scanCandidates()).thenReturn(List.of(
+                new PipelineIntentStore.ScanCandidate("run-1", 0, scopeRun1, 2, PipelineState.RUNNING),
+                new PipelineIntentStore.ScanCandidate("paused-1", 0, scopePaused1, 2, PipelineState.PAUSED),
+                new PipelineIntentStore.ScanCandidate("paused-2", 0, scopePaused2, 2, PipelineState.PAUSED),
+                new PipelineIntentStore.ScanCandidate("paused-3", 0, scopePaused3, 2, PipelineState.PAUSED),
+                new PipelineIntentStore.ScanCandidate("run-2", 0, scopeRun2, 2, PipelineState.RUNNING)));
+        when(store.readForActuation(org.mockito.ArgumentMatchers.anyCollection()))
+                .thenReturn(Map.of("run-1", Optional.of(readRun1), "run-2", Optional.of(readRun2)));
+        var entered = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var firstThreeEntered = new java.util.concurrent.CountDownLatch(3);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        when(store.readForActuation("paused-1")).thenReturn(Optional.of(readPaused1));
+        when(store.readForActuation("paused-2")).thenReturn(Optional.of(readPaused2));
+        when(store.readForActuation("paused-3")).thenReturn(Optional.of(readPaused3));
+        when(ownership.permit(any(PipelineIntentScope.class))).thenAnswer(call -> {
+            PipelineIntentScope scope = call.getArgument(0);
+            entered.add(scope.pipelineId());
+            firstThreeEntered.countDown();
+            release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            return PipelineActuationOwnership.Permit.denied();
+        });
+        var port = new ConvergenceDriver.ScopedPorts(store, views, () -> {},
+                pass -> { throw new AssertionError("denied permit cannot actuate"); },
+                pass -> RebuildAdmission.never(), ids -> {}, mock(PipelineAlertFeed.class), null, null, observations);
+        try (var driver = ConvergenceDriver.scoped(null, mock(ObservationPublisher.class), null,
+                MetricsExport.none(), () -> true, ownership, port)) {
+            driver.schedule();
+            assertThat(firstThreeEntered.await(3, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            // With 3 periodic slots, run-1 at the rotation head must be admitted ahead of trailing PAUSED candidates.
+            assertThat(entered).contains("run-1");
+            assertThat(entered).doesNotContain("paused-3");
+            release.countDown();
+            awaitPasses(driver);
+        } finally {
+            release.countDown();
+        }
     }
 
     @Test void aConfigReadFailureHasNoAuthorityToPublishByPipelineId() {
