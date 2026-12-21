@@ -131,6 +131,171 @@ class NativeSrsRetentionTest {
         assertThat(f.reclaims).isEqualTo(2);
     }
 
+    @Test void steadyStateRetentionSkipsRedundantBoundsAndReclaimUntilStateAdvances() {
+        var f = new Fixture(Set.of("a"));
+        f.coherentSnapshot = true;
+        f.trackBounds = true;
+        f.reclaimToken = "token-1";
+        var consumer = f.attach("pipeline", Set.of("a"));
+        f.progress(consumer, Map.of("a", 4L));
+
+        try (var unit = f.unit()) {
+            // Pass 1: reads bounds (-1), trims to 4, and runs reclaim after trim -> settles token-1.
+            f.retain(unit);
+            assertThat(f.boundsReads).isEqualTo(1);
+            assertThat(f.trims).containsOnly(entry(f.ring("a"), 4L));
+            assertThat(f.reclaims).isEqualTo(1);
+
+            // Pass 2: observes trimmedThrough == 4, skips trim and settled reclaim -> caches knownTrimmed == 4.
+            f.retain(unit);
+            assertThat(f.boundsReads).isEqualTo(2);
+            assertThat(f.reclaims).isEqualTo(1);
+
+            // Pass 3 & 4: steady state with unchanged floor and token -> zero bounds reads and zero reclaims.
+            f.retain(unit);
+            f.retain(unit);
+            assertThat(f.boundsReads).isEqualTo(2);
+            assertThat(f.reclaims).isEqualTo(1);
+
+            // Pass 5: reclaim token changes (e.g., new model context head or unpinned snapshot) -> runs reclaim without bounds read.
+            f.reclaimToken = "token-2";
+            f.reclaimResult = 256L;
+            f.retain(unit);
+            assertThat(f.boundsReads).isEqualTo(2);
+            assertThat(f.reclaims).isEqualTo(2);
+
+            // Pass 6: previous reclaim hit batch cap (> 0), so same token retries reclaim until 0 is returned.
+            f.reclaimResult = 0L;
+            f.retain(unit);
+            assertThat(f.boundsReads).isEqualTo(2);
+            assertThat(f.reclaims).isEqualTo(3);
+
+            // Pass 7: now settled at token-2 -> skipped again.
+            f.retain(unit);
+            assertThat(f.boundsReads).isEqualTo(2);
+            assertThat(f.reclaims).isEqualTo(3);
+
+            // Pass 8: confirmed floor advances past knownTrimmed -> reads bounds, trims, and runs reclaim.
+            f.progress(consumer, Map.of("a", 9L));
+            f.retain(unit);
+            assertThat(f.boundsReads).isEqualTo(3);
+            assertThat(f.trims).containsOnly(entry(f.ring("a"), 9L));
+            assertThat(f.reclaims).isEqualTo(4);
+
+            // Pass 9: a new capture fence resets cached trimmedThrough and settled reclaim token.
+            var replacement = new WorkloadClaimFence(CAPTURE.key(), CAPTURE.owner(), 5, 0, 2);
+            f.expectedCapture = replacement;
+            unit.retain(SCOPE, CHAIN, replacement, f::requireActive);
+            assertThat(f.boundsReads).isEqualTo(4);
+            assertThat(f.reclaims).isEqualTo(5);
+        }
+    }
+
+    @Test void steadyStateEmptyRingDoesNotIssueNoOpTrimOrRepeatedReclaim() {
+        var f = new Fixture(Set.of("a"));
+        f.coherentSnapshot = true;
+        f.largestSequence = -1L;
+        f.reclaimToken = "empty-token";
+        var consumer = f.attach("pipeline", Set.of("a"));
+        f.progress(consumer, Map.of("a", 0L));
+
+        try (var unit = f.unit()) {
+            f.retain(unit);
+            assertThat(f.trims).isEmpty();
+            assertThat(f.reclaims).isEqualTo(1);
+
+            // Second steady-state pass with unchanged empty ring skips both trim and reclaim.
+            f.retain(unit);
+            assertThat(f.trims).isEmpty();
+            assertThat(f.reclaims).isEqualTo(1);
+        }
+    }
+
+    @Test void expiryTrimInvalidatesSettledReclaimToken() {
+        var f = new Fixture(Set.of("a"));
+        f.coherentSnapshot = true;
+        f.trackBounds = true;
+        f.reclaimToken = "expiry-token";
+        f.policy = new SrsRetentionPolicy(1, Map.of("a", 7), false);
+        var consumer = f.attach("pipeline", Set.of("a"));
+        f.progress(consumer, Map.of("a", 4L));
+
+        try (var unit = f.unit()) {
+            // First pass trims confirmed floor and runs initial reclaim (reclaimed == 0 settles token).
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(1);
+
+            // Second pass with no expiry progress keeps reclaim suppressed.
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(1);
+
+            // Third pass where time-based trimExpired advances bounds forces reclaim to run again.
+            f.expiryTrimmed = true;
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(2);
+
+            // Fourth pass with no further expiry progress returns to settled skip.
+            f.expiryTrimmed = false;
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(2);
+        }
+    }
+
+    @Test void failedReclaimAfterTrimDoesNotKeepPreviousSettlement() {
+        var f = new Fixture(Set.of("a"));
+        f.coherentSnapshot = true;
+        f.trackBounds = true;
+        f.reclaimToken = "tok-1";
+        var consumer = f.attach("pipeline", Set.of("a"));
+        f.progress(consumer, Map.of("a", 4L));
+
+        try (var unit = f.unit()) {
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(1);
+
+            // Advance floor so trim commits, then fail reclaim transiently.
+            f.progress(consumer, Map.of("a", 8L));
+            f.failNextReclaim = true;
+            assertThatThrownBy(() -> f.retain(unit))
+                    .isInstanceOf(TapstateException.class)
+                    .extracting(e -> ((TapstateException) e).code())
+                    .isEqualTo(IoError.STORE_UNAVAILABLE);
+            assertThat(f.trims).containsEntry(f.ring("a"), 8L);
+            assertThat(f.reclaims).isEqualTo(2);
+
+            // Retry with no new trim must still run reclaim instead of reusing the pre-trim settlement.
+            f.failNextReclaim = false;
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(3);
+        }
+    }
+
+    @Test void reclaimSettlesTokenObservedInsideReclaimNotPlanningSnapshot() {
+        var f = new Fixture(Set.of("a"));
+        f.coherentSnapshot = true;
+        f.trackBounds = true;
+        f.reclaimToken = "tok-unpinned";
+        // Simulate a concurrent pin seen inside the reclaim transaction while the planning snapshot saw tok-unpinned.
+        f.reclaimObservedToken = "tok-pinned";
+        var consumer = f.attach("pipeline", Set.of("a"));
+        f.progress(consumer, Map.of("a", 4L));
+
+        try (var unit = f.unit()) {
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(1);
+
+            // After the concurrent consumer detaches, planning snapshot returns tok-unpinned again (ABA).
+            // Because settlement recorded tok-pinned, reclaim must run again and now settle tok-unpinned.
+            f.reclaimObservedToken = "tok-unpinned";
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(2);
+
+            // Once reclaim itself verified tok-unpinned with zero deleted, steady state skips reclaim.
+            f.retain(unit);
+            assertThat(f.reclaims).isEqualTo(2);
+        }
+    }
+
     private static WorkloadClaimFence fence(WorkloadClaimType type, String resource) {
         return new WorkloadClaimFence(new WorkloadClaimKey("cluster", type, resource), new WorkloadOwner("node", "boot"), 4,
                 type == WorkloadClaimType.PIPELINE_ACTUATION ? 1 : 0, 1);
@@ -144,7 +309,17 @@ class NativeSrsRetentionTest {
         final Map<String, Long> trims = new HashMap<>();
         boolean active = true;
         boolean coherentSnapshot;
+        boolean trackBounds;
+        long largestSequence = 99L;
+        String reclaimToken;
+        String reclaimObservedToken;
+        boolean failNextReclaim;
+        SrsRetentionPolicy policy;
+        boolean expiryTrimmed;
+        long reclaimResult;
+        WorkloadClaimFence expectedCapture = CAPTURE;
         int snapshotReads;
+        int boundsReads;
         int reclaims;
         boolean combined;
         Map<String,Long> jointFloors;
@@ -196,7 +371,7 @@ class NativeSrsRetentionTest {
                     snapshotReads++;
                     var captured = members.stream().map(member -> new SrsConsumerStore.RetentionConsumer(
                             member, progress.get(member.context()).ringDoneThrough())).toList();
-                    yield Optional.of(new SrsConsumerStore.RetentionSnapshot(chainState(), captured));
+                    yield Optional.of(new SrsConsumerStore.RetentionSnapshot(chainState(), captured, policy, reclaimToken));
                 }
                 case "attached" -> {
                     if (coherentSnapshot) throw new AssertionError(name);
@@ -209,19 +384,31 @@ class NativeSrsRetentionTest {
                 default -> throw new AssertionError(name);
             });
             var log = proxy(SrsLogStore.class, (name, args) -> switch (name) {
-                case "bounds" -> { afterBounds.run(); yield new SrsLogBounds(99, -1); }
+                case "bounds" -> {
+                    boundsReads++;
+                    afterBounds.run();
+                    long trimmed = trackBounds ? trims.getOrDefault((String) args[0], -1L) : -1L;
+                    yield new SrsLogBounds(largestSequence, trimmed);
+                }
                 case "trim" -> {
-                    assertThat(args).hasSize(3); assertThat(args[2]).isEqualTo(CAPTURE);
+                    assertThat(args).hasSize(3); assertThat(args[2]).isEqualTo(expectedCapture);
                     trims.put((String) args[0], (Long) args[1]); yield null;
                 }
+                case "trimExpired" -> expiryTrimmed;
                 default -> throw new AssertionError(name);
             });
             var models = proxy(SrsModelStore.class, (name, args) -> {
-                if (!name.equals("reclaim")) throw new AssertionError(name);
-                assertThat(args[0]).isEqualTo(CHAIN); assertThat(args[1]).isEqualTo(CAPTURE); reclaims++; return 0L;
+                if (!name.equals("reclaim") && !name.equals("reclaimWithToken")) throw new AssertionError(name);
+                assertThat(args[0]).isEqualTo(CHAIN); assertThat(args[1]).isEqualTo(expectedCapture);
+                reclaims++;
+                if (failNextReclaim) throw new TapstateException(IoError.STORE_UNAVAILABLE, Map.of(), null);
+                if (name.equals("reclaim")) return reclaimResult;
+                String observed = reclaimObservedToken != null ? reclaimObservedToken : reclaimToken;
+                return new SrsModelStore.ReclaimResult(reclaimResult, reclaimResult == 0 ? observed : null);
             });
+            var checkpoints = proxy(SrsBatchCheckpointStore.class, (name, args) -> null);
             var member = proxy(HazelcastInstance.class, (name, args) -> { throw new AssertionError(name); });
-            return new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(chains, models, log, consumers), member);
+            return new NativeSrsCaptureRunUnit(SCOPE, new SrsStores(chains, models, log, consumers, checkpoints), member);
         }
     }
 
