@@ -605,7 +605,9 @@ final class MongoPipelineStateRebuilds implements PipelineStateRebuilds {
         var original = coordinates(prepared, annex);
         if (request.originalPipeline().executionGeneration() != original.originalClaim().executionGeneration() + 1)
             throw MongoPipelineSourcePreparations.identityUnproven(scope);
-        if (!startDigest(annex, pipeline, inputs, dependencies).equals(mapping.get(SHARED_CDC_START)))
+        // The clearing digest cannot prove the artifact hash of a versioned shared chain.
+        if (request.sharedArtifact() != null
+                || !startDigest(annex, pipeline, inputs, dependencies).equals(mapping.get(SHARED_CDC_START)))
             return requireRetainedInputs(scope, retainedInputsMatch);
         return new ClearedStart(original, closure, dependencies);
     }

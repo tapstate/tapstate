@@ -7,7 +7,9 @@ import io.tapstate.adapters.mongostore.MongoConnectionSettings;
 import io.tapstate.adapters.mongostore.SystemCollections;
 import io.tapstate.core.common.JsonReader;
 import io.tapstate.core.dsl.DslParser;
+import io.tapstate.core.lifecycle.DesiredState;
 import io.tapstate.core.lifecycle.LifecycleVerb;
+import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.PipelineSourceConfig;
 import io.tapstate.core.model.SourceResource;
@@ -249,6 +251,47 @@ class FirstClearingStopIT {
     }
 
     @Test
+    void clearingDoesNotAuthorizeChangingTheSharedArtifactAlongWithTheStartTime(@TempDir Path directory) throws Exception {
+        DockerGate.require();
+        var input = Files.createDirectory(directory.resolve("input"));
+        FileEndpoints.replaceTable(input.resolve(TABLE + ".csv"), "id,seq\n1,1\n");
+        try (var storage = PreparedNativeStore.create(); var server = Tiers.IN_PROCESS.launch(storage);
+                var documents = new NativeSrsDocuments(storage); var mongo = MongoClients.create(storage.configurationUri())) {
+            var control = login(storage, server);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID, Files.readAllBytes(E2eConnectorJar.buildInto(directory)));
+            var source = Workspaces.cdcSourceYaml("input", input);
+            var target = Workspaces.targetYaml("output", Files.createDirectory(directory.resolve("output")));
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, Instant.now().minusSeconds(120).toString())));
+            control.discoverSchema("input", E2eConnectorJar.CONNECTOR_ID, Map.of("uri", input.toString()));
+            assertThat(startCdc(control, PIPELINE)).isEqualTo(CaptureError.START_FROM_OUTSIDE_WINDOW.code());
+            control.stop(PIPELINE, true);
+            Await.until("the failed reader to clear", () -> "CLEARED".equals(control.pipelineStatus(PIPELINE).get("stopState")),
+                    () -> control.pipelineStatus(PIPELINE).toString());
+            assertCleared(control);
+            assertNoSharedReservation(storage, documents);
+
+            // The peer owns the canonical chain, so the new connector needs a versioned chain.
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    "peer.tap.yml", sharedCdc("peer", TABLE, "latest")));
+            assertThat(startCdc(control, "peer")).isEqualTo("CDC_READY");
+            var original = documents.miningChainIds();
+            assertThat(original).hasSize(1);
+            control.registerConnector(E2eConnectorJar.CONNECTOR_ID,
+                    Files.readAllBytes(E2eConnectorJar.buildVersionInto(Files.createDirectory(directory.resolve("upgrade")), "2.0")));
+            control.apply(Map.of("input.tap.yml", source, "output.tap.yml", target,
+                    PIPELINE + ".tap.yml", sharedCdc(PIPELINE, TABLE, "latest")));
+            var result = startInClearedGeneration(storage, control);
+            assertThat(result).as("shared chains %s", documents.miningChainIds())
+                    .isEqualTo(IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN.code());
+            assertThat(documents.miningChainIds()).isEqualTo(original);
+            var config = mongo.getDatabase(storage.configurationDatabase());
+            assertThat(SystemCollections.CAPTURE_PREPARATIONS.on(config).countDocuments()).isOne();
+            assertThat(SystemCollections.PDK_NOTE_SCOPES.on(config).countDocuments(new Document("ownerKind", "CHAIN"))).isOne();
+        }
+    }
+
+    @Test
     void clearingDoesNotAuthorizeRemovingNodeSettingsAlongWithTheStartTime(@TempDir Path directory) throws Exception {
         rejectAdditionalEdit(directory, true);
     }
@@ -325,10 +368,28 @@ class FirstClearingStopIT {
                 .replace("snapshot_and_cdc", "cdc_only, start_from: '" + start + "'");
     }
 
+    // An HTTP start after a pipeline edit requests a fresh rebuild. Exercise an accepted
+    // non-purging start against the existing clearing proof in the same generation.
+    private static String startInClearedGeneration(PreparedNativeStore storage, ControlPlane control) {
+        try (var configuration = openConfiguration(storage)) {
+            var intents = configuration.intents();
+            var stopped = intents.load(PIPELINE).orElseThrow();
+            var start = new DesiredState(PIPELINE, PipelineState.RUNNING, control.contentHash(PIPELINE), false);
+            assertThat(intents.compareAndSetExplicitStart(stopped.scope(), stopped.intentRevision(), start)).isTrue();
+            var outcome = awaitCdc(control, PIPELINE);
+            assertThat(intents.load(PIPELINE).orElseThrow().scope()).isEqualTo(stopped.scope());
+            return outcome;
+        }
+    }
+
     private static String startCdc(ControlPlane control, String id) {
+        control.lifecycle(id, LifecycleVerb.START);
+        return awaitCdc(control, id);
+    }
+
+    private static String awaitCdc(ControlPlane control, String id) {
         var began = Instant.now();
         var waiting = new java.util.concurrent.atomic.AtomicBoolean();
-        control.lifecycle(id, LifecycleVerb.START);
         var outcome = Await.answered("CDC readiness or a reported failure for " + id, Duration.ofSeconds(90), () -> {
             var status = control.pipelineStatus(id);
             if ("FAILED".equals(status.get("displayState")) && status.get("failure") instanceof Map<?, ?> failure)
