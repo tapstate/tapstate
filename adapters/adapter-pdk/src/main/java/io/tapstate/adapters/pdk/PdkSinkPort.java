@@ -39,6 +39,14 @@ public final class PdkSinkPort implements SinkPort {
     private io.tapstate.spi.capture.SourceOperationObserver operationObserver=io.tapstate.spi.capture.SourceOperationObserver.NONE;
     private java.util.function.Supplier<io.tapstate.spi.capture.SourceOperationObserver> sharedInitialization=()->operationObserver;
     private MongoCatalogFallback catalogFallback;
+    private java.util.Set<String> unionAppendTables = java.util.Set.of();
+
+    /** Only destinations shared by explicit Union branches require this append check. */
+    public PdkSinkPort withUnionAppendTables(java.util.Set<String> tables) {
+        unionAppendTables = java.util.Set.copyOf(tables);
+        return this;
+    }
+
     public PdkSinkPort withSharedInitialization(java.util.function.Supplier<io.tapstate.spi.capture.SourceOperationObserver> observer){sharedInitialization=Objects.requireNonNull(observer);return this;}
     public PdkSinkPort withOperationObserver(io.tapstate.spi.capture.SourceOperationObserver observer){operationObserver=Objects.requireNonNull(observer);return this;}
     /** Fallback catalog reader used when a MongoDB server restricts {@code $listCatalog}. */
@@ -409,6 +417,20 @@ public final class PdkSinkPort implements SinkPort {
                         config.node(), stateStore, false, purpose, connector::requireActive,preparations).withOperationObserver(operationObserver);
                 Map<String, TargetIdentityPlan> identities = PdkTargetIdentityPlanner.assess(connector, config, targets,operationObserver);
                 identities.values().forEach(TargetIdentityProjection::requireUsable);
+                if (!unionAppendTables.isEmpty()) {
+                    for (var target : targets.values().stream().distinct().toList()) {
+                        if (!unionAppendTables.contains(target.name())) continue;
+                        try {
+                            PdkTargetIdentityPlanner.requireAppendable(connector, target);
+                        } catch (TapstateException failure) {
+                            if (failure.code() != ConnectorError.UNION_APPEND_CONFLICT) throw failure;
+                            // Only the connector owner can redact identifiers before they leave this scope.
+                            var safe = connector.failureFact(failure).publicFailure().params();
+                            throw failure.withoutCause(Map.of("table", safe.getOrDefault("table", "[diagnostic unavailable]"),
+                                    "fields", safe.getOrDefault("fields", "[diagnostic unavailable]")));
+                        }
+                    }
+                }
                 PdkTargetIdentityPlanner.requireSame(config, plannedIdentities, identities);
                 targets.values().forEach(target -> PdkSinkKeyConstraints.validateMatchFieldNames(connector.connectorId(), target));
                 var missing = selectedKeys.isEmpty() ? java.util.Set.<String>of()

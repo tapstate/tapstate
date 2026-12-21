@@ -21,6 +21,7 @@ import static io.tapstate.core.validation.ValidationPredicate.*;
  */
 public final class ValidationPredicateCompiler {
     private final String node;
+    private final boolean sourceFilter;
     private final CelAbstractSyntaxTree ast;
     private record Alias(String name, int slot) {}
     private record Access(int slot, List<String> path) {}
@@ -29,9 +30,22 @@ public final class ValidationPredicateCompiler {
     private int nextSlot;
     private int nodes;
 
-    private ValidationPredicateCompiler(String node, CelAbstractSyntaxTree ast) { this.node = node; this.ast = ast; }
+    private ValidationPredicateCompiler(String node, CelAbstractSyntaxTree ast, boolean sourceFilter) {
+        this.node = node;
+        this.ast = ast;
+        this.sourceFilter = sourceFilter;
+    }
 
     public static ValidationPredicate compile(String node, String expression, ValidationPredicate.Limits limits) {
+        return compile(node, expression, limits, false);
+    }
+
+    /** Only for a standalone source filter. The planner must verify the array model before admission. */
+    public static ValidationPredicate compileSourceFilter(String node, String expression, ValidationPredicate.Limits limits) {
+        return compile(node, expression, limits, true);
+    }
+
+    private static ValidationPredicate compile(String node, String expression, ValidationPredicate.Limits limits, boolean sourceFilter) {
         if (node == null || node.isBlank() || node.length() > 512 || expression == null || expression.isBlank())
             throw new TapstateException(ValidationError.INVALID_CONTRACT, Map.of("field", "filter.expression"), null);
         if (expression.length() > 16384) throw new TapstateException(ValidationError.VALUE_LIMIT_EXCEEDED,
@@ -42,7 +56,7 @@ public final class ValidationPredicateCompiler {
             throw new TapstateException(ValidationError.RULE_UNSUPPORTED,
                     Map.of("node", node, "field", "expr", "rule", "filter.syntax"), invalid);
         }
-        var compiler = new ValidationPredicateCompiler(node, ast);
+        var compiler = new ValidationPredicateCompiler(node, ast, sourceFilter);
         compiler.checkTree();
         return ValidationPredicate.compile(node, compiler.expression(ast.getExpr(), 1), limits);
     }
@@ -94,12 +108,28 @@ public final class ValidationPredicateCompiler {
             default -> null;
         };
         if (operator != null && args.size() == 2)
-            return new Compare(operator, comparisonOperand(args.get(0), depth + 1),
-                    comparisonOperand(args.get(1), depth + 1));
+            return new Compare(operator, comparisonOperand(args.get(0), args.get(1), depth + 1),
+                    comparisonOperand(args.get(1), args.get(0), depth + 1));
         throw unsupported(expression, "filter.function." + function.substring(0, Math.min(function.length(), 96)));
     }
 
-    private Expr comparisonOperand(CelExpr operand, int depth) {
+    private static boolean integer(CelExpr value) {
+        return value.getKind() == CelExpr.ExprKind.Kind.CONSTANT
+                && value.constant().getKind() == dev.cel.common.ast.CelConstant.Kind.INT64_VALUE;
+    }
+
+    private Expr comparisonOperand(CelExpr operand, CelExpr other, int depth) {
+        if (sourceFilter && depth == 2 && integer(other) && operand.getKind() == CelExpr.ExprKind.Kind.CALL
+                && operand.call().function().equals("_[_]") && operand.call().args().size() == 2) {
+            var array = operand.call().args().getFirst();
+            var index = operand.call().args().getLast();
+            if (array.getKind() == CelExpr.ExprKind.Kind.SELECT && !array.select().testOnly() && integer(index)) {
+                var access = fieldPath(array, depth + 1);
+                long position = index.constant().int64Value();
+                if (access.slot() == -1 && access.path().size() == 1 && position >= 0 && position <= Integer.MAX_VALUE)
+                    return new ArrayElement(access.path().getFirst(), (int) position);
+            }
+        }
         var literal = DecimalComparisonFunctions.floatingConstant(ast, operand);
         if (literal != null) {
             visit(depth);

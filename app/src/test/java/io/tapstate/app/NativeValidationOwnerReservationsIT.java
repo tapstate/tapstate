@@ -5,6 +5,7 @@ import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 import com.mongodb.client.MongoClients;
 import io.tapstate.adapters.mongostore.*;
+import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.event.ChainPosition;
 import io.tapstate.core.event.SourceOrder;
 import io.tapstate.core.lifecycle.DesiredState;
@@ -368,13 +369,28 @@ class NativeValidationOwnerReservationsIT {
         }
     }
 
+    @Test void manualColumnReplacementClosesAnOldOpenReportAndRunningSlot() {
+        replacementClosesOriginalRun(false, true);
+    }
+
     private void replacementClosesOriginalRun(boolean manualCount) {
+        replacementClosesOriginalRun(manualCount, false);
+    }
+
+    private void replacementClosesOriginalRun(boolean manualCount, boolean columns) {
         try (var f = new Fixture(Duration.ofSeconds(2))) {
-            var request = f.request("FULL", 1); var accepted = f.owners.reserve(request);
+            var method = columns ? ValidationMethod.FULL_COLUMN : ValidationMethod.COUNT;
+            long revision = columns ? 2 : 1;
+            if (columns) assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 1, f.comparison,
+                    ValidationTaskStore.Settings.defaults(method, 1000), UUID.randomUUID())))
+                    .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var request = new ValidationOwnerRouter.Request("flow", "task", f.task.generation(), revision, 1, "FULL",
+                    UUID.randomUUID(), UUID.randomUUID().toString());
+            var accepted = f.owners.reserve(request);
             assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
-            var spec = new ValidationRunSpec(f.comparison, ValidationMode.FULL, ValidationMethod.COUNT);
+            var spec = new ValidationRunSpec(f.comparison, ValidationMode.FULL, method);
             var identity = new ValidationRunIdentity(accepted.owner(), "task", request.run(), spec.mode(), spec.fingerprint(), 1, "rules");
-            var start = new ValidationReportAdmission.Start(f.task, 1, 1, request.command().toString(), identity);
+            var start = new ValidationReportAdmission.Start(f.task, revision, 1, request.command().toString(), identity);
             var access = f.configuration.prepareValidationAccess("flow", f.scope, f.cache, WorkloadClaimFence.from(f.node), () -> {});
             assertThat(access.admissions().reserve(start)).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
             var old = new ValidationControlStore.Run(identity, 1, start, spec); assertThat(access.control().join(old)).isEqualTo(ValidationControlStore.Join.JOINED);
@@ -396,10 +412,15 @@ class NativeValidationOwnerReservationsIT {
                                 reserved.set(result);
                                 return result;
                             }
+                            @Override public ValidationOwnerRouter.Result reserveManualRows(ValidationOwnerRouter.Request next) {
+                                var result = replacement.reserveManualRows(next);
+                                reserved.set(result);
+                                return result;
+                            }
                             @Override public ValidationOwnerRouter.LocalReceipt receipt(ValidationOwnerRouter.Request next){return replacement.receipt(next);}
                         },command->ValidationOwnerRouter.commandUnavailable(command,ValidationOwnerRouter.Outcome.UNKNOWN,null),()->{},Duration.ofSeconds(5),System::nanoTime,replacement::readPreparedOwner);
                         var coordinator=new NativeValidationStartCoordinator(f.member,f.configuration,router,resources,f.process,()->{})){
-                    var operation=new io.tapstate.runtime.probe.ValidationOperation(coordinator.context(),"flow","task",f.task.generation(),1,2,UUID.randomUUID());
+                    var operation=new io.tapstate.runtime.probe.ValidationOperation(coordinator.context(),"flow","task",f.task.generation(),revision,2,UUID.randomUUID());
                     try(var response=coordinator.start(operation)){
                         assertThat(response.value().outcome()).isIn(io.tapstate.runtime.probe.ValidationOperation.Outcome.PENDING,
                                 io.tapstate.runtime.probe.ValidationOperation.Outcome.ACCEPTED);
@@ -434,6 +455,219 @@ class NativeValidationOwnerReservationsIT {
                     assertThat(failure.source()).isEqualTo(NativeValidationAlertFacts.Source.SUCCESSOR);
                 });
                 }
+            }
+        }
+    }
+
+    private static ValidationReportAdmission.Start reserveColumns(Fixture f, int sequence) {
+        var request = new ValidationOwnerRouter.Request("flow", "task", f.task.generation(), 2, sequence, "FULL",
+                UUID.randomUUID(), UUID.randomUUID().toString());
+        var accepted = f.owners.reserveManualRows(request);
+        assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+        return f.owners.original(request, accepted.owner());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"false,false", "true,false", "false,true"})
+    void aLegacyHistoryMirrorCannotBlockTheNextDirectColumnStart(boolean manual, boolean previouslyWritten) throws Exception {
+        try (var f = new Fixture()) {
+            assertThat(f.configuration.operatorValidationWritesEnabled()).isFalse();
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 1, f.comparison,
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), UUID.randomUUID())))
+                    .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var start = reserveColumns(f, 1);
+            var ref = new ValidationReports.Reference("flow", "task", ValidationMode.FULL, start.run().runId(), f.task.generation(), 1);
+            var reports = f.configuration.validationReports(() -> {});
+            try (var held = f.owners.take(start);
+                 var permit = previouslyWritten ? IsolatedValidationWrites.open(MONGO, f.suffix, f.configuration, f.cache) : null) {
+                var access = held.access();
+                var run = new ValidationControlStore.Run(start.run(), held.countingGeneration(), start, held.spec());
+                var control = access.control();
+                assertThat(access.admissions().reserve(start)).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+                assertThat(control.join(run)).isEqualTo(ValidationControlStore.Join.JOINED);
+                assertThat(access.admissions().open(new ValidationReportAdmission.Open(start, held.spec())))
+                        .isEqualTo(ValidationReportAdmission.Birth.CREATED);
+                held.activate(() -> {});
+                var stopped = manual ? control.transition(new ValidationControlStore.Transition(run,
+                        ValidationRunState.STARTING, ValidationRunState.STOPPING, true)) : control.latchProblemLimit(run);
+                assertThat(stopped).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+                access.admissions().close(start);
+                assertThat(control.transition(new ValidationControlStore.Transition(run, ValidationRunState.STOPPING,
+                        ValidationRunState.STOPPED))).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+                assertThat(control.retire(new ValidationControlStore.Retirement(run, run.report(), ValidationRunState.STOPPED)))
+                        .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+                var known = control.read(start.run().owner(), run).orElseThrow();
+                assertThat(reports.mirror(new ValidationReports.TerminalMirror(known, java.time.Instant.EPOCH, null, null)))
+                        .isEqualTo(ValidationReports.Mirror.APPLIED);
+                held.resources().processorsExited();
+                held.releaseAfterKnownTerminal();
+            }
+            // A legacy history writer replaces the entire terminal document with its known fields.
+            var rows = f.raw.getDatabase(f.configName).getCollection("validation_reports");
+            var id = new Document("_id.runId", start.run().runId()).append("openVersion", start.sequence());
+            var terminal = rows.find(id).first().get("terminalMetadata", Document.class);
+            var legacy = new Document(terminal);
+            legacy.remove("stopReason");
+            assertThat(rows.updateOne(id, new Document("$set", new Document("terminalMetadata", legacy))).getMatchedCount()).isOne();
+            var before = reports.find(ref).orElseThrow();
+            assertThat(before.terminal()).isEqualTo(ValidationRunState.STOPPED);
+            assertThat(before.observationsVisible()).isFalse();
+            try (var next = f.owners.take(reserveColumns(f, 2))) {
+                assertThat(next.countingGeneration()).isGreaterThan(1L);
+                assertThat(reports.find(ref)).contains(before);
+            }
+            var runs = f.raw.getDatabase(f.cacheName).getCollection("validation_runs");
+            var retained = runs.find(new Document("_id.runId", start.run().runId())).first();
+            if (previouslyWritten) {
+                assertThat(terminal).containsEntry("stopReason", "PROBLEM_LIMIT");
+                assertThat(retained).containsEntry("stopReason", "PROBLEM_LIMIT");
+            } else {
+                assertThat(terminal).doesNotContainKey("stopReason");
+                assertThat(retained).doesNotContainKey("stopReason");
+            }
+        }
+    }
+
+    @Test void consecutiveColumnRunsAdvanceOwnershipAndReleaseEachQuota() {
+        try (var f = new Fixture(); var runs = new NativeValidationRuns(f.owners, f.resources, f.process, f.timers)) {
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 1, f.comparison,
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), UUID.randomUUID())))
+                    .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            ValidationOwner previous = null;
+            for (int sequence = 1; sequence <= 2; sequence++) {
+                var start = reserveColumns(f, sequence);
+                var identity = start.run();
+                if (previous != null) {
+                    assertThat(identity.owner().claimGeneration()).isGreaterThan(previous.claimGeneration());
+                    assertThat(identity.owner().executionGeneration()).isGreaterThan(previous.executionGeneration());
+                    var old = previous;
+                    var control = f.owners.take(start).access().control();
+                    assertThatThrownBy(() -> control.snapshot(old)).isInstanceOf(TapstateException.class);
+                }
+                runs.start(start, new ValidationRunLifecycle.Activation() {
+                    public ValidationRunLifecycle.Readiness readiness() { return ValidationRunLifecycle.Readiness.READY; }
+                    public ValidationRunLifecycle.Execution create() {
+                        return new ValidationRunLifecycle.Execution() {
+                            public ValidationRunIdentity identity() { return identity; }
+                            public void start() {}
+                            public void cancel() {}
+                            public ValidationRunLifecycle.Progress progress() {
+                                return new ValidationRunLifecycle.Progress(true, true, true, null);
+                            }
+                        };
+                    }
+                });
+                var ref = new ValidationReports.Reference("flow", "task", ValidationMode.FULL, identity.runId(), f.task.generation(), sequence);
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(15)).until(() ->
+                        f.resources.snapshot().metadataFrames() == 0 && f.resources.snapshot().processors() == 0
+                        && f.resources.snapshot().processReserved().isEmpty()
+                        && f.configuration.validationReports(() -> {}).find(ref)
+                                .filter(report -> report.closed() && report.terminal() == ValidationRunState.COMPLETED).isPresent());
+                previous = identity.owner();
+            }
+        }
+    }
+
+    @Test void revokedPreparationInvalidatesAllRetainedManualHandles() {
+        try (var f = new Fixture()) {
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 1, f.comparison,
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), UUID.randomUUID())))
+                    .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var start = reserveColumns(f, 1);
+            try (var held = f.owners.take(start)) {
+                var handles = held.access().manualRowsHandles();
+                var run = new ValidationControlStore.Run(start.run(), held.countingGeneration(), start, held.spec());
+                var generations = f.raw.getDatabase(f.configName).getCollection("operator_generations");
+                var id = new Document("_id", "flow");
+                var previous = generations.find(id).first();
+                assertThat(generations.deleteOne(id).getDeletedCount()).isOne();
+                try {
+                    assertThatThrownBy(() -> handles.admissions().reserve(start)).isInstanceOf(TapstateException.class);
+                    assertThatThrownBy(() -> handles.control().join(run)).isInstanceOf(TapstateException.class);
+                    assertThatThrownBy(() -> handles.reports().history("flow", "task", ValidationMode.FULL,
+                            new ValidationReports.Paging(0, 1))).isInstanceOf(TapstateException.class);
+                } finally {
+                    generations.insertOne(previous);
+                }
+                assertThat(f.tasks.read("flow", "task").orElseThrow().full().permission()).isNull();
+                assertThat(handles.control().snapshot(start.run().owner()).active()).isEmpty();
+            }
+        }
+    }
+
+    @Test void closingTheOriginalPermissionAfterCacheCommitCannotConfirmRunning() throws Exception {
+        try (var f = new Fixture()) {
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 1, f.comparison,
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), UUID.randomUUID())))
+                    .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var start = reserveColumns(f, 1);
+            try (var held = f.owners.take(start)) {
+                var handles = held.access().manualRowsHandles();
+                var admission = handles.admissions();
+                var control = handles.control();
+                var run = new ValidationControlStore.Run(start.run(), held.countingGeneration(), start, held.spec());
+                assertThat(admission.reserve(start)).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+                assertThat(control.join(run)).isEqualTo(ValidationControlStore.Join.JOINED);
+                assertThat(admission.open(new ValidationReportAdmission.Open(start, held.spec())))
+                        .isEqualTo(ValidationReportAdmission.Birth.CREATED);
+                var field = Class.forName("io.tapstate.adapters.mongostore.MongoCommandObservation").getDeclaredField("COLLECTIONS");
+                field.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                var observer = (ThreadLocal<BiConsumer<String, String>>) field.get(null);
+                var phase = new AtomicInteger();
+                var thread = Thread.currentThread();
+                observer.set((command, collection) -> {
+                    if (command.equals("findAndModify") && collection.equals("workload_claims")) phase.compareAndSet(0, 1);
+                    if (command.equals("commitTransaction")) phase.compareAndSet(1, 2);
+                });
+                f.localGuard = () -> {
+                    if (Thread.currentThread() == thread && phase.compareAndSet(2, 3)) admission.close(start);
+                };
+                var begin = new ValidationControlStore.Transition(run, ValidationRunState.STARTING, ValidationRunState.RUNNING);
+                try { assertThatThrownBy(() -> control.transition(begin)).isInstanceOf(TapstateException.class); }
+                finally { f.localGuard = () -> {}; observer.remove(); }
+                assertThat(phase).hasValue(3);
+                var owner = start.run().owner();
+                assertThat(control.read(owner, run).orElseThrow().state()).isEqualTo(ValidationRunState.RUNNING);
+                assertThat(f.tasks.read("flow", "task").orElseThrow().full().permission().phase()).isEqualTo(ValidationTaskStore.Phase.CLOSED);
+                control.transition(new ValidationControlStore.Transition(run, ValidationRunState.RUNNING, ValidationRunState.STOPPING));
+                control.transition(new ValidationControlStore.Transition(run, ValidationRunState.STOPPING, ValidationRunState.STOPPED));
+                assertThat(control.retire(new ValidationControlStore.Retirement(run, run.report(), ValidationRunState.STOPPED)))
+                        .isEqualTo(ValidationControlStore.Mutation.APPLIED);
+                assertThat(control.snapshot(owner).active()).isEmpty();
+            }
+        }
+    }
+
+    @Test void manualColumnStartRequiresBothTheOriginalPermissionAndReportBirth() {
+        try (var f = new Fixture()) {
+            assertThat(f.tasks.update(new ValidationTaskStore.Update(f.task, 1, f.comparison,
+                    ValidationTaskStore.Settings.defaults(ValidationMethod.FULL_COLUMN, 1000), UUID.randomUUID())))
+                    .isEqualTo(ValidationTaskStore.Write.APPLIED);
+            var request = new ValidationOwnerRouter.Request("flow", "task", f.task.generation(), 2, 1, "FULL",
+                    UUID.randomUUID(), UUID.randomUUID().toString());
+            var accepted = f.owners.reserveManualRows(request);
+            assertThat(accepted.outcome()).isEqualTo(ValidationOwnerRouter.Outcome.ACCEPTED);
+            var start = f.owners.original(request, accepted.owner());
+            try (var reservation = f.owners.take(start)) {
+                var control = reservation.startControl();
+                var run = new ValidationControlStore.Run(start.run(), reservation.countingGeneration(), start, reservation.spec());
+                assertThat(reservation.access().countHandles()).isEmpty();
+                assertThatThrownBy(() -> control.join(run)).isInstanceOf(TapstateException.class);
+                var admission = reservation.access().admissions();
+                assertThat(admission.reserve(start)).isEqualTo(ValidationReportAdmission.Reservation.RESERVED);
+                assertThat(control.join(run)).isEqualTo(ValidationControlStore.Join.JOINED);
+                var begin = new ValidationControlStore.Transition(run, ValidationRunState.STARTING, ValidationRunState.RUNNING);
+                assertThatThrownBy(() -> control.transition(begin)).isInstanceOf(TapstateException.class);
+                assertThat(control.read(accepted.owner(), run).orElseThrow().state()).isEqualTo(ValidationRunState.STARTING);
+                assertThat(admission.open(new ValidationReportAdmission.Open(start, reservation.spec())))
+                        .isEqualTo(ValidationReportAdmission.Birth.CREATED);
+                assertThat(control.transition(begin)).isEqualTo(ValidationControlStore.Mutation.APPLIED);
+                var current = reservation.access().claims();
+                var key = ValidationClaims.key("cluster", "flow");
+                var next = current.acquireValidationExecution(key, f.node.owner(), 1, Duration.ofMinutes(5)).orElseThrow();
+                assertThat(next.executionGeneration()).isGreaterThan(accepted.owner().executionGeneration());
+                assertThatThrownBy(() -> control.transition(begin)).isInstanceOf(TapstateException.class);
             }
         }
     }
@@ -699,7 +933,15 @@ class NativeValidationOwnerReservationsIT {
         }
         NativeValidationOwnerReservations owner(ValidationMemberResources.Member resources,NativeValidationAlertFacts facts) {
             return new NativeValidationOwnerReservations(member, configuration, cache, scope, () -> WorkloadClaimFence.from(node), gate, resources, process, timers,
-                    () -> localGuard.run(), ownerTtl,ownerTtl.compareTo(Duration.ofSeconds(15))>=0?Duration.ofSeconds(5):ownerTtl.dividedBy(3), maxPipelines, maxOperations, handoffClock,(saved,spec)->startup.inspect(saved,spec),facts);
+                    () -> localGuard.run(), ownerTtl,ownerTtl.compareTo(Duration.ofSeconds(15))>=0?Duration.ofSeconds(5):ownerTtl.dividedBy(3), maxPipelines, maxOperations, handoffClock,new NativeValidationOwnerReservations.Startup(){
+                        @Override public NativeValidationOwnerReservations.StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec) {
+                            return startup.inspect(saved,spec);
+                        }
+                        @Override public NativeValidationOwnerReservations.StartupGate inspect(ValidationSavedDeclarations saved,ValidationRunSpec spec,
+                                ValidationMemberResources.Metadata retained, NativeValidationOwnerReservations.StartupCheck check) {
+                            return startup.inspect(saved, spec, retained, check);
+                        }
+                    },facts);
         }
         @Override public void close() {
             Throwable failure = runCleanup(null, owners::close, resources::close,

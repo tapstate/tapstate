@@ -38,10 +38,11 @@ final class NativeValidationCommands implements Commands {
         if(command.action()==Action.STOP)runs.stop(start.run());
         var status=runs.read(start.run());
         String code=NativeValidationReportFailure.code(status.failure());
-        return new CommandReply(Outcome.ACCEPTED,command,status.state().name(),status.admitted(),status.waiting(),status.controlUnknown(),status.retired(),status.drained(),code,runs.tables(start.run()));
+        return new CommandReply(Outcome.ACCEPTED,command,status.state().name(),status.admitted(),status.waiting(),status.controlUnknown(),status.retired(),status.drained(),code,runs.tables(start.run()),
+                status.retired() && status.state()==io.tapstate.core.validation.ValidationRunState.STOPPED ? runs.stopReason(start.run()) : null);
     }
     private static CommandReply pending(Command command,NativeValidationOwnerReservations.Pending value){
         return new CommandReply(Outcome.ACCEPTED,command,value.terminal()==null?(value.stopped()?"STOPPED":"STARTING"):value.terminal().name(),
-                value.admitted(),false,false,value.terminal()!=null,value.drained(),value.reason());
+                value.admitted(),false,false,value.terminal()!=null,value.drained(),value.reason(),java.util.List.of(),value.stopReason());
     }
 }
