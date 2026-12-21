@@ -11,6 +11,7 @@ import io.tapstate.core.lifecycle.StateJson;
 import io.tapstate.core.model.PipelineResource;
 import io.tapstate.core.model.canonical.CanonicalHash;
 import io.tapstate.spi.store.DesiredStore;
+import io.tapstate.spi.store.IoError;
 
 import java.util.Map;
 import java.util.Objects;
@@ -87,8 +88,7 @@ public final class PipelineLifecycleService {
             Map<String, Object> detail, Startable checked, StartPlan plan, String analyticsActorId) {
         Objects.requireNonNull(expectedContentHash, "expectedContentHash");
         return apply(principal, pipelineId, LifecycleVerb.START, false, expectedContentHash, detail,
-                checked.intent().scope().isPresent() && expectedContentHash.equals(checked.artifact().contentHash())
-                        ? checked : null, plan, analyticsActorId);
+                checked.intent().scope().isPresent() ? checked : null, plan, analyticsActorId);
     }
 
     /**
@@ -202,7 +202,7 @@ public final class PipelineLifecycleService {
         Objects.requireNonNull(pipelineId, "pipelineId");
 
         StoredResource latestArtifact;
-        if (checked != null) {
+        if (checked != null && (expectedContentHash == null || expectedContentHash.equals(checked.artifact().contentHash()))) {
             latestArtifact = checked.artifact();
         } else {
             latestArtifact = isRunVerb(verb) ? requireRunnable(pipelineId) : requireApplied(pipelineId);
@@ -212,19 +212,27 @@ public final class PipelineLifecycleService {
             throw new TapstateException(PipelineError.VERSION_CONFLICT, Map.of("id", pipelineId), null);
         }
 
-        var observed = readIntent(pipelineId, verb, purgeState, checked);
+        // Start answers can write a new definition after slow target probes. Do not combine the
+        // new artifact with the prior intent or checkpoint captured before those probes.
+        var currentStart = checked != null && !latest.equals(checked.artifact().contentHash())
+                ? new Startable(latestArtifact, (PipelineResource) latestArtifact.resource(),
+                        desired.readForStart(pipelineId), actualCheckpoint.apply(pipelineId))
+                : checked;
+        var observed = readIntent(pipelineId, verb, purgeState, currentStart);
         DesiredState next = nextIntent(pipelineId, verb, purgeState, latestArtifact, observed);
         return auditGate.dispatch(OPERATIONS.get(verb),
                 new AuditContext(principal, pipelineId, expectedContentHash, detail),
-                () -> saveIntent(next, verb, expectedContentHash, checked, plan, observed, analyticsActorId));
+                () -> saveIntent(next, verb, expectedContentHash, currentStart, plan, observed, analyticsActorId));
     }
 
     private record ObservedIntent(Optional<DesiredState> prior, Optional<CheckpointDoc> checkpoint,
-            DesiredStore.StartIntent retained, DesiredStore.ClearingStopIntent clearing, boolean retryingClear) { }
+            DesiredStore.StartIntent retained, DesiredStore.ClearingStopIntent clearing, boolean retryingClear,
+            boolean cleared) { }
 
     private ObservedIntent readIntent(String pipelineId, LifecycleVerb verb, boolean purgeState, Startable checked) {
         if (checked != null) {
-            return new ObservedIntent(checked.prior(), checked.checkpoint(), null, null, false);
+            return new ObservedIntent(checked.prior(), checked.checkpoint(), null, null, false,
+                    checked.intent().cleared());
         }
         if (verb == LifecycleVerb.STOP && purgeState) {
             var clearing = desired.readForClearingStop(pipelineId);
@@ -232,13 +240,18 @@ public final class PipelineLifecycleService {
             boolean retryingClear = clearing.prepared()
                     && prior.filter(value -> value.targetState() == PipelineState.STOPPED && value.purgeState()).isPresent();
             var checkpoint = retryingClear ? Optional.<CheckpointDoc>empty() : actualCheckpoint.apply(pipelineId);
-            return new ObservedIntent(prior, checkpoint, null, clearing, retryingClear);
+            return new ObservedIntent(prior, checkpoint, null, clearing, retryingClear, false);
         }
         if (verb == LifecycleVerb.PAUSE || verb == LifecycleVerb.RESUME || verb == LifecycleVerb.STOP) {
             var retained = desired.readForRetainedTransition(pipelineId);
-            return new ObservedIntent(retained.desired(), actualCheckpoint.apply(pipelineId), retained, null, false);
+            return new ObservedIntent(retained.desired(), actualCheckpoint.apply(pipelineId), retained, null, false, false);
         }
-        return new ObservedIntent(desired.read(pipelineId), actualCheckpoint.apply(pipelineId), null, null, false);
+        if (verb == LifecycleVerb.START) {
+            var start = desired.readForStart(pipelineId);
+            return new ObservedIntent(start.desired(), actualCheckpoint.apply(pipelineId), null, null, false,
+                    start.cleared());
+        }
+        return new ObservedIntent(desired.read(pipelineId), actualCheckpoint.apply(pipelineId), null, null, false, false);
     }
 
     private DesiredState nextIntent(String pipelineId, LifecycleVerb verb, boolean purgeState,
@@ -268,12 +281,15 @@ public final class PipelineLifecycleService {
         // stop, and whatever is written after that one carries none.
         boolean rebuildAfterStop = verb == LifecycleVerb.START
                 && prior.map(DesiredState::targetState).orElse(null) == PipelineState.STOPPED;
-        boolean clears =
-                purgeState || (rebuildAfterStop && prior.map(DesiredState::purgeState).orElse(false));
+        boolean rebuildAfterClearedEdit = rebuildAfterStop && observed.cleared()
+                && !prior.map(DesiredState::revision).orElse(run.revision()).equals(run.revision());
+        boolean clears = purgeState
+                || (rebuildAfterStop && prior.map(DesiredState::purgeState).orElse(false))
+                || rebuildAfterClearedEdit;
         boolean startAfterCompletion = verb == LifecycleVerb.START && current == PipelineState.COMPLETED;
         Long stampedAt = rebuildAfterStop || startAfterCompletion
                 ? observed.checkpoint().map(CheckpointDoc::epoch).orElse(null) : null;
-        String assemblyRevision = rebuildAfterStop && clears
+        String assemblyRevision = rebuildAfterStop && clears && !rebuildAfterClearedEdit
                 ? prior.map(DesiredState::assemblyRevision).orElse(null) : run.assemblyRevision();
 
         return new DesiredState(pipelineId, target, run.revision(), clears, assemblyRevision,
@@ -350,9 +366,19 @@ public final class PipelineLifecycleService {
                 ? Optional.<DesiredStore.StartPreparation>empty() : plan.preparation().get();
         var preparation = analyticsActorId == null ? rawPreparation
                 : rawPreparation.map(value -> value.withAnalyticsActorId(analyticsActorId));
-        if (checked != null && preparation.isPresent()
-                && desired.commitRetainedStart(next, checked.intent(), preparation.orElseThrow())) {
-            return next;
+        if (!next.purgeState() && checked != null && preparation.isPresent()) {
+            try {
+                if (desired.commitRetainedStart(next, checked.intent(), preparation.orElseThrow())) {
+                    return next;
+                }
+            } catch (TapstateException refused) {
+                if (!observed.cleared() || !isRetainedSourceChangeRefusal(refused)) {
+                    throw refused;
+                }
+                next = new DesiredState(next.pipelineId(), next.targetState(), next.revision(), true,
+                        next.assemblyRevision(), true, next.rebuiltAtStateEpoch());
+                preparation = Optional.empty();
+            }
         }
         // Asked again at the last moment for a start held to a definition: the definition could
         // have been replaced while the intent was being worked out, and a start that went ahead
@@ -378,5 +404,10 @@ public final class PipelineLifecycleService {
             desired.saveStart(next, checked.intent(), preparation, analyticsActorId);
         }
         return next;
+    }
+
+    private static boolean isRetainedSourceChangeRefusal(TapstateException refused) {
+        return refused.code() == IoError.PIPELINE_TABLE_SELECTION_REBUILD_REQUIRED
+                || refused.code() == IoError.PIPELINE_CAPTURE_IDENTITY_UNPROVEN;
     }
 }

@@ -1163,6 +1163,13 @@ final class MongoPipelineIntentStore implements PipelineIntentStore {
                 var mapping = readScopedMapping(session, scope, held != null);
                 if (repeatsPendingClear(session, held, mapping, desired)) return ClearingStopWrite.SAVED;
                 generation = requireGeneration(scope, mapping);
+                if (held != null && !held.deleted() && held.desired().targetState() == PipelineState.STOPPED
+                        && !held.desired().purgeState() && desired != null
+                        && desired.targetState() == PipelineState.RUNNING && desired.purgeState()
+                        && !MongoPipelinePreparationFacts.completedStopClear(
+                                mapping, MongoPipelinePreparationFacts.decode(scope.pipelineId(), mapping, clusterId), held)) {
+                    throw fenced();
+                }
             } else {
                 generation = requireAdmittedScope(session, scope);
             }

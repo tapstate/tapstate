@@ -89,6 +89,72 @@ class PipelineLifecycleWithoutMetricsTest {
         verifyNoInteractions(fallback);
     }
 
+    @Test void stoppedCheckpointWithoutObservationStaysStoppedUnlessClearing() {
+        var memory = new InMemoryStorePort();
+        var unreadable = new io.tapstate.core.common.TapstateException(
+                IoError.DOCUMENT_UNREADABLE, Map.of("id", "unreadable", "field", "targetState"), null);
+        var facts = Map.of(
+                "cleared", new StorePort.PipelineCatalogState(Optional.empty(),
+                        Optional.of(new DesiredState("cleared", PipelineState.STOPPED, "hash", false)),
+                        Optional.empty(), false, PipelineState.STOPPED, SCOPE, true),
+                "retained", new StorePort.PipelineCatalogState(Optional.empty(),
+                        Optional.of(new DesiredState("retained", PipelineState.STOPPED, "hash", false)),
+                        Optional.empty(), false, PipelineState.STOPPED, SCOPE, false),
+                "clearing", new StorePort.PipelineCatalogState(Optional.empty(),
+                        Optional.of(new DesiredState("clearing", PipelineState.STOPPED, "hash", true)),
+                        Optional.empty(), false, PipelineState.STOPPED, SCOPE, false),
+                "starting", new StorePort.PipelineCatalogState(Optional.empty(),
+                        Optional.of(new DesiredState("starting", PipelineState.RUNNING, "hash", false)),
+                        Optional.empty(), false, PipelineState.STOPPED, SCOPE, false),
+                "unreadable", new StorePort.PipelineCatalogState(Optional.empty(),
+                        Optional.empty(),
+                        Optional.of(unreadable), false, PipelineState.STOPPED, SCOPE, false));
+        for (String id : facts.keySet()) {
+            memory.artifacts().save(new PipelineResource(id, null, List.of(SourceRef.bare("input")), List.of(),
+                    null, null, null, Map.of()));
+        }
+        var fallback = mock(DesiredStore.class);
+        var store = mock(StorePort.class);
+        when(store.desired()).thenReturn(fallback);
+        when(store.pipelineCatalogStates(anyList())).thenReturn(facts);
+        var artifacts = new ArtifactQueryService(memory.artifacts());
+        var observations = new PipelineObservationQueryService(artifacts, memory.observations());
+        var catalog = new PipelineCatalogService(
+                artifacts, new PipelineDraftService(mock(PipelineDraftStore.class)), observations, store);
+
+        var cleared = catalog.find("cleared").orElseThrow().status();
+        assertThat(cleared.state()).isEqualTo(PipelineCatalogItem.DisplayState.STOPPED);
+        assertThat(cleared.displayState()).isEqualTo(PipelineCatalogItem.UiState.STOPPED);
+        assertThat(cleared.stopState()).isEqualTo(PipelineCatalogItem.StopState.CLEARED);
+        assertThat(cleared.observedState()).isNull();
+        assertThat(cleared.observedAt()).isNull();
+
+        var retained = catalog.find("retained").orElseThrow().status();
+        assertThat(retained.state()).isEqualTo(PipelineCatalogItem.DisplayState.STOPPED);
+        assertThat(retained.displayState()).isEqualTo(PipelineCatalogItem.UiState.STOPPED);
+        assertThat(retained.stopState()).isEqualTo(PipelineCatalogItem.StopState.RETAINED);
+        assertThat(retained.observedState()).isNull();
+        assertThat(retained.observedAt()).isNull();
+
+        var clearing = catalog.find("clearing").orElseThrow().status();
+        assertThat(clearing.state()).isEqualTo(PipelineCatalogItem.DisplayState.STOPPED);
+        assertThat(clearing.displayState()).isEqualTo(PipelineCatalogItem.UiState.STOPPING);
+        assertThat(clearing.stopState()).isEqualTo(PipelineCatalogItem.StopState.CLEARING);
+
+        var starting = catalog.find("starting").orElseThrow().status();
+        assertThat(starting.state()).isEqualTo(PipelineCatalogItem.DisplayState.STOPPED);
+        assertThat(starting.displayState()).isEqualTo(PipelineCatalogItem.UiState.STARTING);
+        assertThat(starting.stopState()).isNull();
+
+        var unread = catalog.find("unreadable").orElseThrow().status();
+        assertThat(unread.state()).isEqualTo(PipelineCatalogItem.DisplayState.STOPPED);
+        assertThat(unread.displayState()).isEqualTo(PipelineCatalogItem.UiState.STOPPED);
+        assertThat(unread.desiredState()).isNull();
+        assertThat(unread.intentReadFailure()).isNotNull();
+        assertThat(unread.intentReadFailure().code()).isEqualTo(IoError.DOCUMENT_UNREADABLE.code());
+        verifyNoInteractions(fallback);
+    }
+
     private static StorePort.PipelineCatalogState stopFacts(
             String id, PipelineState checkpoint, boolean purge, boolean cleared) {
         var priorFailure = purge ? new ObservationFailure(IoError.PIPELINE_INTENT_FENCED.code(),

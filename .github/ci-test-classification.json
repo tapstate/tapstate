@@ -3998,6 +3998,12 @@
     },
     {
       "module": "e2e",
+      "class": "io.tapstate.e2e.SettledStopSkipsClaimIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Extended integration contract; verifies a restarted server skips acquiring a PIPELINE_ACTUATION claim for an already settled STOPPED pipeline until a new START arrives."
+    },
+    {
+      "module": "e2e",
       "class": "io.tapstate.e2e.SharedPostgresSlotRetentionIT",
       "nightly": "feature",
       "reason": "R-FEATURE: Extended integration contract; mixed-purpose classes remain intact. clearingPipelinesKeepsTheSharedSlot"
@@ -4067,6 +4073,12 @@
       "class": "io.tapstate.e2e.StopClearsEverythingButTheTargetIT",
       "nightly": "basic",
       "reason": "R-BASIC: Reviewed normal Pipeline lifecycle or supporting store/session/configuration guarantee. aClearingStopTakesEveryKindOfStateAndLeavesTheTargetAlone"
+    },
+    {
+      "module": "e2e",
+      "class": "io.tapstate.e2e.StoppedPipelineStatusIT",
+      "nightly": "feature",
+      "reason": "R-FEATURE: Localized regression for STOPPED status reads across prior claim keys or absent observations without an active clear. stoppedStatusStaysStoppedAcrossMissingOrPriorClaimObservations"
     },
     {
       "module": "e2e",

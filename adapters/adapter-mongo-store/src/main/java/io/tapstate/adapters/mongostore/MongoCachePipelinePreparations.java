@@ -10,6 +10,7 @@ import com.mongodb.client.MongoDatabase;
 import io.tapstate.core.common.TapstateException;
 import io.tapstate.core.lifecycle.PipelineState;
 import io.tapstate.core.lifecycle.StateJson;
+import io.tapstate.core.model.ReadMode;
 import io.tapstate.spi.store.CacheBusinessScope;
 import io.tapstate.spi.store.FirstPipelineCreation;
 import io.tapstate.spi.store.IoError;
@@ -193,17 +194,26 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
     }
 
     @Override public void verifySources(PipelineIntentScope scope, PipelinePreparationInputs expected) {
+        verifySources(scope, expected, null);
+    }
+
+    @Override public void verifySources(PipelineIntentScope scope, PipelinePreparationInputs expected, ReadMode expectedMode) {
         Objects.requireNonNull(expected, "expected");
         requireScope(scope);
         var access = new MongoCachePipelineAccess(client, database, scope, null, requireActive);
         access.metadataTransaction(SystemCollections.DIRECT_CHANNEL_OFFSETS, false, session -> {
-            verifyRetainedSources(session, scope, expected, MongoPipelineSourcePreparations.claim(session, database, scope));
+            verifyRetainedSources(session, scope, expected, MongoPipelineSourcePreparations.claim(session, database, scope), expectedMode);
             return null;
         });
     }
 
     @Override public RetainedSinks verifySourcesAndInspectSinks(PipelineIntentScope scope,
             PipelinePreparationInputs expected, WorkloadClaimFence original, Runnable requireSinkActive) {
+        return verifySourcesAndInspectSinks(scope, expected, null, original, requireSinkActive);
+    }
+
+    @Override public RetainedSinks verifySourcesAndInspectSinks(PipelineIntentScope scope,
+            PipelinePreparationInputs expected, ReadMode expectedMode, WorkloadClaimFence original, Runnable requireSinkActive) {
         Objects.requireNonNull(expected, "expected");
         Objects.requireNonNull(requireSinkActive, "requireSinkActive");
         requireScope(scope);
@@ -215,7 +225,7 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
         try {
             prepared = access.retainedStartRead((session, claim) -> {
                 checkingSink[0] = false;
-                verifyRetainedSources(session, scope, expected, claim);
+                verifyRetainedSources(session, scope, expected, claim, expectedMode);
                 checkingSink[0] = true;
                 requireSinkActive.run();
                 var present = sinks.retainedSinks(session, claim);
@@ -231,17 +241,35 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
     }
 
     private void verifyRetainedSources(ClientSession session, PipelineIntentScope scope, PipelinePreparationInputs expected,
-            Document claim) {
+            Document claim, ReadMode expectedMode) {
         var original = MongoPipelineSourcePreparations.retained(claim, scope);
-        if (MongoPipelineSourcePreparations.modeChanges(original, expected).isEmpty()) {
-            verifyTableSelection(scope, expected, original);
-        }
+        verifyTableSelection(scope, expected, original, expectedMode, false);
         MongoPipelineSourcePreparations.verifyAll(session, client, database, scope, original, claim, requireActive);
-        MongoSnapshotStateStore.order(session, database, scope);
+        verifyCaptureOrder(scope, expected, original, expectedMode,
+                MongoSnapshotStateStore.order(session, database, scope));
+    }
+
+    static boolean changesCaptureOrder(PipelinePreparationInputs expected, PipelinePreparationInputs original,
+            ReadMode expectedMode) {
+        return (expectedMode != null && expectedMode != ReadMode.SNAPSHOT_ONLY)
+                || !expected.selectedTables().equals(original.selectedTables());
+    }
+
+    static void verifyCaptureOrder(PipelineIntentScope scope, PipelinePreparationInputs expected,
+            PipelinePreparationInputs original, ReadMode expectedMode, Document order) {
+        if (MongoSnapshotStateStore.hasCaptures(order) && changesCaptureOrder(expected, original, expectedMode)) {
+            throw MongoPipelineSourcePreparations.identityUnproven(scope);
+        }
     }
 
     static void verifyTableSelection(PipelineIntentScope scope, PipelinePreparationInputs expected,
             PipelinePreparationInputs original) {
+        verifyTableSelection(scope, expected, original, null, false);
+    }
+
+    static void verifyTableSelection(PipelineIntentScope scope, PipelinePreparationInputs expected,
+            PipelinePreparationInputs original, ReadMode expectedMode, boolean requireUnchangedSources) {
+        if (!requireUnchangedSources && !MongoPipelineSourcePreparations.modeChanges(original, expected).isEmpty()) return;
         if (!original.sameRecovery(expected)) {
             for (var channel : original.directChannels()) {
                 String binding = channel.context().sourceId();
@@ -253,6 +281,15 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
             }
             throw MongoPipelineSourcePreparations.identityUnproven(scope);
         }
+        if (!expected.sourceHashes().keySet().containsAll(original.sourceHashes().keySet())) {
+            throw MongoPipelineSourcePreparations.identityUnproven(scope);
+        }
+        for (var entry : original.selectedTables().entrySet()) {
+            if (!entry.getValue().isEmpty()
+                    && expected.selectedTables().getOrDefault(entry.getKey(), Set.of()).isEmpty()) {
+                throw MongoPipelineSourcePreparations.identityUnproven(scope);
+            }
+        }
         var added = new java.util.TreeSet<String>();
         expected.selectedTables().forEach((source, tables) -> tables.forEach(table -> {
             if (!original.selectedTables().getOrDefault(source, java.util.Set.of()).contains(table))
@@ -260,6 +297,12 @@ final class MongoCachePipelinePreparations implements PipelineCachePreparations 
         }));
         if (!added.isEmpty()) throw new TapstateException(IoError.PIPELINE_TABLE_SELECTION_REBUILD_REQUIRED,
                 Map.of("pipeline", scope.pipelineId(), "tables", String.join(", ", added)), null);
+        if (expectedMode == ReadMode.SNAPSHOT_ONLY && !expected.selectedTables().equals(original.selectedTables())) {
+            throw MongoPipelineSourcePreparations.identityUnproven(scope);
+        }
+        if (requireUnchangedSources && !expected.sourceHashes().equals(original.sourceHashes())) {
+            throw MongoPipelineSourcePreparations.identityUnproven(scope);
+        }
     }
 
     /** Only the verification path above can construct a production completion receipt. */

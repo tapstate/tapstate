@@ -18,6 +18,12 @@ public interface PipelineCachePreparations {
     /** Loads the retained original source manifest and necessary progress; it grants no creation authority. */
     void verifySources(PipelineIntentScope scope, PipelinePreparationInputs expected);
 
+    /** Verifies retained sources with the caller's target read mode when available. */
+    default void verifySources(PipelineIntentScope scope, PipelinePreparationInputs expected,
+            io.tapstate.core.model.ReadMode expectedMode) {
+        verifySources(scope, expected);
+    }
+
     /** Ordinary startup validates retained sources before inspecting the original target models in one read. */
     default boolean verifySourcesAndCheckSinkModels(PipelineIntentScope scope, PipelinePreparationInputs expected,
             WorkloadClaimFence original, Runnable requireSinkActive) {
@@ -40,6 +46,11 @@ public interface PipelineCachePreparations {
     default RetainedSinks verifySourcesAndInspectSinks(PipelineIntentScope scope, PipelinePreparationInputs expected,
             WorkloadClaimFence original, Runnable requireSinkActive) {
         throw new UnsupportedOperationException("combined startup preparation read is not supported");
+    }
+
+    default RetainedSinks verifySourcesAndInspectSinks(PipelineIntentScope scope, PipelinePreparationInputs expected,
+            io.tapstate.core.model.ReadMode expectedMode, WorkloadClaimFence original, Runnable requireSinkActive) {
+        return verifySourcesAndInspectSinks(scope, expected, original, requireSinkActive);
     }
 
     /** A capture identity refusal that also proves which two Source revisions differed. */

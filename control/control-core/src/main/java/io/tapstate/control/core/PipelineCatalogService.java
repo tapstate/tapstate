@@ -257,6 +257,7 @@ public final class PipelineCatalogService {
             PipelineCatalogState stateFacts, PipelineState checkpoint) {
         if (engineState != null) return engineState;
         PipelineState effective = observation == null ? null : observation.state();
+        if (effective == null && stateFacts != null && checkpoint == PipelineState.STOPPED) return checkpoint;
         if (effective == null && stateFacts != null && stateFacts.runningObservationUnavailable()
                 && checkpoint == PipelineState.RUNNING) return checkpoint;
         return effective;
