@@ -25,7 +25,7 @@ final class MongoPipelinePreparationFacts {
 
     /** Reads the receipt from the mapping already loaded with the current intent. */
     static boolean completedStopClear(Document mapping, PipelinePreparation prepared, PipelineIntentSnapshot intent) {
-        if (prepared.phase() != PipelinePreparation.Phase.COMPLETE
+        if (prepared.phase() != PipelinePreparation.Phase.COMPLETE || intent.deleted()
                 || intent.desired().targetState() != PipelineState.STOPPED || intent.desired().purgeState()
                 || !intent.scope().equals(prepared.scope())
                 || !(mapping.get("stateRebuild") instanceof Document annex)

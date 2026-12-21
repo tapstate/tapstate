@@ -353,6 +353,8 @@ class StorageAuthenticationTest {
         try (var authentication = new StorageAuthentication(configuration, cloud, new CloudSdkBridge(cloud, sdk),
                 new RandomTokenSecrets(), clock, new byte[32])) {
             var original = authentication.managed();
+            var bootstrapReadOnly = authentication.managedRequest();
+            bootstrapReadOnly.requireActive().run();
             var created = original.service().exchangeCode("code", "cluster.example");
             assertThat(original.service().clusterContextView(created.token()).orElseThrow().ec2PublicIp()).isEqualTo("192.0.2.7");
             var bootstrap = org.springframework.test.util.ReflectionTestUtils.getField(authentication, "bootstrap");
@@ -393,12 +395,81 @@ class StorageAuthenticationTest {
             phase.set(StorageSetupStateStore.Phase.COMPLETE);
             assertThatThrownBy(proof.requireActive()::run).isInstanceOf(TapstateException.class);
             assertThatThrownBy(authentication::managed).isInstanceOf(TapstateException.class);
+            assertThatThrownBy(authentication::managedRequest).isInstanceOf(TapstateException.class);
             assertThatThrownBy(() -> original.service().exchangeCode("late-code", "cluster.example")).isInstanceOf(TapstateException.class);
             assertThatThrownBy(() -> original.service().invalidateJwt("jti")).isInstanceOf(TapstateException.class);
             verify(configuration, never()).users();
             verify(configuration, never()).tokens();
             temporary.close();
             assertThatThrownBy(evidence.requireLocallyActive()::run).isInstanceOf(TapstateException.class);
+        }
+    }
+
+    @Test void managedRequestUsesRequestScopedPublicationAndSessionBudgetWithoutFullReaudit() {
+        withOpAuthentication(f -> assertThatThrownBy(f.authentication::managedRequest)
+                .isInstanceOfSatisfying(TapstateException.class,
+                        failure -> assertThat(failure.code()).isEqualTo(ControlError.AUTH_MODE_UNAVAILABLE)));
+        var properties = new CloudProperties();
+        properties.setBaseUrl("https://cloud.example"); properties.setClusterId("cluster");
+        properties.setAtlasUri("mongodb://localhost/config"); properties.setToken("test-runtime-token");
+        var cloud = CloudRuntimeSettings.resolve(properties);
+        var clock = Clock.fixed(Instant.parse("2026-10-26T09:00:00Z"), ZoneOffset.UTC);
+        var configuration = mock(MongoConfigurationDomain.class);
+        var states = mock(StorageSetupStateStore.class);
+        when(configuration.setupStates()).thenReturn(states);
+        when(states.load()).thenReturn(new StorageSetupStateStore.Status(
+                new StorageSetupScope("cluster", "installation", "operation", 1), StorageSetupStateStore.Phase.COMPLETE, 1));
+        var cache = mock(io.tapstate.adapters.mongostore.MongoCacheDomain.class);
+        var bound = mock(StorageRuntime.Bound.class);
+        var scope = new CacheAuthScope("cluster", 1, StorageBinding.Mode.CLOUD, "incarnation", 1);
+        var preparation = new CachePreparation("operation", scope);
+        when(bound.preparation()).thenReturn(preparation); when(bound.cache()).thenReturn(cache);
+        var sessions = mock(CloudSessionStore.class);
+        when(cache.cloudSessions(scope)).thenReturn(sessions);
+        when(cache.cloudSessions(eq(scope), any(MongoReadBudget.class))).thenReturn(sessions);
+        var identity = new CloudSessionIdentity("https://cloud.example", CloudSdkBridge.DEPLOYMENT_ORGANIZATION, "cluster");
+        var context = new CloudSessionContext("organization", "cluster", "Org", "Cluster", "region");
+        when(sessions.authenticate(eq(identity), eq("jti"), anyString(), any(), any(), any()))
+                .thenReturn(Optional.of(new CloudSessionRecord(identity, "jti", "hash", "user", "WRITE", false,
+                        clock.instant(), clock.instant(), clock.instant().plusSeconds(600), context)));
+        try (var authentication = new StorageAuthentication(configuration, cloud, mock(CloudSdkBridge.class),
+                new RandomTokenSecrets(), clock, new byte[32])) {
+            authentication.install(bound);
+            clearInvocations(configuration, cache, sessions);
+            var callerBudget = new MongoReadBudget(Duration.ofSeconds(3));
+            var selected = authentication.managedRequest(callerBudget);
+            verify(configuration, times(1)).requireRequestAuthenticationPublished(eq(preparation), same(callerBudget));
+            verify(cache, times(1)).loadRequestAuthScope(eq(scope), same(callerBudget));
+            verify(configuration, never()).requireAuthenticationPublished(any(), any(MongoReadBudget.class));
+            verify(cache, never()).loadAuthScope(any(), any(MongoReadBudget.class));
+            String cookie = "tcs_" + Base64.getUrlEncoder().withoutPadding().encodeToString("jti".getBytes(java.nio.charset.StandardCharsets.UTF_8)) + ".secret";
+            assertThat(selected.service().userEmail(cookie)).isEmpty();
+            assertThat(selected.service().clusterContextView(cookie)).isPresent();
+            verify(cache, times(1)).cloudSessions(eq(scope), same(callerBudget));
+            verify(cache, never()).cloudSessions(scope);
+            selected.requireActive().run();
+            verify(configuration, times(2)).requireRequestAuthenticationPublished(eq(preparation), same(callerBudget));
+            verify(cache, times(2)).loadRequestAuthScope(eq(scope), same(callerBudget));
+            verify(configuration, never()).requireAuthenticationPublished(any(), any(MongoReadBudget.class));
+            verify(cache, never()).loadAuthScope(any(), any(MongoReadBudget.class));
+
+            when(cache.cloudSessions(eq(scope), any(MongoReadBudget.class)))
+                    .thenThrow(new TapstateException(IoError.STORE_UNAVAILABLE, Map.of("detail", "budget"), null))
+                    .thenThrow(new TapstateException(IoError.CACHE_AUTH_FENCED, Map.of(), null))
+                    .thenThrow(new TapstateException(IoError.STORE_QUOTA_EXCEEDED, Map.of(), null))
+                    .thenThrow(new TapstateException(IoError.DOCUMENT_UNREADABLE, Map.of("id", "x", "field", "y"), null));
+            assertThatThrownBy(authentication::managedRequest).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+            assertThatThrownBy(authentication::managedRequest).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_UNAVAILABLE));
+            assertThatThrownBy(authentication::managedRequest).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ControlError.STORAGE_QUOTA_EXCEEDED));
+            assertThatThrownBy(authentication::managedRequest).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(IoError.DOCUMENT_UNREADABLE));
+
+            authentication.invalidateFormal();
+            assertThatThrownBy(selected.requireActive()::run).isInstanceOfSatisfying(TapstateException.class,
+                    failure -> assertThat(failure.code()).isEqualTo(ControlError.UNAUTHENTICATED));
         }
     }
 

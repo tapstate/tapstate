@@ -46,14 +46,24 @@ final class PipelineFirstStatePreparer {
 
     /** Runtime admission only verifies the captured scope; it cannot issue or resume first creation. */
     void verifyRetainedSources(PipelineIntentScope original,PipelinePreparationInputs inputs) {
+        verifyRetainedSources(original, inputs, null);
+    }
+
+    void verifyRetainedSources(PipelineIntentScope original, PipelinePreparationInputs inputs,
+            io.tapstate.core.model.ReadMode expectedMode) {
         Objects.requireNonNull(original,"original");Objects.requireNonNull(inputs,"inputs");
-        requireActive.run();cache.verifySources(original,inputs);requireActive.run();
+        requireActive.run();cache.verifySources(original,inputs,expectedMode);requireActive.run();
     }
 
     PipelineCachePreparations.RetainedSinks verifyRetainedSourcesAndInspectSinks(PipelineIntentScope scope, PipelinePreparationInputs inputs,
             WorkloadClaimFence original, Runnable requireSinkActive) {
+        return verifyRetainedSourcesAndInspectSinks(scope, inputs, null, original, requireSinkActive);
+    }
+
+    PipelineCachePreparations.RetainedSinks verifyRetainedSourcesAndInspectSinks(PipelineIntentScope scope, PipelinePreparationInputs inputs,
+            io.tapstate.core.model.ReadMode expectedMode, WorkloadClaimFence original, Runnable requireSinkActive) {
         requireActive.run();
-        var prepared = cache.verifySourcesAndInspectSinks(scope, inputs, original, requireSinkActive);
+        var prepared = cache.verifySourcesAndInspectSinks(scope, inputs, expectedMode, original, requireSinkActive);
         requireActive.run();
         return prepared;
     }
