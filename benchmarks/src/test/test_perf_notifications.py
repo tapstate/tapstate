@@ -759,6 +759,13 @@ class NotificationTest(unittest.TestCase):
         self.assertEqual(["\u5173\u8054 · \u5b9e\u65f6\u589e\u91cf · \u57fa\u7840 · \u6807\u51c6\u89c4\u6a21", "\u5173\u8054 · \u5b9e\u65f6\u589e\u91cf · \u7ef4\u8868\u8fdf\u5230 · \u6807\u51c6\u89c4\u6a21",
                           "\u6d4b\u8bd5\u6e05\u5355\u7b2c 3 \u9879"], names)
 
+    def test_missing_basic_and_missing_performance_identify_the_missing_run(self):
+        for status, message in (("missing-basic", "\u672a\u627e\u5230\u5339\u914d\u7684\u57fa\u7840\u6d4b\u8bd5"),
+                                ("missing-handoff", "\u6027\u80fd\u6d4b\u8bd5\u672a\u542f\u52a8")):
+            health = {"status": status, "due_at": "2026-12-21T01:06:00+08:00"}
+            card = notifications.card(health, [], "https://example.com")
+            self.assertIn(message, card["card"]["elements"][0]["content"])
+
     def test_one_formal_comparison_gap_creates_a_delivery_without_a_regression(self):
         case_id = "filter.snapshot.basic.large"
         report = {"errors": [], "case_counts": {"completed": 1}, "selected_ids": [case_id],
@@ -773,6 +780,11 @@ class NotificationTest(unittest.TestCase):
         card = notifications.card(health, list(active.values()), "https://example.com")["card"]["elements"][0]["content"]
         self.assertIn("\u65e0\u6cd5\u6bd4\u5bf9 1", card)
         self.assertIn("\u6682\u65e0\u53ef\u81ea\u52a8\u5224\u5b9a\u7684\u7528\u4f8b", card)
+        report["snapshot_coverage"][case_id]["reasons"].extend(["environment-mismatch", "unknown-cause"])
+        active, _ = notifications.signals(health)
+        text = notifications.card(health, list(active.values()), "https://example.com")["card"]["elements"][0]["content"]
+        self.assertIn("\u7f3a\u5c11\u5339\u914d\u7684\u53c2\u8003\u6570\u636e · \u6d4b\u8bd5\u73af\u5883\u4e0d\u5339\u914d · \u8bf7\u67e5\u770b\u8fd0\u884c\u8be6\u60c5", text)
+        self.assertNotIn("unknown-cause", text)
         report["snapshot_coverage"][case_id].update(comparable=True, complete=True, reasons=[])
         self.assertEqual({}, notifications.signals(health)[0])
 

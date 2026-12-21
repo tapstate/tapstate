@@ -11,7 +11,7 @@ import catalog
 WORKFLOW_ANOMALIES = {
     "missing-nightly": "\u6bcf\u65e5\u5b9a\u65f6\u6d4b\u8bd5\u672a\u542f\u52a8",
     "missing-handoff": "\u6027\u80fd\u6d4b\u8bd5\u672a\u542f\u52a8",
-    "missing-basic": "\u57fa\u7840\u6d4b\u8bd5\u672a\u89e6\u53d1\u540e\u7eed\u4efb\u52a1",
+    "missing-basic": "\u672a\u627e\u5230\u5339\u914d\u7684\u57fa\u7840\u6d4b\u8bd5",
     "performance-expired": "\u6027\u80fd\u6d4b\u8bd5\u8d85\u65f6",
     "performance-budget-cancelled": "\u6027\u80fd\u6d4b\u8bd5\u8fbe\u5230\u65f6\u9650\uff0c\u5df2\u53d6\u6d88",
     "performance-start-unavailable": "\u7f3a\u5c11\u6027\u80fd\u6d4b\u8bd5\u5f00\u59cb\u65f6\u95f4",
@@ -289,8 +289,11 @@ def card(health, updates, details_url):
         for kind, label in (("comparison-gap", "\u65e0\u6cd5\u6bd4\u5bf9\u793a\u4f8b"), ("pressure-regression", "\u589e\u91cf\u538b\u529b\u56de\u9000\u793a\u4f8b")):
             example = next((item for item in updates if item["kind"] == kind and not item.get("recovered")), None)
             if example:
-                reason = f" · {reason_label(example['reason'])}" if "reason" in example else ""
-                lines.append(f"**{label}** {case_label(example['case_id'], report)}{reason}")
+                details = [case_label(example["case_id"], report)]
+                if "reason" in example:
+                    reasons = example["reason"].split(", ")
+                    details.extend(dict.fromkeys(reason_label(reason) for reason in reasons))
+                lines.append(f"**{label}** " + " · ".join(details))
 
     problem = workflow_problem(health)
     if problem:
